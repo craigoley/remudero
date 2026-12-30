@@ -1947,7 +1947,7 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
     trigger: ({ changed, readHead }) => changed.some((p) => [
       "package.json", "package-lock.json", "test/rules/the-open-dependency-alerts-stay-cleared.test.ts",
     ].includes(p)) && readHead?.("test/rules/the-open-dependency-alerts-stay-cleared.test.ts") != null,
-    remedy: "keep every locked minimatch at 7.0.0 or later on 11.0.8 or later" },
+    remedy: "keep every locked minimatch at 7.0.0 or later out of every range its suite names (11.0.25 or later today)" },
   // W1-T17111: run the deny-floor lock and shell-variable regression suite when its rule changes.
   { testFile: "test/rules/a-test-run-behind-a-lock-needs-the-setup-preload.test.ts",
     trigger: ({ changed }) => changed.some((p) => [
@@ -2079,6 +2079,10 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
     trigger: ({ changed }) => changed.some((p) => /^(\.[a-z_]+|\.mcp\.json|\.claude\/[^/]+)$/.test(p) || [
       "src/lib/porcelain-status.ts", "test/rules/no-empty-sandbox-file-is-tracked.test.ts"].includes(p)),
     remedy: "delete the empty file that an agent's sandbox left at this name" },
+  { testFile: "test/ci/gates/the-pre-commit-hook-refuses-a-staged-empty-sandbox-placeholder.test.ts",
+    trigger: ({ changed }) => changed.some((p) => ["hooks/pre-commit", "src/lib/porcelain-status.ts",
+      "test/ci/gates/the-pre-commit-hook-refuses-a-staged-empty-sandbox-placeholder.test.ts"].includes(p)),
+    remedy: "refuse empty staged sandbox placeholders before the hook's early exits, using the harness's placeholder names" },
   // The trust-root census joins a push that changes the scanner, or a file that instructs an agent whose new text the
   // same scanner refuses. A clean plan or doctrine push starts no child.
   { testFile: "test/rules/trust-root-hidden-text-census.test.ts",

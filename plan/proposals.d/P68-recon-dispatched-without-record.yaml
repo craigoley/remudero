@@ -63,11 +63,32 @@
 # citation. No discharge is claimed (DR-18(i)); the falsifier does not match.
 # R161: recon-without-spec reads 19 of 40 runs over 19 tasks, every one started 12:53Z or later on 2026-12-29; four of
 # those tasks shipped (W1-T19884, W1-T19892, W1-T19912, W1-T19916). No discharge is claimed (DR-18(i)).
+# R162: recon-without-spec prints 'unmeasured': none of the 40 scoped runs carries a dispatch.task_record row, although 37 are
+# implement runs, the type that writes it. Why is not known. #25445 (W1-T19845) also stopped counting inline records, so later
+# readings are not comparable with R161's 19. No discharge is claimed (DR-18(i)).
+# P68 is superseded by the inline absent-record contract.
+# taskRecordContractForWorker in src/lib/task-record-context.ts marks a record the worktree lacks as
+# pointerUnopenable and renders the whole contract inline; dispatchTaskRecord in
+# src/cli/commands/run-task-verb.ts hands that contract to the recon and implement briefs.
+# Tests that pin it: test/infra/dispatch-inlines-a-task-s-record-when-the-worker-cannot-open-its-pointer.test.ts
+# and test/plan/pin-how-an-absent-public-task-record-still-delivers-its-criteria.test.ts.
+# R162 records that #25445 stopped counting inline deliveries, so earlier recon-without-spec readings
+# are not comparable with the present counter. R162's unmeasured reading is a counter gap:
+# the dispatch.task_record row is written only on implement runs, after recon, not a missing delivery.
+# Residual kept open elsewhere: W1-T2631 reports an unresolvable task-record pointer rendering nothing.
+# Reopen trigger: a dispatch.task_record row with state absent and delivery pointer.
+# Head check before retiring: at this head src/lib/task-record-context.ts sets pointerUnopenable (line 59), maps it to
+# inline delivery (line 83), and src/cli/commands/run-task-verb.ts reads it for the recon brief (line 6133).
 id: P68
 title: 'Recon and implement workers are dispatched without the task record they exist to scope'
-status: open
+status: superseded
 falsifier: 'grep: plan/tasks.d in src/lib/compaction.ts'
-source: 'R44 mint'
+source: >-
+  R44 mint; P68 is superseded by the inline absent-record contract.
+  taskRecordContractForWorker in src/lib/task-record-context.ts marks an unopenable record
+  pointerUnopenable and renders its contract inline; dispatchTaskRecord in
+  src/cli/commands/run-task-verb.ts supplies it to recon and implement briefs.
+  Residual kept open elsewhere: W1-T2631 reports an unresolvable task-record pointer rendering nothing.
 recon_report: |
   W1-T19332 checked origin/main through 5e38a46d9008367b43b41fe0c7190a869eb99b79.
   The search for Remudero-Task: W1-T14835 in the recon report found no commit carrying that trailer on origin/main.

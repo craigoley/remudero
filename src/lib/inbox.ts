@@ -475,6 +475,28 @@ function rankDraftSelection(proposals: Proposal[], drafts: DraftCache): Proposal
   return [...proposals].sort((a, b) => draftSelectionRank(a, drafts) - draftSelectionRank(b, drafts) || a.id.localeCompare(b.id));
 }
 
+/** Every kind of finding gets its turn: the kind whose last clean draft is oldest goes first, then one finding per kind, round
+ *  after round. Ordered by id alone, 860 waiting findings kept every later kind from being drafted (2026-12-29). */
+function takeTurnsByKind(ranked: Proposal[], receipts: readonly Record<string, unknown>[]): Proposal[] {
+  if (ranked.length <= DAEMON_DRAFT_BATCH_CAP) return ranked; // Every finding has a place in this batch, so none has to wait.
+  // An id that names no kind, such as `P42`, shares one turn with the others like it.
+  const kindOf = (id: string): string => inboxKind(id) === id ? "" : inboxKind(id);
+  const lastDraft = new Map<string, string>();
+  for (const { step, proposal_id: id, ts } of receipts) {
+    if (step !== "inbox.drafted" || typeof id !== "string" || typeof ts !== "string") continue;
+    const kind = kindOf(id);
+    if (ts > (lastDraft.get(kind) ?? "")) lastDraft.set(kind, ts);
+  }
+  const waiting = new Map<string, number>();
+  const placed = ranked.map((proposal) => {
+    const kind = kindOf(proposal.id);
+    const round = waiting.get(kind) ?? 0;
+    waiting.set(kind, round + 1);
+    return { proposal, round, last: lastDraft.get(kind) ?? "" };
+  });
+  return placed.sort((a, b) => a.round - b.round || (a.last < b.last ? -1 : a.last > b.last ? 1 : 0)).map(({ proposal }) => proposal);
+}
+
 function draftableProposals(proposals: Proposal[], ctx?: DraftSelectionContext): Proposal[] {
   return proposals.filter((p) => {
     if (isAgeOnlyInboxInformation(p)) {
@@ -709,7 +731,7 @@ export function draftsDueOnDaemon(
     }
     return !hasCurrentDraft && attempts[p.id] !== draftAttemptKey(p, lane);
   });
-  const due = rankDraftSelection(candidates, drafts);
+  const due = takeTurnsByKind(rankDraftSelection(candidates, drafts), ctx?.draftLedgerRows ?? []);
   return cap > 0 ? due.slice(0, cap) : due;
 }
 

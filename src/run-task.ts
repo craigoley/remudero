@@ -156,11 +156,11 @@ import {
 export { COVERAGE_BUILD_PUSH_SITE, IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, RUN_BRANCH_FILED_FORM, RUN_BRANCH_UNFILED_FORM, WORKER_ACTIVITY_LEDGER_STEP, WORKER_RUNAWAY_TURNS_LEDGER_STEP, FALLBACK_PUSH_EVIDENCE_ABSENT, ALREADY_SATISFIED_VERIFY_ATTEMPTS, ImplementBudgetBreach, PLAN_RECORD_ABSENT, RECON_MAX_TURNS, ManagedCheckoutRefreshRefusedError };
 export type { WorkerStateSensor, SyncedPlan, BoundaryCheckpointRestore, AddedTestsAtHead, PrHeadGateway, OwnershipVerdict, RemotePresenceProbeFailure, FallbackPushCause, PollDeps, PrOpenHandoffDeclineReason, ExternalWaitFreshness, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, ReadFixRoundCommits, WorkerErrorVerdict, NoPrVerdict, AlreadySatisfiedClaim, AlreadySatisfiedRefusal, AlreadySatisfiedResolution, AlreadySatisfiedVerdict, ReconArtifact, ProbeKeyInputs, ProbeProof, ProbeVerdictCache, RunTaskContext, ManagedCheckoutRefresh, SourceSizeGatePostureResult, RunErrorCause, CensusPushRefusal, CensusChildResult, CensusChildRunner, FixRoundPushReceipt, CoveragePrecheck, CoverageRunResult, CoveragePrecheckPorts, CensusPushRungOutcome, MaterializationErrorClass, MaterializationFailure, WorkerEditCommit, RequiredCompanion, PublishAbandonedFixOwnerAheadDeps };
 import { newPublicTaskRecords, readCatalogNewTasksRow } from "./cli/commands/lint-plan.js";
-import { daemonCommand as daemonCommandFromModule, daemonTargetCheckoutRoot, readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync, GARDEN_OPS_CACHE_FLAG, type DaemonCommandHost, type GardenBuildContext } from "./cli/commands/daemon.js";
-import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE, ledgerCompactionNothingCompacted, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW, type DispatchObservationContext } from "./lib/daemon.js";
+import { daemonCommand as daemonCommandFromModule, daemonMain } from "./daemon-main.js";
+import { daemonTargetCheckoutRoot, readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync, GARDEN_OPS_CACHE_FLAG, type DaemonCommandHost, type GardenBuildContext } from "./cli/commands/daemon.js";
+import { GH_CHECK_IDENTITY_UNREADABLE, ledgerCompactionNothingCompacted, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW, type DispatchObservationContext } from "./lib/daemon.js";
 import { describeProcessCwdProbe, pathIsAtOrBelow, readBoundedProcessCwdCensus as readProcessCwdCensus, type ProcessCwdCensus, type ProcessCwdCensusDeps, type UnreadableCwdDetail } from "./lib/process-cwd-census.js";
 export type { ProcessCwdCensus, ProcessCwdCensusDeps } from "./lib/process-cwd-census.js";
-import { settleRunChildBacklog } from "./lib/run-child.js";
 export { readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync };
 import { inboxGardenerRunTaskPorts } from "./lib/inbox-gardener-runtime.js";
 import { createIndexedLifetimeAccounting, tallyAuditedLifetimeDispatches, type LifetimeIndexFailure } from "./lib/lifetime-identity-index.js";
@@ -168,11 +168,11 @@ import { defaultCreditOverridePath, planCreditOverridePath, durableDependencyCre
   type CreditOverrideRow, type CreditReadState, type CreditStore, type ProjectPlanPhases } from "./lib/status.js";
 import type { DependencyMergeEvidence } from "./lib/plan.js";
 import {
-  addAllArgs, pathIsUnderDeclaredSurface, porcelainChangedPaths, porcelainStatusEntries, sandboxPlaceholderPaths, stagedDeletionPaths, WORKER_CHANGED_NOTHING_REASON,
+  addAllArgs, pathIsUnderDeclaredSurface, porcelainChangedPaths, porcelainStatusEntries, sandboxPlaceholderPaths, taskScratchPaths, stagedDeletionPaths, WORKER_CHANGED_NOTHING_REASON,
 } from "./lib/porcelain-status.js";
 export { WORKER_CHANGED_NOTHING_REASON };
 import { workerAssignmentTracker } from "./lib/non-worker-verdict.js";
-import { DEFAULT_WORKER_QUIET_FLOOR_MS } from "./lib/worker.js";
+import { DEFAULT_WORKER_QUIET_FLOOR_MS, recordLocalPrBaseDistance } from "./lib/worker.js";
 void DEFAULT_WORKER_QUIET_FLOOR_MS;
 export { inboxGardenerRunTaskPorts } from "./lib/inbox-gardener-runtime.js";
 import {
@@ -249,7 +249,7 @@ import {
 } from "./lib/doctor.js";
 import { execFile, execFileSync, spawn, spawnSync, type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
 import { boundChildByLoopTime, LoopBoundedChildTimeout, type LoopBound } from "./lib/loop-bounded-child.js";
-import { bootSpawnHelper, execFileRouted, stopBootedSpawnHelper } from "./lib/spawn-helper.js";
+import { bootSpawnHelper, createRoutedSpawnWindow, execFileRouted, stopBootedSpawnHelper } from "./lib/spawn-helper.js";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
@@ -263,7 +263,7 @@ import { realFixRoundReapplyPorts, reapplyFixRoundOnMovedTip, type FixRoundReapp
 import { productionDispatchBreakJudge, jobRerunRefusal,
   type JobRequeueOutcome } from "./lib/sweep.js";
 import { fetchPrDiffFilesViaGh } from "./lib/pr-diff-files.js";
-import { DEFAULT_GH_CALL_TIMEOUT_MS, requireGhVersion, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withDaemonGhTransportFloor, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
+import { DEFAULT_GH_CALL_TIMEOUT_MS, requireGhVersion, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
 import { installGithubCredentialMissingSink } from "./lib/github-credential.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createScanner, SyntaxKind } from "./lib/typescript-scanner.js";
@@ -454,7 +454,8 @@ import { countRounds, countStepRows, filingEvidenceOf, type SymptomReading } fro
 import { parseCiFrictionOrigin } from "./lib/ci-friction-remedy.js";
 import type { LedgerRecord } from "./lib/retro.js";
 import { daemonEvidenceCoverageInput, evidenceCoveragePassDue, runEvidenceCoverageGardener } from "./lib/evidence-coverage-gardener.js";
-import { openIncidentFeedbackOrigins } from "./lib/sre-lane.js";
+import { openIncidentFeedbackOrigins, readSreLaneStore } from "./lib/sre-lane.js";
+import { alarmRetryNote, alarmTriageNote, citedAlarmRefusal } from "./lib/alarm-incidents.js";
 import { hostAlarmRowReaders } from "./lib/host-alarm-rows.js";
 import { fileConsumerVia, gitHeartbeatSource, hostPageIssues, hostResourceInputStamp, HOST_RESOURCE, runHostResourcePassAsync } from "./lib/host-resource-gardener.js";
 import { sreOperatorEscalation } from "./lib/sre-runbooks.js";
@@ -779,9 +780,11 @@ import {
   ghAlertGateway,
   pollAlerts,
   readCodeScanningAlerts,
+  readDependabotAlertsAsync,
   renderAlertsSummary,
   type AlertGateway,
 } from "./lib/ops.js";
+import { checkBlockedDependabotAlerts, recordDependabotBlockFailure } from "./lib/dependabot-upstream-block.js";
 import { reconcileCodeqlQualityProposals, reconcileCodeqlSecurityProposals } from "./lib/codeql-quality-intake.js";
 import {
   decideAlertDisposition,
@@ -1866,7 +1869,7 @@ import {
   type GithubPostureGateway,
 } from "./lib/github-posture.js";
 import { validateWorkerSettingsFile } from "./lib/settings.js";
-import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, createDispatchBreakerCache, deriveStatus, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, buildLedgerIndex, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, creditScanDigests, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
+import { readCatalogStatusContext, catalogStatusReconcileRow, protectInFlightCatalogMoves, type CatalogStatusContext, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, saveCreditStore, buildCommitTrailerIndex, COMMIT_TRAILER_LOG_MAX_BYTES, createDispatchBreakerCache, deriveStatus, evaluateDispatchBreakerCorroboratedDetailed, type LedgerSnapshot, type LedgerIndex, readLedgerSnapshot, buildLedgerIndex, type DispatchBreakerDetail, ghGateway, ghRequiredStatusCheckContexts, isGhRateLimitError, effectiveLifetimeDispatches, hasRepeatedTaskAttributableLifetimeDispatches, streakRefusal, taskAttributableLifetimeDispatches, type LifetimeDispatchTally, projectPlan, projectTask, readLedgerLines, type DeriveDeps, type GitHub, type GhFailureReason, type PrRef, type BatchedPr, type OpenSiblingBuild, type StatusProjection, planBranchReap, type BranchFacts, type BranchReapPlan, BRANCH_REAP_REASON_LABEL, readLedgerUnionBounded, taskIdFromRunBranch, taskIdFromSlugBranch, readMergeCreditedTaskIds, readMergeCreditedTaskIdsAsync, isMergeCreditLine, readRequiredStatusCheckContexts, readRequiredStatusCheckContextsAsync, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "./lib/status.js";
 import { fleetAnswerAtHead, recordFleetAnswer, readLiveLedgerRows } from "./lib/sweep.js";
 import { createLiveLedgerTail, isUnterminatedLedgerRow } from "./lib/live-ledger-tail.js";
 import { readyDraftPullRequest, readTaskContractAtHeadViaGit, DEFAULT_SWEEP_POLICY, prAddedLinesFromPullFiles, armOutcomeArmed, checkCostGovernor, checkMemoryGovernor, installedSlackReclaim, reclaimBeforeHold, type SlackReclaim, checkQueueGovernor, expeditePastWipHistoryReader, productionFixPressure, deriveQueueGovernorTrailingFlow, splitOpenPrOwnership, checksStateFromRollup, supersededRedsNowPassing, dedupeRollupByLatestAttempt, deriveDayCostUsd, deriveDayUnpricedRows, isBlockedCi, listRetirableEscalationIssuesAsync, createEscalationTriageHistoryReader, ESCALATION_TRIAGE_EVIDENCE_SLICE, indexEscalationTriageHistory, type EscalationTriageHistoryReader, type EscalationTriageSlice, logCostGovernorDeferral, logMemoryObservation, logQueueGovernorDeferral, type SweepSummary, REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, closedPrFromRef, closedPrLookup, runPrTerminalReconcile, type PrTerminalReconcileSummary, runEscalationReconcile, runStaleEscalationRejudge, buildStaleEscalationRejudgePrompt, type StaleEscalationRejudgeCandidate, runPostFixReverification, terminalStateReason, usableInstrumentEntanglementPaths, type ArmedStalledPr, type CiFailure, type CostGovernorResult, type EscalationReconcileSummary, type FixClass, type FixDispatchEvidence, type FixOwnerResidue, type LiveStateResult, type MemoryGovernorResult, type OpenPrView, type PlanScopedFixRoundInput, type RollupCheckEntry, type PostFixReverificationSummary, type ProofDiscriminationEvidence, type QueueGovernorResult, type RedBaseRefreshFacts, type RepairFilingCapture, type Disposition, type SweepDeps, type SweepPolicy, type UpdateBranchOutcome, DEFAULT_FIX_CLASSES, checkJobId, RATIFIED_BASELINE_RATCHET_REPAIRS, type ArmAttemptOutcome, type ArmOutcomeName, type BuildSweepEffectsDeps, type MetadataRepairResult, REGENERABLE_ARTIFACT_GENERATORS, ADDITIVE_REGISTRATION_SURFACES, isAdditiveRegistrationChange, type RegistrationChange, repairLadderCommand, riskJudgeHandedOffHead, handedOffHeadJudgmentPool, type HandedOffHeadJudgmentPool, awaitHandedOffHeadJudgments, riskJudgeCodeScanning, inFlightReviewCount } from "./lib/sweep.js";
@@ -3862,8 +3865,8 @@ export function watchDispatchSpawn(
  * `run.freshness_handoff` receipt and `freshness_yield` verdict as `yieldAtWorkerBoundary`, so the next run restores the
  * pushed checkpoint (`pendingWorkerBoundaryHandoffs`) instead of starting over. */
 /** W1-T8008: the exact undeclared paths a restart checkpoint kept (`undeclared_paths`), absent when there are none. */
-export function checkpointUndeclaredFields(undeclared: readonly string[]): { undeclared_paths?: string[] } {
-  return runTaskCommandHelpers(runTaskCommandHost()).checkpointUndeclaredFields(undeclared);
+export function checkpointUndeclaredFields(undeclared: readonly string[], omittedScratch?: WorkerEditCommit["omittedScratch"]) {
+  return runTaskCommandHelpers(runTaskCommandHost()).checkpointUndeclaredFields(undeclared, omittedScratch);
 }
 
 /** W1-T8008: the W1-T7697 restart checkpoint of `yieldAtWorkerBoundary`, as one seamed step: commit EVERY worker change
@@ -3874,7 +3877,7 @@ export async function commitAndPushRestartCheckpoint(
   taskId: string,
   waitingOn: string,
   seams: { push?: typeof gitPushRunBranchAsync; hasUncommittedChanges?: typeof worktreeHasUncommittedChanges } = {},
-): Promise<{ undeclared: readonly string[] }> {
+): Promise<Pick<WorkerEditCommit, "undeclared" | "omittedScratch">> {
   return runTaskCommandHelpers(runTaskCommandHost()).commitAndPushRestartCheckpoint(worktreePath, task, taskId, waitingOn, seams);
 }
 
@@ -3887,6 +3890,7 @@ export async function pushRestartCheckpoint(worktreePath: string, push: typeof g
 /** W1-T8008: the `run.freshness_handoff` and `freshness_yield` verdict fields of a boundary yield, naming the undeclared paths. */
 export function freshnessYieldRows(a: {
   waitingOn: string; branch: string; headSha: string; undeclared: readonly string[];
+  omittedScratch?: WorkerEditCommit["omittedScratch"];
   freshness?: { oldSha: string; newSha: string }; recycle?: string;
 }): Array<{ step: string; fields: Record<string, unknown> }> {
   return runTaskCommandHelpers(runTaskCommandHost()).freshnessYieldRows(a);
@@ -12523,7 +12527,7 @@ export function ledgerCorpusFiles(stateDir: string): LedgerCorpusEntry[] {
 /** W1-T1013: the `report.followups` / `followup.harvested` / `followup.deduped` lines — the three steps {@link "./lib/retro.js".mineFollowups} reads —
  * matched by {@link resolveLedgerUnion}'s pattern vocabulary. Kept narrow (not "the whole ledger") on purpose: `retroCommand` hands this string ONLY to the
  * follow-up harvest, never to `buildGather`'s marker-scoped miners, so a wide pattern here would waste memory unioning lines nothing downstream reads. */
-const FOLLOWUP_LEDGER_STEP_PATTERN = '"step":"report\\.followups"|"step":"followup\\.harvested"|"step":"followup\\.deduped"';
+const FOLLOWUP_LEDGER_STEP_PATTERN = '"step":"review\\.finding_routed"|"step":"report\\.followups"|"step":"followup\\.harvested"|"step":"followup\\.deduped"';
 
 /** W1-T2833 correctness floor. The production corpus's measured maximum report-to-harvest lag was
  * 17.2 days; 30 days preserves that tail with ~1.7x margin while bounding rotation opens once
@@ -16943,19 +16947,14 @@ function mintForReservationAttempt(mint: MintedTaskIdWithHistory, heldId: number
   return { ...mint, id: heldTaskId, n: heldId, maxSeen, reservationMax: maxSeen };
 }
 
-/** W1-T2324 (Q2) — the ONE degradation that makes `next-task-id --reserve`'s ATOMIC CLAIM on origin unsafe. `--reserve` is the one verb this binds: printing
- * a degraded id (the unflagged verb, and `rmd triage`/`rmd plan`'s own advisory mint — both OUT of this task's scope, see plan/tasks.d/W1-T2326-*.yaml's
- * note "W1-T2324 IS NOT AMENDED BY THIS... this task fixes what happens to the reservation AFTER a number exists") costs nothing a caller cannot re-check;
- * ATOMICALLY CLAIMING one on origin is what makes a collision durable — the 2026-08-26 incident this task is filed over: the mint printed "DEGRADED:
- * open-prs (cannot enumerate open PRs: ... GraphQL: API rate limit already exceeded ...)" and reserved anyway. REFUSE ONLY WHEN THE MISSING SURFACE IS
- * OPEN-PRs, not on any degraded source. `shards` and `history` are monotone and already-merged — a degraded read there is a smaller, still-safe ceiling,
- * and refusing on it would make an atomic claim a fleet-wide intake stop over a read that cannot itself hide a live id (a mint that refuses on every
- * degraded surface is a fleet that stops intake, and an intake rung that stops during a budget shortfall is a worse failure than a rare collision — the
- * task's own asymmetry argument). Open PRs are the ONE surface that can hold an id claimed but not yet visible anywhere else — the entire population an id
- * mint can collide with. NOT the "read fine but uncorroborated" arm ({@link UNTRUSTED_SOURCE_REASON_PREFIX}, `mintNextTaskId`'s own `MAX_MENTION_LEAD`
- * guard): that source DID answer — it was dropped because its highest mention leads the plan's own ceiling by an implausible margin, prose that most likely
- * names an id nothing has filed — and the mint already falls back safely to the plan's own ceiling. Only a source that FAILED TO READ AT ALL (a rate limit,
- * a network blip, an unauthenticated `gh`) counts as "the open-PR surface specifically is unavailable" here. */
+/** W1-T2324 (Q2): refuse `next-task-id --reserve` only when the open-PR surface failed to read
+ * (rate limit, network, unauthenticated `gh`). On 2026-08-26 it printed DEGRADED open-prs yet reserved,
+ * making an id collision durable. Open PRs alone can hide live claims; degraded `shards`/`history`
+ * only lower a monotone ceiling, so refusing those would unnecessarily stop fleet intake.
+ * {@link UNTRUSTED_SOURCE_REASON_PREFIX} is not an outage: `mintNextTaskId`'s `MAX_MENTION_LEAD`
+ * rejected an implausible mention and safely fell back to the plan ceiling.
+ * Advisory printing (`next-task-id`, `rmd triage`/`rmd plan`) is unchanged. W1-T2326 handles reservations
+ * after a number exists; see plan/tasks.d/W1-T2326-*.yaml: "W1-T2324 IS NOT AMENDED BY THIS...". */
 function openPrSurfaceOutage(degraded: readonly MintDegradation[]): MintDegradation | undefined {
   return degraded.find((d) => d.source === "open-prs" && !d.reason.startsWith(UNTRUSTED_SOURCE_REASON_PREFIX));
 }
@@ -21141,7 +21140,7 @@ export async function defaultVerifyHumanCadenceResult(
     const judgedRows = await rowsWithArchivedVerifyHumanVerdictsAsync(ledgerPath, rows);
     const registryPath = join(config.root, "state", "inbox-proposals.json");
     noteMeasurementCadencePhase("verify_human_credit");
-    const { credited } = readMergeCreditedTaskIds(ledgerPath, { rotationRecords: creditScanDigests(dirname(ledgerPath)) });
+    const { credited } = await readMergeCreditedTaskIdsAsync(ledgerPath);
     noteMeasurementCadencePhase("verify_human_shards");
     const shards = withWhyMeJudgmentInput(await parkedVerifyHumanShardsAsync(plan, repoRoot, clock, credited, {}, source), join(config.root, "state"), readPersistedInbox(join(config.root, "state")), clock.now(), { repository: githubRepoSlugOfCheckout(repoRoot), instance: process.env.RMD_INSTANCE_NAME });
     const releasedIds = resolveReleasedIds(releaseReadersFor(ledgerPath), plan);
@@ -21812,6 +21811,31 @@ export function buildIntakeRungsDaemonHooks(deps: {
       }
       if (rung === "codeqlQuality") {
         const { owner, repo } = resolveOwnerRepo();
+        const dependabotCounts = async () => {
+          // A standalone injected scan supplies the offline fixture for this rung.
+          if (deps.readCodeScanningAlerts) return {};
+          const dependabot = { owner, repo, root: repoRoot, ledgerPath, runId, now: at,
+            statePath: join(config.root, "state", "dependabot-upstream-blocks.json") };
+          let blocked;
+          try {
+            blocked = await checkBlockedDependabotAlerts({ ...dependabot, alerts: await readDependabotAlertsAsync(owner, repo) });
+          } catch (error) {
+            const failed = recordDependabotBlockFailure(dependabot, error);
+            blocked = { rows: [failed], feedbackCreated: 0 };
+          }
+          const counts = new Map([
+            ["dependabot_blocked.unblocked", 0],
+            ["dependabot_blocked.still_blocked", 0],
+            ["dependabot_blocked.unresolved", 0],
+          ]);
+          for (const row of blocked.rows) counts.set(row.step, (counts.get(row.step) ?? 0) + 1);
+          return {
+            dependabot_unblocked: counts.get("dependabot_blocked.unblocked") ?? 0,
+            dependabot_still_blocked: counts.get("dependabot_blocked.still_blocked") ?? 0,
+            dependabot_unresolved: counts.get("dependabot_blocked.unresolved") ?? 0,
+            dependabot_feedback_created: blocked.feedbackCreated,
+          };
+        };
         const source = (deps.readCodeScanningAlerts ?? readCodeScanningAlerts)(owner, repo);
         if (!source.ok) {
           appendLedger(ledgerPath, {
@@ -21823,7 +21847,7 @@ export function buildIntakeRungsDaemonHooks(deps: {
             reason: "code-scanning read failed",
             error: source.error.replace(/\s+/g, " ").slice(0, 300),
           });
-          return { rung, status: "refused", reason: "code-scanning read failed" };
+          return { rung, status: "refused", reason: "code-scanning read failed", ...await dependabotCounts() };
         }
         const result = reconcileCodeqlQualityProposals(
           join(config.root, "state", "inbox-proposals.json"),
@@ -21865,6 +21889,7 @@ export function buildIntakeRungsDaemonHooks(deps: {
           proposal_created: result.createdProposalId ?? null,
           proposals_updated: result.updatedProposalIds.length,
           proposals_retired: result.retiredProposalIds.length,
+          ...await dependabotCounts(),
         };
       }
       if (rung === "inbox") {
@@ -22236,6 +22261,8 @@ export function planHealthSweepSectionFor(
         moduleExists: (rel: string) => existsSync(join(repoRoot, rel)),
       }),
       isMerged,
+      undefined,
+      policyPath(repoRoot),
     );
     return `\n\n${renderPlanHealth(report)}`;
   } catch (e) {
@@ -22722,6 +22749,7 @@ async function retroCommand(
     priorGuardZeroStreak: marker?.guard_zero_streak,
     openTaskClasses,
     openTitles: [...openTaskTitles, ...openProposalLines],
+    planOrigins: "plan" in gatherPlanRead ? gatherPlanRead.plan?.tasks.map(task => ({ id: task.id, origin: task.origin })) : undefined,
     mounts: mountsTable,
     // W1-T2642: the plan-coherence census's REAL bytes, read here (buildGather stays fs-free) so
     // the rung answers the fourteen-cycle monolith-vs-shard question by MEASUREMENT on every
@@ -24418,19 +24446,14 @@ function readAvailableMibBounded(
  *  uses (8 pages, 100/page = 800 rows), never a per-branch lookup. */
 const RUN_BRANCH_CLOSED_PR_MAX_PAGES = 8;
 
-/** W1-T1207 — the ONE additional read {@link DrainDeps.readClosedRunBranchPrs} needs: a batched, paginated `pulls?state=closed` sweep, over the SAME
- * `boardPrsRestArgs` shape `rmd reap-branches` already reads (design (iii): "the capability is precedented and the cost is ONE additional batched call per
- * pass, never one lookup per branch"). Returns raw `<head-ref>\t<unmerged>` rows for {@link closedUnmergedRunBranchRefs} (drain.ts) to parse ONCE PER PASS,
- * above the dispatch loop — never re-read per candidate, mirroring `readPushedRunBranchesOutput`'s own contract. `state=closed` returns BOTH merged and
- * unmerged pull requests — GitHub has no separate "abandoned" state — so `merged_at != null` is the discriminator; a merged row is emitted too (as
- * `unmerged=false`) rather than filtered here, so the raw-output contract stays a straight transcription of what the API returned and every interpretation
- * lives in the one parser that already owns it. BOUNDED, sorted newest-updated-first (`boardPrsRestArgs`'s own `sort=updated&direction=desc`): a run branch
- * is a RECENT artifact (its name embeds the epoch millis it was pushed at) and `rmd reap-branches` already accepts this same bound for the identical "did
- * this branch's PR close" question, so this read stops at {@link RUN_BRANCH_CLOSED_PR_MAX_PAGES} pages, or the first page shorter than a full page,
- * whichever comes first. FAILS TOWARD STILL BLOCKING, THE OPPOSITE DIRECTION FROM `readPushedRunBranchesOutput`'s OWN FAIL OPEN: a throw here (network
- * blip, auth, rate limit) yields `""`, which parses to an EMPTY exclusion set (drain.ts's `closedUnmergedRunBranchRefs("")`), so every pushed run branch
- * keeps blocking exactly as it did before this dependency existed — see that field's own doc for why this direction, not the other one, is the only safe
- * default for a guard deciding whether a duplicate build starts. */
+/** W1-T1207: one batched `pulls?state=closed` walk per pass, never per candidate, for
+ * {@link DrainDeps.readClosedRunBranchPrs}. Emit raw `<head-ref>\t<unmerged>` rows for
+ * {@link closedUnmergedRunBranchRefs} (drain.ts), including merged rows as `unmerged=false`:
+ * GitHub has no abandoned state, so `merged_at != null` distinguishes them.
+ * Use `boardPrsRestArgs` / `rmd reap-branches`' newest-updated-first ordering and stop at
+ * {@link RUN_BRANCH_CLOSED_PR_MAX_PAGES} or a short page; run branches are recent artifacts.
+ * Network/auth/rate-limit throws return "": an empty exclusion set keeps every pushed branch
+ * blocking duplicate builds. This deliberately differs from `readPushedRunBranchesOutput`'s fail-open. */
 export function readRunBranchClosedPrsOutput(owner: string, repo: string, fetch: GhApiFetcher = ghJson): string {
   const lines: string[] = [];
   try {
@@ -28034,11 +28057,6 @@ export async function daemonCommand(
   rest: string[],
   deps: Parameters<typeof daemonCommandFromModule>[1] = {},
 ): Promise<number> {
-  const boot = deps.daemonBoot ?? daemonBoot;
-  deps = { ...deps, daemonBoot: (...args) => {
-    settleRunChildBacklog(join((deps.config ?? loadConfig()).root, "state"), args[0]);
-    return boot(...args);
-  } };
   return daemonCommandFromModule(rest, deps, daemonCommandHost());
 }
 
@@ -29005,7 +29023,8 @@ export async function serveCommand(
   const githubEventWakeSecret = readGithubWebhookSecret(resolveGithubWebhookSecretFilePath(undefined));
 
   // W1-T13664: serve's own helper, started while this process is small, so its child spawns fork the helper's heap.
-  const spawnHelper = bootSpawnHelper(log, process.env, "serve.spawn_helper");
+  const spawnWindow = createRoutedSpawnWindow(log);
+  const spawnHelper = bootSpawnHelper(spawnWindow.note, process.env, "serve.spawn_helper");
   if (boardPlanReadFailure) log("serve.board_plan_unreadable", { reason: boardPlanReadFailure });
 
   // W1-T2568 + W1-T152: SEAMED AND NON-FATAL, and it sits below `log` so a degraded read is
@@ -29221,7 +29240,7 @@ export async function serveCommand(
       for (const listener of realRequestListeners) listener(req, res);
     }));
   }
-  server.on("close", () => { boardProjection?.stop(); stopHeapProfile?.(); stopBootedSpawnHelper(spawnHelper); });
+  server.on("close", () => { boardProjection?.stop(); stopHeapProfile?.(); stopBootedSpawnHelper(spawnHelper); spawnWindow.stop(); });
   const precomputeBoard = async (): Promise<void> => {
     if (!buildInitialBoardSnapshot) return;
     log("serve.board_precompute_started", {});
@@ -29298,7 +29317,7 @@ export async function serveCommand(
     console.error(`### rmd serve — failed to listen on ${hosts.join(", ")}:${port}: ${(e as Error).message}`);
     log("serve.bind_failed", { hosts, port, error: (e as Error).message });
     for (const m of mirrors) m.close();
-    stopBootedSpawnHelper(spawnHelper);
+    stopBootedSpawnHelper(spawnHelper); spawnWindow.stop();
     return 1;
   }
 
@@ -29326,6 +29345,7 @@ export async function serveCommand(
   await new Promise<void>((resolve) => {
     const shutdown = () => {
       log("serve.stop", {});
+      spawnWindow.stop();
       // W1-T13238: a stopped serve must not stay the port an Inbox CLI dials first.
       try {
         retractLocalServePort(config.root, port);
@@ -30582,9 +30602,8 @@ export function commitWorkerEdits(
   // exists to prevent, and there is nothing this verb needs that the push verb did not.
   deps: PublishAbandonedFixOwnerAheadDeps = {},
   acceptance: readonly AcceptanceCriterion[] = [],
-  // `checkpoint` (W1-T8008): a restart checkpoint keeps EVERY worker change, declared or not -- the undeclared paths are
-  // staged too and returned in `undeclared` (named, never dropped); scope is judged later, on the ordinary push path.
-  options: { admitTests?: boolean; admittedTestPaths?: readonly string[]; admittedLedgerPath?: string; priorHeadSha?: string; branch?: string; checkpoint?: boolean; aliasRewriter?: TestAliasRewriter } = {},
+  // A checkpoint keeps undeclared work too, except sandbox placeholders and task-owned scratch; scope is judged on push.
+  options: { admitTests?: boolean; admittedTestPaths?: readonly string[]; admittedLedgerPath?: string; priorHeadSha?: string; branch?: string; checkpoint?: boolean; taskId?: string; aliasRewriter?: TestAliasRewriter } = {},
 ): WorkerEditCommit & { readonly ignored_declared?: readonly string[] } {
   const runGit = deps.runGit ?? ((args: string[]) => hostWorktreeGit(
     repoDir,
@@ -30621,7 +30640,13 @@ export function commitWorkerEdits(
 
   const status = runGit(["status", "--porcelain", "-z", GIT_UNTRACKED_FILES_ALL]);
   const placeholders = sandboxPlaceholderPaths(repoDir, status, declaredPaths);
-  const changed = workerChangedPaths(status).filter((path) => !placeholders.has(path));
+  const scratch = options.checkpoint && options.taskId ? taskScratchPaths(status, options.taskId, declaredPaths) : new Set<string>();
+  const omissions = scratch.size === 0 ? {} : { omittedScratch: {
+    entries: [...new Set([...scratch].map((path) => path.split("/")[0]!))].sort(),
+    files: scratch.size,
+    bytes: [...scratch].reduce((total, path) => total + lstatSync(join(repoDir, path)).size, 0),
+  } };
+  const changed = workerChangedPaths(status).filter((path) => !placeholders.has(path) && !scratch.has(path));
   if (changed.length === 0) {
     const existing = declaredPaths.filter((path) => existsSync(join(repoDir, path)));
     const ignored = existing.length === 0 ? [] : runGit([
@@ -30637,7 +30662,7 @@ export function commitWorkerEdits(
       return { committed: false, undeclared: [], ignored_declared,
         reason: `declared path ignored by .gitignore: ${details.join(", ")}` };
     }
-    return { committed: false, undeclared: [], reason: WORKER_CHANGED_NOTHING_REASON };
+    return { committed: false, undeclared: [], reason: WORKER_CHANGED_NOTHING_REASON, ...omissions };
   }
 
   // W1-T4450: a REGISTERED REGENERABLE ARTIFACT (a gate's own baseline, whose failure message names
@@ -30755,6 +30780,7 @@ export function commitWorkerEdits(
     committed: true,
     sha,
     undeclared,
+    ...omissions,
     ...(regenerable.length > 0 ? { regenerable } : {}),
     ...(proofMatchedTests.length > 0 ? { proofMatchedTests } : {}),
     ...(admittedTests.length > 0 ? { admittedTests } : {}),
@@ -33380,20 +33406,11 @@ export interface DaemonTarget {
   dryRun: boolean;
 }
 
-/** Resolve which repo/plan a `rmd daemon` run targets — PURE (no I/O), so the guard is
- * unit-testable. The daemon reads its plan from the CHECKOUT it runs in by default and scoped
- * the status gateway to a hardcoded "remudero"; this makes the target EXPLICIT:
- *   --repo <name>         scope the gateway to THIS checkout's owner/<name> (bare name keeps
- *                          the default owner — unchanged from before W1-T1062)
- *   --repo <owner>/<name> scope the gateway to a FOREIGN owner's <name> — resolved through the
- *                          SAME `resolveReviewTarget` splitter `rmd review --repo` already uses
- *                          (W1-T1062: no parallel parser) — and read the plan from that clone
- *   --plan <path>   read the plan from an explicit file (overrides the derived path)
- *   --allow-self-target  acknowledge draining the daemon's OWN source repo (deliberate self-host)
- *   --dry-run       preview only (harmless — allowed even for self)
- * GUARD (W1-T12d): a bare `rmd daemon` would silently drain the repo that holds the daemon's own
- * source (self) unattended — REFUSED unless --allow-self-target (or --dry-run). Commissioning
- * targets the sandbox explicitly: `rmd daemon --repo remudero-sandbox`. */
+/** Pure `rmd daemon` target resolution (W1-T1062): `--repo <name>` retains this checkout's owner;
+ * `--repo <owner>/<name>` uses `resolveReviewTarget` (also used by `rmd review --repo`) and that clone's
+ * plan. `--plan <path>` overrides it; the default is this checkout's plan, not hardcoded remudero.
+ * W1-T12d: refuse unattended self-draining unless `--allow-self-target` acknowledges it or
+ * `--dry-run` only previews. Commission explicitly with `rmd daemon --repo remudero-sandbox`. */
 export function resolveDaemonTarget(
   env: { selfOwner: string; selfRepo: string; repoRoot: string; reposDir: string },
   rest: string[],
@@ -33654,19 +33671,14 @@ export async function feedbackReconcileCommand(rest: string[], configOverride?: 
 // (observed live: feedback 04eac2 + 728bc1, both INCONSISTENT with empty diffs).
 export const TRIAGE_WORKER_TOOLS = ["Read", "Write", "Edit", "Grep", "Glob", "WebSearch"];
 
-/** W1-T3749: MEASURED (`cashCanServeToolSurface` over every declared spawn surface in the tree, live squeeze 2026-09-17) — offering TRIAGE_WORKER_TOOLS
- * verbatim to a blocked-auction divert REFUSES ("not implementable by cash"), and dropping WebSearch alone is the ONE change that flips the answer to
- * DIVERTABLE; every other entry is already implemented by the check-runner. THE DECISION (the task's option (b), "triage needs it only sometimes" — not (a)
- * "genuinely needs the network", not (c) "never uses it"): keep WebSearch on the CLAUDE surface above — `LEARNINGS.md` ("`WebSearch`... Grant them to the
- * Architect only") already treats it as an Architect-tier privilege, and triagePrompt's own STEP 2 (lib/triage.ts) already conditions research on "a
- * genuine platform-facts gap", instructing the worker to "skip this step entirely" otherwise — WebSearch was never promised unconditionally, so a run
- * diverted to cash without it degrades on the rare external-fact question rather than breaking. Drop it only from the surface a squeeze diverts to, the
- * same shape `fixRoundGitOwnership`/`FIX_CASH_TOOLS` (lib/fix-fence.ts) already gives the fix rung for its own reason. NOT ADDED TO `OPENWEIGHT_FUNCTIONS`
- * (lib/worker-provider.ts) — the task rules that out by name: triage reads UNTRUSTED INBOUND TEXT (a feedback entry), and W1-T210 bounded the fix rung so
- * an untrusted prompt payload could never reach the network; triage shares that exposure. NOT WIRED THROUGH
- * `DISPATCH_LANE_TOOL_BOUNDS`/`cashDivertSpawnFields` (lib/worker.ts): this task's declared scope is `src/run-task.ts` alone, so the spawn call below
- * passes this list directly as `cashTools` — the same standalone-constant shape `FIX_CASH_TOOLS` already uses, next to the surface it derives from rather
- * than in the shared table. */
+/** W1-T3749: `cashCanServeToolSurface` (2026-09-17 live squeeze) refused TRIAGE_WORKER_TOOLS as
+ * "not implementable by cash"; dropping only WebSearch made it DIVERTABLE. Keep WebSearch on Claude:
+ * `LEARNINGS.md` reserves it for the Architect; triagePrompt STEP 2 (lib/triage.ts) researches only
+ * "a genuine platform-facts gap" and otherwise says "skip this step entirely". Cash degrades only there.
+ * W1-T210: untrusted feedback must not gain network access, so do not add it to `OPENWEIGHT_FUNCTIONS`
+ * (lib/worker-provider.ts). Like `fixRoundGitOwnership`/`FIX_CASH_TOOLS` (lib/fix-fence.ts), pass this
+ * standalone list directly as `cashTools`, beside its source surface; this run-task.ts-only change
+ * does not route through `DISPATCH_LANE_TOOL_BOUNDS`/`cashDivertSpawnFields` (lib/worker.ts). */
 export const TRIAGE_CASH_TOOLS: readonly string[] = TRIAGE_WORKER_TOOLS.filter((tool) => tool !== "WebSearch");
 
 /** Report tracked and untracked changes before the bookkeeping commit. Triage and plan share
@@ -34276,15 +34288,18 @@ async function triageCommandLocked(
     let changedTaskLint: PlanLintOutcome | undefined;
     const lintFiledPlan = async (): Promise<PlanLintOutcome> => filedPlanRefusal(
       await runReviewPlanLint(opts.lintPlanForReviewFn, worktreePath, view), reservedIds);
-    const loop = await runRelintLoop<{ decision: ReturnType<typeof decideTriage>; changedFiles: string[] }>({
+    type TriageRound = { decision: ReturnType<typeof decideTriage>; changedFiles: string[] };
+    const loop = await runRelintLoop<TriageRound>({
       lane: "triage",
       filedIds: reservedIds,
       initialPrompt: triagePrompt(entry, runId, reservedHeadTaskId, reservedIds.slice(1), triageFeedbackBlock)
         + replyChainBlock(entry, replyChain)
+        // W1-T20001: an alarm of core's own rules needs more than a task that existed before it fired.
+        + alarmTriageNote(entry.origin, readSreLaneStore(join(config.root, "state"))[entry.origin.replace(/^incident#/, "")]?.finding)
         + (feedbackHome.destination === undefined || view !== undefined ? "" : "\nThis feedback is host-private. Never create or copy its file in this public worktree. A proposal adds exactly one new public task file, with origin: feedback#" + feedbackId + ".")
         + architectFilingNote(view, source),
       log,
-      run: async (prompt, attempt, previous) => {
+      run: async function triageRound(prompt, attempt, previous, askedAgain = false): Promise<TriageRound> {
         worker = await spawn({
           cwd: worktreePath,
           permissionMode: "bypassPermissions",
@@ -34314,9 +34329,16 @@ async function triageCommandLocked(
         const changedFiles = worktreeChangedFiles(worktreePath);
         const verdict = parseTriageVerdict(workerTranscript(worker));
         // W1-T13390: a cited id the public plan lacks is looked up in the ops catalog, where new tasks are filed.
-        const citation = verdict?.kind === "already_decided"
-          ? unresolvedCitationReferents(verdict.citation, await catalogCitationEvidence(entryRoot, verdict.citation, { stateDir: instanceStateDir() }))
-          : undefined;
+        const evidence = verdict?.kind === "already_decided"
+          ? await catalogCitationEvidence(entryRoot, verdict.citation, { stateDir: instanceStateDir() }) : undefined;
+        const citation = verdict?.kind === "already_decided" && evidence ? unresolvedCitationReferents(verdict.citation, evidence) : undefined;
+        // W1-T20001: asked once more in this run; a second such answer stands, and the SRE lane files the alarm again if it still fires.
+        const refusal = verdict?.kind === "already_decided" && evidence && !askedAgain && changedFiles.length === 0
+          ? await citedAlarmRefusal(entry, verdict.citation, evidence, (args) => hostWorktreeGitAsync(entryRoot, args, { maxBuffer: 1 << 26 })) : undefined;
+        if (refusal !== undefined) {
+          log("triage.alarm_closure_refused", { feedback_id: feedbackId, attempt, reason: refusal });
+          return triageRound(prompt + alarmRetryNote(refusal), attempt, previous, true);
+        }
         const decision = decideTriage({ verdict, changedFiles, citation, unapplied });
         // A verdictless repair may retain only the proposal whose complete file scope it preserves.
         const result = decision.action === "error" && decision.cause === "unparseable_verdict" &&
@@ -41191,22 +41213,14 @@ export function bundleCommand(rest: string[]): number {
   return 2;
 }
 
-/** `rmd bundle import <file> --pin <hash>` (W1-T2702, design (ii)): the receiving side of {@link
- * bundleExportCommand}. Two phases, in order:
- *
- * 1. THE LEARNINGS HALF (W1-T2580/W1-T425, unchanged): delegates to {@link learningsImportCommand}
- *    verbatim — same pin check ({@link verifyBundlePin}), same write to the RMD-GLOBAL artifact
- *    path. A phase-1 failure (bad pin, unreadable file, missing `--pin`) stops here; phase 2 never
- *    runs against a bundle that failed its OWN entries check.
- * 2. THE POLICY-PROPOSALS HALF (W1-T2702, new): an INDEPENDENT tamper check over `policy_proposals`
- *    ({@link verifyBundlePolicyProposalsPin} — `verifyBundlePin` above only ever covers `entries`,
- *    never this section, by design; see bundle.ts's `computePolicyProposalsHash` doc for why it is
- *    a separate pin rather than folded into the one hash), then {@link stageBundleProposals}
- *    (inbox.ts) — the ONLY write this phase performs. `plan/policy.yaml` is NEVER written by this
- *    command; only `rmd approve` merging a plan PR moves a value into it.
- *
- * `opts.registryPath` is injectable (tests) the same way every other registry-writing command in
- * this file takes one; defaults to the real `<config.root>/state/inbox-proposals.json`. */
+/** `rmd bundle import <file> --pin <hash>` receives {@link bundleExportCommand} (W1-T2702, design (ii)).
+ * First delegate to {@link learningsImportCommand} (W1-T2580/W1-T425): {@link verifyBundlePin}
+ * checks entries and writes the RMD-GLOBAL artifact. Bad pin, unreadable file or missing `--pin`
+ * stops both phases. Then {@link verifyBundlePolicyProposalsPin} independently checks policy_proposals
+ * (see bundle.ts's `computePolicyProposalsHash`); the entries pin never covers that section.
+ * Phase two only calls {@link stageBundleProposals} (inbox.ts). Never write `plan/policy.yaml`:
+ * only `rmd approve` merging a plan PR changes it. Injectable `opts.registryPath` defaults to
+ * `<config.root>/state/inbox-proposals.json`. */
 export function bundleImportCommand(rest: string[], opts: { registryPath?: string } = {}): number {
   const file = rest[0];
   const badArg = unknownArgError("bundle import", rest.slice(1), ["--pin"], []);
@@ -43228,23 +43242,12 @@ function logUnhandledRejection(reason: unknown): void {
  *  boolean could only be exercised by installing a real `process.exit` listener on the runner. */
 const unhandledRejectionGuardedTargets = new WeakSet<object>();
 
-/** THE ONE `unhandledRejection` REGISTRATION IN THIS REPO. Before it, `git grep -c
- * unhandledRejection -- src bin` read 0: any promise rejection nobody awaited killed the process
- * with Node's default handling — no ledger row, no named exit code, and for a long-running service
- * under launchd's 60 s restart throttle, an outage per occurrence.
- *
- * It is a BACKSTOP, not a recovery: the handler ledgers, prints, and halts with
- * {@link CLI_EXIT_UNHANDLED_REJECTION}. Continuing past a rejection whose origin is unknown would
- * leave the process in a state no caller has reasoned about, which is worse than a supervised
- * restart. What changes is that the escape is now VISIBLE — a named code and a `cli.unhandled_rejection`
- * row — rather than a stack on a stderr nobody reads.
- *
- * Under `node --test` this is harmless: the runner runs each test FILE in its own child, so the
- * halt is scoped to that file and the run still prints its `# tests`/`# pass`/`# fail` summary
- * (MEASURED — a run with an escaped rejection reported `# tests 6 / # fail 1` and exited 1, the
- * failure attributed to the leaking test exactly as without the guard).
- *
- * @returns whether this call installed the listener — `false` on every real call after the first. */
+/** The single `unhandledRejection` registration: ledger `cli.unhandled_rejection`, print and halt
+ * with {@link CLI_EXIT_UNHANDLED_REJECTION}. Never recover into an unknown process state.
+ * Previously Node killed unawaited rejections without a ledger row or named code; launchd's
+ * 60 s restart throttle made each one an outage. Under `node --test`, only the leaking file's
+ * child exits, preserving the runner's `# tests`/`# pass`/`# fail` summary (measured: 6 tests, 1 fail).
+ * @returns whether this call installed the listener; subsequent calls return `false`. */
 export function installUnhandledRejectionGuard(deps: UnhandledRejectionGuardDeps = {}): boolean {
   const target = deps.target ?? process;
   if (unhandledRejectionGuardedTargets.has(target)) return false;
@@ -43485,7 +43488,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     "daemon",
     async (rest) => {
       await loadHeavyVerb("daemon");
-      return await withDaemonGhTransportFloor(() => daemonCommand(rest));
+      return await daemonMain(rest, daemonCommandHost);
     },
   ],
   ["daemon-plist", async (rest) => await daemonPlistCommand(rest)],
@@ -44150,8 +44153,22 @@ function productionPapercutToolResolver(repoRoot: string, repositoryPaths?: Read
   });
 }
 
+async function ledgerRunPrBaseDistance(
+  worktreePath: string,
+  pr: { pr_url: string; branch: string; head_sha?: string },
+  log: RunTaskContext["log"],
+  say: RunTaskContext["say"],
+): Promise<void> {
+  await recordLocalPrBaseDistance(worktreePath, pr, (step, fields) => {
+    log(step, fields);
+    if (step === "pr.base_behind") say(`PR head trails local origin/main by ${fields.behind} commit(s)`);
+    else if (step === "pr.base_unmeasured") say(`PR base distance unavailable: ${fields.error}`);
+  });
+}
+
 function runTaskCommandHost(): RunTaskCommandHost {
   return {
+    ledgerRunPrBaseDistance,
     papercutTool: productionPapercutToolResolver,
     // W1-T15527: the pre-open self-check uses the review lane's reviewer spawn, as the fix round's does.
     get runImplementSelfCheck() { return isTestRunner() ? undefined : runFixSelfCheck; },

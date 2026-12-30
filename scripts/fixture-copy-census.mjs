@@ -245,19 +245,24 @@ export function fixtureCopySignaturesThatMayRise(before, after, known = new Map(
   return FIXTURE_COPY_SIGNATURES.filter((sig) => (names.has(sig) ? both[sig] : head[sig]) > base[sig]);
 }
 
-/** Scan `<root>/test` and return the seven signature counts. In a git checkout, require the
- *  complete tracked suite population; synthetic directory-only fixtures need no git index. */
+/** List eligible tracked and untracked suites that still exist in the working tree. */
+export function workingTreeSuitePopulation(root) {
+  return execFileSync("git", ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ":(glob)test/**/*.test.ts"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 })
+    .split("\0")
+    .filter((p) => p && !p.startsWith("test/fixtures/") && !p.endsWith(`/${FIXTURE_COPY_CENSUS_FILENAME}`) && existsSync(join(root, p)))
+    .map((p) => p.slice("test/".length))
+    .sort();
+}
+
+/** Scan `<root>/test` and return the seven signature counts. In a git checkout, verify the
+ *  disk walk against Git's view of the working-tree suite population. */
 export function countFixtureCopies(root) {
   const testDir = join(root, "test");
   const inspected = listFixtureCopyFiles(root);
   if (existsSync(join(root, ".git"))) {
-    const tracked = execFileSync("git", ["ls-files", "-z", "--", ":(glob)test/**/*.test.ts"], { cwd: root, encoding: "utf8", maxBuffer: 1 << 28 })
-      .split("\0")
-      .filter((p) => p && !p.startsWith("test/fixtures/") && !p.endsWith(`/${FIXTURE_COPY_CENSUS_FILENAME}`))
-      .map((p) => p.slice("test/".length))
-      .sort();
+    const population = workingTreeSuitePopulation(root);
     assert.ok(inspected.length > 0, "the fixture-copy census must inspect at least one test suite");
-    assert.deepEqual(inspected, tracked, "the fixture-copy census must inspect the complete tracked test suite population");
+    assert.deepEqual(inspected, population, "the fixture-copy census must inspect the complete test suite population");
   }
   return countFixtureCopiesInTexts(inspected.map((name) => [name, readFileSync(join(testDir, name), "utf8")]));
 }

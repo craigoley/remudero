@@ -51,8 +51,10 @@
 # Type and class tables agree a second cycle (40 runs, $20.472, 37 turns). No writer change is named (DR-18(i)).
 # R159: closure prints docs at 6 merged of 5 attempts (1.2) and plan-lint at 4 of 3: a rate above one, a numerator larger
 # than its own denominator, printed with no invariant refusing it. Closure counts 124 attempts against calibration's 40 runs.
+# R162: closure prints src 95 merged of 86 attempts (1.105), a union numerator over a window denominator again. Its attempts sum to
+# 89 against calibration's 40 runs.
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
-status: open
-falsifier: 'grep: total >= in src/lib/retro.ts'
+status: adopted
+falsifier: 'grep: keep-retro-closure-merge-counts-within-their-published-population in test/learning/keep-retro-closure-merge-counts-within-their-published-population.test.ts'
 source: 'R50 mint'

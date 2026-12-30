@@ -8,6 +8,7 @@ import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
   clearDailyCostCeilingOverride,
+  DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS,
   dailyCostCeilingOverridePath,
   loadPolicy,
   parseOrigin,
@@ -156,6 +157,7 @@ function goodRaw(): Record<string, unknown> {
     retro: {
       mergesThreshold: { value: 25, origin: "lifted:src/lib/retro.ts:2299 (DEFAULT_RETRO_MERGES_THRESHOLD)", min: 1, max: 100 },
       daysThreshold: { value: 7, origin: "lifted:src/lib/retro.ts:2304 (DEFAULT_RETRO_DAYS_THRESHOLD)", min: 1, max: 90 },
+      planHealthQuietAgeDays: { value: 30, origin: "lifted:src/lib/policy.ts:9 (DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS)", min: 1, max: 365 },
     },
     headroom: {
       curve: {
@@ -418,6 +420,20 @@ test("REJECTS a retro.daysThreshold out of its [1, 90] bound", () => {
   const raw = goodRaw();
   (raw.retro as Record<string, Record<string, unknown>>).daysThreshold.value = 0;
   throwsPolicyError(() => validatePolicy(raw), /retro\.daysThreshold\.value.*out of its declared bound/);
+});
+
+test("validates both bounds of the plan-health quiet age and defaults older policy tables", () => {
+  const raw = goodRaw();
+  const retro = raw.retro as Record<string, Record<string, unknown>>;
+  for (const value of [0, 366]) {
+    retro.planHealthQuietAgeDays.value = value;
+    throwsPolicyError(() => validatePolicy(raw), /retro\.planHealthQuietAgeDays\.value.*out of its declared bound/);
+  }
+  const shipped = loadPolicy(SHIPPED);
+  assert.equal(shipped.values.retro.planHealthQuietAgeDays, DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS);
+  assert.deepEqual(shipped.bounds["retro.planHealthQuietAgeDays"], { min: 1, max: 365 });
+  delete retro.planHealthQuietAgeDays;
+  assert.equal(validatePolicy(raw).values.retro.planHealthQuietAgeDays, DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS);
 });
 
 test("REJECTS a headroom.reservePct out of its [50, 100] bound", () => {

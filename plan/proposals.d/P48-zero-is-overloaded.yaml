@@ -11,6 +11,8 @@
 # R161: W1-T19883's fix round (#25381) says a ledger read retry returns an empty result when the second read is also
 # incomplete but every unread file has vanished, and leaves open whether it should throw instead: an empty answer that
 # does not say which empty it is.
+# R162: the goals heading ('Goals needing another remedy or measurement repair') prints with an empty body again (R153), one cycle
+# after it named three goals.
 id: P48
 title: 'A boundary read''s empty answer must say which empty it is; no naked zero enters a decision without a positive control'
 status: open

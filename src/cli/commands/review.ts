@@ -1,3 +1,4 @@
+import { routeReviewFindingNextActions } from "../../lib/review-finding-routes.js";
 import { logText } from "../../lib/log-text.js";
 import { createHash } from "node:crypto";
 import { parse as parseYaml } from "yaml";
@@ -33,14 +34,14 @@ import { reviewOwnRunIds } from "../../lib/branch-update.js";
 import { type ComposedRealGraph, type ReviewWorktreeDeps } from "../../lib/composition-root.js";
 import { opsPublicUnmetReason, readReviewEvidenceRecord, writeReviewEvidenceRecord } from "../../lib/review-evidence-record.js";
 import { SPECIALIST_TOOLS } from "../../lib/specialist-panel.js";
-import { REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, readReviewDecisionRecord, recordWithheldReason, recordedDecisionRefusal, recordedReviewerCodeRefusal, reviewDecisionRecord, shadowVerdictWithheld, writeReviewDecisionRecord, type ReviewDecisionRecord, type ReviewDecisionRequest, type ReviewerCodeReading, type ShadowReviewResult } from "../../lib/review-record.js";
+import { REVIEW_POST_RECORD_FLAG, REVIEW_RECORD_ONLY_FLAG, REVIEW_RECORDED_STEP, readReviewDecisionRecord, recordWithheldReason, recordedDecisionRefusal, recordedReviewerCodeRefusal, reviewDecisionRecord, shadowVerdictWithheld, writeReviewDecisionRecord, type ReviewDecisionRecord, type ReviewDecisionRequest, type ReviewerCodeReading, type ReviewerSteering, type ShadowReviewResult } from "../../lib/review-record.js";
 import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_VERDICT_STEP, loadedReviewerCodeSha, reviewerHealthEvidence, reviewerHealthRowFields, reviewerShadowStep } from "../../lib/reviewer-health.js";
 import { decideGatePosture, type GatePostureRuntime } from "../../lib/gate-posture.js";
 import { CALIBRATION_HEAD_FLAG, calibrationPorts, isCalibrationCaseOf, readCalibrationAttemptRows, reviewerModelPin, scoreReviewersAgainstKnownAnswers,
   REVIEW_CALIBRATION_CASE_STEP, REVIEW_CALIBRATION_RESULT_STEP } from "../../lib/reviewer-calibration.js";
 import { recycleYieldSignal } from "../../lib/recycle-yield.js";
 import { REVIEW_SHADOW_HEAD_MOVED_STEP } from "../../lib/review-shadow-pairs.js";
-import { codexCandidatesForCapability, codexCapabilityBelow, readCodexCapacity } from "../../lib/worker-provider.js";
+import { codexCandidatesForCapability, codexCapabilityBelow, readCodexCapacity, WORKER_BASH_MAX_TIMEOUT_MS } from "../../lib/worker-provider.js";
 import { compareReviewerReplay, indexReviewerHistory, readReviewerReplayCases, readReviewerStartRows, REVIEWER_ECONOMY_ESCALATED, REVIEWER_ECONOMY_MODEL,
   reviewerStartTier, type EconomyReplayCase, type EconomyReplaySample, type ReviewerHistoryReader } from "../../lib/reviewer-start-tier.js";
 import { resolveProviderRoutingPolicy } from "../../lib/provider-routing-policy.js";
@@ -62,7 +63,7 @@ import { answeredFindings, earlierDigestToCompare, earlierFindingFields, earlier
   type EarlierFinding } from "../../lib/review-earlier-findings.js";
 import { REVIEW_VERDICT_SETTLED_STEP, sampleFails, samplesAgree, semanticSample, settledRequiresCompleteVerdicts as settledRequiresCompleteVerdictsOf,
   settleSemanticSamples } from "../../lib/review-verdict-settle.js";
-import { escalatedReviewerTailBound, REVIEWER_DURATION_TAIL, REVIEWER_TAIL_STOPPED_STEP, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldReviewRows } from "../../lib/reviewer-duration-tail.js";
+import { escalatedReviewerTailBound, REVIEWER_DURATION_TAIL, REVIEWER_TAIL_STOPPED_STEP, reviewerCommandLimitMs, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldReviewRows } from "../../lib/reviewer-duration-tail.js";
 import { classifyReviewOutcome, DOWNGRADE_UNCLASSIFIED, recordedReviewVerdictLines, reviewReplayLedgerFields, unclassifiedDowngrades, type ReviewReplayInput, type ReviewOutcomeDecision } from "../../lib/review-outcome-class.js";
 import { type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
@@ -88,7 +89,7 @@ import { readSyntheticRecord } from "../../lib/synthetic-tasks.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { targetProfileFor } from "../../lib/target-profiles.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
-import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, type PostReviewPendingResult, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, admittedProofTests, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, failedRecordCleanupRefusal, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type ReviewAdmission, type PostReviewStatusGuardedOpts, recordNotesOnlyDiff } from "../../lib/review.js";
+import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, reviewLanePr, settleReviewOutboxEntry, type PostReviewPendingResult, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, admittedProofTests, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, failedRecordCleanupRefusal, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type ReviewAdmission, type PostReviewStatusGuardedOpts, recordNotesOnlyDiff } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
 import { coAuthorsOrUnread, CROSS_LAB_REVIEWER_STEP, crossLabReviewerPreference, headProviderClaimsOf, readPrCoAuthors } from "../../lib/review-cross-lab.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
@@ -110,7 +111,7 @@ import { taskTargetsRepo } from "../../lib/drain.js";
 import { asyncGit, checkHarnessReviewerCodeFreshnessAsync, harnessCheckoutRoot, type ReviewerCodeFreshness, type ReviewerCodeFreshnessOptions } from "../../lib/self-sync.js";
 import { acquireInflightLock, readInflightLock, sweepStaleInflightLocks } from "../../lib/inflight-lock.js";
 import { defaultIsPidAlive } from "../../lib/drain-lock.js";
-import { isHolderStale } from "../../lib/fs-race-safe.js";
+import { isHolderStale, writeAtomic } from "../../lib/fs-race-safe.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
 import { fetchPrDiff, localPrDiffAsync, PR_DIFF_READ_TIMEOUT_MS, prDiffSourceAsync, type PrDiffSource } from "../../lib/pr-diff.js";
@@ -962,6 +963,8 @@ export async function assertReviewerSnapshotIntegrity(host: Pick<ReviewCommandHo
 /** Whether the arm gate's ledger has this run's post, needed a re-append, or was unreadable. */
 export type ReviewPostedRecheck = "present" | "reappended" | "unreadable" | "append_failed";
 
+type ReviewLog = (step: string, extra?: Record<string, unknown>) => unknown;
+
 /** W1-T15940: what {@link tailSafeAppend} made of one multi-row append. */
 export type TailSafeAppendResult = { ok: true } | { ok: false; error: string; restored: boolean };
 
@@ -1009,7 +1012,7 @@ export function reappendLostReviewPosted(
     decisionDigest: string;
     prUrl: string;
     row: Record<string, unknown>;
-    log: (step: string, extra?: Record<string, unknown>) => void;
+    log: ReviewLog;
     say: (msg: string) => void;
   },
   readLines: (path: string) => ReadonlyArray<Record<string, unknown>> = readLedgerLines,
@@ -1031,15 +1034,16 @@ export function reappendLostReviewPosted(
       l.review_decision_digest === ctx.decisionDigest,
   );
   if (present) return "present";
-  // W1-T15940: both rows land or neither does; a failed write is its own outcome, never a re-append.
+  // Roll back both rows on a throw or an explicit short-write signal from the ledger writer.
   const appended = appendTailSafe(ctx.ledgerPath, () => {
-    ctx.log("review.posted", ctx.row);
-    ctx.log("review.posted_reappended", {
+    if (ctx.log("review.posted", ctx.row) === false) throw new Error("short write of review.posted");
+    const marker = ctx.log("review.posted_reappended", {
       head_sha: ctx.headSha,
       pr_url: ctx.prUrl,
       review_decision_digest: ctx.decisionDigest,
       reason: "this run's review.posted row was not in the ledger the arm gate reads",
     });
+    if (marker === false) throw new Error("short write of review.posted_reappended");
   });
   if (!appended.ok) {
     ctx.say(`remudero-review: re-appending review.posted for ${ctx.headSha.slice(0, 7)} failed (${appended.error}); ` +
@@ -2237,7 +2241,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   settingsFile: string;
   config: Config;
   budgetUsd?: number;
-  log: (step: string, extra?: Record<string, unknown>) => void;
+  log: ReviewLog;
   say: (msg: string) => void;
   account: (r: WorkerResult) => WorkerResult;
   /** false ⇒ deterministic floor only, no LLM spawn (used by the live proofs). */
@@ -2960,6 +2964,7 @@ export async function runReview(host: ReviewCommandHost, args: {
         const reviewerSpawnWorker = async (spawnArgs: SpawnWorkerArgs, tailDoublings: number): Promise<WorkerResult> => {
           const stop = new AbortController();
           let timer: ReturnType<typeof setTimeout> | undefined;
+          let commandLimitMs: number | undefined;
           // W1-T14872: a reviewer whose checkout disappears is stopped at once, and the run stands down below.
           const stopCheckoutWatch = watchReviewerCheckout(snapshot.cwd, () => {
             checkoutVanished = true;
@@ -2969,6 +2974,7 @@ export async function runReview(host: ReviewCommandHost, args: {
             const result = args.account(await reviewerSpawnWithReceipt({
               ...spawnArgs,
               signal: stop.signal,
+              shellCommandLimitMs: () => commandLimitMs, // W1-T19981: read at launch, once the model below is known
               onSelectionAssignment: (assignment) => {
                 if (stop.signal.aborted) return;
                 reviewerAssignment = assignment;
@@ -2981,6 +2987,8 @@ export async function runReview(host: ReviewCommandHost, args: {
                 const boundMs = model === undefined ? undefined
                   : escalatedReviewerTailBound(
                     reviewerDurationTail(reviewerHistory, model, reviewerTailRecordOnlyNames), tailDoublings, reviewerClockBoundMs);
+                commandLimitMs = model === undefined ? undefined
+                  : reviewerCommandLimitMs(reviewerHistory, model, boundMs, WORKER_BASH_MAX_TIMEOUT_MS, reviewerTailRecordOnlyNames);
                 if (boundMs === undefined) return;
                 const startedAt = systemClock.now();
                 timer = setTimeout(() => {
@@ -3869,6 +3877,24 @@ export async function runReview(host: ReviewCommandHost, args: {
   // classify re-raised keys on settled heads (REVIEW_RUN_SETTLED_STEPS). Use the final decision digest.
   recordReviewFindings(findingCapture, { taskId: task.id, prUrl, headSha, decisionDigest,
     provenance: { ...evaluatorProvenance, servedModelReason: reviewerServedModelReason }, log });
+  const laneCreatedAt = reviewLanePr.getStore();
+  const routeHistorySince = prCreatedAt ?? (laneCreatedAt?.prUrl === prUrl ? laneCreatedAt.createdAt : undefined);
+  if (findingCapture.findings.length > 0) try {
+    for (const route of routeReviewFindingNextActions(findingCapture, verdict,
+      { taskId: task.id, prUrl, headSha, decisionDigest }, await readLedgerUnionRecords(dirname(args.ledgerPath), { step: ["review.finding_routed"],
+        ...(routeHistorySince === undefined ? {} : { since: routeHistorySince }), where: row => row.pr_url === prUrl,
+        onUnreadArchive: () => { throw new Error("finding route history unreadable"); },
+        onUnreadLive: () => { throw new Error("finding route history unreadable"); },
+        onUnreadDirectory: () => { throw new Error("finding route history unreadable"); } }))) {
+      try {
+        log("review.finding_routed", route);
+      } catch (error) {
+        console.warn("review.finding_routed receipt unavailable:", error);
+      }
+    }
+  } catch (error) {
+    console.warn("review.finding_routed receipt unavailable:", error);
+  }
   log("review.posted", reviewPostedRow);
   if (inputDigest !== undefined) settleReviewOutboxEntry(args.ledgerPath, prUrl, inputDigest);
   await writeReviewEvidenceRecord(reviewPostedRow, task.catalog).catch(error => {
@@ -4473,6 +4499,7 @@ export function pinnedPrDiffSource(input: { owner: string; repo: string; baseSha
 export async function writeRecordOnlyReview(args: {
   path: string;
   result: ShadowReviewResult;
+  reviewerSteering?: ReviewerSteering;
   prUrl: string;
   owner: string;
   repo: string;
@@ -4527,11 +4554,17 @@ export async function writeRecordOnlyReview(args: {
   // W1-T15438 C5: the record is bound to the request it answers, so a reader serving any other request refuses it.
   const record = reviewDecisionRecord({ result, prUrl: args.prUrl, request: { owner: args.owner, repo: args.repo,
     prNumber: args.prNumber, headSha: args.hashedHeadSha, inputDigest: args.inputDigest }, taskId: args.taskId, reviewerCode,
-  now: (args.clock ?? systemClock).date() });
+    reviewerSteering: args.reviewerSteering, now: (args.clock ?? systemClock).date() });
   const fields = { pr_url: args.prUrl, head_sha: record.head_sha, request_head_sha: record.request_head_sha,
     state: record.verdict.state, withheld: record.withheld, reviewer_code_status: reviewerCode.status,
     review_decision_digest: record.review_decision_digest, record_path: args.path };
+  let earlierRecord: Buffer | undefined;
   try {
+    try {
+      earlierRecord = readFileSync(args.path);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
     (args.write ?? writeReviewDecisionRecord)(args.path, record);
   } catch (error) {
     args.exit.as("record-unwritten");
@@ -4556,11 +4589,21 @@ export async function writeRecordOnlyReview(args: {
   try {
     args.log(REVIEW_RECORDED_STEP, { ...fields, written: true });
   } catch (logError) {
-    // A record without its row is evidence the posting host cannot vouch for: neither stays, and the command exits 1.
     args.exit.as("record-unwritten");
-    removeRecord(args.path, args.remove);
-    console.error(`rmd review: the record's ${REVIEW_RECORDED_STEP} row was refused ` +
-      `(${String((logError as Error)?.message ?? logError)}); the record at ${args.path} was removed`);
+    const refused = `rmd review: the record's ${REVIEW_RECORDED_STEP} row was refused ` +
+      `(${String((logError as Error)?.message ?? logError)}) for ${args.path}`;
+    if (earlierRecord === undefined) {
+      removeRecord(args.path, args.remove);
+    } else {
+      try {
+        writeAtomic(args.path, earlierRecord, { mode: 0o600, tmpTag: "record" });
+      } catch (restoreError) {
+        removeRecord(args.path, args.remove);
+        console.error(`rmd review: the earlier decision at ${args.path} was lost because it could not be restored ` +
+          `(${String((restoreError as Error)?.message ?? restoreError)})`);
+      }
+    }
+    console.error(refused);
     return 1;
   }
   if (record.withheld !== null) { args.exit.as("record-withheld"); return 2; }
@@ -4940,6 +4983,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     if (step === REVIEW_RECORDED_STEP && !whole) {
       throw new Error(`the ${REVIEW_RECORDED_STEP} row was written short to ${ledgerPath}; it may be torn`);
     }
+    return whole;
   };
   const adoptionComment = flagValue(rest, "--admission-adopt-comment");
   if (!shadow) {
@@ -5184,10 +5228,16 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     : crossLab.excludeProviders.length ? crossLab.excludeProviders : callerExcludeProviders;
   // W1-T16623 (operator 2026-12-11): only this preference's own exclusion may be honoured by Codex credits.
   const crossLabExclusion = (callerExcludeProviders?.length ?? 0) === 0 && crossLab.excludeProviders.length > 0;
-  // `reviewer_exclude_providers` is the exclusion the reviewer spawn receives: the caller's, else this preference's.
-  log(CROSS_LAB_REVIEWER_STEP, { pr_url: view.url, head_sha: view.headRefOid, author_labs: crossLab.authorLabs,
+  const reviewerSteering: ReviewerSteering = { author_labs: crossLab.authorLabs,
     sources: crossLab.sources, exclude_providers: crossLab.excludeProviders, reviewer_exclude_providers: excludeProviders ?? [],
-    reviewer_credits_lane: crossLabExclusion, reason: crossLab.reason, ...("reason" in coAuthorRead ? { co_authors_unread: coAuthorRead.reason } : {}) });
+    reviewer_credits_lane: crossLabExclusion, reason: crossLab.reason };
+  const steeringEvidence = recordedDecision === undefined ? reviewerSteering
+    : recordedDecision.reviewer_steering == null ? { ...reviewerSteering, steered_by: "posting-host" }
+    : { ...recordedDecision.reviewer_steering, steered_by: "judge", judge_host: recordedDecision.recorded_host,
+        posting_host_view: { author_labs: reviewerSteering.author_labs, exclude_providers: reviewerSteering.exclude_providers,
+          reviewer_exclude_providers: reviewerSteering.reviewer_exclude_providers, reason: reviewerSteering.reason } };
+  log(CROSS_LAB_REVIEWER_STEP, { pr_url: view.url, head_sha: view.headRefOid, ...steeringEvidence,
+    ...("reason" in coAuthorRead ? { co_authors_unread: coAuthorRead.reason } : {}) });
 
   let spawnReviewer = false, reviewerMount: Mount | undefined;
   let settingsFile = "";
@@ -5624,7 +5674,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     // W1-T10269: a shadow review ends at its verdict: no restore, no status, no comment, no arm.
     exit.step = "publish";
     if (recordOnlyPath !== undefined) {
-      return await writeRecordOnlyReview({ path: recordOnlyPath, result: verdict, prUrl: view.url, owner, repo,
+      return await writeRecordOnlyReview({ path: recordOnlyPath, result: verdict, reviewerSteering, prUrl: view.url, owner, repo,
         prNumber: view.number, taskId: reviewKey, inputDigest, hashedHeadSha: view.headRefOid, freshness: publicationFreshness, log, exit,
         loadedCodeSha: () => loadedAtStart, rereadHeadSha: () => deps.rereadHeadSha !== undefined ? deps.rereadHeadSha(view.url) : host.readHeadShaRest(view.url) });
     }

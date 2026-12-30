@@ -41,6 +41,7 @@ import { countHandRepairs, handChangeOf, handRepairKey, handRepairResults, handR
 import type { LedgerRecord } from "./retro.js";
 import { loadPlanForLayout } from "./plan.js";
 import { resolveRepoLayout } from "./repo-layout.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { fixPromptCandidateLesson, fixRefusalLesson, fixTranscriptsFromLedger, reflectOnTranscripts, scoreFixRefusalLesson,
   splitHeldOut, type FixTranscript } from "./prompt-evolution.js";
 import {
@@ -131,6 +132,7 @@ export interface FixLaneSources extends FixLaneEvidence {
   commitFiles?: (oid: string) => Promise<ReadonlyArray<HandFile & { additions?: number; deletions?: number }>>;
   /** W1-T19795 seam: the files a pull request's change held at `head`. Absent, GitHub's comparison with main. */
   changeFiles?: (head: string, pr: number) => Promise<readonly string[]>;
+  repoRoot?: string;
   ownerSearch?: OwnerSearch;
   draftShard?: (action: FlowAction, taskId: string) => string;
   escalate?: (escalation: Escalation) => string | null;
@@ -747,7 +749,7 @@ export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Para
   const byClass = new Map<string, number>();
   const read = interventions.ok ? [...interventions.interventions].filter(i => Number.isFinite(Date.parse(i.at))).sort((a, b) => Date.parse(a.at) - Date.parse(b.at)) : [];
   const laneOf = laneRowsOf(records);
-  const everyAction = read.map(i => ({ i, at: Date.parse(i.at), ...interventionCauseOf(events, sweeps, i, laneOf) }));
+  const everyAction = read.filter(i => !mergeScannedForRepairs.has(i)).map(i => ({ i, at: Date.parse(i.at), ...interventionCauseOf(events, sweeps, i, laneOf) }));
   const pricedFrom = now - FIX_LANE_PRICED_MS;
   const classified = everyAction.filter(({ at }) => at >= pricedFrom);
   // The older ones count where a recent one would, at their charge's start, but only in the results of merged remedies.
@@ -765,12 +767,17 @@ export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Para
     else standalone.push({ i, key, repair });
     byClass.set(key, (byClass.get(key) ?? 0) + 1);
   }
-  const recorded = new Set(records.flatMap(r => { const row = interventionFromLedgerRow(r); return row ? [interventionKey(row)] : []; }));
-  const fresh = classified.map<OperatorInterventionRow>(({ i, key }) => ({
+  const recorded = new Map(records.flatMap(r => { const row = interventionFromLedgerRow(r); return row ? [[interventionKey(row), row] as const] : []; }));
+  const resolutionRows = read.filter(i => mergeScannedForRepairs.has(i) && i.change !== undefined && Date.parse(i.at) >= pricedFrom)
+    .map(i => ({ i, key: interventionCauseOf(events, sweeps, i, laneOf).key }));
+  const fresh = [...classified, ...resolutionRows].map<OperatorInterventionRow>(({ i, key }) => ({
     at: i.at, surface: "pr", action: i.kind, target: prInterventionTarget(i), actor: i.actor,
     cause_class: key, source: "github",
     ...(i.evidence !== undefined ? { evidence: i.evidence } : {}),
-  })).filter(row => !recorded.has(interventionKey(row)));
+  })).filter(row => {
+    const previous = recorded.get(interventionKey(row));
+    return previous === undefined || (row.action === "update-branch" && row.evidence?.files !== undefined && previous.evidence?.files === undefined);
+  });
   for (const e of events) {
     const end = Math.min(Math.max(e.at, endOfEvent(e, sweeps, terminal, outcomes, now)), now);
     const hours = (end - e.at) / HOUR + (weight.get(e) ?? 0) * OPERATOR_INTERVENTION_HOURS;
@@ -813,12 +820,17 @@ const prInterventionTarget = (i: Pick<OperatorIntervention, "pr" | "ref">) => (i
 interface CommitAuthor { name?: string; user?: { login?: string } | null }
 const isFleetCommit = (author: CommitAuthor | null | undefined) => isFleetActor(author?.user?.login) || isFleetActor(author?.name);
 
+// Keep the raw intervention shape while retaining the full commit identity for the collector.
+const mergeCommits = new WeakMap<OperatorIntervention, { oid: string; parents: number; prior?: string }>();
+// The wider scan contributes verified evidence and daily counts outside the pricing population.
+const mergeScannedForRepairs = new WeakSet<OperatorIntervention>();
+
 /** One PR's operator interventions from a GraphQL node: a non-fleet push to, or close of, a fleet-authored PR. */
 export function interventionsFromPullRequest(pr: number, node: unknown, sinceMs: number): OperatorIntervention[] {
   const n = node as {
     author?: { login?: string } | null; state?: string; mergedAt?: string | null; mergedBy?: { login?: string } | null;
     commits?: { nodes?: Array<{ commit?: {
-      oid?: string; committedDate?: string; message?: string; additions?: number; deletions?: number;
+      oid?: string; committedDate?: string; additions?: number; deletions?: number;
       parents?: { totalCount?: number; nodes?: Array<{ oid?: string } | null> }; author?: { name?: string; user?: { login?: string } | null } | null;
     } }> };
     timelineItems?: { nodes?: Array<{ createdAt?: string; actor?: { login?: string } | null }> };
@@ -838,8 +850,9 @@ export function interventionsFromPullRequest(pr: number, node: unknown, sinceMs:
     if (who === undefined) throw new Error(`fix-lane PR #${pr} commit ${String(commit.oid)} author unreadable`);
     if (isFleetCommit(commit.author)) continue;
     const ref = String(commit.oid).slice(0, 9);
-    // A hand update-branch (or conflict merge) is a non-fleet merge commit of main into the head.
-    const merge = (commit.parents?.totalCount ?? 0) >= 2 && HAND_MAIN_MERGE.test(commit.message ?? "");
+    // A merge commit takes in a branch, and its own diff is that branch's. Its message can't tell: MEASURED 2026-12-30, "chore:
+    // merge main into …" passed for a repair in 7 of the 10 commits that two filed remedies cited.
+    const merge = (commit.parents?.totalCount ?? 0) >= 2;
     // W1-T12836: a hand push carries what it changed; its file list is read once, off the loop (withHandCommitFiles).
     const prior = commit.parents?.nodes?.[0]?.oid;
     const evidence: InterventionEvidence = {
@@ -848,8 +861,10 @@ export function interventionsFromPullRequest(pr: number, node: unknown, sinceMs:
       ...(typeof commit.additions === "number" ? { insertions: commit.additions } : {}),
       ...(typeof commit.deletions === "number" ? { deletions: commit.deletions } : {}),
     };
-    out.push({ pr, at: commit.committedDate!, kind: merge ? "update-branch" : "push", actor: who, ref,
-      detail: merge ? `commit ${ref} merged main into a fleet PR head` : `commit ${ref} pushed to a fleet PR`, ...(merge ? {} : { evidence }) });
+    const intervention: OperatorIntervention = { pr, at: commit.committedDate!, kind: merge ? "update-branch" : "push", actor: who, ref,
+      detail: merge ? `commit ${ref} merged a branch into a fleet PR head` : `commit ${ref} pushed to a fleet PR`, ...(merge ? {} : { evidence }) };
+    if (merge) mergeCommits.set(intervention, { oid: evidence.commit!, parents: commit.parents!.totalCount!, prior });
+    out.push(intervention);
   }
   const mergedAt = Date.parse(n.mergedAt ?? "");
   if (n.state === "MERGED" && n.mergedBy?.login && !isFleetActor(n.mergedBy.login) && Number.isFinite(mergedAt) && mergedAt >= sinceMs) {
@@ -861,8 +876,6 @@ export function interventionsFromPullRequest(pr: number, node: unknown, sinceMs:
   }
   return out;
 }
-
-const HAND_MAIN_MERGE = /^Merge (?:remote-tracking )?branch '(?:origin\/)?main'/;
 
 const FIX_LANE_PATHS = /^src\/(lib\/(sweep|fix-outcome|fix-progress-judge)\.ts|run-task\.ts)$|^src\/lib\/review.*accept/;
 
@@ -927,8 +940,7 @@ export async function withHandCommitFiles(sources: Pick<FixLaneSources, "owner" 
     if (i.kind !== "push" || commit === undefined || i.evidence?.files !== undefined || known) { out.push(i); continue; }
     try {
       if (unanswered !== undefined) throw new Error(unanswered);
-      const { files, files_total } = fileEvidence(await filesOf(commit));
-      out.push({ ...i, evidence: { ...i.evidence, files, files_total } });
+      out.push({ ...i, evidence: { ...fileEvidence(await filesOf(commit)), ...i.evidence } });
     } catch (error) {
       // The push is still an intervention: its row is kept, and `files_unread` says why it names no files.
       out.push({ ...i, evidence: { ...i.evidence, files_unread: String((error as Error)?.message ?? error).slice(0, 200) } });
@@ -937,13 +949,50 @@ export async function withHandCommitFiles(sources: Pick<FixLaneSources, "owner" 
   return { ...read, interventions: out };
 }
 
+/** Compare the recorded merge with Git's replay of its two parents. */
+async function mergeResolutionFiles(root: string, oid: string, prior: string | undefined, parents: number) {
+  const fullOid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+  if (parents !== 2 || !fullOid.test(oid) || prior === undefined || !fullOid.test(prior)) {
+    throw new Error(`unsupported parent information for merge ${oid}`);
+  }
+  const git = (args: string[]) => hostWorktreeGitAsync(root, args, { timeout: 15_000, processGroup: true, maxBuffer: 4 * 1024 * 1024 });
+  try {
+    await git(["cat-file", "-e", `${oid}^{commit}`]);
+  } catch (error) {
+    // Squash merges can leave the original PR commit outside the local main history.
+    if ((error as { code?: unknown }).code !== 128) throw error;
+    await git(["fetch", "--no-tags", "--no-write-fetch-head", "origin", oid]);
+  }
+  const [header, ...fields] = (await git(["--no-replace-objects", "show", "--remerge-diff", "--format=%P", "--raw", "--numstat",
+    "--no-renames", "--no-ext-diff", "--no-textconv", "-z", oid, "--"])).split("\0");
+  const actualParents = header?.split(" ") ?? [];
+  if (actualParents.length !== 2 || actualParents[0] !== prior || !fullOid.test(actualParents[1]!)) {
+    throw new Error(`unexpected parents for merge ${oid}`);
+  }
+  const statuses = new Map<string, string>();
+  const files: Array<HandFile & { additions: number; deletions: number }> = [];
+  for (let index = 0; index < fields.length - 1; index += 1) {
+    const field = fields[index]!.replace(/^\n+/, "");
+    const status = /^:[^\n]+ ([AMDT])$/.exec(field)?.[1];
+    if (status !== undefined && fields[index + 1]) {
+      statuses.set(fields[++index]!, status === "A" ? "added" : "modified");
+      continue;
+    }
+    const stat = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(field);
+    if (!stat || !statuses.has(stat[3]!)) throw new Error(`unreadable resolution stats for merge ${oid}`);
+    files.push({ path: stat[3]!, status: statuses.get(stat[3]!), additions: Number(stat[1]) || 0, deletions: Number(stat[2]) || 0 });
+  }
+  if (statuses.size !== files.length) throw new Error(`incomplete resolution stats for merge ${oid}`);
+  return files;
+}
+
 /**
  * W1-T19795: names what each hand push changed, against the files the pull request's change held before its first one, and
  * counts the merged pull requests of each day that needed one. A commit is asked for once: the book keeps the answer. A
  * push GitHub did not answer for stays unnamed, is asked again by the next pass, and until then the day counts stand.
  * `unanswered` says why this pass stopped asking.
  */
-export async function withHandChanges(sources: Pick<FixLaneSources, "owner" | "repo" | "commitFiles" | "changeFiles">, read: InterventionRead,
+export async function withHandChanges(sources: Pick<FixLaneSources, "owner" | "repo" | "commitFiles" | "changeFiles" | "repoRoot">, read: InterventionRead,
   book: HandRepairBook, records: readonly LedgerRecord[], sinceMs: number, now: number,
   log?: (step: string, extra?: Record<string, unknown>) => void, save: (book: HandRepairBook) => void = () => {}): Promise<{ read: InterventionRead; book: HandRepairBook; unanswered?: string }> {
   if (!read.ok) return { read, book };
@@ -967,30 +1016,46 @@ export async function withHandChanges(sources: Pick<FixLaneSources, "owner" | "r
     return comparedWith(base, head);
   });
   const commits = { ...book.commits }, named = new Map<OperatorIntervention, OperatorIntervention>();
-  const pushes = groupByPr(read.interventions.filter(i => i.kind === "push" && i.evidence?.commit !== undefined && i.evidence.prior_head !== undefined), i => i.pr);
+  const pushes = groupByPr(read.interventions.filter(i => mergeCommits.has(i) ||
+    (i.kind === "push" && i.evidence?.commit !== undefined && i.evidence.prior_head !== undefined)), i => i.pr);
   const unread: Array<{ pr: number; reason: string }> = [];
   let unansweredInARow = 0;
   for (const [pr, own] of pushes) {
     own.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
     try {
       let before: ReadonlySet<string> | undefined;
+      const firstPush = own.find(i => i.kind === "push");
       for (const i of own) {
-        const oid = i.evidence!.commit!;
+        const merge = mergeCommits.get(i);
+        const oid = merge?.oid ?? i.evidence!.commit!;
         if (commits[oid] === undefined && unansweredInARow >= 2) throw new Error(unread.at(-1)!.reason);
         if (commits[oid] === undefined) {
           try {
-            before ??= new Set(await askTwice(() => ownOf(own[0]!.evidence!.prior_head!, pr)));
-            const files = await askTwice(() => filesOf(oid));
-            commits[oid] = { at: i.at, change: handChangeOf(files, before) ?? null, files: fileEvidence(files).files! };
+            let files, ownFiles;
+            if (merge === undefined) {
+              before ??= new Set(await askTwice(() => ownOf(firstPush!.evidence!.prior_head!, pr)));
+              ownFiles = before;
+              files = await askTwice(() => filesOf(oid));
+            } else {
+              files = await askTwice(() => mergeResolutionFiles(sources.repoRoot ?? process.cwd(), oid, merge.prior, merge.parents));
+              ownFiles = new Set(files.length === 0 ? [] : await askTwice(() => ownOf(merge.prior!, pr)));
+            }
+            const evidence = fileEvidence(files);
+            commits[oid] = { at: i.at, change: handChangeOf(files, ownFiles) ?? null, ...evidence, files: evidence.files! };
           } catch (error) {
-            if (!(error instanceof HeadUnreadError && error.gone)) throw error;
+            if (merge !== undefined || !(error instanceof HeadUnreadError && error.gone)) throw error;
             commits[oid] = { at: i.at, change: null, files: [] };
           }
           unansweredInARow = 0;
           save({ ...book, commits }); // a pass cut off by a restart asks for the rest alone
         }
-        const { change, files } = commits[oid]!;
-        if (change !== null) named.set(i, { ...i, change, evidence: { ...i.evidence, files, files_total: i.evidence?.files_total ?? files.length } });
+        const { change, at: _at, ...changed } = commits[oid]!;
+        if (change !== null) {
+          const intervention = { ...i, change, evidence: { files_total: changed.files.length, ...changed, ...i.evidence,
+            ...(merge === undefined ? {} : { commit: oid, prior_head: merge.prior }) } };
+          if (mergeScannedForRepairs.has(i)) mergeScannedForRepairs.add(intervention);
+          named.set(i, intervention);
+        }
       }
     } catch (error) {
       unansweredInARow += 1;
@@ -1022,6 +1087,36 @@ function mayHoldHandPush(p: ListedPullRequest): boolean {
     nodes.some(({ commit }) => Date.parse(commit.committedDate) >= Date.parse(p.createdAt) && !isFleetCommit(commit.author)));
 }
 
+/** What GitHub said, without the command that failed: an `execFile` error quotes the whole query first, some 9 KB of it. */
+function saidByGh(error: unknown): string {
+  const message = String((error as Error)?.message ?? error);
+  return message.startsWith("Command failed:") ? message.trim().split("\n").slice(1).join(" ").trim() || message.split(" -f ")[0]! : message;
+}
+
+/**
+ * `read(size)`, and again with half the size while GitHub gives up on the question; the size that worked comes back for the
+ * next one. MEASURED 2026-12-30: the question about 25 pull requests failed on all 29 passes since 2026-12-28 12:00Z, and
+ * hand work was unknown for two days. A refusal that a smaller question can't change (a 4xx, a spent budget) is thrown at once.
+ */
+async function inSmallerParts<T>(size: number, read: (size: number) => Promise<T>): Promise<{ answer: T; size: number }> {
+  for (;;) {
+    try { return { answer: await read(size), size }; } catch (error) {
+      const said = saidByGh(error);
+      if (size <= 1 || /HTTP 4\d\d\b|rate limit/i.test(said)) throw new Error(said, { cause: error });
+      size = Math.floor(size / 2);
+    }
+  }
+}
+
+/** `items` read in batches of 25 at most, each as large as GitHub answers for. */
+async function inBatches<I>(items: readonly I[], read: (batch: readonly I[]) => Promise<void>): Promise<void> {
+  for (let offset = 0, size = 25; offset < items.length;) {
+    const { size: worked } = await inSmallerParts(Math.min(size, items.length - offset), n => read(items.slice(offset, offset + n)));
+    offset += worked;
+    size = Math.min(25, worked * 2); // one heavy pull request must not make every later question small
+  }
+}
+
 /**
  * Every pull request opened since `sinceMs`, newest first, without its files. MEASURED 2026-12-28: this read asked for
  * the newest 100 once a day while 200 to 375 were opened a day, so most hand work was never seen, and the report called
@@ -1029,15 +1124,20 @@ function mayHoldHandPush(p: ListedPullRequest): boolean {
  */
 async function pullRequestsSince(sources: Pick<FixLaneSources, "owner" | "repo">, sinceMs: number): Promise<ListedPullRequest[]> {
   const found: ListedPullRequest[] = [];
-  for (let after = "", page = 1; ; page += 1) {
+  const readPage = async (after: string, page: number, size: number) => {
     const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ` +
-      `pullRequests(first:100${after}, orderBy:{field:CREATED_AT,direction:DESC}) { pageInfo { hasNextPage endCursor } ` +
+      `pullRequests(first:${size}${after}, orderBy:{field:CREATED_AT,direction:DESC}) { pageInfo { hasNextPage endCursor } ` +
       "nodes { number headRefName author { login } createdAt state mergedAt mergeCommit { oid } " +
       `commits(last:${LISTED_COMMITS}) { totalCount nodes { commit { committedDate author { name user { login } } } } } } } } }`;
     const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as { errors?: unknown; data?: { repository?: { pullRequests?:
       { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: ListedPullRequest[] } } | null } | null };
     const list = body.data?.repository?.pullRequests;
     if (body.errors || !list || !list.nodes) throw new Error(`fix-lane pull request page ${page} is unreadable`);
+    return { pageInfo: list.pageInfo, nodes: list.nodes };
+  };
+  for (let after = "", page = 1, size = 100; ; page += 1) {
+    const { answer: list, size: worked } = await inSmallerParts(size, n => readPage(after, page, n));
+    size = worked;
     found.push(...list.nodes);
     const oldest = list.nodes.at(-1);
     if (!list.pageInfo.hasNextPage || !oldest || Date.parse(oldest.createdAt) < sinceMs) return found;
@@ -1048,8 +1148,7 @@ async function pullRequestsSince(sources: Pick<FixLaneSources, "owner" | "repo">
 /** The first 100 changed files of each of `prs`; one the answer leaves out throws, so a missing list is never an empty one. */
 async function changedFilesOf(sources: Pick<FixLaneSources, "owner" | "repo">, prs: readonly number[]): Promise<Map<number, NonNullable<ListedPullRequest["files"]>>> {
   const files = new Map<number, NonNullable<ListedPullRequest["files"]>>();
-  for (let offset = 0; offset < prs.length; offset += 25) {
-    const batch = prs.slice(offset, offset + 25);
+  await inBatches(prs, async batch => {
     const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ${batch.map(pr =>
       `p${pr}:pullRequest(number:${pr}) { files(first:100) { nodes { path additions deletions } } }`).join(" ")} } }`;
     const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as
@@ -1059,7 +1158,7 @@ async function changedFilesOf(sources: Pick<FixLaneSources, "owner" | "repo">, p
       if (body.errors || !nodes) throw new Error(`fix-lane PR #${pr}: its changed files are unreadable`);
       files.set(pr, nodes);
     }
-  }
+  });
   return files;
 }
 
@@ -1069,25 +1168,29 @@ export async function readOperatorInterventions(sources: Pick<FixLaneSources, "o
   records: readonly LedgerRecord[] = []): Promise<InterventionRead> {
   try {
     const found: OperatorIntervention[] = [];
-    const readEach = async (asked: readonly number[], wanted: (i: OperatorIntervention) => boolean) => {
-      for (let offset = 0; offset < asked.length; offset += 25) {
-        const batch = asked.slice(offset, offset + 25);
-        const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ${batch.map(pr =>
-          `p${pr}:pullRequest(number:${pr}) { author { login } state mergedAt mergedBy { login } commits(last:100) { nodes { commit { oid committedDate message additions deletions parents(first:1) { totalCount nodes { oid } } author { name user { login } } } } } timelineItems(itemTypes:[CLOSED_EVENT], last:5) { nodes { ... on ClosedEvent { createdAt actor { login } } } } }`).join(" ")} } }`;
-        const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as { errors?: unknown; data?: { repository?: Record<string, unknown> | null } | null };
-        const repository = body.data === undefined || body.data === null ? undefined : body.data.repository;
-        if (body.errors || repository === undefined || repository === null) throw new Error("fix-lane PR interventions unreadable: GraphQL errors or no repository");
-        for (const pr of batch) {
-          const node = repository[`p${pr}`];
-          if (node === undefined || node === null) throw new Error(`fix-lane PR #${pr} missing from the GraphQL answer`);
-          found.push(...interventionsFromPullRequest(pr, node, sinceMs).filter(wanted));
-        }
+    const readEach = (asked: readonly number[], wanted: (i: OperatorIntervention) => boolean) => inBatches(asked, async batch => {
+      const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ${batch.map(pr =>
+        `p${pr}:pullRequest(number:${pr}) { author { login } state mergedAt mergedBy { login } commits(last:100) { nodes { commit { oid committedDate parents(first:1) { totalCount nodes { oid } } author { name user { login } } } } } timelineItems(itemTypes:[CLOSED_EVENT], last:5) { nodes { ... on ClosedEvent { createdAt actor { login } } } } }`).join(" ")} } }`;
+      const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as { errors?: unknown; data?: { repository?: Record<string, unknown> | null } | null };
+      const repository = body.data === undefined || body.data === null ? undefined : body.data.repository;
+      if (body.errors || repository === undefined || repository === null) throw new Error("fix-lane PR interventions unreadable: GraphQL errors or no repository");
+      const read: OperatorIntervention[] = [];
+      for (const pr of batch) {
+        const node = repository[`p${pr}`];
+        if (node === undefined || node === null) throw new Error(`fix-lane PR #${pr} missing from the GraphQL answer`);
+        read.push(...interventionsFromPullRequest(pr, node, sinceMs).filter(wanted));
       }
-    };
+      found.push(...read);
+    });
     await readEach(prs, () => true);
     const listed = await pullRequestsSince(sources, sinceMs);
     const asked = new Set(prs);
-    await readEach(listed.filter(p => !asked.has(p.number) && mayHoldHandPush(p)).map(p => p.number), i => i.kind === "push");
+    await readEach(listed.filter(p => !asked.has(p.number) && mayHoldHandPush(p)).map(p => p.number), i => {
+      if (i.kind === "push") return true;
+      if (!mergeCommits.has(i)) return false;
+      mergeScannedForRepairs.add(i);
+      return true;
+    });
     const byHand: ListedPullRequest[] = [];
     for (const p of listed) {
       // An author GitHub no longer knows is not the fleet's bot, so that pull request counts as made by hand.
@@ -1104,7 +1207,7 @@ export async function readOperatorInterventions(sources: Pick<FixLaneSources, "o
     const mergedFleet = listed.filter(p => isFleetActor(p.author?.login) && Date.parse(p.mergedAt ?? "") >= sinceMs).map(p => ({ pr: p.number, at: p.mergedAt! }));
     return { ok: true, interventions: found, ...(mergedFleet.length ? { mergedFleet } : {}) };
   } catch (error) {
-    return { ok: false, reason: String((error as Error)?.message ?? error) };
+    return { ok: false, reason: saidByGh(error) };
   }
 }
 
@@ -1316,7 +1419,7 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
       const evidence = await readFixLaneEvidence(sources, records, deps.log, deps.stateDir);
       const reads = await readsOf(now, records, evidence);
       const kept = readHandRepairBook(deps.stateDir);
-      const { read, book, unanswered } = await withHandChanges(sources, reads.read, kept, records, now - FIX_LANE_WINDOW_MS, now, deps.log, part => writeHandRepairBook(deps.stateDir, part));
+      const { read, book, unanswered } = await withHandChanges({ ...sources, repoRoot: deps.repoRoot }, reads.read, kept, records, now - FIX_LANE_WINDOW_MS, now, deps.log, part => writeHandRepairBook(deps.stateDir, part));
       if (book !== kept) writeHandRepairBook(deps.stateDir, book);
       return inventoryOf(now, records, plan, evidence, { ...reads, read: await withHandCommitFiles(sources, read, records, unanswered) }, readTranscripts, book);
     },

@@ -54,7 +54,7 @@ test("W1-T8926: every operator kind seen live has its own template", async () =>
     { id: "ruling:operator-owned", summary: "operator-owned", detail: /operator ruling/ },
     { ...proposal, detail: /build cost.*reviewer.*filed.*merge permission is unresolved/is },
     { id: "machine-judge:W1-T6170", summary: "A risk decision is requested", detail: /does not verify the reason/ },
-    { ...proposal, summary: "A task was filed by the ci-friction gardener and stays parked for you:\n  The gate consumed 12.19 PR-hours; see src/lib/policy.ts and W1-T5984.\n\nReview the risk", detail: /review step consumed 12\.19 fleet CI hours/ },
+    { ...proposal, summary: "A task was filed by the ci-friction gardener and stays parked for you:\n  The gate consumed 12.19 PR-hours; see src/lib/policy.ts and W1-T5984.\n\nReview the risk", detail: /check that must pass consumed 12\.19 fleet CI hours/ },
     { id: "board-review:stale:#7244", summary: "board-review: #7244 has sat open 27.5h, past the 24h depth threshold", detail: /27\.5 hours/ },
     { id: "board-review:escalation:#7245", summary: 'board-review: #7245 — unhandled escalation: "The merge permission needs a decision"', detail: /merge permission needs a decision/ },
     { id: "board-review:escalation:#7246", summary: "board-review: #7246 carries an unhandled escalation whose ask could not be read", detail: /question could not be read/ },
@@ -123,7 +123,7 @@ test("W1-T8926: the writer is told who reads it and what the costs measure", asy
   assert.match(context, /never.*people.*time/i);
   assert.match(context, /merge.*arm.*review.*workflow.*deployment.*source/i);
   assert.match(context, /headline.*situation.*option/i);
-  for (const [term, plain] of [["lane", "work queue"], ["gate", "review step"], ["sweep", "review pass"], ["shard", "task record"], ["rung", "stage"], ["ratchet", "cost check"]]) {
+  for (const [term, plain] of [["lane", "place for a run"], ["gate", "check that must pass"], ["sweep", "pass in which the daemon visits every open pull request and acts on each one"], ["shard", "task record"], ["rung", "stage"], ["ratchet", "limit that may only move in one direction"]]) {
     assert.ok(context.includes(`${term} = ${plain}`), term);
   }
   assert.ok(context.endsWith(`Item: ${proposal.summary}`));

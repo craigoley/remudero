@@ -2,7 +2,7 @@
 // OBSERVED 2026-11-21 on the fleet host: four concurrent warm sweep typechecks held 11.1 GiB RSS between them while
 // memory PSI full sat near 60%. Every memory reading here is injected, and every slot dir and ledger is a fixture.
 import assert from "node:assert/strict";
-import { spawn } from "node:child_process";
+import { spawn, type ChildProcess } from "node:child_process";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -112,10 +112,12 @@ test("W1-T14145 criterion 1: a warm npm run typecheck waits on memory headroom a
   });
   assert.equal(code, 0, lines.join("\n"));
   assert.ok(steps(lines).includes("test_slot.static_waiting"), "the headroom held one 1 GiB peak, not two: it waited");
+  assert.ok(steps(lines).includes("typecheck.warm"));
   assert.equal(during.length, 1);
   assert.equal(during[0]!.peerGone, true, "tsc started only after the peer left and the admission let it in");
-  assert.deepEqual(during[0]!.records.map((r) => [r.name.startsWith("static-"), r.label, r.memoryBytes]), [[true, NPM_TYPECHECK_SLOT_LABEL, GiB]],
-    "a headroom admission at the learned warm peak, never a slot");
+  assert.deepEqual(during[0]!.records.map((r) => [r.name.startsWith("static-"), r.label]), [[true, NPM_TYPECHECK_SLOT_LABEL]],
+    "a static headroom admission");
+  assert.ok((during[0]!.records[0]!.memoryBytes ?? 0) >= GiB, "the npm reservation covers the learned warm peak and may grow with launcher RSS");
   assert.equal(held(fx.slots).length, 0, "the admission was released");
 });
 
@@ -130,10 +132,10 @@ test("W1-T14145 criterion 1: a warm check is never behind a suite slot count, at
   assert.equal(runTypecheck(fx.root, [], { spawn: () => { look(); return { status: 0 }; }, testSlot, log: () => {} }), 0);
   const step = typecheckStep(fx.root, () => { look(); return { status: 0, stdout: "", stderr: "" }; }, testSlot);
   assert.equal(step.ok, true, step.detail);
-  assert.deepEqual(seen, [
-    [["suite", undefined], [NPM_TYPECHECK_SLOT_LABEL, GiB]],
-    [["suite", undefined], ["typecheck:preflight", GiB]],
-  ], "both ran beside the suite holding the only slot");
+  assert.deepEqual(seen[0]?.map(([label]) => label), ["suite", NPM_TYPECHECK_SLOT_LABEL]);
+  assert.ok((seen[0]?.[1]?.[1] ?? 0) >= GiB, "the npm reservation covers the learned warm peak");
+  assert.deepEqual(seen.slice(1), [[["suite", undefined], ["typecheck:preflight", GiB]]],
+    "preflight ran beside the suite holding the only slot");
 });
 
 test("W1-T14145 criterion 1: the author preflight's warm typecheck waits on headroom at the learned warm peak", (t) => {
@@ -152,24 +154,39 @@ test("W1-T14145 criterion 1: the author preflight's warm typecheck waits on head
   assert.deepEqual(during[0]?.records.map((r) => [r.label, r.memoryBytes]), [["typecheck:preflight", GiB]]);
 });
 
-test("W1-T14145 criterion 1: four warm merge-probe checks under a headroom that holds one run one at a time", async (t) => {
+test("W1-T14145 criterion 1: four warm merge-probe checks under a headroom that holds one run one at a time (W1-T19976 criterion 1: warm-typecheck timing checks tolerate instrumented coverage scheduling delays)", { timeout: 120_000 }, async (t) => {
   const fx = warmProbeLane(t, warmRows(60, GiB));
   const slots = slotDir(t, fx.repo);
   let inFlight = 0, most = 0;
   const records: Array<ReturnType<typeof held>> = [];
-  const testSlot = { dir: slots, memoryHeadroom: () => 1.5 * GiB, pollMs: 10, waitBoundMs: 120_000, log: () => {} };
+  let firstChild: ChildProcess | undefined;
+  let waiters = 0;
+  t.after(() => firstChild?.kill());
+  // Keep the first check running until all peers report contention, even if coverage delays their setup.
+  const testSlot = {
+    dir: slots, memoryHeadroom: () => 1.5 * GiB, pollMs: 10, waitBoundMs: 120_000,
+    log: (line: string) => {
+      if (steps([line]).includes("test_slot.static_waiting") && ++waiters === 3) firstChild?.stdin?.end();
+    },
+  };
   const results = await Promise.all(Array.from({ length: 4 }, () => mergedHeadTypechecks(fx.lane, {
     mainRef: "main", testSlot,
     spawn: (_file, _args, options) => {
       inFlight += 1;
       most = Math.max(most, inFlight);
       records.push(held(slots));
-      const child = spawn(process.execPath, ["-e", "setTimeout(() => {}, 60)"], options);
+      const child = spawn(process.execPath, ["-e", "process.stdin.resume()"], {
+        ...options, stdio: ["pipe", "pipe", "pipe"],
+        env: { ...options?.env, NODE_V8_COVERAGE: "" },
+      });
+      if (firstChild === undefined) firstChild = child;
+      else child.stdin.end();
       child.on("close", () => { inFlight -= 1; });
       return child;
     },
   })));
   assert.deepEqual(results.map((r) => r.outcome), ["passes", "passes", "passes", "passes"], JSON.stringify(results));
+  assert.equal(waiters, 3, "W1-T19976 criterion 2: coverage-load tolerance marker — each peer waited for the first check");
   assert.equal(most, 1, "no two warm checks ran at once under a headroom that holds one");
   for (const own of records) {
     const admitted = own.filter((r) => r.label === "typecheck:merge-probe" && r.name.startsWith("static-"));

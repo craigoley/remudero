@@ -9,13 +9,13 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
-import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { sandboxPlaceholderPaths } from "#src/lib/porcelain-status.js";
-import { QuietRoundEndedError, type QuietWatchdogOptions } from "../src/lib/quiet-worker-watchdog.js";
+import { QuietRoundEndedError, type QuietWatchdogOptions } from "#src/lib/quiet-worker-watchdog.js";
 import { commitCodexWriterEdits, spawnCodexWorker } from "#src/lib/worker-provider.js";
 import { worktreeAdd } from "#src/lib/worker.js";
-import * as runTask from "../src/run-task.js";
-import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "./helpers/git-repo.js";
+import * as runTask from "#src/run-task.js";
+import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
 
 
 const TASK = "W1-T8008";
@@ -105,8 +105,99 @@ function quietEndRound(cwd: string) {
   const handle = { observer: () => {}, tick: async () => {}, start: () => () => {} };
   const spawn = runTask.watchDispatchSpawn((async () => { throw new Error("The operation was aborted"); }) as never, watch,
     { runWatchdog: ((options: QuietWatchdogOptions) => { captured.push(options); return handle; }) as never });
-  return { spawn, endRound: (trigger?: "recycle") => captured[0].endRound!("stalled", trigger) };
+  return { spawn, endRound: (trigger?: "recycle" | "restart") => captured[0].endRound!("stalled", trigger) };
 }
+
+test("W1-T19841: a restart checkpoint leaves out the task's own scratch files and keeps other undeclared work", async () => {
+  for (const quiet of [false, true]) {
+    const { origin, work, branch } = rig();
+    write(work.dir, `.${TASK}`, "scratch at the root\n");
+    write(work.dir, `.${TASK.toLowerCase()}-build/out.log`, "scratch in a folder\n");
+    write(work.dir, "src/declared.ts", "export const a = 1;\n");
+    write(work.dir, "docs/undeclared.md", "keep this too\n");
+    if (quiet) {
+      const ended = await withLiveWritesAllowed(() => quietEndRound(work.dir).endRound("restart"));
+      assert.equal(ended.ended, true, ended.reason);
+    } else {
+      const result = await withLiveWritesAllowed(() => runTask.commitAndPushRestartCheckpoint(
+        work.dir, { files: ["src/declared.ts"] }, TASK, "worker"));
+      assert.deepEqual(result.undeclared, ["docs/undeclared.md"]);
+    }
+    assert.deepEqual(files(origin, branch), ["docs/undeclared.md", "src/declared.ts"]);
+    assert.equal(work.git("status", "--porcelain", "--untracked-files=all").split("\n").length, 2);
+  }
+});
+
+test("W1-T19841: another task's entry, a tracked, a declared or a nested file is still saved", async () => {
+  const { origin, work, branch } = rig();
+  const tracked = `.${TASK}-tracked`;
+  write(work.dir, tracked, "before\n");
+  write(work.dir, `.${TASK}-mixed/tracked`, "before\n");
+  work.git("add", tracked, `.${TASK}-mixed/tracked`);
+  work.git("commit", "--quiet", "-m", "seed tracked scratch-shaped entries");
+  const kept = [tracked, `.${TASK}-mixed/tracked`, `.${TASK}-declared`, `.${TASK}-folder/child`,
+    `.${TASK}-partial/declared`, ".W1-T369/out", ".W1-T80089/out", ".W1-T8008a/out", `nested/.${TASK}/out`];
+  for (const path of kept) write(work.dir, path, "keep\n");
+  write(work.dir, `.${TASK}-mixed/untracked`, "omit\n");
+  write(work.dir, `.${TASK}-partial/other`, "omit\n");
+  const result = await withLiveWritesAllowed(() => runTask.commitAndPushRestartCheckpoint(work.dir,
+    { files: [`.${TASK}-declared`, `.${TASK}-folder/`, `.${TASK}-partial/declared`] }, TASK, "worker"));
+  assert.deepEqual(files(origin, branch), kept.sort());
+  assert.equal(origin.git("show", `${branch}:${tracked}`), "keep");
+  assert.deepEqual(result.omittedScratch, { entries: [`.${TASK}-mixed`, `.${TASK}-partial`], files: 2, bytes: 10 });
+
+  // A normal worker commit does not apply the restart-only exclusion, even when given the id.
+  const ordinary = runTask.commitWorkerEdits(work.dir, ["src/declared.ts"], "feat: ordinary worker edit", {}, [], { taskId: TASK });
+  assert.equal(ordinary.committed, false);
+  assert.deepEqual(ordinary.undeclared, [`.${TASK}-mixed/untracked`, `.${TASK}-partial/other`]);
+  assert.equal(ordinary.omittedScratch, undefined);
+  // A legacy caller with no task id still saves every undeclared change.
+  const legacy = runTask.commitWorkerEdits(work.dir, [], "chore(checkpoint): legacy caller", {}, [], { checkpoint: true });
+  assert.equal(legacy.committed, true);
+  assert.equal(legacy.omittedScratch, undefined);
+  assert.ok(files(work, "HEAD").includes(`.${TASK}-mixed/untracked`));
+});
+
+test("W1-T19841: the handoff names the scratch entries left out and their total size", async () => {
+  for (const onlyScratch of [false, true]) {
+    for (const trigger of ["boundary", "quiet", "recycle", "restart"] as const) {
+      const { origin, work, branch } = rig();
+      const before = work.git("rev-parse", "HEAD");
+      write(work.dir, `.${TASK}-out/a`, "abc");
+      write(work.dir, `.${TASK}-out/b`, "é");
+      write(work.dir, `.${TASK}.log`, "1234");
+      if (!onlyScratch) write(work.dir, "docs/kept.md", "undeclared\n");
+      const expected = { entries: [`.${TASK}-out`, `.${TASK}.log`], files: 3, bytes: 9 };
+      let rows: ReturnType<typeof runTask.freshnessYieldRows> = [];
+      if (trigger === "boundary") {
+        const result = await withLiveWritesAllowed(() => runTask.commitAndPushRestartCheckpoint(work.dir, { files: [] }, TASK, "worker"));
+        assert.deepEqual(result.omittedScratch, expected);
+        rows = runTask.freshnessYieldRows({ waitingOn: "worker", branch, headSha: work.git("rev-parse", "HEAD"), ...result,
+          freshness: { oldSha: before, newSha: "new-main" } });
+      } else {
+        const watchdog = quietEndRound(work.dir);
+        const ended = await withLiveWritesAllowed(() => watchdog.endRound(trigger === "quiet" ? undefined : trigger));
+        assert.equal(ended.ended, true, ended.reason);
+        await assert.rejects(watchdog.spawn({} as never), (error) => {
+          assert.ok(error instanceof QuietRoundEndedError);
+          assert.deepEqual(error.detail.omittedScratch, expected);
+          rows = runTask.roundEndedHandoffRows(error.detail, branch);
+          return true;
+        });
+      }
+      assert.equal(rows.length, trigger === "quiet" ? 1 : 2);
+      for (const row of rows) {
+        assert.deepEqual(row.fields.omitted_scratch_entries, expected.entries);
+        assert.equal(row.fields.omitted_scratch_files, expected.files);
+        assert.equal(row.fields.omitted_scratch_bytes, expected.bytes);
+        assert.deepEqual(row.fields.undeclared_paths, onlyScratch ? undefined : ["docs/kept.md"]);
+      }
+      assert.deepEqual(files(origin, branch), onlyScratch ? [] : ["docs/kept.md"]);
+      assert.equal(origin.git("rev-parse", branch), work.git("rev-parse", "HEAD"));
+      if (onlyScratch) assert.equal(work.git("rev-parse", "HEAD"), before, "scratch alone creates no commit");
+    }
+  }
+});
 
 test("W1-T8008: a quiet-worker checkpoint keeps undeclared work", async () => {
   const { origin, work, branch } = rig();

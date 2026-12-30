@@ -29,6 +29,12 @@ export interface ShadowHours {
   newestMs: number;
 }
 
+export interface ShadowProjectEvidence {
+  samples: number;
+  sinceMs: number;
+  hourly: ShadowHours;
+}
+
 export interface ViewShadowState {
   /** Qualified states coexist with the untouched, older per-view counters in the same native store. */
   view?: string;
@@ -47,6 +53,8 @@ export interface ViewShadowState {
   streakKeys?: string[];
   /** W1-T18498: the different clock hours with a matching sample, for a view compared for a few minutes an hour; absent is zero. */
   hourly?: ShadowHours;
+  /** Matching evidence owned by registered projects. Older aggregate counts cannot qualify a project. */
+  projects?: Record<string, ShadowProjectEvidence>;
   /** Current membership only. Retired population records remain in their own qualification namespace. */
   population?: ShadowPopulationEvidence;
   /** Samples not compared because a side said it was not ready, and the latest one's reason. */

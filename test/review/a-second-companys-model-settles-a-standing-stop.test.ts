@@ -20,6 +20,7 @@ import { newRiskStopCheckLane, RISK_STOP_RETRY_MS } from "#src/lib/risk-stop-che
 import { modelCompany, secondOpinionCalls } from "#src/lib/risk-stop-second-opinion.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
+import { runDaemonSweep } from "#test/helpers/daemon-sweeps.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { standingRiskStopSettler } from "#test/helpers/run-task-test.js";
@@ -365,4 +366,60 @@ test("W1-T19952: a high-risk stop, and a pass with no second model, still go to 
   const told: unknown[] = [];
   await alone.pass(1, AT + 60_000, view(1), { settleStandingStop: undefined, dispatchFix: ((pr: unknown) => { told.push(pr); }) as unknown as SweepDeps["dispatchFix"] });
   assert.deepEqual([told.length, alone.armed], [1, []]);
+});
+
+/** One pass of an unsure stop on whose head another fix round runs, and ends while the pass reads the live head (#25560). */
+async function passBesideRound(t: TestContext, seed: Row[], replies: Reply[], ends: boolean) {
+  const h = harness(t, seed, replies);
+  const told: unknown[] = [];
+  const runId = `work-fix-dispatch-${TASK}-${ends}-${replies.length}-${seed.length}`;
+  sweep.registerChildWork({ runId, kind: "fix-dispatch", taskId: TASK, prNumber: 1, headSha: headOf(1), fixKey: `${TASK}@${headOf(1)}` });
+  t.after(() => { sweep.settleChildWork(runId); });
+  const extra: Partial<SweepDeps> = {
+    dispatchFix: ((pr: unknown) => { told.push(pr); }) as unknown as SweepDeps["dispatchFix"],
+    readLiveHeadSha: async () => { if (ends) sweep.settleChildWork(runId); return headOf(1); },
+  };
+  await h.pass(1, AT + 60_000, view(1), extra);
+  return { h, told, end: () => sweep.settleChildWork(runId), next: () => h.pass(1, AT + 120_000, view(1), extra) };
+}
+
+test("W1-T20006: an unsure stop gets no fix round when another round on its head ends during the pass", async (t) => {
+  const { h, told } = await passBesideRound(t, fresh(1, UNSURE), [WRONG], true);
+  assert.deepEqual([told.length, h.rows("parked_pr.remedy").length, h.armed], [0, 0, []]);
+});
+
+test("W1-T20006: the second model is asked on the pass after the other round ended", async (t) => {
+  const { h, told, end, next } = await passBesideRound(t, fresh(1, UNSURE), [WRONG], false);
+  assert.deepEqual([h.asked.length, told.length], [0, 0], "the model is not asked while the other round runs");
+  end();
+  await next();
+  assert.deepEqual([h.asked.length, labels(h).map(([label]) => label), told.length], [1, ["false_alarm"], 0]);
+});
+
+test("W1-T20006: a high-risk stop still gets its fix round when another round ends during the pass", async (t) => {
+  const { h, told } = await passBesideRound(t, fresh(1), [], true);
+  assert.deepEqual([told.length, h.asked.length, h.armed], [1, 0, []]);
+});
+
+/** One stopped head through a pass built by the daemon's own hook: what the second model was asked, and the fix rounds started. */
+async function daemonPass(t: TestContext, name: "full" | "light", seed: Row[]) {
+  const rows = [...seed];
+  const asked: Array<[number, boolean | undefined]> = [];
+  const fixed: number[] = [];
+  await runDaemonSweep(name, { root: ownedFixtureDir(t, `stop-${name}-`).dir, rows, prs: [view(1)], judge: async () => assert.fail("judged again"),
+    settleStop: (stop) => { asked.push([stop.prNumber, stop.beforeFix]); },
+    dispatchFix: ((pr: OpenPrView) => { fixed.push(pr.prNumber); }) as unknown as SweepDeps["dispatchFix"] });
+  return { asked, fixed, taken: rows.filter((row) => row.step === "parked_pr.remedy").length };
+}
+
+test("W1-T20022: the light pass asks the second model about an unsure stop before a fix round, as the full pass does", async (t) => {
+  for (const name of ["full", "light"] as const) {
+    assert.deepEqual(await daemonPass(t, name, fresh(1, UNSURE)), { asked: [[1, true]], fixed: [], taken: 0 }, name);
+  }
+});
+
+test("W1-T20022: a high-risk stop still gets its fix round first on the light pass and on the full pass", async (t) => {
+  for (const name of ["full", "light"] as const) {
+    assert.deepEqual(await daemonPass(t, name, fresh(1)), { asked: [], fixed: [1], taken: 1 }, name);
+  }
 });

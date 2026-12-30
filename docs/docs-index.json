@@ -260,6 +260,12 @@
       "grepHint": "Sticky reviewer history: pattern and memo-version audit"
     },
     {
+      "path": "docs/audits/review-claim-ending-rows.md",
+      "title": "Review claims that throw before an ending row",
+      "summary": "A successful GitHub pending post can outlive a rejected claim call: ownership reaches the review callers only after the claim's ledger appends finish.",
+      "grepHint": "Review claims that throw before an ending row"
+    },
+    {
       "path": "docs/audits/reviewer-calibration-surface.md",
       "title": "Reviewer known-answer calibration, divergence incidents and refusal",
       "summary": "Production paths from historical verdict outcomes to frozen reviewer cases, model divergence incidents and code-PR review eligibility.",
@@ -884,6 +890,12 @@
       "grepHint": "W1-T7898 follow-up: actual repairs for PRs 10578, 10628 and 10671"
     },
     {
+      "path": "docs/forensics/foreign-namespace-test-slot-owner-native-verification.md",
+      "title": "Foreign-namespace test-slot owner native verification",
+      "summary": "Recorded 2026-12-30 UTC against checkout",
+      "grepHint": "Foreign-namespace test-slot owner native verification"
+    },
+    {
       "path": "docs/forensics/foreign-task-quiet-admission.md",
       "title": "Foreign-task quiet-admission hold",
       "summary": "The live cause is indeterminate: the available source and public PR evidence do not identify",
@@ -1002,6 +1014,12 @@
       "title": "Name the terminal cause of each feedback.landing_review.failed row (read-only diagnosis)",
       "summary": "The available census accounts for 163 failed landing-review attempts. It identifies the immediate error for 14 and preserves only a return code for 149.",
       "grepHint": "Name the terminal cause of each feedback.landing_review.failed row (read-only diagnosis)"
+    },
+    {
+      "path": "docs/forensics/landing-review-stale-code-cause.md",
+      "title": "Name why the daemon kept reviewer code behind origin/main while finished landing reviews were withheld",
+      "summary": "Restart policy retained an older daemon before 18 of the 21 finished-review refusals in this window. The recorded reasons were six minimum-lifetime holds, elev…",
+      "grepHint": "Name why the daemon kept reviewer code behind origin/main while finished landing reviews were withheld"
     },
     {
       "path": "docs/forensics/launchd.md",

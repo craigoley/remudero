@@ -143,7 +143,7 @@ export type FixMode = "reviewer-unmet" | "body-coverage" | "ci-log" | "merge-con
  * criteria are empty; dropping it at dispatch produced empty reviewer-unmet prompts (63%).
  * Producers populate it only for empty unmetCriteria; it does not widen that criterion set.
  */
-export type FixReviewFinding = { criterionIndex: number; path: string; line: number; mechanism: string; remedy: string | null;
+export type FixReviewFinding = { findingId?: string; lineageKey?: string; prUrl?: string; headSha?: string; criterionIndex: number; path: string; line: number; mechanism: string; remedy: string | null;
   changedProducer?: { path: string; line: number } };
 
 export interface FixEvidence {
@@ -293,6 +293,7 @@ function renderFixReviewFinding(finding: FixReviewFinding): string {
   const { path, line, mechanism, remedy, changedProducer } = finding;
   return envelope(neutralizeFenceMarkers([
     `Verified review finding (advisory evidence): ${path}:${line}`,
+    `Identity: PR ${finding.prUrl ?? "unknown"}; head ${finding.headSha ?? "unknown"}; finding ${finding.findingId ?? "unknown"}; lineage ${finding.lineageKey ?? "unknown"}`,
     `Mechanism: ${mechanism}`,
     ...(changedProducer ? [`Changed producer: ${changedProducer.path}:${changedProducer.line}`] : []),
     `Remedy: ${remedy ?? "(none supplied)"}`,

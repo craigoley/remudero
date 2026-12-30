@@ -27,6 +27,15 @@ test("W1-T17161 no locked minimatch is in a vulnerable range", () => {
   }
 });
 
+test("no locked minimatch is in the range GHSA-p9q2-3w37-w9wr names", () => {
+  const elevens = minimatches.map(([path, entry]) => ({ path, version: versionParts(entry.version) }))
+    .filter(({ version }) => version[0] === 11);
+  assert.ok(elevens.length > 0, "positive control: the lock must include a minimatch 11");
+  for (const { path, version: [major, minor, patch] } of elevens) {
+    assert.ok(minor > 0 || patch >= 25, `${path}@${major}.${minor}.${patch} must be at least 11.0.25`);
+  }
+});
+
 test("W1-T17161 a minimatch below the vulnerable ranges keeps its version", () => {
   const unaffected = minimatches
     .filter(([, entry]) => versionParts(entry.version)[0] < 7)

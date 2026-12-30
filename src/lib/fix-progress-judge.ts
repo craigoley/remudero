@@ -19,6 +19,7 @@ export const FIX_BUDGET_JUDGE_SITES = [
 
 export interface FixProgressRound {
   id: string;
+  contractRevision?: string;
   dispatchedHead?: string;
   pushedHead?: string;
   fixOutcome?: string;
@@ -494,6 +495,7 @@ export function buildFixProgressInput(facts: {
     if (row.step === PR_TERMINAL_STEP && typeof row.state === "string") terminal.set(Number(row.pr_number), row.state);
   }
   let capacity: Record<string, unknown> | undefined;
+  let contractRevision: string | undefined;
   let roundsBeforeAmendment = 0;
   // A finding's lineage_key, and beside it the anchor identity (criterion, path, evidence digest) when its anchor was verified.
   const findingKeys = new Map<string, Map<string, string | undefined>>();
@@ -516,11 +518,13 @@ export function buildFixProgressInput(facts: {
     const head = stringValue(row.head_sha);
     const reviewDigest = stringValue(row.review_decision_digest);
     const reviewKey = head !== undefined && reviewDigest !== undefined ? `${head}:${reviewDigest}` : undefined;
+    if (row.step === "fix.progress_judged") contractRevision = stringValue(row.contract_revision);
     if (row.step === "fix.dispatch" || row.step === "fix.retrigger") {
       noteHead(head, index);
       if (id && byId.has(id)) continue;
       const redBefore = readDispatchRed(row);
       const round: FixProgressRound = { id: id ?? `legacy:${index}`, dispatchedHead: stringValue(row.head_sha),
+        ...(contractRevision === undefined ? {} : { contractRevision }),
         redBefore, redClass: fixRedClass(redBefore), diffStat: row.diff_stat ?? row.diffstat, diffDigest: stringValue(row.diff_digest), completed: false,
         reviewerFailures: failuresOfDispatch(row) };
       rounds.push(round);
@@ -571,6 +575,8 @@ export function buildFixProgressInput(facts: {
       else if (row.step === "fix.partial_repair_refused") round.partialRepairRefusal = stringValue(row.typecheck_output);
       else {
         round.completed = true;
+        const doneRevision = stringValue(row.contract_revision);
+        if (doneRevision !== undefined) round.contractRevision = doneRevision;
         round.pushedHead = stringValue(row.pushed_head_sha);
         round.fixOutcome = stringValue(row.fix_outcome);
         round.subtype = stringValue(row.subtype);
