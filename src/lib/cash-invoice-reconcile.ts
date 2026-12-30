@@ -18,8 +18,8 @@ import { CODEX_NOTIONAL_PRICES, isFoundryClaudeDeployment, OPENWEIGHT_PRICES, tr
  *
  * THE BAND IS MEASURED, NEVER A CONSTANT. The acceptable divergence for a day is the largest divergence among that
  * same day's control deployments: the rows that carry `unbilledAzureOpenAi429` (the Azure OpenAI family, whose
- * billing is not disputed). A control counts only when it carried traffic, its receipts are complete and the export
- * has rows for it. A day with no control decides nothing: every open-weight deployment is `unreconcilable`.
+ * billing is not disputed). A control counts only when it carried traffic, its receipts are complete, the export has
+ * rows for it and every one of them names a meter this module knows. A day with no control decides nothing: every open-weight deployment is `unreconcilable`.
  *
  * A deployment with no traffic on the day stays `unreconcilable`. A reconciliation never sends a request to create
  * traffic.
@@ -42,11 +42,12 @@ const METERS: readonly CashInvoiceMeter[] = ["input", "cached input", "output"];
 const INVOICE_METER_STEMS: Readonly<Record<string, string | readonly string[]>> = {
   // GPT-6 meters read "6-luna LongCo ...", without "gpt" (W1-T14517); the deployment id still matches.
   "gpt-6-luna": ["gpt-6-luna", "6-luna"],
-  // The sol and terra stems are inferred from the luna meters, not read from Azure (W1-T16418).
+  // Read from Azure Cost Management on 2026-12-30: "6.1-sol ShortCo ...", "6.2-sol ShCo ..." and "61 terra ShortCo ...",
+  // with no dot in terra's. gpt-6-sol was not billed, so its bare stem is still inferred from the luna meters.
   "gpt-6.2-sol": ["gpt-6.2-sol", "6.2-sol"],
   "gpt-6.1-sol": ["gpt-6.1-sol", "6.1-sol"],
   "gpt-6-sol": ["gpt-6-sol", "6-sol"],
-  "gpt-6.1-terra": ["gpt-6.1-terra", "6.1-terra"],
+  "gpt-6.1-terra": ["gpt-6.1-terra", "6.1-terra", "61-terra"],
   "DeepSeek-V4-Flash": "V4 Flash",
   "DeepSeek-V4.1-Flash": "V4.1 Flash",
   "Kimi-K2.6": "K2.6",
@@ -177,7 +178,7 @@ function parseCostExport(text: string): ExportRow[] {
   });
 }
 
-/** Azure abbreviates cached input as "Cd Inp" and a cache write as "Cd Wr". A write is input, as {@link meteredRow}
+/** Azure abbreviates output as "Opt", cached input as "Cd Inp" and a cache write as "Cd Wr". A write is input, as {@link meteredRow}
  *  meters it. */
 function meterOf(meterName: string): CashInvoiceMeter | undefined {
   const ordered = normalise(meterName).split(" ");
@@ -185,7 +186,7 @@ function meterOf(meterName: string): CashInvoiceMeter | undefined {
   const cd = (...next: string[]): boolean => ordered.some((word, at) => word === "cd" && next.includes(ordered[at + 1] ?? ""));
   if (cd("wr", "write")) return "input";
   if (cd("inp", "input") || words.has("cached") || words.has("cache") || words.has("cchd")) return "cached input";
-  if (words.has("outp") || words.has("output") || words.has("out")) return "output";
+  if (words.has("opt") || words.has("outp") || words.has("output") || words.has("out")) return "output";
   if (words.has("inp") || words.has("input") || words.has("in")) return "input";
   return undefined;
 }
@@ -260,8 +261,9 @@ export function reconcileCashInvoice(input: CashInvoiceInput): CashInvoiceReconc
   const traffic = (f: CashInvoiceDeploymentFigures): boolean => f.meters.some((m) => m.meteredUsd > 0);
   const controls = figures.filter((f) => f.control && traffic(f) && f.incompleteReceipts === 0 && f.exportRows > 0);
   // Only metered meters set the band: a control meter billed with nothing metered has no ratio to offer.
-  const spreads = controls.flatMap((f) => f.meters.flatMap((m) => m.divergence === null ? [] : [m.divergence]));
-  const band = controls.length > 0 && spreads.length > 0 ? Math.max(...spreads) : null;
+  // A control with unplaced dollars has a known hole in its bill, and the hole would widen the band for every other row.
+  const spreads = controls.filter((f) => f.unclassifiedUsd === 0).flatMap((f) => f.meters.flatMap((m) => m.divergence === null ? [] : [m.divergence]));
+  const band = spreads.length > 0 ? Math.max(...spreads) : null;
   const verdicts = figures.filter((f) => !f.control).map((f): CashInvoiceDeploymentVerdict => {
     if (f.unclassifiedUsd !== 0) return { ...f, verdict: "unreconcilable", reason: "unclassified meter" };
     if (!traffic(f)) return { ...f, verdict: "unreconcilable", reason: "no traffic" };
