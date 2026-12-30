@@ -896,6 +896,7 @@ export async function readEscalationAnswers(
 ): Promise<EscalationAnswerResult> {
   const current: Record<string, unknown>[] = [];
   let ledgerWritable = true;
+  let stageFailure: Error | undefined;
   const writeLedger: typeof appendLedger = (path, row) => {
     current.push(row);
     try { (deps.writeLedger ?? appendLedger)(path, row); }
@@ -1229,9 +1230,16 @@ export async function readEscalationAnswers(
       // The reader still rejects below; an accessor's own payload must never escape.
     }
     complete.clear();
-    throw new Error(`escalation answers failed at stage ${stage}: ${kind}`);
+    stageFailure = new Error(`escalation answers failed at stage ${stage}: ${kind}`);
+    throw stageFailure;
   } finally {
     enterStage(stage);
-    if (ledgerWritable) passRow();
+    if (ledgerWritable) {
+      try { passRow(); }
+      catch (error) {
+        // Telemetry must not replace the stage failure that the sweep watches.
+        throw stageFailure ?? error;
+      }
+    }
   }
 }
