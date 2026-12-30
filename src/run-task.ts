@@ -252,7 +252,7 @@ import { boundChildByLoopTime, LoopBoundedChildTimeout, type LoopBound } from ".
 import { bootSpawnHelper, createRoutedSpawnWindow, execFileRouted, stopBootedSpawnHelper } from "./lib/spawn-helper.js";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
-import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
+import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync, unlink as unlinkAsync } from "node:fs/promises";
 import { BASE_PROBE_FAILED_ONCE, BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile } from "./lib/base-reproduction.js";
 import { type ImportClosureRead } from "./lib/base-reproduction.js";
 import { createTurnLine } from "./lib/turn-line.js";
@@ -2616,8 +2616,6 @@ export function readyDraftViaGh(
 /** One test file, its tree's setup included, runs at a time across every probe of this process. A probe asks for a turn per file,
  *  so a long request goes to the end of the line after each file and a short one waits for one file, never for a whole list. */
 const baseProbeTurn = createTurnLine();
-/** The probe trees in use: two requests on one main may be under way together, each in its own tree. */
-const baseProbeTrees = new Set<string>();
 const baseReproductionHostCache = createSizedMemo<string, BaseProbeFile>();
 
 export function buildBaseReproductionProbe(
@@ -2663,12 +2661,11 @@ export function buildBaseReproductionProbe(
       const answers = (): BaseProbeFile[] => files.map((file) => results.get(file) ?? { file, outcome: "unrunnable", duration_ms: 0,
         cached: false, reason: boundedBaseProbeReason(`not run: ${failedOnMerge()} already fails on this trial merge`) });
       if (missing.length === 0 || failedOnMerge() !== undefined) return answers();
-      const plainTree = join(worktreesDir(config),
+      const worktreeRoot = worktreesDir(config);
+      const plainTree = join(worktreeRoot,
         `base-repro-${mainSha.slice(0, 12)}${deps.merge ? `-merge-${pr.headSha.slice(0, 12)}` : ""}`);
-      let ownTree = plainTree;
-      for (let next = 2; baseProbeTrees.has(ownTree); next += 1) ownTree = `${plainTree}-${next}`;
-      baseProbeTrees.add(ownTree);
-      let worktreePath = ownTree;
+      let worktreePath = plainTree;
+      let reservation: string | undefined;
       const clock = deps.clock ?? systemClock;
       const started = clock.now();
       let setupError: string | undefined;
@@ -2688,7 +2685,20 @@ export function buildBaseReproductionProbe(
         const read = deps.readFile ?? readFileAsync;
         // Made in the turn of the first file this request runs, so a request that another one answers in full makes no tree.
         const makeTree = async (): Promise<void> => {
-          await mkdirAsync(worktreesDir(config), { recursive: true });
+          await mkdirAsync(worktreeRoot, { recursive: true });
+          // The daemon and fix children share this root. A sibling file reserves the path through cleanup
+          // and stays outside the reaper's directory and widowed-lock scans.
+          for (let next = 2; reservation === undefined; next += 1) {
+            const candidate = `${worktreePath}.lease`;
+            try {
+              const lease = await openAsync(candidate, "wx");
+              reservation = candidate;
+              await lease.close();
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+              worktreePath = `${plainTree}-${next}`;
+            }
+          }
           if (existsSync(worktreePath)) {
             await remove(worktreePath, { recursive: true, force: true });
             await git(["-C", repoDir, "worktree", "prune", "--expire", "now"], limitMs);
@@ -2774,12 +2784,15 @@ export function buildBaseReproductionProbe(
         setupError = failed.setup_error;
         for (const file of failed) if (!results.has(file.file)) results.set(file.file, file);
       } finally {
-        try {
-          if (created) await git(["-C", repoDir, "worktree", "remove", "--force", worktreePath], timeoutMs!);
-          await remove(worktreePath, { recursive: true, force: true });
+        if (reservation !== undefined) {
+          try {
+            if (created) await git(["-C", repoDir, "worktree", "remove", "--force", worktreePath], timeoutMs!);
+            await remove(worktreePath, { recursive: true, force: true });
+            // A failed cleanup keeps the slot reserved so a later probe skips the leftover tree.
+            await unlinkAsync(reservation);
+          }
+          catch (error) { log("sweep.base_reproduction.cleanup_failed", { main_sha: mainSha, path: worktreePath, reason: boundedBaseProbeReason(error) }); }
         }
-        catch (error) { log("sweep.base_reproduction.cleanup_failed", { main_sha: mainSha, path: worktreePath, reason: boundedBaseProbeReason(error) }); }
-        baseProbeTrees.delete(ownTree);
       }
       return Object.assign(answers(), setupError === undefined ? {} : { setup_error: setupError });
     };
