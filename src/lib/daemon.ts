@@ -10524,7 +10524,10 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
             });
             // Give prompt outcomes their existing tick boundary. A job that crosses this turn owns its lane
             // through settlement while core uses the remaining lanes.
-            await Promise.race([activeTargetJob, new Promise<void>((resolve) => setImmediate(resolve))]);
+            await held("target_job_admission_turn", Promise.race([
+              activeTargetJob,
+              new Promise<void>((resolve) => setImmediate(resolve)),
+            ]));
             if (closed) { paceTargetDispatch = false; continue; }
             if (!activeTargetJob && charged) continue;
           }
