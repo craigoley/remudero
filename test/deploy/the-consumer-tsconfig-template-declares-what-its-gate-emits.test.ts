@@ -6,6 +6,7 @@ import { createRequire } from "node:module";
 import { spawnSync } from "node:child_process";
 import { test } from "node:test";
 import { buildProjectInit, projectInitSteps, type Profile } from "#src/lib/project-init.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const payload = (profile: Profile) => buildProjectInit({
   owner: "acme", repo: "widget", profile,
@@ -32,7 +33,7 @@ test("W1-T10264: the named type check passes and a build still writes declaratio
   for (const profile of ["ts-node", "ts-web"] as const) {
     const generated = payload(profile);
     const args = command(projectInitSteps("acme/widget", generated, false)).split(" ").slice(1);
-    const dir = mkdtempSync(join(tmpdir(), "w1-t10264-"));
+    const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t10264-`));
     try {
       mkdirSync(join(dir, "src"));
       writeFileSync(join(dir, "src/index.ts"), "export const value: number = 42;\n");
