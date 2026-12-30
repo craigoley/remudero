@@ -15,6 +15,8 @@
 # without a shell cannot restore them from counts alone, and that the test be restored from the pushed head first.
 # R161: W1-T8266's fix round (#25389) rebuilt a helper line without git access and asks that
 # test/the-sre-lane-evaluates-fleet-flow-detectors.test.ts be compared with origin/main.
+# R162: W1-T18881's fix round (#25431) rebuilt the ops worktree wiring without seeing main's version, and asks that the branch
+# name, worktree location and proof root be compared with it.
 id: P99
 title: 'A shell-less fix round rewrites a test whose base text it cannot read, so an assertion it drops is invisible to it'
 status: open

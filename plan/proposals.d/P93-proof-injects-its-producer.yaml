@@ -21,6 +21,8 @@
 # (src/lib/status.ts:readCatalogStatusContext) holds no lint logic; the logic is in src/run-task.ts.
 # R161: W1-T8262 (#25349) asks hosted CI to confirm the production callback's ledger row shape, because its local
 # tests exercise the injected callback path.
+# R162: W1-T19950 (#25456) merged a rule that reads numbered retirement reasons while the ops writer still supplies the legacy
+# strings; W1-T19965 (#25490) asks for overlapping Darwin worker evidence, because its coverage uses sequential mocked spawns.
 id: P93
 title: 'A proof that injects its producer''s output passes on a path the production producer never feeds'
 status: open

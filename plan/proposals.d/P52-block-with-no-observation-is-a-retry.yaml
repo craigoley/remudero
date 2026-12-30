@@ -34,6 +34,8 @@
 # a fourth time; its task merged on a later run (#25123), so the fire is a retry, not a verdict.
 # R160: W1-T10295-1798470596547 ended blocked_containment (outside-cwd-denial, observed probe-never-ran), the R148-R159 text
 # a fifth time; its task merged on a later run (#25164), so the fire is a retry, not a verdict.
+# R162: W1-T19852-1798559985144 ended blocked_containment (outside-cwd-denial, observed probe-never-ran), the R148-R160 text a sixth
+# time; its task merged on a later run (#25498), so the fire is a retry, not a verdict.
 id: P52
 title: 'A guard that blocked on its own non-execution is a retry, not a verdict'
 status: open

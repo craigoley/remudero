@@ -8,6 +8,9 @@
 # a branch cut that main (7056353109) had already passed; both premises moved between filing and dispatch.
 # R143: W1-T16528's recon finds its recon-side fix already shipped as W1-T15251 (#22989) and W1-T14812 (#22913), and
 # its design describes a fifth-argument shape that no longer exists; W1-T19123's recon finds no `state/telemetry` match.
+# R162: W1-T18881 (#25431) was filed on the premise that production never names ops records. Its recon and fix rounds find that
+# false on main and in conflict with W1-T17635, and ask that the task be retired or redesigned. W1-T19954 (#25496) now tells
+# a builder to refuse a criterion as premise-rotted when another task already did the work; nothing checks before dispatch.
 id: P46
 title: 'Task premises rot between filing and dispatch, and nothing re-checks them'
 status: open

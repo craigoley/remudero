@@ -23,6 +23,8 @@
 # W1-T16452 (three items over two runs).
 # R152: one pass repeats a task across items: W1-T16441 (six items, one fix round), W1-T19378 (five items over two fix
 # rounds), W1-T17596 and W1-T18586 (one research request twice each) and W1-T17365/W1-T19378 (one census rerun).
+# R162: one pass asks four times that a fresh CodeQL analysis close W1-T17667's eight alerts (#25416), and four times for
+# W1-T19902's live Now and Agent counters (#25478), each from a run or fix round of one task.
 id: P95
 title: 'The follow-up harvest emits one request per run, because it never compares candidates within a pass'
 status: open
