@@ -85,10 +85,11 @@ export function codeOnlyText(text) {
   return out.join("");
 }
 
-/** A function or const-arrow declaration named by one of `word`'s alternatives. Type parameters
- *  can contain one nested angle-bracket pair, as in `<T extends Record<string, unknown>>`. */
+/** A function or const-arrow builder declaration named by one of `word`'s alternatives.
+ *  Names beginning with `scan` followed by an uppercase letter are treated as readers.
+ *  Type parameters can contain one nested angle-bracket pair, as in `<T extends Record<string, unknown>>`. */
 export function builderDeclarationRe(word) {
-  const name = `([a-zA-Z]*(?:${word})[A-Za-z]*)`;
+  const name = `((?!scan[A-Z])[a-zA-Z]*(?:${word})[A-Za-z]*)`;
   const typeParameters = String.raw`(?:<(?:[^<>]|<[^<>]*>)+>\s*)?`;
   return new RegExp(
     String.raw`function\s+${name}\s*${typeParameters}\(` +
