@@ -61,9 +61,9 @@ interface InvariantRule {
   /** W1-T8233: the ledger steps `bad` reads. A census asserts each has a writer outside this module, so a
    *  rule can never again watch a step nothing writes. */
   inputs: readonly string[];
-  /** `windowMs` is the width of the window it is given, for a rule that bounds a rate. `among` is what the short window's
-   *  verdict named (`subjects`), given with the long window: a rule about one of many finds the same one in both. */
-  bad: (window: readonly IncidentInvariantRow[], windowMs: number, among?: ReadonlySet<string>) => RuleVerdict;
+  /** `windowMs` is the width of the window and `nowMs` its upper bound. `among` is what the short window's verdict
+   *  named (`subjects`), given with the long window: a rule about one of many finds the same one in both. */
+  bad: (window: readonly IncidentInvariantRow[], windowMs: number, nowMs: number, among?: ReadonlySet<string>) => RuleVerdict;
 }
 
 function numberField(row: IncidentInvariantRow, key: string): number {
@@ -142,6 +142,16 @@ export const LEGACY_RELIEF_HEADROOM = 0.25;
 export const SERVE_MEMORY_DIP_HEADROOM = 1 / 8;
 /** W1-T19037: the rule id of a handoff whose two servers together left the container almost no memory. */
 export const SERVE_HANDOFF_MEMORY_DIP_RULE_ID = "serve-handoff-memory-dip";
+export const SERVE_SWAP_PROBE_RULE_ID = "serve-swap-probe";
+const SERVE_SWAP_PROBE_STEP = "serve.swap_probe";
+const SWAP_PROBE_DUE_MS = 60_000;
+const SWAP_PROBE_SHORT_MS = 15 * 60_000;
+const SERVE_SWAP_SHA_FIELDS: ReadonlyMap<string, string> = new Map([
+  ["serve.handoff_done", "toSha"],
+  ["serve.supervisor_ready", "sha"],
+  ["serve.generation_crashed", "toSha"],
+  ["serve.handoff_rolled_back", "toSha"],
+]);
 /** W1-T19707: the rule id of a live ledger filled by rows a rotation may not drop. */
 export const LEDGER_ROTATION_FULL_RULE_ID = "ledger-rotation-full";
 /** Written by rotateLedgerLocked (ledger.ts) when such rows alone pass its limit; it keeps them all and raises the limit with them. */
@@ -234,6 +244,54 @@ function headroomReadings(window: readonly IncidentInvariantRow[]): number[] {
   return window
     .filter((row) => row.step === SERVE_MEMORY_STEP && typeof row.headroom === "number" && Number.isFinite(row.headroom))
     .map((row) => row.headroom as number);
+}
+
+function swapProbeVerdict(window: readonly IncidentInvariantRow[], nowMs: number): RuleVerdict {
+  let swap: { step: string; sha: string; ts: string; atMs: number } | undefined;
+  let probe: { row: IncidentInvariantRow; atMs: number } | undefined;
+  const probeTimes = new Map<string, number>();
+  for (const row of window) {
+    const atMs = rowTimeMs(row)!; // rowsSince has already validated timestamps.
+    const step = stringField(row, "step")!; // The rule receives only its declared inputs.
+    const swapShaField = SERVE_SWAP_SHA_FIELDS.get(step);
+    const sha = stringField(row, swapShaField ?? "sha");
+    if (swapShaField !== undefined) {
+      if (sha !== undefined && (!swap || atMs >= swap.atMs)) swap = { step, sha, ts: row.ts as string, atMs };
+      continue;
+    }
+    if (!probe || atMs >= probe.atMs) probe = { row, atMs };
+    if (sha !== undefined) probeTimes.set(sha, Math.max(atMs, probeTimes.get(sha) ?? -Infinity));
+  }
+
+  // Use the tick even on a quiet ledger. Only a swap in the confirmation window can supply a missing-probe diagnosis.
+  if (swap) {
+    const ageMs = nowMs - swap.atMs;
+    if (ageMs > SWAP_PROBE_DUE_MS && ageMs < SWAP_PROBE_SHORT_MS &&
+        (probeTimes.get(swap.sha) ?? -Infinity) < swap.atMs) {
+      return { bad: true, message: `no swap probe within 60 s of ${swap.step} ${swap.sha} at ${swap.ts}` };
+    }
+  }
+  if (!probe) return { bad: false, message: "" };
+
+  const { row } = probe;
+  const failed = stringField(row, "probe_failed");
+  const failingViews: string[] = [];
+  if (row.views && typeof row.views === "object" && !Array.isArray(row.views)) {
+    for (const [name, view] of Object.entries(row.views as Record<string, unknown>)) {
+      if (!view || typeof view !== "object") continue;
+      const answer = view as IncidentInvariantRow;
+      const status = typeof answer.status === "number" ? answer.status : undefined;
+      const code = stringField(answer, "code");
+      if ((status ?? 0) >= 500 || (code !== undefined && code !== "ok" && code !== "no_key")) {
+        failingViews.push(`${name}=${status ?? "unknown"} ${code ?? "unknown"}`);
+      }
+    }
+  }
+  const reasons: string[] = [];
+  if (failed !== undefined) reasons.push(`probe_failed=${failed}`);
+  if (failingViews.length > 0) reasons.push(`views: ${failingViews.join(", ")}`);
+  if (reasons.length === 0) return { bad: false, message: "" };
+  return { bad: true, message: `${stringField(row, "trigger") ?? "unknown"} ${stringField(row, "sha") ?? "unknown"} ${reasons.join("; ")}` };
 }
 
 const RULES: readonly InvariantRule[] = [
@@ -452,7 +510,7 @@ const RULES: readonly InvariantRule[] = [
     // miss a minute; the monitor asks every minute.
     longMs: 3 * 60 * 60_000,
     inputs: [LEDGER_ROTATION_READS_STEP],
-    bad: (window, windowMs, among) => {
+    bad: (window, windowMs, _nowMs, among) => {
       const packed = new Map<string, number>();
       for (const row of window) {
         for (const read of Array.isArray(row.sites) ? (row.sites as Array<Record<string, unknown> | null>) : []) {
@@ -502,6 +560,12 @@ const RULES: readonly InvariantRule[] = [
         message: `core refused ${window.length} error report(s); first: source=${stringField(first, "source") ?? "unknown"} kind=${stringField(first, "kind") ?? "unknown"} reason=${stringField(first, "reason") ?? "unknown"}. A refused report is lost: its sender must name a template of incident-templates.ts`,
       };
     },
+  },
+  {
+    id: SERVE_SWAP_PROBE_RULE_ID,
+    longMs: 12 * SWAP_PROBE_SHORT_MS,
+    inputs: [SERVE_SWAP_PROBE_STEP, ...SERVE_SWAP_SHA_FIELDS.keys()],
+    bad: (window, _windowMs, nowMs) => swapProbeVerdict(window, nowMs),
   },
 ];
 
@@ -607,8 +671,8 @@ export function evaluateIncidentInvariants(
     const shortMs = rule.longMs / 12;
     // W1-T13828: a rule reads only its declared inputs, so each window scans those rows, not the whole tail.
     const inputs = rows.filter((row) => stepMatches(row.step, rule.inputs));
-    const short = rule.bad(rowsSince(inputs, nowMs - shortMs, nowMs), shortMs);
-    const long = rule.bad(rowsSince(inputs, nowMs - rule.longMs, nowMs), rule.longMs, short.subjects);
+    const short = rule.bad(rowsSince(inputs, nowMs - shortMs, nowMs), shortMs, nowMs);
+    const long = rule.bad(rowsSince(inputs, nowMs - rule.longMs, nowMs), rule.longMs, nowMs, short.subjects);
     if (long.bad && short.bad) {
       findings.push({ ruleId: rule.id, message: long.message, longMs: rule.longMs, shortMs });
     }
@@ -639,6 +703,7 @@ export const INVARIANT_TEMPLATE_IDS: Readonly<Record<string, string>> = {
   "serve-memory-relief": "invariant.serve-memory-relief",
   "serve-memory-dip": "invariant.serve-memory-dip",
   "serve-handoff-memory-dip": "invariant.serve-handoff-memory-dip",
+  "serve-swap-probe": "invariant.serve-swap-probe",
   "model-trial-fault": "invariant.model-trial-fault",
   "ledger-rotation-full": "invariant.ledger-rotation-full",
   "ledger-archives-reread": "invariant.ledger-archives-reread",
