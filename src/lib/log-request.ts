@@ -365,7 +365,7 @@ function groupValue(row: Row, field: string): string {
   return words.length === 0 ? "(empty)" : [...words.slice(0, LIST_WORDS), ...(words.length > LIST_WORDS ? [`${words.length - LIST_WORDS} more`] : [])].join(" + ");
 }
 /** The lists of words an answer may print. */
-const LIST_FIELDS: ReadonlySet<string> = new Set(["reasons", "busy_reasons", "blockers", "red_checks", "signals", "tiers", "worker_classes"]);
+const LIST_FIELDS: ReadonlySet<string> = new Set(["reasons", "busy_reasons", "blockers", "red_checks", "signals", "tiers", "worker_classes", "main_changed_own_files"]);
 const wordOf = (value: string): string => (!WORD.test(value) ? "(not one word)" : NAMES_A_PERSON.test(value) ? "(withheld)" : printable(value));
 const lastPart = (field: string): string => field.slice(field.lastIndexOf(".") + 1);
 /** Whether a field holds free text, which is answered as a class. */
