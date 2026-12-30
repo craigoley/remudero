@@ -4,7 +4,7 @@ import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 // @ts-expect-error -- executable .mjs module has no declaration file.
-import { lcovSourceCount, nodeMajor, policyDigest, PRODUCERS, refusal, sha256 } from "#scripts/coverage-floor.mjs";
+import { lcovSourceCount, main, nodeMajor, policyDigest, PRODUCERS, refusal, sha256 } from "#scripts/coverage-floor.mjs";
 // @ts-expect-error -- executable .mjs module has no declaration file.
 import { renderCoverageSummary } from "#scripts/coverage-merge-ratchet.mjs";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -38,10 +38,12 @@ function stage(t: TestContext, report: string) {
     mkdirSync(shard, { recursive: true });
     writeFileSync(join(shard, "test-exit"), "0\n");
   }
-  const run = () => spawnSync(process.execPath, [join(REPO_ROOT, "scripts/coverage-floor.mjs"), "provenance",
-    "--producer", "coverage-nightly", "--lcov", lcov, "--shards-dir", shards, "--out", out],
-  { cwd: REPO_ROOT, env, encoding: "utf8" });
-  return { run, lcov, out, original };
+  const argv = ["provenance", "--producer", "coverage-nightly", "--lcov", lcov, "--shards-dir", shards, "--out", out];
+  const run = () => spawnSync(process.execPath, [join(REPO_ROOT, "scripts/coverage-floor.mjs"), ...argv],
+    { cwd: REPO_ROOT, env, encoding: "utf8" });
+  // The spawned CLI blanks NODE_V8_COVERAGE, so only this in-process call is measured by coverage.
+  const runInProcess = (): number => main(argv, env);
+  return { run, runInProcess, lcov, out, original };
 }
 
 test("W1-T17993 criterion 1: a merged report in its real shape gives a record that verifies", (t) => {
@@ -119,9 +121,9 @@ test("W1-T17993: normalized LCOV rows and refusals are observable", (t) => {
     "FNDA:nope,discarded", "FNF:1", "FNH:1", "DA:1,2", "BRDA:1,0,0,-", "BRDA:1,0,1,3",
     "LF:88", "LH:88", "BRF:88", "BRH:88", "end_of_record", "",
   ].join("\n"));
-  const result = valid.run();
-  assert.equal(result.status, 0, result.stderr);
+  assert.equal(valid.runInProcess(), 0);
   const report = readFileSync(valid.lcov, "utf8");
+  assert.equal(JSON.parse(readFileSync(valid.out, "utf8")).lcov_sha256, sha256(Buffer.from(report)));
   assert.match(report, /^FN:1,covered$/m);
   assert.match(report, /^FNDA:2,covered$/m);
   assert.doesNotMatch(report, /discarded|FN:bad/);
@@ -132,13 +134,13 @@ test("W1-T17993: normalized LCOV rows and refusals are observable", (t) => {
   assert.match(report, /^BRF:2$/m);
   assert.match(report, /^BRH:1$/m);
 
-  const invalidDa = stage(t, "SF:src/invalid-da.ts\nDA:1,broken\nend_of_record\n");
-  const invalidDaResult = invalidDa.run();
-  assert.notEqual(invalidDaResult.status, 0);
-  assert.match(invalidDaResult.stderr, /invalid DA row/);
-
-  const invalidRow = stage(t, "SF:src/invalid-row.ts\nZZ:unsupported\nend_of_record\n");
-  const invalidRowResult = invalidRow.run();
-  assert.notEqual(invalidRowResult.status, 0);
-  assert.match(invalidRowResult.stderr, /invalid row: ZZ:unsupported/);
+  for (const [input, reason] of [
+    ["SF:src/invalid-da.ts\nDA:1,broken\nend_of_record\n", /invalid DA row/],
+    ["SF:src/invalid-row.ts\nZZ:unsupported\nend_of_record\n", /invalid row: ZZ:unsupported/],
+  ] as const) {
+    const refused = stage(t, input);
+    assert.throws(refused.runInProcess, reason);
+    assert.equal(existsSync(refused.out), false);
+    assert.equal(readFileSync(refused.lcov, "utf8"), input, "refusal does not rewrite the input");
+  }
 });
