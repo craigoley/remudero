@@ -24,3 +24,21 @@ export function readMainHistory(repoRoot: string, sinceIso: string): MainCommit[
   }
   return commits;
 }
+
+/**
+ * The squash commit that merged pull request `pr` into `ref`, or undefined when there is none or a later commit's message
+ * says it reverts it. A failed read throws, as {@link readMainHistory} does.
+ */
+export function standingPullRequestCommit(repoRoot: string, ref: string, pr: number): { sha: string; files: string[] } | undefined {
+  const log = (...args: string[]): string => {
+    const out = spawnSync("git", ["-C", repoRoot, "log", "-E", ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 });
+    if (out.status !== 0) throw new Error(`main history: git log ${ref} for #${pr} failed: ${String(out.stderr).trim()}`);
+    return out.stdout;
+  };
+  const merged = log(ref, `--grep=\\(#${pr}\\)$`, "--format=%x01%H%x09%s", "--name-only").split("\u0001").map((chunk) => chunk.split("\n"))
+    .find(([head]) => head!.endsWith(`(#${pr})`));
+  if (merged === undefined) return undefined;
+  const sha = merged[0]!.split("\t")[0]!;
+  if (log(`${sha}..${ref}`, "-i", `--grep=revert.*(${sha.slice(0, 12)}|#${pr}([^0-9]|$))`, "--format=%H").trim() !== "") return undefined;
+  return { sha, files: merged.slice(1).filter((line) => line !== "") };
+}

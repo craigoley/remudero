@@ -11,7 +11,7 @@ import { landTaskFilesAsync, PLAN_PREFLIGHT_REFUSED, type LandTaskFilesOpts, typ
 import { writeAtomic } from "./fs-race-safe.js";
 import { gardenLedgerBucket, gardenStatePath, readGardenState, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter } from "./gardener.js";
 import { gardenLedgerDigests } from "./gardener-runtime.js";
-import { readMainHistory } from "./main-history.js";
+import { readMainHistory, standingPullRequestCommit } from "./main-history.js";
 import { readOriginMainSha } from "./inbox.js";
 import { recordedLedgerSteps } from "./ledger-evidence.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
@@ -25,7 +25,7 @@ import { escapeGrepLiteral, planPrPreflightAtCommitAsync } from "./plan-pr-emitt
 import { PR_OPEN_SATISFIED_BY_MAIN_STEP } from "./pr-open.js";
 import { raiseRiskToHigh } from "./proof-amendment.js";
 import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
-import { liveRefusalClasses, refusalHoldRecordChanged, refusalPointerAsRefused } from "./refusal-amendment.js";
+import { liveRefusalClasses, liveRefusals, refusalHoldRecordChanged, refusalPointerAsRefused } from "./refusal-amendment.js";
 import { materialiseBaseGrepTree } from "./proof-base-stale.js";
 import { INSTRUMENT_SURFACE, certainHeadRefusals, commentOnlyGrepProofRefusal, isDialectPrefixed, parseWhitelistedProof, resolveNameFilteredCandidates, resolveProofTestPath } from "./review.js";
 import { declaresDesignInvariant, designContractChanged, lintTask, promoteIntroducedPlanOnlyDiagnostics, sharedProofViolations, taskRulingPin } from "./task-linter.js";
@@ -983,13 +983,43 @@ export function applyRedesignSplit(
   return { parent: parent.text, children };
 }
 
-function retirementConfirmation(task: Task, shard: string, sources: RedesignSources, repoRoot: string): string | undefined {
+/** The pull requests of the task's own repository that a text cites. A link to another repository's drops its number: the two count apart. PURE. */
+export function citedPullRequests(text: string, repo: string): number[] {
+  const links = [...text.matchAll(/github\.com\/[\w.-]+\/([\w.-]+)\/pull\/(\d+)/g)].map(([, name, n]) => ({ own: name === repo, n: Number(n) }));
+  const foreign = new Set(links.filter((link) => !link.own).map((link) => link.n));
+  const bare = [...text.matchAll(/(?<![\w/-])#(\d+)\b/g)].map(([, n]) => Number(n)).filter((n) => !foreign.has(n));
+  return [...new Set([...links.filter((link) => link.own).map((link) => link.n), ...bare])];
+}
+
+/**
+ * W1-T20052: a task whose proofs name tests of its own can't show on main that another pull request did its work. The
+ * worker's refusal can: it found every criterion gone, and it cites the pull request that did it. That confirms an
+ * Architect's retirement when that pull request stands on main and changed a source file the task declares.
+ */
+function overtakenByCitedPullRequest(task: Task, shardText: string, repoRoot: string, main: string): string | undefined {
+  const refusals = liveRefusals(shardText);
+  const criteria = task.acceptance ?? [];
+  if (criteria.length === 0 || refusals.some((r) => r.class !== "premise-rotted") ||
+      !criteria.every((_, i) => refusals.some((r) => r.criterion === i + 1))) return undefined;
+  const sources = new Set((task.files ?? []).filter((file) => !file.startsWith("test/")));
+  for (const pr of citedPullRequests(refusals.map((r) => r.evidence).join("\n"), task.repo)) {
+    const commit = standingPullRequestCommit(repoRoot, main, pr);
+    const changed = commit?.files.filter((file) => sources.has(file)) ?? [];
+    if (changed.length > 0) return `The worker refused every criterion as premise-rotted and cites #${pr}, which is on origin/main ` +
+      `(${commit!.sha.slice(0, 12)}) and changed ${changed.join(", ")}.`;
+  }
+  return undefined;
+}
+
+function retirementConfirmation(task: Task, shard: string, shardText: string, sources: RedesignSources, repoRoot: string): string | undefined {
   const satisfied = satisfiedByMainFromRows(sources.ledger([PR_OPEN_SATISFIED_BY_MAIN_STEP], fixedClock(0).iso())).get(task.id);
   if (satisfied) return `Build ${satisfied.branch} (${satisfied.headSha.slice(0, 12)}) was recorded satisfied by main.`;
   const main = readOriginMainSha(repoRoot);
   const acceptance = task.acceptance;
-  if (main === undefined || acceptance === undefined || !ownProofsHoldOnMain(repoRoot, task, shard) ||
-      !acceptance.every(({ proof }) => grepProofHeldAt(repoRoot, main, proof) === true)) return undefined;
+  if (main === undefined || acceptance === undefined) return undefined;
+  if (!ownProofsHoldOnMain(repoRoot, task, shard) || !acceptance.every(({ proof }) => grepProofHeldAt(repoRoot, main, proof) === true)) {
+    return overtakenByCitedPullRequest(task, shardText, repoRoot, main);
+  }
   const history = readMainHistory(repoRoot, fixedClock(sources.clock.now() - EVIDENCE_WINDOW_MS).iso());
   const evidence = backlogEvidence(task, repoRoot, new Map(), [], history, sources.clock.date(), () => false, false, undefined, () => true);
   return evidence.overtaken ? judgeBacklog(evidence).reason : `Every acceptance proof holds on origin/main (${main.slice(0, 12)}).`;
@@ -1139,7 +1169,7 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
         : { task_id: candidate.id, outcome: "refused", reason: refused };
     } else if (parsed.verdict === "retire") {
       const draft = applyRedesignRetirement(candidate.text, candidate.shard, parsed.edit, candidate.signature, "0000-00-00");
-      const confirmation = "refused" in draft ? undefined : retirementConfirmation(draft.task, candidate.shard, sources, deps.repoRoot);
+      const confirmation = "refused" in draft ? undefined : retirementConfirmation(draft.task, candidate.shard, candidate.text, sources, deps.repoRoot);
       const refused = "refused" in draft ? draft.refused : confirmation === undefined
         ? "origin/main does not confirm the task is done or overtaken" : sources.landingRefusal(candidate.shard, draft.text, pinnedBase);
       if (refused === undefined && confirmation !== undefined) {
