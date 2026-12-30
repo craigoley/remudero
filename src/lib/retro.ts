@@ -2270,7 +2270,7 @@ export function planHealthSweep(
   policyFile: string = installPolicyPath(),
 ): PlanHealthReport {
   const quietAgeDays = fsMarker.existsSync(policyFile)
-    ? loadPolicy(policyFile).values.retro.planHealthQuietAgeDays
+    ? loadPolicy(policyFile).values.retro.planHealthQuietAgeDays ?? DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS
     : DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS;
   const flags: PlanHealthFlag[] = [];
   const correctiveTasks: CorrectiveTaskProposal[] = [];
