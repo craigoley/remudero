@@ -1,8 +1,28 @@
-// Conventional Commits gate (W1-T31, MASTER-PLAN §6A). Enforced in CI by the `commitlint` job
-// (.github/workflows/ci.yml), which lints the PR TITLE — the squash-merge subject — against this
-// config (it reads the title live via `gh pr view`, so a retitle is picked up by a re-run; W1-T351).
-// Individual commits on the branch are not linted. A malformed title (not `type(scope): subject`,
-// or a bad type) fails that job — see test/commitlint-config.test.ts for the falsifier proof.
+import isIgnored from '@commitlint/is-ignored';
+
+const wipWord = /(?<![\p{L}\p{M}\p{N}\p{Pc}])wip(?![\p{L}\p{M}\p{N}\p{Pc}])/iu;
+
+function marksWip({ type, scope, subject }) {
+  return type?.toLowerCase() === 'wip' || scope?.toLowerCase() === 'wip' || wipWord.test(subject ?? '');
+}
+
+// Commitlint checks default ignores before rules, including for conventional release headers.
+function ignoreNonWipMessage(message) {
+  if (!isIgnored(message)) return false;
+  const title = message.split(/\r?\n/, 1)[0];
+  const header = /^(?<type>\w*)(?:\((?<scope>.*)\))?!?: (?<subject>.*)$/.exec(title);
+  return !header || !marksWip(header.groups);
+}
+
+// The required commitlint job in pr-title-lint.yml feeds this config the live PR title.
 export default {
   extends: ['@commitlint/config-conventional'],
+  defaultIgnores: false,
+  ignores: [ignoreNonWipMessage],
+  plugins: [{
+    rules: {
+      'no-wip': (header) => [!marksWip(header), 'retitle the PR for what it completes'],
+    },
+  }],
+  rules: { 'no-wip': [2, 'always'] },
 };
