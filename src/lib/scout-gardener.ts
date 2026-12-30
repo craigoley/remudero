@@ -99,6 +99,19 @@ const overTargetReading = (row: Record<string, unknown>): string =>
 
 export const scoutOrigin = (step: string): string => `scout:${step}`;
 
+/** A stable reason class: changing counts, ids and quoted details do not name a new cause. */
+export function scoutCauseKey(step: string, reason: string): string {
+  const words = reason.replace(/"[^"]*"|'[^']*'|`[^`]*`/g, " ")
+    .replace(/\b[0-9a-f]{7,40}\b|\d+/gi, " ").toLowerCase().replace(/[^a-z]+/g, " ").trim();
+  return words === "" ? step : `${step}#${slug(words, 40).replace(/-+$/, "")}`;
+}
+
+const scoutStep = (key: string): string => key.split("#", 1)[0]!;
+const rowReason = (row: Record<string, unknown>): string =>
+  [row.reason, row.error, row.last_error].find((value): value is string => typeof value === "string" && value.trim() !== "") ?? "";
+const rowMatchesCause = (row: Record<string, unknown>, key: string): boolean =>
+  row.step === scoutStep(key) && (!key.includes("#") || scoutCauseKey(scoutStep(key), rowReason(row)) === key);
+
 export function isFailureShapedStep(step: string): boolean {
   return DOTTED_STEP.test(step) && step !== EXPECTED_RECOVERY_STEP &&
     (DRAFT_ERROR_STEPS.has(step) || AUTHOR_PREFLIGHT_SYMPTOM_STEPS.includes(step) || FAILURE_SHAPE.test(step));
@@ -106,6 +119,8 @@ export function isFailureShapedStep(step: string): boolean {
 
 export interface ScoutSymptom {
   step: string;
+  /** Present only when this step carries multiple reason classes in the window. */
+  cause?: string;
   /** Rows in the older half of the window. */
   older: number;
   /** Rows in the newer half. */
@@ -465,9 +480,10 @@ function scoutDrafts(sources: ScoutSources, plan: PlanInventory, merged: Readonl
     // An investigation keeps its claim: it is rewritten only to declare a writer the source now locates.
     const investigating = isScoutInvestigation(task);
     if (active.has(task.id)) { if (!investigating) left.open_run++; return []; }
-    const step = task.origin!.slice("scout:".length);
+    const cause = task.origin!.slice("scout:".length);
+    const step = scoutStep(cause);
     const located = scoutWriters(sources.repoRoot, step, corpus ??= scoutSourceTexts(sources.repoRoot)).slice(0, 3);
-    const files = located.length > 0 ? located : scoutInvestigatedWriters(sources, plan, merged, step);
+    const files = located.length > 0 ? located : scoutInvestigatedWriters(sources, plan, merged, cause);
     if (investigating && files.length === 0) return [];
     const draft: DraftSpec = { id: task.id, path: plan.shards.get(task.id)!, files: [...files, task.files![0]!], investigation: files.length === 0, step, origin: task.origin! };
     let reason: string | undefined;
@@ -484,7 +500,7 @@ function scoutDrafts(sources: ScoutSources, plan: PlanInventory, merged: Readonl
       reason: files.length === 0
         ? `${task.id} declares only its test and its writer is not located; return it as an investigation to the machine-filing judge.`
         : `${task.id} declares only its test; return its writer scope to the machine-filing judge.`,
-      symptom: { step, older: 0, newer: 0, total: 0, files, reasons: [] },
+      symptom: { step, ...(cause.includes("#") ? { cause } : {}), older: 0, newer: 0, total: 0, files, reasons: [] },
       draft: { id: task.id, path: draft.path, files: draft.files, investigation: draft.investigation } }];
   });
   return { rederive, left };
@@ -546,14 +562,17 @@ export function withoutScoutWaits<R extends Record<string, unknown>>(rows: reado
 export function scoutSymptoms(rows: readonly Record<string, unknown>[], nowMs: number, fileExists: (path: string) => boolean): ScoutSymptom[] {
   const since = nowMs - SCOUT_WINDOW_MS;
   const mid = nowMs - SCOUT_WINDOW_MS / 2;
-  const by = new Map<string, { older: number; newer: number; files: Map<string, number>; reasons: Map<string, number>; days: Set<number>; over?: { at: number; reading: string } }>();
+  type Counts = { older: number; newer: number; files: Map<string, number>; reasons: Map<string, number>; days: Set<number>; over?: { at: number; reading: string } };
+  const by = new Map<string, Map<string, Counts>>();
   for (const r of rows) {
     const step = r.step;
     const t = rowMs(r);
     if (typeof step !== "string" || !Number.isFinite(t) || t < since || t > nowMs || scoutWrote(r)) continue;
     const over = !isFailureShapedStep(step);
     if (over && !rowOverOwnTarget(r)) continue;
-    const e = by.get(step) ?? { older: 0, newer: 0, files: new Map<string, number>(), reasons: new Map<string, number>(), days: new Set<number>() };
+    const classes = by.get(step) ?? new Map<string, Counts>();
+    const cause = scoutCauseKey(step, rowReason(r));
+    const e = classes.get(cause) ?? { older: 0, newer: 0, files: new Map<string, number>(), reasons: new Map<string, number>(), days: new Set<number>() };
     e.days.add(Math.min(WINDOW_DAYS - 1, Math.floor((t - since) / DAY_MS)));
     if (over && t >= (e.over?.at ?? since)) e.over = { at: t, reading: overTargetReading(r) };
     if (t < mid) e.older += 1;
@@ -564,16 +583,17 @@ export function scoutSymptoms(rows: readonly Record<string, unknown>[], nowMs: n
       const reason = value.replace(/\s+/g, " ").trim().slice(0, 200);
       if (reason !== "") e.reasons.set(reason, (e.reasons.get(reason) ?? 0) + 1);
     }
-    by.set(step, e);
+    classes.set(cause, e);
+    by.set(step, classes);
   }
-  return [...by.entries()]
+  return [...by.entries()].flatMap(([step, classes]) => [...classes.entries()]
     .filter(([, e]) => (e.over ? e.days.size === WINDOW_DAYS : e.older > 0 && e.newer >= e.older))
-    .map(([step, e]) => ({
-      step, older: e.older, newer: e.newer, total: e.older + e.newer,
+    .map(([cause, e]) => ({
+      step, ...(classes.size > 1 ? { cause } : {}), older: e.older, newer: e.newer, total: e.older + e.newer,
       files: [...e.files.entries()].filter(([f]) => fileExists(f)).sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).map(([f]) => f).slice(0, 3),
       ...(e.over ? { overTarget: true } : {}),
       reasons: e.over ? [e.over.reading] : [...e.reasons.entries()].sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0])).slice(0, 5).map(([reason]) => reason),
-    }))
+    })))
     .sort((a, b) => b.total - a.total || a.step.localeCompare(b.step));
 }
 
@@ -624,7 +644,7 @@ export function scoutSurvival(
     if (at === undefined) { tracked.push({ step, task: task.id, verdict: "unmerged" }); continue; }
     // The symptom is judged only once a full window has passed since the merge.
     if (nowMs - at < SCOUT_SURVIVAL_WINDOW_MS) { tracked.push({ step, task: task.id, verdict: "pending" }); continue; }
-    const count = (from: number, to: number): number => rows.filter((r) => r.step === step && rowMs(r) >= from && rowMs(r) < to).length;
+    const count = (from: number, to: number): number => rows.filter((r) => rowMatchesCause(r, step) && rowMs(r) >= from && rowMs(r) < to).length;
     const before = count(at - SCOUT_SURVIVAL_WINDOW_MS, at);
     const after = count(at, at + SCOUT_SURVIVAL_WINDOW_MS);
     const stopped = after < before;
@@ -673,8 +693,9 @@ function repeatTrackers(fault: RepeatFault, plan: PlanInventory, merged: Readonl
 
 const unbuiltScout = (task: Task): boolean => task.status === "queued" &&
   !task.retirement && task.origin?.startsWith("scout:") === true && !operatorRuled(task);
-const recentScoutSteps = (rows: readonly Record<string, unknown>[], nowMs: number): Set<unknown> =>
-  new Set(rows.filter((r) => rowMs(r) >= nowMs - SCOUT_WINDOW_MS && rowMs(r) <= nowMs).map((r) => r.step));
+const recentScoutSteps = (rows: readonly Record<string, unknown>[], nowMs: number): Set<string> =>
+  new Set(rows.filter((r) => rowMs(r) >= nowMs - SCOUT_WINDOW_MS && rowMs(r) <= nowMs)
+    .flatMap((r) => typeof r.step === "string" ? [r.step, scoutCauseKey(r.step, rowReason(r))] : []));
 
 const REASONS_LEAD = "The rows say: ";
 
@@ -684,13 +705,13 @@ const REASONS_LEAD = "The rows say: ";
  * had not held. A builder that is not told repeats it. An investigation changed no source, so it is no earlier fix.
  */
 async function withEarlierFixes(sources: ScoutSources, plan: PlanInventory, symptoms: ScoutSymptom[]): Promise<ScoutSymptom[]> {
-  const origins = new Set(symptoms.map((s) => scoutOrigin(s.step)));
+  const origins = new Set(symptoms.map((s) => scoutOrigin(s.cause ?? s.step)));
   const tried = plan.all.filter((t) => t.origin !== undefined && origins.has(t.origin) && !isScoutInvestigation(t));
   if (tried.length === 0) return symptoms;
   const commits = await sources.mergedCommits(tried.map((t) => t.id));
   return symptoms.map((symptom) => {
     const earlier = tried.flatMap((t): ScoutEarlierFix[] => {
-      const build = t.origin === scoutOrigin(symptom.step) ? commits.get(t.id) : undefined;
+      const build = t.origin === scoutOrigin(symptom.cause ?? symptom.step) ? commits.get(t.id) : undefined;
       if (build === undefined) return [];
       const rows = / landed (\d+) ledger rows /.exec(t.title)?.[1];
       const quoted = t.rationale?.split("\n").find((line) => line.trimStart().startsWith(REASONS_LEAD));
@@ -707,7 +728,7 @@ const lastWord = (step: string): string => /[a-z]+$/.exec(step)?.[0] ?? step;
 /** The fix that held and is most like this symptom: one that names a file of it first, then one whose step ends in the same word. */
 function heldFixFor(symptom: ScoutSymptom, fixes: readonly { task: Task; remedy: MeasuredRemedy }[]): { remedy: MeasuredRemedy; alike: ScoutHeldFix["alike"] } | undefined {
   const ranked = fixes.flatMap(({ task, remedy }): Array<{ remedy: MeasuredRemedy; alike: ScoutHeldFix["alike"]; order: number }> => {
-    const step = remedy.origin.slice("scout:".length);
+    const step = scoutStep(remedy.origin.slice("scout:".length));
     if (step === symptom.step) return [];
     const file = symptom.files.find((path) => task.files?.includes(path) === true);
     if (file !== undefined) return [{ remedy, alike: { file }, order: 0 }];
@@ -767,7 +788,7 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
     new Set(plan.all.flatMap((t) => (t.status === "merged" ? [t.id] : []))));
   const symptoms = scoutSymptoms(withoutScoutWaits(sources.ledger(iso(nowMs - SCOUT_WINDOW_MS))), nowMs, sources.fileExists).map((s) => {
     if (s.files.length > 0) return s;
-    const files = scoutInvestigatedWriters(sources, plan, merged, s.step);
+    const files = scoutInvestigatedWriters(sources, plan, merged, s.cause ?? s.step);
     return files.length > 0 ? { ...s, files, investigated: true } : s;
   });
   const covered = scoutCoveredSteps(plan, merged, nowMs, sources.pricedSteps());
@@ -780,15 +801,15 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
     const total = repeat.days.reduce((sum, day) => sum + day.rows, 0);
     return { step: repeat.cause, older: 0, newer: total, total, files: [], reasons: [], repeat };
   }));
-  const uncovered = symptoms.filter((s) => !covered.has(s.step)).sort((a, b) => b.total - a.total || a.step.localeCompare(b.step));
+  const uncovered = symptoms.filter((s) => !covered.has(s.cause ?? s.step)).sort((a, b) => b.total - a.total || a.step.localeCompare(b.step));
   const budget = Math.max(0, Math.floor(sources.mergedLastDay()));
   const unprioritized = plan.open.filter((t) => t.priority === undefined).length;
   const unprioritizedShare = plan.open.length === 0 ? 0 : unprioritized / plan.open.length;
   const blocked = unprioritizedShare > SCOUT_UNPRIORITIZED_SHARE_BOUND;
   const claimed = new Set(plan.all.flatMap((t) => testNames(t.files ?? [])));
-  const selected = blocked ? [] : uncovered.slice(0, budget).map((s) => (claimed.has(scoutStem(s.step)) ? { ...s, nameTaken: true } : s));
+  const selected = blocked ? [] : uncovered.slice(0, budget).map((s) => (claimed.has(scoutStem(s.cause ?? s.step)) ? { ...s, nameTaken: true } : s));
   // Survival reads only the steps a scout-filed task names, from one window before the oldest tracked merge.
-  const scoutSteps = [...new Set(plan.all.flatMap((t) => (typeof t.origin === "string" && t.origin.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])))];
+  const scoutSteps = [...new Set(plan.all.flatMap((t) => (typeof t.origin === "string" && t.origin.startsWith("scout:") ? [scoutStep(t.origin.slice("scout:".length))] : [])))];
   const oldestMerge = Math.min(nowMs, ...plan.all.flatMap((t) => (t.origin?.startsWith("scout:") && merged.has(t.id) ? [merged.get(t.id)!] : [])));
   const survivalRows = scoutSteps.length === 0 ? [] : withoutScoutWaits(sources.ledger(iso(oldestMerge - SCOUT_SURVIVAL_WINDOW_MS), scoutSteps));
   const { tracked } = scoutSurvival(plan, merged, survivalRows, nowMs);
@@ -806,18 +827,19 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
     const reason = `${task.id}: symptom absent 7d; close the unbuilt scout filing.`;
     const existing = rederive.find((a) => a.draft?.id === task.id);
     if (existing) { existing.retire = true; existing.reason = reason; continue; }
-    const step = task.origin!.slice("scout:".length);
+    const cause = task.origin!.slice("scout:".length);
+    const step = scoutStep(cause);
     rederive.push({ class: "file-uncovered-symptom", target: step, origin: task.origin!, retire: true, reason,
       draft: { id: task.id, path: plan.shards.get(task.id)!, files: task.files ?? [] },
-      symptom: { step, older: 0, newer: 0, total: 0, files: task.files ?? [], reasons: [] } });
+      symptom: { step, ...(cause.includes("#") ? { cause } : {}), older: 0, newer: 0, total: 0, files: task.files ?? [], reasons: [] } });
   }
-  return { rederive, testOnlyDrafts: left, symptoms, covered: symptoms.filter((s) => covered.has(s.step)).map((s) => s.step), uncovered, repeats, selected, budget, openQueue: plan.open.length, unprioritizedShare, blocked, tracked };
+  return { rederive, testOnlyDrafts: left, symptoms, covered: symptoms.filter((s) => covered.has(s.cause ?? s.step)).map((s) => s.cause ?? s.step), uncovered, repeats, selected, budget, openQueue: plan.open.length, unprioritizedShare, blocked, tracked };
 }
 
 const scoutStem = (step: string): string => `scout-${slug(step, 60).replace(/-+$/, "")}`;
 /** The name of a filing's test and record, one per symptom; with the task's own id where another test has the plain name. */
 const filingStem = (symptom: ScoutFilingSymptom, taskId: string): string =>
-  symptom.nameTaken ? `${scoutStem(symptom.step)}-${taskId.toLowerCase()}` : scoutStem(symptom.step);
+  symptom.nameTaken ? `${scoutStem(symptom.cause ?? symptom.step)}-${taskId.toLowerCase()}` : scoutStem(symptom.cause ?? symptom.step);
 /** The bare names of the test files among `paths`: no two test files may share one, whatever their folders. */
 const testNames = (paths: readonly string[]): string[] => paths.flatMap((path) => /([^/\\]+)\.test\.ts$/.exec(path)?.[1] ?? []);
 
@@ -872,7 +894,7 @@ function scoutShardOver(symptom: ScoutFilingSymptom, taskId: string, population:
       : repeat && !isAttemptEnd(repeat.step) ? `THE SCOUT'S REPEATED ERROR — ${repeat.step} came back all day on a daemon without progress, and no task tracks it`
       : repeat ? `THE SCOUT'S REPEATED FAULT — ${repeat.step} ended "${repeat.ending}" ${most?.most} times in one day for one task or pull request, and no task tracks it`
       : `THE SCOUT'S UNCOVERED RECURRING SYMPTOM — ${symptom.step} landed ${symptom.total} ledger rows across the trailing window and no task cites it`,
-    origin: scoutOrigin(symptom.step),
+    origin: scoutOrigin(symptom.cause ?? symptom.step),
     files: [...files, testPath],
     // OBSERVED 2026-12-27: builders declined or reopened these tasks because "the failure rows were not supplied".
     ledgerEvidence: { steps: [repeat?.step ?? symptom.step], window_days: WINDOW_DAYS },
@@ -912,7 +934,7 @@ export function scoutFilings(selected: readonly ScoutFilingSymptom[], mint: () =
   const names = new Set(tests !== undefined && existsSync(tests) ? testNames(readdirSync(tests, { recursive: true, encoding: "utf8" })) : []);
   return selected.map((found) => {
     const taskId = mint();
-    const stem = scoutStem(found.step);
+    const stem = scoutStem(found.cause ?? found.step);
     const symptom = names.has(stem) ? { ...found, nameTaken: true } : found;
     names.add(stem);
     if (minted.has(taskId)) throw new Error(`scout gardener: the id minter returned ${taskId} twice in one pass`);
@@ -1060,7 +1082,7 @@ export function scoutGardenSpec(
     const recent = retiringSteps.length === 0 ? new Set() : recentScoutSteps(withoutScoutWaits(full.ledger(iso(nowMs - SCOUT_WINDOW_MS), retiringSteps)), nowMs);
     const rewrites: Array<{ rel: string; step: string; origin: string; text: string; retired?: boolean }> = [];
     for (const draft of drafts) {
-      if (running.has(draft.id) || (draft.retire && recent.has(draft.step))) continue;
+      if (running.has(draft.id) || (draft.retire && recent.has(draft.origin.slice("scout:".length)))) continue;
       const path = join(ws.root, draft.path);
       if (!existsSync(path)) {
         deps.log("scout.record_refused", {
@@ -1107,11 +1129,11 @@ export function scoutGardenSpec(
         ...(settled ? { settledRecords: () => settled } : {}) });
       return { ...inventory, selected: await withHeldFix(full, plan, await withEarlierFixes(full, plan, inventory.selected)) };
     },
-    fingerprint: (i) => `${i.selected.map((s) => `${s.step}:${s.total}`).join("|")}:${JSON.stringify(i.rederive)}:${i.budget}:${i.blocked}:${existsSync(deferredDrafts)}`,
+    fingerprint: (i) => `${i.selected.map((s) => `${s.cause ?? s.step}:${s.total}`).join("|")}:${JSON.stringify(i.rederive)}:${i.budget}:${i.blocked}:${existsSync(deferredDrafts)}`,
     unfinished: (i) => i.selected.length > 0 || i.rederive.length > 0,
     measuredLater: SCOUT_CLASSES,
     candidates: (i) => [...i.rederive, ...i.selected.map((symptom) => ({
-      class: "file-uncovered-symptom" as const, target: symptom.step, origin: scoutOrigin(symptom.step), symptom,
+      class: "file-uncovered-symptom" as const, target: symptom.step, origin: scoutOrigin(symptom.cause ?? symptom.step), symptom,
       reason: symptom.repeat ? `${symptom.step} was reached on a daemon and no task tracks it.` : `${symptom.step} landed ${symptom.total} ledger rows (${symptom.older} then ${symptom.newer}) and no task or scorecard covers it.`,
     }))],
     scorecard: (i) => ({
@@ -1152,7 +1174,7 @@ export function scoutGardenSpec(
         mkdirSync(shardDir, { recursive: true });
         const path = join(shardDir, `${f.taskId}-${filingStem(f.symptom, f.taskId)}.yaml`);
         writeFileSync(path, f.text);
-        written.push({ rel: relative(ws.root, path), step: f.symptom.step, origin: scoutOrigin(f.symptom.step) });
+        written.push({ rel: relative(ws.root, path), step: f.symptom.step, origin: scoutOrigin(f.symptom.cause ?? f.symptom.step) });
       }
       if (written.length === 0) {
         for (const rewrite of rewrites) writeFileSync(join(ws.root, rewrite.rel), rewrite.text);
