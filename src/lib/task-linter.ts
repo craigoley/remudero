@@ -1242,21 +1242,28 @@ export function proofGrepAlreadyTrueViolations(task: Task, opts: LintOpts = {}):
   current.forEach((c, i) => {
     if (!judged.has(c) || c.satisfied_by || (c as { kind?: unknown }).kind === "guard") return;
     const whitelisted = parseWhitelistedProof(c.proof ?? "");
-    const target = whitelisted && proofGrepPatternAndPath(whitelisted);
+    if (!whitelisted) return;
+    const target = proofGrepPatternAndPath(whitelisted);
     if (!target) return;
     const rawFileText = readGrepProofFile(target.path);
     if (rawFileText === undefined) return;
     const fileText = ownPlanRecordOutsideAcceptance(task.id, target.path, rawFileText) ?? rawFileText;
-    if (grepZeroHitIn(grepSlot(target.path, task.id, rawFileText, fileText), target.pattern, fileText) !== "matched") return;
+    const matched = grepZeroHitIn(grepSlot(target.path, task.id, rawFileText, fileText), target.pattern, fileText) === "matched";
+    const absenceProof = whitelisted.absent === true;
+    if (matched === absenceProof) return;
+    const criterion = `criterion ${i + 1} ("${(c.claim ?? "").slice(0, 60)}")`;
+    const pattern = target.pattern.slice(0, 70);
     violations.push({
       check: "proof-grep-already-true",
       severity: "warn",
-      message:
-        `criterion ${i + 1} ("${(c.claim ?? "").slice(0, 60)}") \`grep:\` pattern "${target.pattern.slice(0, 70)}" ` +
-        `ALREADY MATCHES in ${target.path} on this tree, so proof-discrimination (a proof must fail at ` +
-        "the merge base and pass at head) grades it executed_stale and the build can never go green. " +
-        "Re-anchor the pattern on text the build ADDS, or declare `kind: guard` on the criterion when " +
-        "preservation of existing text is the point.",
+      message: absenceProof
+        ? `${criterion} \`grep-absent:\` pattern "${pattern}": the text is already gone from ${target.path}, ` +
+          "so the proof passes before the build. Re-anchor the pattern on text the build removes."
+        : `${criterion} \`grep:\` pattern "${pattern}" ` +
+          `ALREADY MATCHES in ${target.path} on this tree, so proof-discrimination (a proof must fail at ` +
+          "the merge base and pass at head) grades it executed_stale and the build can never go green. " +
+          "Re-anchor the pattern on text the build ADDS, or declare `kind: guard` on the criterion when " +
+          "preservation of existing text is the point.",
     });
   });
   return violations;
