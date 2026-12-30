@@ -390,8 +390,9 @@ export function reservationFloorFrom(ids: number[] | "unknown"): number | "unkno
 
 export interface RemoteRefReserver {
   /** A payload unique to THIS writer. Two writers must never produce the same value, or a
-   *  shared-anchor remote (which treats a matching push as a no-op success) stops locking. */
-  mintAnchor(): string;
+   *  shared-anchor remote (which treats a matching push as a no-op success) stops locking.
+   *  `requireFilingBranch` guards the holder recorded by a single-ID mint. */
+  mintAnchor(requireFilingBranch?: boolean): string;
   /** The branch that will file this reservation, when the reserver can determine one. `main`
    *  cannot ever be that filer, so {@link reserveTaskIdRemote} refuses before it writes a claim
    *  that a later branch could never match. */
@@ -767,7 +768,7 @@ type ReserverProtocolInput = Omit<RemoteReserveDeps, "run" | "policyCurrency"> &
 interface ReserverProtocol {
   filingBranch(): Protocol<string>;
   reservedFloor(refresh?: boolean): Protocol<number | "unknown">;
-  mintAnchor(): Protocol<string>;
+  mintAnchor(requireFilingBranch?: boolean): Protocol<string>;
   attempt(taskId: string, anchor: string): Protocol<RemoteReserveOutcome>;
   reclaim(taskId: string): Protocol<RemoteReserveOutcome>;
   recordFilingBranch(taskId: string, branch: string): Protocol<boolean>;
@@ -800,11 +801,14 @@ function reserverProtocol(deps: ReserverProtocolInput): ReserverProtocol {
       if (floor === undefined || refresh) floor = reservationFloorFrom(yield* remoteReservedTaskIdsSteps(run));
       return floor;
     },
-    *mintAnchor() {
+    *mintAnchor(requireFilingBranch = false) {
       const made = deps.anchor
         ? { sha: deps.anchor() }
         : yield* commitReservationAnchorSteps(run, function* () {
           const branch = yield* filingBranch();
+          if (requireFilingBranch && branch === "unknown") {
+            throw new TaskIdReservationError("no branch to hold this id; pass --branch <name>", { outcome: "local" });
+          }
           const message = yield* computed(() => formatReservationAnchorMessage({
             branch,
             pid: process.pid,
@@ -947,7 +951,7 @@ export function gitRemoteRefReserver(deps: RemoteReserveDeps): RemoteRefReserver
     filingBranch: () => driveSync(p.filingBranch()),
     lastAttemptStderr: p.lastAttemptStderr,
     reservedFloor: (refresh?: boolean) => driveSync(p.reservedFloor(refresh)),
-    mintAnchor: () => driveSync(p.mintAnchor()),
+    mintAnchor: (requireFilingBranch) => driveSync(p.mintAnchor(requireFilingBranch)),
     attempt: (taskId, anchor) => driveSync(p.attempt(taskId, anchor)),
     reclaim: (taskId) => driveSync(p.reclaim(taskId)),
     takeoverOf: p.takeoverOf,
@@ -958,7 +962,7 @@ export function gitRemoteRefReserver(deps: RemoteReserveDeps): RemoteRefReserver
 
 /** {@link RemoteRefReserver} with its git awaited: the daemon loop's reserver (W1-T13183). */
 export interface AsyncRemoteRefReserver {
-  mintAnchor(): Promise<string>;
+  mintAnchor(requireFilingBranch?: boolean): Promise<string>;
   filingBranch?(): Promise<string>;
   attempt(taskId: string, anchor: string): Promise<RemoteReserveOutcome>;
   reclaim?(taskId: string): Promise<RemoteReserveOutcome>;
@@ -987,7 +991,7 @@ export function gitRemoteRefReserverAsync(deps: RemoteReserveAsyncInput): AsyncR
     filingBranch: () => driveAsync(p.filingBranch()),
     lastAttemptStderr: p.lastAttemptStderr,
     reservedFloor: (refresh?: boolean) => driveAsync(p.reservedFloor(refresh)),
-    mintAnchor: () => driveAsync(p.mintAnchor()),
+    mintAnchor: (requireFilingBranch) => driveAsync(p.mintAnchor(requireFilingBranch)),
     attempt: (taskId, anchor) => driveAsync(p.attempt(taskId, anchor)),
     reclaim: (taskId) => driveAsync(p.reclaim(taskId)),
     takeoverOf: p.takeoverOf,
@@ -1111,13 +1115,14 @@ export function reserveTaskIdRemote(
   reserver: RemoteRefReserver,
   opts: ReserveRemoteOpts = {},
 ): RemoteReservationHandle {
-  return driveSync(reserveRemoteSteps(startId, reserver, opts));
+  return driveSync(reserveRemoteSteps(startId, reserver, opts, true));
 }
 
 function* reserveRemoteSteps(
   startId: number,
   reserver: RemoteRefReserver | AsyncRemoteRefReserver,
   opts: ReserveRemoteOpts,
+  requireFilingBranch = false,
 ): Protocol<RemoteReservationHandle> {
   const maxScan = opts.maxScan ?? 50;
   const idFor = opts.idFor ?? ((n: number) => `W1-T${n}`);
@@ -1142,7 +1147,7 @@ function* reserveRemoteSteps(
       { taskId: idFor(from), ref: taskIdReservationRef(idFor(from)), outcome: "local" },
     );
   }
-  const anchor = yield* call(() => reserver.mintAnchor());
+  const anchor = yield* call(() => reserver.mintAnchor(requireFilingBranch));
   const anchorProblem = reservationAnchorProblem(anchor);
   if (anchorProblem) {
     throw new TaskIdReservationError(

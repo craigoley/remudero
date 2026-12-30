@@ -133,7 +133,7 @@ test("W1-T3596: every declared instance carries all seven required fields", () =
   // shadow maintenance instance (W1-T14552), wreckterra as a shadow product instance (W1-T14594), askthebot as a
   // shadow instance (W1-T17648), wordisles as a shadow instance (W1-T17908), and wildtrails and neondrift as shadow
   // instances (W1-T18662).
-  assert.deepEqual(names.sort(), ["askthebot", "console", "core", "neondrift", "oleyarcade", "ops", "site", "wildtrails", "wordisles", "wreckterra"], "W1-T18662: the topology is exactly these ten");
+  assert.deepEqual(names.sort(), ["askthebot", "console", "core", "neondrift", "oleyarcade", "ops", "roguedescent", "site", "wildtrails", "wordisles", "wreckterra"], "W1-T20063: the topology is exactly these eleven");
 
   for (const name of names) {
     // Fields are the 4-space-indented keys following this name, up to the next 2-space key.
