@@ -748,6 +748,46 @@ if [ -n "$head_old_sha" ] && [ "$head_old_sha" != "$zero_sha" ] && [ "$head_sha"
 fi
 # END open-PR body proof precheck
 
+# BEGIN trusted plan lint (W1-T11763) — a plan diff is linted here where the proof sandbox cannot start, or it is held.
+# MEASURED 2026-11-08: #17406 was pushed from a Mac with two deterministic proof errors in its shards, because the lint
+# read the absent sandbox as "could not run", and hosted review found them one CI cycle later. Host path only: a push of
+# this checkout's own tree, and any host where bwrap starts, still leave the lint to CI (W1-T12510). git-push.ts's
+# prePushPlanLint runs the GATE ROOT's lint over the pushed commit as data (trustedPlanLintOverCandidate); it runs nothing
+# the candidate carries. A push with no plan/ change starts none of it.
+plan_lint_held=0
+if [ "$own_tree" -eq 0 ]; then
+  plan_lint_shas="$(printf '%s\n' "$push_lines" | while read -r _local_ref local_sha remote_ref _remote_sha; do
+    case "$remote_ref" in refs/heads/*) [ "$local_sha" = "$zero_sha" ] || printf '%s ' "$local_sha" ;; esac
+  done)"
+  [ -n "$push_lines" ] || plan_lint_shas="HEAD"
+  plan_lint_needed=0
+  for plan_lint_sha in $plan_lint_shas; do
+    git diff --quiet --no-ext-diff "origin/main...$plan_lint_sha" -- plan/ 2>/dev/null || plan_lint_needed=1
+  done
+  if [ "$plan_lint_needed" -eq 0 ]; then
+    :
+  elif [ -n "$tsx_loader" ] && [ -f "$gate_root/src/lib/git-push.ts" ]; then
+    RMD_PREPUSH_LINES="$push_lines" node --import "$tsx_loader" -e '
+      const { pathToFileURL } = require("node:url");
+      const gateRoot = process.env.RMD_GATE_ROOT;
+      import(pathToFileURL(gateRoot + "/src/lib/git-push.ts").href).then((p) => {
+        if (typeof p.prePushPlanLint === "function") process.exit(p.prePushPlanLint(process.env.RMD_PREPUSH_LINES, { gateRoot }));
+        console.error("pre-push: plan lint — this gate root has no trusted plan lint: skipped, NOT passed");
+        process.exit(0);
+      }).catch((e) => { console.error("pre-push: plan lint HELD this push: the gate root\x27s lint could not start: " + (e.message ?? e)); process.exit(3); });
+    '
+    rc=$?
+    if [ "$rc" -eq 1 ]; then
+      fail=1
+    elif [ "$rc" -ne 0 ]; then
+      plan_lint_held=1
+    fi
+  else
+    echo "pre-push: plan lint — no loader or src/lib/git-push.ts under $gate_root: skipped, NOT passed" >&2
+  fi
+fi
+# END trusted plan lint
+
 if [ "$fail" -ne 0 ]; then
   echo "" >&2
   echo "pre-push REFUSED. These are checks CI runs on this diff; fixing them here costs one" >&2
@@ -756,6 +796,12 @@ if [ "$fail" -ne 0 ]; then
   echo "To push anyway (an emergency, and it will be judged on the PR):" >&2
   echo "  RMD_PREPUSH_GATES=0 git push ..." >&2
   exit 1
+fi
+
+# Exit 3 is a hold: not a violation (1) and not an unreadable check (2). No lint verdict exists, so nothing is published.
+if [ "$plan_lint_held" -ne 0 ]; then
+  echo "pre-push HELD (exit 3): this plan diff has no lint verdict, so it stays unpublished. The lines above name why." >&2
+  exit 3
 fi
 
 exit 0
