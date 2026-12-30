@@ -34012,9 +34012,11 @@ async function runSweepPinned(
           : overrideUnread ? "whether an operator override stands could not be read"
           : deps.dryRun || !mergeActionable || deps.lightPassScope !== undefined ? "this pass starts no fix round" : undefined;
         // A low-risk stop that the judge was only unsure of names no fault to repair, so the second model is asked before the round.
-        const askBeforeFix = riskStopFix !== undefined && riskStopFixRefused === undefined && hold === undefined && deps.settleStandingStop !== undefined &&
-          !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`) && standingRiskStop(ledgerLines, pr)?.beforeFix === true;
-        riskStopFixDue = riskStopFix !== undefined && riskStopFixRefused === undefined && !askBeforeFix;
+        const askFirst = riskStopFix !== undefined && riskStopFixRefused === undefined && hold === undefined && deps.settleStandingStop !== undefined &&
+          standingRiskStop(ledgerLines, pr)?.beforeFix === true;
+        // W1-T20006: while another round runs on this head it is not asked yet, and its own round is not due either (#25560).
+        const askBeforeFix = askFirst && !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`);
+        riskStopFixDue = riskStopFix !== undefined && riskStopFixRefused === undefined && !askFirst;
         // W1-T19179: with its fix round behind it, the stop is settled without a person. A hold or a pass that takes no action leaves it.
         const settling = refused && !armedByGitHub && hold === undefined && !overrideUnread && !deps.dryRun && mergeActionable &&
           deps.lightPassScope === undefined && !inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`) &&
