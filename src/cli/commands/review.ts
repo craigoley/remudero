@@ -1,3 +1,4 @@
+import { routeReviewFindingNextActions } from "../../lib/review-finding-routes.js";
 import { logText } from "../../lib/log-text.js";
 import { createHash } from "node:crypto";
 import { parse as parseYaml } from "yaml";
@@ -88,7 +89,7 @@ import { readSyntheticRecord } from "../../lib/synthetic-tasks.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { targetProfileFor } from "../../lib/target-profiles.js";
 import { isTestRunner } from "../../lib/live-write-guard.js";
-import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, settleReviewOutboxEntry, type PostReviewPendingResult, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, admittedProofTests, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, failedRecordCleanupRefusal, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type ReviewAdmission, type PostReviewStatusGuardedOpts, recordNotesOnlyDiff } from "../../lib/review.js";
+import { REVIEW_CONTEXT, REVIEW_ENGINE_REVISION, reviewLanePr, settleReviewOutboxEntry, type PostReviewPendingResult, applyVerdictStability, applyReviewStatusHistoryGuard, readReviewStatusHistory, type ReviewStatusHistoryReader, buildReviewPrompt, reviewVisualEvidence, reviewScopeContext, reviewPlacementAdmitted, admittedProofTests, cappedAnnotation, cappedOverrideFromLedger, UNCERTIFIED_PASS_HELD, cappedWordingApplies, decideAutoMergeArm, fetchPrLifecycle, fetchPrLifecycleAsync, floorDegradedAnnotation, judgeRubric, rubricAdvisorySection, scopeAdvisorySection, inverseScopeAdvisorySection, unwiredExportAdvisorySection, keywordOnlyAnnotation, markUnbackedBodyGuards, parseAcceptanceBlock, parseReviewerUnable, parseReviewerVerdictClauses, parseReviewerVerdicts, postReviewCommentGuarded, postReviewPending, postReviewStatus, postReviewStatusGuarded, postUnreadTaskHoldGuarded, reviewDescriptionWithCodeProvenance, reviewCodeShaFromDescription, semanticJudgementRefusal, reviewPendingDescriptionWithOwner, reviewLiveStatusWriterRun, reviewStatusOwnerRun, reviewFollowUps, followUpFindingsSection, readReviewStatusEntry, reviewStatusEntryFromCombined, priorReviewVerdictFromLedger, priorHeadFindingsFromLedger, priorHeadReviewRows, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, planOnlyDiff, reviewerOutcome, reviewerRerunDecision, reviewerVerdictContract, reviewEvidenceStrength, claimReviewDecision, preparePromisedReviewDecision, reviewTaskIdEvidenceAsync, satelliteReservationRead, reviewContractDigest, reviewTaskNarrative, type ReviewTaskNarrativeInput, reviewInputDigest, reviewLedgerLegibilityFields, reviewLedgerReasons, unmetReviewCriteria, proofConcludedNothing, failedRecordCleanupRefusal, releaseWithheldReviewClaim, type ReleaseReviewClaimIo, resolvePlanCriteriaAtHeadAsync, type PlanCriteriaAtHeadDivergence, type CriterionVerdict, type ReviewVerdict, type PlanLintOutcome, type ReviewEvaluatorProvenance, type ReviewStatusHistory, type ReviewAdmission, type PostReviewStatusGuardedOpts, recordNotesOnlyDiff } from "../../lib/review.js";
 import { resolveReviewProviderProvenance, reviewProviderProvenanceLedgerFields } from "../../lib/review-provider-provenance.js";
 import { coAuthorsOrUnread, CROSS_LAB_REVIEWER_STEP, crossLabReviewerPreference, headProviderClaimsOf, readPrCoAuthors } from "../../lib/review-cross-lab.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
@@ -3876,6 +3877,24 @@ export async function runReview(host: ReviewCommandHost, args: {
   // classify re-raised keys on settled heads (REVIEW_RUN_SETTLED_STEPS). Use the final decision digest.
   recordReviewFindings(findingCapture, { taskId: task.id, prUrl, headSha, decisionDigest,
     provenance: { ...evaluatorProvenance, servedModelReason: reviewerServedModelReason }, log });
+  const laneCreatedAt = reviewLanePr.getStore();
+  const routeHistorySince = prCreatedAt ?? (laneCreatedAt?.prUrl === prUrl ? laneCreatedAt.createdAt : undefined);
+  if (findingCapture.findings.length > 0) try {
+    for (const route of routeReviewFindingNextActions(findingCapture, verdict,
+      { taskId: task.id, prUrl, headSha, decisionDigest }, await readLedgerUnionRecords(dirname(args.ledgerPath), { step: ["review.finding_routed"],
+        ...(routeHistorySince === undefined ? {} : { since: routeHistorySince }), where: row => row.pr_url === prUrl,
+        onUnreadArchive: () => { throw new Error("finding route history unreadable"); },
+        onUnreadLive: () => { throw new Error("finding route history unreadable"); },
+        onUnreadDirectory: () => { throw new Error("finding route history unreadable"); } }))) {
+      try {
+        log("review.finding_routed", route);
+      } catch (error) {
+        console.warn("review.finding_routed receipt unavailable:", error);
+      }
+    }
+  } catch (error) {
+    console.warn("review.finding_routed receipt unavailable:", error);
+  }
   log("review.posted", reviewPostedRow);
   if (inputDigest !== undefined) settleReviewOutboxEntry(args.ledgerPath, prUrl, inputDigest);
   await writeReviewEvidenceRecord(reviewPostedRow, task.catalog).catch(error => {

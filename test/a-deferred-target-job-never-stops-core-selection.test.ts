@@ -15,7 +15,7 @@ import { setImmediate as flush } from "node:timers/promises";
 import { test } from "node:test";
 
 import {
-  runDaemon, TARGET_JOB_STALL_BOUND_MS, type DaemonDeps, type DaemonKick, type TargetJobStallInfo,
+  runDaemon, TARGET_JOB_STALL_BOUND_MS, type DaemonDeps, type DaemonKick, type SignalDrain, type TargetJobStallInfo,
 } from "#src/lib/daemon.js";
 import { escalateTargetJobStalled, TARGET_JOB_STALL_ESCALATED_STEP } from "#src/lib/escalation-catalogue.js";
 import type { IssueGateway } from "#src/lib/escalate.js";
@@ -62,6 +62,9 @@ interface DriveOpts {
   /** "unwired" leaves both target-job deps off; "throws" makes the durable job read throw. */
   jobs?: ReadonlyArray<DaemonKick & { repo: string }> | "unwired" | "throws";
   outcome?: JobOutcome;
+  targetWork?: () => Promise<void>;
+  onCoreStart?: (signalDrain: SignalDrain) => Promise<void>;
+  handoffAfterCore?: DaemonDeps["handoff"];
   /** A core console kick, pending until the daemon clears it. */
   kick?: string;
   onTargetJobStalled?: (info: TargetJobStallInfo) => void | Promise<void>;
@@ -75,6 +78,8 @@ async function drive(opts: DriveOpts) {
   let pending = opts.jobs === "unwired" || opts.jobs === "throws" ? [] : [...(opts.jobs ?? [JOB])];
   let kick = opts.kick;
   let tick = 0;
+  let signalDrain!: SignalDrain;
+  let stale = false;
   let nowMs = opts.startMs ?? T0;
   const settlers: Array<{ id: string; at?: number; settle: () => void }> = [];
   const settledChildren: Array<{ tick: number; id: string }> = [];
@@ -105,7 +110,12 @@ async function drive(opts: DriveOpts) {
       await flush();
     },
     refreshMerged: () => (id: string) => done.has(id),
-    checkFreshness: () => ({ stale: false }),
+    checkFreshness: () => stale ? {
+      stale: true, oldSha: "a".repeat(40), newSha: "b".repeat(40), staleSinceMs: nowMs - 120 * MIN,
+      changes: [{ sha: "b".repeat(40), subject: "fix: update worker", files: ["src/lib/worker.ts"] }],
+    } : { stale: false },
+    handoff: opts.handoffAfterCore,
+    registerSignalDrain: (drain: SignalDrain) => { signalDrain = drain; return () => {}; },
     checkStop: () => (tick > opts.ticks ? "test tick cap" : undefined),
     readLedgerLines: () => [],
     adoptRunChildren: () => adopted,
@@ -126,6 +136,8 @@ async function drive(opts: DriveOpts) {
     },
     runOne: async (id: string): Promise<RunResult> => {
       events.push({ tick, kind: "core", id });
+      if (opts.onCoreStart) await opts.onCoreStart(signalDrain);
+      stale = opts.handoffAfterCore !== undefined;
       await flush();
       done.add(id);
       return merged(id);
@@ -139,6 +151,7 @@ async function drive(opts: DriveOpts) {
         events.push({ tick, kind: "target", id: job.taskId });
         const outcome = opts.outcome ?? "dispatch-and-end";
         if (outcome.startsWith("dispatch")) onDispatch?.();
+        if (opts.targetWork) await opts.targetWork();
         if (outcome === "dispatch-and-end") {
           pending = pending.filter((p) => p.origin !== job.origin);
           return { state: "ended" as const };
@@ -152,7 +165,8 @@ async function drive(opts: DriveOpts) {
     } } : {}),
   } as unknown as DaemonDeps;
   const summary = await runDaemon(plan([...settlers.map((s) => s.id), ...(opts.core ?? [])]), deps,
-    { laneCount: opts.laneCount, max: 40, pollIntervalMs: 1000, ...(opts.wipLimit !== undefined ? { wipLimit: opts.wipLimit } : {}) });
+    { laneCount: opts.laneCount, max: 40, pollIntervalMs: 1000,
+      ...(opts.targetWork ? { sweepWallClockBoundMs: 200, freshnessMaxDrainWaitMs: 0, freshnessMinLifetimeMs: 0, freshnessQuietWindowMs: 0 } : {}), ...(opts.wipLimit !== undefined ? { wipLimit: opts.wipLimit } : {}) });
   settleAll();
   const inTick = (n: number) => rows.filter((r) => r.tick === n);
   const coreSelected = (n: number) => inTick(n).some((r) => (r.step === "dispatch.selection_timing" && r.fields.site === "tick")
@@ -209,6 +223,91 @@ test("W1-T14600 criterion 1: only a job that dispatched in this tick ends the ti
   const run = await drive({ laneCount: 2, ticks: 1, core: ["C1"], outcome: "dispatch-and-resume" });
   assert.deepEqual(run.events.map((e) => [e.tick, e.kind, e.id]), [[1, "target", "WRECK-T1"]], "no core task started in the dispatching tick");
   assert.equal(run.coreSelected(1), false, "the dispatching tick ended before core selection");
+});
+
+test("W1-T19638 criterion 1: core refills a free lane while an admitted target job child is unsettled", async () => {
+  let release!: () => void;
+  const work = new Promise<void>((resolve) => { release = resolve; });
+  let targetSettled = false;
+  let coreStartedWhileTargetRan = false;
+  let fallback: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const run = await drive({ laneCount: 2, ticks: 1, core: ["C1"],
+      targetWork: async () => {
+        fallback = setTimeout(release, 200);
+        await work;
+        targetSettled = true;
+      },
+      onCoreStart: async () => {
+        coreStartedWhileTargetRan = !targetSettled;
+        release();
+      },
+    });
+    assert.deepEqual(run.events.map(({ tick, kind }) => [tick, kind]), [[1, "target"], [1, "core"]]);
+    assert.ok(coreStartedWhileTargetRan);
+  } finally {
+    clearTimeout(fallback);
+    release();
+  }
+});
+
+test("SIGTERM drain waits for an admitted target job", async () => {
+  let release!: () => void;
+  const work = new Promise<void>((resolve) => { release = resolve; });
+  let drainedEarly = false;
+  let fallback: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const run = await drive({ laneCount: 2, ticks: 1, core: ["C1"],
+      targetWork: () => {
+        fallback = setTimeout(release, 200);
+        return work;
+      },
+      onCoreStart: async (signalDrain) => {
+        let drained = false;
+        const exit = signalDrain("SIGTERM").then(() => { drained = true; });
+        await flush();
+        drainedEarly = drained;
+        release();
+        await exit;
+      },
+    });
+    assert.equal(run.summary.stopReason, "stopped");
+    assert.ok(run.events.some(({ kind }) => kind === "core"));
+    assert.equal(drainedEarly, false);
+  } finally {
+    clearTimeout(fallback);
+    release();
+  }
+});
+
+test("freshness restart hands off at its drain bound while an admitted target job is running", async () => {
+  let release!: () => void;
+  const work = new Promise<void>((resolve) => { release = resolve; });
+  let targetSettled = false;
+  let fallback: ReturnType<typeof setTimeout> | undefined;
+  try {
+    const run = await drive({ laneCount: 2, ticks: 3, core: ["C1"],
+      handoffAfterCore: {
+        enabled: () => true,
+        begin: async () => ({
+          runId: "standby", pid: 4242, slot: { dir: "/slots/b", sha: "b".repeat(40) },
+          ready: async () => true, yieldTo: () => {}, abort: () => {},
+        }),
+      },
+      targetWork: async () => {
+        fallback = setTimeout(release, 1000);
+        await work;
+        targetSettled = true;
+      },
+    });
+    assert.equal(run.summary.stopReason, "stale");
+    assert.equal(run.summary.handedOff, true);
+    assert.ok(run.rows.some(({ step }) => step === "daemon.freshness_drain.completed"));
+    assert.equal(targetSettled, false);
+  } finally {
+    clearTimeout(fallback);
+    release();
+  }
 });
 
 test("W1-T14600 criterion 2: with 3 lanes, WIP room for 3 and one core child in flight, the pending job runs in that tick", async () => {

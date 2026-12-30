@@ -19,6 +19,7 @@ import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { basename } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
 import { RmdError } from "./errors.js";
+import type { TaskScratchOmission } from "./porcelain-status.js";
 import { buildRiskJudgeSpawnArgs, resolveRiskJudgeMount, scrubRiskJudgeText } from "./risk-judge.js";
 import { judgeShadowOnlyArm, shadowJudgeCall } from "./judge-shadow.js";
 import { loadMounts, mountsPath, type Mount } from "./mounts.js";
@@ -607,7 +608,7 @@ export type RoundEndTrigger = "recycle" | "restart";
  * `handed_off` verdict instead of a generic `run.error`. */
 export class QuietRoundEndedError extends RmdError {
   readonly reasonClass = "quiet_round_ended" as const;
-  constructor(readonly detail: { checkpointSha?: string; reason: string; trigger?: RoundEndTrigger; undeclaredPaths?: string[] }) {
+  constructor(readonly detail: { checkpointSha?: string; reason: string; trigger?: RoundEndTrigger; undeclaredPaths?: string[]; omittedScratch?: TaskScratchOmission }) {
     super("quiet_round_ended", 1, `worker round ended ${detail.trigger === "recycle" ? "for a pending container recycle" : detail.trigger === "restart" ? "for a latched daemon restart" : "by the quiet-worker watchdog"}: ${detail.reason}`, detail);
     this.name = "QuietRoundEndedError";
   }

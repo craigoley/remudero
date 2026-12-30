@@ -122,7 +122,7 @@
     "changelog": "commit-and-tag-version"
   },
   "dependencies": {
-    "@anthropic-ai/claude-agent-sdk": "^0.3.354",
+    "@anthropic-ai/claude-agent-sdk": "^0.3.358",
     "@modelcontextprotocol/sdk": "^1.32.3",
     "@swc/core": "^1.16.32",
     "acorn": "8.19.2",

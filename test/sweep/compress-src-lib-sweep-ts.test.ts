@@ -316,3 +316,56 @@ test("W1-T19846: the compressed file keeps its executable tokens", (t) => {
   assert.ok(countCommentLines(source, SOURCE_PATH).comments < countCommentLines(before, SOURCE_PATH).comments,
     "the token comparison must accompany a real comment reduction");
 });
+
+test("W1-T20000: comment compression preserves executable code", (t) => {
+  const before = compressionPinBase(SOURCE_PATH, import.meta.url);
+  if (before === undefined) return t.skip(INERT_PIN);
+  const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before),
+    "compression preserves executable tokens and line-break boundaries");
+  const previous = countCommentLines(before, SOURCE_PATH).comments;
+  const comments = countCommentLines(source, SOURCE_PATH).comments;
+  assert.ok(comments > 0 && comments < previous, `comments must decrease: ${previous} -> ${comments}`);
+  t.diagnostic(`comment lines: ${previous} -> ${comments}`);
+});
+
+test("W1-T20000: the compressed file keeps its executable tokens", (t) => {
+  const before = compressionPinBase(SOURCE_PATH, import.meta.url);
+  if (before === undefined) return t.skip(INERT_PIN);
+  const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before),
+    "a changed statement must fail the shared comparator");
+  const emit = (text: string) => transformSync(text, {
+    loader: "ts", format: "esm", legalComments: "none", minifyWhitespace: true,
+  }).code;
+  assert.ok(emit(source) === emit(before), "emitted JavaScript must remain unchanged");
+  assert.ok(countCommentLines(source, SOURCE_PATH).comments < countCommentLines(before, SOURCE_PATH).comments,
+    "the token comparison must accompany a real comment reduction");
+});
+
+/** The whole numbers in the comment directly above the light-pass walk limit, without thousands separators. */
+function walkLimitFigures(source: string): string[] {
+  const lines = source.split("\n");
+  const declaration = lines.findIndex((line) => line.startsWith("export const LIGHT_PASS_WALK_LIMIT_MS"));
+  assert.ok(declaration > 0, "the light-pass walk limit must be declared");
+  let first = declaration;
+  while (first > 0 && /^\s*(?:\/\*|\*|\/\/)/.test(lines[first - 1]!)) first--;
+  return (lines.slice(first, declaration).join("\n").match(/\d[\d,]*/g) ?? []).map((figure) => figure.replaceAll(",", ""));
+}
+
+test("W1-T20000: compressed comments retain historical measurements", (t) => {
+  const before = compressionPinBase(SOURCE_PATH, import.meta.url);
+  if (before === undefined) return t.skip(INERT_PIN);
+  const source = readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
+  const kept = walkLimitFigures(source);
+  const measured = walkLimitFigures(before);
+  // The compression rewords the sentence, so the base is asked for each number and not for the new phrase.
+  const evidence = [["1794", "1,794 passes"], ["38", "38 s median"], ["111", "111 s p90"], ["383", "383 s maximum"]] as const;
+  for (const [figure, phrase] of evidence) {
+    assert.ok(source.includes(phrase), `compressed comments must retain ${phrase}`);
+    assert.ok(kept.includes(figure), `the walk limit's comment must retain ${figure}: ${kept.join(" ")}`);
+    assert.ok(measured.includes(figure), `the pinned comment must contain ${figure}: ${measured.join(" ")}`);
+  }
+  assert.ok(executableTokens(source).join(" ") === executableTokens(before).join(" "),
+    "historical evidence retention must not alter executable code");
+});
