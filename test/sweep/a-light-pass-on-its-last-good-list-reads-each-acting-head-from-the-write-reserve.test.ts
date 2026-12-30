@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import { once } from "node:events";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -27,6 +28,9 @@ const PLAN: Plan = { tasks: [], byId: new Map() };
 const IDLE = { reviewOnly: false, scope: "idle" } as const;
 const HEAD = "a".repeat(40);
 let fixtureNumber = 0;
+// A pass returns before its background refill reads the list again. Left to its own read, that refill spends the next
+// fixture's budget or meets no `gh` stub, so each pass names the list its refill is served.
+const refillViews = new AsyncLocalStorage<OpenPrView[]>();
 
 function fixture(t: TestContext) {
   const { dir: root } = ownedFixtureDir(t, "act-time-reserve");
@@ -94,10 +98,14 @@ function fixture(t: TestContext) {
     readCompare: async () => ({ ahead_by: 0, files: [] }),
     pacer: createGhCallPacer({ minGapMs: 0, rateLimitGapMs: 0, sleep: async () => {} }),
   };
-  const hook = (served?: () => Promise<OpenPrView[]> | undefined) =>
-    buildSweepLightHook("o", repo, { root } as never, effects.ledgerPath, "T12888", PLAN,
+  const hook = (served?: () => Promise<OpenPrView[]> | undefined) => {
+    const pass = buildSweepLightHook("o", repo, { root } as never, effects.ledgerPath, "T12888", PLAN,
       (step, extra) => { logs.push({ step, ...extra }); }, undefined, () => false, () => PLAN,
-      undefined, undefined, { ...ports, openPrViews: served });
+      undefined, undefined, { ...ports,
+        openPrViews: (_scope?: unknown, read?: "pass" | "refill") =>
+          read === "refill" ? Promise.resolve(refillViews.getStore() ?? []) : served?.() });
+    return (scope: typeof IDLE, refill: OpenPrView[] = []) => refillViews.run(refill, () => pass(scope));
+  };
   return { budget, reading, response, shim, repo, endpoint, pull, pr, effects, rows, logs, posted, hook };
 }
 
@@ -105,7 +113,7 @@ type Fixture = ReturnType<typeof fixture>;
 
 async function prime(f: Fixture, hook: ReturnType<Fixture["hook"]>) {
   f.effects.continueReviewAdmissions = () => false;
-  await hook(IDLE);
+  await hook(IDLE, [f.pr]);
   delete f.effects.continueReviewAdmissions;
   assert.deepEqual(f.posted, []);
   assert.equal(f.logs.some((row) => row.step === "sweep_light.views_fallback"), false);
