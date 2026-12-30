@@ -1,7 +1,8 @@
 import { ledgerRowsFor } from "./ledger-union.js";
 import { threadName } from "./thread-names.js";
 import { leftBehindReason } from "./left-behind-work.js";
-import { recordCashAccounting, validCashIdentity, cashIdentityMatches, cashEndpointIdentity, type CashRequestIdentity, type CashReservation, type CashAccountingEvidence } from "./cash-accounting.js";
+import { MODEL_HOST_DEFAULT } from "./secret-boundary.js";
+import { recordCashAccounting, validCashIdentity, cashIdentityMatches, cashEndpointIdentity, type CashRequestIdentity, type CashReservation, type CashAccountingEvidence, type CashRequestTokens } from "./cash-accounting.js";
 import { assertCurrentCanaryPilotReservation, assertCurrentCanaryPilotSettlement,
   reserveCurrentCanaryPilotRequest, settleCurrentCanaryPilotRequest } from "./model-canary-pilot-budget.js";
 import { setTimeout as abortableDelay } from "node:timers/promises";
@@ -15,6 +16,7 @@ import { execFileSync, spawn as spawnChild, spawnSync, type ChildProcessWithoutN
 import { execFileRouted } from "./spawn-helper.js";
 import { constants as fsConstants, accessSync, appendFileSync, closeSync, existsSync, fstatSync, lstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import fs from "node:fs";
+import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { codexManagedDenyReadPaths, codexPromptOnlyCwd, underManagedDenyRead, withoutManagedDeniedReadRoots } from "./codex-prompt-only-cwd.js";
 import { homedir } from "node:os";
@@ -5273,7 +5275,8 @@ export async function sendCashRequest(config: Config, input: CashTransportOption
       onEnvelope: (envelope, attempt) => {
         const actualUsd = usageUsd(envelope);
         if (actualUsd !== undefined && actualUsd <= attempt.reservation.reservedUsd && attempt.receipt === undefined)
-          attempt.receipt = settleOpenWeightBudget(config, { requestId: attempt.requestId, identity: attempt.identity, actualUsd, atIso: attempt.atIso });
+          attempt.receipt = settleOpenWeightBudget(config, { requestId: attempt.requestId, identity: attempt.identity, actualUsd, atIso: attempt.atIso,
+            tokens: cashEnvelopeTokens(envelope) });
       },
       canContinue: () => attempts < 2,
       unsent: (attempt, error) => {
@@ -5423,6 +5426,19 @@ export interface OpenWeightAllowanceState {
   reservations: Record<string, AllowanceReservation>;
   /** W1-T14846: settled decision-model dollars per UTC day, the trailing days the share is measured from. */
   decisionDailyUsd?: Record<string, number>;
+  /** W1-T20107: each day's paid requests per deployment. It outlives the day's reset, so the next day's invoice check can read it. */
+  cashDaily?: Record<string, Record<string, CashDayTotal>>;
+}
+
+/** One deployment's paid requests of one UTC day. */
+export interface CashDayTotal {
+  /** Settled and billed requests whose tokens are known. */
+  requests: number;
+  /** Settled and billed requests whose tokens were not given, so `tokens` is short of them. */
+  unmetered: number;
+  /** Requests still held at their reservation: Azure may have billed them, and nothing says for how much. */
+  held: number;
+  tokens: CashRequestTokens & { longContext?: CashRequestTokens };
 }
 
 /** Records the requester and posture for daily allowance accounting. */
@@ -5581,9 +5597,68 @@ function parseOpenWeightAllowance(snapshot: string | undefined, path: string, ut
     throw new Error(`shared cash allowance is already on ${parsed.utcDay}; refusing an older ${utcDay} request`);
   const day = preserveDay ? parsed.utcDay : utcDay;
   const decisionDailyUsd = keptDecisionDays(parsed.decisionDailyUsd, day);
+  // The reset below empties the finished day's rows, so its totals are folded here, once, from all of them.
+  const cashDaily = { ...keptCashDays(parsed.cashDaily, day),
+    ...(parsed.utcDay < day ? { [parsed.utcDay]: cashDayTotals(parsed.reservations) } : {}) };
   return { utcDay: day, fleetCapUsd: parsed.fleetCapUsd,
     reservations: preserveDay || parsed.utcDay === utcDay ? parsed.reservations : {},
-    ...(decisionDailyUsd === undefined ? {} : { decisionDailyUsd }) };
+    ...(decisionDailyUsd === undefined ? {} : { decisionDailyUsd }), ...(Object.keys(cashDaily).length === 0 ? {} : { cashDaily }) };
+}
+
+const CASH_TOKEN_KEYS = ["input", "output", "cacheRead", "cacheCreation"] as const;
+
+/** Keep the readable totals of the days {@link keptDecisionDays} keeps. An unreadable day is dropped, never guessed: the
+ *  invoice check then uses that day's receipts. */
+function keptCashDays(days: unknown, utcDay: string): OpenWeightAllowanceState["cashDaily"] {
+  if (days === undefined || days === null || typeof days !== "object" || Array.isArray(days)) return undefined;
+  const oldest = utcDayBefore(utcDay, DECISION_SHARE_WINDOW_DAYS);
+  const tokens = (value: unknown): boolean => value !== null && typeof value === "object" &&
+    CASH_TOKEN_KEYS.every((key) => validFoundryTokenCount((value as Record<string, unknown>)[key]));
+  const readable = (value: unknown): boolean => {
+    const total = value as Partial<CashDayTotal> | null;
+    return total !== null && typeof total === "object" && [total.requests, total.unmetered, total.held].every(validFoundryTokenCount) &&
+      tokens(total.tokens) && (total.tokens!.longContext === undefined || tokens(total.tokens!.longContext));
+  };
+  const kept = Object.entries(days).filter(([day, totals]) => /^\d{4}-\d{2}-\d{2}$/.test(day) && day >= oldest && day <= utcDay &&
+    totals !== null && typeof totals === "object" && !Array.isArray(totals) && Object.values(totals as object).every(readable));
+  return kept.length === 0 ? undefined : Object.fromEntries(kept) as OpenWeightAllowanceState["cashDaily"];
+}
+
+/** W1-T20107: the paid requests of one day's reservations, per deployment. Folded from the rows, so a settlement is
+ *  counted once, and one that an instance on older code recorded shows as `unmetered`. A request sent to
+ *  Anthropic's own API is left out: it is on another bill. */
+export function cashDayTotals(reservations: OpenWeightAllowanceState["reservations"]): Record<string, CashDayTotal> {
+  const totals: Record<string, CashDayTotal> = {};
+  const tallies: Record<string, ReturnType<typeof longContextTally>> = {};
+  for (const row of Object.values(reservations)) {
+    if (row.deployment === undefined || row.accountingState === "known-unbilled") continue;
+    if (row.identity && URL.parse(row.identity.endpoint)?.hostname === MODEL_HOST_DEFAULT) continue;
+    if (!Object.hasOwn(totals, row.deployment)) {
+      const tally = tallies[row.deployment] = longContextTally(row.deployment);
+      totals[row.deployment] = { requests: 0, unmetered: 0, held: 0,
+        tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0, ...(tally ? { longContext: tally.tokens } : {}) } };
+    }
+    const total = totals[row.deployment]!;
+    if (row.settledUsd === null) { total.held++; continue; }
+    if (!row.tokens) { total.unmetered++; continue; }
+    total.requests++;
+    for (const key of CASH_TOKEN_KEYS) total.tokens[key] += row.tokens[key];
+    tallies[row.deployment]?.add(row.tokens);
+  }
+  return totals;
+}
+
+/** One past day's totals, or undefined when there is no allowance file or it holds none for that day. */
+export async function readCashDayTotals(config: Config, day: string): Promise<Record<string, CashDayTotal> | undefined> {
+  const path = openWeightAllowancePath(config);
+  let snapshot: string;
+  try { snapshot = await readFile(path, "utf8"); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  // Read as the first request of the next day would, so a day that no request has followed yet is folded too.
+  return parseOpenWeightAllowance(snapshot, path, utcDayBefore(day, -1), false).cashDaily?.[day];
 }
 
 /** Keep valid daily summaries in the measurement window. */
@@ -6966,8 +7041,7 @@ export function cashServedModel(named: readonly (string | undefined)[]): { serve
   return latest === undefined ? { servedModel: null, servedModelReason: CASH_SERVED_MODEL_REASONS.unnamed } : { servedModel: latest };
 }
 
-/** One request's token counts, or the sum of several requests'. */
-export interface CashRequestTokens { input: number; output: number; cacheRead: number; cacheCreation: number }
+export type { CashRequestTokens };
 
 /** W1-T20106: Azure picks the long-context rate per REQUEST, and a run's receipt adds many requests up, so its total
  *  cannot say which rate applied. This counts apart the tokens of each request above the line. Undefined for a model
@@ -7139,6 +7213,15 @@ function openWeightEnvelopeUsage(envelope: unknown, usesResponses: boolean): Ope
       ? prompt_tokens_details?.cache_write_tokens : cache_creation_tokens };
 }
 
+/** The token counts of one Azure OpenAI response, in either of its shapes; undefined when they cannot be read. */
+function cashEnvelopeTokens(envelope: unknown): CashRequestTokens | undefined {
+  const reported = (envelope as { usage?: object | null } | null)?.usage;
+  const usage = openWeightEnvelopeUsage(envelope, reported != null && Object.hasOwn(reported, "input_tokens"));
+  const tokens = { input: usage?.prompt_tokens, output: usage?.completion_tokens,
+    cacheRead: usage?.cached_tokens ?? 0, cacheCreation: usage?.cache_creation_tokens ?? 0 };
+  return Object.values(tokens).every(validFoundryTokenCount) ? tokens as CashRequestTokens : undefined;
+}
+
 function foundryClaudeReceiptUsage(envelope: unknown) {
   const usage = (envelope as { usage?: { input_tokens?: unknown; output_tokens?: unknown;
     cache_read_input_tokens?: unknown; cache_creation_input_tokens?: unknown } } | null)?.usage;
@@ -7236,7 +7319,7 @@ export async function spawnFoundryClaudeWorker(
             cacheRead: usage.cache_read_input_tokens, cacheCreation: usage.cache_creation_input_tokens };
           const actualUsd = foundryClaudeUsageUsd(selection.model, usage);
           if (actualUsd <= attempt.reservation.reservedUsd) attempt.receipt = settleOpenWeightBudget(config, {
-            requestId: attempt.requestId, identity: attempt.identity, actualUsd, atIso: attempt.atIso,
+            requestId: attempt.requestId, identity: attempt.identity, actualUsd, atIso: attempt.atIso, tokens: attempt.tokens,
           });
         },
         canContinue: () => turns < maxTurns,
@@ -7512,7 +7595,7 @@ export async function spawnOpenWeightWorker(
             cacheCreation: validFoundryTokenCount(usage?.cache_creation_tokens) ? usage.cache_creation_tokens : 0 };
           const actualUsd = openWeightReceiptUsd(usage, selection.model, usesResponses);
           if (actualUsd !== undefined) attempt.receipt = settleOpenWeightBudget(config, {
-            requestId: attempt.requestId, identity: attempt.identity, actualUsd, atIso: attempt.atIso,
+            requestId: attempt.requestId, identity: attempt.identity, actualUsd, atIso: attempt.atIso, tokens: attempt.tokens,
           });
         },
         observeHeaders: (headers) => {
@@ -7797,7 +7880,7 @@ async function brokerCashWebSearch(input: {
     ...(result.usageRead ? { actualUsd: Math.min(
       openWeightUsageUsd(input.model, result.usage.promptTokens, result.usage.completionTokens),
       reservation.reservedUsd,
-    ) } : { reason: "search usage unavailable" }) });
+    ), tokens: { input: result.usage.promptTokens, output: result.usage.completionTokens, cacheRead: 0, cacheCreation: 0 } } : { reason: "search usage unavailable" }) });
   const settledUsd = recorded?.settledUsd ?? reservation.reservedUsd;
   input.onMetered({ accepted: result.outcome === "accepted", reservedUsd: reservation.reservedUsd, settledUsd,
     heldUsd: recorded?.settledUsd == null ? reservation.reservedUsd : 0 });

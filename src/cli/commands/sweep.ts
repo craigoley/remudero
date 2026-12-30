@@ -1439,9 +1439,12 @@ export function buildSweepHook(
           isMerged,
           ...planReads,
         }));
-      if (!tickRead) {
+      // W1-T20056: the daemon's list comes from its tick read. Its raw rows are the whole list, whatever the read was for; a
+      // read that has none says nothing about which PRs are open, so it records nothing.
+      const openNumbers = tickRead ? tickRead.openPrRows?.map(({ number }) => number) : openPrs.map(({ prNumber }) => prNumber);
+      if (openNumbers) {
         const repository = `${owner}/${repo}`;
-        const open_prs = [...new Set(openPrs.map(({ prNumber }) => `${repository}#${prNumber}`))].sort();
+        const open_prs = [...new Set(openNumbers.map((number) => `${repository}#${number}`))].sort();
         const previous = await readRecordedOpenPrSet(ledgerPath, repository);
         if (JSON.stringify(previous) !== JSON.stringify(open_prs)) {
           log(SWEEP_OPEN_PRS_STEP, { repo: repository, open_prs });

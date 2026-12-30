@@ -20,7 +20,6 @@ import {
   computeMatchedLearningsForArm,
   computeWipeTestDelta,
   deriveWipeTestRunResult,
-  isWipeTestNullPair,
   ledgerWipeTestPair,
   resolveWipeTestPreflight,
   resolveWipeTestTarget,
@@ -321,15 +320,6 @@ test("ledgerWipeTestPair: writes exactly one wipetest.pair ledger line carrying 
 // ── acceptance criteria 2/3/4: the LEDGER-TIME BACKSTOP (design note (ii)) — a pair whose
 // two arms BOTH did zero work is never written, whatever produced it; a pair where either
 // arm did real work is ledgered exactly as before. ──
-
-test("isWipeTestNullPair: true only when BOTH arms report zero turns AND zero cost", () => {
-  const zero = runResult({ numTurns: 0, costUsd: 0 });
-  const worked = runResult({ numTurns: 5, costUsd: 1 });
-  assert.equal(isWipeTestNullPair({ taskId: "T", armA: zero, armB: zero }), true);
-  assert.equal(isWipeTestNullPair({ taskId: "T", armA: worked, armB: zero }), false, "arm A did work");
-  assert.equal(isWipeTestNullPair({ taskId: "T", armA: zero, armB: worked }), false, "arm B did work");
-  assert.equal(isWipeTestNullPair({ taskId: "T", armA: worked, armB: worked }), false);
-});
 
 test("ledgerWipeTestPair: a pair where NEITHER arm did any work (e.g. both refused task_already_merged) writes NO wipetest.pair line, and the ledger is left BYTE-UNCHANGED", () => {
   const dir = tmpLedgerDir();
