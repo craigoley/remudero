@@ -38,7 +38,6 @@ import {
   renderRuledShard,
   runMachineFilingJudge,
   shardRelPath,
-  startMachineFilingJudge,
   type MachineJudgePorts,
 } from "../src/lib/machine-filing-judge.js";
 import type { DaemonDeps, DaemonSummary } from "../src/lib/daemon.js";
@@ -805,39 +804,6 @@ test("a ruling whose shard is absent from the landing tree is refused and nothin
     rmSync(judged, { recursive: true, force: true });
     rmSync(landing, { recursive: true, force: true });
   }
-});
-
-test("the machine judge runs one pass at a time and logs a failed pass", async () => {
-  const root = planDir({ "W1-T9080-x.yaml": machineShard("W1-T9080") });
-  let release: () => void = () => {};
-  const gate = new Promise<void>((r) => (release = r));
-  let asked = 0;
-  const { p } = ports(root, async () => {
-    asked += 1;
-    await gate;
-    return verdict("low", 0.9);
-  });
-  const judge = startMachineFilingJudge(p, 5);
-  try {
-    for (let waited = 0; asked === 0 && waited < 5_000; waited += 5) await new Promise((r) => setTimeout(r, 5));
-    await new Promise((r) => setTimeout(r, 40));
-    assert.equal(asked, 1, "later ticks skip while a pass is still running");
-  } finally {
-    judge.stop();
-    release();
-    rmSync(root, { recursive: true, force: true });
-  }
-  const logs: string[] = [];
-  const failing = startMachineFilingJudge(
-    { ...ports(root, async () => verdict("low", 0.9)).p, plan: () => { throw new Error("plan unreadable"); }, log: (step) => void logs.push(step) },
-    60_000,
-  );
-  try {
-    for (let waited = 0; logs.length === 0 && waited < 5_000; waited += 5) await new Promise((r) => setTimeout(r, 5));
-  } finally {
-    failing.stop();
-  }
-  assert.deepEqual(logs, ["machine_judge.failed"]);
 });
 
 test("a self-hosting daemon wires the machine judge as its ninth garden", async () => {

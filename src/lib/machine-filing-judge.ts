@@ -2133,24 +2133,3 @@ function machineJudgePrBody(landed: { id: string; relPath: string; pin: string; 
     }),
   ].join("\n");
 }
-
-/** Run the pass now, then on the interval, one at a time. */
-export function startMachineFilingJudge(ports: MachineJudgePorts, intervalMs: number): { stop: () => void } {
-  let running = false;
-  const tick = async () => {
-    if (running) return;
-    running = true;
-    try {
-      await runMachineFilingJudge(ports);
-    } catch (error) {
-      ports.log("machine_judge.failed", { error: String((error as Error)?.message ?? error) });
-    } finally {
-      running = false;
-    }
-  };
-  const first = setTimeout(tick, 0);
-  const timer = setInterval(tick, intervalMs);
-  first.unref();
-  timer.unref();
-  return { stop: () => { clearTimeout(first); clearInterval(timer); } };
-}
