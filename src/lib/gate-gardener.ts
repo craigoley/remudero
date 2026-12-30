@@ -626,14 +626,17 @@ function runShiftedChild(repoRoot: string, files: readonly string[], shiftDays: 
   }
 }
 
+export function runSuiteShifted(repoRoot: string, file: readonly string[], shiftDays: number, options?: ShiftedSuiteOptions): Map<string, ShiftedSuiteResult>;
 export function runSuiteShifted(repoRoot: string, file: string, shiftDays: number, options: ShiftedSuiteOptions & { measure: true }): ShiftedSuiteMeasurement;
 export function runSuiteShifted(repoRoot: string, file: string, shiftDays: number, options?: ShiftedSuiteOptions & { measure?: false }): boolean;
 /** Shared runner: measured TAP counts prove a crossing (W1-T7812) only when the named file
  *  reaches its own summary (W1-T8380). A partial exit 0 reaches no verdict. */
-export function runSuiteShifted(repoRoot: string, file: string, shiftDays: number, {
+export function runSuiteShifted(repoRoot: string, file: string | readonly string[], shiftDays: number, {
   execFile = execFileSync,
   measure = false,
-}: ShiftedSuiteOptions & { measure?: boolean } = {}): ShiftedSuiteMeasurement | boolean {
+}: ShiftedSuiteOptions & { measure?: boolean } = {}): ShiftedSuiteMeasurement | boolean | Map<string, ShiftedSuiteResult> {
+  // Both entry points share the existing executor seam; batching adds no blocking executor.
+  if (typeof file !== "string") return measureSuitesShifted(repoRoot, file, shiftDays, execFile);
   const { judge, status, output, tap, verdict, agree } = runShiftedChild(repoRoot, [file], shiftDays, () => [], execFile);
   const { tests, pass, fail, cancelled, skipped, todo } = tap;
   if (tests === 0 || cancelled > 0 || pass + fail === 0 || tests !== pass + fail + cancelled + skipped + todo || (status !== 0 && fail === 0) || (status === 0 && fail > 0)) {
@@ -660,7 +663,11 @@ export type ShiftedSuiteResult = ShiftedSuiteMeasurement | { error: Error };
  * A one-file batch is {@link runSuiteShifted}'s own judged run. A file whose child never reached its own
  * summary maps to `{ error }`; a run with no verdict at all (no summary, timeout, disagreeing tally) throws.
  */
-export function runSuitesShifted(repoRoot: string, files: readonly string[], shiftDays: number, { execFile = execFileSync }: ShiftedSuiteOptions = {}): Map<string, ShiftedSuiteResult> {
+export function runSuitesShifted(repoRoot: string, files: readonly string[], shiftDays: number, options: ShiftedSuiteOptions = {}): Map<string, ShiftedSuiteResult> {
+  return runSuiteShifted(repoRoot, files, shiftDays, options);
+}
+
+function measureSuitesShifted(repoRoot: string, files: readonly string[], shiftDays: number, execFile: NonNullable<ShiftedSuiteOptions["execFile"]>): Map<string, ShiftedSuiteResult> {
   if (files.length === 1) {
     const [file] = files as [string];
     try {
