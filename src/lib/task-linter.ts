@@ -117,7 +117,8 @@ export type LintCheck =
   | "after-check-missing"
   | "production-caller"
   | "operator-build"
-  | "verb-registry-files";
+  | "verb-registry-files"
+  | "task-title";
 export type LintSeverity = "block" | "warn";
 
 export interface LintViolation {
@@ -1719,6 +1720,36 @@ function operatorBuildViolations(task: Task, opts: LintOpts): LintViolation[] {
     severity: "warn",
     message: `${paths.join(", ")} ${one ? "is a workflow file" : "are workflow files"}: the fleet cannot push ${one ? "it" : "them"} (W1-T5351), ` +
       "so this task waits for an operator build. Split the workflow edit into its own task, or declare `operator_build: true`.",
+  }];
+}
+
+// ── TASK-TITLE (W1-T12039: docs/plain-language.md, "Task title") ──
+
+const TITLE_MAX_WORDS = 15;
+
+/** Words of four or more letters in capitals. Inline code, a file name and a constant keep their exact form. */
+function titleCapitalWords(title: string): string[] {
+  return title.replace(/`[^`]*`/g, " ").split(/\s+/)
+    .filter((token) => !/_|\.\p{Ll}/u.test(token))
+    .flatMap((token) => token.match(/(?<![\p{L}\p{N}])\p{Lu}(?:['’]?\p{Lu}){3,}(?![\p{L}\p{N}])/gu) ?? []);
+}
+
+/** WARN only, on added or changed records (`blockedDisposition` set), so no existing title is reported. */
+function taskTitleViolations(task: Task, opts: LintOpts): LintViolation[] {
+  if (opts.blockedDisposition === undefined) return [];
+  const title = task.title ?? "";
+  const words = title.split(/\s+/).filter((token) => /[\p{L}\p{N}]/u.test(token)).length;
+  const capitals = titleCapitalWords(title);
+  const defects = [
+    ...(words > TITLE_MAX_WORDS ? [`has ${words} words, more than ${TITLE_MAX_WORDS}`] : []),
+    ...(capitals.length > 0 ? [`has words in capitals (${capitals.join(", ")})`] : []),
+  ];
+  if (defects.length === 0) return [];
+  return [{
+    check: "task-title",
+    severity: "warn",
+    message: `task ${task.id}: the title ${defects.join(" and ")}. Write one sentence of ${TITLE_MAX_WORDS} words or fewer that states ` +
+      "what will be true when the task is done, and put the evidence in rationale (docs/plain-language.md)",
   }];
 }
 
@@ -3953,6 +3984,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...creditedFileCoverageViolations(task, opts));
   violations.push(...verbRegistryFilesViolations(task));
   violations.push(...operatorBuildViolations(task, opts));
+  violations.push(...taskTitleViolations(task, opts));
   violations.push(...sharedProofViolations(task));
   violations.push(...unboundCriterionViolations(task, opts));
   violations.push(...proofBaseDiscriminationViolations(task, opts));
