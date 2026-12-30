@@ -1891,8 +1891,18 @@ const { execFileSync } = require("node:child_process");
 const path = require("node:path");
 const [dir, remote, branch] = process.argv.slice(2);
 const git = (...args) => execFileSync("git", ["-C", dir, ...args], {encoding:"utf8", stdio:["ignore","pipe","ignore"]}).trim();
+const preventTracking = () => {
+  const key = `remote.${remote}.fetch`;
+  const exclusion = `^refs/heads/${branch}`;
+  // --get-all exits 1 when no fetch refspec is configured.
+  let specs;
+  try { specs = git("config", "--get-all", key).split("\n"); }
+  catch (error) { if (error.status !== 1) throw error; specs = []; }
+  if (!specs.includes(exclusion)) git("config", "--add", key, exclusion);
+};
 try {
   const log = path.resolve(dir, git("rev-parse", "--git-path", "gc.log"));
+  if (!fs.existsSync(log)) { preventTracking(); process.exit(0); }
   if (!fs.lstatSync(log).isFile()) process.exit(0);
   const bytes = fs.readFileSync(log);
   const ref = `refs/remotes/${remote}/${branch}`;
@@ -1900,6 +1910,7 @@ try {
   const lines = bytes.toString("utf8").split("\n").filter(line => line !== "");
   if (!lines.length || lines.some(line => line !== warning)) process.exit(0);
   git("update-ref", "-d", ref);
+  preventTracking();
   if (!fs.readFileSync(log).equals(bytes)) process.exit(0);
   fs.unlinkSync(log);
   console.log(ref);

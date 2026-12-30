@@ -91,20 +91,37 @@ test('W1-T13852 criterion 2: repair removes the real stale reflog and subsequent
   assert.equal(existsSync(log), false);
 });
 
-test('W1-T13852 criterion 3: retain fetch access for the production host-resource gardener consumer', t => {
+test('W1-T13852 criterion 3: exclude only the beat from ordinary fetch once and preserve explicit gardener fetch', t => {
   const origin = gitRepo({ scope: t });
   origin.git('branch', 'heartbeat-azure');
   origin.git('branch', 'another');
   const repo = gitRepo({ scope: t, cloneFrom: origin.dir });
+  origin.git('commit', '--allow-empty', '-m', 'advance ordinary branches');
+  origin.git('branch', '-f', 'another', 'HEAD');
+  origin.git('branch', '-f', 'heartbeat-azure', 'HEAD');
   const before = repo.git('config', '--get-all', 'remote.origin.fetch');
   writeFileSync(join(repo.dir, '.git/gc.log'), `${warning}\n`);
   probe(repo.dir, source);
   probe(repo.dir, source);
-  assert.equal(repo.git('config', '--get-all', 'remote.origin.fetch'), before);
+  assert.equal(repo.git('config', '--get-all', 'remote.origin.fetch'), `${before}\n^refs/heads/heartbeat-azure`);
   repo.git('fetch', 'origin');
-  for (const name of ['heartbeat-azure', 'another', 'main']) {
+  assert.equal(repo.git('for-each-ref', '--format=%(refname)', ref), '');
+  assert.equal(existsSync(join(repo.dir, '.git/logs', ref)), false);
+  for (const name of ['another', 'main']) {
     assert.equal(repo.git('rev-parse', `refs/remotes/origin/${name}`), origin.git('rev-parse', name));
   }
+  // gitHeartbeatSource explicitly supplies this refspec, overriding configured exclusions.
+  repo.git('fetch', '--quiet', '--no-tags', 'origin', '+refs/heads/heartbeat-*:refs/remotes/origin/heartbeat-*');
+  assert.equal(repo.git('rev-parse', ref), origin.git('rev-parse', 'heartbeat-azure'));
+});
+
+test('W1-T13852 criterion 3: a healthy clone installs the exclusion without requiring gc.log', t => {
+  const repo = gitRepo({ scope: t });
+  repo.addRemote('origin', repo.dir);
+  const before = repo.git('config', '--get-all', 'remote.origin.fetch');
+  probe(repo.dir, source);
+  probe(repo.dir, source);
+  assert.equal(repo.git('config', '--get-all', 'remote.origin.fetch'), `${before}\n^refs/heads/heartbeat-azure`);
 });
 
 function refsSnapshot(dir: string) {
@@ -172,5 +189,6 @@ exit "$status"
   assert.equal(existsSync(join(repo.dir, '.git/logs', ref)), false);
   assert.deepEqual(refsSnapshot(repo.dir), before);
   const calls = readFileSync(commands, 'utf8').trim().split('\n').map(line => line.split(' ').slice(2).join(' '));
-  assert.deepEqual(calls, ['rev-parse --git-path gc.log', `update-ref -d ${ref}`]);
+  assert.deepEqual(calls, ['rev-parse --git-path gc.log', `update-ref -d ${ref}`,
+    'config --get-all remote.origin.fetch', 'config --add remote.origin.fetch ^refs/heads/heartbeat-azure']);
 });
