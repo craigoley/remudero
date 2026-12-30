@@ -1,3 +1,4 @@
+import { createFixtureIdleSignal, withFixtureIdleSignal, trackFixtureRefill } from "./fixture-idle-signal.js";
 import { settledSpansByClass } from "./cost-anomaly.js";
 import { type IdleStaysUpWatch } from "./idle-stays-up.js";
 import {
@@ -4932,6 +4933,8 @@ export function runLanePool<T extends { id: string }, R>(
   // Installed synchronously, before the first wave. Closes starts, never cancels real workers.
   control?: LanePoolControl<R, T>,
 ): Promise<PromiseSettledResult<R>[] | LanePoolOutcome<T, R>> {
+  const produceRefill = refill;
+  refill = (...args) => trackFixtureRefill(() => produceRefill(...args));
   if (admit || onStarted || control) {
     const initial = tasks.splice(0);
     const settled: PromiseSettledResult<R>[] = [];
@@ -5004,7 +5007,7 @@ export function runLanePool<T extends { id: string }, R>(
         if (fault || externalFault) finishIfIdle();
       };
       const readmit = (lane: number, task: T): void => {
-        const again = control?.readmit?.(task, lane);
+        const again = trackFixtureRefill(() => control?.readmit?.(task, lane));
         if (again === undefined) {
           retired.add(lane);
           return finishIfIdle();
@@ -5058,7 +5061,7 @@ export function runLanePool<T extends { id: string }, R>(
         retired.delete(lane);
         grown.add(lane);
         refilling++;
-        void decide().then(
+        void trackFixtureRefill(decide).then(
           (value): PromiseSettledResult<T | undefined> => ({ status: "fulfilled", value }),
           (reason: unknown): PromiseSettledResult<T | undefined> => ({ status: "rejected", reason }),
         ).then((proposal) => {
@@ -5251,7 +5254,13 @@ export async function freshnessRebuildHandoff(input: {
 
 /** W1-T18933: a waiting async function keeps every named argument it was called with, even one it has since replaced. So
  *  the arguments arrive in a list that is emptied, and only the loop's own current plan stays in memory. */
-export async function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonOpts]): Promise<DaemonSummary> {
+export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonOpts]):
+  Promise<DaemonSummary> & { idle?: ReturnType<typeof createFixtureIdleSignal> } {
+  const idle = createFixtureIdleSignal("daemon");
+  return Object.assign(withFixtureIdleSignal(idle, () => runDaemonTracked(...args)), { idle });
+}
+
+async function runDaemonTracked(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonOpts]): Promise<DaemonSummary> {
   let [plan, deps, opts = {}] = args;
   args.splice(0);
   openDirectMergeAdmissions();
