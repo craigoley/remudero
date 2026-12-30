@@ -6,6 +6,7 @@ import { systemClock } from "#src/lib/clock.js";
 import { isHolderStale } from "#src/lib/fs-race-safe.js";
 import { acquireInflightLock, InflightLockError, readInflightLock, sweepStaleInflightLocks } from "#src/lib/inflight-lock.js";
 import { withTempDir } from "#src/lib/tmp.js";
+import { requiresLinux } from "#test/helpers/host-requirement.js";
 
 const PID = 4242;
 const OPERATOR_ORPHAN_LOCK_MS = 6 * 60 * 60_000;
@@ -60,7 +61,7 @@ function fixture(t: TestContext, opts: {
 
 const probes = { isPidAlive: () => true, getProcessStartTime: () => null };
 
-describe(proof, { skip: process.platform !== "linux" }, () => {
+describe(proof, { skip: requiresLinux("operator orphan detection reads Linux procfs") }, () => {
   test("W1-T11028 criterion a: next acquire reclaims an old childless operator adopted by init and records its identity and age", async (t) => {
     const { holder, reads, logs } = fixture(t);
     await withTempDir("operator-orphan", (dir) => {
