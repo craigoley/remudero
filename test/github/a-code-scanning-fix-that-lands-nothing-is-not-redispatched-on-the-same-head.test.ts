@@ -13,7 +13,7 @@ import { readLedgerLines } from "#src/lib/status.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { fixCommandHost } from "#test/helpers/run-task-test.js";
 import {
-  CODE_SCANNING_FIX_DISPATCH_STEP, codeScanningHeadSettled, handedOffHeadJudgmentPool, runSweep,
+  CODE_SCANNING_FIX_DISPATCH_STEP, codeScanningHeadSettled, handedOffHeadJudgmentPool, installDetachedWorkHost, resetChildWork, runSweep,
   type CiFailure, type OpenPrView, type SweepDeps,
 } from "#test/helpers/sweep-test.js";
 
@@ -74,7 +74,8 @@ function harness(path?: string) {
   const rung = (step: string, extra: Record<string, unknown> = {}) => record(deps.ledgerPath, {
     step, run_id: RUN, task_id: TASK, head_sha: HEAD, pr_number: PR, ...extra,
   });
-  return { rows, judged, fixes, fixFailures, escalations, rung, read, pass: (pr = read()) => runSweep([pr], deps),
+  return { rows, judged, fixes, fixFailures, escalations, rung, read,
+    pass: (pr = read(), overrides?: Partial<SweepDeps>) => runSweep([pr], { ...deps, ...overrides }),
     at: (time: number) => { now = time; } };
 }
 
@@ -157,15 +158,34 @@ test("the scanner reads the fix child's result even when only its carried dispat
   assert.match(h.escalations[0]!, /fix\.commit_refused.*commit preflight refused/);
 });
 
-test("the scanner counts a linked fix child's refusal before its fix dispatch receipt", async () => {
-  const h = harness();
-  await h.pass();
-  h.rung("sweep.fix.child", { child_run_id: "fix-child", fix_key: `${TASK}@${HEAD}` });
-  h.rung("fix.commit_refused", { run_id: "fix-child", reason: "the scope amendment was refused" });
-  await h.pass();
-  await h.pass();
+test("the scanner counts a hosted child's refusal before its fix dispatch receipt even after rotation", async t => {
+  const path = join(ownedFixtureDir(t, "hosted-scanner-refusal").dir, LEDGER_FILENAME);
+  const h = harness(path);
+  let launches = 0;
+  t.after(() => { installDetachedWorkHost(undefined); resetChildWork(); });
+  installDetachedWorkHost({
+    hosts: new Set(["fix-dispatch"]), mode: () => "on", spawnReview: async () => undefined,
+    spawnFix: async () => {
+      launches++;
+      const runId = "fix-child";
+      h.rung("fix.commit_refused", { run_id: runId, reason: "the scope amendment was refused" });
+      return { runId, settled: Promise.resolve() };
+    },
+  });
+  const hosted = { detachFixWait: true };
+  await h.pass(h.read(), hosted);
+  assert.equal(launches, 1);
+  h.rung("ci.polling", { padding: "x".repeat(100_000) });
+  assert.equal(rotateLedger(path, { ceilingBytes: 50_000, smoothingWindowMs: 0 }).rotated, true);
+  const live = readLedgerLines(path); // ledger-read-intent: live
+  assert.equal(live.find(row => row.step === CODE_SCANNING_FIX_DISPATCH_STEP && row.phase === "child_started")?.child_run_id, "fix-child");
+  assert.ok(live.some(row => row.step === "fix.commit_refused"));
+  assert.ok(!live.some(row => row.step === "fix.dispatch"));
 
-  assert.deepEqual(h.fixes, [HEAD]);
+  await h.pass(h.read(), hosted);
+  await h.pass(h.read(), hosted);
+  assert.equal(launches, 1);
+  assert.deepEqual(h.fixes, []);
   assert.equal(h.escalations.length, 1);
   assert.match(h.escalations[0]!, /fix\.commit_refused.*scope amendment was refused/);
 });

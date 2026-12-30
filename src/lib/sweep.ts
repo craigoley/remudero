@@ -22671,7 +22671,7 @@ function codeScanningDispatchRead(
   { nowMs, currentRunId, alertNumbers }: { nowMs: number; currentRunId?: string; alertNumbers?: readonly number[] },
 ): CodeScanningDispatchRead {
   const dispatchAtHead = (line: Record<string, unknown>) => line.step === CODE_SCANNING_FIX_DISPATCH_STEP &&
-    line.pr_number === prNumber && line.head_sha === headSha;
+    line.pr_number === prNumber && line.head_sha === headSha && line.phase !== "child_started";
   const at = lines.findLastIndex(line => dispatchAtHead(line) &&
     (alertNumbers === undefined || codeScanningAlertsMatch(line.alert_numbers, alertNumbers)));
   if (at < 0) return { kind: "none" };
@@ -22726,7 +22726,9 @@ function codeScanningDispatchRead(
   }
   const scannerReceipt = identified && effectiveOwner !== ownerRunId && after.some(line => {
     if (line.pr_number !== prNumber || line.head_sha !== headSha) return false;
-    if (line.step === "sweep.fix.child") return line.run_id === ownerRunId && line.child_run_id === effectiveOwner;
+    if (line.step === CODE_SCANNING_FIX_DISPATCH_STEP && line.phase === "child_started") {
+      return line.run_id === ownerRunId && line.child_run_id === effectiveOwner;
+    }
     if (line.step !== "fix.dispatch" || line.run_id !== effectiveOwner || line.task_id !== taskId || !Array.isArray(line.ci_failures)) return false;
     const numbers = line.ci_failures.flatMap(failure => {
       const match = /^CodeQL alert #(\d+) \(/.exec(String(failure?.check));
@@ -23879,7 +23881,7 @@ export interface RepairHistorySubject { taskId?: string; prNumber?: number; head
 
 const SWEEP_REPAIR_HISTORY_SLICE: EscalationTriageSlice = { holder: "sweep.repair-history",
   steps: [...SWEEP_REFRESH_STEPS, ...FIX_ROUND_ARCHIVE_STEPS, "fix.scope_amendment", PR_TERMINAL_STEP, PLAN_LINT_REPAIR_STEP,
-    CODE_SCANNING_FIX_DISPATCH_STEP, "sweep.fix.child", ...CODE_SCANNING_FIX_REFUSALS,
+    CODE_SCANNING_FIX_DISPATCH_STEP, ...CODE_SCANNING_FIX_REFUSALS,
     "fix.progress_judged", "fix.progress_reused", "panel.question_answered", FIX_CI_WAIT_HANDOFF_STEP, "fix.live_round_resumed",
     "review.finding", "review.posted"], project: projectFixReviewChronology, packBy: repairHistoryKeys };
 const sweepRepairHistoryReaders = new Map<string, EscalationTriageHistoryReader>();
@@ -31434,7 +31436,8 @@ async function runSweepPinned(
   /** W1-T9114 — a fix dispatch the installed host starts as a run child. SPAWNED BEFORE THE FIX-BRANCH CLAIM: nothing here takes it, the
    *  child takes its own through the native helper once it has rechecked the PR. What this pass held is the in-process mutex key,
    *  which the registry takes over (it holds until the child settles), so a restart waits for nothing it does not own. `false`: stay in process. */
-  async function hostFixDispatch(pr: OpenPrView, evidence: FixDispatchEvidence, claim: DetachedFixClaim, dedupeKey?: string): Promise<boolean | string> {
+  async function hostFixDispatch(pr: OpenPrView, evidence: FixDispatchEvidence, claim: DetachedFixClaim, dedupeKey?: string,
+    codeScanning = false): Promise<boolean | string> {
     const hostedFix = claim.hostedFix;
     if (hostedFix === undefined) return false;
     const { host, digest } = hostedFix;
@@ -31550,6 +31553,10 @@ async function runSweepPinned(
         inputs: { dedupeKey, resumesFixCi: evidence.resumeCi !== undefined } },
       settled: hosted.settled, ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
     }, log);
+    if (codeScanning) {
+      appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: CODE_SCANNING_FIX_DISPATCH_STEP,
+        pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, phase: "child_started", child_run_id: hosted.runId });
+    }
     log("sweep.fix.child", { pr_number: pr.prNumber, head_sha: pr.headSha, fix_key: claim.fixKey, child_run_id: hosted.runId });
     return true;
   }
@@ -31567,7 +31574,7 @@ async function runSweepPinned(
    *  otherwise started in this process and handed to the registry a restart drains. */
   async function detachFixDispatch(pr: OpenPrView,
     work: (onPhase: DetachedFixPhaseObserver, decided?: FixDispatchEvidence) => Promise<unknown>, claim: DetachedFixClaim,
-    dedupeKey?: string, evidence?: FixDispatchEvidence): Promise<string | undefined> {
+    dedupeKey?: string, evidence?: FixDispatchEvidence, codeScanning = false): Promise<string | undefined> {
     // W1-T15005: decide here, in the sweep that holds the review mutex, before a fix child is started: a child's own mutex
     // is empty, so it could never see the review. The decision rides on, to the child's envelope or the in-process work.
     if (evidence !== undefined) {
@@ -31577,7 +31584,7 @@ async function runSweepPinned(
     }
     const decided = evidence;
     if (decided !== undefined) {
-      const hosted = await hostFixDispatch(pr, decided, claim, dedupeKey);
+      const hosted = await hostFixDispatch(pr, decided, claim, dedupeKey, codeScanning);
       if (hosted) return typeof hosted === "string" ? hosted : undefined;
     }
     if (deps.fixAdmissionLockDir !== undefined && !fixCapacityReleases.has(fixCapacityKey(pr))) {
@@ -34709,7 +34716,7 @@ async function runSweepPinned(
                     const notRun = fixClaimDeclinedReason(outcome) ?? fixRoundNotRunReason(outcome);
                     if (notRun) riskStopRow("refused", notRun);
                     return outcome;
-                  }).catch(riskStopThrew), fixClaim, undefined, fixEvidence).catch(riskStopThrew);
+                  }).catch(riskStopThrew), fixClaim, undefined, fixEvidence, codeScanning.kind === "fix").catch(riskStopThrew);
                   if (refusal) riskStopRow("refused", refusal);
                   if (refusal?.startsWith("fix round waits: review ") && fixRoute.dispatchRow !== undefined) {
                     appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
