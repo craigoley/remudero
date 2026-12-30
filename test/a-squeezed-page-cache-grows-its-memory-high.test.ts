@@ -475,6 +475,7 @@ test("the tuner discovers full-ID peers with Docker's exact argv before tier-2 o
         "remudero-daemon", "remudero-serve", "remudero-console-daemon", "remudero-site-daemon",
         "remudero-ops-daemon", "remudero-oleyarcade-daemon", "remudero-wreckterra-daemon",
         "remudero-askthebot-daemon", "remudero-wordisles-daemon", "remudero-wildtrails-daemon", "remudero-neondrift-daemon",
+        "remudero-roguedescent-daemon",
       ];
       const isPeakProbe = (c: string[]) => c.length === 4 && c[0] === "inspect" && c[1] === "--format" && c[2] === "{{.Id}}" && fleetNames.includes(c[3]!);
       assert.deepEqual(argv[0], ["inspect", "--format", "{{.Id}}", row.current], "the tuner's first call identifies its own container");

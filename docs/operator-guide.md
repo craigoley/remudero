@@ -2431,8 +2431,8 @@ and an Azure Cost Management actual-cost export file, and compares per deploymen
 export rows for the deployment's account and meter). The account is the first host label of the
 deployment's cash endpoint; the meter is matched by the model's meter-name stem
 (`INVOICE_METER_STEMS` in `src/lib/cash-invoice-reconcile.ts`, else the deployment id). The noise band
-is the largest divergence among the same day's Azure OpenAI deployments that carried traffic and have
-export rows. It is measured each day, never a constant. Each open-weight deployment gets one
+is the largest divergence among the same day's Azure OpenAI deployments that carried traffic, have
+export rows and have no unclassified meter. It is measured each day, never a constant. Each open-weight deployment gets one
 `cash.invoice.reconciled` row:
 
 - `reconciled`: every meter is inside the band.

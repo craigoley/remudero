@@ -433,7 +433,7 @@ const DSC_BASE_YAML = readFileSync(DSC_FIXTURE, "utf8");
 const DSC_WITH_DUPLICATE =
   DSC_BASE_YAML +
   `- id: DSC-NEW
-  title: fixture task whose surface is a strict subset of DSC-BASE (W1-T2676 producer coverage)
+  title: A fixture task covers part of another task
   repo: remudero
   type: implement
   origin: "test fixture (W1-T2676 coverage, not a real plan entry)"

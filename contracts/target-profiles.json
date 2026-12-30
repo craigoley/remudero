@@ -170,6 +170,31 @@
         "run": ["lint", "test", "build"],
         "tools": ["eslint", "tsc", "vite", "vitest"]
       }
+    },
+    {
+      "owner": "craigoley",
+      "repo": "rogue-descent",
+      "suiteRoots": [
+        { "root": "src/audio/__tests__/", "runner": "vitest" },
+        { "root": "src/game/__tests__/", "runner": "vitest" },
+        { "root": "src/input/__tests__/", "runner": "vitest" },
+        { "root": "src/rendering/__tests__/", "runner": "vitest" },
+        { "root": "src/state/__tests__/", "runner": "vitest" },
+        { "root": "src/utils/__tests__/", "runner": "vitest" }
+      ],
+      "preflight": {
+        "kind": "consumer",
+        "scripts": {
+          "lint": "eslint .",
+          "test": "vitest run",
+          "build": "tsc && vite build"
+        },
+        "scriptArgs": { "test": ["--", "--maxWorkers=1"] },
+        "ciCommands": { "test": "npm test" },
+        "checks": [],
+        "run": ["lint", "test", "build"],
+        "tools": ["eslint", "tsc", "vite", "vitest"]
+      }
     }
   ],
   "declaredEmpty": [
