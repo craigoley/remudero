@@ -40,7 +40,7 @@ import { CALIBRATION_HEAD_FLAG, calibrationPorts, isCalibrationCaseOf, readCalib
   REVIEW_CALIBRATION_CASE_STEP, REVIEW_CALIBRATION_RESULT_STEP } from "../../lib/reviewer-calibration.js";
 import { recycleYieldSignal } from "../../lib/recycle-yield.js";
 import { REVIEW_SHADOW_HEAD_MOVED_STEP } from "../../lib/review-shadow-pairs.js";
-import { codexCandidatesForCapability, codexCapabilityBelow, readCodexCapacity } from "../../lib/worker-provider.js";
+import { codexCandidatesForCapability, codexCapabilityBelow, readCodexCapacity, WORKER_BASH_MAX_TIMEOUT_MS } from "../../lib/worker-provider.js";
 import { compareReviewerReplay, indexReviewerHistory, readReviewerReplayCases, readReviewerStartRows, REVIEWER_ECONOMY_ESCALATED, REVIEWER_ECONOMY_MODEL,
   reviewerStartTier, type EconomyReplayCase, type EconomyReplaySample, type ReviewerHistoryReader } from "../../lib/reviewer-start-tier.js";
 import { resolveProviderRoutingPolicy } from "../../lib/provider-routing-policy.js";
@@ -62,7 +62,7 @@ import { answeredFindings, earlierDigestToCompare, earlierFindingFields, earlier
   type EarlierFinding } from "../../lib/review-earlier-findings.js";
 import { REVIEW_VERDICT_SETTLED_STEP, sampleFails, samplesAgree, semanticSample, settledRequiresCompleteVerdicts as settledRequiresCompleteVerdictsOf,
   settleSemanticSamples } from "../../lib/review-verdict-settle.js";
-import { escalatedReviewerTailBound, REVIEWER_DURATION_TAIL, REVIEWER_TAIL_STOPPED_STEP, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldReviewRows } from "../../lib/reviewer-duration-tail.js";
+import { escalatedReviewerTailBound, REVIEWER_DURATION_TAIL, REVIEWER_TAIL_STOPPED_STEP, reviewerCommandLimitMs, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldReviewRows } from "../../lib/reviewer-duration-tail.js";
 import { classifyReviewOutcome, DOWNGRADE_UNCLASSIFIED, recordedReviewVerdictLines, reviewReplayLedgerFields, unclassifiedDowngrades, type ReviewReplayInput, type ReviewOutcomeDecision } from "../../lib/review-outcome-class.js";
 import { type AdmissionObserver } from "../../lib/contributor-admission.js";
 import { observeContributorAdmission } from "../../lib/arm-auto-merge.js";
@@ -2960,6 +2960,7 @@ export async function runReview(host: ReviewCommandHost, args: {
         const reviewerSpawnWorker = async (spawnArgs: SpawnWorkerArgs, tailDoublings: number): Promise<WorkerResult> => {
           const stop = new AbortController();
           let timer: ReturnType<typeof setTimeout> | undefined;
+          let commandLimitMs: number | undefined;
           // W1-T14872: a reviewer whose checkout disappears is stopped at once, and the run stands down below.
           const stopCheckoutWatch = watchReviewerCheckout(snapshot.cwd, () => {
             checkoutVanished = true;
@@ -2969,6 +2970,7 @@ export async function runReview(host: ReviewCommandHost, args: {
             const result = args.account(await reviewerSpawnWithReceipt({
               ...spawnArgs,
               signal: stop.signal,
+              shellCommandLimitMs: () => commandLimitMs, // W1-T19981: read at launch, once the model below is known
               onSelectionAssignment: (assignment) => {
                 if (stop.signal.aborted) return;
                 reviewerAssignment = assignment;
@@ -2981,6 +2983,8 @@ export async function runReview(host: ReviewCommandHost, args: {
                 const boundMs = model === undefined ? undefined
                   : escalatedReviewerTailBound(
                     reviewerDurationTail(reviewerHistory, model, reviewerTailRecordOnlyNames), tailDoublings, reviewerClockBoundMs);
+                commandLimitMs = model === undefined ? undefined
+                  : reviewerCommandLimitMs(reviewerHistory, model, boundMs, WORKER_BASH_MAX_TIMEOUT_MS, reviewerTailRecordOnlyNames);
                 if (boundMs === undefined) return;
                 const startedAt = systemClock.now();
                 timer = setTimeout(() => {

@@ -47,6 +47,25 @@ export type ReviewerTailRecordOnlyNames = { shadowStep: (step: string) => string
 export function reviewerDurationTail(
   rows: readonly Record<string, unknown>[], model: string, recordOnly?: ReviewerTailRecordOnlyNames,
 ): number | undefined {
+  const window = recentReviewerCalls(rows, model, recordOnly);
+  const durations = window.map((call) => call.ms);
+  if (durations.length < MIN_POINTS) return undefined;
+  // W1-T16963: never below the window's second-longest completion (none with fewer than two), so a run is stopped only
+  // once it has outlasted all but one healthy review the bound was fit to. A stopped call never raises this floor.
+  const completions = window.flatMap((call) => call.stopped ? [] : [call.ms]).sort((a, b) => b - a);
+  const healthyFloor = completions.length < 2 ? 0 : completions[1]!;
+  const center = median(durations);
+  const noise = 1.4826 * median(durations.map((ms) => Math.abs(ms - center)));
+  const logs = durations.map((ms) => Math.log(ms));
+  const logCenter = median(logs);
+  const logNoise = 1.4826 * median(logs.map((ln) => Math.abs(ln - logCenter)));
+  return Math.max(center + SIGNAL_SIGMAS * noise, center * Math.exp(SIGNAL_SIGMAS * logNoise), healthyFloor);
+}
+
+/** The model's latest calls the bound is fit to, oldest first. */
+function recentReviewerCalls(
+  rows: readonly Record<string, unknown>[], model: string, recordOnly?: ReviewerTailRecordOnlyNames,
+): Array<{ ms: number; stopped: boolean }> {
   const recordedRuns = new Set(recordOnly === undefined ? [] : rows.flatMap((row) =>
     row.step === recordOnly.receiptStep && typeof row.run_id === "string" ? [row.run_id] : []));
   const judged = (row: Record<string, unknown>) => row.record_only === true ||
@@ -65,19 +84,7 @@ export function reviewerDurationTail(
       typeof ms === "number" && Number.isFinite(ms) && ms > 0 ? [{ ms, stopped: false }] : [];
   });
   const firstCompletion = calls.findIndex((call) => !call.stopped);
-  const window = (firstCompletion < 0 ? [] : calls.slice(firstCompletion)).slice(-REVIEWER_TAIL_RECENT_CALLS);
-  const durations = window.map((call) => call.ms);
-  if (durations.length < MIN_POINTS) return undefined;
-  // W1-T16963: never below the window's second-longest completion (none with fewer than two), so a run is stopped only
-  // once it has outlasted all but one healthy review the bound was fit to. A stopped call never raises this floor.
-  const completions = window.flatMap((call) => call.stopped ? [] : [call.ms]).sort((a, b) => b - a);
-  const healthyFloor = completions.length < 2 ? 0 : completions[1]!;
-  const center = median(durations);
-  const noise = 1.4826 * median(durations.map((ms) => Math.abs(ms - center)));
-  const logs = durations.map((ms) => Math.log(ms));
-  const logCenter = median(logs);
-  const logNoise = 1.4826 * median(logs.map((ln) => Math.abs(ln - logCenter)));
-  return Math.max(center + SIGNAL_SIGMAS * noise, center * Math.exp(SIGNAL_SIGMAS * logNoise), healthyFloor);
+  return (firstCompletion < 0 ? [] : calls.slice(firstCompletion)).slice(-REVIEWER_TAIL_RECENT_CALLS);
 }
 
 /** PR-21708: the tail is blind to how large the reviewed change is, so a large PR overran it on every provider and held
@@ -90,6 +97,19 @@ export function escalatedReviewerTailBound(
   if (tailMs === undefined) return undefined;
   const boundMs = tailMs * 2 ** Math.max(0, priorTailStops);
   return boundMs >= clockBoundMs ? undefined : boundMs;
+}
+
+/** W1-T19981: how long one shell command of a reviewer may run: the review's bound less the median healthy review of the
+ *  model, so a command that hangs still leaves an ordinary review's time for the verdict. Undefined, so the worker's own
+ *  limit applies, without a bound, a healthy review to measure, or any time beside the median; never above `maxMs`. */
+export function reviewerCommandLimitMs(
+  rows: readonly Record<string, unknown>[], model: string, boundMs: number | undefined, maxMs: number,
+  recordOnly?: ReviewerTailRecordOnlyNames,
+): number | undefined {
+  const healthy = recentReviewerCalls(rows, model, recordOnly).flatMap((call) => call.stopped ? [] : [call.ms]);
+  if (boundMs === undefined || healthy.length === 0) return undefined;
+  const limitMs = Math.floor(boundMs - median(healthy));
+  return limitMs > 0 ? Math.min(limitMs, maxMs) : undefined;
 }
 
 /** How many withheld attempts at an input were real evaluations: every one but the duration-tail stops. Nothing a fix
