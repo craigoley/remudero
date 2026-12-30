@@ -996,14 +996,14 @@ export function citedPullRequests(text: string, repo: string): number[] {
  * worker's refusal can: it found every criterion gone, and it cites the pull request that did it. That confirms an
  * Architect's retirement when that pull request stands on main and changed a source file the task declares.
  */
-function overtakenByCitedPullRequest(task: Task, shardText: string, repoRoot: string, main: string): string | undefined {
+async function overtakenByCitedPullRequest(task: Task, shardText: string, repoRoot: string, main: string): Promise<string | undefined> {
   const refusals = liveRefusals(shardText);
   const criteria = task.acceptance ?? [];
   if (criteria.length === 0 || refusals.some((r) => r.class !== "premise-rotted") ||
       !criteria.every((_, i) => refusals.some((r) => r.criterion === i + 1))) return undefined;
   const sources = new Set((task.files ?? []).filter((file) => !file.startsWith("test/")));
   for (const pr of citedPullRequests(refusals.map((r) => r.evidence).join("\n"), task.repo)) {
-    const commit = standingPullRequestCommit(repoRoot, main, pr);
+    const commit = await standingPullRequestCommit(repoRoot, main, pr);
     const changed = commit?.files.filter((file) => sources.has(file)) ?? [];
     if (changed.length > 0) return `The worker refused every criterion as premise-rotted and cites #${pr}, which is on origin/main ` +
       `(${commit!.sha.slice(0, 12)}) and changed ${changed.join(", ")}.`;
@@ -1011,7 +1011,9 @@ function overtakenByCitedPullRequest(task: Task, shardText: string, repoRoot: st
   return undefined;
 }
 
-function retirementConfirmation(task: Task, shard: string, shardText: string, sources: RedesignSources, repoRoot: string): string | undefined {
+async function retirementConfirmation(
+  task: Task, shard: string, shardText: string, sources: RedesignSources, repoRoot: string,
+): Promise<string | undefined> {
   const satisfied = satisfiedByMainFromRows(sources.ledger([PR_OPEN_SATISFIED_BY_MAIN_STEP], fixedClock(0).iso())).get(task.id);
   if (satisfied) return `Build ${satisfied.branch} (${satisfied.headSha.slice(0, 12)}) was recorded satisfied by main.`;
   const main = readOriginMainSha(repoRoot);
@@ -1169,7 +1171,7 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
         : { task_id: candidate.id, outcome: "refused", reason: refused };
     } else if (parsed.verdict === "retire") {
       const draft = applyRedesignRetirement(candidate.text, candidate.shard, parsed.edit, candidate.signature, "0000-00-00");
-      const confirmation = "refused" in draft ? undefined : retirementConfirmation(draft.task, candidate.shard, candidate.text, sources, deps.repoRoot);
+      const confirmation = "refused" in draft ? undefined : await retirementConfirmation(draft.task, candidate.shard, candidate.text, sources, deps.repoRoot);
       const refused = "refused" in draft ? draft.refused : confirmation === undefined
         ? "origin/main does not confirm the task is done or overtaken" : sources.landingRefusal(candidate.shard, draft.text, pinnedBase);
       if (refused === undefined && confirmation !== undefined) {

@@ -113,10 +113,11 @@ test("W1-T20052 only the task's own repository's pull requests count as cited", 
 test("W1-T20052 a pull request stands on main by its own title, until a commit names its revert", async (t) => {
   const { root } = await pass(t, BOTH, [{ subject: `follow up (#125)\n\n* ${MERGED.subject}` }]);
   const on = (pr: number) => standingPullRequestCommit(root, "refs/remotes/origin/main", pr);
-  assert.equal(on(PR), undefined, "another pull request that lists it in its message is not its merge");
-  assert.deepEqual(on(125)?.files, [SOURCE]);
-  execFileSync("git", ["-c", "user.name=f", "-c", "user.email=f@example.test", "commit", "--quiet", "--allow-empty", "-m", `revert(main): revert ${on(125)!.sha.slice(0, 12)}, a red merge`], { cwd: root });
+  assert.equal(await on(PR), undefined, "another pull request that lists it in its message is not its merge");
+  const merged = await on(125);
+  assert.deepEqual(merged?.files, [SOURCE]);
+  execFileSync("git", ["-c", "user.name=f", "-c", "user.email=f@example.test", "commit", "--quiet", "--allow-empty", "-m", `revert(main): revert ${merged!.sha.slice(0, 12)}, a red merge`], { cwd: root });
   execFileSync("git", ["update-ref", "refs/remotes/origin/main", "HEAD"], { cwd: root });
-  assert.equal(on(125), undefined, "a revert that names the commit");
-  assert.throws(() => standingPullRequestCommit(root, "refs/heads/absent", PR), /main history: git log refs\/heads\/absent for #123 failed/);
+  assert.equal(await on(125), undefined, "a revert that names the commit");
+  await assert.rejects(standingPullRequestCommit(root, "refs/heads/absent", PR), /refs\/heads\/absent/);
 });
