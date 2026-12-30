@@ -95,6 +95,7 @@ writeFileSync(new URL("./late.mjs.map", import.meta.url), ${JSON.stringify(map)}
 `);
     const { stack, maps } = formatInChild(bundle, { env: { ...process.env, NODE_V8_COVERAGE: dir } });
     assert.match(stack, /late\.ts:1:\d+/);
+    assert.equal(maps.parsed, 1);
     assert.deepEqual(maps.sized, { maps: 1, mappingBytes: 5 });
     assert.ok(readdirSync(dir).some((name) => name.startsWith("coverage-")), "the child still wrote coverage");
   } finally {
