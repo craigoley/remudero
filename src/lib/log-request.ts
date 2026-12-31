@@ -23,13 +23,14 @@ import { loggedDeliveries } from "./github-delivery-log.js";
 import { RUNTIME_LOOP_STALL_PROFILE_STEP } from "./incident-invariants.js";
 import { stepEndsIn } from "./ledger-union.js";
 import { DAEMON_LOOP_STALL_STEPS, LOOP_STALL_TOP_FRAMES, THREAD_USE_FRAMES } from "./loop-stall-profiler.js";
+import { OPEN_PR_COLUMNS, OPEN_PR_FLEET_TIME_MS, OPEN_PR_STEPS, openPrAnswer } from "./log-request-open-prs.js";
 import { RUN_CHILD_CPU_FRAMES, RUN_CHILD_CPU_STEP } from "./run-child-cpu.js";
 import { routedStarts } from "./spawn-helper.js";
 import { SERVE_HEAP_PROFILE_FAILED_STEP, SERVE_HEAP_PROFILE_STEP } from "./serve-heap-profile.js";
 
 type Row = Record<string, unknown>;
 
-export const LOG_REQUEST_FORMS = ["count", "count_by", "numbers", "first_last", "timeline", "next", "repeats", "loop_blockers", "main_thread_cpu", "container_cpu", "run_child_cpu", "serve_heap", "rows", "fields", "sizes"] as const;
+export const LOG_REQUEST_FORMS = ["count", "count_by", "numbers", "first_last", "timeline", "next", "repeats", "loop_blockers", "main_thread_cpu", "container_cpu", "run_child_cpu", "serve_heap", "open_prs", "rows", "fields", "sizes"] as const;
 export type LogRequestForm = (typeof LOG_REQUEST_FORMS)[number];
 
 /** Each text field a request may name, and the row keys that carry it. `reason` and `error` answer as classes only. */
@@ -231,7 +232,7 @@ function selection(value: Row, name: string, fixedSteps?: readonly string[], ste
 
 const KEYS_BY_FORM: Record<LogRequestForm, readonly string[]> = {
   count: ["per"], count_by: ["by", "per", "each"], numbers: ["field", "by", "per", "each"], first_last: [], timeline: ["runs", "tasks"], next: ["then"], repeats: [], loop_blockers: ["where"], main_thread_cpu: [], container_cpu: [], run_child_cpu: ["where"], serve_heap: [],
-  rows: ["fields", "order", "limit", "each"], fields: [], sizes: [],
+  open_prs: [], rows: ["fields", "order", "limit", "each"], fields: [], sizes: [],
 };
 /** The forms that may name no step and then read them all, for a short window. */
 const ALL_STEPS_FORMS: readonly LogRequestForm[] = ["rows", "sizes"];
@@ -239,7 +240,7 @@ const ALL_STEPS_FORMS: readonly LogRequestForm[] = ["rows", "sizes"];
 const FIXED_STEPS: Partial<Record<LogRequestForm, readonly string[]>> = {
   repeats: Object.keys(REPEAT_LIMITS), loop_blockers: [DAEMON_LOOP_STALL_STEPS.profile, RUNTIME_LOOP_STALL_PROFILE_STEP],
   main_thread_cpu: [DAEMON_LOOP_STALL_STEPS.cpu!], container_cpu: [CONTAINER_CPU_STEP], run_child_cpu: [RUN_CHILD_CPU_STEP],
-  serve_heap: [SERVE_HEAP_PROFILE_STEP, SERVE_HEAP_PROFILE_FAILED_STEP],
+  serve_heap: [SERVE_HEAP_PROFILE_STEP, SERVE_HEAP_PROFILE_FAILED_STEP], open_prs: Object.values(OPEN_PR_STEPS),
 };
 
 /** Reads one request file. Anything the form does not name is refused with the reason, never ignored. */
@@ -551,6 +552,20 @@ function timelineFold(request: LogRequest): Fold {
       const used = TIMELINE_FIELDS.map((_, i) => kept.some((k) => k.cells[i] !== "(none)"));
       return { facts: [], tables: [table("The named runs and tasks in time order (UTC)", ["time", ...TIMELINE_FIELDS.filter((_, i) => used[i])],
         kept.map((k) => [fixedClock(k.ms).iso(), ...k.cells.filter((_, i) => used[i])]), LOG_REQUEST_LONG_TABLE_ROWS)] };
+    },
+  };
+}
+
+/** W1-T20392: who moves each open pull request next, so a session leaves alone what the fleet still repairs. */
+function openPrsFold(): Fold {
+  const answer = openPrAnswer({ prOf: (row) => textField(row, "pr_number"), word: groupValue, iso: (ms) => fixedClock(ms).iso() });
+  return {
+    add: (row, ms) => answer.add(row, ms),
+    result() {
+      const rows = answer.rows();
+      return { facts: [`Pull requests that ended in the window and are not listed: ${answer.closed()}`,
+        `"leave it" holds for ${OPEN_PR_FLEET_TIME_MS / 3_600_000} hours after a repair became due: a push or a task record edit by hand before that repeats work that the fleet has under way`],
+        tables: [table("Open pull requests, the newest first (UTC)", [...OPEN_PR_COLUMNS], rows)] };
     },
   };
 }
@@ -1138,7 +1153,7 @@ function requestWindow(request: LogRequest): LogRequestWindow {
 }
 
 function requestFold(request: LogRequest, label: RareLabel): RequestFold {
-  const fold = { count: countFold, count_by: countByFold, numbers: numbersFold, first_last: firstLastFold, timeline: timelineFold, next: nextFold, repeats: repeatsFold, loop_blockers: loopBlockersFold, main_thread_cpu: daemonThreadCpuFold, container_cpu: containerCpuFold, run_child_cpu: runChildCpuFold, serve_heap: serveHeapFold, rows: rowsFold, fields: fieldsFold, sizes: sizesFold }[request.form](request, label);
+  const fold = { count: countFold, count_by: countByFold, numbers: numbersFold, first_last: firstLastFold, timeline: timelineFold, next: nextFold, repeats: repeatsFold, loop_blockers: loopBlockersFold, main_thread_cpu: daemonThreadCpuFold, container_cpu: containerCpuFold, run_child_cpu: runChildCpuFold, serve_heap: serveHeapFold, open_prs: openPrsFold, rows: rowsFold, fields: fieldsFold, sizes: sizesFold }[request.form](request, label);
   const { untilMs: endMs } = requestWindow(request);
   let rows = 0;
   let replayed = 0;
@@ -1262,6 +1277,7 @@ Every request to the logs has \`instance\` (such as \`core\`, \`console\` or \`s
 | container_cpu | which work and which programs use the CPU of the daemon's container, from the daemon itself to its reviews, tests and git (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
 | run_child_cpu | what the processes that run builds, fixes, reviews, garden passes and measurements spend their CPU on, by kind and by function; one run in eight reports, and one garden pass or measurement in three (its steps are fixed, so it takes no \`steps\`; ask for one kind with \`"where": {"kind": "measurement"}\`) | none |
 | serve_heap | which files and functions allocated what the web server's main heap still holds, from its newest reading (one reading half an hour after each start; its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
+| open_prs | for each open pull request: what it waits for, who moves it next, its newest repair and file request, and whether to leave it to the fleet. **Ask this before you push to a fleet pull request or edit its task record**, with \`since\` 6 hours ago (its steps are fixed, so it takes no \`steps\` or \`where\`) | none |
 
 \`rows\` and \`sizes\` may leave \`steps\` out: they then read every step, for at most ${LOG_REQUEST_ALL_STEPS_MS / 3_600_000} hours, and need an \`until\`.
 \`each\` names a field that holds a list of objects, such as \`sites\` of \`ledger.rotation_reads\`: every element then counts as a row of its own.

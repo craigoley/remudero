@@ -26,6 +26,8 @@ export function taskRecordInBase(
 export type TaskRecordContract = CatalogTaskContract & {
   taskTitle: string;
   taskFalsifier?: string;
+  /** Kept off {@link CatalogTaskContract}: a review never judges by it. */
+  taskRationale?: string;
   absentInWorktree?: true;
   pointerUnopenable?: true;
 };
@@ -45,7 +47,16 @@ export function taskRecordAbsentFields(
 /** The inline contract for an ops-catalog hit; `undefined` (keep the pointer) for every other lookup. */
 export function opsTaskRecordContract(lookup: TaskLookupResult): TaskRecordContract | undefined {
   if (lookup.outcome !== "found" || lookup.catalog !== "ops") return undefined;
-  return { ...catalogTaskContract(lookup), taskTitle: lookup.task.title, taskFalsifier: lookup.task.falsifier };
+  return {
+    ...catalogTaskContract(lookup), taskTitle: lookup.task.title, taskFalsifier: lookup.task.falsifier,
+    taskRationale: visibleRationale(lookup.task),
+  };
+}
+
+/** The rationale may restate a holdout criterion, so a task that has one keeps its rationale from the worker. */
+function visibleRationale(task: Task): string | undefined {
+  const criteria = task.acceptance ?? [];
+  return visibleCriteria(criteria).length === criteria.length ? task.rationale : undefined;
 }
 
 /** Decide transport from a worker-checked path and the task the dispatcher already loaded. */
@@ -64,6 +75,7 @@ export function absentPublicTaskRecordContract(task: Task): TaskRecordContract {
     ...catalogTaskContract({ outcome: "found", catalog: "public", task }),
     taskTitle: task.title,
     taskFalsifier: task.falsifier,
+    taskRationale: visibleRationale(task),
     criteria: visibleCriteria(task.acceptance ?? []),
     absentInWorktree: true,
   };
@@ -166,9 +178,15 @@ function inlineContract(taskId: string, contract: TaskRecordContract): string {
   ];
   const design = contract.taskNarrative?.design;
   if (typeof design === "string") lines.push("    Design:", ...gutter(design, "      "));
-  const amendment = contract.pointerUnopenable ? contract.taskNarrative?.amendment : undefined;
+  const amendment = contract.taskNarrative?.amendment;
   if (typeof amendment === "string") lines.push("    Amendment:", ...gutter(amendment, "      "));
   if (contract.taskFalsifier !== undefined) lines.push("    Falsifier:", ...gutter(contract.taskFalsifier, "      "));
+  if (typeof contract.taskRationale === "string") {
+    lines.push(
+      "    Rationale (why the task exists, with any instruction the design leaves out; the design and the criteria win over it):",
+      ...gutter(contract.taskRationale, "      "),
+    );
+  }
   lines.push(
     `    Proof labels: a proof of the form \`grep: ${taskId} criterion N in <test>\` means the test ` +
       `proving criterion N must be titled "${taskId} criterion N: ...".`,
