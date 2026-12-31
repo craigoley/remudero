@@ -21,4 +21,7 @@ checks that its mutation changes the source, imports the written copy, and
 asserts the resulting behavior. The supervisor test supplies behavioral
 coverage without that mutation evidence.
 
+The filed proof matches the literal marker `RULING: (REWRITE|DROP)` using
+basic grep syntax. The decision appears on the final line.
+
 RULING: DROP the mutation claim
