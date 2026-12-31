@@ -6,10 +6,13 @@ import { test } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const require = createRequire(import.meta.url);
+const { gitOrThrow } = require("#scripts/lib/git.mjs") as {
+  gitOrThrow(args: string[], options: { cwd: string }): string;
+};
 const { exportedSymbols, removedMainAdditions, reportRemovals } = require("#scripts/fork-point-removal-report.mjs") as {
   exportedSymbols(source: string, path?: string): Set<string>;
   removedMainAdditions(base: string, main: string, branch: string, path: string): string[];
-  reportRemovals(mainRef?: string, branchRef?: string): {
+  reportRemovals(mainRef?: string, branchRef?: string, root?: string, runGit?: typeof gitOrThrow): {
     mergeBase: string;
     findings: { path: string; symbol: string }[];
     unmeasured: { path: string; reason: string }[];
@@ -28,6 +31,21 @@ test("W1-T4215: a branch removing a symbol main added after the fork is reported
   assert.ok(report.findings.some(({ path, symbol }: { path: string; symbol: string }) =>
     path === "src/run-task.ts" && symbol === "projectRetroReadCost"));
   assert.deepEqual(report.unmeasured, []);
+});
+
+test("a failed source read is reported as unmeasured rather than a clean removal scan", () => {
+  const failure = new Error("source read failed for src/run-task.ts");
+  let failedReads = 0;
+  const report = reportRemovals("d24028a574", "54e7ea38c1", REPO_ROOT, (args, options) => {
+    if (args[0] === "show" && args[1].endsWith(":src/run-task.ts")) {
+      failedReads++;
+      throw failure;
+    }
+    return gitOrThrow(args, options);
+  });
+  assert.equal(failedReads, 1);
+  assert.deepEqual(report.unmeasured, [{ path: "src/run-task.ts", reason: String(failure) }]);
+  assert.ok(report.findings.every(({ path }) => path !== "src/run-task.ts"));
 });
 
 test("retained exports and exports already present at the fork are preserved", () => {

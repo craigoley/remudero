@@ -48,8 +48,8 @@ export function removedMainAdditions(base, main, branch, path) {
   return [...added].filter((symbol) => !before.has(symbol) && !retained.has(symbol)).sort();
 }
 
-export function reportRemovals(mainRef = "origin/main", branchRef = "HEAD", root = REPO_ROOT) {
-  const readGit = (args) => gitOrThrow(args, { cwd: root });
+export function reportRemovals(mainRef = "origin/main", branchRef = "HEAD", root = REPO_ROOT, runGit = gitOrThrow) {
+  const readGit = (args) => runGit(args, { cwd: root });
   const commit = (ref) => readGit(["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]);
   const main = commit(mainRef);
   const branch = commit(branchRef);
