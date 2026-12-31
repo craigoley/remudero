@@ -95,6 +95,8 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "reads through auditLedgerUnion and keeps no history when it is not ok; its slice path is declared in sweep.ts" },
   { file: "src/run-task.ts", site: "unreadStateRefusal", cold: "refuses",
     reason: "a cold index that is unreadable or reaches the last day is no evidence of a gone daemon, so the release goes ahead" },
+  { file: "src/lib/sweep.ts", site: "admitRejudgeProofAmendment", cold: "refuses",
+    reason: "refuseIncomplete keeps a cold-excluded proposal history from authorizing auto-resolution" },
   ...declare("never-reaches", LIVE_ONLY, {
     "src/cli/commands/review.ts": "fetchLifecycle withdrawArmIfVerdictRefusesAsync reviewClaimLost keptVerdictPosted claimedReviewSpan " +
       "untasked unjudgedPassHold",

@@ -841,8 +841,11 @@ export function judgePrompt(packs: readonly EvidencePack[], records: readonly Cl
     `Review cost: ${bound.reviewMinutesPerShard === null ? "unmeasured" : `${bound.reviewMinutesPerShard.toFixed(1)} min per shard (${bound.reviewCostSource})`}. Larger predicted changes are kept first when a pass must defer moves.`,
     "",
     'Answer with one JSON object containing a "moves" array. Use {"moves":[]} if no move is justified.',
+    "A move id must be copied from the top-level id of a JSON object under QUEUED TASKS in this prompt. IDs mentioned only in facts or allowed_outcomes.unblocks_tasks are evidence, not move targets. Do not invent IDs or target tasks omitted from this prompt; if none of the listed tasks merits a move, return {\"moves\":[]}.",
     "Each move needs the task's exact string id, numeric priority, nonempty one-line reason, evidence array of ref strings, numeric expected_cost_of_delay (at least 0), and an expected_outcome object.",
-    `${START_WINDOW_INSTRUCTION} For unblocks_tasks, ends_incidents, and unsticks_prs, copy only justified values from the corresponding allowed_outcomes array on the same task, preserving their JSON types. Use [] for each field with no justified values.`,
+    `${START_WINDOW_INSTRUCTION} For each of unblocks_tasks, ends_incidents, and unsticks_prs, look up the matching allowed_outcomes array in the JSON object whose top-level id equals the move id. Copy only justified elements, preserving their JSON types.`,
+    "If an allowed_outcomes array is empty, the matching expected_outcome array must be empty. Also use [] if none of its elements is justified.",
+    "Do not copy task IDs, incident fingerprints, or PR numbers from titles, facts, or other task packs into expected_outcome. Before returning a move, check each claimed value against its matching array on that move's task.",
     "",
     "QUEUED TASKS, one JSON object per line:",
     ...packs.map(packLine),
@@ -1023,6 +1026,23 @@ export async function queueJudgeInventory(sources: QueueJudgeSources, deps: Pick
   const { moves: proposed, malformed } = reading;
   const checked = checkMoves(proposed, packs, judged);
   for (const r of checked.refused) deps.log("queue_judge.row_refused", { task_id: r.id, reason: r.reason });
+  // Retry duplicate-only answers once; mixed validation failures keep their existing disposition.
+  const duplicates = new Set(checked.refused.filter((r) => r.reason === "proposed twice").map((r) => r.id));
+  if (duplicates.size > 0 && malformed.length === 0 && checked.refused.every((r) => r.reason === "proposed twice")) {
+    const retryPacks = new Map([...judged].filter(([id]) => duplicates.has(id)));
+    const retryPrompt = fit.prompt.split("\n").filter((line) => !line.startsWith('{"id":') || duplicates.has(JSON.parse(line).id)).join("\n")
+      .replace(START_WINDOW_INSTRUCTION, "Retry: proposed twice; one move/task. starts_within: numeric hours > 0.");
+    const retry = await ask(retryPrompt);
+    const corrected = checkMoves(retry.moves, packs, retryPacks);
+    for (const r of corrected.refused) deps.log("queue_judge.row_refused", { task_id: r.id, reason: r.reason });
+    checked.accepted = [...checked.accepted.filter((a) => !duplicates.has(a.target)), ...corrected.accepted];
+    checked.escalate = [...checked.escalate.filter((a) => !duplicates.has(a.target)), ...corrected.escalate];
+    checked.refused.push(...corrected.refused);
+    if (retry.moves.length + retry.malformed.length > 0 && corrected.accepted.length + corrected.escalate.length === 0 && corrected.refused.length === retry.moves.length) {
+      deps.log(UNAVAILABLE_STEP, { reason: "every duplicate correction was refused" });
+      throw new QueueJudgeUnavailableError("every duplicate correction was refused");
+    }
+  }
   if (proposed.length + malformed.length > 0 && checked.accepted.length + checked.escalate.length === 0 && checked.refused.length === proposed.length) {
     deps.log(UNAVAILABLE_STEP, { reason: `every proposed row was refused: ${[...malformed.map((r) => `${r.id ?? "?"}: ${r.reason}`), ...checked.refused.map((r) => `${r.id}: ${r.reason}`)].join("; ")}` });
     throw new QueueJudgeUnavailableError("every proposed row was refused");
