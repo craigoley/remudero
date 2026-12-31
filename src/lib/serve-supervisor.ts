@@ -566,7 +566,11 @@ export function clusterSpawn(command: GenerationCommand, env: Record<string, str
       if (worker.isConnected()) worker.send(message);
     },
     onMessage: (listener) => void worker.on("message", (message: GenerationMessage) => listener(message)),
-    onExit: (listener) => void worker.on("exit", (code, signal) => listener(code, signal)),
+    onExit: (listener) => {
+      worker.on("exit", (code, signal) => listener(code, signal));
+      // W1-T20369: a generation that could not start has no pid and never exits.
+      worker.on("error", () => { if (worker.process.pid === undefined) listener(null, null); });
+    },
     kill: (signal) => void worker.process.kill(signal),
   };
 }
