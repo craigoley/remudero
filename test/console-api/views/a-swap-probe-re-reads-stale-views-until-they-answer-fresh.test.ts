@@ -146,3 +146,76 @@ test("W1-T13885 criterion 2: rounds are bounded, skipped for fresh views, and ca
     assert.equal(rig.jobs.size, 0);
   });
 });
+
+test("W1-T13885 coverage: probe exits without a reader or served views and reports scheduler failures", async () => {
+  await withTempDir("swap-probe-empty", async (root) => {
+    const ledgerPath = join(root, "empty.ndjson");
+    writeFileSync(ledgerPath, "");
+    const settle: { cancel?: () => void } = {};
+    const base: SwapProbeOptions = { reader: undefined, heldKeys: () => [], ledgerPath, seen: new Set(), settle };
+    assert.equal(await runSwapProbe({ trigger: "handoff", generation: 1, sha: "a" }, base), undefined);
+    assert.equal(settle.cancel, undefined);
+
+    const noViews: SwapProbeOptions = {
+      ...base,
+      reader: { names: [], mode: () => "serve", requiredParams: () => [], read: async () => ({ status: 200, code: "ok", stale: false }) },
+      seen: new Set(),
+    };
+    assert.equal(await runSwapProbe({ trigger: "handoff", generation: 2, sha: "b" }, noViews), undefined);
+    assert.equal(noViews.settle?.cancel, undefined);
+
+    const reports: unknown[] = [];
+    const failingSchedule: SwapProbeOptions = {
+      ...base,
+      reader: { names: ["broken"], mode: () => "serve", requiredParams: () => [], read: async () => ({ status: 503, code: "warming", stale: false }) },
+      seen: new Set(),
+      schedule: () => { throw new Error("timer unavailable"); },
+      log: (_step, extra) => { reports.push(extra); },
+    };
+    const row = await runSwapProbe({ trigger: "handoff", generation: 3, sha: "c" }, failingSchedule);
+    assert.equal(row?.views.broken?.status, 503);
+    assert.match(String((reports[0] as { reason: string }).reason), /timer unavailable/);
+  });
+});
+
+test("W1-T13885 coverage: the default unref timer runs a settle round", async () => {
+  await withTempDir("swap-probe-default-timer", async (root) => {
+    const ledgerPath = join(root, "timer.ndjson");
+    writeFileSync(ledgerPath, "");
+    const reader = { names: ["view"], mode: () => "serve" as const, requiredParams: () => [], read: async () => ({ status: 503, code: "warming", stale: false }) };
+    const opts: SwapProbeOptions = {
+      reader, heldKeys: () => [], ledgerPath, seen: new Set(), settle: {}, timeoutMs: 100,
+      log: () => undefined,
+    };
+    await runSwapProbe({ trigger: "handoff", generation: 1, sha: "timer" }, opts);
+    await new Promise((resolve) => setTimeout(resolve, 15_100));
+    const rows = readFileSync(ledgerPath, "utf8").trim().split("\n").map((line) => JSON.parse(line) as SwapProbeRow);
+    assert.equal(rows.length, 2);
+    assert.equal(rows[1]?.round, 1);
+    assert.equal(rows[1]?.views.view?.status, 503);
+    opts.settle?.cancel?.();
+  });
+});
+
+test("W1-T13885 coverage: rejected follow-up work is reported and clears cancellation", async () => {
+  await withTempDir("swap-probe-followup-error", async (root) => {
+    const ledgerPath = join(root, "error.ndjson");
+    writeFileSync(ledgerPath, "");
+    let run: (() => void) | undefined;
+    let calls = 0;
+    const reports: unknown[] = [];
+    const settle: { cancel?: () => void } = {};
+    const opts: SwapProbeOptions = {
+      reader: { names: ["view"], mode: () => "serve", requiredParams: () => [], read: async () => ({ status: 503, code: "warming", stale: false }) },
+      heldKeys: () => [], ledgerPath, seen: new Set(), settle,
+      schedule: (callback) => { run = callback; return () => undefined; },
+      clock: { now: () => { calls += 1; if (calls === 5) throw new Error("clock failed after follow-up"); return calls; }, iso: () => "" },
+      log: (_step, extra) => { reports.push(extra); },
+    };
+    await runSwapProbe({ trigger: "handoff", generation: 1, sha: "error" }, opts);
+    run?.();
+    await setImmediate();
+    assert.equal(settle.cancel, undefined);
+    assert.match(String((reports[0] as { reason: string }).reason), /clock failed after follow-up/);
+  });
+});
