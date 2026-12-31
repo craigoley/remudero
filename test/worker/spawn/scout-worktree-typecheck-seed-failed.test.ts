@@ -1,15 +1,92 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import fs, { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { syncBuiltinESMExports } from "node:module";
+import { test, type TestContext } from "node:test";
 import { appendLedger } from "#src/lib/ledger.js";
-import { installedTypescriptVersion, TYPECHECK_BUILDINFO_NAME } from "#src/lib/typecheck-buildinfo.js";
-import { worktreeAdd } from "#src/lib/worker.js";
+import { hasUsableTypecheckBuildInfo, installedTypescriptVersion, TYPECHECK_BUILDINFO_NAME } from "#src/lib/typecheck-buildinfo.js";
+import { prepareTypecheckPasses, runTypecheck } from "#src/lib/typecheck-run.js";
+import { worktreeAdd, worktreeAddAsync } from "#src/lib/worker.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-test("W1-T20157: worktree.typecheck_seed_failed no longer recurs", {
-  todo: "The selected diagnostic change does not repair recurrence; live donor evidence is still needed.",
+test("W1-T20157: worktree.typecheck_seed_failed no longer recurs", async (t) => {
+  const install = gitRepo({ scope: t, kind: "seed-upgrade-install" });
+  mkdirSync(join(install.dir, "node_modules", ".bin"), { recursive: true });
+  symlinkSync(join(REPO_ROOT, "node_modules", "typescript"), join(install.dir, "node_modules", "typescript"));
+  symlinkSync(join(REPO_ROOT, "node_modules", "typescript", "bin", "tsc"), join(install.dir, "node_modules", ".bin", "tsc"));
+  mkdirSync(join(install.dir, "src"));
+  mkdirSync(join(install.dir, "test"));
+  writeFileSync(join(install.dir, "src", "a.ts"), "export const a = 1;\n");
+  writeFileSync(join(install.dir, "test", "a.ts"), "export const b = 2;\n");
+  writeFileSync(join(install.dir, "tsconfig.json"), JSON.stringify({
+    compilerOptions: { module: "nodenext", types: [], noEmit: true }, include: ["src/*.ts", "test/*.ts"],
+  }));
+  install.git("add", "src", "test", "tsconfig.json");
+  install.git("commit", "-qm", "typecheck project");
+  const donor = join(install.dir, ".git", TYPECHECK_BUILDINFO_NAME);
+  // An upgrade changes the install without rewriting caches from the previous compiler's whole check.
+  // This is the live donor's observed version, not a malformed buildinfo.
+  writeFileSync(donor, JSON.stringify({ version: "7.0.2", fileNames: ["../src/a.ts"], fileInfos: ["old-hash"] }));
+  utimesSync(donor, new Date(0), new Date(0));
+  assert.equal(runTypecheck(install.dir, [], { partBytes: 20, acquireSlot: () => ({ outcome: "acquired", concurrency: 1, waitedMs: 0, note: "", refresh: () => {}, release: () => {} }), testSlot: { memoryHeadroom: () => undefined, ledger: () => {} }, log: () => {} }), 0);
+  const parts = readdirSync(join(install.dir, ".git")).filter((name) => /^rmd-typecheck\.\d+of\d+\.tsbuildinfo$/.test(name));
+  assert.ok(parts.length >= 2, "the real compiler produced the replacement part set");
+  assert.equal(JSON.parse(readFileSync(donor, "utf8")).version, "7.0.2", "checking in parts leaves the obsolete whole donor untouched");
+
+  for (const condition of ["missing-part", "old-parts", "wrong-version-part", "unusable-part", "failed-publication", "retirement-unwritable", "complete"] as const) {
+    await t.test(condition, async (t: TestContext) => {
+      const managed = gitRepo({ scope: t, cloneFrom: install.dir, kind: "seed-upgrade-managed" });
+      symlinkSync(join(install.dir, "node_modules"), join(managed.dir, "node_modules"));
+      const part = join(install.dir, ".git", parts[0]!);
+      const saved = readFileSync(part, "utf8");
+      if (condition === "missing-part") rmSync(part);
+      if (condition === "old-parts") utimesSync(donor, new Date(Date.now() + 60_000), new Date(Date.now() + 60_000));
+      if (condition === "wrong-version-part") writeFileSync(part, JSON.stringify({ ...JSON.parse(saved), version: "7.0.2" }));
+      if (condition === "unusable-part") writeFileSync(part, JSON.stringify({ version: installedTypescriptVersion(install.dir) }));
+      if (condition === "failed-publication") mkdirSync(join(managed.dir, ".git", parts[0]!));
+      if (condition === "retirement-unwritable") {
+        const unlink = fs.unlinkSync;
+        const mock = t.mock.method(fs, "unlinkSync", (path: fs.PathLike) => {
+          if (path === donor) throw Object.assign(new Error("retirement denied"), { code: "EACCES" });
+          return unlink(path);
+        });
+        syncBuiltinESMExports();
+        t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+      }
+      try {
+        const failures: Array<Record<string, unknown>> = [];
+        const log = (step: string, extra?: Record<string, unknown>) => { if (step === "worktree.typecheck_seed_failed") failures.push(extra!); };
+        worktreeAdd(managed.dir, join(managed.dir, "lane-1"), "run-upgrade-1", "origin/main", { log, warn: () => {} });
+        assert.equal(failures[0]?.outcome, "mismatch", "the initial failure remains observable");
+        if (condition !== "complete") {
+          assert.ok(existsSync(donor), "a failed retirement or unproven replacement leaves the donor intact");
+          if (condition === "retirement-unwritable") {
+            assert.equal(failures[1]?.operation, "retire-superseded-whole");
+            assert.equal(failures[1]?.outcome, "unwritable");
+            assert.match(String(failures[1]?.error), /retirement denied/);
+          }
+          return;
+        }
+        assert.equal(existsSync(donor), false, "the obsolete donor is retired rather than retried forever");
+        const version = installedTypescriptVersion(install.dir);
+        for (const name of parts) assert.ok(hasUsableTypecheckBuildInfo(join(managed.dir, ".git", name), version));
+        failures.length = 0;
+        await worktreeAddAsync(managed.dir, join(managed.dir, "lane-2"), "run-upgrade-2", "origin/main", { log, warn: () => {} });
+        worktreeAdd(managed.dir, join(managed.dir, "lane-3"), "run-upgrade-3", "origin/main", { log, warn: () => {} });
+        assert.deepEqual(failures, [], "subsequent synchronous and asynchronous cuts no longer fail");
+        const fresh = prepareTypecheckPasses(join(managed.dir, "lane-2"), undefined, 20);
+        try {
+          assert.equal(fresh.passes.length, parts.length);
+          assert.equal(fresh.warm, true, "a fresh worktree actually consumes the replacement seeds");
+        } finally { fresh.release(); }
+        for (const name of parts) assert.ok(hasUsableTypecheckBuildInfo(join(managed.dir, ".git", name), version));
+      } finally {
+        writeFileSync(part, saved);
+        if (existsSync(donor)) utimesSync(donor, new Date(0), new Date(0));
+      }
+    });
+  }
 });
 
 test("W1-T20157: the symptom is still recorded when its failure occurs", async (t) => {
