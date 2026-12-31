@@ -129,18 +129,7 @@ capabilities:
   claude_alias_lead:
     balanced: claude-sonnet-5-5
     frontier: claude-opus-5-6
-  # gpt-5.5 IS BEING DECOMMISSIONED (operator notice, 2026-09-14), so it is demoted to a TRAILING
-  # fallback in every row it appears in rather than deleted: while it still answers it remains a
-  # last resort, and once it stops being offered the eligibility filter drops it with no further
-  # edit here. Two rows moved. `balanced.high` had it FIRST, so terra now leads both balanced rows.
-  # `frontier.low` listed it ALONE — a single-point dependency whose failure mode is not a crash:
-  # `readCodexCapacity` returns `readable:false` when no candidate is eligible, and
-  # `selectWorkerProviderForPolicy` then treats Codex as unreadable and falls back to CLAUDE, so a
-  # decommissioned 5.5 would have SILENTLY MIGRATED that lane onto the subscription this fleet is
-  # trying to spend less of. `frontier.low` therefore gains `gpt-5.6-sol`, the same frontier model
-  # the medium/high rows already lead with — a same-capability primary, never a downgrade to terra.
-  # MEASURED on the live daemon 2026-09-14: gpt-5.5 was 309 of 364 observed model selections, so
-  # this is the single highest-traffic entry in the table, not a marginal one.
+  # GPT-5.5 retired from Codex with ChatGPT sign-in on 2026-10-14; its routing entries are removed.
   # MEASURED 2026-09-16 against this account's own `model/list` via the daemon container's
   # app-server. THE ACCOUNT CAN RUN EXACTLY FOUR MODELS: gpt-5.6-sol, gpt-5.6-terra,
   # gpt-5.6-luna, gpt-5.5. Three ids below were NOT in that list, and one of them is not merely
@@ -164,12 +153,7 @@ capabilities:
   # is silently demoted by a balanced-row edit. Cash rows remain independently measured by their
   # own per-task price and context evidence below.
   #
-  # EVERY ECONOMY ROW IS LEFT EXACTLY AS W1-T2842 RULED. Spark leading economy/low and /high is
-  # harmless precisely because the eligibility filter drops a model that is not account-visible
-  # with no edit here, so those rows already resolve to Luna today and will resolve to Spark again,
-  # with no further change, on the day the account is offered it. Reordering them would reverse a
-  # merged ruling to buy nothing. ONLY `balanced.low` changes here, because only it was BROKEN:
-  # a single non-visible candidate leaves the row with no eligible model at all.
+  # Spark retired on 2026-09-14 and Mini on 2026-08-31; economy retains GPT-6 Luna.
   #
   # HISTORICAL 2026-09-22 MODEL CHANGE (operator direction): GPT-6 Luna replaces GPT-5.6 Luna, Terra is being
   # phased out, and Sol 6 is used "only if absolutely necessary". MEASURED the same day against this
@@ -205,17 +189,17 @@ capabilities:
   # W1-T4081 follow-up: the retired GPT-5.6 Luna and Terra are absent from the active rows.
   codex:
     economy:
-      low:    [gpt-5.3-codex-spark, gpt-6-luna, gpt-5.4-mini]
-      medium: [gpt-6-luna, gpt-5.3-codex-spark, gpt-5.4-mini]
-      high:   [gpt-5.3-codex-spark, gpt-6-luna, gpt-5.4-mini]
+      low:    [gpt-6-luna]
+      medium: [gpt-6-luna]
+      high:   [gpt-6-luna]
     balanced:
-      low:    [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol, gpt-5.6-sol]
-      medium: [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol, gpt-5.6-sol]
-      high:   [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol, gpt-5.6-sol]
+      low:    [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol]
+      medium: [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol]
+      high:   [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol]
     frontier:
-      low:    [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol, gpt-5.6-sol, gpt-5.5]
-      medium: [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol, gpt-5.6-sol, gpt-5.5]
-      high:   [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol, gpt-5.6-sol, gpt-5.5]
+      low:    [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol]
+      medium: [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol]
+      high:   [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol]
   # FRONTIER PREFERS CLAUDE. MEASURED over the retained ledger 2026-09-22: 84 of 127 Opus-requested
   # runs (retro, retro preflight repair, plan synthesis) were routed to Codex gpt-5.6-sol, because
   # the auction splits a capability by headroom alone. The operator's direction is Opus 5.5 first

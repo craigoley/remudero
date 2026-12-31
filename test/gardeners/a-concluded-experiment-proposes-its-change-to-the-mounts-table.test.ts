@@ -719,11 +719,13 @@ function productionTable(h: ReturnType<typeof harness>) {
 
 test("W1-T12143 criterion 1: on the production table a concluded Claude winner is one candidate, though the Codex row lists a model the account cannot run ahead of the arm it measured", async (t) => {
   const h = harness(t);
-  const { mounts } = productionTable(h);
+  const { text } = productionTable(h);
+  const fixtureText = text.replace("      low:    [gpt-6-luna]", "      low:    [fixture-unavailable-economy, gpt-6-luna]");
+  writeFileSync(join(h.root, MOUNTS), fixtureText);
+  const mounts = loadMounts(join(h.root, MOUNTS));
   const listed = mounts.capabilities!.codex.economy!.low!;
-  // Positive controls: the production row leads with Spark, and the experiment enrolls only when the account's model
-  // list leaves Spark out and Luna serves the Codex arm (routingExperimentFor, the selector's own test).
-  assert.equal(listed[0], "gpt-5.3-codex-spark");
+  // The fixture keeps an unavailable model ahead of the measured Luna arm.
+  assert.equal(listed[0], "fixture-unavailable-economy");
   assert.ok(listed.includes("gpt-6-luna"));
   const considered = (codex: string) => [{ provider: "claude" as const, model: "claude-haiku-5-5", eligible: true }, { provider: "codex" as const, model: codex, eligible: true }];
   assert.equal(routingExperimentFor({ capability: "economy", effort: "low", considered: considered("gpt-6-luna") }), "haiku55-vs-luna6-low");

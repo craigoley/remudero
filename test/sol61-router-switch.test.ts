@@ -29,7 +29,7 @@ function fixture() {
 
 test("Sol 6.1 leads subscription Sol seats and cash keeps the measured economy order", () => {
   for (const effort of ["low", "medium", "high"]) {
-    assert.deepEqual(table.codex.balanced[effort], [SOL62, MODEL, "gpt-6-sol", "gpt-5.6-sol"]);
+    assert.deepEqual(table.codex.balanced[effort], [SOL62, MODEL, "gpt-6-sol"]);
     assert.deepEqual(table.codex.frontier[effort].slice(0, 2), [SOL62, MODEL]);
     assert.equal(table.cash!.economy[effort][0], "gpt-oss-120b");
     assert.equal(table.cash!.economy[effort].includes(MODEL), false);
