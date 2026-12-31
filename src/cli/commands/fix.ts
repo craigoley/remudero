@@ -116,7 +116,7 @@ import { fleetAdmissionHold } from "../../lib/fleet-control.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, WorktreePointerRefusedError } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { recordInstrumentGrantShadow } from "../../lib/instrument-grant.js";
-import { declaredGateGrants, gateGrantFile, gateLooseningRefusal, isGateJudgedPath, mergedJudgeSettled, readPrConversation, type PrConversation } from "../../lib/fix-round-gate-loosening.js";
+import { declaredCommentGrants, declaredGateGrants, gateGrantFile, gateLooseningRefusal, isGateJudgedPath, mergedJudgeSettled, readPrConversation, type PrConversation } from "../../lib/fix-round-gate-loosening.js";
 import type { MergeConflictEvidence } from "../../lib/merge-state.js";
 import { runStepsAsync, runStepsSync } from "../../lib/git-push.js";
 import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS, judgeResolutionKeepsThePr, RESOLUTION_EMPTIED_DIFF_REASON } from "../../lib/fix-fence.js";
@@ -4409,6 +4409,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // W1-T17632: a filed task's declared files: entry grants its own non-security gate paths; the operator's typed grant
       // still covers the rest, and a run-unfiled PR (whose files are its own diff) gets no declared grant.
       grantedPaths: async () => [...((await unfiledGrantNow())?.paths ?? []), ...(unfiledScope ? [] : declaredGateGrants(opts.task.files))],
+      commentGrants: unfiledScope ? [] : declaredCommentGrants(opts.task.files),
       unjudged: (why) => deps.log("fix.gate_read_error", { site, read: "round_candidate", error: why }),
       mainCarried: gateMainCarried,
       judgedElsewhere: (files) => mergedJudgeSettled({ files, worktree: opts.worktreePath, roundStartSha: gateRoundStartSha,
@@ -6580,12 +6581,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const declaredGatePaths = declaredGateGrants(roundDeclaredFiles());
     const protectedGatePaths = (roundDeclaredFiles() ?? []).filter(path =>
       isGateJudgedPath(path) && !declaredGatePaths.includes(path));
+    const commentOnlyPaths = unfiledScope ? [] : declaredCommentGrants(roundDeclaredFiles());
     const prompt = [
       ...(protectedGatePaths.length > 0 ? [
         `PROTECTED GATE PATHS: ${protectedGatePaths.join(", ")}. Listing these paths in files: does not grant ` +
         `permission to change their gates. Without an existing exact-path operator grant or an applicable merged ` +
         `self-serve judge, do not loosen them. If the requested repair requires such a change, report ` +
         `FIX_OUTCOME: NEEDS_DESIGN naming the protected path and required authorization, and save no unauthorized edit.`,
+      ] : []),
+      ...(commentOnlyPaths.length > 0 ? [
+        `COMMENT EDITS ALLOWED: ${commentOnlyPaths.join(", ")}. This task declares the file, so you may repair its ` +
+        `comments without a grant. Leave every line of code as it is, and add or move no comment that a tool obeys, ` +
+        `such as @ts-expect-error or diff-cov. The push is refused otherwise.`,
       ] : []),
       renderFixPrompt({
         harnessCommits: fixHarnessOwnsGit,
