@@ -437,7 +437,7 @@ import { productionQueueJudgeGarden, queueJudgeRouteWindow, type QueueJudgeSourc
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
 import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
-import { SCOUT_WINDOW_MS, scoutAfterCheck, scoutGardenSpec, withoutScoutWaits } from "./lib/scout-gardener.js";
+import { rowMatchesCause, SCOUT_WINDOW_MS, scoutAfterCheck, scoutGardenSpec, scoutStep, withoutScoutWaits } from "./lib/scout-gardener.js";
 import { readScoutLedgerRows } from "./lib/scout-ledger-rows.js";
 import { isRepeatCause, liveRepeatPorts, repeatReading, REPEATS_READ_STEP } from "./lib/scout-repeats.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
@@ -36989,7 +36989,7 @@ export function productionMechanicalPort(opts: {
   return {
     read: (tasks) => {
       const nowMs = clock.now();
-      const scoutSteps = [...new Set(tasks.flatMap((t) => (t.origin?.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])).map((step) => isRepeatCause(step) ? REPEATS_READ_STEP : step))];
+      const scoutSteps = [...new Set(tasks.flatMap((t) => (t.origin?.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])).map((name) => isRepeatCause(name) ? REPEATS_READ_STEP : scoutStep(name)))];
       let scoutRows: readonly Record<string, unknown>[] | undefined;
       let ciRecords: LedgerRecord[] | undefined;
       let ciRounds: ReturnType<typeof ciFrictionRoundsFromLedger> | undefined;
@@ -37009,7 +37009,10 @@ export function productionMechanicalPort(opts: {
             const step = origin.slice("scout:".length);
             if (isRepeatCause(step)) return repeatReading(scoutRows, step, nowMs, SCOUT_WINDOW_MS);
             const filing = filingEvidenceOf(task, SCOUT_WINDOW_MS);
-            return { ...countStepRows(scoutRows, step, nowMs, SCOUT_WINDOW_MS), ...(filing ? { filing } : {}), ...corpus() };
+            // A filing for one cause is read by that cause's rows. OBSERVED 2026-12-30: its whole name was read as a step, no row
+            // carried it, and 48 filings were retired as "cause stopped" and then filed again.
+            const rows = scoutRows.filter((row) => rowMatchesCause(row, step));
+            return { ...countStepRows(rows, scoutStep(step), nowMs, SCOUT_WINDOW_MS), ...(filing ? { filing } : {}), ...corpus() };
           }
           const cause = parseCiFrictionOrigin(origin);
           if (cause === undefined) return undefined;
