@@ -1,5 +1,6 @@
 import { parse, type AnyNode } from "acorn";
 import { valueSyntax } from "./fix-round-rename-dodge.js";
+import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 
 /** One added line of a test file, with its one-based line number at the PR head (undefined without a hunk header). */
 export interface AddedTestLine { file: string; line: number | undefined; text: string }
@@ -73,9 +74,36 @@ interface HeadFile {
   assertions: Set<string>;
 }
 
+const PARAMETER_MODIFIERS = new Set(["public", "private", "protected", "readonly", "override"]);
+
+/** `source` with the modifiers of constructor parameters blanked, so every offset stays. Node's type stripping refuses a
+ *  whole file for one `constructor(readonly name: string)`, which declares a field, but its parameter is ordinary code. */
+function withoutParameterModifiers(source: string): string {
+  const blanks: { start: number; end: number }[] = [];
+  const scanner = createScanner(true, undefined, source);
+  for (const { index, 0: opening } of source.matchAll(/\bconstructor\s*\(/g)) {
+    scanner.resetTokenState(index + opening.length);
+    let depth = 1, parameterStarts = true;
+    for (let kind = scanner.scan(); depth > 0 && kind !== SyntaxKind.EndOfFile; kind = scanner.scan()) {
+      const text = scanner.getTokenText(), start = scanner.getTokenStart(), end = scanner.getTokenEnd();
+      // A name follows a modifier. Without one, the word is the parameter's own name: `constructor(readonly: string)`.
+      if (parameterStarts && PARAMETER_MODIFIERS.has(text) && /^\s+[\w$]/.test(source.slice(end, end + 80))) {
+        blanks.push({ start, end });
+        continue;
+      }
+      if (["(", "[", "{"].includes(text)) depth++;
+      else if ([")", "]", "}"].includes(text)) depth--;
+      parameterStarts = depth === 1 && text === ",";
+    }
+  }
+  const plain = source.split("");
+  for (const { start, end } of blanks) plain.fill(" ", start, end);
+  return plain.join("");
+}
+
 /** `source` as code; undefined when it does not parse, for example JSX. */
 function readHeadFile(source: string): HeadFile | undefined {
-  const values = valueSyntax(source);
+  const values = valueSyntax(source) ?? valueSyntax(withoutParameterModifiers(source));
   if (values === undefined) return undefined;
   const blanks: { start: number; end: number }[] = [];
   let program: AnyNode;

@@ -1,6 +1,6 @@
 import { recordRepositoryFlowChecks, recordRepositoryFlowHistory } from "./repository-flow-history.js";
 import { type RecoveryObservation } from "./pr-recovery-record.js";
-import { prRecoveryRecorder } from "./pr-recovery-recorder.js";
+import { PR_RECOVERY_HISTORY_SLICE, prRecoveryRecorder, type PrRecoveryHistory } from "./pr-recovery-recorder.js";
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
 import { fixLearningsRoundsToGreen } from "./fix-rounds-to-green.js";
@@ -4285,7 +4285,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       });
     },
     reconcilePrimaryShadowAlert: () => maintainPrimaryShadowAlert(primaryShadowAlerts.reconcile).catch(primaryShadowAlertFailed),
-    observePrRecoveries: prRecoveryRecorder(ledgerPath).observe,
+    observePrRecoveries: prRecoveryRecorder(ledgerPath, prRecoveryHistory).observe,
     reviewProductPlanPulls: deps.productionProgressJudge && repoMode === "live" && repo === "remudero" && repo === localRepoName
       ? productPlanReviewSweep(deps, readJsonImpl, reviewCommandImpl) : undefined,
     readOpenEscalations: () => openEscalationIssues.listOpen?.(NEEDS_HUMAN_LABEL) ?? [],
@@ -13557,6 +13557,12 @@ function refusedHeadContract(lines: readonly Record<string, unknown>[], pr: Open
   return lines.findLast(row => row.step === "fix.contract_hold" && row.kind === "open-escalation" &&
     row.task_id === fixLedgerTaskIdFor(pr) && row.pr_url === pr.prUrl && row.head_sha === pr.headSha &&
     typeof row.contract_revision === "string");
+}
+
+/** The recovery recorder's history: each archive is read once, off the loop, and leaves a digest for the next process. */
+export function prRecoveryHistory(): PrRecoveryHistory {
+  const read = createEscalationTriageHistoryReader({ slice: PR_RECOVERY_HISTORY_SLICE, parseAll: true });
+  return { read: stateDir => read(stateDir), current: stateDir => read.current(stateDir) };
 }
 
 /** A public round reads its contract at the PR head. When it stood down because main's record declares paths that
