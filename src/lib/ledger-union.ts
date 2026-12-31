@@ -3102,13 +3102,17 @@ interface IncrementalLiveState extends IncrementalReadPart {
 const openLiveRows = (live: IncrementalLiveState | undefined): number =>
   live === undefined ? 0 : live.pieces.reduce((sum, piece) => sum + piece.read.rows.length, live.read.rows.length);
 
+interface RotationPlace { path: string; key: string | undefined; rowsBefore: number }
+
 interface IncrementalUnionState {
   rotations: Map<string, IncrementalReadPart & { key: string }>;
   live?: IncrementalLiveState;
   /** Normally aliases the parts; only an uncommitted fragment or an unstattable part adds rows. */
   last?: { signature: string; result: LedgerUnionRecordRead; extraSizes: MemoSize[];
     archives: string;
-    liveCommitted: boolean };
+    liveCommitted: boolean;
+    /** Each rotation in the order read, then the live file: how many of `result.rows` came before its own. Absent with `packBy`. */
+    places?: readonly RotationPlace[] };
   /** W1-T18941: the texts of every row above, and how many rows left since they were started. */
   texts: KeptTexts;
   leftRows: number;
@@ -3133,6 +3137,22 @@ function answerGrownBy(prior: LedgerUnionRecordRead, added: LedgerRotationRecord
   const result = { ...prior, rows: bookedRecordRead(rows, { entries: rows.length, bytes: 0 }), torn: prior.torn + added.torn };
   Object.defineProperty(result, "tornLines", { value: [...(prior.tornLines ?? []), ...added.tornLines], enumerable: false });
   Object.freeze(result.rows);
+  return result;
+}
+
+/** What a whole read answers when its oldest `reads` stand as the last answer read them: `later` holds what every other file gave,
+ *  and `settled` the last answer's rows from those. A rotation adds one archive to hundreds, and the rows of all the others were
+ *  compared with each other again each time. `later`'s own `places` then count from the start of the rows put together. */
+function answerAfterSettled(settled: ReadonlyArray<Record<string, unknown>>, reads: readonly LedgerRotationRecords[], later: LedgerUnionRecordRead,
+  places: readonly RotationPlace[]): LedgerUnionRecordRead {
+  const added = newRowsAfter(settled, later.rows);
+  const isAdded = new Set(added);
+  const before = [settled.length]; // how many rows stand before each of `later`'s, and after its last
+  for (const row of later.rows) before.push(before.at(-1)! + (isAdded.has(row) ? 1 : 0));
+  for (const place of places) place.rowsBefore = before[place.rowsBefore]!;
+  const rows = [...settled, ...added];
+  const result = { ...later, rows: bookedRecordRead(rows, { entries: rows.length, bytes: 0 }), torn: reads.reduce((sum, read) => sum + read.torn, later.torn) };
+  Object.defineProperty(result, "tornLines", { value: [...reads.flatMap((read) => read.tornLines), ...(later.tornLines ?? [])], enumerable: false });
   return result;
 }
 
@@ -3448,18 +3468,33 @@ export function createIncrementalLedgerUnion(
       }
     }
     let liveInResult = false;
+    const places: RotationPlace[] = [];
+    let rowsRead = 0;
+    const placeAt = (path: string): void => void places.push({ path, key: keys.get(path), rowsBefore: rowsRead });
     const liveOnce = (path: string): LedgerRotationRecords => {
       const ahead = liveAhead;
       liveAhead = undefined;
       if (ahead !== undefined && "error" in ahead) throw ahead.error;
       const read = ahead === undefined ? liveRecords(path) : ahead.read;
       liveInResult = true;
+      placeAt(path);
       return askedOf(read());
+    };
+
+    // The oldest rotations that stand as the last answer read them: their rows are taken from it, in the order they had.
+    const lastPlaces = cacheable ? prior?.places ?? [] : [];
+    const changedAt = lastPlaces.findIndex(({ path, key }, i) => key === undefined || rotations[i]?.path !== path || keys.get(path) !== key);
+    const settled = new Map(lastPlaces.slice(0, Math.max(0, changedAt)).map((place) => [place.path, place]));
+    const placedRecords: LedgerRotationHook = (entry, parse) => {
+      placeAt(entry.path);
+      const read = rotationRecords(entry, parse);
+      return settled.has(entry.path) ? { ...read, rows: [], torn: 0, tornLines: [] } : read;
     };
 
     const tornLines: string[] = [];
     const fingerprints = new Set<unknown>();
-    const result = readLedgerUnionRecordsSync(stateDir, { step, refuseIncomplete, requireArchives, rotationWindowMs, minRotations, rotationRecords, liveRecords: liveOnce,
+    const later = readLedgerUnionRecordsSync(stateDir, { step, refuseIncomplete, requireArchives, rotationWindowMs, minRotations, liveRecords: liveOnce,
+      rotationRecords: opts.packBy === undefined ? placedRecords : rotationRecords, onRecord: () => { rowsRead += 1; },
       pattern: opts.rawPattern, projectRotationLine: projectLine, onTorn: (line) => void tornLines.push(line),
       ...(projectLine === undefined ? {} : { dedupe: false, where: (row) => {
         const fingerprint = row[LEDGER_LINE_FINGERPRINT];
@@ -3469,7 +3504,14 @@ export function createIncrementalLedgerUnion(
       } }),
     }, fsDeps);
     // W1-T13185: a caller that judges what each torn line could have been reads them here, with no second read.
-    Object.defineProperty(result, "tornLines", { value: tornLines, enumerable: false });
+    Object.defineProperty(later, "tornLines", { value: tornLines, enumerable: false });
+    // The read lists the directory itself, so an archive replaced since may stand among the settled ones: its rows are read like
+    // any other's, and the next read starts over.
+    const inOrder = [...settled.keys()].every((path, i) => places[i]?.path === path);
+    const result = settled.size === 0 ? later
+      : answerAfterSettled(later.ok ? prior!.result.rows.slice(0, lastPlaces[changedAt]!.rowsBefore) : [],
+        [...settled.keys()].map((path) => state.rotations.get(path)!.read), later, places);
+    places.splice(0, settled.size, ...settled.values());
     Object.freeze(result.rows);
     for (const [path, part] of state.rotations) if (kept.get(path) !== part) state.leftRows += part.read.rows.length;
     state.rotations = kept;
@@ -3477,7 +3519,8 @@ export function createIncrementalLedgerUnion(
     extraSizes.push(openedSize);
     // Every packed row at once is never kept open.
     state.last = cacheable && result.unread.length === 0 && (opts.packBy === undefined || asked !== null)
-      ? { signature, result, extraSizes, archives, liveCommitted: liveInResult && liveDelta?.fragment === 0 }
+      ? { signature, result, extraSizes, archives, liveCommitted: liveInResult && liveDelta?.fragment === 0,
+        ...(opts.packBy === undefined && inOrder && liveInResult ? { places } : {}) }
       : undefined;
     // Outside the union's read catches, just as the old set-time measurement was: a size error must
     // not turn a successful read into an unread archive. Only new parts/tails are visited here.
