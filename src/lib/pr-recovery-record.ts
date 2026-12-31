@@ -1,0 +1,177 @@
+import { createHash } from "node:crypto";
+import { fixedClock } from "./clock.js";
+import type { EscalationCause } from "./escalate.js";
+import { PR_BLOCKERS, PR_BLOCKER_OWNERS, type PrBlocker } from "./pr-blocker.js";
+
+export type RecoveryClass = PrBlocker | EscalationCause;
+const TERMINAL_OUTCOMES = ["resolved", "superseded_by_head", "merged", "closed", "escalated_to_human"] as const;
+type TerminalOutcome = typeof TERMINAL_OUTCOMES[number];
+type RecoveryPr = { repo: string; pr_number: number };
+type RecoveryHead = RecoveryPr & { head_sha: string };
+type RecoveryKey = RecoveryHead & { failure_class: RecoveryClass };
+
+export type RecoveryObservation = (RecoveryPr & {
+  state: "merged" | "closed";
+  evidence: string;
+  atMs: number;
+}) | (RecoveryHead & {
+  state: "open";
+  evidence: string;
+  // Missing means this pass could see the head but could not judge its blockers.
+  failures?: RecoveryFailure[];
+});
+
+export interface RecoveryFailure {
+  failureClass: RecoveryClass;
+  owner?: string;
+  action: string;
+  sinceMs: number;
+  sloMs?: number;
+  evidence: string;
+  acted?: { id: string; outcome: string };
+  escalated?: string;
+}
+
+type Opened = {
+  step: "pr.recovery.opened";
+  owner: string;
+  action: string;
+  observed_at: string;
+  wake_at: string | null;
+  deadline_at: string | null;
+  evidence: string;
+};
+type Transition = Opened
+  | { step: "pr.recovery.acted"; action: string; outcome: string }
+  | { step: "pr.recovery.woke"; at: string }
+  | { step: "pr.recovery.terminal"; outcome: TerminalOutcome; evidence: string };
+type RecoveryRow = Transition & { key: RecoveryKey; transition_id: string };
+type RecoveryState = { key: RecoveryKey; opened?: Opened; woke?: boolean; terminal?: boolean };
+
+const RECOVERY_STEPS = ["pr.recovery.opened", "pr.recovery.acted", "pr.recovery.woke", "pr.recovery.terminal"] as const;
+const ESCALATION_CAUSES: readonly EscalationCause[] = ["stage-stall", "ci", "review", "conflict"];
+const HEAD_SHA = /^[0-9a-f]{40}$/i;
+const iso = (ms: number) => fixedClock(ms).iso();
+
+export function isRecoveryEscalationCause(value: unknown): value is EscalationCause {
+  return ESCALATION_CAUSES.includes(value as EscalationCause);
+}
+
+function isRecoveryStep(value: unknown): value is typeof RECOVERY_STEPS[number] {
+  return RECOVERY_STEPS.includes(value as typeof RECOVERY_STEPS[number]);
+}
+
+const prKey = (pr: RecoveryPr) => JSON.stringify([pr.repo.toLowerCase(), pr.pr_number]);
+const recordKey = (key: RecoveryKey) => JSON.stringify([prKey(key), key.head_sha.toLowerCase(), key.failure_class]);
+
+function isRecoveryKey(key: unknown): key is RecoveryKey {
+  if (typeof key !== "object" || key === null) return false;
+  const { repo, pr_number, head_sha, failure_class } = key as Record<string, unknown>;
+  return typeof repo === "string" && /^[^/]+\/[^/]+$/.test(repo) &&
+    typeof pr_number === "number" && Number.isSafeInteger(pr_number) && pr_number > 0 &&
+    typeof head_sha === "string" && HEAD_SHA.test(head_sha) &&
+    (PR_BLOCKERS.includes(failure_class as PrBlocker) || isRecoveryEscalationCause(failure_class));
+}
+
+function isRecoveryDate(value: unknown): value is string {
+  return typeof value === "string" && Number.isFinite(Date.parse(value));
+}
+
+/**
+ * A terminal row is a tombstone for its key, even if the class returns at the same head.
+ * Absence from the pass is unknown. Only a positive observation can end a record.
+ */
+export function reconcilePrRecoveries({ priorRows, observed, nowMs }: {
+  priorRows: readonly Record<string, unknown>[] | undefined;
+  observed: readonly RecoveryObservation[];
+  nowMs: number;
+}): { transitions: RecoveryRow[]; reason?: "reconcile_unreadable" } {
+  const unreadable = { transitions: [], reason: "reconcile_unreadable" as const };
+  if (priorRows === undefined) return unreadable;
+
+  const records = new Map<string, RecoveryState>();
+  const seen = new Set<string>();
+  for (const row of priorRows) {
+    if (!isRecoveryStep(row.step)) continue;
+    if (!isRecoveryKey(row.key) || typeof row.transition_id !== "string" || !/^[0-9a-f]{64}$/.test(row.transition_id)) {
+      return unreadable;
+    }
+    if (seen.has(row.transition_id)) continue;
+    seen.add(row.transition_id);
+    const id = recordKey(row.key);
+    const state: RecoveryState = records.get(id) ?? { key: row.key };
+    records.set(id, state);
+    if (row.step === "pr.recovery.opened") {
+      if (!isRecoveryDate(row.observed_at) || (row.wake_at !== null && !isRecoveryDate(row.wake_at)) ||
+          (row.deadline_at !== null && !isRecoveryDate(row.deadline_at)) || typeof row.owner !== "string" ||
+          typeof row.action !== "string" || typeof row.evidence !== "string") return unreadable;
+      state.opened ??= row as Opened;
+    }
+    if (row.step === "pr.recovery.acted" &&
+        (typeof row.action !== "string" || typeof row.outcome !== "string")) return unreadable;
+    if (row.step === "pr.recovery.woke") {
+      if (!isRecoveryDate(row.at)) return unreadable;
+      state.woke = true;
+    }
+    if (row.step === "pr.recovery.terminal") {
+      if (!TERMINAL_OUTCOMES.includes(row.outcome as TerminalOutcome) || typeof row.evidence !== "string") return unreadable;
+      state.terminal = true;
+    }
+  }
+  if ([...records.values()].some(state => state.opened === undefined)) return unreadable;
+
+  const transitions: RecoveryRow[] = [];
+  const emit = (key: RecoveryKey, transition: Transition, cause: string) => {
+    const transition_id = createHash("sha256").update(JSON.stringify([recordKey(key), transition.step, cause])).digest("hex");
+    if (seen.has(transition_id)) return;
+    seen.add(transition_id);
+    transitions.push({ key, ...transition, transition_id });
+  };
+  const end = (state: RecoveryState, outcome: TerminalOutcome, evidence: string) => {
+    emit(state.key, { step: "pr.recovery.terminal", outcome, evidence }, JSON.stringify([outcome, evidence]));
+    state.terminal = true;
+  };
+  const observations = new Map(observed.filter(pr => pr.state !== "open" || HEAD_SHA.test(pr.head_sha))
+    .map(pr => [prKey(pr), pr]));
+  for (const state of records.values()) {
+    const pr = observations.get(prKey(state.key));
+    if (state.terminal || !pr) continue;
+    if (pr.state !== "merged" && (pr.state === "open" ? nowMs : pr.atMs) < Date.parse(state.opened!.observed_at)) continue;
+    if (pr.state !== "open") end(state, pr.state, pr.evidence);
+    else if (pr.head_sha.toLowerCase() !== state.key.head_sha.toLowerCase()) {
+      end(state, "superseded_by_head", `observed head ${pr.head_sha}`);
+    } else if (pr.failures && !pr.failures.some(failure => failure.failureClass === state.key.failure_class)) {
+      end(state, "resolved", pr.evidence);
+    }
+  }
+
+  for (const pr of observations.values()) {
+    if (pr.state !== "open" || !pr.failures) continue;
+    for (const failure of pr.failures) {
+      const key: RecoveryKey = { repo: pr.repo.toLowerCase(), pr_number: pr.pr_number,
+        head_sha: pr.head_sha.toLowerCase(), failure_class: failure.failureClass };
+      if (!isRecoveryKey(key)) continue;
+      const id = recordKey(key);
+      const state: RecoveryState = records.get(id) ?? { key };
+      if (state.terminal || (state.opened && nowMs < Date.parse(state.opened.observed_at))) continue;
+      if (!state.opened) {
+        const due = failure.sloMs === undefined ? null : iso(failure.sinceMs + failure.sloMs);
+        const owner = failure.owner ?? (PR_BLOCKERS.includes(failure.failureClass as PrBlocker)
+          ? PR_BLOCKER_OWNERS[failure.failureClass as PrBlocker] : "operator");
+        state.opened = { step: "pr.recovery.opened", owner, action: failure.action, observed_at: iso(nowMs),
+          wake_at: due, deadline_at: due, evidence: failure.evidence };
+        emit(key, state.opened, String(failure.sinceMs));
+        records.set(id, state);
+      }
+      if (failure.acted) {
+        emit(key, { step: "pr.recovery.acted", action: failure.action, outcome: failure.acted.outcome }, failure.acted.id);
+      }
+      if (failure.escalated !== undefined) end(state, "escalated_to_human", failure.escalated);
+      else if (!state.woke && state.opened.wake_at !== null && nowMs >= Date.parse(state.opened.wake_at)) {
+        emit(key, { step: "pr.recovery.woke", at: iso(nowMs) }, state.opened.wake_at);
+        state.woke = true;
+      }
+    }
+  }
+  return { transitions };
+}

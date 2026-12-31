@@ -7385,7 +7385,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     }
     // W1-T5544: refuse without a strike if proof repair lacks a commit, exceeds test scope, or fails head/base discrimination.
-    if (proofRepairRound && proofDiscriminationNow && !(harnessCommitRefusalReason !== undefined && harnessCommitCount === 0)) {
+    // A clean NEEDS_DESIGN hand-off owes no test commit; its proof amendment is handled below.
+    const proofRepairHandOff = proofRepairRound && fixAction.kind === "hand-off" && roundStartSha !== undefined &&
+      (deps.commitsAhead ?? host.commitsAhead)(opts.worktreePath, roundStartSha) === 0 && !fixLeftEdits();
+    if (proofRepairRound && proofDiscriminationNow && !proofRepairHandOff && !(harnessCommitRefusalReason !== undefined && harnessCommitCount === 0)) {
       const gate = await (deps.proofRepairRoundRefusal ?? host.proofRepairRoundRefusalInWorktree)({
         worktreePath: opts.worktreePath,
         roundStartSha,
