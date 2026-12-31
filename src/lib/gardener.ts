@@ -972,16 +972,58 @@ export function releaseGardenTaskIds(ws: object, reason: string, async: boolean)
   }
 }
 
-/** Rolling p95 with three times the observed duration; first use inherits the poll cadence. */
-export class GardenMintBudget {
-  private durations: number[] = [];
-  constructor(private readonly pollIntervalMs: () => number) {}
-  boundMs(): number {
-    const sorted = [...this.durations].sort((a, b) => a - b);
-    return sorted.length ? 3 * sorted[Math.ceil(sorted.length * 0.95) - 1]! : this.pollIntervalMs();
+/** One reservation as {@link GardenMintBudget} saw it: how long it took, or how long it had run when its limit ended it. */
+type GardenMintDuration = { ms: number; timed_out?: true };
+
+/** W1-T20239: the file in an instance's state directory where its processes share those durations. */
+export function gardenMintDurationsPath(stateDir: string): string {
+  return join(stateDir, "garden-mint-durations.json");
+}
+
+/** The recorded durations, oldest first. A record that is missing, unreadable or damaged holds none: the first limit is
+ *  then the poll cadence, and the next reservation writes the record anew. */
+function readGardenMintDurations(path: string): GardenMintDuration[] {
+  let recorded: unknown;
+  try {
+    recorded = (JSON.parse(readFileSync(path, "utf8")) as { durations?: unknown } | null)?.durations;
+  } catch (error) {
+    void error; // missing, unreadable and not JSON have the one remedy above
+    return [];
   }
-  observe(elapsedMs: number): void {
-    if (elapsedMs > 0) this.durations = [...this.durations.slice(-31), elapsedMs];
+  const usable = (entry: unknown): entry is GardenMintDuration => {
+    const ms = (entry as GardenMintDuration | null)?.ms;
+    return typeof ms === "number" && Number.isFinite(ms) && ms > 0;
+  };
+  return Array.isArray(recorded) && recorded.every(usable) ? recorded : [];
+}
+
+/** Rolling p95 with three times the observed duration; first use inherits the poll cadence.
+ *  W1-T20239: each gardener runs in a process of its own, so with a `path` the durations are kept there and every process
+ *  starts from what the others saw. Such a limit never falls below the poll cadence, which each process used until then. */
+export class GardenMintBudget {
+  private durations: GardenMintDuration[] = [];
+  constructor(private readonly pollIntervalMs: () => number, private readonly path?: string) {
+    if (path !== undefined) this.durations = readGardenMintDurations(path);
+  }
+  boundMs(): number {
+    if (this.durations.length === 0) return this.pollIntervalMs();
+    const sorted = this.durations.map(({ ms }) => ms).sort((a, b) => a - b);
+    // The p95 of a full window passes over one long call, so the timeouts since the last success count by themselves:
+    // the next limit is always longer than the one that just ended a reservation.
+    const lastSuccess = this.durations.findLastIndex((seen) => !seen.timed_out);
+    const longest = Math.max(sorted[Math.ceil(sorted.length * 0.95) - 1]!, ...this.durations.slice(lastSuccess + 1).map(({ ms }) => ms));
+    return this.path === undefined ? 3 * longest : Math.max(3 * longest, this.pollIntervalMs());
+  }
+  observe(elapsedMs: number, timedOut = false): void {
+    if (!(elapsedMs > 0)) return;
+    const recorded = this.path === undefined ? [] : readGardenMintDurations(this.path); // another gardener may have added to it
+    this.durations = [...(recorded.length ? recorded : this.durations).slice(-31), { ms: elapsedMs, ...(timedOut ? { timed_out: true as const } : {}) }];
+    if (this.path === undefined) return;
+    try {
+      writeAtomic(this.path, JSON.stringify({ durations: this.durations }) + "\n");
+    } catch (error) {
+      void error; // the id is reserved whether or not its duration is kept; this process still uses it
+    }
   }
 }
 
