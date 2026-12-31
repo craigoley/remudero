@@ -345,7 +345,7 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/review.ts:reviewClaimHeartbeats", class: "union", steps: ["review.heartbeat"], reason: ARCHIVED },
   { reader: "lib/reviewer-accuracy-preference.ts:calibrationCases", class: "union", steps: ["review.calibration.case"], reason: ARCHIVED },
   { reader: "lib/reviewer-accuracy-preference.ts:shadowCases", class: "union", steps: ["review.shadow_pair", "review.shadow_pair.scored"], reason: ARCHIVED },
-  { reader: "lib/reviewer-calibration.ts:calibrationCaseResult", class: "union", steps: ["shadow.review.shadow_verdict"], reason: ARCHIVED },
+  { reader: "lib/reviewer-calibration.ts:calibrationCaseResult", class: "union", steps: ["shadow.review.shadow_verdict", "shadow.review.lane_aborted"], reason: ARCHIVED },
   { reader: "lib/reviewer-health.ts:classifyReviewerHealthRow", class: "union", steps: ["review.shadow_verdict"], reason: ARCHIVED },
   { reader: "lib/reviewer-health.ts:reviewerHealthRowFields", class: "no_writer", steps: ["review.shadow_verdict"], reason: IN_HAND },
   { reader: "lib/risk-judge-cases.ts:growRiskCases", class: "union", steps: ["verdict_calibration.outcome"], through: "lib/measurement-cadence.ts:runMeasurementCadenceReport", reason: ARCHIVED },
