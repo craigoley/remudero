@@ -558,7 +558,7 @@ function checkBlobReads(api: OpsCatalogApi, pass: Pass, entries: readonly TreeEn
   const allowance = pass.limits.allowance();
   if (allowance === undefined) return;
   const needed = new Set(entries.filter((e) => knownBlobText(api, pass.repositoryId, e.sha) === undefined && !pass.kept.blobs.has(e.sha)
-    && !pass.packed.pack?.has(e.sha) && !(pass.blobFiles && fs.existsSync(join(pass.blobFiles.dir, e.sha)))).map((e) => e.sha)).size;
+    && pass.packed.pack?.has(e.sha) !== true && !(pass.blobFiles && fs.existsSync(join(pass.blobFiles.dir, e.sha)))).map((e) => e.sha)).size;
   if (needed > allowance) throw new Refusal("unreadable", undefined, { reason: "blob_read_budget", observed: needed, allowed: allowance });
 }
 
