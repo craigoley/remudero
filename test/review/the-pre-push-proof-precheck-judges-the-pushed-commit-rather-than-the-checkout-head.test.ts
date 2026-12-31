@@ -16,6 +16,9 @@ const criteria = [
   { claim: "the pushed marker exists", proof: "grep: pushed-marker in src/target.ts" },
 ];
 
+/** W1-T11763: a gate root without this lint holds a plan change, and these commits change plan/. Its own suite tests it. */
+const PASSING_PLAN_LINT = "export const prePushPlanLint = async () => 0;\n";
+
 function fixture(t: TestContext, markerOnMain = false) {
   const repo = gitRepo({ scope: t, kind: "pushed-proof" });
   const put = (path: string, text: string) => {
@@ -96,7 +99,8 @@ test("a pushed commit is judged at its own sha from a checkout on main", t => {
 test("the hook hands the precheck the sha it is pushing", t => {
   const f = fixture(t);
   const gate = ownedFixtureDir(t, "pushed-proof-hook").dir;
-  for (const path of ["hooks", "scripts", "node_modules/tsx/dist"]) mkdirSync(join(gate, path), { recursive: true });
+  for (const path of ["hooks", "scripts", "src/lib", "node_modules/tsx/dist"]) mkdirSync(join(gate, path), { recursive: true });
+  writeFileSync(join(gate, "src/lib/git-push.ts"), PASSING_PLAN_LINT);
   copyFileSync(join(REPO_ROOT, "hooks/pre-push"), join(gate, "hooks/pre-push"));
   writeFileSync(join(gate, "node_modules/tsx/dist/loader.mjs"), "");
   writeFileSync(join(gate, "scripts/proof-resolve-precheck.mjs"), 'console.log(JSON.stringify(process.argv.slice(2)));\n');
@@ -153,7 +157,8 @@ test("W1-T16099 criterion 3: the hook hands the precheck the sha it is pushing w
 test("W1-T16099 criterion 3: a plain push of the checked-out commit gets no --head-sha", t => {
   const f = fixture(t);
   const gate = ownedFixtureDir(t, "pushed-proof-plain-hook").dir;
-  for (const path of ["hooks", "scripts", "node_modules/tsx/dist"]) mkdirSync(join(gate, path), { recursive: true });
+  for (const path of ["hooks", "scripts", "src/lib", "node_modules/tsx/dist"]) mkdirSync(join(gate, path), { recursive: true });
+  writeFileSync(join(gate, "src/lib/git-push.ts"), PASSING_PLAN_LINT);
   copyFileSync(join(REPO_ROOT, "hooks/pre-push"), join(gate, "hooks/pre-push"));
   writeFileSync(join(gate, "node_modules/tsx/dist/loader.mjs"), "");
   writeFileSync(join(gate, "scripts/proof-resolve-precheck.mjs"), 'console.log(JSON.stringify(process.argv.slice(2)));\n');

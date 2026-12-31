@@ -3448,10 +3448,13 @@ export interface components {
       profileId: string | null;
       label: string | null;
       state: "unavailable" | "unsupported" | "awaiting_browser" | "complete" | "failed" | "expired" | "cancelled";
+      /** The provider's login page, on an allowlisted host only. */
       authUrl: string | null;
+      /** W1-T19904: the one-time code to enter on the page at `authUrl`. Present only while a Codex login waits for it. */
+      userCode?: string;
       expiresAt: string;
       reason?: string;
-      /** W1-T10380: a redacted label for the account a completed Claude login now runs the fleet on. Never a token, an email in full, or a credential path. */
+      /** W1-T10380: a redacted label for the account a completed login now runs the fleet on. Never a token, an email in full, or a credential path. */
       accountLabel?: string;
     };
     ProviderAuthCodeRequest: {
@@ -3806,6 +3809,8 @@ export interface components {
       /** The view key; empty for an unkeyed view. */
       key: string;
       cause: "body" | "judge" | "hello" | "poll";
+      /** The response was served from the console's durable store. */
+      servedFrom?: "durable";
       /** The serve-clock time of the view event */
       emittedAt?: string;
       /** View event emitted by serve to received by the browser. */

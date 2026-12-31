@@ -9,14 +9,17 @@ import { affectedSelectionOrFull, buildAffectedSuitesGraph, changedSymbols, full
   readReadMapInput, symbollessSourceFiles } from '../src/lib/affected-suites.ts';
 import { authorCiSplit, callerReachableSuites, readAuthorCiContract } from '../src/lib/ci-parity.ts';
 import { authorTestRunnerArgs } from '../src/lib/test-run-timeout.ts';
-import { admitStaticWork, enqueueTestSlot, lowPriorityCommand, memoryTestConcurrency, readHostLoad, readMemoryHeadroom,
+import { admitStaticWork, enqueueTestSlot, lowPriorityCommand, memoryTestConcurrency, readHostLoad, readLiveStaticWork, readMemoryHeadroom,
   readVmStat, TEST_FILE_PEAK_BYTES, testRunArgv, testRunConcurrency, testSlotExecutionAllowed } from '../src/lib/test-slot.ts';
 import { TYPECHECK_COLD_PEAK_BYTES } from '../src/lib/typecheck-buildinfo.ts';
+import { fixedClock, systemClock } from '../src/lib/clock.ts';
 import { configPath } from '../src/lib/config.ts';
 import { writeAtomic } from '../src/lib/fs-race-safe.ts';
 import { appendLedger, deriveLedgerActor } from '../src/lib/ledger.ts';
 import { ledgerPathFor } from '../src/lib/ledger-path.ts';
+import { wilsonInterval } from '../src/lib/model-drift.ts';
 import { runBranchTaskId } from '../src/lib/remedy-effect.ts';
+import { impactMapCannotPlace, readImpactArmInput } from '../src/lib/test-impact-map.ts';
 import { boundedNodeTestArgs, listTestFiles, manifestEntryFor, medianMeasuredDurationMs, mergeDurations, reportManifestFallbacks, weightedDurationMs } from './test-tier-manifest.mjs';
 import { closeJudgedRun, judgedNodeTestArgs, prepareJudgedRun } from './pure-test-pool.mjs';
 import { isMainModule, parseArgv } from './lib/argv.mjs';
@@ -25,8 +28,9 @@ import { captureStepSync, AUTHOR_OUTPUT_LIMIT_BYTES, AUTHOR_STEP_RUNTIME_MS } fr
 import { AUTHOR_RUNTIME_SAFETY_FACTOR, AUTHOR_SHUTDOWN_RESERVE_MS, runtimeBindings, readRuntimeProfile, runtimeDeadlineFit, closedDurationEvidence } from './lib/native-author-runtime.mjs';
 import { authorDependencyProvenance, reprimeOwnSeedMaterialization, sameAuthorDependencyProvenance } from './lib/author-dependency-provenance.mjs';
 import { AUTHOR_CONTEXT_FORMAT, observeAuthorContext, requireAuthorContext } from './lib/author-context-compatibility.mjs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, loadavg, tmpdir } from 'node:os';
 import { accountAuthorPhases } from './lib/author-phase-accounting.mjs';
+import { authorFlightKey, defaultAuthorFlightRoot, finishAuthorFlight, joinAuthorFlight } from './lib/author-single-flight.mjs';
 import { AUTHOR_WORKFLOW_CONTRACT_MAX_MS, AUTHOR_WORKFLOW_CONTRACT_SUITES, authorWorkflowContractInputs } from './lib/author-workflow-contract.mjs';
 import { evaluateHeadIdentityGate } from './head-identity-gate.mjs';
 import { changedPathsAtRange, commitTaskTrailersAtRange, evaluateCommitTrailerGate, planTaskFilesResolver } from './acceptance-author-gate.mjs';
@@ -36,6 +40,8 @@ import { readBoundedJsonFile } from './lib/coverage-disk-profile.mjs';
 import { scanRepo as scanCoverageBlanking } from './coverage-session-blanking-check.mjs';
 import { authorPushEligibility, failingTestsFromTap, preexistingReds, PUSH_STAGES } from './lib/author-push-eligibility.mjs';
 import { authorTaskHoldLine, readTaskHoldInChild } from './lib/author-task-hold.mjs';
+import { CENSUS_PARTIAL_LABEL, readCensusDeferred } from './lib/census-parent-budget.mjs';
+import { AUTHOR_RULES_ANSWERED_ENV, ruleTiersVerdict, STATIC_TIER_COUNT, STATIC_TIER_MAX_MS } from './lib/author-rule-owner.mjs';
 export { authorPushEligibility, failingTestsFromTap, preexistingReds } from './lib/author-push-eligibility.mjs';
 
 /** The exit status of a run whose selection the host cannot carry: distinct from pass (0) and fail (1). */
@@ -49,7 +55,8 @@ export function authorDocsIndexInputs(changedFiles) {
   return changedFiles.filter(path => (path.startsWith('docs/') && (path.endsWith('.md') || path === 'docs/docs-index.json')) ||
     path.startsWith('scripts/generate-docs-index') || path === '.github/workflows/docs-index-check.yml' || path === 'package.json');
 }
-/** The share of the author step runtime one affected-test run may spend: the wall time an author waits. */
+/** The share of the author step runtime one affected-test run may spend: the wall time an author waits.
+ *  A run from the impact map does not use it: {@link impactRunPlan} derives that run's budget. */
 export const AUTHOR_WALL_SHARE = 1 / 16;
 /** A suite is never priced below this, so an unmeasured file in an empty manifest is not free. */
 export const AUTHOR_MIN_SUITE_COST_MS = 1000;
@@ -211,6 +218,107 @@ export function fittingSubset(suites, manifest, budget, { changed = [], narrow =
   return { ran: ran.sort(), skipped: [...suites].filter((suite) => !kept.has(suite)).sort(), costMs: used };
 }
 
+/** Where the gardener keeps every pull request run of the last week with the suites that failed in it, and where the
+ *  gate measurement keeps each check's red minutes. Both are in the instance's state/ directory. */
+const RED_RUNS_FILE = 'recent-red-suites.runs.json', GATE_RATES_FILE = 'gate-fire-rates.json';
+/** A run in which more suites failed says nothing about any one of them, as for the list of recently red suites. */
+const RED_RUN_MOST_SUITES = 250;
+const TEST_SHARD_CHECK = /^(?:ci-shard|coverage-shard|test-slow-shard) \(\d+\/\d+\)$/;
+/** The 95% level, as the other Wilson intervals here use. */
+const RED_RATE_Z = 1.96;
+
+/**
+ * W1-T12508 — what the budget of a run from the impact map is derived from, or `{ problem }`: the pull request minutes
+ * one red test check costs when CI finds it, and how often each suite of `suites` was red over the recorded runs. A
+ * suite with no red takes the upper Wilson bound of the fleet's mean suite over as many runs: never seen red is not zero.
+ */
+export function readImpactBudgetInputs(suites, { ledger = configuredAuthorLedger, read = (path) => readFileSync(path, 'utf8') } = {}) {
+  const target = ledger();
+  if (typeof target?.root !== 'string') return { problem: `the cost of a CI red is not measured here: ${target?.reason ?? 'no ledger root is configured'}` };
+  const state = dirname(ledgerPathFor({ root: target.root }));
+  const ratesPath = join(state, GATE_RATES_FILE), runsPath = join(state, RED_RUNS_FILE);
+  try {
+    const report = JSON.parse(read(ratesPath));
+    const checks = (report.gates ?? []).filter((gate) => TEST_SHARD_CHECK.test(gate.gate) && gate.redMinutes > 0 && Array.isArray(gate.redPrNumbers));
+    const redMinutes = checks.reduce((sum, gate) => sum + gate.redMinutes, 0);
+    const redPrs = new Set(checks.flatMap((gate) => gate.redPrNumbers)).size;
+    if (!(redMinutes > 0) || redPrs === 0) throw new Error(`${ratesPath} prices no red test check (${report.status ?? 'no status'})`);
+    const runs = JSON.parse(read(runsPath)).runs.filter((run) => run.suites.length <= RED_RUN_MOST_SUITES);
+    if (runs.length === 0 || suites.length === 0) throw new Error(`${runsPath} records no usable run`);
+    const current = { files: Object.fromEntries(suites.map((suite) => [suite, suite])) };
+    const reds = {};
+    for (const run of runs) {
+      for (const suite of new Set(run.suites.map((recorded) => manifestEntryFor(current, recorded)).filter(Boolean))) reds[suite] = (reds[suite] ?? 0) + 1;
+    }
+    const failures = Object.values(reds).reduce((sum, count) => sum + count, 0);
+    return { redCostMs: Math.round(redMinutes * 60_000 / redPrs), runs: runs.length, reds,
+      fleetRate: wilsonInterval(failures / suites.length, runs.length, RED_RATE_Z).upper,
+      sources: { redCostMs: `${ratesPath} at ${report.measuredAt}: ${Math.round(redMinutes)} red test-check minutes over ${redPrs} red pull request(s)`,
+        suiteRedRate: `${runsPath}: ${failures} red(s) of ${Object.keys(reds).length} suite(s) over ${runs.length} recorded run(s)`,
+        fleetRate: `upper Wilson bound (z ${RED_RATE_Z}) of the mean red rate of ${suites.length} suite(s) over ${runs.length} recorded run(s)` } };
+  } catch (error) {
+    return { problem: `the cost of a CI red is not measured here: ${error.message}` };
+  }
+}
+
+/** The tiers of the impact arm an author may run, in the order they run, and what each says of a suite left to CI. */
+const IMPACT_RUN_TIERS = { changed: 'a changed test', executed: 'executed a changed function body', 'path-reader': 'path-reader only',
+  loader: 'names the changed code and only loads its module' };
+
+/**
+ * W1-T12508 — which suites of the impact arm run here, in relevance order, and why each other one is CI's.
+ * A suite is worth its turn while its expected catch value (its red rate times what one red costs when CI finds it) is
+ * above its cost (its priced runtime plus its share of the wait for the test slot). A suite that was red is never valued
+ * below one that never was. The whole run may cost no more than the one red it can save, and a tier opens only when
+ * every worthwhile suite before it runs, so no path reader takes the place of a suite that executed the change. The
+ * changed tests, and the first suite when there are none, need only fit the host.
+ * INVARIANT every-executing-suite-runs-or-is-named: each suite of `tiers` is in `ran` or in `leftToCi`.
+ */
+export function impactRunPlan(tiers, manifest, inputs, { narrow, present = () => true, waitMs = 0, waitSource = 'before admission: not waited yet', capacityMs = Infinity } = {}) {
+  const files = manifestFiles(manifest), median = medianMeasuredDurationMs(files), named = narrow && new Set(narrow);
+  const leftToCi = [], queue = [];
+  for (const [suite, tier] of Object.entries(tiers)) {
+    const reason = !present(suite) ? 'not in this tree: it was moved or deleted' : tier === 'map-blind' ? 'map-blind: the map cannot say what it executed'
+      : tier === 'loader' && named && !named.has(suite) ? 'only loads a changed module and names nothing that changed'
+        : IMPACT_RUN_TIERS[tier] === undefined ? 'only failed recently' : undefined;
+    if (reason) leftToCi.push({ suite, tier, reason });
+    else queue.push({ suite, tier, runtimeMs: Math.ceil(rawSuiteCostMs(suite, files, median) * AUTHOR_RUNTIME_SAFETY_FACTOR) });
+  }
+  const totalMs = queue.reduce((sum, row) => sum + row.runtimeMs, 0), order = Object.keys(IMPACT_RUN_TIERS);
+  for (const row of queue) {
+    row.costMs = Math.ceil(row.runtimeMs * (1 + waitMs / totalMs));
+    row.redRate = Math.max((inputs.reds[row.suite] ?? 0) / inputs.runs, inputs.fleetRate);
+    row.valueMs = Math.round(row.redRate * inputs.redCostMs);
+  }
+  queue.sort((a, b) => order.indexOf(a.tier) - order.indexOf(b.tier) || b.valueMs / b.costMs - a.valueMs / a.costMs || a.suite.localeCompare(b.suite));
+  const ran = [];
+  let costMs = 0, runtimeMs = 0, short;
+  for (const row of queue) {
+    const exempt = row.tier === 'changed' || ran.length === 0;
+    const over = runtimeMs + row.runtimeMs > capacityMs ? `its ${row.runtimeMs} ms do not fit what this host can still run`
+      : exempt ? undefined
+        : row.valueMs <= row.costMs ? `its expected catch value of ${row.valueMs} ms is not above its cost of ${row.costMs} ms`
+          : short !== undefined && short !== row.tier ? `a worthwhile suite of the tier "${short}" did not fit`
+            : costMs + row.costMs > inputs.redCostMs ? `its ${row.costMs} ms do not fit the ${inputs.redCostMs - costMs} ms left of what one red costs` : undefined;
+    if (over === undefined) {
+      ran.push(row);
+      costMs += row.costMs;
+      runtimeMs += row.runtimeMs;
+    } else {
+      leftToCi.push({ suite: row.suite, tier: row.tier, reason: `${IMPACT_RUN_TIERS[row.tier]}, over budget: ${over}` });
+      if (exempt || row.valueMs > row.costMs) short ??= row.tier;
+    }
+  }
+  return { ran, leftToCi, costMs, budget: { budgetMs: inputs.redCostMs, inputs: [
+    { name: 'ci-red-cost-ms', value: inputs.redCostMs, source: inputs.sources.redCostMs },
+    { name: 'suite-red-rate', value: Object.fromEntries(ran.map((row) => [row.suite, row.redRate])), source: inputs.sources.suiteRedRate },
+    { name: 'no-history-red-rate', value: inputs.fleetRate, source: inputs.sources.fleetRate },
+    { name: 'suite-runtime-ms', value: totalMs, source: `scripts/test-tier-manifest.json times the runtime safety factor ${AUTHOR_RUNTIME_SAFETY_FACTOR}` },
+    { name: 'lock-queue-wait-ms', value: waitMs, source: waitSource },
+    { name: 'host-capacity-ms', value: Number.isFinite(capacityMs) ? capacityMs : null, source: 'admitted workers times the time the test step has left' },
+  ] } };
+}
+
 /** W1-T12507 — the reason the shared selector's `affectedSelectionOrFull` catch gives when it could not read its input. */
 export const SELECTOR_INPUT_UNREADABLE = 'full run: the selector could not read its input — ';
 
@@ -321,8 +429,41 @@ export const CENSUS_FULL_PASS_SKIPPED_LINE = 'census-precheck: full pass SKIPPED
 /** W1-T12511 — the author's census step runs the census COUNTS only: the census suites and the instrument-surface
  *  child are left to the required ci.yml jobs authorCiSplit names. When a job it names cannot be confirmed in
  *  ci.yml (`countsOnly` false), the step keeps the W1-T11940 full pass, skipped only when no census read changed. */
-export function authorCensusPrecheckArgs(root, baseSha, countsOnly = true) {
-  return [join(root, 'scripts/census-precheck.mjs'), '--base', baseSha, countsOnly ? '--counts-only' : '--skip-when-unread'];
+export function authorCensusPrecheckArgs(root, baseSha, countsOnly = true, parentBudgetMs = undefined) {
+  return [join(root, 'scripts/census-precheck.mjs'), '--base', baseSha, countsOnly ? '--counts-only' : '--skip-when-unread',
+    // W1-T10948: the full pass is told when this step will be stopped, so it defers a suite rather than lose the run.
+    ...(countsOnly || parentBudgetMs === undefined ? [] : ['--parent-budget-ms', String(parentBudgetMs)])];
+}
+
+function censusAdmissionShadow(testSlot) {
+  const load = loadavg();
+  let concurrentHeavySteps = null;
+  let wouldWaitMs = 0;
+  try {
+    const live = readLiveStaticWork(testSlot);
+    concurrentHeavySteps = live.records?.filter((row) => row.admitted).map((row) => row.label) ?? null;
+    const admission = admitStaticWork('census-suites', {
+      ...testSlot, memoryBytes: TEST_FILE_PEAK_BYTES, waitBoundMs: 0, queue: false, proofCpu: undefined,
+      clock: fixedClock((testSlot.clock ?? systemClock).now()), ledger: () => {},
+      sleep: (ms) => {
+        wouldWaitMs = ms;
+        throw new Error('census shadow stops before sleeping');
+      },
+      log: (line) => {
+        const { step, holders } = JSON.parse(line);
+        if (step === 'test_slot.static_wait_bound_exceeded' || step === 'test_slot.wait_bound_exceeded' ||
+            step === 'test_slot.over_capacity') {
+          concurrentHeavySteps = holders;
+          // A single observation can price the next poll, not when the holders will finish.
+          wouldWaitMs = testSlot.pollMs ?? 5_000;
+        }
+      },
+    });
+    admission.release();
+    return { outcome: admission.outcome, wouldWaitMs, concurrentHeavySteps, loadavg: load, note: admission.note };
+  } catch (error) {
+    return { outcome: 'unavailable', wouldWaitMs: null, concurrentHeavySteps, loadavg: load, note: String(error) };
+  }
 }
 
 /** The receipt line naming each check the author path left to CI, and the job and required check that run it. */
@@ -344,6 +485,16 @@ export function censusTimeBoundOnly(result) {
   const lines = String(result.stderr ?? '').split('\n');
   return lines.some((line) => line.startsWith(CENSUS_TIME_BOUND_LINE)) &&
     !lines.some((line) => /^census-precheck: (?:.* NOT MEASURED - |could not measure)/.test(line));
+}
+
+/** W1-T10948: the suites a census run did not start, when that is the only thing it left unmeasured (a suite stopped
+ *  at its own time bound may stand beside them, as {@link censusTimeBoundOnly} allows). Undefined for any other result. */
+export function censusDeferredSuites(result) {
+  if (result.status !== 2 || result.signal || result.error || result.outputComplete === false) return undefined;
+  const lines = String(result.stderr ?? '').split('\n');
+  if (!lines.some((line) => line.startsWith(`census-precheck: ${CENSUS_PARTIAL_LABEL} - `)) ||
+      lines.some((line) => /^census-precheck: (?:.* NOT MEASURED - |could not measure)/.test(line))) return undefined;
+  return readCensusDeferred(result.stdout)?.map((row) => row.file);
 }
 
 export function authorEnvironment(parent) {
@@ -439,14 +590,16 @@ export function authorVerdictRow(receipt, { exitCode = null, headRef, refusalCla
   const ran = (name) => steps.some((step) => step.name === name || (name === 'affected-tests' && step.name === 'affected-tests-subset'));
   const failed = steps.find((step) => step.ok !== true);
   const censusTimeBound = steps.some((step) => step.name === 'census-precheck' && step.notMeasured === 'time-bound');
+  const deferredStep = steps.find((step) => step.notMeasured === 'over-capacity');
   const atSite = refusalClass !== undefined;
   const firstStep = outcome === 'passed' ? null : failed?.name ?? refusalStage ?? PUSH_STAGES.find((name) => !ran(name))
-    ?? (atSite ? 'receipt' : censusTimeBound ? 'census-precheck' : 'affected-tests');
+    ?? (atSite ? 'receipt' : deferredStep ? deferredStep.name : censusTimeBound ? 'census-precheck' : 'affected-tests');
   const gateClass = ['census-precheck', 'static-preflight'].includes(failed?.name) ? failed.name : undefined;
   const reasons = Array.isArray(capacityReasons) ? capacityReasons.map(String) : [];
   const derivedClass = gateClass ?? (outcome === 'failed' ? (failed?.name === 'lint-plan-fast' ? 'lint-plan' : 'other')
     : reasons.length > 0 ? capacityRefusalClass(reasons)
       : atSite ? (AUTHOR_REFUSAL_CLASSES.includes(refusalClass) ? refusalClass : 'other')
+        : deferredStep ? (deferredStep.name === 'census-precheck' ? 'census-precheck' : 'static-preflight')
         : ran('affected-tests') && censusTimeBound ? 'census-time-bound' : receipt.verdict === 'over-capacity' ? 'affected-tests' : 'other');
   const classed = outcome === 'refused' || (outcome === 'failed' && !ran('affected-tests'));
   const branch = typeof headRef === 'function' ? headRef() : headRef;
@@ -552,13 +705,16 @@ export function recordAuthorVerdict(receipt, { ledger = configuredAuthorLedger, 
   return result;
 }
 
+/** The exit status one verdict maps to. */
+const authorExitCode = (verdict) => (['passed', 'not-run'].includes(verdict) ? 0 : verdict === 'over-capacity' ? OVER_CAPACITY_EXIT : 1);
+
 /** The one exit of an author run: print the verdict, fix the exit code, and only then try the ledger row. */
 export function concludeAuthorRun(receipt, { announce = true, ...context } = {}) {
   if (announce) {
     console.log(`author verdict: ${receipt.verdict}; hosted full-suite/coverage remains REQUIRED, not proven by this run`);
     console.log(`author push-eligible: ${receipt.pushEligible}; ${receipt.pushEligibleReason}`);
   }
-  const exitCode = ['passed', 'not-run'].includes(receipt.verdict) ? 0 : receipt.verdict === 'over-capacity' ? OVER_CAPACITY_EXIT : 1;
+  const exitCode = authorExitCode(receipt.verdict);
   recordAuthorVerdict(receipt, { ...context, exitCode });
   return exitCode;
 }
@@ -633,6 +789,9 @@ function stoppedAtStageOrAdmission(previous) {
   if (typeof previous.error !== 'string' || !Array.isArray(steps) || steps.length === 0) return false;
   if (previous.verdict === 'over-capacity') {
     const capacity = previous.hostCapacity?.at(-1);
+    if (previous.testSlot?.outcome === 'over_capacity' && capacity?.stage === 'suites') {
+      return capacity.state === 'not-run' && previous.capacityInconclusive === true;
+    }
     return capacity?.state === 'not-run' && typeof capacity.stage === 'string' &&
       previous.error.startsWith(`Mac author capacity NOT_RUN before ${capacity.stage}: `);
   }
@@ -659,6 +818,7 @@ export function reusableAuthorStages(previous, current) {
   const none = (reason) => ({ state: 'none', reason, stages: [] });
   if (!previous || previous.unreadable) return none(`no readable last receipt (${previous?.unreadable ?? 'absent'})`);
   if (typeof previous.startedAt !== 'string') return none('the last receipt names no run start time');
+  if (previous.singleFlight?.role === 'follower') return none('the last run followed another run and measured no stage of its own');
   const stageRefusal = stoppedAtStageOrAdmission(previous);
   if (previous.dryRun !== false || (previous.error !== undefined && !stageRefusal) ||
       (!['passed', 'failed', 'over-capacity'].includes(previous.verdict) && !stageRefusal)) {
@@ -808,6 +968,28 @@ export function nightlyReadMap({ root, testRunner = Boolean(process.env.NODE_TES
   return fetch({ root, artifact: 'read-map', file: 'read-map.json' });
 }
 
+/** Main's nightly per-test impact map as a cached file; off under a test runner as {@link nightlyReadMap} is. */
+export function nightlyImpactMap({ root, testRunner = Boolean(process.env.NODE_TEST_CONTEXT), fetch = fetchNightlyArtifact }) {
+  if (testRunner) return { problem: 'the nightly impact-map fetch is off under the test runner' };
+  return fetch({ root, artifact: 'test-impact-map', file: 'test-impact-map.json' });
+}
+
+/** W1-T12508 — the impact arm's input for `range`, with its budget. What rules the arm out is found before the map is
+ *  fetched, and is named as the reason there is none, so the arm falls back to today's selection. */
+function authorImpactArm(root, changed, range, run, { fetchImpactMap, readBudget }) {
+  const unusable = (mapProblem) => ({ arm: { mapProblem, diffText: '', drift: { changedSinceMap: [] } } });
+  const cannot = impactMapCannotPlace(changed);
+  if (cannot !== undefined) return unusable(cannot);
+  const budget = readBudget(listTestFiles(root));
+  if (budget.problem !== undefined) return unusable(budget.problem);
+  // The old side of a three-dot diff is the merge base, so the map is placed against that commit and not against main's tip.
+  const [from, to] = range.split('...');
+  const base = run('git', ['merge-base', from, to]), diff = run('git', ['diff', '-U0', range, '--', 'src', 'scripts', 'bin']);
+  if (base.status !== 0 || diff.status !== 0) return unusable(`git could not read ${range}`);
+  const { path: mapPath, problem } = fetchImpactMap({ root });
+  return mapPath === undefined ? unusable(problem) : { budget, arm: readImpactArmInput(root, mapPath, base.stdout.trim(), diff.stdout, run) };
+}
+
 /**
  * W1-T12505 — the read map for `changed`, asked for only when it could narrow one of the paths, and the paths to
  * select from. Git lists a rename by its new path alone; without a map that path forces every suite, so with one the
@@ -828,7 +1010,8 @@ function authorReadMap(root, changed, range, run, fetchReadMap) {
  *  candidate (changed tests, suites naming a changed source symbol or its src/ caller, path readers,
  *  suites naming a changed file) whenever every changed source file names a symbol. A file whose
  *  hunks name none — an import-only edit, a deletion — leaves `narrow` absent, so the floor runs. */
-export function authorSelection(root, changed, range, spawn = spawnSync, { fetchReadMap = nightlyReadMap } = {}) {
+export function authorSelection(root, changed, range, spawn = spawnSync, { fetchReadMap = nightlyReadMap,
+  fetchImpactMap = nightlyImpactMap, readBudget = readImpactBudgetInputs } = {}) {
   // W1-T7809: a plan-only diff runs plan lint and the suites that read its shards, not every loadPlan caller.
   if (isPlanOnlyDiff(changed)) return planOnlySelectionOrFull(changed, () => readPlanOnlyListing(root, changed));
   const scoped = (file, args, opts = {}) => {
@@ -838,7 +1021,10 @@ export function authorSelection(root, changed, range, spawn = spawnSync, { fetch
       ...(result.error ? { error: result.error.message } : {}), ...(result.signal ? { signal: result.signal } : {}) };
   };
   const { paths, readMap } = authorReadMap(root, changed, range, scoped, fetchReadMap);
-  const mapped = readMap === undefined ? {} : { readMap };
+  const { arm: impact, budget } = authorImpactArm(root, paths, range, scoped, { fetchImpactMap, readBudget });
+  let tiers;
+  impact.onArm = (arm) => { tiers = arm.tiers; };
+  const mapped = { ...(readMap === undefined ? {} : { readMap }), impact };
   const selection = affectedSelectionOrFull(paths, () => {
     const diff = scoped('git', ['diff', '-U0', range, '--', 'src', 'scripts', 'bin']);
     if (diff.status !== 0) throw new Error(`git diff -U0 ${range} exited ${diff.status}: ${diff.stderr.trim().slice(0, 200)}`);
@@ -849,9 +1035,10 @@ export function authorSelection(root, changed, range, spawn = spawnSync, { fetch
     const symbolSuites = symbols.length === 0 ? [] : callerReachableSuites(symbols, root, scoped).suites;
     return readAffectedSuitesInput(root, paths, { symbolSuites, ...mapped });
   });
+  const chosen = tiers === undefined ? selection : { ...selection, impactSha: impact.map.sha, impactTiers: tiers, impactBudget: budget };
   // W1-T12507: a bounded fallback asks the same map for a set-aside path's readers. It is no part of the selection's record.
-  if (readMap !== undefined) Object.defineProperty(selection, 'readMapInput', { value: readMap });
-  return selection;
+  if (readMap !== undefined) Object.defineProperty(chosen, 'readMapInput', { value: readMap });
+  return chosen;
 }
 
 /** Judge the publication destination, never the local branch name. Unknown is not a pass.
@@ -1190,15 +1377,28 @@ export function npmUnderRunningNode({ execPath = process.execPath, exists = exis
   return { file: execPath, args: [cli], binDir };
 }
 
-export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap = nightlyReadMap, readMainFailures = mainRecentFailures,
-  select = (changed, range) => authorSelection(root, changed, range, spawnSync, { fetchReadMap }), host, admitHost = () => undefined,
+/** W1-T11850: one author run. A run that leads a flight publishes its end however it ends, so no follower waits on it for nothing. */
+export function main(argv, deps = {}) {
+  const seat = { finish() {} };
+  try { return authorRun(argv, deps, seat); }
+  finally {
+    const error = 'the run ended before it reached a verdict';
+    seat.finish({ verdict: 'refused', receiptPath: null, error, pushEligible: false, pushEligibleReason: error });
+  }
+}
+
+function authorRun(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap = nightlyReadMap, fetchImpactMap = nightlyImpactMap, readMainFailures = mainRecentFailures,
+  readBudget = (suites) => readImpactBudgetInputs(suites, { ledger: verdictLedger.ledger }),
+  select = (changed, range) => authorSelection(root, changed, range, spawnSync, { fetchReadMap, fetchImpactMap, readBudget }), host, admitHost = () => undefined,
   // W1-T16665: the real sampler pairs with the real host reader; an injected `host` sizes nothing unless a test hands one in.
   macTestSizing = host === undefined ? macAuthorTestSizing : () => undefined,
   testSlot = {}, enqueueTestSlot: enqueueSuiteSlot = enqueueTestSlot, verdictLedger = {}, pinnedNode: pinnedNodeLocation = {}, npmCli: npmCliLocation = {},
   // W1-T17941: a test names its own reader, so no suite reads the live catalog.
   readTaskHold = deriveLedgerActor() === 'test' ? undefined : readTaskHoldInChild,
   // W1-T16438: likewise, a test names its own ops reader, so no suite reads the live ops catalog.
-  readOpsScopes = deriveLedgerActor() === 'test' ? undefined : readTrailerOpsScopesInChild, receiptIo } = {}) {
+  readOpsScopes = deriveLedgerActor() === 'test' ? undefined : readTrailerOpsScopesInChild, receiptIo,
+  // W1-T11850: only a run of this script's own checkout joins the account's record; a fixture root names its own `recordRoot`.
+  singleFlight = root === REPO_ROOT && deriveLedgerActor() !== 'test' ? { recordRoot: defaultAuthorFlightRoot() } : undefined }, seat) {
   const { values, helpRequested } = parseArgv(argv, {
     'dry-run': { type: 'boolean' },
     deadline: { type: 'string' },
@@ -1219,6 +1419,8 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
   let diagnosticsRoot;
   // W1-T12842: the class and stage the refusal site named, when the run ends at one.
   let refusedAt = {};
+  // W1-T11850: the finished run of the same identity this one took its verdict from.
+  let followed;
   const deadline = values.deadline === undefined ? undefined : Date.parse(values.deadline);
   const run = (file, args, extra = {}) => spawn(file, args, {
     cwd: root, encoding: 'utf8', maxBuffer: 100 * 1024 * 1024,
@@ -1239,9 +1441,16 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
     { mode: 0o600, flag: 'wx', flush: true });
     renameSync(path + '.next', path);
   };
+  /** How long a step may run: its own bound, or what the deadline leaves when that is less. */
+  const stepLimitMs = (phaseMaxMs) => deadline === undefined ? phaseMaxMs :
+    Math.min(phaseMaxMs, Math.max(1, deadline - Date.now() - AUTHOR_SHUTDOWN_RESERVE_MS));
+  /** W1-T10948: what an over-capacity step did not start. It keeps the run from ever ending `passed`. */
+  const recordDeferred = (step, suites) => {
+    (receipt.deferredWork ??= []).push({ step, suites, checkedBy: 'CI' });
+    console.log(`${step}: PARTIAL (over capacity) — not started: ${suites.join(', ')}; CI runs them`);
+  };
   const runStep = (name, args, file = process.execPath, childEnvironment = {}, phaseMaxMs = AUTHOR_STEP_RUNTIME_MS, heartbeat = undefined, cwd = root) => {
-    const runtimeLimitMs = deadline === undefined ? phaseMaxMs :
-      Math.min(phaseMaxMs, Math.max(1, deadline - Date.now() - AUTHOR_SHUTDOWN_RESERVE_MS));
+    const runtimeLimitMs = stepLimitMs(phaseMaxMs);
     progress({ name, outputLimitBytes: AUTHOR_OUTPUT_LIMIT_BYTES, runtimeLimitMs });
     const logs = { stdoutPath: join(diagnosticsRoot, `${name}.stdout.log`),
       stderrPath: join(diagnosticsRoot, `${name}.stderr.log`) };
@@ -1262,6 +1471,45 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       return;
     }
     holder?.release();
+  };
+  /** W1-T11850: take this run's place among the runs of its exact identity. The answer is what it follows, or undefined to measure. */
+  const enterFlight = () => {
+    const independent = (reason) => { receipt.singleFlight = { role: 'independent', reason }; };
+    if (singleFlight === undefined) return independent('no record root for this root');
+    const { key, unknown, detail } = authorFlightKey({ root, run, headSha: receipt.headSha, baseSha: receipt.baseSha,
+      headRef: values['head-ref'], declaredSha: values['head-sha'], runtimeProfile: values['runtime-profile'], authorProfile: values['author-profile'] });
+    if (unknown) {
+      console.log(`single flight: not joined; ${unknown} is unreadable (${detail})`);
+      return independent(`key-unknown: ${unknown}`);
+    }
+    ensureDiagnostics();
+    const flight = joinAuthorFlight({ ...singleFlight, key, diagnosticsDir: diagnosticsRoot,
+      deadline: deadline === undefined ? undefined : deadline - AUTHOR_SHUTDOWN_RESERVE_MS,
+      onFollow: (leader) => {
+        console.log(`single flight: the same run is already in flight as pid ${leader.pid} on ${leader.host} since ${leader.startedAt}; following it (${leader.diagnosticsDir})`);
+        progress({ name: 'single-flight-follow', leader: { pid: leader.pid, host: leader.host, startedAt: leader.startedAt } });
+      } });
+    if (flight.role === 'leader') {
+      receipt.singleFlight = { role: 'leader', keyDigest: flight.keyDigest, ...(flight.takenOverFrom ? { takenOverFrom: flight.takenOverFrom } : {}) };
+      seat.finish = (end) => {
+        seat.finish = () => {};
+        const finished = finishAuthorFlight(flight, { ...end, exitCode: authorExitCode(end.verdict), censusNotMeasured: receipt.censusNotMeasured ?? null });
+        if (!finished.written) console.error(`single flight: this run's end was not published (${finished.reason}); a follower measures for itself once this process ends`);
+      };
+      return undefined;
+    }
+    const { terminal, leader, waitedMs } = flight;
+    receipt.singleFlight = { role: 'follower', keyDigest: flight.keyDigest, leader: leader && { pid: leader.pid, host: leader.host, startedAt: leader.startedAt },
+      ...(terminal ? { consumedReceipt: terminal.receiptPath, leaderExitCode: terminal.exitCode } : { reason: flight.reason }), waitedMs };
+    if (!terminal) {
+      receipt.censusNotMeasured = { reason: 'single-flight', checkedBy: 'CI' };
+      receipt.affectedTestsNotRunReason = `the run this one followed was not measured: ${flight.reason}`;
+      throw new Error(`NOT_MEASURED: single flight ended without a usable result (${flight.reason}); record ${flight.leaderPath}. ` +
+        'No census, static or test phase was started; CI runs them');
+    }
+    if (terminal.censusNotMeasured) receipt.censusNotMeasured = terminal.censusNotMeasured;
+    receipt.affectedTestsNotRunReason = `this run followed pid ${leader.pid}, which ended ${terminal.verdict}; its receipt is ${terminal.receiptPath ?? 'unwritten'}`;
+    return terminal;
   };
   const git = (args) => {
     const result = run('git', args);
@@ -1424,6 +1672,25 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
     receipt.selection = selection.fullRun ? 'bounded-fallback' : selection.planOnly ? 'plan-only' : narrow?.length ? 'affected-narrow'
       : selection.suites.length > 0 ? 'affected-floor' : 'bounded-fallback';
     receipt.reasons = selection.reasons;
+    // W1-T12508: the impact arm is the selection whenever it speaks and names a suite that can run here.
+    const present = (suite) => existsSync(join(root, suite));
+    const impact = !selection.fullRun && selection.impactFallback === undefined ? selection.impactTiers : undefined;
+    let manifest = { files: {} };
+    try { manifest = JSON.parse(readFileSync(join(root, 'scripts/test-tier-manifest.json'), 'utf8')); }
+    catch (error) { receipt.manifestUnavailable = error.message; }
+    const planImpact = (measured) => impactRunPlan(impact, manifest, selection.impactBudget, { narrow, present, ...measured });
+    const recordImpactPlan = (plan) => { receipt.impactBudget = plan.budget; receipt.suitesLeftToCi = plan.leftToCi; };
+    // Priced before the wait for the slot is known; the tests are planned again once it is.
+    let impactPlan = impact && planImpact();
+    if (impactPlan?.ran.length > 0) {
+      recordImpactPlan(impactPlan);
+      receipt.selection = 'affected-impact';
+      Object.assign(receipt, { impactSha: selection.impactSha, impactDistance: selection.impactDistance, floorLeftToCi: true });
+    } else {
+      if (impactPlan) receipt.impactFallback = 'the impact arm names no suite this run could place';
+      else if (selection.impactFallback !== undefined) receipt.impactFallback = selection.impactFallback;
+      impactPlan = undefined;
+    }
     // W1-T12505: which read map chose the readers, or why none did.
     if (selection.readMapSha !== undefined) receipt.readMapSha = selection.readMapSha;
     if (selection.readMapFallback !== undefined) receipt.readMapFallback = selection.readMapFallback;
@@ -1449,12 +1716,16 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       if (partial.suites.length === 0) receipt.reasons = [...receipt.reasons, 'empty bounded set: refusing a zero-test green'];
       receipt.ciOwns = { paths: partial.setAside, suitesLeft: inventory };
     }
-    receipt.suites = verifiedSuites(root, partial ? partial.suites : receipt.selection === 'affected-narrow' ? narrow : selection.suites);
+    receipt.suites = verifiedSuites(root, partial ? partial.suites
+      : impactPlan ? Object.keys(impact).filter(present) : receipt.selection === 'affected-narrow' ? narrow : selection.suites);
     // A plan-only selection may name no suite: plan lint is then its whole check, and it says so. A bounded set
     // that names none goes on to refuse a zero-test green where its tests would run, as an empty floor always has.
     if (receipt.suites.length === 0 && !['plan-only', 'bounded-fallback'].includes(receipt.selection)) throw new Error('no verified test files in the checkout');
     if (receipt.readMapSha) console.log(`author read map: ${receipt.readMapSha} chose the suites that read a changed deploy/ or json file`);
     if (receipt.readMapFallback) console.log(`author read map: not used; ${receipt.readMapFallback}`);
+    if (impactPlan) {
+      console.log(`author impact map: ${receipt.impactSha}, ${receipt.impactDistance} commit(s) behind the base, chose the suites; the module floor of ${receipt.floorSize} suite(s) is left to CI`);
+    } else if (receipt.impactFallback) console.log(`author impact map: not used; ${receipt.impactFallback}`);
     console.log(`author selection: ${receipt.selection}, ${receipt.suites.length} suite(s) (floor ${receipt.floorSize ?? 'full'}, narrow ${receipt.narrowSize ?? 'none'}); head=${receipt.headSha}, base=${receipt.baseSha}`);
     // W1-T9953: name why, and set aside what forced it; the bounded set is all that may run locally.
     if (partial) {
@@ -1468,7 +1739,8 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
     // A repo-wide count suite imports nothing that names the change, so no reach arm puts it in the selection.
     const reached = new Set(partial ? partial.suites : receipt.suites);
     const joining = Object.keys(recentRed.suites).filter((suite) => !reached.has(suite) && existsSync(join(root, suite)));
-    if (!values['dry-run']) {
+    if (values['dry-run']) receipt.singleFlight = { role: 'independent', reason: 'dry-run' };
+    else {
       let dependencyBefore=authorDependencyProvenance(root);
       // W1-T11468: a checkout's own seed materialization behind its lockfile is re-primed once, then re-checked.
       const reprime=reprimeOwnSeedMaterialization(root,dependencyBefore,{run});
@@ -1512,20 +1784,35 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       receipt.authorPathKept = ciSplit.kept;
       console.log(leftToCiLine(ciSplit.leftToCi));
       for (const { job, reason } of ciSplit.kept) console.log(`kept on the author path: ${job} — ${reason}`);
-      const censusReused = Boolean(reuseStage('census-precheck'));
-      const census = censusReused ? { status: 0 } : runStep('census-precheck', authorCensusPrecheckArgs(root, receipt.baseSha, ciSplit.censusCountsOnly));
-      receipt.censusFullPass = censusReused ? previous.censusFullPass ?? { skipped: false } : censusFullPassNote(census);
-      if (receipt.censusFullPass.skipped) console.log(`census full pass SKIPPED - ${receipt.censusFullPass.reliedOn}`);
-      const censusTimeBound = censusTimeBoundOnly(census);
-      const censusOk = (census.status === 0 || censusTimeBound) && !census.signal && !census.error;
-      const failedSuite = !censusOk && /^  census-suite: (test\/.+?) fails — /m.exec(census.stderr ?? '')?.[1];
-      if (!censusReused) report('census-precheck', census, censusOk, censusTimeBound ? { notMeasured: 'time-bound' }
-        : failedSuite ? { failedCheck: failedSuite } : {});
-      if (censusTimeBound) {
-        receipt.censusNotMeasured = { reason: 'time-bound', checkedBy: 'CI' };
-        console.log('census suites NOT MEASURED (time bound) — CI runs them');
-      } else if (census.status === 2 || census.signal || census.error || census.status === null) {
-        throw new Error('census precheck could not measure the author tree; expensive validation was not started');
+      // W1-T11850: an identical run in flight answers for this one; it starts no census, static or test child of its own.
+      followed = enterFlight();
+      let censusOk = false, censusTimeBound = false, censusDeferred;
+      if (followed) {
+        const ok = ['passed', 'over-capacity'].includes(followed.verdict), finishedAt = Date.now();
+        const notMeasured = followed.censusNotMeasured?.reason ?? (followed.verdict === 'over-capacity' ? 'over-capacity' : undefined);
+        report('single-flight-follow', { status: ok ? 0 : followed.exitCode, durationMs: receipt.singleFlight.waitedMs,
+          startedAt: new Date(finishedAt - receipt.singleFlight.waitedMs).toISOString(), finishedAt: new Date(finishedAt).toISOString(),
+          stdout: `${receipt.affectedTestsNotRunReason}\n`, stderr: '' }, ok, notMeasured ? { notMeasured } : {});
+      } else {
+        const censusReused = Boolean(reuseStage('census-precheck'));
+        if (!censusReused && !ciSplit.censusCountsOnly) receipt.censusAdmissionShadow = censusAdmissionShadow(testSlot);
+        const census = censusReused ? { status: 0 } : runStep('census-precheck', authorCensusPrecheckArgs(root, receipt.baseSha, ciSplit.censusCountsOnly,
+          stepLimitMs(AUTHOR_STEP_RUNTIME_MS)));
+        receipt.censusFullPass = censusReused ? previous.censusFullPass ?? { skipped: false } : censusFullPassNote(census);
+        if (receipt.censusFullPass.skipped) console.log(`census full pass SKIPPED - ${receipt.censusFullPass.reliedOn}`);
+        censusTimeBound = censusTimeBoundOnly(census);
+        censusDeferred = censusDeferredSuites(census);
+        censusOk = (census.status === 0 || censusTimeBound || censusDeferred !== undefined) && !census.signal && !census.error;
+        const failedSuite = !censusOk && /^  census-suite: (test\/.+?) fails — /m.exec(census.stderr ?? '')?.[1];
+        if (!censusReused) report('census-precheck', census, censusOk, censusDeferred ? { notMeasured: 'over-capacity' } : censusTimeBound ? { notMeasured: 'time-bound' }
+          : failedSuite ? { failedCheck: failedSuite } : {});
+        if (censusDeferred) recordDeferred('census-precheck', censusDeferred);
+        if (censusTimeBound) {
+          receipt.censusNotMeasured = { reason: 'time-bound', checkedBy: 'CI' };
+          console.log('census suites NOT MEASURED (time bound) — CI runs them');
+        } else if (!censusDeferred && (census.status === 2 || census.signal || census.error || census.status === null)) {
+          throw new Error('census precheck could not measure the author tree; expensive validation was not started');
+        }
       }
       if (censusOk) {
         const workflowInputs = authorWorkflowContractInputs(receipt.changedFiles);
@@ -1588,10 +1875,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
           requestedWorkers: requested.workers, requestedBoundBy: requested.inputs.boundBy };
         // W1-T11915 criterion 4: retain the ticket's arrival identity and add the selection's known price
         // before static work starts, so every heartbeat can report the same price used by capacityVerdict.
-        let manifest = { files: {} };
-        try { manifest = JSON.parse(readFileSync(join(root, 'scripts/test-tier-manifest.json'), 'utf8')); }
-        catch (error) { receipt.manifestUnavailable = error.message; }
-        const priced = partial ? partial.suites : receipt.suites;
+        const priced = partial ? partial.suites : impactPlan ? impactPlan.ran.map((row) => row.suite) : receipt.suites;
+        // The Mac rows were measured per worker over a narrow selection, which is what a run from the impact map is.
+        const measuredAs = impactPlan ? 'affected-narrow' : receipt.selection;
         queue.setPrice(priceSelection(priced, manifest).costMs);
         let staticEndedAt;
         const admitSuites = () => {
@@ -1600,6 +1886,11 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
           receipt.testSlot = { outcome: slot.outcome, concurrency: slot.concurrency, waitedMs: slot.waitedMs, note: slot.note,
             cpuObservation: slot.cpuObservation };
           receipt.suiteQueue = { ...receipt.suiteQueue, outcome: 'admitted', waitedMs: Date.now() - (staticEndedAt ?? waitStartedAt) };
+          if (slot.outcome === 'over_capacity') {
+            throw Object.assign(refusal('test-slot-wait-bound', slot.note.replace(/^NOT_RUN: /, '')), {
+              suiteCapacity: { stage: 'suites', state: 'not-run', waitedMs: slot.waitedMs, cpuObservation: slot.cpuObservation },
+            });
+          }
           if (!testSlotExecutionAllowed(slot)) throw refusal('test-slot-wait-bound', `author preflight NOT_RUN (${slot.note})`);
           // Bind head/tree, dependencies, the slot's owner nonce and every allocation before work starts.
           requireNativeContext('start');
@@ -1629,10 +1920,14 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
             progress({ name: 'runtime-admission', stage, fits: decision.fits });
             if (!decision.fits) throw new Error(`runtime deadline does not fit admitted ${decision.workers}-worker pool: need ${decision.requiredMs}ms, have ${decision.availableMs}ms; expensive phase not started`);
           };
-          admitRuntime('before-static', undefined, partial ? partial.suites : receipt.suites);
+          admitRuntime('before-static', undefined, priced);
+          // W1-T10948: rule-checks this run could not leave to CI goes first, in its own bounded tiers. A tree without
+          // the tiers' script keeps them inside static-preflight.
+          const ruleTiers = ciSplit.staticSteps.some((step) => step.runner === 'rule-checks') && existsSync(join(root, 'scripts/author-static-phase.mjs'));
+          let rulesAnswer = ruleTiers && reuseStage('static-rule-tiers') ? 'ok' : undefined;
           // W1-T12166: a reused static stage takes no host capacity and no static admission.
           const staticReused = Boolean(reuseStage('static-preflight'));
-          const staticCapacity = staticReused ? undefined : admitHost('static-preflight', { selection: admittedWorkload(receipt.selection), workers: 1 });
+          const staticCapacity = staticReused ? undefined : admitHost('static-preflight', { selection: admittedWorkload(measuredAs), workers: 1 });
           if (staticCapacity) (receipt.hostCapacity ??= []).push(staticCapacity);
           // Its record names a cold tsc's peak; the nested typecheck sees this ancestor's record and inherits it.
           const staticAdmission = staticReused ? { outcome: 'reused', executionAllowed: true, waitedMs: 0, note: 'static-preflight reused', release() {} }
@@ -1642,7 +1937,22 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
           let lintOk = true;
           try {
             if (!staticAdmission.executionAllowed) throw refusal('static-wait-bound', `author static stage NOT_RUN (${staticAdmission.note})`);
-            if (!staticReused) {
+            if (ruleTiers && rulesAnswer === undefined) {
+              const tiersMs = STATIC_TIER_COUNT * STATIC_TIER_MAX_MS;
+              ensureDiagnostics();
+              const receiptPath = join(diagnosticsRoot, 'static-rule-tiers.json');
+              const command = lowPriorityCommand(process.execPath, ['--import', 'tsx', join(root, 'scripts/author-static-phase.mjs'),
+                '--head', receipt.headSha, '--receipt', receiptPath,
+                '--budget-ms', String(Math.max(1, Math.min(tiersMs, stepLimitMs(Infinity) - AUTHOR_SHUTDOWN_RESERVE_MS)))]);
+              const result = runStep('static-rule-tiers', command.args, command.file, staticAdmission.childEnvironment ?? {}, tiersMs + AUTHOR_SHUTDOWN_RESERVE_MS);
+              let tiers;
+              try { tiers = JSON.parse(readFileSync(receiptPath, 'utf8')); } catch (error) { console.error(`static-rule-tiers: receipt unreadable: ${error.message}`); }
+              const { ok, deferred, ...tierVerdict } = ruleTiersVerdict(result, tiers, receipt.headSha);
+              rulesAnswer = !ok ? 'failed' : deferred ? 'over-capacity' : 'ok';
+              report('static-rule-tiers', result, ok, tierVerdict);
+              if (deferred) recordDeferred('static-rule-tiers', deferred);
+            }
+            if (!staticReused && rulesAnswer !== 'failed') {
               // A per-run summary cannot name a check from an earlier run if the child exits before writing it.
               ensureDiagnostics();
               const staticSummaryPath = join(diagnosticsRoot, 'static-summary.json');
@@ -1650,7 +1960,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
               const staticCommand = lowPriorityCommand(process.execPath, ['--import', 'tsx',
                 join(root, 'src/run-task.ts'), 'preflight', '--from', receipt.baseSha,
                 '--summary-file', staticSummaryPath]);
-              const censusAnswer = { RMD_AUTHOR_CENSUS_ANSWERED: `${receipt.headSha}:${censusTimeBound ? 'time-bound' : 'ok'}` };
+              // The reader knows two outcomes; `time-bound` is the one that says suites were not measured.
+              const censusAnswer = { RMD_AUTHOR_CENSUS_ANSWERED: `${receipt.headSha}:${censusTimeBound || censusDeferred ? 'time-bound' : 'ok'}`,
+                [AUTHOR_RULES_ANSWERED_ENV]: rulesAnswer ? `${receipt.headSha}:${rulesAnswer}` : '' };
               const staticResult = runStep('static-preflight', staticCommand.args, staticCommand.file, { ...declaredHeadRefEnvironment(receipt.publicationIdentity, values['head-ref']),
                 ...(staticAdmission.childEnvironment ?? {}), ...censusAnswer }, AUTHOR_STEP_RUNTIME_MS);
               staticOk = staticResult.status === 0 && !staticResult.signal && !staticResult.error;
@@ -1686,7 +1998,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
               const slotAcquired = slot?.outcome === 'acquired' && testSlotExecutionAllowed(slot);
               // W1-T16665: on a Mac, width is priced in the measured per-worker row over the headroom admission reads, so
               // the stage asks for the workers admission will grant rather than a width it must refuse whole.
-              const testSizing = macTestSizing({ selection: admittedWorkload(receipt.selection) });
+              const testSizing = macTestSizing({ selection: admittedWorkload(measuredAs) });
               if (testSizing) receipt.macTestSizing = testSizing;
               const hostInputs = (host ?? readHostCapacityInputs)();
               const sized = testSizing?.headroomBytes !== undefined;
@@ -1730,6 +2042,25 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
                   partialSentenceAfterRun = sentence;
                   console.log(`bounded-fallback: SELECTED ${subset.ran.length} of ${receipt.suites.length} bounded suite(s); execution pending`);
                 }
+              } else if (impactPlan) {
+                // The slot is held, so its wait is measured now; a validated deadline may only shrink what the host can run.
+                const capacityMs = Math.min(executionWorkers * budget.inputs.stepRuntimeMs, runtimeProfile ? budget.budgetMs : Infinity);
+                impactPlan = planImpact({ waitMs: slot?.waitedMs ?? 0, waitSource: "this run's own wait for the host test slot", capacityMs });
+                recordImpactPlan(impactPlan);
+                ranSuites = impactPlan.ran.map((row) => row.suite).sort();
+                const { ran, leftToCi, costMs, budget: { budgetMs } } = impactPlan, skipped = leftToCi.map((row) => row.suite).filter(present);
+                receipt.capacity = { fits: skipped.length === 0, suites: priced.length, costMs, budgetMs, workers: executionWorkers, inputs: budget.inputs,
+                  budgetSource: 'measured-ci-red-cost' };
+                const counts = Object.entries(Object.groupBy(leftToCi, (row) => row.tier)).map(([tier, rows]) => `${rows.length} ${tier}`).join(', ');
+                console.log(`affected-tests: the impact arm runs ${ran.length} suite(s) for ${costMs}ms of a ${budgetMs}ms budget; left to CI: ${counts || 'none'}, and the module floor`);
+                if (ran.length > 0 && skipped.length > 0) receipt.tiered = { planned: ranSuites, ran: [], skipped, costMs };
+                if (ran.length === 0) {
+                  notRun = true;
+                  receipt.selectedArm = receipt.selection;
+                  receipt.selection = 'over-capacity';
+                  receipt.affectedTestsNotRunReason = `over capacity: no suite of the impact arm fits the ${capacityMs}ms this host can run`;
+                  console.log(`affected-tests: NOT RUN — CI is the check (${receipt.affectedTestsNotRunReason})`);
+                }
               } else if (!verdict.fits) {
                 const subset = fittingSubset(receipt.suites, manifest, budget, { changed: receipt.changedFiles,
                   narrow: narrow ?? [], recentRed: recentRed.suites, joining });
@@ -1755,7 +2086,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
               // An over-capacity subset is sized by the arm it was cut from: a narrow arm's subset is narrower still.
               // W1-T10947: an explicit bounded profile is priced against the context this slot was bound to.
               // W1-T12953: a full fallback cut to fewer suites is priced by the workers that subset runs.
-              const testCapacity = admitHost('affected-tests', { selection: admittedWorkload(receipt.selectedArm ?? receipt.selection), workers: executionWorkers,
+              const testCapacity = admitHost('affected-tests', { selection: impactPlan ? measuredAs : admittedWorkload(receipt.selectedArm ?? receipt.selection), workers: executionWorkers,
                 ...(ranSuites.length < (partial ? inventory : receipt.suites.length) ? { overCapacitySubset: true } : {}),
                 ...(values['author-profile'] === undefined ? {} : { boundedProfile: readAuthorProfile(root, values['author-profile']),
                   context: boundContext ? observeContext() : undefined, bound: boundContext }) });
@@ -1828,7 +2159,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
               }
             }
           } else {
-            const gate = staticOk ? 'lint-plan-fast' : 'static-preflight';
+            const gate = staticOk ? 'lint-plan-fast' : rulesAnswer === 'failed' ? 'static-rule-tiers' : 'static-preflight';
             cancelSuites(`${gate} did not succeed`);
             receipt.affectedTestsNotRunReason = `${gate} did not succeed; see its native outcome`;
             console.log(`affected-tests: NOT RUN — ${gate} did not succeed; selected floor retained in the receipt`);
@@ -1846,11 +2177,17 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       if(!sameAuthorDependencyProvenance(dependencyBefore,dependencyAfter))throw new Error('installed dependency donor changed during author validation; receipt refused');
     }
     // An over-capacity run is never green: its tests were skipped, or only the subset that fits ran.
-    receipt.verdict = values['dry-run'] ? 'not-run' : !receipt.steps.every((step) => step.ok) ? 'failed'
-      : ['over-capacity', 'bounded-fallback'].includes(receipt.selection) ? 'over-capacity' : 'passed';
+    // A follower's verdict is its leader's, never derived again from the one step it ran.
+    receipt.verdict = values['dry-run'] ? 'not-run' : followed ? followed.verdict : !receipt.steps.every((step) => step.ok) ? 'failed'
+      : receipt.deferredWork || ['over-capacity', 'bounded-fallback'].includes(receipt.selection) ? 'over-capacity' : 'passed';
+    if (followed?.error) receipt.error = `the followed run ended ${followed.verdict}: ${followed.error}`;
   } catch (error) {
-    receipt.verdict = error instanceof MacAuthorCapacityRefusal ? 'over-capacity' : 'refused';
-    refusedAt = { refusalClass: error.refusalClass ?? 'other', ...(error instanceof MacAuthorCapacityRefusal
+    followed = undefined;
+    const macCapacity = error instanceof MacAuthorCapacityRefusal;
+    const suiteCapacity = error.suiteCapacity;
+    const overCapacity = macCapacity || Boolean(suiteCapacity);
+    receipt.verdict = overCapacity ? 'over-capacity' : 'refused';
+    refusedAt = { refusalClass: error.refusalClass ?? 'other', ...(macCapacity
       ? { refusalStage: error.stage, capacityReasons: error.admission?.reasons } : {}) };
     // A failed early precheck exits before the normal end-of-run provenance read. Record it here so a
     // later same-input retry can reuse only the measured prefix when the dependency donor stayed stable.
@@ -1861,18 +2198,24 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       }
     }
     let refusalLines = [];
-    if (error instanceof MacAuthorCapacityRefusal) {
+    if (macCapacity) {
       const { summary, lines } = macAuthorRefusalReport(error.stage, error.admission);
       (receipt.hostCapacity ??= []).push({stage: error.stage, ...error.admission, ...summary});
       receipt.affectedTestsNotRunReason = error.message;
       refusalLines = lines;
     }
+    if (suiteCapacity) {
+      (receipt.hostCapacity ??= []).push(suiteCapacity);
+      receipt.affectedTestsNotRunReason = `NOT_RUN: ${error.message}`;
+      receipt.capacityInconclusive = true;
+    }
     receipt.error = error.message;
-    console.error(`author preflight ${error instanceof MacAuthorCapacityRefusal ? 'NOT_RUN' : 'REFUSED'}: ${error.message}`);
+    console.error(`author preflight ${overCapacity ? 'NOT_RUN' : 'REFUSED'}: ${error.message}`);
     for (const line of refusalLines) console.error(line);
   }
   // W1-T11914: the one place a caller reads "may I push?"; derived from the verdict just set, never an input to it.
-  Object.assign(receipt, authorPushEligibility(receipt));
+  Object.assign(receipt, followed ? { pushEligible: followed.pushEligible === true,
+    pushEligibleReason: `the identical run it followed: ${followed.pushEligibleReason}` } : authorPushEligibility(receipt));
   if (receipt.ciOwns) console.log(ciOwnsLine(receipt.ciOwns));
   receipt.durationMs = Date.now() - startedAt;
   receipt.phaseAccounting = accountAuthorPhases(receipt);
@@ -1885,6 +2228,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
     writeFileSync(join(diagnosticsRoot, 'receipt.json'), serialized, { mode: 0o600, flag: 'wx' });
     writeAtomic(summaryPath, serialized, { io: receiptIo });
     progress();
+    // Published only now: the per-run receipt alone can say `passed` for a run whose shared summary could not be written.
+    seat.finish({ verdict: receipt.verdict, receiptPath: join(diagnosticsRoot, 'receipt.json'), error: receipt.error ?? null,
+      pushEligible: receipt.pushEligible, pushEligibleReason: receipt.pushEligibleReason });
   } catch (error) {
     receipt.verdict = 'refused';
     receipt.error = `author receipt could not be written: ${summaryPath}: ${error.message}`;
@@ -1894,6 +2240,8 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       try { progress(); }
       catch (progressError) { console.error(`refused progress receipt unavailable: ${progressError.message}`); }
     }
+    seat.finish({ verdict: receipt.verdict, receiptPath: null, error: receipt.error, pushEligible: receipt.pushEligible,
+      pushEligibleReason: receipt.pushEligibleReason });
     return concludeAuthorRun(receipt, { ...rowContext, refusalClass: refusedAt.refusalClass ?? 'other', announce: false });
   }
   return concludeAuthorRun(receipt, rowContext);

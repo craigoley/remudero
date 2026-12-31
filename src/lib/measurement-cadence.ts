@@ -17,6 +17,7 @@ import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 import type { MeasurementCadenceCompletion } from "./bakeoff-trigger.js";
 import { childEntryArgv } from "./child-entry-argv.js";
 import { writeAtomic } from "./fs-race-safe.js";
+import { countedAdoptionValue, storeAdoptionReport, storedAdoptionValue } from "./adoption-report-file.js";
 import { defaultPreflightSpawn } from "./commit-message.js";
 import { runStepsAsync, runStepsSync, step } from "./git-push.js";
 import { daemonGitCredentialSocketPath } from "./secret-boundary.js";
@@ -1662,13 +1663,8 @@ export async function runFixLineageCadence(ports: FixLineageCadencePorts): Promi
 /** W1-T19365: the replay's own row, once per measurement run. The run's row is written before the replay starts. */
 export const FIX_LINEAGE_RUN_STEP = "fix.lineage_replay.run";
 
-/** W1-T19365: OBSERVED 2026-12-27: the replay was the run's last step, core restarted 24 minutes into it, and the finished
- *  report was discarded with the run. A run therefore records its result first, and its process goes on with the replay. The
- *  daemon may start the next run meanwhile, so a lock keeps two replays from paying for the same case. Never throws: the
- *  run's exit code is its own. */
-export async function measurementThenFixLineage(runId: string, measure: () => Promise<number>, ports: () => FixLineageCadencePorts): Promise<number> {
-  const code = await measure();
-  if (code !== 0) return code;
+/** Run in the replay process. The lock keeps two fires from paying for the same case. */
+export async function recordFixLineageReplay(runId: string, ports: () => FixLineageCadencePorts): Promise<number> {
   try {
     const { stateDir, ...rest } = ports();
     const started = systemClock.now();
@@ -1691,7 +1687,7 @@ export async function measurementThenFixLineage(runId: string, measure: () => Pr
   } catch (e) {
     process.stderr.write(`fix-lineage replay not run or not recorded: ${String((e as Error)?.message ?? e)}\n`); // the run stands
   }
-  return code;
+  return 0;
 }
 
 // ── proof-queue-audit's offenders — a second producer into the same minter, never a second rung.
@@ -2239,6 +2235,8 @@ export interface MeasurementCadenceRunResult {
   /** The adoption report's mint outcome, gated on `opts.escalate` like
    *  {@link RuleEfficacyCadenceResult.escalated} — see {@link mintAdoptionProposals}. */
   adoptionMint?: AdoptionMintCadenceResult;
+  /** Both adoption lists are in the state file, so the log row carries their counts (W1-T20148). */
+  adoptionListsStored?: boolean;
   /** The board-review rung, set only when `opts.boardReview` is supplied. */
   boardReview?: BoardReviewReport;
   /** W1-T3226's drift report, set only when `opts.planReconcile` is supplied. */
@@ -3155,6 +3153,9 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     }
   }
 
+  const adoptionListsStored =
+    adoptionLatest !== undefined && storeAdoptionReport(opts.stateDir, adoptionLatest.generatedAt, adoptionReport, adoptionMint);
+
   // ── the board-review rung (W1-T2304): reads the whole open board, never one PR ───────────────
   noteMeasurementCadencePhase("board_review");
   const boardReview = opts.boardReview
@@ -3234,6 +3235,7 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     revertRecall,
     adoptionReport,
     adoptionMint,
+    ...(adoptionListsStored ? { adoptionListsStored } : {}),
     boardReview,
     proofDebtReport,
     proofDebtMint,
@@ -3308,7 +3310,7 @@ export async function runMeasurementCadenceReportAsync(opts: MeasurementCadenceR
  *  {@link buildMeasurementCadenceRow} builds — `boardReview` already has its own log family
  *  (`board_review.*` in `daemon.ts`), so naming it here would duplicate an existing row. A member
  *  that gains its own row family joins this set at the same time. */
-const CADENCE_ROW_OWN_FAMILY_KEYS: ReadonlySet<string> = new Set(["boardReview", "knowledge"]);
+const CADENCE_ROW_OWN_FAMILY_KEYS: ReadonlySet<string> = new Set(["boardReview", "knowledge", "adoptionListsStored"]);
 
 /** camelCase -> snake_case, ASCII-only — every key here is plain camelCase, so this never
  *  handles acronyms or unicode, needing no hand-maintained name map. */
@@ -3329,7 +3331,8 @@ export function buildMeasurementCadenceRow(result: MeasurementCadenceRunResult):
     const row: Record<string, unknown> = {};
     for (const key of Object.keys(result)) {
       if (CADENCE_ROW_OWN_FAMILY_KEYS.has(key)) continue;
-      row[cadenceRowKeyName(key)] = (result as unknown as Record<string, unknown>)[key];
+      const value = (result as unknown as Record<string, unknown>)[key];
+      row[cadenceRowKeyName(key)] = result.adoptionListsStored ? countedAdoptionValue(key, value) : value;
     }
     return row;
   } catch (e) {
@@ -3648,7 +3651,7 @@ export function latestMeasurementDetail(stateDir: string, verb: string): { ts: s
     },
     satisfied: () => found !== undefined,
   });
-  return found;
+  return found && (storedAdoptionValue(stateDir, verb, found.value) ?? found);
 }
 
 // ── W1-T2959: the daily CI-failure learning rung — its own policy row, its own marker, the SHARED

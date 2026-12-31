@@ -1,6 +1,6 @@
-- **Grep the ledger with `rmd ledger-grep <pat>`; by hand, `zgrep` THREE globs —
-  `state/ledger.*.ndjson.gz state/ledger.*.ndjson state/ledger.ndjson` — with a file count PER
-  FORM as the control, and never delete an archive.**
+- **Grep the ledger with `rmd ledger-grep <pat>`. By hand, `zgrep` three globs,
+  `state/ledger.*.ndjson.gz state/ledger.*.ndjson state/ledger.ndjson`, with a file count per form
+  as the control, and never delete an archive.**
   `rmd ledger-grep` (`resolveLedgerUnion`, `src/lib/ledger-union.ts`) reads both rotation forms
   (`ledgerRotationEntries`: `.ndjson.gz` and plain `.ndjson`) plus the live file, deduplicates, and
   exits non-zero when it read ZERO archives instead of answering from the live file alone.

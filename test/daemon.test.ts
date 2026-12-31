@@ -1854,7 +1854,12 @@ test("W1-T46 INDEPENDENT-FAILURE: a block on a task with NO transitive dependent
   const plan = fixturePlan(); // A -> B -> C (chain), D independent, H human-only
   const merged = new Set<string>();
   const ran: string[] = [];
-  const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
+  const lines: Array<{
+    step: string;
+    extra: Record<string, unknown>;
+    snapshot_plan_tasks?: unknown;
+    current_plan_tasks?: unknown;
+  }> = [];
   const clock = fakeClock();
   const s = await runDaemon(
     plan,
@@ -1877,7 +1882,10 @@ test("W1-T46 INDEPENDENT-FAILURE: a block on a task with NO transitive dependent
         return okResult(id);
       },
       sleep: clock.sleep,
-      log: (step, extra = {}) => lines.push({ step, extra }),
+      log: (step, extra = {}) => {
+        const { snapshot_plan_tasks, current_plan_tasks, ...details } = extra;
+        lines.push({ step, extra: details, snapshot_plan_tasks, current_plan_tasks });
+      },
     },
     { max: 4 },
   );
@@ -1900,6 +1908,11 @@ test("W1-T46 INDEPENDENT-FAILURE: a block on a task with NO transitive dependent
     pr_url: "https://github.com/o/r/pull/11",
     run_id: "D-run",
   });
+  assert.deepEqual(
+    [durableBlockLine?.snapshot_plan_tasks, durableBlockLine?.current_plan_tasks],
+    [5, 5],
+    "the durable block row names both plans",
+  );
   assert.equal(plan.byId.get("D")?.status, "queued", "D is recorded in the ledger, not mutated in memory");
   assert.ok(!lines.some((l) => l.step === "daemon.blocked"), "an independent failure never triggers a genuine-blocker halt");
 });

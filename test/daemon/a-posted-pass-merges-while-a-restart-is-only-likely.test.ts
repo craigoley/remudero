@@ -14,7 +14,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { setImmediate as flush } from "node:timers/promises";
 
-import { runDaemon, type DaemonDeps, type LightPassScope } from "#src/lib/daemon.js";
+import { runDaemon, type DaemonDeps, type LightPassScope, type SignalDrain } from "#src/lib/daemon.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { drainDetachedSweepActions } from "#src/lib/sweep.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
@@ -29,7 +29,7 @@ type RunResult = Awaited<ReturnType<DaemonDeps["runOne"]>>;
 /** Run `body` while a build runs in a daemon whose tree goes stale one minute in. `leftover` waits in the file at boot. */
 async function withStaleDaemon(
   t: TestContext, staleMinutes: number, leftover: string[],
-  body: (h: { post: (head: string) => Promise<void>; merged: string[]; step: (name: string) => Array<Record<string, unknown>> }) => Promise<void>,
+  body: (h: { post: (head: string) => Promise<void>; signal: SignalDrain; merged: string[]; decided: unknown[]; step: (name: string) => Array<Record<string, unknown>> }) => Promise<void>,
 ): Promise<void> {
   const planPath = join(ownedFixtureDir(t, "t18477").dir, "tasks.yaml");
   writeFileSync(planPath, "- id: A\n  title: A\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n  files: [src/a.ts]\n");
@@ -38,6 +38,8 @@ async function withStaleDaemon(
   t.mock.method(Date, "now", () => nowMs);
   const rows: Array<Record<string, unknown>> = [];
   const merged: string[] = [];
+  const decided: unknown[] = [];
+  let signal: SignalDrain = async () => {};
   let finish: (result: RunResult) => void = () => {};
   let started = false;
   let done = false;
@@ -61,7 +63,12 @@ async function withStaleDaemon(
     log: (step, extra = {}) => { rows.push({ step, ...extra }); },
     runOne: () => { started = true; return new Promise<RunResult>((resolve) => { finish = resolve; }); },
     sleep, sleepUntilSweepWake: async () => { await sleep(); return "timeout"; },
-    sweepLight: async (scope?: LightPassScope) => { if (scope?.scope === "posted-pass") merged.push(scope.postedHead!); },
+    sweepLight: async (scope?: LightPassScope) => {
+      if (scope?.scope !== "posted-pass") return;
+      merged.push(scope.postedHead!);
+      decided.push(scope.admit?.decided);
+    },
+    registerSignalDrain: (drain) => { signal = drain; return () => {}; },
     watchPostedPasses: (listener) => { onPass = listener; for (const head of leftover) listener(head); return () => {}; },
   } as DaemonDeps, { freshnessMinLifetimeMs: 0, laneCount: 1, max: 1, sweepWallClockBoundMs: 10 * MINUTE, sweepRetriggerIntervalMs: MINUTE,
     freshnessStalenessHorizonMs: 60 * MINUTE, freshnessMaxDrainWaitMs: 30 * MINUTE });
@@ -72,7 +79,7 @@ async function withStaleDaemon(
     isStale = true;
     await tick();
     await tick();
-    await body({ merged, step: (name) => rows.filter((row) => row.step === name),
+    await body({ merged, decided, signal, step: (name) => rows.filter((row) => row.step === name),
       post: async (head) => { onPass(head); for (let i = 0; i < 50; i++) await flush(); } });
   } finally {
     done = true;
@@ -95,11 +102,21 @@ test("W1-T18477 criterion 1: a pass reported while a restart is only likely is m
   });
 });
 
-test("W1-T18477 criterion 2: invariant:a-decided-restart-still-drops-the-try", async (t) => {
+test("W1-T20051: a pass reported while a decided restart waits for a build is merged at once, and starts no judge's question", async (t) => {
   await withStaleDaemon(t, 120, [], async (h) => {
     assert.equal(h.step("daemon.freshness_decision").at(-1)?.action, "restart", "precondition: the restart is decided");
     await h.post(LATER);
-    assert.deepEqual(h.merged, [], "a decided restart starts no merge pass");
+    assert.deepEqual(h.merged, [LATER]);
+    assert.deepEqual(h.decided, [true], "the pass knows that the restart is decided");
+    assert.deepEqual(h.step("daemon.sweep_light.held").filter((row) => row.phase === "posted-pass"), []);
+  });
+});
+
+test("W1-T20051: a pass reported after a signal to stop still starts no merge", async (t) => {
+  await withStaleDaemon(t, 120, [], async (h) => {
+    void h.signal("SIGTERM");
+    await h.post(LATER);
+    assert.deepEqual(h.merged, []);
     assert.deepEqual(h.step("daemon.sweep_light.held").filter((row) => row.phase === "posted-pass").map((row) => [row.head_sha, row.reason]),
       [[LATER, "restart_latch"]]);
   });

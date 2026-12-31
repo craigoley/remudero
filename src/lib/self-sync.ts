@@ -1,6 +1,6 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { existsSync, realpathSync } from "node:fs";
-import { constants as osConstants } from "node:os";
+import { closeSync, existsSync, openSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { constants as osConstants, hostname } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 // Why: a deliberate runtime (not type-only) import. treeFfSafe is deployer.ts's own dirty-vs-
@@ -45,8 +45,10 @@ export const SELF_SYNC_GUARD_ENV = "RMD_SELF_SYNC_DONE";
  * hand-rolled double that could drift from real git's behavior.
  */
 export { fetchOriginRetryingRefLock, type GitRunner } from "./git-fetch-retry.js";
-import { boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GATEWAY_FETCH_TIMEOUT_MS, killAfterGrace, type AsyncGitRunner, type GitRunner } from "./git-fetch-retry.js";
+import { blockingSleep, boundGitCall, fetchOriginRetryingRefLock, fetchOriginRetryingRefLockAsync, GATEWAY_FETCH_TIMEOUT_MS, killAfterGrace, type AsyncGitRunner, type GitRunner } from "./git-fetch-retry.js";
 import { systemClock, type Clock } from "./clock.js";
+import { defaultIsPidAlive } from "./drain-lock.js";
+import { isHolderStale, readFileIfExists, reclaimStaleLock, writeAtomic } from "./fs-race-safe.js";
 import { isTestRunner } from "./live-write-guard.js";
 import { execFileRouted, spawnRoute } from "./spawn-helper.js";
 
@@ -134,6 +136,7 @@ export type SelfSyncResult =
   | { status: "guarded" }
   | { status: "degraded"; reason: string }
   | { status: "up-to-date" }
+  | { status: "current" }
   | { status: "immaterial-detached" }
   | { status: "synced"; oldSha: string; newSha: string }
   | { status: "refused"; reason: "dirty" | "diverged" | "off-main"; message: string }
@@ -208,13 +211,18 @@ export function checkCliFreshness(
   }
 
   const git: GitRunner =
-    deps.git ?? ((args) => execFileSync("git", ["-C", repoDir, ...args], { encoding: "utf8" }));
+    deps.git ?? ((args) => execFileSync("git", ["-C", repoDir, ...args], {
+      encoding: "utf8",
+      ...(args[0] === "merge" ? { env: { ...process.env, LC_ALL: "C" }, stdio: "pipe" } : {}),
+    }));
   const say = deps.say ?? ((msg: string) => console.log(msg));
   const warn = deps.warn ?? ((msg: string) => console.error(msg));
   const reexec = deps.reexec ?? (() => defaultReexec(env));
   const log = deps.log ?? (() => {});
 
-  const detached = currentBranch(git) === null;
+  const started = performance.now();
+  const initialBranch = currentBranch(git);
+  const detached = initialBranch === null;
   let detachedOriginSha: string | undefined;
   try {
     if (detached) {
@@ -246,11 +254,13 @@ export function checkCliFreshness(
   // absolute paths — a raw string compare misclassifies a subdir of the main checkout).
   // Why: docs/forensics/self-sync.md#the-worktree-detection-block.
   let linkedWorktree: string | undefined;
+  let commonGitDir: string | undefined;
   try {
     const [gitDir, commonDir] = git(["rev-parse", "--git-dir", "--git-common-dir"]).trim().split("\n");
     const resolvedGit = resolve(repoDir, (gitDir ?? "").trim());
     const resolvedCommon = resolve(repoDir, (commonDir ?? "").trim());
     if (resolvedGit !== resolvedCommon) linkedWorktree = resolvedGit;
+    if (commonDir?.trim()) commonGitDir = resolvedCommon;
   } catch {
     // Not resolvable as a worktree question — fall through to the ordinary refusals unchanged.
   }
@@ -258,6 +268,36 @@ export function checkCliFreshness(
     return { status: "worktree", gitDir: linkedWorktree };
   }
 
+  const assess = (head: string, origin: string, merge: () => SelfSyncResult): SelfSyncResult =>
+    assessCliAdvance(git, detached, head, origin, warn, log, merge);
+  const sync = () => syncCliMain(git, repoDir, commonGitDir, performance.now() - started, warn, assess);
+  let result: SelfSyncResult;
+  if (deps.git !== undefined) {
+    // Injected runners own their merge behavior, including the CLI's assess-only stop at merge.
+    result = assess(headSha, originSha, () => {
+      git(["merge", "--ff-only", "origin/main"]);
+      return { status: "synced", oldSha: headSha, newSha: git(["rev-parse", "HEAD"]).trim() };
+    });
+  } else {
+    result = initialBranch === "main" ? sync() : assess(headSha, originSha, sync);
+  }
+
+  if (result.status === "synced") {
+    say(`### rmd self-sync: ${shortSha(result.oldSha)}..${shortSha(result.newSha)}`);
+    reexec();
+  }
+  return result;
+}
+
+function assessCliAdvance(
+  git: GitRunner,
+  detached: boolean,
+  headSha: string,
+  originSha: string,
+  warn: NonNullable<SelfSyncDeps["warn"]>,
+  log: NonNullable<SelfSyncDeps["log"]>,
+  merge: () => SelfSyncResult,
+): SelfSyncResult {
   // Read raw, not trimmed: porcelain's status column can start with a leading space, and
   // trimming the whole blob before splitting would shift every `slice(3)` path parse by one.
   const porcelainRaw = git(detached
@@ -357,13 +397,136 @@ export function checkCliFreshness(
     return { status: "refused", reason: "off-main", message };
   }
 
-  // CLEAN + BEHIND + ff-possible + ON MAIN: the one case rmd is allowed to mutate anything. The
-  // fetch already ran above, so this merge is local-only -- no second network round trip.
-  git(["merge", "--ff-only", "origin/main"]);
-  const newSha = git(["rev-parse", "HEAD"]).trim();
-  say(`### rmd self-sync: ${shortSha(headSha)}..${shortSha(newSha)}`);
-  reexec();
-  return { status: "synced", oldSha: headSha, newSha };
+  return merge();
+}
+
+export const SELF_SYNC_LOCK_GRACE_MS = 2000;
+
+function staleSelfSyncHolder(raw: string, lockPath: string): boolean {
+  try {
+    const holder = JSON.parse(raw);
+    return Number.isSafeInteger(holder?.pid) && holder.pid > 0 &&
+      typeof holder.host === "string" && typeof holder.startedAt === "string" &&
+      isHolderStale(holder, { isPidAlive: defaultIsPidAlive });
+  } catch (err) {
+    // A contender can observe the exclusive file before its owner writes the holder.
+    if (err instanceof SyntaxError) {
+      try {
+        return systemClock.now() - statSync(lockPath).mtimeMs > SELF_SYNC_LOCK_GRACE_MS;
+      } catch (statError) {
+        if ((statError as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw statError;
+      }
+    }
+    throw err;
+  }
+}
+
+function claimSelfSyncLock(lockPath: string, wait: () => boolean): void {
+  const holder = JSON.stringify({ pid: process.pid, host: hostname(), startedAt: systemClock.date().toISOString() });
+  do {
+    let fd: number;
+    try {
+      fd = openSync(lockPath, "wx", 0o600);
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
+      reclaimStaleLock(lockPath, { parseHolder: raw => raw, isStale: raw => staleSelfSyncHolder(raw, lockPath) });
+      continue;
+    }
+    try {
+      writeFileSync(fd, holder);
+    } catch (err) {
+      unlinkSync(lockPath);
+      throw err;
+    } finally {
+      closeSync(fd);
+    }
+    return;
+  } while (wait());
+  throw new Error(`self-sync lock timeout waiting for ${lockPath}`);
+}
+
+function syncCliMain(
+  git: GitRunner,
+  repoDir: string,
+  commonGitDir: string | undefined,
+  preparationMs: number,
+  warn: NonNullable<SelfSyncDeps["warn"]>,
+  assess: (head: string, origin: string, merge: () => SelfSyncResult) => SelfSyncResult,
+): SelfSyncResult {
+  let phase = "self-sync lock";
+  try {
+    if (!commonGitDir) throw new Error("git common directory is unavailable");
+    const lockPath = resolve(commonGitDir, "rmd-self-sync.lock");
+    const timingPath = resolve(commonGitDir, "rmd-self-sync-duration-ms");
+    const measuredMs = Number(readFileIfExists(timingPath));
+    // Allow for slower consecutive merges and scheduling. A new checkout has only this
+    // invocation's measured Git preparation time to seed its first wait.
+    const sampleMs = Number.isFinite(measuredMs) && measuredMs > 0 ? measuredMs : preparationMs;
+    const budgetMs = sampleMs * 32;
+    const deadline = performance.now() + budgetMs;
+    const wait = () => {
+      const remaining = deadline - performance.now();
+      if (remaining <= 0) return false;
+      blockingSleep(Math.min(remaining, budgetMs / 8, 20));
+      return performance.now() < deadline;
+    };
+    claimSelfSyncLock(lockPath, wait);
+    try {
+      const indexBusy = new Error("index lock is held");
+      for (;;) {
+        phase = "self-sync recheck";
+        const head = git(["rev-parse", "HEAD"]).trim();
+        const origin = git(["rev-parse", "origin/main"]).trim();
+        if (head === origin) return { status: "current" };
+
+        let indexLock = "";
+        try {
+          return assess(head, origin, () => {
+            phase = "self-sync fast-forward";
+            const indexPath = git(["rev-parse", "--git-path", "index"]).trim();
+            indexLock = resolve(repoDir, indexPath) + ".lock";
+            if (existsSync(indexLock)) throw indexBusy;
+            const started = performance.now();
+            try {
+              git(["merge", "--ff-only", "origin/main"]);
+            } catch (err) {
+              const stderr = String((err as { stderr?: unknown })?.stderr ?? "");
+              // Git may acquire the index lock after our existence check.
+              if (stderr.includes(indexPath + ".lock'") && stderr.includes("File exists")) throw indexBusy;
+              throw err;
+            }
+            const elapsed = performance.now() - started;
+            try {
+              writeAtomic(timingPath, String(elapsed));
+            } catch (err) {
+              // The merge already landed. Report the measurement failure and still re-exec.
+              warn(`self-sync timing could not be recorded in ${repoDir}: ${String(err)}`);
+            }
+            return { status: "synced", oldSha: head, newSha: git(["rev-parse", "HEAD"]).trim() };
+          });
+        } catch (err) {
+          if (err !== indexBusy) throw err;
+          // Git's index lock has no owner record. Leave it to Git and reapply the guards after
+          // waiting, since the other writer may have changed the branch, index or working tree.
+          do {
+            if (!wait()) throw new Error(`index.lock timeout waiting for ${indexLock}`);
+          } while (existsSync(indexLock));
+        }
+      }
+    } finally {
+      try {
+        unlinkSync(lockPath);
+      } catch (err) {
+        // Preserve the sync decision and report the lock that may need stale-holder recovery.
+        warn(`self-sync lock could not be released in ${repoDir}: ${String(err)}`);
+      }
+    }
+  } catch (err) {
+    const reason = `${phase} failed in ${repoDir}: ${String(err)}`;
+    warn(reason);
+    return { status: "degraded", reason };
+  }
 }
 
 function shortSha(sha: string): string {

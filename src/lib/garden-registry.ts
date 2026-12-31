@@ -26,7 +26,7 @@ import { CHILD_ENTRY_SPAWNED_STEP, childEntryArgv, childEntrySpawnedRow } from "
 import { checkoutHeadStamp } from "./checkout-head.js";
 import { CI_FRICTION_LEDGER_STEPS, ciFrictionRoundsFromLedger, ciFrictionShadowJournalName, gitCiFrictionOwnerSearch, journaledAddedByPr, priceCiFrictionCauses, readCiFrictionLedgerRecords, readGateFireRateReport, withoutBirthRounds, type CiFrictionGit } from "./ci-friction-gardener.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
-import { GARDEN_LEDGER_BUCKET_MS, gardenLedgerBucket, type GardenerDeps } from "./gardener.js";
+import { GARDEN_LEDGER_BUCKET_MS, gardenLedgerBucket, gardenPassDue, type GardenerDeps } from "./gardener.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { runFlakeIncidentGardener } from "./flake-incident-gardener.js";
 import { FLOW_GARDENER_FAILED_STEP, FLOW_WOULD_FILE_STEP, flowCiGateReader, flowCiReader, flowOpenQueueReader, flowPassDue, runFlowGardener, type AdmissionFlowInput } from "./flow-gardener.js";
@@ -35,6 +35,7 @@ import { FLEET_STANDARD_FAILED_STEP, fleetStandardDue, runFleetStandardPass, typ
 import { HOST_RESOURCE_MIN_INTERVAL_MS } from "./host-resource-gardener.js";
 import { OVERSEER_MIN_INTERVAL_MS } from "./gardener-overseer.js";
 import { readOriginMainSha } from "./inbox.js";
+import { plainLanguageGardenSpec, PROSE_LOAD_SCRIPT, runPlainLanguageGarden } from "./plain-language-gardener.js";
 import {
   ISSUE_REVALIDATION_FAILED_STEP, ISSUE_REVALIDATION_MIN_INTERVAL_MS, runIssueRevalidationGarden, type IssueRevalidationPolicy, type IssueRevalidationPorts,
 } from "./issue-revalidation-garden.js";
@@ -99,6 +100,7 @@ export const REGISTERED_GARDEN_NAMES = [
   "papercuts",
   // A Claude release the watch cleared is tried, adopted, rolled back and pruned from committed evidence.
   "model-adoption",
+  "docs",
 ] as const;
 
 export type RegisteredGardenName = (typeof REGISTERED_GARDEN_NAMES)[number];
@@ -263,14 +265,21 @@ export function gardenCpuBudget(load: HostLoad, runningShare: number): number {
   return Math.max(1, cores - TEST_RUN_HEADROOM_CORES - Math.max(0, busy - runningShare));
 }
 
+/** The minute over which the host's load is averaged. A pass's CPU share is averaged over at least as long, so the two compare,
+ *  and a line that waits for room reads the load again this often. */
+const GARDEN_LOAD_WINDOW_MS = 60_000;
+
 /**
  * W1-T15725: share the host across all garden starters by MEASURED CPU, not a count of passes. #2026-12-02 05:38-06:36Z:
  * export (47 s of CPU in 2,580 s) and gate (148 s in 2,338 s) held both slots of the fixed width of two while test
  * waited 46 min for a 7.7 s pass. Each pass is charged its garden's CPU share from its last pass (CPU over the time from
- * its process start to its settle), and passes start in queue order while the running shares fit
- * {@link gardenCpuBudget}. The first pass that does not fit waits for running passes to settle, and no later pass
- * starts ahead of it, so none starves; with nothing running, the first pass always starts. A busy garden keeps its own
- * pending pass. With a `stateDir`, the shares outlive the daemon ({@link GARDEN_CPU_SHARES_FILE}).
+ * its process start to its settle, or over {@link GARDEN_LOAD_WINDOW_MS} when it was shorter), and passes start in queue order while the running shares fit
+ * {@link gardenCpuBudget}. The first pass that does not fit waits until a running pass settles or the host has more room,
+ * and no later pass starts ahead of it, so none starves; with nothing running, the first pass always starts. A busy garden
+ * keeps its own pending pass, so its timer never asks again: the line looks by itself. With a `stateDir`, the shares outlive the
+ * daemon ({@link GARDEN_CPU_SHARES_FILE}). 2026-12-31: passes that used about 0.1 of a core stood up to 46 minutes behind four or
+ * five others like them. A pass that finds nothing to do spends two seconds starting, so it was charged most of a core, and so
+ * was that garden's next pass however long it ran.
  */
 export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: {
   load?: () => HostLoad; nowMs?: () => number; stateDir?: string; log?: (step: string, extra?: Record<string, unknown>) => void;
@@ -318,13 +327,15 @@ export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: {
         running.delete(slot);
         const elapsedMs = startedMs === undefined ? 0 : nowMs() - startedMs;
         if (cpuMs !== undefined && elapsedMs > 0) {
-          shares.set(next.name, cpuMs / elapsedMs);
+          shares.set(next.name, cpuMs / Math.max(elapsedMs, GARDEN_LOAD_WINDOW_MS));
           if (sharesPath !== undefined) save(sharesPath);
         }
         admit();
       });
   };
+  let recheck: ReturnType<typeof setTimeout> | undefined;
   const admit = (): void => {
+    clearTimeout(recheck);
     if (pending.length === 0) return;
     const room = gardenCpuBudget(load(), runningShare());
     while (pending.length > 0) {
@@ -335,7 +346,11 @@ export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: {
         continue;
       }
       const share = shares.get(next.name) ?? UNMEASURED_GARDEN_CPU_SHARE;
-      if (running.size > 0 && runningShare() + share > room) return;
+      if (running.size > 0 && runningShare() + share > room) {
+        recheck = setTimeout(admit, GARDEN_LOAD_WINDOW_MS);
+        recheck.unref?.();
+        return;
+      }
       pending.shift();
       start(next, share);
     }
@@ -389,7 +404,7 @@ export function gardenSchedule(name: RegisteredGardenName): GardenSchedule {
   if (name === "flow-remedy") return { intervalFor: sameInterval, minIntervalMs: HOST_RESOURCE_MIN_INTERVAL_MS, hourly: false };
   if (name === "overseer") return { intervalFor: (i) => Math.max(i, OVERSEER_MIN_INTERVAL_MS), minIntervalMs: 0, hourly: false };
   if (name === "scout") return { intervalFor: (i) => Math.max(i, SCOUT_MIN_INTERVAL_MS), minIntervalMs: 0, hourly: false };
-  if (name === "flow" || name === "fix-lane" || name === "papercuts") return { intervalFor: (i) => Math.max(i, FLOW_DUE_PROBE_INTERVAL_MS), minIntervalMs: 0, hourly: false };
+  if (name === "flow" || name === "fix-lane" || name === "papercuts" || name === "docs") return { intervalFor: (i) => Math.max(i, FLOW_DUE_PROBE_INTERVAL_MS), minIntervalMs: 0, hourly: false };
   if (name === "issue-revalidation") {
     return { intervalFor: (i) => Math.max(i, ISSUE_REVALIDATION_MIN_INTERVAL_MS), minIntervalMs: ISSUE_REVALIDATION_MIN_INTERVAL_MS, hourly: false };
   }
@@ -1285,6 +1300,8 @@ export function flowGardenPass(
   const minutes = io.shadow ? undefined : io.minutes;
   const standard = io.shadow || io.standard === undefined ? undefined
     : { ...io.standard, stateDir: d.stateDir, clock: d.clock, log: d.log, readJson: io.readJson ?? ((args: string[]) => ghJsonAsync(args)) };
+  // W1-T12044: the self pass also hosts the daily plain-language garden, on the flow checkout, whose every land is a new task file.
+  const plain = io.shadow || !existsSync(join(d.repoRoot, PROSE_LOAD_SCRIPT)) ? undefined : plainLanguageGardenSpec(d, { mintTaskId });
   const pass = async (): Promise<void> => {
     const deps: GardenerDeps = shadowRepository === undefined ? d
       : { ...d, log: (step, extra = {}) => d.log(step, { ...extra, repository: shadowRepository }) };
@@ -1300,6 +1317,13 @@ export function flowGardenPass(
     } catch (e) {
       deps.log(FLOW_GARDENER_FAILED_STEP, { error: String((e as Error)?.message ?? e) });
     }
+    if (plain !== undefined) {
+      try {
+        await runPlainLanguageGarden(plain, d);
+      } catch (e) {
+        d.log(`${plain.name}.gardener_failed`, { error: String((e as Error)?.message ?? e) });
+      }
+    }
     if (standard !== undefined && fleetStandardDue(standard, d.clock)) {
       try {
         await runFleetStandardPass(standard);
@@ -1314,7 +1338,7 @@ export function flowGardenPass(
       d.log(ACTIONS_MINUTES_FAILED_STEP, { stage: "pass", error: String((e as Error)?.message ?? e) });
     }
   };
-  return Object.assign(pass, { due: () => flowPassDue(d.stateDir, d.clock, shadowRepository) ||
+  return Object.assign(pass, { due: () => flowPassDue(d.stateDir, d.clock, shadowRepository) || (plain !== undefined && gardenPassDue(plain, d)) ||
     (minutes !== undefined && actionsMinutesDue(d.stateDir, d.clock)) || (standard !== undefined && fleetStandardDue(standard, d.clock)) });
 }
 

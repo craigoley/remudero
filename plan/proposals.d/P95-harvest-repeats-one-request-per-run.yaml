@@ -27,6 +27,14 @@
 # W1-T19902's live Now and Agent counters (#25478), each from a run or fix round of one task.
 # R163: one pass asks twice for the Azure cost export W1-T19937 lacks, and offers W1-T19177's (#25504) one criterion ruling as two
 # separate actions.
+# R164: one pass asks three times for the hosted-gate suite W1-T19888 (#25581) could not run, and three times to correct one doctrine sentence
+# (W1-T12508, #25601). A review finding's id changes with its wording, so W1-T11155's (#25595) one missing negative control is offered
+# under three ids and W1-T11751's (#25579) one path mismatch under two.
+# R165: one pass asks three times to retitle W1-T6013's PR (#25663), twice for W1-T9766's retainer paths (#25653), and twice to correct one
+# passage of deploy/mac/JANITOR.md (W1-T13760, #25654), once as a review finding and once as a task.
+# R166: one pass asks five times to correct W1-T13385's scope (#25735), once per test file, and six times about one table row in W1-T13399 (#25730). The
+# default remedy in src/lib/arm-auto-merge.ts (W1-T11165, #25721) is offered under two finding ids, and W1-T13765's reader list (#25732) once as
+# a task and once as a finding.
 id: P95
 title: 'The follow-up harvest emits one request per run, because it never compares candidates within a pass'
 status: open

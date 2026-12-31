@@ -41,6 +41,10 @@ function declare(cold: LedgerColdValue, reason: string, sites: Record<string, st
 export const LEDGER_COLD_READERS_FILE = "src/lib/ledger-cold-readers.ts";
 
 export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
+  { file: "scripts/box-cost-report.ts", site: "boxCostReport", cold: "refuses",
+    reason: "onColdExcluded marks the read incomplete, so the report throws instead of printing partial window aggregates" },
+  { file: "src/lib/docs-gardener.ts", site: "docsGardenPass", cold: "refuses",
+    reason: "reads the current UTC day, and records an unreadable day instead of scanning when that read is incomplete" },
   { file: "src/lib/now-view.ts", site: "rotationRecords", cold: "full-history",
     reason: "reads recurrence rows since the earliest active snooze from local archives without checking coldExcluded" },
   { file: "src/lib/operator-interventions.ts", site: "readInterventionShareRows", cold: "refuses",
@@ -55,6 +59,8 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "onColdExcluded marks the read unread, and it throws" },
   { file: "src/lib/worker-provider.ts", site: "applyClaudeRefusalHold", cold: "refuses",
     reason: "an unread archive makes refusal history incomplete, so Claude capacity is unreadable" },
+  { file: "src/lib/worker-provider.ts", site: "readPipelineValueRows", cold: "full-history",
+    reason: "reads the last week's routing result rows with no cold check; a moved archive only leaves the shadow choice unweighted" },
   { file: "src/lib/fix-routing-learner.ts", site: "onAcceptedRecord", cold: "full-history",
     reason: "the dispatch history and evidence reads: every archive, however old the dispatch, with no cold check" },
   { file: "src/lib/host-alarm-rows.ts", site: "readBackupRows", cold: "refuses",
@@ -71,6 +77,8 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "the projector forgets an archive that leaves the listing, so a move would drop its rows" },
   { file: "src/lib/plan-gardener.ts", site: "record", cold: "refuses",
     reason: "onColdExcluded holds the census, so the day is not recorded" },
+  { file: "src/lib/plain-language-gardener.ts", site: "readSessions", cold: "full-history",
+    reason: "counts 30 days of worker.assignment rows with no cold check, so a moved archive lowers the count" },
   { file: "src/lib/progress-watchdog-drain-memo.ts", site: "nowMs", cold: "full-history",
     reason: "progress watchdog: reads every archive for drain rows, with no cold check" },
   { file: "src/lib/review.ts", site: "priorPostedReviewRow", cold: "full-history",
@@ -87,6 +95,8 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "reads through auditLedgerUnion and keeps no history when it is not ok; its slice path is declared in sweep.ts" },
   { file: "src/run-task.ts", site: "unreadStateRefusal", cold: "refuses",
     reason: "a cold index that is unreadable or reaches the last day is no evidence of a gone daemon, so the release goes ahead" },
+  { file: "src/lib/sweep.ts", site: "admitRejudgeProofAmendment", cold: "refuses",
+    reason: "refuseIncomplete keeps a cold-excluded proposal history from authorizing auto-resolution" },
   ...declare("never-reaches", LIVE_ONLY, {
     "src/cli/commands/review.ts": "fetchLifecycle withdrawArmIfVerdictRefusesAsync reviewClaimLost keptVerdictPosted claimedReviewSpan " +
       "untasked unjudgedPassHold",
@@ -182,6 +192,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/panel-graph.ts": "readRetainedHumanReleases inboxReplyAuditState newestActivityRows",
     "src/lib/papercuts.ts": "readPapercutInventory",
     "src/lib/plan-task-move.ts": "observeStalledMoves",
+    "src/lib/expected-symptom.ts": "readSymptomRows",
     "src/lib/pr-open.ts": "previousRefusedOpen",
     "src/lib/pr-owner-ledger.ts": "readClaimKeys",
     "src/lib/pr-state.ts": "readLedger",

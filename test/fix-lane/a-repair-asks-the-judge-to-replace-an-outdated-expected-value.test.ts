@@ -64,7 +64,7 @@ function put(root: string, path: string, text: string) {
 }
 
 /** A pull request whose change broke `older`, and a repair that rewrites the old expected value. */
-function fixture(t: TestContext, over: { verdict?: RiskJudgeVerdict | Error; probe?: "passes" | "fails"; red?: string[]; now?: number; taskId?: string } = {}) {
+function fixture(t: TestContext, over: { verdict?: RiskJudgeVerdict | Error; probe?: "passes" | "fails" | "unrunnable"; red?: string[]; now?: number; taskId?: string } = {}) {
   const { dir: root } = ownedFixtureDir(t, "pin-request");
   const repoDir = join(root, "repos", "remudero");
   const { clone: repo } = originWithClone(repoDir, { scope: t, seed: {
@@ -296,6 +296,50 @@ test("pin request criterion 6: the round is told which failing tests are older o
   const unread = fixture(t);
   await unread.round();
   assert.doesNotMatch(unread.prompts[0]!, /Older tests that pass on main/, "a test main was not seen to pass is not named");
+});
+
+test("W1-T20321 a request goes to the judge when the trial on main ran out of time and main's own CI passed that test", async (t) => {
+  // Main's head is still being judged, so the row reads undetermined; its newest finished run was green.
+  const green = (f: ReturnType<typeof fixture>) => ({ step: "main.health.observed", state: "undetermined", sha: "f".repeat(40),
+    ci_state: "green", ci_sha: f.repo.git("rev-parse", "origin/main") });
+  const f = fixture(t, { probe: "unrunnable" });
+  f.rows.push(green(f));
+  assert.equal((await f.round()).reason, "awaiting scope amendment merge", JSON.stringify(f.rows, null, 1));
+  assert.deepEqual([f.asked.length, f.inputs.length], [1, 1]);
+  assert.deepEqual(f.rulings().map((row) => [row.outcome, row.main_ci_sha, row.passed_in_main_ci]), [["approved", green(f).ci_sha, [older]]]);
+
+  // The first turn hears of the outdated test too, from a trial that already ran out of time on this head.
+  const told = fixture(t);
+  const timedOut = { step: "sweep.base_reproduction", pr_number: 42, head_sha: told.head, main_sha: "a".repeat(40),
+    files: [{ file: older, outcome: "unrunnable", duration_ms: 180_000, cached: false, reason: "LoopBoundedChildTimeout: stopped" }] };
+  told.rows.push(green(told), timedOut);
+  await told.round();
+  assert.match(told.prompts[0]!, new RegExp(`Older tests that pass on main and fail on this pull request: ${older}\\.`));
+});
+
+test("W1-T20321 nothing is asked when main's own CI cannot vouch for the test", async (t) => {
+  const unknown = "main's result for a test is unknown";
+  const cases: [string, "fails" | "unrunnable", (f: ReturnType<typeof fixture>, main: string) => Row[], string][] = [
+    ["no health row", "unrunnable", () => [], unknown],
+    ["main's CI is red", "unrunnable", (_f, main) => [{ step: "main.health.observed", ci_state: "red", ci_sha: main }], unknown],
+    ["a newer row is not green", "unrunnable", (_f, main) => [{ step: "main.health.observed", ci_state: "green", ci_sha: main },
+      { step: "main.health.observed", ci_state: null, ci_sha: null }], unknown],
+    ["the green commit cannot be read", "unrunnable", () => [{ step: "main.health.observed", ci_state: "green", ci_sha: "e".repeat(40) }], unknown],
+    ["the green commit holds another version of the test", "unrunnable", (f) => {
+      const older_ = f.repo.git("commit-tree", `${f.repo.git("mktree")}`, "-m", "no such test");
+      return [{ step: "main.health.observed", ci_state: "green", ci_sha: older_ }];
+    }, unknown],
+    ["an earlier trial for this head saw it fail", "unrunnable", (f, main) => [{ step: "main.health.observed", ci_state: "green", ci_sha: main },
+      { step: "sweep.base_reproduction", pr_number: 42, head_sha: f.head, main_sha: main, verdict: "partial",
+        files: [{ file: older, outcome: "fails", duration_ms: 1, cached: false }] }], unknown],
+    ["the trial saw it fail", "fails", (_f, main) => [{ step: "main.health.observed", ci_state: "green", ci_sha: main }], "a test does not pass on main"],
+  ];
+  for (const [name, probe, rows, reason] of cases) {
+    const f = fixture(t, { probe });
+    f.rows.push(...rows(f, f.repo.git("rev-parse", "origin/main")));
+    await f.round();
+    assert.deepEqual([f.asked.length, f.inputs.length, f.pushed.length, f.rulings().map((row) => row.reason)], [0, 0, 0, [reason]], name);
+  }
 });
 
 test("pin request criterion 7: the amendment adds the entries below files and keeps every other byte", () => {

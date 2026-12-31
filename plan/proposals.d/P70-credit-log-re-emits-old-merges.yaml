@@ -29,6 +29,14 @@
 # new, all 44 Merged-since-marker rows among them. No writer change (DR-18(i)); the falsifier does not match.
 # R163: the 20:03Z marker precedes every ledger-credit batch R162 had already read (the last at 00:55:09Z), so 43 of 63 union ships
 # repeat R162's entry; 19 are new and W1-T11028 is credited for the first time. No writer change (DR-18(i)).
+# R164: a second cause, read in src/lib/retro.ts: `buildGather` caps the run tables at the 40 oldest runs after the marker
+# (RETRO_MAX_RUNS_PER_PASS) and moves the marker only to the 40th run's start, while `mergedSince` and `shippedSince` read every run.
+# Every ship from a deferred run is therefore printed now and again next cycle. 64 of 106 union ships are in that position, and 29
+# repeat R162 or R163. An idempotency key would stop the repeat; bounding the ship lists by the same cap would too.
+# R165: R164's prediction held. The 64 ships it expected again are all here, with nine from runs before the marker: 73 of 84 repeat R164's
+# entry and 11 are new. 50 ships come from runs past the new 40-run cap and will be printed to R166.
+# R166: R165's prediction held. The 50 ships it expected again are all here, with ten whose run ids predate the marker: 60 of 112 repeat an earlier
+# entry and 52 are new. 77 ships come from runs past the new 40-run cap and will be printed to R167.
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'
 status: open

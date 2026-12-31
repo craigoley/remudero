@@ -1,8 +1,6 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
-import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fixRungTaskFor } from "#src/lib/sweep.js";
@@ -12,20 +10,25 @@ import type { Mount } from "#src/lib/mounts.js";
 import type { Plan } from "#src/lib/plan.js";
 import type { ReviewVerdict } from "#src/lib/review.js";
 import type { WorkerResult } from "#src/lib/worker.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 const remedy = "scripts/comment-load-baseline.json";
 
 async function fixRound(t: TestContext, options: {
   changedPaths: string[]; edits: string[]; branch?: string; unreadableAt?: number; failingGate?: boolean;
 }) {
+  const repo = gitRepo({ scope: t, kind: "w1-t4074" });
+  const root = repo.dir;
+  const head = repo.git("rev-parse", "HEAD");
+  repo.git("commit", "--allow-empty", "-qm", "fix(src): repair the check");
+  const fixed = repo.git("rev-parse", "HEAD");
   t.mock.method(childProcess, "execFileSync", (_command: string, args: string[]) => {
-    if (args.includes("rev-parse")) return "head-a";
+    if (args.includes("rev-parse")) return head;
+    if (args.includes("--show-scope")) return "";
     throw new Error("fixture: subprocess read unavailable");
   });
   syncBuiltinESMExports();
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });
-  const root = mkdtempSync(join(tmpdir(), "rmd-w1-t4074-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
   const plan: Plan = { tasks: [], byId: new Map() };
   const { task, synthetic } = fixRungTaskFor(plan, { prNumber: 4074 }, undefined, options.branch, options.changedPaths);
   assert.equal(synthetic, true);
@@ -41,7 +44,7 @@ async function fixRound(t: TestContext, options: {
     state: "failure", criteria: [{ claim: "repair the check", proof: "unit test: repair the check",
       met: false, reason: "still failing", proof_exec: "not_executable" }],
     testTheater: false, summary: "still failing", floorDegraded: false, capped: false,
-    keywordOnly: false, planOnly: false, headSha: "head-a", reviewerOutcome: "failure",
+    keywordOnly: false, planOnly: false, headSha: head, reviewerOutcome: "failure",
   };
   const worker: WorkerResult = {
     sessionId: "writer-session", costUsd: 1, numTurns: 1,
@@ -73,13 +76,13 @@ async function fixRound(t: TestContext, options: {
       issues: { create: () => { throw new Error("must not file an issue"); }, listOpen: () => [], comment: () => {} },
       ledgerPath: join(root, "ledger.ndjson"), log: (step, extra) => rows.push({ step, ...(extra ?? {}) }),
       say: () => {}, account: (result) => { calls.account++; return result; },
-      readHeadShaForProvenance: () => "head-a", commitsAhead: () => 0,
+      readHeadShaForProvenance: () => head, commitsAhead: () => 0,
       worktreeHasUncommittedChanges: () => false,
       scopeAmendmentGit: async (_worktree, args) => {
         evidenceCalls.push([...args]);
         if (args.join(" ") === "ls-tree -r --name-only origin/main") return options.changedPaths.join("\n");
-        if (args.join(" ") === "rev-list head-a..head-b") return "head-b";
-        if (args.join(" ") === "show -s --format=%B head-b") return "fix(src): repair the check";
+        if (args.join(" ") === `rev-list ${head}..${fixed}`) return fixed;
+        if (args.join(" ") === `show -s --format=%B ${fixed}`) return "fix(src): repair the check";
         throw new Error(`fixture: unexpected evidence read ${args.join(" ")}`);
       },
       harnessCommitForShellLessWorker: (input) => {
@@ -88,7 +91,7 @@ async function fixRound(t: TestContext, options: {
           runGit: (args) => {
             gitCalls.push(args);
             if (args[0] === "status") return options.edits.map((path) => ` M ${path}\0`).join("");
-            if (args[0] === "rev-parse") return "head-b";
+            if (args[0] === "rev-parse") return fixed;
             return "";
           },
         });
@@ -100,7 +103,7 @@ async function fixRound(t: TestContext, options: {
       },
     },
   });
-  return { task, outcome, calls, rows, declaredPaths, undeclared, gitCalls, evidenceCalls };
+  return { task, outcome, calls, rows, declaredPaths, undeclared, gitCalls, evidenceCalls, head, fixed };
 }
 
 test("W1-T4074: a PR-N fix commits a change to a file the PR already touches", async (t) => {
@@ -132,8 +135,8 @@ test("W1-T4074: a retro PR fix declares the retro lane files", async (t) => {
       assert.equal(result.calls.push, 1);
       assert.deepEqual([...new Map(result.evidenceCalls.map(args => [args.join(" "), args])).values()], [
         ["ls-tree", "-r", "--name-only", "origin/main"],
-        ["rev-list", "head-a..head-b"],
-        ["show", "-s", "--format=%B", "head-b"],
+        ["rev-list", `${result.head}..${result.fixed}`],
+        ["show", "-s", "--format=%B", result.fixed],
       ]);
     });
   }

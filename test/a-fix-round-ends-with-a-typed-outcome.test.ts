@@ -90,7 +90,7 @@ test("W1-T5532: an undeclared test file edit is committed by a fix round", async
 
 test("W1-T5532: an implement round still refuses an undeclared test edit", async () => {
   const f = fixture("REPORT\nFIX_OUTCOME: FIXED\nCOMMIT_MESSAGE: fix(tests): repair assertion", ["plan/tasks.yaml"]);
-  writeFileSync(join(f.repo.dir, "test/existing.test.ts"), "changed\n");
+  writeFileSync(join(f.repo.dir, "test/existing.test.ts"), "changed assertion\n");
   const impl = commitWorkerEdits(f.repo.dir, ["src/fix.ts"], "fix(tests): repair assertion");
   assert.equal(impl.committed, false);
   assert.equal(impl.reason, "every change the worker made is outside its declared files");

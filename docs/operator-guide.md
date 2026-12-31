@@ -2431,8 +2431,8 @@ and an Azure Cost Management actual-cost export file, and compares per deploymen
 export rows for the deployment's account and meter). The account is the first host label of the
 deployment's cash endpoint; the meter is matched by the model's meter-name stem
 (`INVOICE_METER_STEMS` in `src/lib/cash-invoice-reconcile.ts`, else the deployment id). The noise band
-is the largest divergence among the same day's Azure OpenAI deployments that carried traffic and have
-export rows. It is measured each day, never a constant. Each open-weight deployment gets one
+is the largest divergence among the same day's Azure OpenAI deployments that carried traffic, have
+export rows and have no unclassified meter. It is measured each day, never a constant. Each open-weight deployment gets one
 `cash.invoice.reconciled` row:
 
 - `reconciled`: every meter is inside the band.
@@ -2440,7 +2440,15 @@ export rows. It is measured each day, never a constant. Each open-weight deploym
   and the band.
 - `unreconcilable`: unclassified meter, no traffic that day, no control deployment that day, no
   export rows for it, or incomplete receipts. A reconciliation never sends a request to make
-  traffic.
+  traffic. A receipt is also incomplete when it adds up several requests, passes the model's
+  long-context line only in total, and does not say which requests did: Azure picks that rate per
+  request. Receipts written since W1-T20106 say so in `tokens.longContext`.
+
+**What counts as metered.** A receipt exists only for a run that ended with a result, but Azure bills every request.
+So the allowance file (`openweight-allowance.json`, or the fleet's shared one) keeps each day's paid requests per
+deployment for 14 days, in `cashDaily`. When that total is whole, the day is metered from it, `receipts` in the row
+counts requests, and `heldRequests` counts those whose cost was never reported. When a paid request in it has no token
+count, for example one recorded by an instance on older code, that deployment is metered from its receipts.
 
 **One-time setup: a daily actual-cost export.** Run this once from a session signed in to the
 subscription that holds the cash accounts (it needs the `costmanagement` CLI extension and a storage
@@ -2461,14 +2469,27 @@ the columns `Date`, `ResourceId`, `MeterName` and `CostInUsd` (or `CostInBilling
 `BillingCurrency` of USD); a file without them is refused by name.
 
 **Where the file lands.** Copy the newest CSV to `<state>/cost-exports/` on the daemon host (the
-daemon's state directory; subdirectories are read too). Moving the file there is a manual step: this
-task does not automate the export's delivery to the host. The measurement cadence then reconciles the
-newest `.csv` there (by modification time) for the newest day in it before today, once per day and
-file, and writes `cash.invoice.reconcile_failed` with the reason when it cannot. To run it by hand:
+daemon's state directory; subdirectories are read too). The measurement cadence then reconciles the
+newest `.csv` there (by modification time), once per day and file, and writes
+`cash.invoice.reconcile_failed` with the reason when it cannot. It takes the newest day before today,
+but never the file's own newest day: Azure writes the file in the middle of that day, so its bill is
+not whole yet. To run it by hand for any day:
 
 ```bash
 rmd cash-reconcile --day 2026-11-16 --export <state>/cost-exports/<file>.csv
 ```
+
+**Copying the file without a person.** On the fleet host, as the service account, run this once. Give the host's
+managed identity the role Storage Blob Data Reader on the `cost-exports` container first.
+
+```bash
+deploy/install-cost-export-copy.sh --install --account <storage-account>
+```
+
+It adds one cron line. Four times a day the job signs in as the machine, finds the newest export and copies it to
+`<state>/cost-exports/`. A file that is already there is not fetched again. The account name stays in
+`~/.config/remudero/cost-export-account` on the host, and the job's log is `~/.local/state/remudero/cost-export-copy.log`.
+`deploy/install-cost-export-copy.sh --check` says whether the job is installed and current.
 
 ### The cash shadow of the ci judge and the fix-progress judge (W1-T13364)
 

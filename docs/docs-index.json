@@ -1010,6 +1010,12 @@
       "grepHint": "ISO-stamped JSON fixtures and their test consumers"
     },
     {
+      "path": "docs/forensics/landing-review-aborted-cause.md",
+      "title": "Landing-review abort causes",
+      "summary": "The supplied seven-day window contains zero aborted landing-review failure rows. No abort site can be assigned to a landing-review failure in this window.",
+      "grepHint": "Landing-review abort causes"
+    },
+    {
       "path": "docs/forensics/landing-review-failures.md",
       "title": "Name the terminal cause of each feedback.landing_review.failed row (read-only diagnosis)",
       "summary": "The available census accounts for 163 failed landing-review attempts. It identifies the immediate error for 14 and preserves only a return code for 149.",

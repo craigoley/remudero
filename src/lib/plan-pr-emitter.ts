@@ -19,7 +19,7 @@ import { childEntryArgv } from "./child-entry-argv.js";
 import { withoutOneMovedFromLine, type AcceptanceCriterion } from "./plan.js";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
 import { createRequire } from "node:module";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import {
   accessSync, closeSync, constants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync,
 } from "node:fs";
@@ -31,7 +31,7 @@ import { readFileIfExists } from "./fs-race-safe.js";
 import { resolvePlanDestination } from "./plan-destination.js";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
-import { acceptanceBlockDiagnostics, acceptanceHeaderLine, movedFromCommit, parseAcceptanceBlock, parseWhitelistedProof, wrappedGrepPattern } from "./review.js";
+import { acceptanceBlockDiagnostics, acceptanceHeaderLine, movedFromCommit, parseAcceptanceBlock, parseWhitelistedProof, proofSandboxStatus, wrappedGrepPattern } from "./review.js";
 import { breMetacharsIn } from "./bre-metachars.js";
 import { emDashSeparatedProof, refuseNonDiscriminatingCriteria } from "./body-repair.js";
 import {
@@ -48,6 +48,9 @@ import { RmdError } from "./errors.js";
 import { isTaskShardName } from "./task-shard-name.js";
 import { budgetedSpawn, inTreeCheckBudgetMs, killBudgetLeftovers, waitForProcessGroupExit } from "./in-tree-budget.js";
 import { isDialectGrepProof } from "./proof-base-stale.js";
+import {
+  ledgerPlanLint, PLAN_LINT_VERDICT_STEP, PLAN_LINT_WAKE, trustedPlanLintOverCandidate, type PlanLintEvidence, type TrustedPlanLint,
+} from "./git-push.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { lowPriorityCommand, testRunArgv } from "./test-slot.js";
 
@@ -743,12 +746,14 @@ export interface PlanPrPreflightFinding {
   firstLine: string;
   lines?: string[];
   task_ids?: string[];
+  heldLint?: PlanLintEvidence; // W1-T11763: no route could lint this candidate, so it stays unpublished
   couldNotRun?: true; // W1-T17810: in `timedOut` for a check that never gave a verdict, not for one its budget ended
 }
 export interface PlanPrPreflightResult {
   ok: boolean;
   failures: PlanPrPreflightFinding[];
   unreadable: PlanPrPreflightFinding[];
+  lintVerdict?: PlanLintEvidence; // W1-T11763: the trees a trusted lint's pass or finding answers for
   timedOut?: PlanPrPreflightFinding[]; // no verdict (killed at inTreeCheckBudgetMs, or couldNotRun): the push waits for a later pass
 }
 /** One check's reading: 0 green, 1 red, anything else (null included) could not run. */
@@ -756,6 +761,7 @@ export interface PlanPrPreflightReading {
   status: number | null;
   output: string;
   timedOutMs?: number; // killed at this budget: `status` is no verdict at all
+  lint?: PlanLintEvidence; // W1-T11763: set by the trusted route
   couldNotRun?: string; // W1-T17810: why a check that must answer did not: the push waits, as for a timeout
 }
 export type ProofCheckStatus = number | null | { timedOutMs: number } | { commentOnly: true }; // check-proof's exit, the budget it was killed at, or its comment-only exit 5
@@ -780,8 +786,8 @@ function inTreeEnv(): NodeJS.ProcessEnv {
   delete env.NODE_TEST_CONTEXT; // a nested `node --test` under a test runner otherwise reports to the parent, not to stdout
   return env;
 }
-function inTreeCommand(cwd: string, relPath: string, argv: string[], judged?: JudgedRun) {
-  const env = inTreeEnv();
+function inTreeCommand(cwd: string, relPath: string, argv: string[], judged?: JudgedRun, onlyEnv?: NodeJS.ProcessEnv) {
+  const env = onlyEnv ?? inTreeEnv();
   if (relPath !== SHARD_CENSUS_TEST) return { file: process.execPath, args: argv, env };
   delete env.RMD_SELF_SYNC_DONE;
   const setup = "./test/setup/tmp-hygiene.ts";
@@ -897,9 +903,9 @@ async function runShardCensusAsync(cwd: string, budgetMs: number): Promise<PlanP
 }
 
 /** Run a script the tree itself carries; a tree without it is a check that cannot run. Killed at `budgetMs`. */
-function runInTree(cwd: string, relPath: string, argv: string[], budgetMs: number, judged?: JudgedRun): PlanPrPreflightReading {
+function runInTree(cwd: string, relPath: string, argv: string[], budgetMs: number, judged?: JudgedRun, onlyEnv?: NodeJS.ProcessEnv): PlanPrPreflightReading {
   if (!existsSync(resolve(cwd, relPath))) return absentFromTree(relPath);
-  const { file, args, env } = inTreeCommand(cwd, relPath, argv, judged);
+  const { file, args, env } = inTreeCommand(cwd, relPath, argv, judged, onlyEnv);
   const r = spawnSync(file, args, { cwd, encoding: "utf8", maxBuffer: 1 << 26, env, ...budgetedSpawn(budgetMs) });
   const output = `${r.stdout ?? ""}\n${r.stderr ?? ""}`;
   if ((r.error as NodeJS.ErrnoException | undefined)?.code !== "ETIMEDOUT") return { status: r.status, output };
@@ -925,9 +931,9 @@ async function runChildAsync(file: string, args: string[], cwd: string, env?: No
     return { status: null, output, timedOutMs: budgetMs };
   }
 }
-async function runInTreeAsync(cwd: string, relPath: string, argv: string[], budgetMs: number, judged?: JudgedRun): Promise<PlanPrPreflightReading> {
+async function runInTreeAsync(cwd: string, relPath: string, argv: string[], budgetMs: number, judged?: JudgedRun, onlyEnv?: NodeJS.ProcessEnv): Promise<PlanPrPreflightReading> {
   if (!existsSync(resolve(cwd, relPath))) return absentFromTree(relPath);
-  const { file, args, env } = inTreeCommand(cwd, relPath, argv, judged);
+  const { file, args, env } = inTreeCommand(cwd, relPath, argv, judged, onlyEnv);
   return runChildAsync(file, args, cwd, env, budgetMs);
 }
 
@@ -1029,6 +1035,36 @@ function fleetLintReading(cwd: string, reading: PlanPrPreflightReading): PlanPrP
 }
 const fleetLintHeld = (cause: string): PlanPrPreflightReading =>
   ({ status: null, output: cause, couldNotRun: `the fleet's own plan lint could not run on this tree (${cause.slice(0, 300)})` });
+/**
+ * W1-T11763: where the proof sandbox cannot start, the tree's own lint script is not run. The harness's lint reads the
+ * tree as data, or the check is held and the push waits. Undefined leaves the check to the tree's own script only when
+ * the sandbox starts here.
+ */
+function trustedLintReading(cwd: string, lint: TrustedPlanLint): PlanPrPreflightReading | undefined {
+  if (lint.kind === "sandbox") return undefined;
+  if (lint.kind === "not_needed") return { status: 0, output: "" };
+  if (lint.kind === "no_lint") return absentFromTree(LINT_PLAN_SCRIPT); // the answer a host with the sandbox gives
+  if (lint.kind === "timed_out") return { status: null, output: "", timedOutMs: lint.timedOutMs };
+  const { evidence } = lint;
+  if (lint.kind === "held") return { status: null, output: "", lint: evidence, couldNotRun: `held unpublished: ${evidence.reason}` };
+  return { status: lint.kind === "pass" ? 0 : 1, output: lint.lines.join("\n").replaceAll(cwd, "."), lint: evidence };
+}
+/** {@link trustedPlanLintOverCandidate} for the sync preflight: one child of this harness asks it, so the caller gains no
+ *  blocking git call. A child that gives no answer is a hold, as every other missing lint verdict is. */
+const TRUSTED_LINT_SCRIPT = `const [url, tree, gateRoot] = process.argv.slice(1);
+const p = await import(url);
+console.log("\\n" + JSON.stringify(await p.trustedPlanLintOverCandidate({ tree, gateRoot }, p.runPlanLintChild)));`;
+function trustedLintInChild(cwd: string, budgetMs: number): TrustedPlanLint {
+  if (proofSandboxStatus().mode === "bwrap") return { kind: "sandbox" };
+  const entry = "src/lib/git-push.ts";
+  const child = runInTree(HARNESS_ROOT, entry, ["--import", "tsx", "--input-type=module", "-e", TRUSTED_LINT_SCRIPT, "--",
+    pathToFileURL(join(HARNESS_ROOT, entry)).href, cwd, HARNESS_ROOT], budgetMs);
+  if (child.timedOutMs !== undefined) return { kind: "timed_out", timedOutMs: child.timedOutMs };
+  const answer = child.output.split("\n").find((line) => line.startsWith('{"kind":'));
+  if (child.status === 0 && answer !== undefined) return JSON.parse(answer) as TrustedPlanLint;
+  const reason = `the trusted lint's own process gave no answer (exit ${child.status}): ${outputLines(child.output).at(-1) ?? "it printed nothing"}`;
+  return { kind: "held", lines: [], evidence: { route: "held", outcome: "held", base_sha: null, candidate_sha: null, candidate_tree: null, gate_root_sha: null, reason, wake: PLAN_LINT_WAKE } };
+}
 /** The four checks that shell out inside `cwd` (`checkProof` answers check-proof's exit), sync and awaited, budgeted. */
 const defaultPreflightChecks = {
   lintPlan: (cwd: string, budgetMs: number, codeRoot?: string, fleetLint?: true): PlanPrPreflightReading => {
@@ -1040,7 +1076,10 @@ const defaultPreflightChecks = {
         return fleetLintHeld(reason);
       }
     }
-    if (codeRoot === undefined) return runInTree(cwd, LINT_PLAN_SCRIPT, LINT_PLAN_ARGV, budgetMs);
+    if (codeRoot === undefined) {
+      const lint = trustedLintInChild(cwd, budgetMs);
+      return trustedLintReading(cwd, lint) ?? runInTree(cwd, LINT_PLAN_SCRIPT, LINT_PLAN_ARGV, budgetMs);
+    }
     const launch = codeRootLint(cwd, codeRoot); return runInTree(cwd, launch.entry, launch.args, budgetMs);
   },
   taskIdExistence: (cwd: string, headRef: string | undefined, budgetMs: number, codeRoot?: string, publicCommit?: string): PlanPrPreflightReading => {
@@ -1075,7 +1114,10 @@ const defaultPreflightChecksAsync = {
         return fleetLintHeld(reason);
       }
     }
-    if (codeRoot === undefined) return runInTreeAsync(cwd, LINT_PLAN_SCRIPT, LINT_PLAN_ARGV, budgetMs);
+    if (codeRoot === undefined) {
+      const lint = await trustedPlanLintOverCandidate({ tree: cwd, gateRoot: HARNESS_ROOT }, (argv, o) => runInTreeAsync(o.cwd, RUN_TASK_ENTRY, argv, budgetMs, undefined, o.env));
+      return trustedLintReading(cwd, lint) ?? runInTreeAsync(cwd, LINT_PLAN_SCRIPT, LINT_PLAN_ARGV, budgetMs);
+    }
     const launch = codeRootLint(cwd, codeRoot); return runInTreeAsync(cwd, launch.entry, launch.args, budgetMs);
   },
   taskIdExistence: async (cwd: string, headRef: string | undefined, budgetMs: number, codeRoot?: string, publicCommit?: string): Promise<PlanPrPreflightReading> => {
@@ -1276,6 +1318,7 @@ function preflightTally() {
   const failures: PlanPrPreflightFinding[] = [];
   const unreadable: PlanPrPreflightFinding[] = [];
   const timedOut: PlanPrPreflightFinding[] = [];
+  let lintVerdict: PlanLintEvidence | undefined;
   return {
     record(check: PlanPrPreflightCheck, reading: PlanPrPreflightReading): void {
       if (reading.timedOutMs !== undefined) {
@@ -1283,14 +1326,15 @@ function preflightTally() {
         return;
       }
       if (reading.couldNotRun !== undefined) {
-        timedOut.push({ check, firstLine: reading.couldNotRun, couldNotRun: true });
+        timedOut.push({ check, firstLine: reading.couldNotRun, couldNotRun: true, ...(reading.lint === undefined ? {} : { heldLint: reading.lint }) });
         return;
       }
+      lintVerdict = reading.lint ?? lintVerdict;
       if (reading.status === 0) return;
       if (reading.status === 1) failures.push(redFinding(check, reading.output, reading.status));
       else unreadable.push({ check, firstLine: firstLineOf(reading.output, reading.status) });
     },
-    result: (): PlanPrPreflightResult => ({ ok: failures.length === 0, failures, unreadable, ...(timedOut.length > 0 ? { timedOut } : {}) }),
+    result: (): PlanPrPreflightResult => ({ ok: failures.length === 0, failures, unreadable, ...(lintVerdict === undefined ? {} : { lintVerdict }), ...(timedOut.length > 0 ? { timedOut } : {}) }),
   };
 }
 const errorText = (e: unknown): string => String((e as Error)?.message ?? e);
@@ -1673,6 +1717,11 @@ export function planPrPreflightAllows(
   result: PlanPrPreflightResult,
   ctx: { lane: string; branch: string; log?: (step: string, extra?: Record<string, unknown>) => void },
 ): boolean {
+  // W1-T11763: a lint verdict's row is its evidence, so a lane without a log writes it to the ledger itself.
+  const lintLog = ctx.log ?? ledgerPlanLint;
+  const at = { owner: ctx.lane, lane: ctx.lane, branch: ctx.branch };
+  if (result.lintVerdict !== undefined) lintLog(PLAN_LINT_VERDICT_STEP, { ...at, ...result.lintVerdict });
+  for (const f of result.timedOut ?? []) if (f.heldLint !== undefined) lintLog("plan_pr.lint_held", { ...at, ...f.heldLint });
   if (result.unreadable.length > 0) ctx.log?.("plan_pr.preflight_unreadable", { lane: ctx.lane, branch: ctx.branch, unreadable: result.unreadable });
   if (!result.ok) {
     const taskIds = [...new Set(result.failures.flatMap((f) => f.task_ids ?? []))];
@@ -1680,7 +1729,7 @@ export function planPrPreflightAllows(
     return false;
   }
   if (result.timedOut === undefined) return true;
-  const [held, late] = [result.timedOut.filter((f) => f.couldNotRun), result.timedOut.filter((f) => !f.couldNotRun)];
+  const [held, late] = [result.timedOut.filter((f) => f.couldNotRun && f.heldLint === undefined), result.timedOut.filter((f) => !f.couldNotRun)];
   if (held.length > 0) ctx.log?.("plan_pr.preflight_unreadable", { lane: ctx.lane, branch: ctx.branch, unreadable: held });
   if (late.length > 0) ctx.log?.("plan_pr.preflight_timed_out", { lane: ctx.lane, branch: ctx.branch, timed_out: late });
   return false;

@@ -234,10 +234,8 @@ import {
 import { createReadyPrCompareReader } from "./lib/light-pass-compare.js";
 import { readPlaneWorkerInput } from "./lib/read-plane.worker.js";
 import { chmodSync, renameSync } from "node:fs";
-// The doctorCommand-only reads (DOCTOR_USAGE_EXIT, buildDoctorReport, readGitLocks, readMemInfo,
-// readPauseAgeMs, refuseUnsupportedArgs, classifyReadFailure, readDiskTotalBytes,
-// classifyWorktreeBase, MemInfo, WorktreeBaseRow, readNvmrcVersion) moved with doctorCommand to src/lib/report-commands.ts
-// (W1-T2888), importing them from lib/doctor.js; symbols below have other callers and stay imported here.
+// W1-T2888: doctorCommand's exclusive lib/doctor.js imports moved to src/lib/report-commands.ts;
+// shared symbols remain here for other callers.
 import { loadProposalRecords, retroProposalParityRefusal } from "./lib/plan-proposals.js";
 import { retryPollRead } from "./lib/poll-read-retry.js";
 import { claimRetroAttempt, recordRecycleYield, recycleYieldDetail, recyclePauseDetail, recycleYieldSignal, stampRetroAttempt, undoRetroAttempt, type RetroAttemptClaim, runAfterRetro, type AfterRetroWork } from "./lib/recycle-yield.js";
@@ -253,7 +251,7 @@ import { boundChildByLoopTime, LoopBoundedChildTimeout, type LoopBound } from ".
 import { bootSpawnHelper, createRoutedSpawnWindow, execFileRouted, stopBootedSpawnHelper } from "./lib/spawn-helper.js";
 import { isDeepStrictEqual, promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
-import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync } from "node:fs/promises";
+import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync, unlink as unlinkAsync } from "node:fs/promises";
 import { BASE_PROBE_FAILED_ONCE, BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile } from "./lib/base-reproduction.js";
 import { type ImportClosureRead } from "./lib/base-reproduction.js";
 import { createTurnLine } from "./lib/turn-line.js";
@@ -417,9 +415,10 @@ import { sameHost } from "./lib/host-identity.js";
 import { gitBlobSha, isDuplicateKeyError, repairDuplicateKeyShard } from "./lib/plan-shard-repair.js";
 import { gardenPrState, knowledgeGardenSpec, runGardenPass as runKnowledgeGardenPass, type GardenWorkspace } from "./lib/knowledge-gardener.js";
 import { foldNarrativeStore, type NarrativeFoldKind } from "./lib/narrative-fold.js";
-import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, gardenPrRepository, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
+import { GardenMintBudget, gardenMintDurationsPath, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, gardenPrRepository, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
 import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
 import { sampleChildCpu } from "./lib/run-child-cpu.js";
+import { docsGardenPass } from "./lib/docs-gardener.js";
 import { childGardenPassSpawn, ciFrictionShadowPass, cpuShareGardenPassSpawn, flowGardenPass, issueRevalidationGardenPass, GARDEN_DUE_FAILED_STEP, gardenOwnPaceHolds, gardenPacingDueAsync, gardenRowIsFinding, lowYieldGardenPass, OWN_PACE_GARDENS, recordGardenPacing, GARDEN_HOURLY_FLAG, isRegisteredGardenName, REGISTERED_GARDEN_NAMES, selectorShadowGardenPass, selectorShadowMainFailures, type GardenPassSpawn, type RegisteredGardenName } from "./lib/garden-registry.js";
 import { AFTER_CHECK_MERGE_LOG_ARGS, afterCheckPass } from "./lib/after-check.js";
 import { flakeJudgeEvidencePort } from "./lib/flake-incident-gardener.js";
@@ -436,7 +435,7 @@ import { productionQueueJudgeGarden, queueJudgeRouteWindow, type QueueJudgeSourc
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
 import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
-import { SCOUT_WINDOW_MS, scoutAfterCheck, scoutGardenSpec, withoutScoutWaits } from "./lib/scout-gardener.js";
+import { rowMatchesCause, SCOUT_WINDOW_MS, scoutAfterCheck, scoutGardenSpec, scoutStep, withoutScoutWaits } from "./lib/scout-gardener.js";
 import { readScoutLedgerRows } from "./lib/scout-ledger-rows.js";
 import { isRepeatCause, liveRepeatPorts, repeatReading, REPEATS_READ_STEP } from "./lib/scout-repeats.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
@@ -909,7 +908,7 @@ import { discoverSourceTextReaders, readerJoins, type SourceTextReader } from ".
 // worker's final commit. See {@link commitWorkerEditsWithCensusFix} below for the call site.
 import { runCensusFix, type CensusFixResult } from "./lib/census-fix.js";
 import { judgeWriteOnlyBaselineEdit, RATCHET_SOURCE_RE, readSrcAt, recordOnlyStepsToCheck, WRITE_ONLY_LEDGER_BASELINE, type StepPresence } from "./lib/baseline-self-serve.js";
-import { ratchetEmittedSteps } from "./lib/merged-ratchet-worker.js";
+import { ratchetEmittedSteps, scanLedgerStepsInWorker } from "./lib/merged-ratchet-worker.js";
 import {
   COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage, judgeOwnSuites,
   SCOPED_COVERAGE_SUITE_CEILING, scopedCoverageBoundMs, type CoverageJudgement, type SuiteRerun,
@@ -1382,6 +1381,7 @@ import { invariantFindingLedgerLine } from "./lib/incident-invariants.js";
 import { recordRoutingPolicyEstimates } from "./lib/routing-policy-estimate.js";
 import { cashInvoiceAccounts, costExportDigest, newestCostExportAsync, readCashInvoiceReceipts, readCashInvoiceReceiptsAsync, reconcileCashInvoice, recordCashInvoiceFailure,
   recordCashInvoiceVerdicts, type CashInvoiceReconciliation, type CostExportSource } from "./lib/cash-invoice-reconcile.js";
+import { readCashDayTotals } from "./lib/worker-provider.js";
 import { askDecisionModel, decisionsCommand } from "./lib/decision-model.js";
 import { judgeReplayCommand, parseJudgeReplayLane, replayJudgeCorpus } from "./lib/judge-replay-batch.js";
 import { growPrivateRiskReplayAtMeasurement } from "./lib/judge-calibration.js";
@@ -2617,8 +2617,6 @@ export function readyDraftViaGh(
 /** One test file, its tree's setup included, runs at a time across every probe of this process. A probe asks for a turn per file,
  *  so a long request goes to the end of the line after each file and a short one waits for one file, never for a whole list. */
 const baseProbeTurn = createTurnLine();
-/** The probe trees in use: two requests on one main may be under way together, each in its own tree. */
-const baseProbeTrees = new Set<string>();
 const baseReproductionHostCache = createSizedMemo<string, BaseProbeFile>();
 
 export function buildBaseReproductionProbe(
@@ -2664,12 +2662,11 @@ export function buildBaseReproductionProbe(
       const answers = (): BaseProbeFile[] => files.map((file) => results.get(file) ?? { file, outcome: "unrunnable", duration_ms: 0,
         cached: false, reason: boundedBaseProbeReason(`not run: ${failedOnMerge()} already fails on this trial merge`) });
       if (missing.length === 0 || failedOnMerge() !== undefined) return answers();
-      const plainTree = join(worktreesDir(config),
+      const worktreeRoot = worktreesDir(config);
+      const plainTree = join(worktreeRoot,
         `base-repro-${mainSha.slice(0, 12)}${deps.merge ? `-merge-${pr.headSha.slice(0, 12)}` : ""}`);
-      let ownTree = plainTree;
-      for (let next = 2; baseProbeTrees.has(ownTree); next += 1) ownTree = `${plainTree}-${next}`;
-      baseProbeTrees.add(ownTree);
-      let worktreePath = ownTree;
+      let worktreePath = plainTree;
+      let reservation: string | undefined;
       const clock = deps.clock ?? systemClock;
       const started = clock.now();
       let setupError: string | undefined;
@@ -2689,7 +2686,20 @@ export function buildBaseReproductionProbe(
         const read = deps.readFile ?? readFileAsync;
         // Made in the turn of the first file this request runs, so a request that another one answers in full makes no tree.
         const makeTree = async (): Promise<void> => {
-          await mkdirAsync(worktreesDir(config), { recursive: true });
+          await mkdirAsync(worktreeRoot, { recursive: true });
+          // The daemon and fix children share this root. A sibling file reserves the path through cleanup
+          // and stays outside the reaper's directory and widowed-lock scans.
+          for (let next = 2; reservation === undefined; next += 1) {
+            const candidate = `${worktreePath}.lease`;
+            try {
+              const lease = await openAsync(candidate, "wx");
+              reservation = candidate;
+              await lease.close();
+            } catch (error) {
+              if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+              worktreePath = `${plainTree}-${next}`;
+            }
+          }
           if (existsSync(worktreePath)) {
             await remove(worktreePath, { recursive: true, force: true });
             await git(["-C", repoDir, "worktree", "prune", "--expire", "now"], limitMs);
@@ -2775,12 +2785,15 @@ export function buildBaseReproductionProbe(
         setupError = failed.setup_error;
         for (const file of failed) if (!results.has(file.file)) results.set(file.file, file);
       } finally {
-        try {
-          if (created) await git(["-C", repoDir, "worktree", "remove", "--force", worktreePath], timeoutMs!);
-          await remove(worktreePath, { recursive: true, force: true });
+        if (reservation !== undefined) {
+          try {
+            if (created) await git(["-C", repoDir, "worktree", "remove", "--force", worktreePath], timeoutMs!);
+            await remove(worktreePath, { recursive: true, force: true });
+            // A failed cleanup keeps the slot reserved so a later probe skips the leftover tree.
+            await unlinkAsync(reservation);
+          }
+          catch (error) { log("sweep.base_reproduction.cleanup_failed", { main_sha: mainSha, path: worktreePath, reason: boundedBaseProbeReason(error) }); }
         }
-        catch (error) { log("sweep.base_reproduction.cleanup_failed", { main_sha: mainSha, path: worktreePath, reason: boundedBaseProbeReason(error) }); }
-        baseProbeTrees.delete(ownTree);
       }
       return Object.assign(answers(), setupError === undefined ? {} : { setup_error: setupError });
     };
@@ -6058,10 +6071,9 @@ export function rewriteAcceptanceBlockFromPlan(
   return { kind: "rewritten", repairedBody, removedProofs, planProofs: [...planProofs] };
 }
 
-/** W1-T5544 — THE DETERMINISTIC CURE FOR `acceptance-author-gate: REFUSED (trailer-body-proof-divergence)`. The plan is authoritative (review resolves a
- * trailered PR's criteria from the plan at head), so the body's own block is made equal to it, verbatim claim and proof. Only the plan's PROOFED criteria
- * are rendered — a `satisfied_by` row carries no proof text, so rendering one would invent a proof the gate would then compare. `undefined`: no trailer, no
- * proofed plan criterion to render, no block to diverge, or a block already equal. */
+/** Repair trailer/body proof divergence using the task criteria. Drop a partial copy so the
+ * trailer supplies the criteria. Where the body names different proofs, render the plan's proofed
+ * criteria. Return undefined when there is no trailer, no proofed plan criterion, no block, or no divergence. */
 export function trailerBodyDivergenceRepair(
   body: string,
   planCriteria: readonly AcceptanceCriterion[],
@@ -6070,9 +6082,18 @@ export function trailerBodyDivergenceRepair(
   if (taskId === undefined) return undefined;
   const proofed = planCriteria.filter((c) => !c.satisfied_by && (c.proof ?? "").trim() !== "" && (c.claim ?? "").trim() !== "");
   const rewrite = rewriteAcceptanceBlockFromPlan(body, taskId, proofed);
-  return rewrite.kind === "rewritten"
-    ? { defect: "trailer-body-proof-divergence", repairedBody: rewrite.repairedBody }
-    : undefined;
+  if (rewrite.kind !== "rewritten") return undefined;
+  if (rewrite.removedProofs.length === 0) {
+    // A partial copy can delegate to the plan by dropping the redundant block.
+    const region = acceptanceBlockRegion(body)!;
+    const lines = body.split("\n");
+    lines.splice(region.headerLine, region.endLine - region.headerLine);
+    const repairedBody = lines.join("\n");
+    if (acceptanceBlockRegion(repairedBody) === undefined && extractTaskTrailerId(repairedBody) === taskId) {
+      return { defect: "trailer-body-proof-divergence", repairedBody };
+    }
+  }
+  return { defect: "trailer-body-proof-divergence", repairedBody: rewrite.repairedBody };
 }
 
 /** W1-T10336: the gate refusals the body alone decides. Under any other class the body does not show why the gate is red. */
@@ -7305,16 +7326,9 @@ export function declaredGeneratorScriptFor(
   return fixCommandHelpers(fixCommandHost()).declaredGeneratorScriptFor(scripts, checkOrGeneratorName);
 }
 
-/** W1-T2733 — KEEP A DECLARED GENERATOR REMEDY THAT THE TAIL SLICE WOULD HAVE THROWN AWAY. OBSERVED ON PR #3716 (head 2ff348e5). `ci-shard (3/4)` printed
- * `Run 'npm run docs-index' and commit the result.` beside its one failing assertion, then ran on through 3,253 more tests and a retry. `fetchCiFailures`
- * fetches the WHOLE `gh run view --log-failed` output and keeps only its final 60 lines, so the remedy sat thousands of lines before that slice. {@link
- * allCiFailuresAreGeneratorFixable} therefore saw a tail with no remedy, the W1-T2551 pre-strike generator rung could not fire, and the sweep spent BOTH
- * worker strikes plus escalation #3722 on a command it could have run deterministically in seconds. THE RECOGNIZER IS NOT WIDENED. This reuses {@link
- * remedyGeneratorNamedInLog}'s existing grammar verbatim, and {@link declaredGeneratorScriptFor}'s package.json pairing remains the execution authority —
- * retaining a line makes it VISIBLE, never runnable. A crafted log can therefore add at most {@link MAX_RETAINED_REMEDY_LINES} deduplicated lines naming
- * scripts that must still exist in package.json before anything runs. BYTE-IDENTICAL WHEN THERE IS NOTHING TO RETAIN, which is the vast majority of CI
- * failures (a real test failure, a lint error, a type error). The header and the retained block appear only when a remedy was found OUTSIDE the tail and is
- * not already named inside it. */
+/** W1-T2733 (#3716, #3722): retain generator remedies buried before the 60-line CI log tail so W1-T2551 can run before worker strikes.
+ * Use {@link remedyGeneratorNamedInLog} unchanged and retain at most {@link MAX_RETAINED_REMEDY_LINES} unique lines absent from the tail.
+ * {@link declaredGeneratorScriptFor} still authorizes execution through package.json. Without extra remedies the output is byte-identical. */
 export function retainGeneratorRemedyLines(fullLog: string, tailLines: number): string {
   const lines = (fullLog ?? "").split("\n");
   const tail = lines.slice(-tailLines);
@@ -7814,17 +7828,10 @@ export function fixRebaseMergeFactsFromRest(
   }
 }
 
-/** W1-T1044: best-effort RECLAIM of a worker {@link spawnFixWorkerBounded} abandoned — scoped by THIS run's own `REMUDERO_RUN_ID` env marker
- * (worker-containment.ts's W1-T117 attribution), reusing the SAME `defaultListCandidates`/`defaultReadMarkers`/`killProcessGroup` primitives the per-poll
- * `sweepOrphans` closure (daemonCommand, below) already composes — never `sweepOrphanWorkers` itself, whose `isRunActive` gate deliberately LEAVES ALONE
- * any process still holding its own `state/inflight/*.lock` (this run's lock IS still held — it has not failed or finished, only been abandoned by the
- * bound), which is exactly the process this function exists to reach. Best-effort: a `ps`/kill hiccup here costs nothing more than the process staying
- * alive for a LATER orphan sweep to find once its run truly ends — it never throws back into the rung that already ledgered the abandonment
- * (`fix.spawn_abandoned`). W1-T2261: a no-match run and a kill are now LEDGERED DISTINCTLY (`fix.spawn_reclaimed` per killed candidate vs.
- * `fix.spawn_reclaim_no_match` once, when nothing matched) — before this, both were silent (the whole loop swallowed by the `try`/`catch` below), so the
- * abandon line an operator saw was identical whether the worker actually died or quietly kept running. This closes half of that: the OTHER half was
- * `fixArgs` (this file) never setting the markers this function matches on in the first place, so `readMarkers` always read `undefined` and the loop
- * matched nothing on every real abandonment — see `fixArgs`'s own W1-T2261 note. */
+/** W1-T1044: reclaim a worker abandoned by {@link spawnFixWorkerBounded} using this run’s REMUDERO_RUN_ID (W1-T117).
+ * Reuse the orphan sweep’s process primitives directly because sweepOrphanWorkers skips runs whose inflight lock is still held.
+ * A failed process read or kill leaves reclamation to a later orphan sweep and never interrupts the fix rung.
+ * W1-T2261: fixArgs supplies the markers, and fix.spawn_reclaimed and fix.spawn_reclaim_no_match distinguish a kill from no match. */
 export function reclaimAbandonedWorker(
   info: Parameters<RunTaskCommandHost["reclaimAbandonedWorker"]>[0],
   // APPENDED LAST, the house convention, so no positional caller shifts: both call sites
@@ -8902,16 +8909,10 @@ export function prNumberFromRef(ref: string): number | undefined {
  * on a genuine no-such-branch — the two must stay distinguishable" — and the same family as {@link GitHub.readFailed}, `projectPlan`'s indeterminate and
  * {@link GitHub.listOpenHeadBranches}. */
 
-/** Verify a worker's ALREADY_SATISFIED claim against the board gateway. THE DISCRIMINATOR IS NOT RECOMPUTED. `classifyGhFailure` already ran inside the
- * gateway and its answer is published as {@link GitHub.readFailureReason} — this reads that, exactly as `derivePrPrecedence` does, rather than re-deriving
- * a second opinion about why a read failed. NUMBER EQUALITY IS NOT RELAXED, deliberately: `ghGateway`'s trailer search is `--limit 1` over a FUZZY body
- * index and returns the NEWEST match, and more than one merged PR really can carry the same task's trailer. MEASURED over all 1,169 merged PR bodies
- * (anchored `^Remudero-Task: <id>$`): 495 distinct ids carry one and SIXTEEN are carried by several — W1-T254 by six, where #720 is the implementation and
- * the newest is a `chore(plan): close ... as already-satisfied` PR. So the gateway's first answer can name a PR that did not build the task, and that
- * equality check is the only thing catching it: a mismatch stays a REFUSAL, now merely one that says which kind it is. Preferring the implementing PR among
- * several is W1-T441, filed separately. A NOTE ON `readFailed()`'s SCOPE: on `ghGateway` the flag is STICKY for the gateway's lifetime; on
- * `buildBatchedGithub` — the gateway `runTask` actually passes — it is `lastFetchFailed`, the most recent fetch. Where it over-reports, it can only turn a
- * refusal into an "unverifiable", never a credit: both fall to the same `no_pr` verdict, so the cost is a forensic label, never a wrong dispatch decision. */
+/** Verify ALREADY_SATISFIED using the gateway’s existing {@link GitHub.readFailureReason} classification.
+ * Keep PR-number equality: the fuzzy search can return a newer PR with the same trailer, as with W1-T254 and #720.
+ * W1-T441 tracks preferring the implementing PR. The ghGateway failure flag is sticky, while buildBatchedGithub tracks its last fetch.
+ * An overstated read failure can label a refusal unverifiable. Both labels still yield no_pr and grant no credit. */
 export function resolveAlreadySatisfied(
   claim: AlreadySatisfiedClaim,
   github: GitHub,
@@ -8926,17 +8927,9 @@ export function resolveAlreadySatisfied(
  * 9, 10, 11, 24, 49, 84 and 99. Three attempts clear 18 of 25 (72%); the seven they cannot are genuine outages lasting minutes to hours, where no bound
  * short of unbounded would help. */
 
-/** Re-READ the verification when the gateway could not answer — never re-run the WORK. WHY THIS EXISTS AT ALL. {@link resolveAlreadySatisfied}'s own doc
- * explains that an unverifiable read and a genuine refusal both fall to the same `no_pr` verdict, so "the cost is a forensic label, never a wrong dispatch
- * decision". THAT IS SOUND FOR CREDITING AND UNSOUND FOR RE-DISPATCHING: `no_pr` is in `NON_HALTING_VERDICTS` (src/lib/drain.ts), so the drain hands the
- * task straight back and a full build is spent re-deriving an answer the GATEWAY could not give. Everything a retry needs is already on the row the caller
- * writes — `claimed_ref` and `claimed_number` sit beside the classified reason — and a transport timeout is not evidence the task is unbuilt. REFUTED IS
- * NEVER RETRIED. The gateway answered and contradicted the worker; nothing about that read is in doubt, so re-dispatch is the correct outcome and this
- * returns on the first attempt. NOTHING PACES, THROTTLES OR SLEEPS BETWEEN ATTEMPTS. W1-T1066 records a polling loop that locked the operator out of his
- * repository for ninety minutes; three consecutive reads with no wait, or nothing. This function is deliberately SYNCHRONOUS for that reason — there is no
- * await to hide a delay in. AND THE GUARD IS NOT WEAKENED. This changes only how many times the question is ASKED. An unverifiable claim is still never
- * credited: after the last attempt the caller falls to `no_pr` exactly as it does today, with the row still saying `unverifiable` rather than `refused`.
- * `resolve` and `attempts` are test seams, appended LAST so no positional caller shifts. */
+/** Retry unverifiable ALREADY_SATISFIED reads synchronously, at most three times. A refuted claim returns immediately.
+ * Transport failure would otherwise yield no_pr and let NON_HALTING_VERDICTS send the same task back through a full build.
+ * Keep retries wait-free (W1-T1066). An unresolved claim still yields no_pr, with the unverifiable reason retained. */
 export function resolveAlreadySatisfiedWithRetry(
   claim: AlreadySatisfiedClaim,
   github: GitHub,
@@ -9263,15 +9256,11 @@ function readRuleSourceFileOrUndefined(path: string): string | undefined {
   }
 }
 
-/** W1-T2508: the ON-DEMAND half of the progressive-disclosure mechanism `learnings.ts` now exposes — given a headline+body rule corpus's raw markdown
- * (CLAUDE.md's own bullets, W1-T2507's migrated residue, or anything in the same `- **HEADLINE** body` shape) and one headline, resolve JUST that rule's
- * body without the whole corpus sitting in context up front. `learnings.ts` owns the pure split/index/degrade logic ({@link parseRuleHeadlines}/{@link
- * buildHeadlineIndex}/ {@link retrieveRuleBodyOrDegrade}); this owns the repo-relative FILE resolution `run-task.ts` already centralises for every other
- * repo-rooted read (`join(repoRoot, ...)`, throughout this file). `readFile` is injectable — default a real `readFileSync` — so a test can simulate an
- * unreadable source (the retrieval path failing) without touching disk. This older single-headline helper remains available to readers; implement workers
- * use `lookupWorkerRule` through their rule tool to accept stable ids and phrases as well. What W1-T2761 DOES wire in is this function's SIBLING primitive,
- * {@link retrieveRuleBodyOrDegrade}: {@link buildRuleHeadlinesPart} (below) reuses it to degrade the WHOLE headline index to a synthetic full-rule line
- * when CLAUDE.md is unreadable, the same never-silence discipline this function already proved safe for one rule at a time. */
+/** W1-T2508: retrieve one rule body from a `- **HEADLINE** body` corpus (including W1-T2507 residue) without loading it all.
+ * `learnings.ts` owns {@link parseRuleHeadlines}, {@link buildHeadlineIndex} and {@link retrieveRuleBodyOrDegrade};
+ * this helper resolves files through an injectable read, defaulting to `readFileSync`.
+ * Workers use `lookupWorkerRule` for stable ids and phrases. W1-T2761: {@link buildRuleHeadlinesPart} reuses
+ * {@link retrieveRuleBodyOrDegrade} to expose an unreadable CLAUDE.md as a full-rule line, never silence. */
 export function retrieveRuleBodyOnDemand(
   headline: string,
   sourcePath: string,
@@ -9294,12 +9283,9 @@ export function retrieveRuleBodyOnDemand(
   return retrieveRuleBodyOrDegrade(rule, (h) => followRuleBodyPointer(h, index.get(h), sourcePath, readFile));
 }
 
-/** W1-T3323: CLAUDE.md's index now answers `index.get(headline)` with `→ doctrine/…`, the ADDRESS of the body rather than the body. This lane follows it. IT
- * DEGRADES WHERE {@link resolveRuleBodyPointer} THROWS, and that difference is deliberate, the same split `learnings.ts` already documents between the
- * reader path and the worker path: a test asserting a doctrine fact must FAIL when it cannot read that fact, but a worker prompt must never go silent — a
- * headline whose body cannot be fetched leaves the worker knowing a rule exists, unable to read it, and proceeding anyway. So an unreadable or mismatched
- * target yields a NAMED unavailability that {@link retrieveRuleBodyOrDegrade} turns into the full rule, and the pointer text itself is what the worker
- * sees: an address it can open with its own tools. */
+/** W1-T3323: follow CLAUDE.md's `→ doctrine/…` body address. Unlike the strict {@link resolveRuleBodyPointer},
+ * worker retrieval degrades unreadable or mismatched targets to named unavailability: a worker must never lose a rule
+ * silently. {@link retrieveRuleBodyOrDegrade} exposes the full rule, including the address the worker can open. */
 export function followRuleBodyPointer(
   headline: string,
   body: string | undefined,
@@ -11023,22 +11009,11 @@ function cleanupMaterializedWorktree(
   }
 }
 
-/** `rmd review`'s OWN `Remudero-Task: <id>` trailer extraction (W1-T70). The worker prompt DICTATES the contract ("Include this exact trailer as the LAST
- * line of the PR body") but the pre-W1-T70 read here was an UNANCHORED `body.match(/Remudero-Task:\s*(\S+)/)` — any body that QUOTES the trailer format
- * mid-prose (increasingly common on plan/ratify PRs, which routinely discuss the trailer contract itself — observed live on #119 and one earlier) was
- * captured ahead of the genuine final line. 4th instance of the first-match parser class: the DECISION_REQUEST near-miss, `parseReport`'s first-URL bug
- * (W1-T62 — `anchoredPrUrl` in lib/worker.ts is the SAME matchAll-and-take-last idiom this mirrors), and `deriveStatus` rung (c) (W1-T69). LINE-ANCHORED
- * (`^...$`, per line) so a mid-prose mention never matches; LAST-LINE-WINS (scanning ALL anchored matches, keeping the final one) because that is the
- * contract's own phrasing. No anchored trailer at all ⇒ `undefined`, unchanged from before — the caller falls through to the PR body's `Acceptance:` block. */
-/** TRUE when the body's ONLY judgeable Acceptance block is the generic PR-open-time fallback ({@link PR_OPEN_TIME_ACCEPTANCE_FALLBACK} / {@link
- * ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK} — both carry the SAME claim/proof pair, so one string comparison covers either origin). WHY THIS EXISTS:
- * `ghPrCreateFillCommand` (the retro's own PR-creation call site) already installs that fallback whenever the commit-derived body carried no Acceptance
- * block — BEFORE `repairRetroAcceptanceBlock` runs. Its proof, `grep: ^export function acceptanceAuthorTimeCheck in src/lib/review.ts`, greps a function
- * that predates every PR that could ever reach this fallback, so `check-proof --base` reads it `executed_stale` on every retro that takes this path —
- * measured live on #5769, which failed the REQUIRED `proof-discrimination` check for exactly this proof. `bodyNeedsAcceptanceRepair` alone does not see
- * this: the fallback parses fine and its proof is non-empty, so it calls the body "healthy" — the retro's diff-anchored repair below never gets a chance to
- * replace it. This predicate closes that gap by recognising the ONE known-stale generic shape and routing it back into repair, without touching
- * `bodyNeedsAcceptanceRepair` itself (which other callers, e.g. `acceptanceGateBodyRepair`, still need to read this same body as healthy). */
+/** W1-T70: read the last line-anchored Remudero-Task trailer. An unanchored search picked up quoted examples before real trailers (#119).
+ * This mirrors anchoredPrUrl (W1-T62) and deriveStatus (W1-T69). Without an anchored trailer, callers fall back to the body’s acceptance block. */
+/** Recognize the generic PR-open-time acceptance fallback from either {@link PR_OPEN_TIME_ACCEPTANCE_FALLBACK} or {@link ACCEPTANCE_GATE_BODY_REPAIR_FALLBACK}.
+ * Its proof names acceptanceAuthorTimeCheck, which already exists at base (#5769), while bodyNeedsAcceptanceRepair sees a valid block.
+ * Retro replaces this one stale proof through its diff-anchored repair. Other callers can still accept the generic fallback. */
 export function bodyCarriesGenericAcceptanceFallback(body: string): boolean {
   const criteria = parseAcceptanceBlock(body);
   if (criteria.length !== 1) return false;
@@ -11156,17 +11131,10 @@ function defaultRetroChangedFiles(url: string): string[] {
   return out.split("\n").map((l) => l.trim()).filter((l) => l.length > 0);
 }
 
-/** W1-T911 — THE RETRO'S CHANGESET-CLAIM REPAIR RUNG, the sibling of {@link repairRetroAcceptanceBlock} and called from the same place for the same reason.
- * WHY A POST-HOC RUNG RATHER THAN A BETTER TEMPLATE. `retroCommand` spawns the Architect, which edits MASTER-PLAN.md, commits, pushes and OPENS THE PR WITH
- * A BODY IT AUTHORED. Only then does `regenerateOrientation` and citation stamping run after the Architect opens the PR. The body is therefore written
- * before the harness-owned follow-up changes are known, and no wording can fix that. Reordering cannot fix it either: ORIENTATION.md is regenerated FROM
- * what the Architect just wrote, so it cannot run first. The only point where the changeset is knowable is after those follow-up commits — which is exactly
- * where this runs. The actual string fold is {@link "./lib/plan-pr-emitter.js".reconcileRetroChangesetClaim} — a PURE reconciler living beside every other
- * plan-PR body primitive, repairing BOTH arms `bodyContradictsDiff` reads (originally W1-T908's count-only rung; W1-T911 added the "no <path>" denial arm
- * and moved the fold here). This rung stays the I/O seam: it reads the PR body and the real changeset, hands both to the pure fold, and writes back only if
- * it changed anything. Deps injected LAST and defaulted by object-spread (never `??`, which V8 instruments as a branch and would leave the untaken real
- * side permanently uncovered) — the same discipline `repairRetroAcceptanceBlock` uses. Best-effort by contract, like its sibling: `retroCommand` must never
- * fail because a repair attempt failed, so every throw is caught and ledgered rather than propagating. */
+/** W1-T911: repair the retro PR’s changeset claim after orientation regeneration and citation stamping.
+ * The Architect opens the PR before those edits are known. Regeneration depends on the Architect’s edits, so it cannot run earlier.
+ * {@link "./lib/plan-pr-emitter.js".reconcileRetroChangesetClaim} fixes counts (W1-T908) and path denials from the observed diff.
+ * Write the body only if it changes. Spread dependency defaults to avoid uncovered nullish branches, and ledger failures without aborting the retro. */
 export function repairRetroChangesetClaim(
   prUrl: string,
   log: (step: string, extra?: Record<string, unknown>) => void,
@@ -11295,17 +11263,9 @@ export function readHeadShaRest(prUrl: string, fetch: GhApiFetcher = ghJson): st
   return sha;
 }
 
-/** W1-T3557: `runFixRung`'s `deps.resolveTaskContractAtHead` production wiring — resolve `taskId`'s acceptance criteria + declared files from the plan AS IT
- * STANDS AT `prUrl`'s CURRENT head, via {@link resolvePlanCriteriaAtHead} (lib/review.ts), the SAME head-bound resolver `reviewCommand` already uses.
- * `repoDir` is the rung's own checkout (`headCheckoutDir`/`worktreePath` — this rung's most recent push landed there, so its objects are local; no second
- * fetch is spent here, mirroring `reviewCommand`'s own reasoning for its best-effort `fetchHead`, done once earlier in that command's own flow rather than
- * repeated per resolve). NO PR-BODY READ. `resolvePlanCriteriaAtHead` extracts its task id from an anchored `Remudero-Task:` trailer, but this rung already
- * KNOWS `taskId` — it was dispatched for this one task — so a synthetic single-line body carrying just that trailer is handed in instead of spending a `gh`
- * call to re-derive an id already known with certainty (the same trailer-recovery shape `reviewCommand` itself falls back to, W1-T2846, applied here as the
- * ONLY input rather than a fallback). Returns `undefined` (never throws past this point) only when `readHeadSha` itself throws — an unresolvable head sha
- * is exactly as unreadable as an unresolvable plan object, and the caller's own stand-down arm treats the two identically. A resolver failure INSIDE
- * `resolvePlanCriteriaAtHead` is not swallowed here at all: it already returns its own `divergence` field rather than throwing (see that function's own
- * doc), which the caller reads directly. */
+/** W1-T3557: resolve the fix rung’s criteria and declared files at the current PR head with {@link resolvePlanCriteriaAtHead}.
+ * The rung’s checkout already has its pushed objects. Supply the known task id as a one-line trailer, as in W1-T2846, to avoid rereading the PR body.
+ * Return undefined if the head read fails. The caller stands down on that or on a plan read divergence reported by the resolver. */
 export function resolveFixRungTaskContractAtHead(
   prUrl: string,
   taskId: string,
@@ -12541,17 +12501,9 @@ export interface FollowupLedgerUnionDeps {
   fsDeps?: LedgerGrepFsDeps;
 }
 
-/** W1-T1013: the follow-up harvest's OWN ndjson corpus — `resolveLedgerUnion`'s archive∪live UNION, never the live ledger file alone. THE DEFECT THIS
- * REPLACES. `retroCommand` used to hand `buildGather` nothing but `readFileSync(ledgerPath)` — the live file, post-rotation. `mineFollowups` deliberately
- * un-scopes from the marker window ("a discovery from three retros ago is still worth surfacing"), but that un-scoping buys nothing when the corpus it
- * reads is the live file: rotation truncates that file per-step long before the marker ever would, so BOTH the declared follow-ups (`report.followups`) and
- * the marks that make re-mining idempotent (`followup.harvested`/`followup.deduped`) were lost together on every rotation. Measured on this host: 1,231
- * declared entries and 549 marks sit in the archives while the live file holds 0 of each (plan/tasks.d/W1-T1013's rationale). DEGRADES LOUDLY, NEVER
- * SILENTLY, WHEN THE UNION ISN'T HEALTHY. `resolveLedgerUnion` itself already refuses to answer from the live file alone when zero archives matched, or
- * when any matched archive could not be read (`!result.ok` ⇒ `matches: []`, by its own module doc) — this caller honors that refusal rather than working
- * around it: on `!ok` it prints a NAMED diagnostic (`### [retro] followups.ledger_union — …`) and returns `""` (an empty corpus for this pass), the same
- * "an error, never a smaller result" discipline `rmd ledger-grep` already applies, instead of quietly falling back to the live-file-only read this whole
- * task exists to kill. */
+/** W1-T1013: harvest follow-ups across the live ledger and archives. Rotation otherwise drops both report.followups
+ * and the followup.harvested/followup.deduped records that keep mining idempotent beyond the current marker.
+ * If resolveLedgerUnion cannot verify the archive corpus, report followups.ledger_union and return an empty corpus for this pass. */
 export function followupLedgerUnionNdjson(stateDir: string, deps: FollowupLedgerUnionDeps = {}): string {
   const now = deps.now ?? Date.now;
   const since = new Date(now() - FOLLOWUP_LEDGER_WINDOW_MS).toISOString();
@@ -12591,22 +12543,11 @@ export interface CheckAcceptanceDeps {
   };
 }
 
-/** `rmd check-acceptance <body-file>` — read a PR body from a file and report what the GATE would actually judge it against, before it reaches one. W1-T2251
- * (THE FIX): resolve criteria the SAME way `reviewCommand` does — a `Remudero-Task:` trailer's task, read from the shard-merging {@link loadPlan} (never a
- * second resolver), falling back to the body's own `## Acceptance` block only when the trailer resolves nothing — rather than reading {@link
- * "./lib/review.js".parseAcceptanceBlock} over the body ALONE, which is what this command did before and is what let it call a block DEFECTIVE that the
- * gate was never going to read (74 of 300 merged PRs, filing rationale). Every trailered implementation PR hits the trailer branch; the fallback exists for
- * the untrailered/unresolvable case, where this command's behaviour and exit code are BYTE-IDENTICAL to before (acceptance criterion 4) — W1- T1097's
- * `criteriaParsed`-vs-`bulletsWritten` zero-criteria handling is untouched either way. THE POPULATION THIS SERVES. `gh pr create` is GraphQL, and GraphQL
- * exhaustion has repeatedly forced PRs to be opened over REST — which bypasses the orchestrator path that emits the house Acceptance block
- * (`plan-pr-emitter.ts`'s `renderAcceptanceBlock`, guaranteed to round-trip). A REST-opened PR therefore carries HAND-AUTHORED markdown, and nothing checks
- * it before it is posted. That emitter is reusable but has no CLI surface; this is the smallest surface that lets a hand-authored body be checked with the
- * reviewer's OWN resolution before it reaches the gate. READ-ONLY: writes no ledger line, no state file, opens nothing. */
-/** The `git diff` argv for "what THIS BRANCH changed relative to where it started" — THREE-DOT, against the merge base, and that was a real defect once
- * rather than a style preference: two-dot `origin/main..HEAD` diffs the two TIPS, so every file merged to main after a worktree was cut reads as something
- * that branch changed (measured on #1533 breaking a running drain's push). ONE SPELLING, DELIBERATELY. test/scope-guard-merge-base.test.ts asserts this
- * literal appears EXACTLY ONCE in this file, so a mutant flipping three-dot to two-dot has a unique substitution target — and, since both call sites now
- * read it from here, that one mutant reaches both. A second hand-written copy is how the next one silently gets the range wrong. */
+/** W1-T2251: check a draft PR body using the reviewer’s criteria resolution. REST creation can bypass the emitter’s round-trippable Acceptance block.
+ * Resolve the Remudero-Task trailer with {@link loadPlan} first. A body-only parse flagged defects in blocks the reviewer would never read.
+ * Without a resolvable trailer, use the body’s acceptance block and retain W1-T1097’s criteriaParsed/bulletsWritten handling. This command is read-only. */
+/** The shared three-dot scope diff compares against the merge base. A tip-to-tip diff pulled main-only changes into the branch’s scope (#1533).
+ * test/scope-guard-merge-base.test.ts pins one spelling so its mutation reaches both callers. */
 const MERGE_BASE_DIFF_ARGS = ["diff", "--name-only", "origin/main...HEAD"] as const;
 
 /** W1-T2669 — the sentence to print when a `Remudero-Task:` trailer names a task with NO path in common with this diff, or `undefined` when there is nothing
@@ -15140,26 +15081,46 @@ export async function prepareGardenTaskIdMinter(
 const gardenMintBudgets = new Map<string, GardenMintBudget>();
 
 /** The shared reservation path, with a learned deadline for CLI pushes and daemon children.
- *  Budgets survive rebuilding a spec; a timeout never releases an id that may already be held. */
+ *  Budgets survive rebuilding a spec, and the process too: their durations are kept in the instance's state directory
+ *  (W1-T20239). A timeout never releases an id that may already be held. */
 
 export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields: Record<string, unknown>) => void,
   executeAsync: (file: string, args: string[], options: { maxBuffer: number; timeout: number; killSignal: "SIGKILL" }) => Promise<{ stdout: string; stderr?: string }> = (file, args, options) => execFileRouted(file, args, { ...options, encoding: "utf8" }),
   opts: { budget?: GardenMintBudget; clock?: Pick<Clock, "now">; pollIntervalMs?: () => number;
     loadPolicy?: () => { values: Pick<Policy["values"], "pollIntervalMs"> }; destinationSnapshot?: TaskIdDestinationSnapshot | null; destinationFailure?: string; destinationStateDir?: () => string | undefined } = {}):
   ((filingBranch?: string) => string) & { async: (filingBranch: string) => Promise<string>; heldSha: (taskId: string) => string | undefined } & GardenTaskIdRelease {
-  let budget = opts.budget ?? gardenMintBudgets.get(root);
-  if (!budget) {
-    const readPolicy = opts.loadPolicy ?? loadDefaultPolicy;
-    budget = new GardenMintBudget(opts.pollIntervalMs ?? (() => readPolicy().values.pollIntervalMs));
-    gardenMintBudgets.set(root, budget);
-  }
-  const mintBudget = budget;
+  const sharedBudget = (): GardenMintBudget => {
+    const stateDir = (opts.destinationStateDir ?? instanceStateDirIfConfigured)();
+    const key = JSON.stringify([root, stateDir]);
+    let budget = gardenMintBudgets.get(key);
+    if (!budget) {
+      const readPolicy = opts.loadPolicy ?? loadDefaultPolicy;
+      budget = new GardenMintBudget(opts.pollIntervalMs ?? (() => readPolicy().values.pollIntervalMs),
+        stateDir === undefined ? undefined : gardenMintDurationsPath(stateDir));
+      gardenMintBudgets.set(key, budget);
+    }
+    return budget;
+  };
+  const mintBudget = opts.budget ?? sharedBudget();
   const clock = opts.clock ?? clockFromMillisFn(() => performance.now());
   const now = () => clock.now();
   // The sha each id's ref was left at, so a refused filing can release exactly its own claim.
   const held = new Map<string, string>();
   const gitAt = (args: string[], timeout: number) => spawnSync("git", args, { cwd: root, encoding: "utf8", timeout, killSignal: "SIGKILL" });
-  const mintSync = (filingBranch?: string) => {
+  // W1-T20239: a reservation that hit its limit needed at least the time it had used, so that counts for the next limit.
+  // A held loop can put its end long after the limit, and that wait was not the reservation's.
+  const countTimeout = (error: unknown): void => {
+    if (error instanceof GardenMintTimedOutError) mintBudget.observe(Math.min(error.elapsedMs, error.boundMs), true);
+  };
+  const mintSync = (filingBranch?: string): string => {
+    try {
+      return reserveSync(filingBranch);
+    } catch (error) {
+      countTimeout(error);
+      throw error;
+    }
+  };
+  const reserveSync = (filingBranch?: string) => {
     if (opts.destinationFailure) throw new Error(opts.destinationFailure);
     const started = now();
     const bound = mintBudget.boundMs();
@@ -15273,8 +15234,10 @@ export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields
         mintBudget.observe(now() - started);
         return result.id;
       } catch (error) {
-        if (error instanceof LoopBoundedChildTimeout || (error as NodeJS.ErrnoException)?.code === "ETIMEDOUT" || (error as { killed?: boolean })?.killed) throw new GardenMintTimedOutError(now() - started, bound);
-        throw error;
+        const childExpired = error instanceof LoopBoundedChildTimeout || (error as NodeJS.ErrnoException)?.code === "ETIMEDOUT" || (error as { killed?: boolean })?.killed;
+        const failure = childExpired ? new GardenMintTimedOutError(now() - started, bound) : error;
+        countTimeout(failure);
+        throw failure;
       }
     },
   });
@@ -17320,17 +17283,10 @@ export interface OpenShardGateway {
   changedFiles?(prUrl: string): string[] | undefined;
 }
 
-/** THE I/O HALF: every plan shard added by a currently OPEN PR, as a slug corpus. NO CORPUS ⇒ NO OPINION, on every failure path, and NEVER a manufactured
- * warn. A gateway missing either optional method, a `listOpenHeadBranches()` that returns `null` because the read FAILED (the W1-T119 split — `null` is a
- * failure, `[]` is a genuine absence), and a PR whose `changedFiles` is `undefined` all degrade to fewer entries, never to a fabricated match. That is
- * already `duplicateTitleViolations`' documented contract and this preserves it: a GitHub outage must never fail a filing, and must never invent one
- * either. */
-/** W1-T2455: every task record ALREADY FILED on `origin/main`, as a slug corpus — what `approveProposal` scores a proposal's DRAFTED shard slugs against
- * before it mints anything. ONE `git ls-tree`. No network, no `git log` body walk, and no second store to drift. It is deliberately NOT the merged-TRAILER
- * scan: a shard stays in `plan/tasks.d/` whether or not its implementation merged, so the tree already carries every FILED id — which is the predicate a
- * mint actually needs ("does a task for this exist") rather than the weaker "did it merge". MEASURED 2026-08-29: 700 shard paths -> 700 corpus entries.
- * BEST-EFFORT BY CONTRACT: an unreadable tree yields an EMPTY corpus, which `approveProposal` treats as "do not check" rather than "refuse" — see {@link
- * RatifyLedgerDeps.duplicateCorpus}. `exec` is injectable so both arms are reachable without a repository. */
+/** Build a slug corpus from shards added by open PRs. Missing gateway methods or changed-file data yield fewer entries.
+ * W1-T119 distinguishes a failed read (null) from a known empty board ([]). Unavailable data cannot justify a duplicate warning or block filing. */
+/** W1-T2455: one git ls-tree on origin/main gives approveProposal every filed shard, including work whose implementation has yet to merge.
+ * An unreadable tree gives an empty corpus and skips duplicate checking (see {@link RatifyLedgerDeps.duplicateCorpus}). */
 export function filedShardSlugCorpus(
   repoRoot: string,
   exec: (args: readonly string[]) => string = (args) => execFileSync("git", [...args], { encoding: "utf8" }),
@@ -17692,18 +17648,10 @@ export function creditedProofVisibility(
   return { creditedCount: creditedIds.size, proof, amendment };
 }
 
-/** `rmd proof-queue-audit` — W1-T1053: the whole-queue caller `proofQueueAudit` (lib/proof-queue-audit.ts) never had. Resolves every OPEN, UNMERGED task's
- * proofs through the reviewer's own parser and resolver, against the real checkout, and prints every offender split by cause (`refused-parse` /
- * `name-filtered-zero-match` / `grep-path-absent`) — the class W1-T229 carried for 13 days before a human caught it by hand. SCOPE derivation mirrors
- * `lintPlanCommand`'s whole-plan split and `test/plan-proof-debt.test.ts`'s `deriveProofDebtPopulation`, never re-derived by hand: `isOpenLintTask` (status
- * not blocked/merged/done) intersected with `classifyFailingMergeEvidence` over `defaultMergeEvidenceLog`'s dump (the `.without` half — no merge evidence
- * on origin/main). FAILS OPEN on a shallow checkout (this repo's `ci` job's default fetch-depth) — the same posture `lintPlanCommand`'s own `--base`
- * resolution and `deriveProofDebtPopulation`'s live-plan test already take: a shallow checkout cannot tell open+unmerged debt apart from the
- * merged-elsewhere population, so it prints nothing rather than counting on an undifferentiated set. IT IS A REPORT, NOT A GATE (lib/proof-queue-audit.ts's
- * module doc) — EXITS 0 ALWAYS on the analysis itself, no matter how many offenders it names. No dispatch path, CI job or arm decision may read this
- * verdict; only a malformed INVOCATION (bad flag, an unreadable --plan) exits non-zero, the same fail-loud-on-bad-input split
- * `lintPlanCommand`/`emissionsCommand` already draw between "usage error" and "report content". MEASURED COST (W1-T497, the identical resolver): ~207ms per
- * name-filtered proof — acceptable for an operator running this by hand, which is the only place it is wired; nothing in the daemon/CI/arm path calls it. */
+/** W1-T1053: rmd proof-queue-audit catches unresolved proofs like W1-T229 using the reviewer’s parser and resolver.
+ * Intersect isOpenLintTask with the no-merge-evidence population, as lintPlanCommand and test/plan-proof-debt.test.ts do.
+ * A shallow checkout cannot separate merged-elsewhere work, so report no findings there. Findings are advisory and only invocation errors exit nonzero.
+ * W1-T497 measures the resolver cost. This is an operator report, outside the daemon, CI and arm paths. */
 /** Injectable seams for {@link planReconcileCommand} — every one has a real default, so the CLI
  *  path stays argument-free while a test drives the whole verb without a repo, a plan or GitHub. */
 export interface PlanReconcileDeps {
@@ -20112,18 +20060,13 @@ function reportRetroTriggerBackoff(
   }
 }
 
-/** W1-T160: evaluate the retro cadence trigger against the REAL marker + ledger + GitHub read — the impure wiring behind `evaluateRetroTrigger` (retro.ts,
- * pure). Returns `undefined` when there is nothing safe to evaluate this tick: a corrupt marker (fail closed exactly like `retroCommand`'s own guard —
- * never replay a torn marker as "no marker") or a degraded GitHub read (never claim a false merges-since-marker of 0 off an unhealthy gateway — this just
- * skips ONE tick's evaluation; the daemon re-tries every tick after, and the days-threshold path still advances off `marker.ts` regardless of GitHub's
- * health). `deps` is a test seam (W1-T160 coverage): a test injects a tmp `config` (pointing at its own root's marker/ledger fixtures) and a fake `github`
- * gateway to drive this real marker/ledger/shipped wiring without a live `gh` round-trip. Production passes neither, so `config` is the live `loadConfig()`
- * and `github` the shared `retroShippedGithubGateway` — the same construction `retroCommand`'s own gather uses. `deps.policy` is the SAME seam for the
- * cadence thresholds (W1-T264, P37 CONSUMER): production passes none, so the cadence reads `plan/policy.yaml`'s `retro` row (the same
- * `loadPolicy(policyPath(repoRoot))` construction `daemonCommand`/`drainCommand` already use) instead of `evaluateRetroTrigger`'s own source-literal
- * default; a test injects a fixture `Policy` to prove a threshold edit changes the firing decision with no source edit. W1-T2288: `mergesSinceMarker` is no
- * longer `shippedSince(runs, ...).shipped.length` alone. `shippedSince` iterates `runs` (reduced from the ledger) — a merge with NO run at all (a
- * plan/triage/feedback filing; every plan filing has none) has no loop iteration there and is structurally unreachable, not merely undercounted. */
+/** W1-T160: wire pure `evaluateRetroTrigger` to the real marker, ledger and GitHub gateway.
+ * A corrupt marker returns `undefined`, as in `retroCommand`; never replay a torn marker as "no marker".
+ * A degraded GitHub read skips this tick rather than claiming zero merges; later ticks retry, and the days threshold
+ * still advances from `marker.ts`. Injectable config/GitHub default to `loadConfig()`/`retroShippedGithubGateway`.
+ * W1-T264 (P37 CONSUMER): injectable policy defaults to `plan/policy.yaml`'s `retro` thresholds, not source literals.
+ * W1-T2288: `shippedSince(runs, ...).shipped.length` misses merges without ledger runs, including plan/triage/feedback
+ * filings: they have no iteration in `shippedSince`, so the trigger must count them outside that loop. */
 export function retroTriggerCheck(
   now: Date = new Date(),
   deps: { config?: Config; github?: ShippedGithub; policy?: Policy } = {},
@@ -20461,24 +20404,12 @@ function retroTriggerDecide(now: Date, ctx: RetroTriggerContext, shipped: Shippe
   );
 }
 
-/** W1-T160: build the daemon's retro cadence hooks — SELF-TARGET ONLY (the retro reads/writes THIS repo's own
- * MASTER-PLAN.md/LEARNINGS.md/plan/tasks.yaml/state, never a drained target's, so daemonCommand wires these only when draining itself). Extracted from
- * daemonCommand's `DaemonDeps` literal so the hook BODIES — the `retroTriggerCheck` delegation and the automated-retro invocation — are unit-testable in
- * isolation with injected `check`/`runRetro`, leaving the literal itself holding only covered property references rather than inline logic whose sole
- * executor is the daemon boot path. `runRetroTrigger`'s return (an exit code) is discarded — retroCommand already ledgers everything the daemon loop needs
- * (retro_triggered, retro_aborted_integrity, pr.opened, retro.marker.advanced). */
+/** W1-T160: build daemon retro hooks only for self-targeting because retro reads and writes the control-plane plan, docs and state.
+ * Injected check and runRetro exercise the hook bodies without daemon boot. Discard the exit code because retroCommand ledgers the outcome. */
 // ── W1-T2694: LAW 5'S SIGNATURE — EACH GATED RUNG'S CONTRACT VERSION ────────────────────────
-// Design (iii): every rung in `policy.ts`'s {@link GATED_RUNGS} exports a contract-version
-// constant here, beside its own entry point, DECLARED rather than inferred from a source hash —
-// an author bumps it only when the rung's OPERATION changes in a way a ratifier would want to
-// re-read (a comment edit or a refactor never moves it). `test/ratification-pin.test.ts` walks
-// `GATED_RUNGS` and fails any rung missing an entry in {@link RUNG_CONTRACT_VERSIONS}, so a new
-// gated rung cannot ship unpinnable. `headroom`'s constant is exported for that same enumeration
-// but is deliberately NOT wired to a live {@link ratificationPinCheck} call (see
-// `headroomPolicyFromCurve`'s neighbourhood): headroom's `enabled` flag ARMS a spend-protective
-// throttle, so "refuse ⇒ behave as disabled" would WIDEN what dispatch may do — backwards for
-// design (v)'s "can only refuse" invariant. Wiring a rung whose refusal direction is inverted is
-// this task's own follow-up, not a call this diff makes for it.
+// W1-T2694: declare a version next to each gated rung and bump it only for an operation change a ratifier should reread.
+// test/ratification-pin.test.ts checks RUNG_CONTRACT_VERSIONS against GATED_RUNGS.
+// Headroom exports a version for enumeration. Keep it outside ratificationPinCheck because refusing its throttle would widen dispatch.
 export const AUTO_TRIAGE_CONTRACT_VERSION = "v3-operator-feedback-class-order";
 export const MEASUREMENT_CADENCE_CONTRACT_VERSION = "v1";
 export const DIGEST_CADENCE_CONTRACT_VERSION = "v1";
@@ -21579,16 +21510,9 @@ export function boardReviewReportPath(root: string): string {
   return join(root, "state", "board-review-latest.json");
 }
 
-/** W1-T2277: the DIGEST's own cadence rung PRODUCER, mirroring {@link buildMeasurementCadenceDaemonHooks} exactly — the CONSUMER (`daemon.ts` reads
- * `deps.checkDigestCadence`/`deps.runDigestCadence` in its poll loop) is dead code without a line at the `daemonCommand` call site actually constructing
- * this and wiring it in (PR #1066's own lesson, restated at `buildMeasurementCadenceDaemonHooks`'s header above). ITS OWN ROW, ITS OWN MARKER:
- * `digestCadenceCheck`/`recordDigestCadenceFire` (lib/digest.ts) read/write `state/last-digest-cadence.json` against `plan/policy.yaml`'s `digestCadence`
- * row — never `measurementCadence`'s marker or bounds — so a short digest interval can never drag `rule-efficacy`/`verdict-calibration`/`autonomy-rate` to
- * it, or vice versa. THE INBOX CHANNEL, NOT IMESSAGE: `notify.ts`'s only shipped adapter (`imessageChannel`) is Darwin-only and this fleet runs on Linux
- * (digest.ts's own module header) — production wires {@link inboxNotifyChannel} by default. `rmd digest` (the manual verb, `digestCommand` above) is
- * UNCHANGED by this task and keeps defaulting to `imessageChannel` — this hook is additive, the daemon-fired cadence this task adds, never a change to the
- * existing verb's own behaviour. SELF-TARGET ONLY (wired at the call site below, same as retro/auto-triage/measurement-cadence): the ledger/state this
- * cadence reads and writes both live under THIS process's own `config.root`, never a drained target's. */
+/** W1-T2277: wire the self-target daemon digest hooks at boot (see #1066 for the cost of an unwired rung).
+ * Read digestCadence policy and state/last-digest-cadence.json under config.root so digest timing cannot fire the measurement rungs.
+ * The daemon uses inboxNotifyChannel on Linux. The manual rmd digest command still defaults to imessageChannel. */
 export function buildDigestCadenceDaemonHooks(deps: {
   check?: () => MeasurementCadenceDecision;
   run?: () => Promise<DigestCadenceRunResult>;
@@ -22235,16 +22159,9 @@ export function netStateAdvisorySectionFor(repoRoot: string): string {
   }
 }
 
-/** W1-T358 (Standing rule 20): `planHealthSweep`/`renderPlanHealth` (lib/retro.ts) re-grade every OPEN task against every standing rule the deterministic
- * linter encodes — the FORWARD-only gap the rule names (a task is graded once, at filing time; nothing re-checks it against a rule added or tightened
- * afterward). Both were fully implemented and covered by unit tests but never CALLED from anywhere real, so the sweep never ran and `renderPlanHealth`'s
- * doc-promised "printed by --dry-run" output never rendered. Wired here, against the SAME `repoRoot`-relative `plan/tasks.yaml`
- * `netStateAdvisorySectionFor` above already reads, with the SAME best-effort/silent-on-failure discipline: a missing or corrupt plan file degrades to no
- * section rather than aborting the retro. `isMerged` (W1-T367): the derived-from-GitHub resolver `retroCommand` builds once (a single batched `projectPlan`
- * pass over this SAME plan file) and passes in, so "already shipped" is decided the same way the dispatch path decides it — never the decorative yaml
- * `status:` field `planHealthSweep`'s own doc measures as 248/359 wrong. Optional and undocumented-away (not silently defaulted to a fetch here): omitting
- * it — a caller with no projection in hand — falls through to `planHealthSweep`'s own pure yaml-based default, the same degrade this function already had
- * before this task, so an isolated caller (this function's direct unit tests below) keeps working unchanged. */
+/** W1-T358 (Standing rule 20): re-lint open tasks so rule changes reach tasks filed under earlier rules.
+ * Read the repo-relative plan and omit this section if it is unreadable. W1-T367 shares a single GitHub-backed
+ * projectPlan projection with dispatch for merged status. An isolated caller can omit it and use planHealthSweep’s YAML default. */
 export function planHealthSweepSectionFor(
   repoRoot: string,
   isMerged?: (task: Task) => boolean,
@@ -22505,16 +22422,9 @@ export async function addLockedRunWorktreeAsync(
   }
 }
 
-/** W1-T2642: THE PLAN-COHERENCE CENSUS'S DISK READ — `retroCommand`'s half of the seam whose other half is {@link "./lib/retro.js".planCoherenceRung}. The
- * rung and `src/lib/plan-coherence.ts` are both PURE (no fs, no network); reading `plan/tasks.yaml` and listing `plan/tasks.d/` is the caller's job,
- * exactly the way `openTaskTitles`/`mastMapping` below already split it. DEGRADES WITH A STATED REASON, NEVER SILENTLY. An unlistable `plan/tasks.d/`
- * returns `{ ok: false, reason }`, which the rung renders as `unexamined` naming that reason — never a `clean` over a scan that did not run (P48). The ONE
- * exception is `ENOENT`, which is read as an empty listing rather than a failure: {@link "./lib/plan.js".loadPlan}'s own `listShardFiles` tolerates a repo
- * with no shard directory yet, and this census must not report a scan failure where the loader reports a healthy plan — the two would then disagree about
- * the same tree. A shard that lists but cannot be READ is a genuine failure and is reported as one: it is neither "absent" nor safely skippable, and
- * skipping it would under-count `shardsExamined` while still rendering `clean`. NOTHING HERE THROWS. `retroCommand` runs unattended and every other
- * dedup/table read around it degrades rather than aborting the cycle (`openTaskTitles`, `mastMapping`, `netStateAdvisorySectionFor`); a census is not worth
- * losing a retro over. */
+/** W1-T2642: read the plan and shards for the pure {@link "./lib/retro.js".planCoherenceRung}.
+ * Like loadPlan, treat a missing shard directory as empty. An unreadable directory or shard is unexamined with a reason (P48),
+ * since skipping it would undercount shardsExamined and falsely report clean. These failures never abort the retro. */
 export function readPlanCoherenceInputs(root: string): {
   monolith: { path: string; text: string };
   shards: PlanCoherenceShardListing;
@@ -23491,18 +23401,13 @@ export function usageCredentialSink(config: Config): (event: ClaudeCredentialSee
  * seam (worker.ts) exactly: production passes nothing and gets the real `query`, a test passes a fake and creates no process. */
 export type UsageQueryFn = UsageProbeQueryFn;
 
-/** READ HEADROOM FROM THE SDK, not by shelling `claude -p "/usage"`. WHY THIS SHAPE AND NOT THE HANDLE `spawnWorker` ALREADY HOLDS. The pinned SDK 0.3.220
- * declares `usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET(): Promise<SDKControlGetUsageResponse>` INSIDE `Query`'s control-request block, whose
- * own header reads "The following methods are control requests, and are only supported when streaming input/output is used". `spawnWorker` passes `prompt:
- * string`, so reading its handle is contract-unsupported even where the CLI tolerates it — two unsupported layers, not one. The contract-supported shape is
- * a DEDICATED session with a STREAMING prompt, which is what this is. Converting `spawnWorker` to streaming input is a separate decision (it restructures
- * the paid spawn path) and is deliberately NOT done here. WHAT IT COSTS: a streaming generator that yields nothing, one control request, then teardown.
- * Measured at ~890 ms, $0, zero turns, no prompt sent. THREE UNREADABLE STATES, THREE DISTINCT REASONS, AND NONE OF THEM IS ZERO-USED. A future SDK may
- * rename or remove the method (it says so in its own name); the call may throw; or the credential may legitimately have no plan limits
- * (`rate_limits_available: false`, true for API-key, Bedrock and Vertex sessions). All three return `undefined` — the caller then falls back to the CLI
- * probe — and each ledgers a DIFFERENT reason under the `"sdk"` stage, because each has a different fix. Reporting any of them as 0% used would dispatch a
- * fleet against an exhausted account. THE RETURN POLARITY IS UNCHANGED AND NOT THIS FUNCTION'S TO CHANGE. Adding a SOURCE is not a polarity change: when
- * every source is unreadable the drain/daemon still continues, still bounded by max + budget, exactly as {@link readUsageSnapshot}'s own doc ratifies. */
+/** Read SDK headroom through a dedicated streaming session. SDK 0.3.220 supports control requests only with
+ * streaming input/output; `spawnWorker` uses `prompt: string`, so reusing its handle is contract-unsupported.
+ * Changing that paid spawn path is a separate decision. This probe yields no prompt, requests usage, then tears down
+ * (measured ~890 ms, $0, zero turns). A removed method, a thrown request and unavailable plan limits
+ * (`rate_limits_available: false` for API-key, Bedrock or Vertex) each return `undefined` and ledger distinct
+ * reasons under the "sdk" stage before CLI fallback. None means zero-used: that would dispatch into exhaustion.
+ * The unreadable-source polarity remains {@link readUsageSnapshot}'s: drain/daemon continues under max + budget. */
 export async function readUsageSnapshotViaSdk(
   runQuery?: UsageQueryFn,
   onUnreadable: UsageProbeFailureSink = () => {},
@@ -24167,18 +24072,10 @@ export function dailyCostCeilingReloader(deps: { policy?: Policy; env?: NodeJS.P
   };
 }
 
-/** W1-T321: THE WIP CEILING'S caller — {@link checkQueueGovernor} (sweep.ts, built for W1-T121's 23-open-PR incident) is a pure predicate that was built,
- * tested (test/queue-governor.test.ts), and never invoked from any dispatch path; this supplies that call site for `drainCommand`'s and `daemonCommand`'s
- * `DrainDeps`/`DaemonDeps.checkQueueGovernor` fields (drain.ts/daemon.ts). Mirrors {@link costGovernorGateFor} immediately above: `openPrOwnership` is a
- * caller-supplied closure over the COMPLETE open-board batch already read by `projectPlan`, rather than a second GitHub request. The governor therefore
- * sees PRs whose task shard is not yet on main while drain and daemon retain one coherent observation per projection (W1-T3144). W1-T4465 (design
- * (i)/(ii)): `openPrOwnership` returns the FLEET-OWNED/foreign split rather than a bare count (see {@link createOpenPrCountObservation}'s `readOwnership`),
- * and this closure reads the ledger's trailing `verdict.merged`/`pr.opened` flow ({@link deriveQueueGovernorTrailingFlow}) ONE extra time per consultation
- * — the SAME per-consultation ledger read `costGovernorGateFor` already pays above, never a second GitHub request. A deferred consultation LEDGERS ITSELF
- * (`logQueueGovernorDeferral`, sweep.ts) before returning, so drain.ts/daemon.ts never need `ledgerPath`/`runId`/`appendLedger` just to report it — the
- * SAME "the callback does the escalation, the caller only logs its own generic step" split `costGovernorGateFor` already uses. W1-T7243: production uses
- * trailing throughput and live memory headroom as its bound, and keeps the nominal policy limit in telemetry. Never called from `runSweep` or any of its
- * deps (arm/dispatchFix/close/escalate) — see `checkQueueGovernor`'s own asymmetry note for why drainage of already-open PRs must never be gated by WIP. */
+/** W1-T321 (W1-T121): wire checkQueueGovernor into drain and daemon. test/queue-governor.test.ts covers the predicate.
+ * Reuse projectPlan’s complete open board (W1-T3144), which includes PRs without shards on main. W1-T4465 splits fleet and foreign PRs
+ * and reads trailing verdict.merged/pr.opened flow once per consultation. W1-T7243 bounds dispatch by trailing throughput and memory headroom.
+ * Log deferrals inside the callback. Keep the sweep’s already-open PR lanes outside the WIP gate so they can drain. */
 export function queueGovernorGateFor(
   openPrOwnership: () => { owned: number; foreign: number; ownedPrNumbers?: readonly number[] },
   ledgerPath: string,
@@ -27309,6 +27206,8 @@ export function buildRegisteredGarden(name: RegisteredGardenName, ctx: GardenBui
         }
       }, pass.due!);
     }
+    case "docs":
+      return docsGardenPass(stateDir, repoRoot, log);
     // W1-T5454: the scout looks for work nobody asked for -- a recurring failure-shaped ledger step no task
     // or scorecard covers is filed through the machine-filing path, bounded by the queue and the day's merges.
     case "papercuts": {
@@ -30312,15 +30211,8 @@ function* keepYieldedFixWorkSteps(git: ReviewRecoveryGit, cwd: string, branch: s
   return { ...(recoveryRef ? { recoveryRef } : {}), ...(indexRecoveryRef ? { indexRecoveryRef } : {}), paths };
 }
 
-// W1-T3822 — the tracked-only diff is durably captured by `preserveTrackedDirtyFixOwner` above,
-// but capture alone does not make the owner reclaimable: `removeAbandonedFixWorktreeOwner` runs a
-// plain `git worktree remove` with no `--force` (by design — a forced removal is exactly the data
-// loss this whole recovery arm exists to avoid), and plain `git worktree remove` REFUSES a
-// worktree carrying modified or untracked files. Left uncalled, the owner would stay dirty after
-// preservation and `remove` would fail closed on the exact same worktree every poll -- the
-// tracked-only sibling of the `dirty_worktree` stand-down this task exists to repair, just
-// surfacing under `owner_remove_failed` instead of `dirty_worktree`. This resets the owner's
-// tracked state to its OWN already-preserved HEAD, never anywhere else, and only after the caller has confirmed the recovery ref reproduces that exact tree.
+// W1-T3822: plain git worktree remove refuses modified or untracked files. Forcing removal would lose data.
+// After confirming the recovery ref reproduces the preserved tree, reset tracked state to the owner’s own HEAD so removal can proceed.
 export function resetTrackedDirtyFixOwner(ownerPath: string, localSha: string): void {
   return runStepsSync(resetTrackedDirtyFixOwnerSteps(hostWorktreeGit, ownerPath, localSha));
 }
@@ -30584,15 +30476,9 @@ export function leftoverConflictMarkerPaths(
   return [...found].sort();
 }
 
-/** W1-T3696 A1: COMMIT A WORKER'S EDITS FROM THE HARNESS, so the worker never needs a git tool. This is the one verb missing beside {@link
- * publishAbandonedFixOwnerAhead}'s CAS-guarded push. With it, an implement lane can be bounded to Read/Write/Edit/Grep/Glob plus checks -- no Bash, no
- * forge authority -- and the same bound then constrains every provider identically rather than being a per-provider exception. STAGES BY EXPLICIT DECLARED
- * PATH, NEVER `git add -A` BARE. `declaredPaths` is the task's own `files:` surface, plus regenerable artifacts, bounded registrations, and new tests named
- * by its own title proofs. Anything else the worker changed is REPORTED in `undeclared` and left uncommitted -- so a worker cannot widen its own blast
- * radius by writing somewhere it never declared, and the caller can escalate loudly instead of discovering it in a diff later. This mirrors
- * plan-architect.ts's existing `add -A -- plan/ MASTER-PLAN.md`, which is already path-scoped for the same reason. THE MESSAGE IS DATA, NOT A COMMAND. It
- * reaches git as a single argv element through `execFileSync` -- there is no shell anywhere on this path, so a message cannot become a command however it
- * is written. That is the whole point of doing this here rather than handing a cheap model a shell to run `git commit` with. */
+/** W1-T3696 A1: the harness commits saved edits so the worker can run without shell or forge authority.
+ * Stage only declared paths, registered artifacts and new tests named by the task’s proofs. Report other edits as undeclared and preserve them.
+ * Like publishAbandonedFixOwnerAhead, the harness owns this effect. Pass the commit message as a single git argument without a shell. */
 
 export function commitWorkerEdits(
   repoDir: string,
@@ -31096,7 +30982,7 @@ export async function harnessCommitForShellLessWorker(
   }
   const ledgerEdit = deps.commit === undefined ? await judgeAuthorLedgerRow(input) : {};
   const committed = commit(input.worktreePath, input.declaredPaths, message, {}, input.acceptance, {
-    ...(ledgerEdit.recorded ? { admittedLedgerPath: WRITE_ONLY_LEDGER_BASELINE } : {}),
+    ...(ledgerEdit.recorded || ledgerEdit.removed ? { admittedLedgerPath: WRITE_ONLY_LEDGER_BASELINE } : {}),
     admitTests: input.admitTests, admittedTestPaths: input.admittedTestPaths, priorHeadSha: input.priorHeadSha, branch: input.branch,
   });
   if (committed.headMoved) input.log("fix.head_moved_under_round", { ...committed.headMoved, reason: committed.reason });
@@ -31110,6 +30996,7 @@ export async function harnessCommitForShellLessWorker(
     ...(committed.regenerable && committed.regenerable.length > 0 ? { regenerable: committed.regenerable } : {}),
     ...(committed.proofMatchedTests?.length ? { proofMatchedTests: committed.proofMatchedTests } : {}),
     ...(ledgerEdit.recorded ? { record_only_steps: ledgerEdit.recorded } : {}),
+    ...(ledgerEdit.removed?.length ? { removed_debt_steps: ledgerEdit.removed } : {}),
     ...(ledgerEdit.refused ? { ledger_edit_refused: ledgerEdit.refused } : {}),
     ...(!committed.committed ? { reason: refusalReason, ...prior } : {}),
     ...(committed.undeclared.length > 0 ? { undeclared: committed.undeclared } : {}),
@@ -31140,12 +31027,12 @@ function readRegularFileOnce(path: string): string | undefined {
 }
 
 /** W1-T17683: may an author commit carry its undeclared edit of the write-only ledger? {@link judgeWriteOnlyBaselineEdit}
- *  decides, over the sources this commit would hold (HEAD plus the declared edits). An author build may only ADD rows,
- *  so an admitted verdict that removes or rewords one of main's is refused too. A fix round (it names its PR's task)
- *  has its own judge at push. Every unread edit is refused. */
+ *  decides, over the sources this commit would hold (HEAD plus the declared edits). An author may retire debt
+ *  only while its step is still emitted and has a reader; main's record-only rows remain protected. A fix round
+ *  (it names its PR's task) has its own judge at push. Every unread edit is refused. */
 async function judgeAuthorLedgerRow(
   input: Pick<Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0], "worktreePath" | "declaredPaths" | "prTaskId">,
-): Promise<{ recorded?: string[]; refused?: string[] }> {
+): Promise<{ recorded?: string[]; removed?: string[]; refused?: string[] }> {
   const path = WRITE_ONLY_LEDGER_BASELINE;
   if (input.prTaskId !== undefined || pathIsUnderDeclaredSurface(path, input.declaredPaths)) return {};
   try {
@@ -31159,14 +31046,20 @@ async function judgeAuthorLedgerRow(
     const main = await git(["show", `${base}:${path}`]);
     const presence = new Map<string, StepPresence>();
     const steps = recordOnlyStepsToCheck(before, after, main) ?? [];
-    if (steps.length > 0) {
+    let headScan: Awaited<ReturnType<typeof scanLedgerStepsInWorker>> | undefined;
+    const scanHead = async () => {
+      if (headScan) return headScan;
       const sources = new Map((await readSrcAt(git, "HEAD")).map((source) => [source.path, source]));
       for (const edited of changed.filter((p) => RATCHET_SOURCE_RE.test(p) && pathIsUnderDeclaredSurface(p, input.declaredPaths))) {
         const text = readRegularFileOnce(join(input.worktreePath, edited));
         if (text === undefined) sources.delete(edited);
         else sources.set(edited, { path: edited, text });
       }
-      const atHead = await ratchetEmittedSteps([...sources.values()]);
+      headScan = await scanLedgerStepsInWorker([...sources.values()]);
+      return headScan;
+    };
+    if (steps.length > 0) {
+      const atHead = new Set((await scanHead()).emitted);
       const atBase = await ratchetEmittedSteps(await readSrcAt(git, base));
       for (const step of steps) presence.set(step, { atHead: atHead.has(step), atBase: atBase.has(step) });
     }
@@ -31174,9 +31067,11 @@ async function judgeAuthorLedgerRow(
     if (verdict.kind === "unchanged") return {};
     if (verdict.kind === "refused") return { refused: verdict.reasons };
     const mainRows = (JSON.parse(main) as { recordOnly: Record<string, string> }).recordOnly;
-    const touched = [...verdict.removedDebt, ...verdict.removedRecordOnly, ...verdict.recordedSteps.filter((step) => Object.hasOwn(mainRows, step))];
+    const scan = verdict.removedDebt.length > 0 ? await scanHead() : undefined;
+    const unreadDebt = verdict.removedDebt.filter((step) => !scan!.emitted.includes(step) || scan!.writeOnly.includes(step));
+    const touched = [...unreadDebt, ...verdict.removedRecordOnly, ...verdict.recordedSteps.filter((step) => Object.hasOwn(mainRows, step))];
     if (touched.length > 0) return { refused: [`removes or rewords main's entries ${touched.join(", ")}; an author build only adds rows`] };
-    return { recorded: verdict.recordedSteps };
+    return { recorded: verdict.recordedSteps, removed: verdict.removedDebt };
   } catch (error) {
     return { refused: [`could not read the edit to judge it: ${String((error as Error)?.message ?? error).slice(0, 300)}`] };
   }
@@ -31289,15 +31184,9 @@ export function worktreeHasUncommittedChanges(worktreePath: string): boolean {
   return workerChangedPaths(raw).length > 0;
 }
 
-/** W1-T4052: A MISSING COMMIT_MESSAGE LINE IS ASKED FOR, NOT DISCARDED. 188 harness-commit refusals across 82 runs and 112 tasks (since 2026-09-17) carried
- * this exact reason: the worker did the work, saved it to the worktree, and one REPORT line was absent — the single largest way a shell-less implement run
- * ended with nothing. The first refusal stays in place; a bounded task-record fallback applies after the one re-ask. But the run that DID the work is still
- * addressable — the implement lane already resumes the SAME worker session for a DECISION_REQUEST follow-up (`implement.resumed`, W1-T3573/W1-T3696); this
- * reuses that mechanism ONCE, asking for the missing line and work context when needed. OWNS ITS OWN PRECONDITION, called unconditionally like its sibling
- * above: it no-ops unless the refusal was EXACTLY the missing-line reason (every other refusal — no files declared, outside the declared surface, changed
- * nothing — is left untouched) AND the worktree actually holds uncommitted changes (a worker that changed nothing is left to that refusal rather than
- * resumed to relearn it). ONE resume: a second report still lacking the line is refused when there is no task-record fallback; otherwise that fallback
- * passes through the same commit and scope guards. */
+/** W1-T4052: a missing COMMIT_MESSAGE caused 188 refusals of saved edits. Resume the same session once (W1-T3573/W1-T3696)
+ * only for that exact refusal and only when the worktree has edits. If the second report still lacks the line,
+ * use the bounded task-record fallback through the same scope and commit guards, or refuse if none is available. */
 export async function resumeForMissingCommitLine(
   input: {
     commitCount: number;
@@ -31566,20 +31455,10 @@ export function fixBranchClaimKey(owner: string, repo: string, branch: string): 
   return `${FIX_BRANCH_CLAIM_PREFIX}${owner}--${repo}--${branch}`.replace(/[/\\]/g, "__");
 }
 
-/** Wire the four gated effects to their real implementations. dispatchFix reconstructs a W1-T76 `runFixRung` invocation for a PR discovered COLD (no live
- * run/session): it checks the PR head branch out into a scratch worktree, seeds a failing verdict from the ledger's unmet criteria, and degrades strike 1
- * to a FRESH spawn (a spawn adapter drops an empty resumeSessionId). All effects are fail-soft — a reconstruction hiccup escalates rather than crashing the
- * sweep, so one bad PR never strands the reconciler over the rest. */
-/** W1-T2416 — THE VERDICT READ THE FILER NEVER HAD. Given every prior feedback entry that shares
- * this filing's exact `origin` (`repair#<surface>` — matched on the SURFACE, never on the
- * window-keyed `id`, which by construction cannot match across windows, design ii), returns the
- * most recent one (by `ts`) ONLY when its `status` is `rejected` — the one verdict this filer now
- * respects — or `undefined` when nothing should be suppressed:
- *   - no prior entry for this origin at all (a due surface with no history files exactly as it
- *     does today);
- *   - the most recent prior entry is `new`/`grilling`/`proposed`/`accepted`/`answered` — an
- *     untriaged backlog is not a ruling, and an `accepted` entry means the class is being worked,
- *     a different question this task deliberately leaves alone (design ii). */
+/** Wire the four gated effects. For a cold PR without a live session, reconstruct W1-T76 runFixRung in a scratch head checkout.
+ * Seed the verdict from ledger criteria and drop the empty resume id on strike one. Reconstruction failures escalate without stopping the sweep. */
+/** W1-T2416: suppress a filing only if its latest repair#<surface> feedback entry is rejected.
+ * Match the stable origin because window-keyed ids change. Missing, untriaged or accepted feedback leaves the filing eligible. */
 export function latestPriorVerdictSuppresses(priorEntriesForOrigin: readonly FeedbackEntry[]): FeedbackEntry | undefined {
   let latest: FeedbackEntry | undefined;
   for (const entry of priorEntriesForOrigin) {
@@ -31593,15 +31472,9 @@ export function latestPriorVerdictSuppresses(priorEntriesForOrigin: readonly Fee
  * suppression once again, and genuinely new evidence logs a fresh row. */
 const repairFilingSuppressionsLogged = new Set<string>();
 
-/** W1-T2416 — the SAME per-window dedup {@link buildSweepEffects}'s `captureRepairFeedbackImpl` default has always used (the `existsSync` check, first,
- * unchanged), PLUS the prior-verdict read design (i) puts at this exact site: a surface whose most recent `repair#<surface>` entry was rejected files
- * nothing, and instead ledgers `sweep.repair_filing_suppressed` naming the surface, the distinct-PR count carried in this filing's own evidence, and the id
- * of the rejected entry that suppressed it (design iii) — so the suppression is never silent even though the filing it stands down is. `root` is a
- * parameter, not the module-level `repoRoot` {@link buildSweepEffects}'s default binds it to — so this is directly unit-testable against a throwaway
- * directory, the same shape `test/sweep-repair-filing.test.ts`'s own `realCaptureRepairFeedback` already established for the dedup half of this function.
- * BEST EFFORT, STRUCTURALLY, AND FAILS OPEN (design v): an unreadable or malformed prior entry — `listFeedback` throwing on a corrupt neighbour in
- * `plan/feedback/`, or a `ts` that fails to parse — must never silence a filing that would otherwise happen; the read is wrapped so any throw falls through
- * to filing exactly as before this task, never to silence. */
+/** W1-T2416: deduplicate by window first. A prior rejection then suppresses filing and writes sweep.repair_filing_suppressed
+ * with the surface, distinct PR count and rejection id. An unreadable entry or malformed timestamp leaves filing eligible.
+ * The injected root keeps both checks testable, following test/sweep-repair-filing.test.ts. */
 export function captureRepairFeedbackWithPriorVerdict(
   root: string,
   filing: RepairFilingCapture,
@@ -31884,17 +31757,9 @@ export async function sweepEscalationTriage(
   }
 }
 
-/** THE W1-T474 CALL SITE for W1-T124's post-fix re-verification rung (`runPostFixReverification`, src/lib/sweep.ts) — built and unit-tested
- * (test/post-fix-reverification.test.ts) but callerless until this task. For every open PR whose recorded failure matches a {@link DEFAULT_FIX_CLASSES} row
- * whose `fixPrNumber` has MERGED and is positively absent from the PR head, mints a fresh head via the SAME `pushEmptyCommit` leaf the ABSENT remedy
- * (`repushAbsent` in {@link buildSweepEffects}) already uses — never a check re-run: W1-T474's rationale (7) measured that the `pull_request` default
- * checkout is the PINNED merge ref, so re-requesting the same check-run replays the identical stale tree. Only a new push (which fires `synchronize` and
- * recomputes `refs/pull/N/merge` against CURRENT main) actually changes what gets tested. `isMergedByNumber` defaults to a real `gh pr view --json state`
- * read (mirrors `ghLiveStateByNumber`'s own shape) so a class's fix is only ever treated as merged off a LIVE read, never an assumption. `openPrs` is the
- * caller's own already-fetched snapshot (never a second `buildOpenPrViews` read) so this rung and `runSweep` observe the identical state for the same pass.
- * MUST be called BEFORE `runSweep` (rationale (10)): the caller is responsible for excluding this pass's `outcome === "redriven"` PRs from the list it
- * hands `runSweep`, so the fix rung never spends a strike deriving a disposition for a PR this rung just acted on in the same pass — a fresh head carries
- * no settled checks/review yet, so no rung should dispose it again until the NEXT poll observes GitHub's own post-push state. */
+/** W1-T474 wires W1-T124’s post-fix re-verification (test/post-fix-reverification.test.ts). Use the caller’s open PR snapshot.
+ * Verify live that the class fix merged and is absent from the head, then push an empty commit. Re-running a check reuses the stale merge ref.
+ * Run before runSweep and exclude redriven PRs from that pass. The new head needs fresh check and review observations before another disposition. */
 export async function sweepPostFixReverification(
   owner: string,
   repo: string,
@@ -32033,15 +31898,9 @@ export function orphanWorkerKillLedger(ledgerPath: string): OrphanSweepDeps["led
   };
 }
 
-/** W1-T436 — the weekly feedback docket's rung. Gathers the five human-feedback capture surfaces (reframes, operator verdicts/steering notes,
- * rejected-feedback reasons, question answers, operator notes) over a rolling 7-day lookback via {@link buildFeedbackDocket} (the ONE named deterministic
- * gather, no LLM), then {@link synthesizeFeedbackDocketProposal} drafts AT MOST ONE candidate and this rung files it through `updateProposalRegistry` — the
- * SAME W1-T240 single-writer helper, so the SAME NEEDS-ME/APPROVE/REFRAME console path and the SAME `approveCommand` ratification pipeline (branch, plan
- * PR, CI, review, auto-merge arm) every other proposal already rides (design iii): ratified IN-CONSOLE, the plan PR opened and auto-merged by the harness
- * afterwards, the operator never on GitHub. NEVER TWICE PER WEEK: {@link feedbackDocketDue} gates on a rolling-7-day marker
- * (`state/last-feedback-docket.json`) so a 300s poll cadence does not re-fire the gather every tick — the same idempotence discipline `auto-triage.ts`'s
- * marker applies to its own rung. EMPTY WINDOWS FILE NOTHING: `docket.empty` is ledgered and no proposal is filed — "a loop that must emit weekly
- * manufactures drift; the no-op path is first-class" (design). Own try/catch: a read failure here must never take down the sweep composite it rides inside. */
+/** W1-T436: gather the last seven days of human feedback and synthesize at most one proposal through updateProposalRegistry (W1-T240).
+ * The console’s existing approval path handles ratification. feedbackDocketDue uses state/last-feedback-docket.json to prevent refiring on every poll.
+ * An empty window logs docket.empty without filing. Read failures never abort the sweep. */
 /** The two ledger-derived docket surfaces, as the JSON substring their `step` field occupies. `resolveLedgerUnion` greps the WHOLE raw line, so this
  * pre-filters the corpus to candidate rows before anything is parsed — the same shape `rule-efficacy.ts` builds for the same reader. */
 const DOCKET_LEDGER_STEPS = /"step":"(?:ratify\.reframed|operator_feedback)"/;
@@ -32779,23 +32638,11 @@ export function buildSweepHook(
   return buildSweepHookFromModule(sweepCommandHost(), owner, repo, config, ledgerPath, runId, bootPlan, log, tmpMaxAgeMs, github, pacer, workerStallMs, mainHealthRung, snapshotCache, reviewerCodeRecoveryOrIsMerged, isMergedOrReadMainPlan, readMainPlan, targetCheckoutRoot, planAccessor, escalationAnswerGateway, gitCredentialSocketPath, tickReadFor, escalationFeedbackReply);
 }
 
-/** W1-T254 (the #707 fix) — the daemon's RESTRICTED LIGHT-SWEEP hook, ticked by `DaemonDeps.sweepLight` WHILE `runOne` is in flight (see daemon.ts's doc on
- * that field). Wires the SAME `buildOpenPrViews` + `buildSweepEffects` + `runSweep` the full sweep hook above uses — never a second, independently built
- * reconciler — but passes `actionable: d => d === "post-review"` so ONLY the deterministic, sha-pinned, mutex-serialized re-post can fire here;
- * close/escalate/depReview always stand down (arm: W1-T5922; capacity-gated dispatchFix: W1-T8086, see `lightPassActionable`) ("deferred to full sweep
- * (light pass)") and re-derive on the next FULL sweep instead, preserving the single-threaded reason those lanes exist for. Deliberately excludes the
- * credit-backfill rung and the inbox-draft rung the full hook also runs — both are heavier, not concurrency-safe alongside an in-flight `runOne`, and
- * unrelated to the #707 cadence gap this ticker exists to close. Best-effort, own try/catch: a hiccup here costs one logged tick, never the daemon's
- * liveness (the daemon.ts caller ALSO wraps this call — see `daemon.sweep_light.failed` — this inner catch just names the failure distinctly on this
- * module's own ledger step). W1-T463 — `runSweepLightPass`, NOT `runSweep`, over this pass's whole snapshot. The diagnosis for "a PR sat 21-green and
- * unreviewed for ~15 minutes despite a ticking light sweep": `runSweep`'s own loop is sequential, and `postReview` below runs the REAL `reviewCommand`
- * (worktree materialize + every whitelisted proof), not a cheap status flip — so one slow-to-judge PR used to block every OTHER post-review-eligible PR
- * queued behind it in the SAME tick, and `startInFlightTicker` (daemon.ts) does not schedule its next tick until the whole pass resolves. */
-/** W1-T1211 — THE LEDGER STEP A RUN WRITES ONCE WHEN IT STARTS WAITING ON SOMETHING EXTERNAL. Emitted ONCE on entry to each wait loop, never per poll. That
- * is the whole reason it exists rather than reading `ci.polling`: the polling rows fire every fifth iteration for the life of the wait (5,411 of them in
- * the ledger union against 1,205 `fix.dispatch`), and `src/lib/ledger.ts` names them "pure telemetry/polling noise … exactly the high-frequency,
- * no-decision-consequence lines that drove the measured growth". A decision cannot be built on a row the rotator is right to shed, so this task writes a
- * low-frequency one instead — see this task's own design note (i-a). */
+/** W1-T254 (#707): the in-flight light sweep shares the full sweep’s views and effects, but stays within lightPassActionable.
+ * It can repost a SHA-pinned review under the mutex. See W1-T5922 for arm and W1-T8086 for capacity-gated dispatchFix.
+ * Defer other dispositions to the full sweep and omit credit backfill and inbox drafting while runOne is active.
+ * W1-T463 uses runSweepLightPass because one slow review blocked later reviews and delayed the next tick. Failures cost one ledgered tick. */
+/** W1-T1211: record entry to an external wait once per loop. The decision needs a retained row because rotation sheds ci.polling telemetry. */
 export const AWAITING_EXTERNAL_LEDGER_STEP = "run.awaiting_external";
 
 /** W1-T1211 — WHAT THE LIGHT PASS MAY ACT ON THIS TICK. `buildSweepLightHook` wires `actionable` while `runOne` is in flight, and every lane except
@@ -32853,16 +32700,10 @@ export function blockedFixableIsRequeueOnly(pr: OpenPrView): boolean {
   return genuineFailures.length === 0;
 }
 
-/** W1-T1211 — IS THIS RUN DEMONSTRABLY WAITING RATHER THAN SPENDING A WORKER? TRUE only when the task's LATEST RETAINED row is {@link
- * AWAITING_EXTERNAL_LEDGER_STEP}. Reading the latest retained row rather than the latest row of any kind is what makes this survive a rotation: the polling
- * telemetry beside it is shed by design, and a predicate that depended on it would silently invert the moment the rotator ran. DELIBERATELY NOT
- * `liveInflightRuns`: that pid-checks a lock, which is HOST-LOCAL (a pid on another host is unreadable), and it carries W1-T1109's consumer defect — the
- * lock-vs-process arm compares a lock FILENAME's task id against a set of RUN ids, which can never match. Nothing here builds on it (design note ii). FAILS
- * SAFE IN BOTH DIRECTIONS. No rows for the task, or a latest retained row that is any other step, reads FALSE — the fix rung stands down exactly as it does
- * today. And a run that DIED while waiting has no worker either, so treating its stale row as "waiting" reaches the same conclusion by a different route
- * rather than a wrong one. WRITTEN AS A DIRECT `.step ===` COMPARISON ON PURPOSE, like `reviewPostRefusedFor` above: `test/ledger-rotation.test.ts` derives
- * `DECISION_RELEVANT_LEDGER_STEPS` membership by scanning consumer source for exactly that shape, so this makes the dependency VISIBLE to the check that
- * exists to find it. The step is registered in that set by this same change. */
+/** W1-T1211: a run counts as waiting only if its latest retained row is {@link AWAITING_EXTERNAL_LEDGER_STEP}.
+ * Rotation sheds polling rows, and host-local PID checks cannot establish another host’s state. W1-T1109 also mixed task ids and run ids.
+ * No matching latest row yields false. A stale wait left by a dead run still implies no worker is spending.
+ * Keep the direct .step comparison visible to test/ledger-rotation.test.ts, which verifies decision-relevant step retention. */
 export function runIsAwaitingExternal(lines: ReadonlyArray<Record<string, unknown>>, taskId: string): boolean {
   let latestTs = "";
   let awaiting = false;
@@ -35467,22 +35308,12 @@ export async function spawnEscalatedInboxDraft(
   return { ...await rawSpawn(spawnArgs), requestedModel };
 }
 
-/** Materialize ONE worktree and draft EVERY proposal in `toDraft` against it — the shared harness-owned glue {@link runDraftRung}'s pure core (lib/inbox.ts)
- * needs: a real `spawnWorker` inside a real worktree. Both `inboxCommand` (CLI, `rmd inbox`) and {@link buildInboxDraftHook} (the daemon's per-poll rung,
- * W1-T192) call this SAME function, so the two paths can never diverge on HOW a proposal gets drafted — only on WHICH proposals are due (`rmd inbox` uses
- * {@link proposalsNeedingDraft} unthrottled; the daemon uses {@link draftsDueOnDaemon}'s idempotence throttle on top of it) and what happens with the
- * resulting {@link DraftRungOutcome}s. `toDraft.length === 0` short-circuits before any clone/worktree — no spend for the common "nothing to draft" case. */
-/** Materialize the daemon lane's per-attempt worktree — extracted from `draftProposalBatch` (its one call site) purely so this exact sequence is directly
- * unit-testable against a real repo, the same rationale `createFixRungWorktree` (above) already documents for its own extraction (W1-T1129). W1-T2493.
- * `runId` here is `buildInboxDraftHook`'s daemon-lifetime run id — built ONCE at daemon boot and passed to `draftProposalBatch` UNCHANGED on every poll
- * that has proposals due. Before this function existed, `draftProposalBatch` minted its branch as the bare `run-${runId}`, so the SECOND poll in one boot
- * asked `worktreeAdd` for the identical branch the FIRST poll already created and died on `fatal: a branch named '...' already exists` — see {@link
- * uniqueRunBranch}'s own doc (lib/worker.ts) for the full mechanism and why a leftover branch is the expected case, not an edge one. `pruneStaleRuns` still
- * runs FIRST (unchanged position/args), so the ordinary case — a truly orphaned branch from a worktree that already finished or was reaped — gets reclaimed
- * and this function hands `worktreeAdd` back the plain, unsuffixed name; `uniqueRunBranch` is what covers every case pruning does not (a leftover branch
- * whose worktree is still ON DISK when this runs again, or a prune hiccup) without ever forcing or reusing a branch. A worktreeAdd failure is ledgered
- * (`worktree.add_failed`, naming the branch it tried) and RETHROWN — never swallowed here — so a genuine two-lane collision (a race `uniqueRunBranch` could
- * not have observed) is still visible on the SAME ledger this whole rung already writes to, not only as inherited git stderr in a separate log file. */
+/** Draft a batch in one worktree, and skip materialization entirely for an empty batch.
+ * Both inboxCommand and {@link buildInboxDraftHook} use this path. The daemon adds {@link draftsDueOnDaemon} throttling to proposal selection (W1-T192). */
+/** W1-T2493: create one worktree per draft attempt, separately testable like W1-T1129’s createFixRungWorktree.
+ * The daemon reuses its boot run id, so a second poll could collide with the first poll’s branch.
+ * Prune stale runs first, then use {@link uniqueRunBranch} for surviving branches without forcing reuse.
+ * Ledger worktree.add_failed with the attempted branch and rethrow so a race remains visible. */
 export async function createDaemonLaneWorktree(
   repoDir: string,
   worktreesRoot: string,
@@ -36963,7 +36794,7 @@ export function productionMechanicalPort(opts: {
   return {
     read: (tasks) => {
       const nowMs = clock.now();
-      const scoutSteps = [...new Set(tasks.flatMap((t) => (t.origin?.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])).map((step) => isRepeatCause(step) ? REPEATS_READ_STEP : step))];
+      const scoutSteps = [...new Set(tasks.flatMap((t) => (t.origin?.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])).map((name) => isRepeatCause(name) ? REPEATS_READ_STEP : scoutStep(name)))];
       let scoutRows: readonly Record<string, unknown>[] | undefined;
       let ciRecords: LedgerRecord[] | undefined;
       let ciRounds: ReturnType<typeof ciFrictionRoundsFromLedger> | undefined;
@@ -36983,7 +36814,10 @@ export function productionMechanicalPort(opts: {
             const step = origin.slice("scout:".length);
             if (isRepeatCause(step)) return repeatReading(scoutRows, step, nowMs, SCOUT_WINDOW_MS);
             const filing = filingEvidenceOf(task, SCOUT_WINDOW_MS);
-            return { ...countStepRows(scoutRows, step, nowMs, SCOUT_WINDOW_MS), ...(filing ? { filing } : {}), ...corpus() };
+            // A filing for one cause is read by that cause's rows. OBSERVED 2026-12-30: its whole name was read as a step, no row
+            // carried it, and 48 filings were retired as "cause stopped" and then filed again.
+            const rows = scoutRows.filter((row) => rowMatchesCause(row, step));
+            return { ...countStepRows(rows, scoutStep(step), nowMs, SCOUT_WINDOW_MS), ...(filing ? { filing } : {}), ...corpus() };
           }
           const cause = parseCiFrictionOrigin(origin);
           if (cause === undefined) return undefined;
@@ -39282,14 +39116,8 @@ export async function reframeCommand(rest: string[], deps: { config?: Config } =
   return 0;
 }
 
-/** `rmd digest [--since <iso>] [--dry-run]` — roll up the ledger since `--since` into one message (digest.ts) and send it over iMessage; `--dry-run` prints
- * the text without sending. W1-T163 (MARKER-AWARE by default): with NO `--since`, the window is the operator's own `lib/last-seen.ts` marker — the SAME
- * per-token marker the console's `GET /v1/status` recap advances on a board view (lib/board.ts) — keyed off the write token's id (the write token is the
- * operator's real credential; a read-only caller never sends this digest). A first-ever send (no marker yet) falls back to the pre-existing 24h-ago
- * default. Sending (never `--dry-run`, which previews without any side effect) then ADVANCES that same marker to now, so "push and pull tell one story":
- * whichever of a digest send or a console view happens next only reports what's left since THIS send, never re-reporting what it already covered. An
- * EXPLICIT `--since` is an operator-directed override/inspection tool — it builds/sends exactly that window (old behavior, unchanged) and deliberately
- * never touches the marker, so a one-off "show me since <date>" never resets the shared push/pull window out from under it. */
+/** W1-T163: without --since, digest uses the same per-token last-seen marker as the status recap, with a 24-hour fallback.
+ * Only an actual send at the default window advances the write-token marker. An explicit --since or a dry run leaves that shared window alone. */
 // digestCommand moved to src/lib/report-commands.ts (W1-T2888) — imported/re-exported below.
 
 /** `rmd ops [--dry-run]` — alert intake v0+v1 (W1-T55/W1-T56, MASTER-PLAN §5D lane 2, §7B): poll code-scanning/Dependabot/secret-scanning alerts for THIS
@@ -41948,6 +41776,7 @@ export function capabilityInspectCommand(rest: string[], deps: Pick<AuthorityCom
 async function runCashInvoiceReconcile(config: Config, source: CostExportSource & { day: string }, runId: string): Promise<CashInvoiceReconciliation> {
   const stateDir = join(config.root, "state");
   const result = reconcileCashInvoice({ day: source.day, receipts: await readCashInvoiceReceipts(stateDir, source.day),
+      paid: await readCashDayTotals(config, source.day),
     exportCsv: source.text, accounts: cashInvoiceAccounts(config) });
   recordCashInvoiceVerdicts(stateDir, result, source, runId);
   return result;
@@ -41965,6 +41794,7 @@ async function reconcileNewestCostExport(config: Config, clock: Clock): Promise<
   }
   try {
     const result = reconcileCashInvoice({ day: candidate.day, receipts: await readCashInvoiceReceiptsAsync(stateDir, candidate.day),
+      paid: await readCashDayTotals(config, candidate.day),
       exportCsv: candidate.text, accounts: cashInvoiceAccounts(config) });
     recordCashInvoiceVerdicts(stateDir, result, candidate, runId);
   }
@@ -42887,17 +42717,9 @@ export function ensureInstallFresh(repoDir: string, deps: InstallFreshnessDeps =
   const current = hash(repoDir);
   if (readMarker(markerPath) === current) return false; // matching hash -> no-op
 
-  // REFUSE to install through a symlinked `node_modules` — checked AFTER the no-op above, so
-  // the refusal is of the INSTALL, never of the symlink: a worktree whose shared tree already
-  // matches the lockfile hash no-ops exactly as before. `linkWorktreeNodeModules`
-  // (src/lib/worker.ts) wires every worker worktree by SYMLINK to the canonical tree ON
-  // PURPOSE, so a symlink here is the NORMAL worktree state — and `npm ci`'s clear phase
-  // FOLLOWS the link: an install that "succeeds" here EMPTIES THE SHARED CANONICAL
-  // node_modules through it (the 2026-07-29 daemon outage; measured again forensically
-  // 2026-08-11 when a test's unguarded `rmd serve` child did exactly this). A worktree that
-  // genuinely needs newer deps is served by refreshing the CANONICAL checkout — the deploy
-  // path / `serviceFreshnessGate` on the operator checkout, where `node_modules` is a real
-  // directory — after which the symlink serves the fresh tree with no install here at all.
+  // Check for a matching install hash before refusing an install through a node_modules symlink.
+  // Worker worktrees share the canonical dependency tree. A clean install follows the symlink and can empty that tree (2026-07-29 and 2026-08-11).
+  // Refresh dependencies through serviceFreshnessGate in the canonical checkout so linked worktrees inherit the new install.
   let nodeModulesIsSymlink = false;
   try {
     nodeModulesIsSymlink = lstatSync(join(repoDir, "node_modules")).isSymbolicLink();
@@ -42915,16 +42737,9 @@ export function ensureInstallFresh(repoDir: string, deps: InstallFreshnessDeps =
   return true;
 }
 
-/** W1-T255: the LONG-RUNNING-SERVICE freshness gate (`rmd daemon`/`rmd serve`). Assesses the tree via {@link checkServiceFreshness} and LEDGERS
- * `daemon.tree_dirty` / `daemon.stale_code` — but NEVER refuses, exits, or re-execs (a service crash-looping on its own dirt was the #707 aftermath).
- * Genuine corruption still fails downstream in loadPlan. Extracted from main() so the assess-and-ledger behavior is unit-testable (inject
- * `checkServiceFreshness` + a tmp `ledgerPath`). W1-T151: also the operator's `build/serve` INSTALL-freshness choke point — see {@link ensureInstallFresh},
- * run here (guarded by the SAME `svc.status !== "assessed"` early-return above it, so CI/loop-guarded invocations never redundantly reinstall) BEFORE this
- * function returns and the caller's daemon/serve dispatch proceeds. W1-T1021: also where the IMAGE comparison belongs — beside `daemon.tree_dirty`/
- * `daemon.stale_code`, the same gate and the same boot, rather than a second freshness path. {@link checkImageDrift} compares `/etc/rmd-build-sha` against
- * `deploy/entrypoint.sh` / `deploy/Dockerfile`'s own git history; a `"drift"` finding ledgers {@link IMAGE_DRIFT_STEP} so `deriveNeedsMe`
- * (`src/lib/status-board.ts`) can surface it in `rmd status`. The three degraded outcomes (`not-applicable`, `unmeasurable`, `fresh`) ledger nothing — same
- * "report the true fact, never a guessed one" doctrine as the dirty/stale-code pair above. */
+/** W1-T255: ledger dirty or stale service trees without stopping or re-executing the service. Refusing on its own dirt caused the #707 crash loop.
+ * Only an assessed boot runs {@link ensureInstallFresh} (W1-T151) before daemon/serve dispatch.
+ * W1-T1021 adds checkImageDrift against the deploy files’ history. Ledger observed drift for deriveNeedsMe, and omit unknown or fresh outcomes. */
 export function serviceFreshnessGate(
   cmd: string,
   repoDir: string,

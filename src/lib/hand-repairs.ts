@@ -13,7 +13,7 @@
 import { join } from "node:path";
 import { CI_FRICTION_EFFECT_MAX_WINDOW_MS, CI_FRICTION_EFFECT_SETTLE_WINDOW_MS, judgeShareWindows, type RemedyEffect, type ShareWindow } from "./ci-friction-remedy.js";
 import { fixedClock } from "./clock.js";
-import type { CauseRules, LadderResult } from "./flow-remedy-gardener.js";
+import type { CauseRules, Charge, LadderResult } from "./flow-remedy-gardener.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 
 export const HAND_REPAIR_PREFIX = "hand-repair:";
@@ -85,6 +85,24 @@ const OWNERS: Readonly<Record<HandChange, readonly [string, string]>> = {
   "a list or document": ["scripts/census-precheck.mjs", "src/lib/preopen-gate-health.ts"],
 };
 
+/** The fewest pull requests in which people repaired the same file before a task is filed. */
+export const FEWEST_PRS_WITH_ONE_CAUSE = 3;
+
+/**
+ * The repairs of one class that share a file. A class says what the hand changed, never why, so most of its repairs have
+ * nothing in common. MEASURED 2026-12-31: the filing judge had ruled on three tasks filed for such a class, and sent all three
+ * to a person because the repairs they cite share no cause. Code does not count: the largest modules are repaired often,
+ * since most changes touch them.
+ */
+export function repairsWithOneCause(charges: readonly Charge[]): { charges: Charge[] } | { none: string } {
+  const byFile = new Map<string, Charge[]>();
+  for (const charge of charges) for (const file of new Set(charge.files)) if (!CODE.test(file)) byFile.set(file, [...(byFile.get(file) ?? []), charge]);
+  const prs = (of: readonly Charge[]) => new Set(of.map(c => c.pr)).size;
+  const most = [...byFile.values()].reduce<Charge[]>((best, of) => (prs(of) > prs(best) ? of : best), []);
+  return prs(most) >= FEWEST_PRS_WITH_ONE_CAUSE ? { charges: most }
+    : { none: `no test, list or document was repaired by hand in ${FEWEST_PRS_WITH_ONE_CAUSE} pull requests, so the repairs name no shared cause` };
+}
+
 /** What the ladder does differently for a hand-repair class. */
 export function handRepairRules(key: string): CauseRules | undefined {
   if (!isHandRepairKey(key)) return undefined;
@@ -93,7 +111,8 @@ export function handRepairRules(key: string): CauseRules | undefined {
   return {
     ...(owners === undefined ? {} : { ownerFile: (rung: number) => owners[Math.min(rung, owners.length) - 1] }),
     ...(refusal === undefined ? {} : { question: `${refusal}, and a person then made the change by hand. A remedy would let a repair change what a check demands, so it needs the operator's yes` }),
-    task: "Read the hand commits below and find the earliest step at which the fleet could have made the same change itself. " +
+    sharedCause: repairsWithOneCause,
+    task: "The repairs below changed the same file. Read the hand commits and find the earliest step at which the fleet could have made the same change itself. " +
       "Read which trials already run in the owner file first: when one aims at this cause, wait for its verdict. " +
       "The remedy may not loosen a check, and may not stop a person from pushing.",
     measuredBy: "Effect compares hand repairs of this class per merged fleet pull request, over equal windows before and after its build merge, " +

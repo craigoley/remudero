@@ -7,7 +7,7 @@ import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { readLedgerUnionRecords } from "./ledger-union.js";
 import { spendRoleOf } from "./spend-rows.js";
-import { CODEX_NOTIONAL_PRICES, isFoundryClaudeDeployment, OPENWEIGHT_PRICES, trueUpCashReservations, type OpenWeightPrice } from "./worker-provider.js";
+import { CODEX_NOTIONAL_PRICES, isFoundryClaudeDeployment, OPENWEIGHT_PRICES, trueUpCashReservations, type CashDayTotal, type OpenWeightPrice } from "./worker-provider.js";
 
 /**
  * W1-T10858: AN OPEN-WEIGHT ARM CANNOT LEAD A CASH ROW ON A LIST PRICE.
@@ -18,8 +18,8 @@ import { CODEX_NOTIONAL_PRICES, isFoundryClaudeDeployment, OPENWEIGHT_PRICES, tr
  *
  * THE BAND IS MEASURED, NEVER A CONSTANT. The acceptable divergence for a day is the largest divergence among that
  * same day's control deployments: the rows that carry `unbilledAzureOpenAi429` (the Azure OpenAI family, whose
- * billing is not disputed). A control counts only when it carried traffic, its receipts are complete and the export
- * has rows for it. A day with no control decides nothing: every open-weight deployment is `unreconcilable`.
+ * billing is not disputed). A control counts only when it carried traffic, its receipts are complete, the export has
+ * rows for it and every one of them names a meter this module knows. A day with no control decides nothing: every open-weight deployment is `unreconcilable`.
  *
  * A deployment with no traffic on the day stays `unreconcilable`. A reconciliation never sends a request to create
  * traffic.
@@ -42,11 +42,12 @@ const METERS: readonly CashInvoiceMeter[] = ["input", "cached input", "output"];
 const INVOICE_METER_STEMS: Readonly<Record<string, string | readonly string[]>> = {
   // GPT-6 meters read "6-luna LongCo ...", without "gpt" (W1-T14517); the deployment id still matches.
   "gpt-6-luna": ["gpt-6-luna", "6-luna"],
-  // The sol and terra stems are inferred from the luna meters, not read from Azure (W1-T16418).
+  // Read from Azure Cost Management on 2026-12-30: "6.1-sol ShortCo ...", "6.2-sol ShCo ..." and "61 terra ShortCo ...",
+  // with no dot in terra's. gpt-6-sol was not billed, so its bare stem is still inferred from the luna meters.
   "gpt-6.2-sol": ["gpt-6.2-sol", "6.2-sol"],
   "gpt-6.1-sol": ["gpt-6.1-sol", "6.1-sol"],
   "gpt-6-sol": ["gpt-6-sol", "6-sol"],
-  "gpt-6.1-terra": ["gpt-6.1-terra", "6.1-terra"],
+  "gpt-6.1-terra": ["gpt-6.1-terra", "6.1-terra", "61-terra"],
   "DeepSeek-V4-Flash": "V4 Flash",
   "DeepSeek-V4.1-Flash": "V4.1 Flash",
   "Kimi-K2.6": "K2.6",
@@ -67,11 +68,15 @@ export interface CashInvoiceDeploymentFigures {
   /** True when the price row carries `unbilledAzureOpenAi429`: a control, never verdicted. */
   control: boolean;
   receipts: number;
+  /** Receipts whose token counts are partial, or whose long-context share is not recorded. */
   incompleteReceipts: number;
   exportRows: number;
   /** Billed dollars on rows under this deployment's stem whose meter name names no meter. */
   unclassifiedUsd: number;
   meters: CashInvoiceMeterFigure[];
+  /** Present when the figures come from the day's paid requests: `receipts` then counts requests, and this is how many
+   *  more had no answer about their cost. */
+  heldRequests?: number;
 }
 
 export type CashInvoiceVerdict =
@@ -101,6 +106,9 @@ export interface CashInvoiceInput {
   /** Deployment to Azure account name (the endpoint's first host label). A deployment not named here is matched on
    *  its meter name alone. */
   accounts?: Readonly<Record<string, string>>;
+  /** W1-T20107: every request the day paid for, per deployment, whatever became of its run. A deployment whose total is
+   *  whole is metered from it; the others are metered from `receipts`. */
+  paid?: Readonly<Record<string, CashDayTotal>>;
   prices?: Readonly<Record<string, OpenWeightPrice>>;
 }
 
@@ -177,37 +185,69 @@ function parseCostExport(text: string): ExportRow[] {
   });
 }
 
-/** Azure abbreviates cached input as "Cd Inp" and a cache write as "Cd Wr". A write is input, as {@link meteredRow}
- *  meters it. */
+/** Azure abbreviates output as "Opt" ("outpt" for GPT-5 nano, whose input is "Inpt"), cached input as "Cd Inp" and a
+ *  cache write as "Cd Wr". A write is input, as {@link meteredRow} meters it. */
 function meterOf(meterName: string): CashInvoiceMeter | undefined {
   const ordered = normalise(meterName).split(" ");
   const words = new Set(ordered);
   const cd = (...next: string[]): boolean => ordered.some((word, at) => word === "cd" && next.includes(ordered[at + 1] ?? ""));
   if (cd("wr", "write")) return "input";
   if (cd("inp", "input") || words.has("cached") || words.has("cache") || words.has("cchd")) return "cached input";
-  if (words.has("outp") || words.has("output") || words.has("out")) return "output";
-  if (words.has("inp") || words.has("input") || words.has("in")) return "input";
+  if (words.has("opt") || words.has("outp") || words.has("outpt") || words.has("output") || words.has("out")) return "output";
+  if (words.has("inp") || words.has("inpt") || words.has("input") || words.has("in")) return "input";
   return undefined;
 }
 
-/** The metered dollars of one receipt row, split by meter. Cached tokens go to the input meter when the row prices
- *  no separate cached rate; cache writes are input. */
-function meteredRow(deployment: string, price: OpenWeightPrice, tokens: Record<string, unknown>): Record<CashInvoiceMeter, number> {
-  const input = finite(tokens.input);
-  const cached = finite(tokens.cacheRead);
-  const written = finite(tokens.cacheCreation);
-  // Foundry Claude reports uncached input apart from cache reads and writes; the chat adapters include both in it.
-  const uncached = isFoundryClaudeDeployment(deployment) ? input : Math.max(0, input - cached - written);
-  const prompt = uncached + cached + written;
-  const rate = price.longContext && (price.longContext.thresholdInputTokens < 0 || prompt > price.longContext.thresholdInputTokens)
-    ? price.longContext : price;
-  const cachedRate = rate.cachedInputUsdPerMillion ?? price.cachedInputUsdPerMillion;
+type MeteredUsd = Record<CashInvoiceMeter, number>;
+
+/** `tokens` priced at one rate, split by meter. Cached tokens go to the input meter when the row prices no separate
+ *  cached rate; cache writes are input. */
+function meteredAt(deployment: string, rate: OpenWeightPrice | NonNullable<OpenWeightPrice["longContext"]>, cachedRate: number | undefined,
+  tokens: Record<string, unknown>): MeteredUsd {
+  const { uncached, cached, written } = promptOf(deployment, tokens);
   return {
     input: (uncached * rate.inputUsdPerMillion + written * (rate.cacheWriteUsdPerMillion ?? rate.inputUsdPerMillion) +
       (cachedRate === undefined ? cached * rate.inputUsdPerMillion : 0)) / 1_000_000,
     "cached input": cachedRate === undefined ? 0 : cached * cachedRate / 1_000_000,
     output: finite(tokens.output) * rate.outputUsdPerMillion / 1_000_000,
   };
+}
+
+/** Foundry Claude reports uncached input apart from cache reads and writes; the chat adapters include both in it. */
+function promptOf(deployment: string, tokens: Record<string, unknown>): { uncached: number; cached: number; written: number } {
+  const input = finite(tokens.input), cached = finite(tokens.cacheRead), written = finite(tokens.cacheCreation);
+  return { uncached: isFoundryClaudeDeployment(deployment) ? input : Math.max(0, input - cached - written), cached, written };
+}
+
+/** How many requests one receipt adds up; 1 when the row does not say. */
+function requestsOf(row: Record<string, unknown>): number {
+  return Array.isArray(row.request_efforts)
+    ? row.request_efforts.reduce((total: number, entry: { requests?: unknown } | null) => total + finite(entry?.requests), 0)
+    : typeof row.num_turns === "number" ? row.num_turns : 1;
+}
+
+/** The metered dollars of one receipt row, split by meter. Azure picks the long-context rate per request (W1-T20106), so
+ *  a receipt of several requests is priced from its own `tokens.longContext` count, never from its total.
+ *  `tierUnknown` marks one that passes the line in total and carries no such count: it is priced at the base rate and
+ *  must not be judged. */
+function meteredRow(deployment: string, price: OpenWeightPrice, row: Record<string, unknown>): { usd: MeteredUsd; tierUnknown: boolean } {
+  const tokens = row.tokens as Record<string, unknown>;
+  const { longContext } = price;
+  const base = (of: Record<string, unknown>): MeteredUsd => meteredAt(deployment, price, price.cachedInputUsdPerMillion, of);
+  if (!longContext) return { usd: base(tokens), tierUnknown: false };
+  const long = (of: Record<string, unknown>): MeteredUsd =>
+    meteredAt(deployment, longContext, longContext.cachedInputUsdPerMillion ?? price.cachedInputUsdPerMillion, of);
+  if (longContext.thresholdInputTokens < 0) return { usd: long(tokens), tierUnknown: false };
+  const { uncached, cached, written } = promptOf(deployment, tokens);
+  if (uncached + cached + written <= longContext.thresholdInputTokens) return { usd: base(tokens), tierUnknown: false };
+  if (tokens.longContext !== null && typeof tokens.longContext === "object") {
+    const above = tokens.longContext as Record<string, unknown>;
+    const rest = Object.fromEntries((["input", "output", "cacheRead", "cacheCreation"] as const)
+      .map((key) => [key, Math.max(0, finite(tokens[key]) - finite(above[key]))]));
+    const [a, b] = [long(above), base(rest)];
+    return { usd: { input: a.input + b.input, "cached input": a["cached input"] + b["cached input"], output: a.output + b.output }, tierUnknown: false };
+  }
+  return requestsOf(row) > 1 ? { usd: base(tokens), tierUnknown: true } : { usd: long(tokens), tierUnknown: false };
 }
 
 /** A produced cash receipt row: the unit the reconciler meters. */
@@ -230,12 +270,18 @@ export function reconcileCashInvoice(input: CashInvoiceInput): CashInvoiceReconc
     const billed: Record<CashInvoiceMeter, number> = { input: 0, "cached input": 0, output: 0 };
     let receipts = 0;
     let incompleteReceipts = 0;
-    for (const row of input.receipts) {
+    const total = input.paid !== undefined && Object.hasOwn(input.paid, deployment) ? input.paid[deployment]! : undefined;
+    const paid = total !== undefined && total.unmetered === 0 && total.requests > 0 ? total : undefined;
+    if (paid) {
+      receipts = paid.requests;
+      Object.assign(metered, meteredRow(deployment, price, { num_turns: paid.requests, tokens: paid.tokens }).usd);
+    }
+    for (const row of paid ? [] : input.receipts) {
       if (row.model !== deployment || !cashReceipt(row) || String(row.ts ?? "").slice(0, 10) !== input.day) continue;
       receipts++;
-      if (row.token_usage_state === "partial" || row.token_usage_state === "unavailable") incompleteReceipts++;
-      const split = meteredRow(deployment, price, row.tokens as Record<string, unknown>);
-      for (const meter of METERS) metered[meter] += split[meter];
+      const { usd, tierUnknown } = meteredRow(deployment, price, row);
+      if (tierUnknown || row.token_usage_state === "partial" || row.token_usage_state === "unavailable") incompleteReceipts++;
+      for (const meter of METERS) metered[meter] += usd[meter];
     }
     const stems = [INVOICE_METER_STEMS[deployment] ?? deployment].flat().map(normalise);
     const account = input.accounts?.[deployment]?.toLowerCase();
@@ -255,13 +301,15 @@ export function reconcileCashInvoice(input: CashInvoiceInput): CashInvoiceReconc
       meter, meteredUsd: metered[meter], billedUsd: billed[meter],
       divergence: metered[meter] > 0 ? Math.abs(billed[meter] - metered[meter]) / metered[meter] : null,
     }));
-    return { deployment, control: price.unbilledAzureOpenAi429 === true, receipts, incompleteReceipts, exportRows, unclassifiedUsd, meters };
+    return { deployment, control: price.unbilledAzureOpenAi429 === true, receipts, incompleteReceipts, exportRows, unclassifiedUsd, meters,
+      ...(paid ? { heldRequests: paid.held } : {}) };
   });
   const traffic = (f: CashInvoiceDeploymentFigures): boolean => f.meters.some((m) => m.meteredUsd > 0);
   const controls = figures.filter((f) => f.control && traffic(f) && f.incompleteReceipts === 0 && f.exportRows > 0);
   // Only metered meters set the band: a control meter billed with nothing metered has no ratio to offer.
-  const spreads = controls.flatMap((f) => f.meters.flatMap((m) => m.divergence === null ? [] : [m.divergence]));
-  const band = controls.length > 0 && spreads.length > 0 ? Math.max(...spreads) : null;
+  // A control with unplaced dollars has a known hole in its bill, and the hole would widen the band for every other row.
+  const spreads = controls.filter((f) => f.unclassifiedUsd === 0).flatMap((f) => f.meters.flatMap((m) => m.divergence === null ? [] : [m.divergence]));
+  const band = spreads.length > 0 ? Math.max(...spreads) : null;
   const verdicts = figures.filter((f) => !f.control).map((f): CashInvoiceDeploymentVerdict => {
     if (f.unclassifiedUsd !== 0) return { ...f, verdict: "unreconcilable", reason: "unclassified meter" };
     if (!traffic(f)) return { ...f, verdict: "unreconcilable", reason: "no traffic" };
@@ -348,9 +396,17 @@ export function recordCashInvoiceFailure(stateDir: string, day: string, source: 
 export interface CostExportSource { path: string; digest: string; text: string }
 export type CostExportCandidate = CostExportSource & ({ day: string } | { refused: string });
 
+/** Azure writes the daily export in the middle of a day, so the file's own newest day holds only part of that day's bill, also
+ *  after midnight. It is never judged; the next file is. */
+function newestCompleteDay(days: readonly string[], today: string): string | undefined {
+  const ordered = [...new Set(days)].sort();
+  const last = ordered.pop();
+  return last === undefined ? undefined : ordered.filter((day) => day < today).pop();
+}
+
 /**
  * The measurement cadence's input: the newest `.csv` under `<state>/cost-exports/` (by modification time), and the
- * newest UTC day in it before `today` (today is not over). `undefined` when there is no directory or file, when the
+ * newest UTC day in it before `today` that the file holds whole ({@link newestCompleteDay}). `undefined` when there is no directory or file, when the
  * file has no such day, or when that day and file were already reconciled; so each day and file runs once. A file the
  * parser refuses comes back once as `refused`, so the cadence ledgers why, and is not read again until it changes.
  */
@@ -371,7 +427,7 @@ export async function newestCostExport(stateDir: string, today: string, read: (p
     if (history.some((row) => row.step === CASH_INVOICE_RECONCILE_FAILED_STEP)) return undefined;
     return { path: newest.path, digest, text, refused: error instanceof Error ? error.message : String(error) };
   }
-  const day = days.filter((d) => d < today).sort().pop();
+  const day = newestCompleteDay(days, today);
   if (day === undefined || history.some((row) => row.day === day)) return undefined;
   return { path: newest.path, digest, text, day };
 }
@@ -402,7 +458,7 @@ export async function newestCostExportAsync(stateDir: string, today: string): Pr
     if (history.some((row) => row.export_digest === digest && row.step === CASH_INVOICE_RECONCILE_FAILED_STEP)) return undefined;
     return { path: newest.path, digest, text, refused: error instanceof Error ? error.message : String(error) };
   }
-  const day = days.filter((d) => d < today).sort().pop();
+  const day = newestCompleteDay(days, today);
   if (day === undefined || history.some((row) => row.export_digest === digest && row.day === day)) return undefined;
   return { path: newest.path, digest, text, day };
 }

@@ -315,6 +315,9 @@ export interface StallFold {
   /** The samples under a `node:child_process` sync API, by that innermost script frame. */
   syncSpawn: Map<string, StallFoldEntry>;
   syncSpawnUs: number;
+  programUs?: number;
+  idleUs?: number;
+  chains?: Map<string, { stack: { key: string; frame: StallFrameRef }[]; us: number }>;
 }
 
 /**
@@ -355,6 +358,9 @@ export function foldStallChunk(fold: StallFold | undefined, profile: CpuProfile,
     at += deltas[i] ?? 0;
     const next = i + 1 < samples.length ? at + (deltas[i + 1] ?? 0) : profile.endTime;
     const node = byId.get(samples[i]!);
+    const duration = Math.max(0, next - at);
+    if (node?.callFrame.functionName === "(program)") into.programUs = (into.programUs ?? 0) + duration;
+    if (node?.callFrame.functionName === "(idle)") into.idleUs = (into.idleUs ?? 0) + duration;
     if (!node || bookkeeping.includes(node.callFrame.functionName)) continue;
     let seen = attributed.get(node.id);
     if (seen === undefined) {
@@ -401,6 +407,14 @@ export function foldStallChunk(fold: StallFold | undefined, profile: CpuProfile,
       attributed.set(node.id, seen);
     }
     const us = Math.max(0, next - at);
+    if (seen.scripts.length) {
+      const stack = [...seen.scripts].reverse();
+      const key = JSON.stringify(stack.map(ref => ref.key));
+      const chains = into.chains ??= new Map();
+      const chain = chains.get(key) ?? { stack, us: 0 };
+      chain.us += us;
+      chains.set(key, chain);
+    }
     let self = into.self.get(seen.selfKey);
     if (self === undefined) {
       self = { frame: seen.leaf, us: 0 };
@@ -486,6 +500,10 @@ export function foldThreadUse(use: ThreadUse | undefined, profile: CpuProfile, f
 
 /** W1-T9361: what a `daemon.loop_stall_profile` row names from a stall's fold. */
 export interface StallSummary {
+  program_ms: number;
+  idle_ms: number;
+  unexplained_ms: number;
+  top_chains: { outermost: StallFrameRef; innermost: StallFrameRef; total_ms: number }[];
   /** The summed span of every folded chunk: how much of the stall the row attributes. */
   profiled_ms: number;
   chunks: number;
@@ -501,13 +519,36 @@ export interface StallSummary {
 
 const toMs = (us: number): number => Math.round(us / 1000);
 
+function apportionMs(sharesUs: number[], totalUs: number): number[] {
+  const ms = sharesUs.map(us => Math.floor(us / 1000));
+  const ranked = sharesUs.map((us, i) => ({ i, remainder: us / 1000 - ms[i]! }))
+    .sort((a, b) => b.remainder - a.remainder || a.i - b.i);
+  const leftover = toMs(totalUs) - ms.reduce((sum, value) => sum + value, 0);
+  for (let i = 0; i < leftover; i++) ms[ranked[i]!.i]!++;
+  return ms;
+}
+
 /** The `n` longest entries, longest first. A tie keeps the fold's order: the deeper frame first. */
 function longest(entries: Map<string, StallFoldEntry>, n: number): StallFoldEntry[] {
   return [...entries.values()].sort((a, b) => b.us - a.us).slice(0, n);
 }
 
 export function summarizeStallFold(fold: StallFold, n = LOOP_STALL_TOP_FRAMES): StallSummary {
+  const groups: { stack: { key: string; frame: StallFrameRef }[]; us: number }[] = [];
+  for (const chain of [...(fold.chains?.values() ?? [])].sort((a, b) => b.stack.length - a.stack.length)) {
+    const group = groups.find(g => chain.stack.every((ref, i) => g.stack[i]?.key === ref.key));
+    if (group) group.us += chain.us;
+    else groups.push({ stack: chain.stack, us: chain.us });
+  }
+  const selected = groups.sort((a, b) => b.us - a.us).slice(0, n);
+  const unexplainedUs = Math.max(0, fold.profiledUs - selected.reduce((sum, c) => sum + c.us, 0));
+  const chainMs = apportionMs([...selected.map(c => c.us), unexplainedUs], fold.profiledUs);
   return {
+    program_ms: toMs(fold.programUs ?? 0),
+    idle_ms: toMs(fold.idleUs ?? 0),
+    unexplained_ms: chainMs[selected.length]!,
+    top_chains: selected.map((c, i) => ({ outermost: c.stack[0]!.frame,
+      innermost: c.stack[c.stack.length - 1]!.frame, total_ms: chainMs[i]! })),
     profiled_ms: toMs(fold.profiledUs),
     chunks: fold.chunks,
     top_frames: longest(fold.self, n).map(({ frame, caller, via, us }) => ({ ...frame, self_ms: toMs(us),

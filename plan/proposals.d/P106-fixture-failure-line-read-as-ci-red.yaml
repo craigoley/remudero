@@ -1,0 +1,25 @@
+# P106 — minted by R164 (RETRO-1798651032746). Highest prior id was P105 across the records and the MASTER-PLAN index.
+# test/infra/the-tests-a-build-is-most-likely-to-break-run-before-its-pr-opens.test.ts builds a small repository whose
+# test/reads-text.test.ts fails on purpose, then runs it with the real rule-suite runner. The runner prints to the job's own
+# stdout, so the outer suite passes and its log still carries `rule-checks: failed suites: test/reads-text.test.ts`.
+# R164 ran the suite alone at a7188a165e: 9 pass, 0 fail, and four `failed suites:` lines, each naming files no checkout holds.
+# Two log readers accept that line without asking whether the suite exists: failingRuleSuitesFromCiFailures
+# (src/lib/base-reproduction.ts) and failedSuitesInLog (src/lib/gate-gardener.ts).
+# Evidence, one cycle: four fix rounds in three tasks were sent after the file. W1-T11751 (#25579) and W1-T12044 (#25628)
+# report that CI named it and that the checkout does not hold it. W1-T12039 (#25588) asks twice why it reads `renamedMarker`
+# where it expects `keptMarker`; both words come from the fixture.
+# Not known: which reader handed the line to those rounds, and which real failure, if any, it displaced. That needs the
+# rounds' prompts, which the gather does not print.
+# Remedy: a reader keeps a named suite only when the head under test holds that file, and a suite that runs a fixture
+# repository captures the runner's output instead of inheriting stdout.
+# Distinct from P89 (a real failure line lost above a long listing): here a line that is no failure is read as one.
+# Distinct from P79 (a check goes red on clock or load): here the named suite never ran as a check at all.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
+# identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R166: W1-T13206's fix round (#25726) asks why test/reads-text.test.ts reads `renamedMarker` where it expects `keptMarker`. Both words are the
+# fixture's, so a fourth task was sent after it.
+id: P106
+title: 'A passing suite prints its fixture''s failure line, and the CI log readers hand it to a fix round'
+status: open
+falsifier: 'grep: suiteHeldByHead in src/lib/base-reproduction.ts'
+source: 'R164 mint'

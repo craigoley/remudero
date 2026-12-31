@@ -7,6 +7,10 @@
 # whole seconds and no gathered run carries it.
 # R162: four merges carry a run-shaped branch with a whole-second suffix that no gathered run owns: W1-T19909 #25394, W1-T19948
 # #25460, W1-T19952 #25476 and W1-T19954 #25496.
+# R164: W1-T20054's trailer is refused against #25642, merged from run-W1-T20054-1798640600000; the suffix ends in whole seconds and no
+# gathered run carries it.
+# R166: W1-T20110's trailer is refused against #25672, merged from run-W1-T20110-1798652741000, and W1-T20054's against #25642 again. Both suffixes
+# end in whole seconds and no gathered run carries either.
 id: P64
 title: 'A run-<id>-<epochMs> branch is not evidence that a run existed'
 status: open

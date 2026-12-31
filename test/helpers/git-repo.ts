@@ -29,17 +29,14 @@
  * for a new one: `scripts/mkdtemp-callsite-check.mjs` (a pre-commit gate, W1-T2773) statically
  * refuses a NEW `mkdtempSync` callsite whose prefix does not itself start `rmd-` — it cannot see
  * the runtime monkeypatch, only the source. This fixture therefore prefixes with
- * {@link RMD_TMP_PREFIX} directly, satisfying the static gate on its own terms and needing the
- * runtime shim only as the same backstop every other call site already has. A fixture-local
- * `try/finally` would only ever duplicate the exit-handler sweep, so this fixture does not carry
- * one — `cleanup()` is offered for a caller that wants its dir gone mid-test, never required for
- * correctness.
+ * the `rmd-` marker via `makeTempDir`. The exit sweep removes the process's cached templates.
+ * Scoped copies are also cleaned up at the end of their scope, and `cleanup()` lets callers
+ * remove a copy mid-test.
  */
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { cpSync, existsSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { RMD_TMP_PREFIX } from "../../src/lib/tmp.js";
+import { makeTempDir } from "../../src/lib/tmp.js";
 import { ownedFixtureDir, type FixtureScope } from "./owned-fixture-dir.js";
 
 /**
@@ -66,6 +63,9 @@ GIT_ENV[`GIT_CONFIG_KEY_${configIndex}`] = "maintenance.auto";
 GIT_ENV[`GIT_CONFIG_VALUE_${configIndex}`] = "false";
 GIT_ENV.GIT_CONFIG_COUNT = String(configIndex + 1);
 
+const templates = new Map<string, string>();
+const copyOptions = { recursive: true, verbatimSymlinks: true };
+
 export interface GitRepoOpts {
   /** Reclaim this fresh fixture at test/suite completion; exit cleanup remains a backstop. */
   scope?: FixtureScope;
@@ -73,13 +73,15 @@ export interface GitRepoOpts {
   bare?: boolean;
   /** Initial branch name. Default "main". */
   branch?: string;
-  /** Seed one commit (an empty `README.md`) once the repo exists. Ignored for `bare: true`
+  /** Seed one empty commit once the repo exists. Ignored for `bare: true`
    *  (nothing to commit into). Default true for a non-bare repo, so the common case — "give me
    *  a repo with a HEAD" — needs no opts at all. */
   seedCommit?: boolean;
   /** `git clone` this path/url instead of `git init` — the shape a working checkout of a bare
    *  origin needs. Mutually exclusive with `bare`/`seedCommit`, which are ignored when set. */
   cloneFrom?: string;
+  /** Run Git init and seed again instead of reusing the template's initial commit. */
+  fresh?: boolean;
   /** `mkdtempSync` prefix. Cosmetic only (distinguishes fixtures in a directory listing);
    *  default "git-repo". */
   kind?: string;
@@ -108,6 +110,34 @@ function runGit(dir: string, args: string[]): string {
   return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: GIT_ENV, maxBuffer: 1 << 28 }).trim();
 }
 
+function fixtureDirectory(scope: FixtureScope | undefined, kind: string): string {
+  return scope ? ownedFixtureDir(scope, kind).dir : makeTempDir(kind);
+}
+
+function templateFor(key: string, build: (dir: string) => void): string {
+  const cached = templates.get(key);
+  // A suite can remove the private TMPDIR that held an earlier template.
+  if (cached !== undefined && existsSync(cached)) return cached;
+  const dir = makeTempDir("git-template");
+  try {
+    build(dir);
+  } catch (error) {
+    rmSync(dir, { recursive: true, force: true });
+    throw error;
+  }
+  templates.set(key, dir);
+  return dir;
+}
+
+function initialize(dir: string, bare: boolean, branch: string, seedCommit: boolean): void {
+  runGit(dir, ["init", "--quiet", ...(bare ? ["--bare"] : []), "-b", branch]);
+  if (seedCommit) runGit(dir, ["commit", "--quiet", "--allow-empty", "-m", "initial commit"]);
+}
+
+function cloneInto(from: string, dir: string): void {
+  execFileSync("git", ["clone", "--quiet", from, dir], { encoding: "utf8", env: GIT_ENV });
+}
+
 function wrap(dir: string): GitRepo {
   return {
     dir,
@@ -133,28 +163,45 @@ function wrap(dir: string): GitRepo {
  */
 export function gitRepo(opts: GitRepoOpts = {}): GitRepo {
   const { bare = false, branch = "main", seedCommit = !bare, kind = "git-repo", cloneFrom } = opts;
-  const dir = opts.scope ? ownedFixtureDir(opts.scope, kind).dir :
-    mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}${kind}-`));
+  const dir = fixtureDirectory(opts.scope, kind);
+  const seeded = seedCommit && !bare;
   if (cloneFrom !== undefined) {
-    execFileSync("git", ["clone", "--quiet", cloneFrom, dir], { encoding: "utf8", env: GIT_ENV });
+    // The caller's origin can advance between calls. Clone its current contents.
+    cloneInto(cloneFrom, dir);
+  } else if (opts.fresh) {
+    initialize(dir, bare, branch, seeded);
   } else {
-    runGit(dir, bare ? ["init", "--quiet", "--bare", "-b", branch] : ["init", "--quiet", "-b", branch]);
+    const template = templateFor(JSON.stringify([bare, branch, seeded]),
+      (path) => initialize(path, bare, branch, seeded));
+    cpSync(template, dir, copyOptions);
   }
-  const repo = wrap(dir);
-  if (seedCommit && !bare && cloneFrom === undefined) {
-    execFileSync("git", ["-C", dir, "commit", "--quiet", "--allow-empty", "-m", "initial commit"], {
-      encoding: "utf8",
-      env: GIT_ENV,
-    });
-  }
-  return repo;
+  return wrap(dir);
 }
 
 export interface OriginWithCloneOpts {
-  /** Reclaim the origin and its seed repository at test/suite completion. */
+  /** Reclaim the origin at test/suite completion. */
   scope?: FixtureScope;
   /** Files (path relative to the repository root, then content) in the one commit on `main`. */
   seed?: Record<string, string>;
+  /** Rebuild the seed commit and clone for this call. */
+  fresh?: boolean;
+}
+
+function populate(origin: string, files: [string, string][], fresh: boolean): void {
+  const seed = gitRepo({ seedCommit: false, kind: "origin-seed", fresh });
+  try {
+    for (const [rel, content] of files) {
+      const path = join(seed.dir, rel);
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, content);
+    }
+    seed.git("add", "-A");
+    seed.git("commit", "--quiet", "--allow-empty", "-m", "chore: seed");
+    seed.addRemote("origin", origin);
+    seed.git("push", "--quiet", "origin", "main");
+  } finally {
+    seed.cleanup();
+  }
 }
 
 /**
@@ -162,16 +209,37 @@ export interface OriginWithCloneOpts {
  * of a checkout that pushes to its own remote. `cloneDir` must not exist yet; the caller owns it.
  */
 export function originWithClone(cloneDir: string, opts: OriginWithCloneOpts = {}): { origin: GitRepo; clone: GitRepo } {
-  const origin = gitRepo({ bare: true, scope: opts.scope, kind: "origin" });
-  const seed = gitRepo({ scope: opts.scope, seedCommit: false, kind: "origin-seed" });
-  for (const [rel, content] of Object.entries(opts.seed ?? {})) {
-    mkdirSync(dirname(join(seed.dir, rel)), { recursive: true });
-    writeFileSync(join(seed.dir, rel), content);
+  const files = Object.entries(opts.seed ?? {});
+  const origin = fixtureDirectory(opts.scope, "origin");
+  if (opts.fresh) {
+    initialize(origin, true, "main", false);
+    populate(origin, files, true);
+    cloneInto(origin, cloneDir);
+  } else {
+    let createdCloneRoot: string | undefined;
+    try {
+      const template = templateFor(JSON.stringify(["origin", files]), (dir) => {
+        const bare = join(dir, "origin");
+        mkdirSync(bare);
+        initialize(bare, true, "main", false);
+        populate(bare, files, false);
+        cloneInto(bare, join(dir, "clone"));
+      });
+      cpSync(join(template, "origin"), origin, copyOptions);
+      if (!existsSync(cloneDir)) createdCloneRoot = mkdirSync(cloneDir, { recursive: true });
+      if (createdCloneRoot !== undefined) {
+        cpSync(join(template, "clone"), cloneDir, copyOptions);
+        runGit(cloneDir, ["remote", "set-url", "origin", origin]);
+      }
+    } catch (error) {
+      if (createdCloneRoot !== undefined) rmSync(createdCloneRoot, { recursive: true, force: true });
+      rmSync(origin, { recursive: true, force: true });
+      throw error;
+    }
+    if (createdCloneRoot === undefined) {
+      // Keep Git's handling of an existing destination, including an empty directory.
+      cloneInto(origin, cloneDir);
+    }
   }
-  seed.git("add", "-A");
-  seed.git("commit", "--quiet", "--allow-empty", "-m", "chore: seed");
-  seed.addRemote("origin", origin.dir);
-  seed.git("push", "--quiet", "origin", "main");
-  execFileSync("git", ["clone", "--quiet", origin.dir, cloneDir], { encoding: "utf8", env: GIT_ENV });
-  return { origin, clone: wrap(cloneDir) };
+  return { origin: wrap(origin), clone: wrap(cloneDir) };
 }

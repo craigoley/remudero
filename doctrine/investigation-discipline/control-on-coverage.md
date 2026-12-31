@@ -1,4 +1,4 @@
-- **Control a multi-form glob on COVERAGE (was every form opened?), not on a match — a glob naming
+- **Control a multi-form glob on coverage (was every form opened?), not on a match. A glob naming
   one form answers from the other silently.**
   *(Index line retired 2026-10-11: the W1-T3323 bullet below stated the trap, not the control that catches it. It is kept verbatim; its id resolves here through `doctrine/merged-rules.json`.)*
 

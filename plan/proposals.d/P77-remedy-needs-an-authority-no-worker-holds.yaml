@@ -18,6 +18,10 @@
 # W1-T18881, W1-T19831 and W1-T19655 each ask someone else to correct their own PR body.
 # R163: W1-T19937 was dispatched again (W1-T19937-1798598824320, 02:47Z) after R162 recorded that only an authorized session can read the
 # Azure export, and it ends by asking for the same export.
+# R164: W1-T10264 (#25646) cannot change a default until an operator records a template policy choice, and W1-T12044 (#25628) says the operator
+# must release every rewrite by hand until the admission rules list its tasks.
+# R166: W1-T13399's fix round (#25730) could finish only after an operator withdrew one constraint and added a `replaces_pinned` entry to the task
+# record; no worker may do either.
 id: P77
 title: 'A gate whose remedy needs an authority no worker holds is a deadlock re-dispatch cannot clear'
 status: open

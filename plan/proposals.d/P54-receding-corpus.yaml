@@ -24,6 +24,9 @@
 # as dropped.
 # R162: D-10's lifetime reading falls from 25 runs (7,660 killed / 945 survived) to 6 (1,884 / 204) in one cycle with no stamped
 # cause: a lifetime total that shrinks.
+# R165: D-10's lifetime reading falls again, from 6 runs (1,884 killed / 204 survived), printed three cycles running, to 5 (1,580 / 165).
+# R166: the Architect-lane table covers 2026-12-28T09:11Z to 12-31T04:12Z and holds one `retro` row, stamped 23:55Z on 12-30. R164 and R165 ran
+# inside that window, and R165 read a $3.74 row for R164; neither run has a row now. The window's stated ends are not its coverage.
 id: P54
 title: 'A rolling window labelled historical is not the same measurement twice'
 status: open

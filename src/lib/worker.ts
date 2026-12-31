@@ -112,11 +112,14 @@ import {
 } from "./claude-model-health.js";
 import { claudeCandidatesFrom, loadMountsNamingUnknownKeys, mountsPath, resolveClaudeModelAlias, subscriptionOnlyModel, type CapabilityLadder, type Mount } from "./mounts.js";
 import {
+  effortExperimentArmForTask,
   experimentDrawSeed,
   experimentIntentionToTreat,
   experimentTaskIdentity,
   ROUTING_EXPERIMENTS,
   routingExperimentFor,
+  solEffortExperiment,
+  type EffortExperimentAssignment,
   type ExperimentIntentionToTreat,
 } from "./routing-experiments.js";
 import { codexTrialCostUsd, routeCodexModelTrial, routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./model-trial.js";
@@ -134,7 +137,7 @@ import { foreignPackage, hashInstallInputs, installHoldsLockedPackages, linkedIn
 import { installCommand, installToolError, resolveInstallTool } from "./install-tool.js";
 import { configuredDependencySeedRoot, primeRefusalReceipt, SEED_PRIME_RECOVERY, seedPrimeChildEnv,
   type DependencyGenerationRefusalReceipt, type DependencySeedResult } from "./dependency-seeds.js";
-import { refreshCanonicalSeed } from "./typecheck-buildinfo.js";
+import { canonicalBuildInfo, hasUsableTypecheckBuildInfo, installedTypescriptVersion, modulesOwnerRoot, refreshCanonicalSeed, worktreeBuildInfoPath } from "./typecheck-buildinfo.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { ghExec, ghJson } from "./github-transport.js";
 import type { ClosingReferenceGuardResult } from "./closing-reference-guard.js";
@@ -200,6 +203,7 @@ import {
   type StderrSink,
 } from "./worker-containment.js";
 import {
+  type CashRequestTokens,
   abandonProviderWindowMeasurement,
   beginProviderWindowMeasurement,
   claudeCapacityFromUsage,
@@ -244,6 +248,9 @@ import {
   type ProviderSelection,
   type ProviderMixing,
   selectWorkerProvider,
+  pipelineValueShadowSelection,
+  readPipelineValueAdvantage,
+  type PipelineValueShadow,
   routingDrawValue,
   type ProviderWindowConsumption,
   type ProviderWindowMeasurement,
@@ -298,6 +305,9 @@ export interface TokenUsage {
   output: number;
   cacheRead: number;
   cacheCreation: number;
+  /** W1-T20106: the part of these counts whose requests were billed at the model's long-context rate. Present, zeros
+   *  included, only on a cash run of a model whose rate depends on one request's size. */
+  longContext?: CashRequestTokens;
 }
 
 /** SDK 0.3.209 ModelUsage: map keys name models actually used, possibly different from the requested model. */
@@ -600,7 +610,12 @@ export interface WorkerSelectionAssignment {
     /** WHY: the rule that fired, what it weighed, and each subscription's headroom at that moment. */
     decision?: RoutingDecision;
     propensity?: RoutingPropensity;
+    /** W1-T12148: the choice the auction would have made with each weight multiplied by the provider's measured advantage on
+     *  this pipeline. Present when two or more providers were eligible; it changes no routing. */
+    pipeline_value_shadow?: PipelineValueShadow;
     experiment?: ExperimentIntentionToTreat;
+    /** W1-T12150: the effort arm a Codex build on the current Sol ran under; absent outside the effort experiment. */
+    effort_experiment?: EffortExperimentAssignment;
     model_trial?: ModelTrialAssignment;
     model_trial_elsewhere?: ModelTrialAssignment; // the task's trial, on a call that went to another provider
   };
@@ -909,11 +924,9 @@ export function workerLedgerFields(r: WorkerResult): {
     // Fixture defaults only; collectWorkerResult populates both explicitly (W1-T2245).
     compaction_configured: r.compactionConfigured ?? false,
     compaction_failures: r.compactionFailures ?? [],
-    // Per-call wall-clock, mirrored verbatim off `WorkerResult.workerDurationMs`. `undefined`, never a guessed 0, on a fixture that never
-    // spawned; JSON.stringify then drops the key entirely — the same "absent, never guessed" discipline `max_turns` keeps (W1-T477).
+    // Mirror workerDurationMs; unspawned fixtures omit it rather than guessing 0 (W1-T477).
     worker_duration_ms: r.workerDurationMs,
-    // Additive and observational: a row with no safeguard refusal and no observed stop reason carries none of these keys, so
-    // it stays byte-identical to before. `safeguard_refusal_category` is `null` (key present) when a refusal named none.
+    // Omit unobserved safeguard/stop keys; a refusal without a category records null.
     ...(r.safeguardRefusal
       ? {
           safeguard_refusal_category: r.safeguardRefusal.category,
@@ -1919,10 +1932,8 @@ export function resolveDispatchLaneToolBound(lane: string, provider: string = "c
   }
   const bound = byProvider[provider];
   if (bound !== undefined) return bound;
-  // FAIL CLOSED ON THE PROVIDER AXIS TOO (W1-T3656). A lane with no entry for this provider has not been ruled eligible for it -- alert_fix
-  // is the live example, since it commits and pushes and the check-runner deliberately cannot. Falling back to the Claude list would route
-  // a lane whose surface the adapter cannot honour, and the spawn would throw deeper in with a worse message; falling back to a SMALLER
-  // list would be W1-T3616's narrowing by the back door.
+  // Fail closed for ineligible providers (W1-T3656): alert_fix needs git writes the check-runner lacks.
+  // Claude fallback could exceed the adapter's surface; a smaller list silently narrows it (W1-T3616).
   throw new Error(
     `dispatch lane '${lane}' declares no tool bound for provider '${provider}' — refusing rather than ` +
       `borrowing another provider's list (W1-T3656). Declare one, or do not route this lane there.`,
@@ -1988,6 +1999,9 @@ export function workerSelectionAssignment(
     capabilities?: CapabilityLadder;
     /** W1-T14200: the auction's clock and reset curve, so `considered` records the eligibility it used. */
     headroomTiming?: ProviderHeadroomTiming;
+    /** W1-T12150: the effort arm this assignment drew; its effort replaces the mount's. */
+    effortExperiment?: EffortExperimentAssignment;
+    pipelineValueShadow?: PipelineValueShadow;
   },
 ): WorkerSelectionAssignment {
   const selected = input.capacity;
@@ -2008,7 +2022,7 @@ export function workerSelectionAssignment(
     selected: {
       provider: input.provider,
       model: recordedModel,
-      effort: input.effort ?? selected?.effort ?? args.effort ?? DEFAULT_EFFORT_LABEL,
+      effort: input.effortExperiment?.assignedEffort ?? input.effort ?? selected?.effort ?? args.effort ?? DEFAULT_EFFORT_LABEL,
       ...(selected?.accountLabel ? { accountLabel: selected.accountLabel } : {}),
     },
     routing: {
@@ -2038,13 +2052,57 @@ export function workerSelectionAssignment(
         unavailableReason: decision.rule.endsWith("-fallback") ? "no-eligible-candidates"
           : decision.rule === "cash-trial" ? "assigned-by-cash-trial" : undefined,
       }),
+      ...(input.pipelineValueShadow ? { pipeline_value_shadow: input.pipelineValueShadow } : {}),
       ...(experiment ? { experiment } : {}),
+      ...(input.effortExperiment ? { effort_experiment: input.effortExperiment } : {}),
       // Cash keeps one elsewhere, and the Claude trial's wins.
       ...(args.codexTrial ? { [input.provider === "codex" ? "model_trial" : "model_trial_elsewhere"]: args.codexTrial } : {}),
       ...(args.modelTrial ? { [input.provider === "claude" ? "model_trial" : "model_trial_elsewhere"]: args.modelTrial } : {}),
     },
     candidates: (input.capacities ?? (selected ? [selected] : [])).slice(0, 8).map(selectionCandidateSnapshot),
   };
+}
+
+/**
+ * W1-T12150: the effort arm of a Codex spawn, or undefined outside the effort experiment. Only build work (the implement
+ * class, never the disposable review sandbox) that the mount gives the current Sol at high effort joins. The current Sol is
+ * the first Sol of the Codex balanced high row of the table the router loaded; a table with no such row assigns nothing.
+ */
+function codexBuildEffortArm(
+  args: Pick<SpawnWorkerArgs, "taskId" | "workerClass" | "sandboxIntent" | "ruleLookup">,
+  route: { provider: WorkerProviderId; model?: string; effort?: string; capability?: CodexModelTier; capabilities?: CapabilityLadder },
+): EffortExperimentAssignment | undefined {
+  const row = route.capabilities?.codex.balanced?.high;
+  const currentSol = row === undefined ? undefined
+    : codexCandidatesForCapability(route.capabilities, "balanced", "high").find((model) => model.endsWith("-sol"));
+  const work = workerClassOf(args) === "implement" && args.sandboxIntent !== "disposable-review" ? "build" : "other";
+  return effortExperimentArmForTask(solEffortExperiment(currentSol), {
+    taskId: args.taskId, provider: route.provider, model: route.model, capability: route.capability, effort: route.effort, work,
+  });
+}
+
+/** W1-T12148: what the auction would have chosen had each weight carried the provider's measured advantage on this pipeline.
+ *  It draws between the candidates the auction drew between, so a preference or an exclusion holds in both: `differs` counts
+ *  only what the advantage moves. Every eligible provider's multiplier is recorded, drawn or not. */
+async function pipelineValueShadow(
+  args: Pick<SpawnWorkerArgs, "workerClass" | "sandboxIntent" | "ruleLookup" | "effort">,
+  auction: { selection: ProviderSelection; capacities: ProviderCapacity[]; reservePercent: number; draw: number | RoutingDrawSeed;
+    mixing?: ProviderMixing; timing: ProviderHeadroomTiming; capability?: CodexModelTier; stateDir: string },
+): Promise<PipelineValueShadow | undefined> {
+  const eligible = auction.capacities.filter((capacity) => providerEligibility(capacity, auction.reservePercent, auction.timing).eligible);
+  if (eligible.length < 2) return undefined;
+  const drawn = auction.selection.draw?.probabilities ?? [];
+  const work = workerClassOf(args);
+  const pipeline = work === "implement" ? "build" : work === "fix" || work === "review" ? work : null;
+  const advantage = await readPipelineValueAdvantage(auction.stateDir, pipeline,
+    { capability: auction.capability, effort: args.effort }, auction.timing.nowMs);
+  const shadow = pipelineValueShadowSelection(
+    eligible.filter((capacity) => drawn.some((entry) => entry.provider === capacity.provider)),
+    auction.reservePercent, auction.draw, advantage, auction.timing, auction.mixing);
+  return { pipeline, ...advantage,
+    multipliers: Object.fromEntries(eligible.map(({ provider }) => [provider, advantage.multipliers[provider] ?? 1])),
+    provider: shadow.provider, probabilities: { auction: drawn, shadow: shadow.draw?.probabilities ?? [] },
+    differs: shadow.provider !== auction.selection.provider };
 }
 
 /** W1-T10382: a credits-lane arm is never drawn beside subscription headroom, so it cannot enrol an experiment. */
@@ -2816,15 +2874,14 @@ export function workerExecutionForProvider(args: Pick<SpawnWorkerArgs,
 export { currentWorkerSpawnScope, runInWorkerSpawnScope, workerSpawnRetiredBy, WorkerSpawnRetiredError, type WorkerSpawnScope } from "./worker-provider.js";
 import { workerSpawnRetiredBy, WorkerSpawnRetiredError } from "./worker-provider.js";
 
-export async function spawnWorker(args: SpawnWorkerArgs): Promise<WorkerResult> {
+type WorkerMountRequest = Pick<SpawnWorkerArgs, "model" | "effort">;
+
+export async function spawnWorker(
+  args: SpawnWorkerArgs,
+  mountRequest: WorkerMountRequest = { model: args.model, effort: args.effort },
+): Promise<WorkerResult> {
   // W1-T13868: a wrapper may replace this call's result with its own error; the call's table keeps the result's model.
   forgetReturnedServedModel();
-  const result = await spawnWorkerUnobserved(args);
-  observeReturnedServedModel(result);
-  return result;
-}
-
-async function spawnWorkerUnobserved(args: SpawnWorkerArgs): Promise<WorkerResult> {
   const attemptId = randomUUID();
   let assignment: WorkerSelectionAssignment | undefined;
   const onSelectionAssignment = args.onSelectionAssignment;
@@ -2836,12 +2893,13 @@ async function spawnWorkerUnobserved(args: SpawnWorkerArgs): Promise<WorkerResul
       assignment = snapshot;
     },
   } : args;
-  const result = await spawnWorkerImpl({ ...spawnArgs, workerSpawnAttemptId: attemptId });
+  const result = await spawnWorkerImpl({ ...spawnArgs, workerSpawnAttemptId: attemptId }, mountRequest);
   result.executionEvidence = workerExecutionEvidence(attemptId, result, assignment);
+  observeReturnedServedModel(result);
   return result;
 }
 
-async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
+async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountRequest): Promise<WorkerResult> {
   const privateRegistry = runtimeInstanceRegistryPrivateFile();
   const selectedRealHome = privateRegistry === undefined ? undefined : process.env.HOME ?? homedir();
   if (privateRegistry !== undefined) {
@@ -3012,7 +3070,13 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   }
   // A reviewer mount normally pins its provider. A re-admission exclusion takes precedence only when it names that provider.
   if (args.mountProvider && args.excludeProviders?.includes(args.mountProvider) &&
-      args.routingFallback?.rule !== "overflow-fallback") args.mountProvider = undefined;
+      args.routingFallback?.rule !== "overflow-fallback") {
+    // A spawn pinned to one cash deployment has no other route: the auction would hand that model to an excluded provider.
+    if (args.cashPinnedDeployment !== undefined) {
+      throw new Error(`this spawn is pinned to ${args.mountProvider}:${args.cashPinnedDeployment}, and its caller excluded ${args.mountProvider}`);
+    }
+    args.mountProvider = undefined;
+  }
   if (args.mountProvider && !enabledWorkerProviders(config).includes(args.mountProvider)) {
     throw new Error(`mount provider '${args.mountProvider}' is not enabled by the committed host config`);
   }
@@ -3047,10 +3111,10 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     const pinned = routingPolicy.codexModelPreference;
     if (!tier || args.mountProvider || !providers.includes("codex") || config.workerProviders?.codexModel !== undefined ||
         config.workerProviders?.codexModels?.[tier] !== undefined ||
-        (pinned?.capability === tier && pinned.effort === (args.effort ?? "default"))) return undefined;
+        (pinned?.capability === tier && pinned.effort === (mountRequest.effort ?? "default"))) return undefined;
     const byEffort = capabilities?.codex[tier];
     return routeCodexModelTrial({ taskId: args.taskId, workerClass: workerClassOf(args),
-      row: (args.effort ? byEffort?.[args.effort] : undefined) ?? byEffort?.medium,
+      row: (mountRequest.effort ? byEffort?.[mountRequest.effort] : undefined) ?? byEffort?.medium,
       stateDir: join(config.root, "state"), trials: args.providerRouting?.codexModelTrials });
   };
   let codexArm = codexTrialFor(requestedCapability);
@@ -3086,6 +3150,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   let routedClaudePreferenceBypass: { provider: WorkerProviderId; reason: string } | undefined;
   let routedCapabilityPreference: WorkerSelectionAssignment["routing"]["capabilityPreference"];
   let routedRolePreference: { role: string; provider: WorkerProviderId } | undefined;
+  let routedPipelineValueShadow: PipelineValueShadow | undefined;
   if (providers.length === 1 && providers[0] === "claude" && claudeHealthRoute && !claudeHealthRoute.eligible) {
     const capacity = unavailableClaudeCapacity(claudeHealthRoute);
     try {
@@ -3143,20 +3208,20 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       const tier = codexCapability ?? requestedCapability;
       const arm = codexTrialFor(tier);
       return (args.providerRouting?.readCodex ?? readCodexCapacity)(config, {
-        requestedModel: args.model,
-        requestedEffort: args.effort,
+        requestedModel: mountRequest.model,
+        requestedEffort: mountRequest.effort,
         // W1-T13447: the task reaches the Codex model selection, which applies the Sol trial's arm itself, and a
         // preference says whether it is the operator's console policy or the fix learner's re-read.
         ...(args.taskId ? { taskId: args.taskId } : {}),
         // A preferred model stands the Sol and Terra trials aside, so the two never both move one task.
-        ...(arm ? { preferredModel: { capability: tier!, effort: args.effort ?? "default", model: arm.model } } : preferred ? { preferredModel: preferred,
+        ...(arm ? { preferredModel: { capability: tier!, effort: mountRequest.effort ?? "default", model: arm.model } } : preferred ? { preferredModel: preferred,
           preferenceSource: preferred === routingPolicy.codexModelPreference ? "operator" as const : "fix-learner" as const } : {}),
         ...(codexCapability ? { codexCapability } : {}),
         ...(codexCapability && economyFirst?.reason ? { economyReason: economyFirst.reason } : {}),
         ...(refusedModels.length > 0 ? { refusedModels } : {}),
         reservePercent,
         headroomTiming,
-        ...(args.model && capabilities ? { capabilities } : {}),
+        ...(mountRequest.model && capabilities ? { capabilities } : {}),
       });
     };
     let capacities = await Promise.all(
@@ -3209,6 +3274,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     };
     let selection: ProviderSelection;
     let preferenceBypass: ProviderRoutingWriteInput["preferenceBypass"];
+    let drew: { reservePercent: number; draw: number | RoutingDrawSeed; mixing?: ProviderMixing };
     try {
       const auction: ReturnType<typeof policyForCapability> = startsOnEconomy
         ? { policy: { ...routingPolicy, preference: "codex" } }
@@ -3246,7 +3312,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         else {
           const preferred = byPreference(capacities);
           const learning = await applyFixLearner({
-            args, learned, capacities, seed: routingDrawValue(keyed).seed, capability: requestedCapability, capabilities,
+            args: args.modelTrial ? { ...args, effort: mountRequest.effort } : args,
+            learned, capacities, seed: routingDrawValue(keyed).seed, capability: requestedCapability, capabilities,
             codexPreference: routingPolicy.codexModelPreference ?? args.codexTrial, reservePercent: routingPolicy.reservePercent, headroomTiming, readCodexFor,
             ...(preferred && !preferred.preferenceBypass ? { only: preferred.selection.provider } : {}),
           });
@@ -3279,6 +3346,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         : selectWorkerProviderWithExclusions(capacities, auction.policy, draw, args.excludeProviders, headroomTiming,
           args.crossLabExclusion);
       selection = routed.selection;
+      drew = { reservePercent: auction.policy.reservePercent, draw, mixing: fixLearning?.mixing };
       preferenceBypass = routed.preferenceBypass;
       assignmentExclusionUnhonoured = routed.exclusion_unhonoured;
       const learnedProbabilities = selection.draw?.learned?.probabilities;
@@ -3313,7 +3381,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           economyFirst: undefined,
           ...(fallback.routingFallback ? { routingFallback: { ...fallback.routingFallback, headroomTiming } } : {}),
           mountProvider,
-        });
+        }, mountRequest);
       };
       if (error instanceof ProviderCapacityBlockedError && args.mountProvider === undefined && subscriptionOnly && !deferred) {
         const divertTools = args.cashTools ?? args.tools;
@@ -3430,6 +3498,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       publishProviderRoutingStatus({ ...statusBase, state: "blocked", capacities });
       throw error;
     }
+    if (selection.provider === "codex" && args.modelTrial) args = { ...args, ...mountRequest };
     publishProviderRoutingStatus({ ...statusBase, state: "selected", capacities, selection, preferenceBypass });
     console.error(
       JSON.stringify({
@@ -3465,6 +3534,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         })),
       }),
     );
+    routedPipelineValueShadow = await pipelineValueShadow(args, { ...drew, selection, capacities, timing: headroomTiming,
+      capability: startsOnEconomy ? economyCapability : requestedCapability, stateDir: join(config.root, "state") });
     if (selection.provider === "codex") {
       args.assertProviderProven?.("codex", selection.capacity.model);
       const spawnCodex: NonNullable<NonNullable<SpawnWorkerArgs["providerRouting"]>["spawnCodex"]> =
@@ -3476,11 +3547,17 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       if (args.providerRouting?.spawnCodex === undefined) {
         assertLiveSpawnAllowed(`spawnCodexWorker for task ${args.taskId ?? "<no taskId>"}`);
       }
+      // W1-T12150: a build in the effort experiment runs at its arm's effort; every other spawn keeps its mount's.
+      const effortExperiment = codexBuildEffortArm(args, { provider: "codex", model: selection.capacity.model,
+        effort: selection.capacity.effort ?? args.effort, capability: startsOnEconomy ? economyCapability : requestedCapability,
+        capabilities });
+      const codexCapacity = effortExperiment ? { ...selection.capacity, effort: effortExperiment.assignedEffort } : selection.capacity;
       // The ledger sink runs before any Codex worker home is materialized or capacity is charged.
       const selectionAssignmentId = emitWorkerSelectionAssignment(args, {
         provider: "codex",
         model: selection.capacity.model,
         effort: selection.capacity.effort,
+        effortExperiment,
         capacity: selection.capacity,
         capacities,
         mode: "multi-provider",
@@ -3491,6 +3568,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         preferenceBypass,
         capabilityPreference: routedCapabilityPreference,
         rolePreference: routedRolePreference,
+        pipelineValueShadow: routedPipelineValueShadow,
         capability: startsOnEconomy ? economyCapability : requestedCapability,
         exclusion_unhonoured: assignmentExclusionUnhonoured,
       });
@@ -3501,7 +3579,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         // process boundary while the worker's SHELL still read the operator's exported value from `$HOME/.bashrc`.
         materializeWorkerHome({ workerHome, realHome, platform: args.keychain?.platform });
         measurement = await beginSelectedCapacityMeasurement(args, config, selection, capabilities);
-        const result = await runCodex({ ...args, workerHome, zdotdir: workerZdotdir(config) }, config, selection.capacity);
+        const result = await runCodex({ ...args, workerHome, zdotdir: workerZdotdir(config) }, config, codexCapacity);
         // A trial arm is costed at its registered price: a new release has no price row, and a trial needs its cost.
         if (codexArm?.price && codexArm.model === selection.capacity.model && result.tokenUsageState === "observed") {
           result.notionalCostUsd = codexTrialCostUsd(codexArm.price, result.tokens);
@@ -3564,6 +3642,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     routedClaudePreferenceBypass = preferenceBypass;
   }
   if (args.mountProvider === "codex") {
+    if (args.modelTrial) args = { ...args, ...mountRequest };
     // No ProviderCapacity is read or fabricated on this path. The mount is the authority for
     // choosing Codex; capacity remains an auction-only concept.
     const named = args.model !== undefined && modelAllowed(args.model, config) &&
@@ -3615,7 +3694,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         return await spawnWorker({
           ...args,
           mountProvider: undefined,
-        });
+        }, mountRequest);
       } catch (error) {
         if (!(error instanceof ProviderCapacityBlockedError)) throw error;
       }
@@ -3687,7 +3766,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
             ...args,
             mountProvider: undefined,
             cashDeferred: deferral,
-          });
+          }, mountRequest);
         } catch (error) {
           if (!(error instanceof ProviderCapacityBlockedError)) throw error;
           console.error(JSON.stringify({ event: "worker.provider.cash_deferral_unserved", deployment: deferral.deployment,
@@ -3837,7 +3916,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           signal: cashController.signal,
           cashSonnetEmergency: false,
           routingFallback: { rule: "cash-fallback", capacities: args.routingFallback?.capacities ?? [], headroomTiming },
-        });
+        }, mountRequest);
       }
       return result;
     } catch (error) {
@@ -4110,6 +4189,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       preferenceBypass: routedClaudePreferenceBypass,
       capabilityPreference: routedCapabilityPreference,
       rolePreference: routedRolePreference,
+      pipelineValueShadow: routedPipelineValueShadow,
       capability: requestedCapability,
       exclusion_unhonoured: assignmentExclusionUnhonoured,
     });
@@ -7629,8 +7709,103 @@ function finishWorktreeAdd(repoDir: string, worktreePath: string, deps: Worktree
   // The clone this tree hangs off runs no typecheck of its own: refresh its seed from the linked install's, so the
   // tree's first `npm run typecheck` starts warm. Silent unless a seed existed and could not be written.
   const seed = refreshCanonicalSeed(worktreePath);
-  if (seed === "mismatch" || seed === "unwritable") deps.log?.("worktree.typecheck_seed_failed", { worktreePath, outcome: seed });
+  if (seed === "mismatch" || seed === "unwritable") {
+    const observation = typecheckSeedFailureObservation(worktreePath);
+    deps.log?.("worktree.typecheck_seed_failed", {
+      worktreePath, outcome: seed, observedAfterRefresh: true, ...observation,
+    });
+    if (seed === "mismatch" && Array.isArray(observation.donors) && observation.donors[0]?.reason === "version-mismatch") {
+      try { retireSupersededWholeTypecheckSeed(worktreePath); }
+      catch (error) {
+        deps.log?.("worktree.typecheck_seed_failed", { worktreePath, outcome: "unwritable", operation: "retire-superseded-whole", error: String(error) });
+      }
+    }
+  }
   routeFleetTscEntry(repoDir, worktreePath, deps);
+}
+
+/** One open file gives the text and the identity, so a replacement between two reads of the path can't mix them. */
+function readOpenedFile(path: string): { text: string; dev: number; ino: number; mtimeMs: number } {
+  const fd = openSync(path, "r");
+  try {
+    const { dev, ino, mtimeMs } = fstatSync(fd);
+    return { text: readFileSync(fd, "utf8"), dev, ino, mtimeMs };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// A compiler upgrade followed by checks in parts leaves the old whole-check donor behind indefinitely.
+// Retire only that incompatible cache, AFTER recording the failure and proving a complete newer replacement
+// reached the canonical checkout. Neither corrupt donors nor incomplete/failed replacements qualify.
+function retireSupersededWholeTypecheckSeed(worktreePath: string): void {
+  const owner = modulesOwnerRoot(worktreePath), canonical = canonicalBuildInfo(worktreePath);
+  const donor = owner === undefined ? undefined : worktreeBuildInfoPath(owner);
+  const version = installedTypescriptVersion(worktreePath);
+  if (donor === undefined || canonical === undefined || version === undefined || resolve(donor) === resolve(canonical.buildInfo)) return;
+  const before = readOpenedFile(donor), info = JSON.parse(before.text) as { version?: unknown } | null;
+  if (info === null || typeof info !== "object" || typeof info.version !== "string" || info.version === version) return;
+  const names = readdirSync(dirname(donor)).filter((name) => /^rmd-typecheck\.\d+of\d+\.tsbuildinfo$/.test(name));
+  for (const name of names) {
+    const match = /^rmd-typecheck\.1of(\d+)\.tsbuildinfo$/.exec(name);
+    if (match === null) continue;
+    const count = Number(match[1]);
+    if (!Number.isSafeInteger(count) || count < 2 || count > names.length) continue;
+    const complete = Array.from({ length: count }, (_, i) => `rmd-typecheck.${i + 1}of${count}.tsbuildinfo`).every((part) => {
+      const source = join(dirname(donor), part), target = join(dirname(canonical.buildInfo), part);
+      return hasUsableTypecheckBuildInfo(source, version) && hasUsableTypecheckBuildInfo(target, version) &&
+        statSync(source).mtimeMs > before.mtimeMs && statSync(target).mtimeMs >= statSync(source).mtimeMs;
+    });
+    if (!complete) continue;
+    // Move the pathname out of the way, then identify what was actually moved. A whole check may
+    // atomically replace the donor between the validation above and this rename.
+    const retired = `${donor}.${process.pid}.${randomUUID()}.retired`;
+    try { renameSync(donor, retired); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    const moved = readOpenedFile(retired);
+    if (moved.dev === before.dev && moved.ino === before.ino && moved.text === before.text) {
+      unlinkSync(retired);
+      return;
+    }
+    // The rename caught a newer donor. Restore it without replacing anything a concurrent check
+    // has published at the original path; a hard link makes that check-and-restore atomic.
+    try { fs.linkSync(retired, donor); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    unlinkSync(retired);
+    return;
+  }
+}
+
+// These are observations AFTER refresh, not its decision: a concurrent compiler can replace a donor between reads.
+function typecheckSeedFailureObservation(worktreePath: string): Record<string, unknown> {
+  const compilerVersion = installedTypescriptVersion(worktreePath) ?? null;
+  const donorRoot = modulesOwnerRoot(worktreePath) ?? null;
+  const donor = donorRoot === null ? undefined : worktreeBuildInfoPath(donorRoot);
+  try {
+    const names = donor === undefined ? [] : [basename(donor), ...readdirSync(dirname(donor))
+      .filter((name) => /^rmd-typecheck\.\d+of\d+\.tsbuildinfo$/.test(name)).sort()];
+    const donors = names.map((name) => {
+      const path = join(dirname(donor!), name);
+      let text: string;
+      try { text = readFileSync(path, "utf8"); }
+      catch (error) { return { path, donorVersion: null, reason: "unreadable", error: String(error) }; }
+      let info: unknown;
+      try { info = JSON.parse(text); }
+      catch (error) { return { path, donorVersion: null, reason: "invalid-json", error: String(error) }; }
+      if (info === null || typeof info !== "object") return { path, donorVersion: null, reason: "invalid-object" };
+      const version = (info as { version?: unknown }).version;
+      return { path, donorVersion: typeof version === "string" ? version : null,
+        reason: typeof version !== "string" ? "missing-version" : version !== compilerVersion ? "version-mismatch" : "compatible" };
+    });
+    return { compilerVersion, donorRoot, donors };
+  } catch (error) {
+    return { compilerVersion, donorRoot, reason: "observation-unavailable", error: String(error) };
+  }
 }
 
 /** W1-T9405: only a managed cut may change its linked, fleet-owned install; never an operator/CI donor. */
@@ -9692,6 +9867,9 @@ export async function startWorkerEgressProxy(
   const sockets = new Set<Socket>();
   const track = (socket: Socket) => {
     sockets.add(socket);
+    // INVARIANT owned-error: every socket of this proxy has a listener for its whole life. Node takes its own off a client
+    // before the "connect" and "upgrade" events, so a refused client that dropped its connection ended the daemon.
+    socket.on("error", () => socket.destroy());
     socket.once("close", () => sockets.delete(socket));
     socket.setTimeout(EGRESS_IDLE_MS, () => socket.destroy());
     return socket;
@@ -9757,7 +9935,6 @@ export async function startWorkerEgressProxy(
   });
   const socks = createTcpServer((client) => {
     track(client);
-    client.on("error", () => client.destroy());
     let buffer = Buffer.alloc(0);
     let greeted = false;
     const receive = (data: Buffer) => {

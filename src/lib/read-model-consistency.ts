@@ -16,6 +16,7 @@
 import { createHash } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
 import { basename, dirname, join } from "node:path";
+import { recordBoardFactRemovals } from "./board-resume.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { tryEscalate, type EscalateDeps, type Escalation } from "./escalate.js";
@@ -525,7 +526,6 @@ function healWindow(db: ReadModelDb, lease: ReadModelLease, c: WindowComparison,
     const seen = db.prepare("INSERT OR IGNORE INTO seen(ts_ms, h) VALUES(?, ?)");
     const fact = db.prepare("INSERT INTO fact(ts, ts_ms, step, task_id, run_id, body) VALUES(?, ?, ?, ?, ?, ?)");
     let changed = 0;
-    for (const seq of c.factCorrupt) changed += drop.run(seq).changes;
     for (const key of c.missing) {
       const id = c.ids.get(key)!;
       changed += seen.run(id.tsMs, id.h).changes;
@@ -536,6 +536,9 @@ function healWindow(db: ReadModelDb, lease: ReadModelLease, c: WindowComparison,
       fact.run(ledgerLineIdentity(line).ts, c.ids.get(key)!.tsMs, cols.step, cols.task, cols.run, line);
       changed++;
     }
+    // Allocate replacements while the old tail still exists so SQLite assigns them later positions.
+    recordBoardFactRemovals(db, c.factCorrupt);
+    for (const seq of c.factCorrupt) changed += drop.run(seq).changes;
     if (c.projectionMissing.length + c.projectionExtra.length > 0) {
       for (const row of c.projectionExtra) changed += db.prepare(`DELETE FROM ${row.table} WHERE ts_ms = ? AND h = ?`).run(row.tsMs, row.h).changes;
       const present = new Set(db.prepare("SELECT name FROM sqlite_master WHERE type = 'table'").all().map((row) => String(row.name)));

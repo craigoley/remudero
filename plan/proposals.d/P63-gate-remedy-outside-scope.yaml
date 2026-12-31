@@ -19,6 +19,15 @@
 # R162: W1-T19122 (#25497) needs two step classifications in test/every-live-ledger-decision-step-survives-rotation.test.ts, and
 # W1-T19954 (#25472) needs two contract digests pinned in tests outside its scope, before their checks can pass.
 # R163: W1-T19902's fix round (#25478) asks for a scope amendment covering one test file, then a second review of the unchanged head.
+# R164: W1-T12030 (#25605) must wire its new gate through package.json and a workflow, both outside its scope. Fix rounds on
+# W1-T12039 (#25588), W1-T11155 (#25595), W1-T19888 (#25581) and W1-T11966 (#25638) each ask for an amendment covering a test file.
+# R165: W1-T13760 (#25654) needs an amendment adding test/workspace-retirement-safety.test.ts, whose installer assertion contradicts its
+# criterion 2, and W1-T19991 (#25670) needs the MASTER-PLAN index line for the record it settles.
+# R166: eight tasks ask for a file outside their scope in one pass. Five change behaviour that a named test still pins: W1-T18499 (#25720, the
+# auto-mode receipt), W1-T13399 (#25730, the friction gardener's escalation), W1-T13765 (#25732, the pointer's reader list), W1-T13206 (#25726,
+# a one-write assertion) and W1-T13385 (#25735, five ledger suites). The others are W1-T20189 (#25716, the host-capability fixture list), W1-T11165
+# (#25721, retention in src/lib/ledger.ts) and W1-T13766 (daemon, serve and host-script companions). A pinned expectation is readable at filing:
+# search test/ for the declared symbols and name each suite that asserts the old value, before the first run is paid for.
 id: P63
 title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open
