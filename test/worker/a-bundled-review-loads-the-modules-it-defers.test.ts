@@ -4,7 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { test, type TestContext } from "node:test";
+import { after, before, describe, test } from "node:test";
 import { parseSync } from "@swc/core";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -20,7 +20,7 @@ const runTask = CHILD_ENTRIES.find(entry => entry.name === "run-task")!;
 const publisher = "test/review/live-review-publisher-has-server-identity.test.ts";
 const escalation = "test/a-proof-run-that-cannot-load-is-not-unmet.test.ts";
 
-function isolatedStore(t: TestContext) {
+function isolatedStore(t: { after(cleanup: () => void): void }) {
   const store = mkdtempSync(join(tmpdir(), "rmd-bundled-review-"));
   t.after(() => rmSync(store, { recursive: true, force: true }));
   const outDir = join(store, OUT_DIR);
@@ -47,27 +47,60 @@ function isolatedStore(t: TestContext) {
   return { store, outDir, plan, env, bundle, lintArgs };
 }
 
-test("test/worker/a-bundled-review-loads-the-modules-it-defers.test.ts", async t => {
-  const { store, outDir, plan, env, bundle } = isolatedStore(t);
-  const entries = [runTask, { name: "publisher", source: publisher }, { name: "escalation", source: escalation }];
-  await buildChildEntries({ root: REPO_ROOT, entries, workers: [], outDir, layoutDir: OUT_DIR });
+describe("test/worker/a-bundled-review-loads-the-modules-it-defers.test.ts", { concurrency: false }, () => {
+  let fixture: ReturnType<typeof isolatedStore>;
+  let cleanup: (() => void) | undefined;
+  before(() => {
+    fixture = isolatedStore({ after: hook => { cleanup = hook; } });
+  });
+  after(() => cleanup?.());
+
+  const publisherEntry = { name: "publisher", source: publisher };
+  const escalationEntry = { name: "escalation", source: escalation };
   const publisherTest = "the default publisher reader confirms the existing review without rejudging or reposting";
   const escalationTest = "cannot-evaluate posts pending and escalates once for the same head";
   const testArgs = (name: string, title: string) =>
-    ["--test", "--test-reporter=spec", `--test-name-pattern=${title}`, bundle(name)];
-  for (const [args, expected] of [
-    [[bundle("run-task"), "lint-plan", "--offline", "--all", "--plan", plan, "--repo-root", store], "rmd lint-plan: 0 task(s) checked"],
-    [testArgs("publisher", publisherTest), `✔ ${publisherTest}`],
-    [testArgs("escalation", escalationTest), `✔ ${escalationTest}`],
-  ] as const) {
-    const child = spawnSync(process.execPath, args, {
+    ["--test", "--test-reporter=spec", `--test-name-pattern=${title}`, fixture.bundle(name)];
+
+  test("W1-T20334 criterion 3: the default publisher and escalation bundles pass their named tests from the same isolated store", async () => {
+    const { store, outDir, env, lintArgs } = fixture;
+    const entries = [runTask, publisherEntry, escalationEntry];
+    await buildChildEntries({ root: REPO_ROOT, entries, workers: [], outDir, layoutDir: OUT_DIR });
+    for (const [args, expected] of [
+      [lintArgs, "rmd lint-plan: 0 task(s) checked"],
+      [testArgs(publisherEntry.name, publisherTest), `✔ ${publisherTest}`],
+      [testArgs(escalationEntry.name, escalationTest), `✔ ${escalationTest}`],
+    ] as const) {
+      const child = spawnSync(process.execPath, args, {
+        cwd: store, env, encoding: "utf8", timeout: 30_000,
+      });
+      const output = child.stdout + child.stderr;
+      assert.ifError(child.error);
+      assert.equal(child.status, 0, output);
+      assert.ok(output.includes(expected), output);
+    }
+  });
+
+  async function assertExternalBundleFails(entry: Entry, title: string) {
+    const { store, outDir, env } = fixture;
+    await buildChildEntries({ root: REPO_ROOT, entries: [entry], workers: [], outDir, layoutDir: OUT_DIR, packages: "external" });
+    const child = spawnSync(process.execPath, testArgs(entry.name, title), {
       cwd: store, env, encoding: "utf8", timeout: 30_000,
     });
     const output = child.stdout + child.stderr;
     assert.ifError(child.error);
-    assert.equal(child.status, 0, output);
-    assert.ok(output.includes(expected), output);
+    assert.equal(child.signal, null, output);
+    assert.notEqual(child.status, 0, output);
+    assert.match(output, /Error \[ERR_MODULE_NOT_FOUND\]: Cannot find package 'yaml'/, output);
   }
+
+  test("W1-T20334 criterion 1: the external publisher bundle fails with ERR_MODULE_NOT_FOUND from the isolated store", async () => {
+    await assertExternalBundleFails(publisherEntry, publisherTest);
+  });
+
+  test("W1-T20334 criterion 2: the external escalation bundle fails with ERR_MODULE_NOT_FOUND from the isolated store", async () => {
+    await assertExternalBundleFails(escalationEntry, escalationTest);
+  });
 });
 
 test("W1-T20113 criterion 1: the packages-external run-task bundle keeps yaml as a bare import", async t => {

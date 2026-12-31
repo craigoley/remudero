@@ -3,10 +3,10 @@ import { test } from "node:test";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
-import { deriveFixLineageInput, SITE_FIX_LINEAGE_FILE } from "#src/lib/field-trials-fix-lineage.js";
+import { deriveFixLineageInput, revealsWithheldCases, SITE_FIX_LINEAGE_FILE } from "#src/lib/field-trials-fix-lineage.js";
 import { fixLineageSource, type FieldTrialsConsent } from "#src/lib/field-trials-flow.js";
 import type { ModelFieldNoteBody } from "#src/lib/field-trials-field-note.js";
-import { syncFieldNoteSiteImport, SITE_IMPORT_BRANCH } from "#src/lib/field-trials-site-import.js";
+import { SITE_CONSENTED_DATA_BRANCH, siteImportBranchFor, syncFieldNoteSiteImport } from "#src/lib/field-trials-site-import.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
@@ -57,7 +57,7 @@ test("field-trials fix-lineage: skipped arms are counted per reason and never fo
     { arm: "other-lab", reason: "fix-attempt", count: 12 }]);
   assert.equal(input.pairs.length, 1);
   const thin = lines.filter(r => r.arm !== "C" || !String(r.case_key).endsWith("-0") && !String(r.case_key).endsWith("-1") && !String(r.case_key).endsWith("-2"));
-  assert.deepEqual(derived(thin).input.skipped.map(r => r.arm), ["other-lab"]);
+  assert.deepEqual(derived(thin).input.skipped, []);
   const missing = ledger().map(r => ({ ...r, notional_cost_usd: null, wall_ms: null }));
   assert.equal(derived(missing).input.rows[0]!.medianUsd, null);
   assert.equal(derived(missing).input.rows[0]!.medianMinutes, null);
@@ -93,7 +93,7 @@ test("field-trials fix-lineage: the site import stages the file and an unchanged
       if (path.endsWith("/git/trees")) { assert.deepEqual(body.tree.map((r: Row) => r.path), expectedFiles); content = body.tree.find((r: Row) => r.path === SITE_FIX_LINEAGE_FILE).content; return { sha: "tree" }; }
       return { sha: "commit" };
     }
-    if (path.includes("/git/refs")) { assert.ok(path.includes(SITE_IMPORT_BRANCH)); return {}; }
+    if (path.includes("/git/refs")) { assert.ok(path.includes(SITE_CONSENTED_DATA_BRANCH)); return {}; }
     if (args[1]!.includes("/pulls?head=")) return [];
     if (path.endsWith("/pulls")) { opened++; return { number: 1, html_url: "https://github.com/site/pull/1" }; }
     throw new Error(args.join(" "));
@@ -148,4 +148,43 @@ test("W1-T19659 criterion 1: the Fixes file holds the keys, arm names and reason
 test("W1-T19659 criterion 2: with skipped arms but no graded row the Fixes file is withheld", () => {
   const lines = ledger().map(r => r.arm === undefined ? r : { ...r, skipped_reason: "fix-attempt", shadow_verdict: null });
   assert.deepEqual(deriveFixLineageInput(lines), { state: "withheld", reason: "no-row-reaches-the-case-minimum" });
+});
+
+/** Every case again under a second fixer model of the first arm, for the first `cases` cases only. */
+function withThinModel(cases: number): Row[] {
+  return [...ledger(), ...ledger().filter(r => Number(String(r.case_key).split("-").at(-1)) < cases)
+    .map(r => ({ ...r, case_key: `${r.case_key}-more`, ...(r.arm === "A" ? { fixer_model: "thin-fixer" } : {}) }))];
+}
+
+test("W1-T20329 criterion 1: a comparison counts only cases of rows that the file shows", () => {
+  const { input } = derived(withThinModel(4));
+  const total = (armA: string, armB: string) => {
+    const p = input.pairs.find(pair => pair.armA === armA && pair.armB === armB)!;
+    return p.bothPass + p.bothFail + p.onlyA + p.onlyB;
+  };
+  assert.deepEqual(input.rows.map(r => [r.arm, r.cases]), [["fresh", 12], ["fresh-notes", 16], ["fork", 16], ["other-lab", 16]]);
+  assert.equal(total("fresh", "fresh-notes"), 12, "the four cases of the withheld row are not in the comparison");
+  assert.equal(total("fresh-notes", "fork"), 16);
+  assert.ok(!JSON.stringify(input).includes("thin-fixer"));
+  assert.equal(revealsWithheldCases(input), false);
+  const row = (arm: string, passes: number) => ({ arm, cases: 12, passes });
+  const pair = { armA: "fresh", armB: "fork", bothPass: 8, bothFail: 4, onlyA: 0, onlyB: 0 };
+  assert.equal(revealsWithheldCases({ rows: [row("fresh", 8), row("fork", 8)], pairs: [pair] }), false);
+  for (const more of [{ bothPass: 9 }, { bothFail: 5 }, { onlyA: 1 }, { onlyB: 1 }]) {
+    assert.equal(revealsWithheldCases({ rows: [row("fresh", 8), row("fork", 8)], pairs: [{ ...pair, ...more }] }), true, JSON.stringify(more));
+  }
+});
+
+test("W1-T20329 criterion 2: the skip counts are shown only when no case is withheld", () => {
+  const skipping = (lines: Row[]) => lines.map(r => r.arm === "D" ? { ...r, skipped_reason: "case-setup", shadow_verdict: null } : r);
+  assert.deepEqual(derived(skipping(ledger())).input.skipped, [{ arm: "other-lab", reason: "case-setup", count: 12 }]);
+  assert.deepEqual(derived(skipping(withThinModel(4))).input.skipped, [], "beside a thin row");
+  const unjudged = skipping(ledger()).map(r => r.arm === "C" && r.case_key === "private-case-0" ? { ...r, shadow_verdict: "unavailable" } : r);
+  assert.deepEqual(derived(unjudged).input.skipped, [], "beside a case without a verdict");
+});
+
+test("W1-T20329 criterion 3: the Fixes file alone or with other approved figures goes to the branch that the fleet merges", () => {
+  assert.equal(siteImportBranchFor([SITE_FIX_LINEAGE_FILE]), SITE_CONSENTED_DATA_BRANCH);
+  assert.equal(siteImportBranchFor([SITE_FIX_LINEAGE_FILE, "data/model-trials.json"]), SITE_CONSENTED_DATA_BRANCH);
+  assert.notEqual(siteImportBranchFor([SITE_FIX_LINEAGE_FILE, "data/a-new-kind.json"]), SITE_CONSENTED_DATA_BRANCH);
 });
