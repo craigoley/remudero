@@ -361,6 +361,7 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
           ...(options.handOffAtPrOpen !== undefined ? { handOffAtPrOpen: options.handOffAtPrOpen } : {}),
           ...(options.pairedTrialHost !== undefined ? { pairedTrialHost: options.pairedTrialHost } : {}),
           ...(options.comparisonHold !== undefined ? { comparisonHold: options.comparisonHold } : {}),
+          ...(options.reviewsWaiting !== undefined ? { reviewsWaiting: options.reviewsWaiting } : {}),
           ...(planSnapshot ? { planSnapshot } : {}),
           ...(spec.value.probeVerdictsServed ? { sharedProbeVerdicts: sharedProbeVerdicts(deps.verdictPipe ?? openVerdictFd) } : {}),
           atAgentWait: deps.atAgentWait ?? (() => collectAtAgentWait()),

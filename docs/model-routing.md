@@ -257,6 +257,28 @@ Historical assignments, ledger entries, telemetry and experiment receipts keep t
 model IDs so results can still be compared with the current ladder. Cash deployment ordering
 continues to use measured task shapes, context limits, and per-request receipts.
 
+### A measured share of balanced builds can go to the headroom auction (W1-T20385)
+
+Balanced work prefers Codex, so a balanced build goes there also while Claude has room to spare.
+`capabilities.preference_cohort` in `.remudero/mounts.yaml` names a sample of builds that enter the
+normal auction then, which weighs both subscriptions by headroom and time to reset.
+
+- `share` is the part of the builds in the sample, from 0 to 1. **The shipped value is 0: no build
+  moves.** The task id decides, so every attempt at a task gets the same answer.
+- A sampled build leaves its preference only when Claude's reading is fresh, each of its windows
+  has more than `review_reserve_percent` left, and no green pull request waited for a review when
+  the daemon let the build in. In every other case, and when a reading is missing, it goes to
+  Codex at once.
+- A later turn of a build that began on Codex stays there: a new provider would start from a
+  summary only.
+- Only builds are sampled. Reviews, fix rounds and an operator's own provider choice are not. The
+  auction for a sampled build has the same credits and cash limits as before.
+- The `worker.assignment` row keeps the answer in `routing.capabilityPreference.cohort`: the
+  cohort's `id` and an `outcome`. The sample is drawn last: `stood-aside` is a build the auction
+  placed, `not-sampled` is one that could have moved and is the group to compare with, and any other
+  word is the reason a build could not move.
+- To roll back, set `share` to 0. Change `id` for a new sample.
+
 ## What is measured
 
 Every worker assignment already writes an immutable `worker.assignment` ledger event before the
