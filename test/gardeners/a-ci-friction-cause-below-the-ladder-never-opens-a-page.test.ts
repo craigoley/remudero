@@ -59,7 +59,6 @@ function usedUp(key: string) {
 const PAGES_A_PERSON: Array<[string, string, ReturnType<typeof usedUp> | undefined]> = [
   ["no code owns it", "check:ci-log:mystery-gate", undefined],
   ["its remedy rungs are used up", "check:stubborn", usedUp("check:stubborn")],
-  ["it is a repeated hand fix", "hand_fix:src/lib/sweep.ts", undefined],
 ];
 
 for (const [why, key, evidence] of PAGES_A_PERSON) {
