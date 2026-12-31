@@ -82,7 +82,9 @@ test("W1-T20441: a line that mentions no task and no step is never parsed", () =
     assert.equal(keep(JSON.stringify({ ts: at(1), task_id: "DAEMON", step: "daemon.alive" })), false);
     assert.equal(parsed, 0, "a line with nothing to look up costs a search only");
     assert.equal(keep(JSON.stringify(TASK_ROWS[0])), true);
-    assert.equal(parsed, 1, "a line that mentions a task is judged by its own fields");
+    assert.equal(parsed, 0, "a task's own row is known by its leading fields, so only the read parses it");
+    assert.equal(keep(JSON.stringify(REPORTS[0])), false);
+    assert.equal(parsed, 1, "control: a line that only mentions a task is judged by its own fields");
   } finally {
     JSON.parse = original;
   }

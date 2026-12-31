@@ -406,11 +406,15 @@ export function projectionLines(tasks: Plan["tasks"]): (line: string) => boolean
   const mentions = holdsAnyOf([...CREDIT_STEPS].map(step => token(String(step))));
   const names = namesPlanTask({ tasks });
   const ids: ReadonlySet<unknown> = new Set(tasks.map(task => task.id));
+  const looksUp = (row: Row): boolean => CREDIT_STEPS.has(row.step) || ids.has(row.task_id) || ids.has(row.task);
   return line => {
     if (!mentions(line) && !names(line)) return false;
+    // The row's own fields come first in nearly every line, so a line that is kept is parsed once, by the read.
+    const leading = /[{,]"(\w+)":"([^"\\]*)"/y;
+    for (let field = leading.exec(line); field; field = leading.exec(line)) if (looksUp({ [field[1]!]: field[2] })) return true;
     try {
       const row = JSON.parse(line) as Row | null;
-      return !row || typeof row !== "object" || Array.isArray(row) || CREDIT_STEPS.has(row.step) || ids.has(row.task_id) || ids.has(row.task);
+      return !row || typeof row !== "object" || Array.isArray(row) || looksUp(row);
     } catch {
       // deliberate: a kept line that does not parse makes the read throw, as it did before this filter.
       return true;
