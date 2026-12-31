@@ -1,7 +1,11 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 import * as arm from "#src/lib/arm-auto-merge.js";
 import { systemClock } from "#src/lib/clock.js";
+import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
+import { readLedgerLines } from "#src/lib/status.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const PR = "https://github.com/craigoley/remudero/pull/9138";
 const HEAD = "head11165";
@@ -107,6 +111,29 @@ describe("test/github/a-plan-pr-held-on-unknown-mergeability-is-re-read-once-git
       ...[undefined, "20000", NaN, Infinity, -1].map((settle_ms) => ({ step, settle_ms })),
     ]), undefined);
     assert.equal(arm.measuredPlanPrSettleWait([{ step, settle_ms: 0 }]), 0);
+  });
+
+  test("W1-T11165 criterion 2: emitted settle samples survive rotation and teach the next arm", (t) => {
+    const time = clock(t);
+    const dir = ownedFixtureDir(t, "plan-pr-settle-retention").dir;
+    const path = join(dir, "ledger.ndjson");
+    const first = scenario(time, [], { settleRead: 2, readMs: 19_000 }).run();
+    arm.logArmAttribution((step, extra) => appendLedger(path,
+      { run_id: "review-plan-pr", task_id: "W1-T11165", step, ...extra },
+      { ceilingBytes: Number.MAX_SAFE_INTEGER }),
+    first.outcome, PR, "W1-T11165", "review", { head_sha: HEAD }, undefined, first.directMergePreflight);
+    assert.equal(arm.measuredPlanPrSettleWait(readLedgerLines(path)), 21_000);
+    for (let i = 0; i < 50; i++) {
+      appendLedger(path, { run_id: "sweep", task_id: "SWEEP", step: "ci.polling", detail: "x".repeat(256) },
+        { ceilingBytes: Number.MAX_SAFE_INTEGER });
+    }
+    assert.equal(rotateLedger(path, { ceilingBytes: 4_000 }).rotated, true);
+    const live = readLedgerLines(path);
+    assert.equal(live.some((row) => row.step === "ci.polling"), false, "control: rotation archived ordinary rows");
+    assert.equal(arm.measuredPlanPrSettleWait(live), 21_000);
+    const next = scenario(time, live, { settleRead: 8 });
+    assert.equal(next.run().outcome, "direct-merged");
+    assert.deepEqual(next.sleeps, [2_000, 2_000, 2_000, 2_000, 4_000, 8_000, 1_000]);
   });
 
   test("W1-T11165 criterion 2: without settled rows the hold says fallback and keeps exactly three re-reads", (t) => {

@@ -1113,6 +1113,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T1215: attribution for arms merged behind a refused verdict. W1-T16859: unreadable-guard receipts.
   "automerge.armed",
   "automerge.direct_merge_updated", // W1-T17015: OWN_FILES_REFRESH_BOUND's count; see OPEN_PR_RECEIPT_STEPS (ledger-carry.ts).
+  "automerge.plan_pr_mergeability_settled", // The plan arm learns its p90 wait from these samples after rotation.
   "automerge.clean_status_direct_merge", // W1-T17015: a merge that settles W1-T17010's own-file hold.
   OWN_FILES_LAP_STEP, // W1-T17010: the settled-lap sample the own-file hold's expiry reads.
   "automerge.arm_skipped",
