@@ -10,6 +10,8 @@
 # its epoch, merged #25491 for the same task.
 # R164: W1-T20054 was worked twice. A branch no gathered run owns, dated 14:23Z by its epoch, merged #25642 at 15:15Z; the recorded run
 # started second, at 14:30Z.
+# R168: five tasks in under three hours (2026-12-31). A branch no gathered run owns started first by its epoch, a recorded run was dispatched 5 to 24
+# minutes later, and the branch merged: W1-T20416 #25869 (dispatched twice), W1-T20431 #25891, W1-T20449 #25900, W1-T20450 #25895 and W1-T20453 #25903.
 id: P66
 title: 'Two authoring lanes draw from one board with no claim primitive, so one task id is worked twice'
 status: open
