@@ -72,6 +72,7 @@ test("W1-T20444 criterion 2: a board saved after the pass is usable when the che
 test("W1-T20444 criterion 3: a priced row of a step that is not kept stays in the store", (t) => {
   const f = builtByOldCode(t);
   f.start(T0 + 2 * HOUR);
+  assert.deepEqual(f.stored(), ["r5"], "the pass itself leaves it: a later check would only put it back");
   f.checkAll();
   assert.deepEqual(f.stored(), ["r5"]);
 });
