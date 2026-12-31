@@ -740,6 +740,8 @@ export function staleRulingPins(records: RulingPins[], main: Map<string, string>
 
 interface MachineJudgeState {
   unansweredWithdrawn?: Record<string, string>;
+  /** W1-T18446: each withdrawal a landing refused: the record's pin, when, and how many refusals in a row. */
+  withdrawalRefused?: Record<string, { pin: string; at: string; count: number }>;
   /** W1-T19179: when each asked-for drop was rendered. A record a person opens again after it is left alone. */
   riskStopDropped?: Record<string, string>;
   operatorDeclined?: Record<string, string>;
@@ -1052,7 +1054,7 @@ export interface MachineJudgeReport {
   retired?: string[];
   /** W1-T9043: machine escalations withdrawn after {@link MACHINE_JUDGE_UNANSWERED_WITHDRAW_DAYS} days with no ruling. */
   withdrawn?: string[];
-  /** W1-T10371: records rule 4 holds queued, with no model call, no re-ask and no inbox ask. */
+  /** W1-T10371: records rule 4 holds queued, with no model call, no re-ask and no inbox ask. Never one also in `withdrawn`. */
   held?: string[];
 }
 
@@ -1304,6 +1306,7 @@ function riskStopWithdrawalReason(w: { drop: RiskStopDrop; successor?: Task }, a
  * {@link MACHINE_JUDGE_UNANSWERED_WITHDRAW_DAYS} days with no ruling. A ruling is an edit to the record (it re-pins),
  * `rmd approve` (an operator release), a judge PR the operator closed (declined), or any
  * {@link MachineJudgePorts.operatorRulings} entry at or after the escalation. Each of those keeps the record parked.
+ * W1-T18446: a withdrawal that was refused is left out until its wait ends ({@link withdrawalWaits}).
  */
 function unansweredEscalations(c: {
   ports: MachineJudgePorts;
@@ -1316,7 +1319,7 @@ function unansweredEscalations(c: {
   const nowMs = c.ports.clock.now();
   const aged = c.plan.tasks.filter((t) =>
     t.author_class === "machine" && parkedEscalation(t, c.released) && !c.excluded.has(judgementFamily(t)) &&
-    c.state.declined?.[t.id] !== t.risk_ruling!.pin && (escalationAgeDays(t, nowMs) ?? -1) >= MACHINE_JUDGE_UNANSWERED_WITHDRAW_DAYS);
+    c.state.declined?.[t.id] !== t.risk_ruling!.pin && !withdrawalWaits(c.state, t, nowMs) && (escalationAgeDays(t, nowMs) ?? -1) >= MACHINE_JUDGE_UNANSWERED_WITHDRAW_DAYS);
   if (aged.length === 0) return [];
   let ruledAt: (taskId: string) => string | undefined;
   try {
@@ -1333,6 +1336,21 @@ function unansweredEscalations(c: {
     const ageDays = escalationAgeDays(task, nowMs)!;
     return [{ task, ageDays, band: escalationAgeBand(ageDays), escalatedAt }];
   });
+}
+
+/** W1-T18446: whether a refused withdrawal still waits. The wait doubles with each refusal in a row, because one refused
+ *  record costs its whole landing a pass; a record whose pin changed does not wait. */
+function withdrawalWaits(state: MachineJudgeState, task: Task, nowMs: number): boolean {
+  const refused = state.withdrawalRefused?.[task.id];
+  return refused?.pin === taskRulingPin(task) && Date.parse(refused.at) + reaskIntervalMs(undefined, refused.count - 1) > nowMs;
+}
+
+/** W1-T18446: book one refused withdrawal. Nothing was withdrawn or declined, so neither is recorded. */
+function noteRefusedWithdrawal(state: MachineJudgeState, task: Task, atIso: string): void {
+  const pin = taskRulingPin(task);
+  const prior = state.withdrawalRefused?.[task.id];
+  (state.withdrawalRefused ??= {})[task.id] = { pin, at: atIso, count: prior?.pin === pin ? prior.count + 1 : 1 };
+  delete state.unansweredWithdrawn?.[task.id];
 }
 
 /** The `retirement:` note an unanswered withdrawal carries: the age, and the ruling that withdrew it. */
@@ -1821,7 +1839,8 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
       reasons: judged.ruling.reasons,
     });
   }
-  const withdraw = unansweredEscalations({ ports, plan, state, released, excluded }).filter((w) => !decisions.has(w.task.id));
+  // W1-T18446: a rule-4 hold only keeps a record quiet, so it does not stop the withdrawal; a retire or a release does.
+  const withdraw = unansweredEscalations({ ports, plan, state, released, excluded }).filter((w) => (decisions.get(w.task.id)?.verdict ?? "hold") === "hold");
   const reasks = await reaskParkedEscalations({
     ports, plan, state, report, records, released, reapproval: releaseEvidence.reapproval, excluded, isMerged, policy,
     room: ports.limit === undefined ? Infinity : ports.limit - undecided.length, withdrawing: new Set(withdraw.map((w) => w.task.id)),
@@ -1917,7 +1936,7 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
           ? { refused: `${task.id} changed since its unanswered escalation was read` }
           : renderRetiredShard(text, relPath, unansweredWithdrawalReason(w, ports.clock.iso()), "withdrawn");
         if ("refused" in out) {
-          (state.declined ??= {})[task.id] = taskRulingPin(task);
+          noteRefusedWithdrawal(state, task, ports.clock.iso());
           report.refused.push(task.id);
           ports.log("machine_judge.refused", { task_id: task.id, reason: out.refused, unanswered: true });
           continue;
@@ -2058,17 +2077,20 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
       });
       // W1-T17745: the plan-PR preflight names the records it refused. Each is held at its pin like any refused ruling,
       // so it is judged again once it changes; the others keep their saved rulings and land without it on the next pass.
+      // W1-T18446: a refused withdrawal is not held at its pin; it is offered again after its wait.
       const refusals = isGardenLandRefused(result) ? result.refused : isGardenLandWaiting(result) ? result.refused ?? [] : [];
       const reasons = new Map(landed.flatMap((l) => refusals.filter((f) => f.path === l.relPath).map((f) => [l.id, f.reason] as const)));
       for (const [id, reason] of reasons) {
         const task = plan.byId.get(id)!;
         const byOperator = ruled.some((r) => r.task.id === id && r.byOperator);
-        if (byOperator) {
+        const unanswered = withdraw.some((w) => w.task.id === id);
+        if (unanswered) noteRefusedWithdrawal(state, task, ports.clock.iso());
+        else if (byOperator) {
           (state.refusedReleases ??= {})[id] = operatorReleasePin(task);
           ports.stageProposal(refusedReleaseProposal(task, reason));
         } else (state.declined ??= {})[id] = taskRulingPin(task);
         report.refused.push(id);
-        ports.log("machine_judge.refused", { task_id: id, reason, by_preflight: true, ...(byOperator ? { operator_release: true } : {}) });
+        ports.log("machine_judge.refused", { task_id: id, reason, by_preflight: true, ...(byOperator ? { operator_release: true } : {}), ...(unanswered ? { unanswered: true } : {}) });
       }
       dropFromReport(report, new Set(reasons.keys()));
       const carried = landed.filter((l) => !reasons.has(l.id));
@@ -2079,8 +2101,10 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
         report.waiting = ids;
       } else {
         report.prUrl = isGardenLandRefused(result) ? result.opened : result;
-        if (report.prUrl) state.pending = { prUrl: report.prUrl, ids, records: carried, repoRoot };
-        else report.unlanded = ids;
+        if (report.prUrl) {
+          state.pending = { prUrl: report.prUrl, ids, records: carried, repoRoot };
+          for (const id of ids) delete state.withdrawalRefused?.[id];
+        } else report.unlanded = ids;
       }
       if (report.unlanded === undefined) ports.log("machine_judge.landed", { pr_url: report.prUrl ?? null, ids, ...(report.waiting ? { waiting: true } : {}) });
       else ports.log("machine_judge.landing_refused", { ids, held: [...reasons.keys()] });
@@ -2088,6 +2112,7 @@ export async function runMachineFilingJudge(ports: MachineJudgePorts): Promise<M
   } finally {
     await ws?.dispose();
   }
+  if (report.held && report.withdrawn) report.held = report.held.filter((id) => !report.withdrawn!.includes(id));
   writeAtomic(statePath, JSON.stringify(state) + "\n");
   return report;
 }
