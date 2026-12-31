@@ -106,6 +106,17 @@ test("W1-T8264: a hand push is classed by the disposition it answered", () => {
   assert.equal(normalizeClassToken("Retry in 45 min after deadbeef1234 on 7 hosts"), "retry-in-after-on-hosts");
 });
 
+test("a person's action quotes the hold its class was read from", () => {
+  const disposed = (pr: number, ts: string, blocker: string, reason: string): LedgerRecord =>
+    ({ step: "sweep.disposed", pr_number: pr, ts, blocker, blocker_owner: "ci", reason });
+  const merged = (pr: number) => ({ pr, at: T("14:00"), kind: "merge" as const, actor: "craigoley", detail: "a fleet PR was merged by a non-fleet actor", ref: "merge" });
+  const reasonFor = (records: LedgerRecord[], pr: number) => fixLaneInventoryOf(records, [], new Map(), { ok: true, interventions: [merged(pr)] }, NOW).next!.charges.map((c) => c.reason);
+  const rows = [disposed(21, T("13:00"), "awaiting-ci", "checks pending; review never posted\nmore"), disposed(21, T("15:00"), "mergeable", "green")];
+  assert.deepEqual(reasonFor(rows, 21), ["craigoley: a fleet PR was merged by a non-fleet actor; the pull request was held by awaiting-ci: checks pending; review never posted"],
+    "the row at the action, not the later one, and only its first line");
+  assert.deepEqual(reasonFor(rows, 22), ["craigoley: a fleet PR was merged by a non-fleet actor; the pull request was held by nothing on record"]);
+});
+
 test("W1-T8264: a hand update-branch and a hand merge are recognised", () => {
   const commit = (oid: string, committedDate: string, message: string, parents: number, login: string | null) =>
     ({ commit: { oid, committedDate, message, parents: { totalCount: parents }, author: { name: login ?? "x", user: login ? { login } : null } } });
