@@ -4,7 +4,7 @@ import { systemClock, type Clock } from "./clock.js";
 import { NEEDS_HUMAN_LABEL, type Escalation } from "./escalate.js";
 import { appendLedger } from "./ledger.js";
 import { PR_TERMINAL_STEP, prUrlKey } from "./ledger-carry.js";
-import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync,
+import { listedLedgerFiles, readLedgerUnionRecords, realLedgerFs,
   type LedgerUnionRecordRead } from "./ledger-union.js";
 import { isRecoveryEscalationCause, reconcilePrRecoveries, type RecoveryObservation } from "./pr-recovery-record.js";
 
@@ -12,20 +12,35 @@ const HISTORY_STEPS = ["pr.recovery.opened", "pr.recovery.acted", "pr.recovery.w
   PR_TERMINAL_STEP, "escalation.issue_opened"];
 const prKey = (pr: { repo: string; pr_number: number }) => `${pr.repo.toLowerCase()}#${pr.pr_number}`;
 
-function createRecoveryHistory() {
-  const memo = createLedgerRotationMemo(rows => rows.filter(row => HISTORY_STEPS.includes(String(row.step))), {
-    holder: "sweep.pr-recovery-history", requireObjects: true, durableDigest: { reducerVersion: "1" },
+async function readRecoveryHistory(stateDir: string): Promise<LedgerUnionRecordRead> {
+  const unread: string[] = [];
+  const sources = new Set<string>();
+  let liveFileRead = false;
+  let torn = 0;
+  let coldExcluded: LedgerUnionRecordRead["coldExcluded"];
+  const rows = await readLedgerUnionRecords(stateDir, {
+    step: HISTORY_STEPS,
+    onUnreadArchive: path => unread.push(path),
+    onUnreadLive: path => unread.push(path),
+    onUnreadDirectory: path => unread.push(path),
+    onMalformedRow: () => { torn++; },
+    onColdExcluded: cold => { coldExcluded = cold; },
+    onSourceRead: source => { sources.add(source.path); if (source.form === "live") liveFileRead = true; },
   });
-  const options = { step: HISTORY_STEPS, refuseIncomplete: true };
+  const corpus = listedLedgerFiles(stateDir, realLedgerFs, path => unread.push(path));
+  const archiveFiles = corpus.rotations.map(entry => entry.path);
+  // A rotation that arrived after the stream finished needs a fresh read, never a partial reconcile.
+  const ok = unread.length === 0 && archiveFiles.every(path => sources.has(path));
   return {
-    read: (stateDir: string) => readLedgerUnionRecordsMemoized(stateDir, memo, options),
-    current: (stateDir: string) => {
-      const pass = memo.pass();
-      const read = readLedgerUnionRecordsSync(stateDir, { ...options, rotationRecords: pass.rotationRecords });
-      // A rotation arriving between the warm read and the lock is left for the next observation.
-      return pass.complete() ? read : { ...read, ok: false };
-    },
+    stateDir, archiveFiles, archiveCount: archiveFiles.length, liveFileRead, unread,
+    unclassified: corpus.unclassified, auxiliary: corpus.auxiliary, ok, rows, torn, filesRead: sources.size,
+    ...(coldExcluded === undefined ? {} : { coldExcluded }),
   };
+}
+
+interface RecoveryHistory {
+  read: (stateDir: string) => Promise<LedgerUnionRecordRead>;
+  current: (stateDir: string) => LedgerUnionRecordRead | Promise<LedgerUnionRecordRead>;
 }
 
 function complete(read: LedgerUnionRecordRead): boolean {
@@ -65,7 +80,7 @@ function withHistory(rows: readonly Record<string, unknown>[], observed: Map<str
 
 export function createPrRecoveryRecorder(
   ledgerPath: string,
-  history: ReturnType<typeof createRecoveryHistory> = createRecoveryHistory(),
+  history: RecoveryHistory = { read: readRecoveryHistory, current: readRecoveryHistory },
   clock: Clock = systemClock,
 ) {
   const stateDir = dirname(ledgerPath);
@@ -76,11 +91,11 @@ export function createPrRecoveryRecorder(
     try {
       const started = clock.now();
       const read = await history.read(stateDir);
-      const historyReadMs = Math.max(0, clock.now() - started);
       if (!complete(read)) return;
       lock = new DatabaseSync(join(stateDir, "pr-recovery.lock.sqlite"), { timeout: 0 });
       lock.exec("BEGIN IMMEDIATE");
-      const current = history.current(stateDir);
+      const current = await history.current(stateDir);
+      const historyReadMs = Math.max(0, clock.now() - started);
       if (!complete(current)) return;
       const result = reconcilePrRecoveries({ priorRows: current.rows,
         observed: withHistory(current.rows, new Map(observations)), nowMs: clock.now() });

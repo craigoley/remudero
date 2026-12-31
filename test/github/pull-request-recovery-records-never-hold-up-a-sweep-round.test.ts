@@ -23,6 +23,12 @@ const observation = (pr_number = 11, head_sha = head("a")): RecoveryObservation 
 });
 const recoveryRows = (dir: string) => readLedgerUnionRecordsSync(dir).rows.filter(row => String(row.step).startsWith("pr.recovery."));
 
+function deferred() {
+  let resolve!: () => void;
+  const promise = new Promise<void>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 function waitingPr(prNumber = 11, headSha = head("a")): OpenPrView {
   const since = new Date(nowMs - 60_000).toISOString();
   return { prNumber, prUrl: `https://github.com/owner/repo/pull/${prNumber}`, headSha,
@@ -39,8 +45,8 @@ function sweepDeps(path: string, observe: NonNullable<SweepDeps["observePrRecove
 
 test("W1-T20064 criterion 1: a round ends while the recovery history read is still running", { timeout: 20_000 }, async t => {
   const ledger = writeLedger([], { scope: t });
-  const started = Promise.withResolvers<void>();
-  const release = Promise.withResolvers<void>();
+  const started = deferred();
+  const release = deferred();
   let ended = false;
   let observations: readonly RecoveryObservation[] = [];
   const recorder = createPrRecoveryRecorder(ledger.path, {
@@ -67,7 +73,7 @@ test("W1-T20064 criterion 1: a round ends while the recovery history read is sti
 
 test("W1-T20064 criterion 2: eight rounds share one history read and each pull request is recorded once", async t => {
   const ledger = writeLedger([], { scope: t });
-  const release = Promise.withResolvers<void>();
+  const release = deferred();
   let reads = 0;
   const recorder = createPrRecoveryRecorder(ledger.path, {
     read: async dir => { reads++; await release.promise; return readLedgerUnionRecordsSync(dir); },
@@ -126,7 +132,12 @@ test("W1-T20064 criterion 4: a recovery row carries the measured time of its his
   const ledger = writeLedger([], { scope: t });
   let time = nowMs;
   const recorder = createPrRecoveryRecorder(ledger.path, {
-    read: async dir => { time += 123_456; return readLedgerUnionRecordsSync(dir); }, current: readLedgerUnionRecordsSync,
+    read: async dir => { time += 100_000; return readLedgerUnionRecordsSync(dir); },
+    current: async dir => {
+      await new Promise<void>(resolve => setImmediate(resolve));
+      time += 23_456;
+      return readLedgerUnionRecordsSync(dir);
+    },
   }, clockFromMillisFn(() => time));
   const pr = observation();
   assert.equal(pr.state, "open");
@@ -149,7 +160,7 @@ test("W1-T20064 criterion 5: an incomplete history read records nothing and does
   t.mock.method(console, "error", () => {});
   const ledger = writeLedger([], { scope: t });
   let reads = 0;
-  let mode: "failed" | "partial" | "torn" | "unclassified" | "empty" | "cold" | "locked-partial" | "good" = "failed";
+  let mode: "failed" | "partial" | "torn" | "unclassified" | "empty" | "cold" | "locked-partial" | "locked-failed" | "good" = "failed";
   const incomplete = (read: LedgerUnionRecordRead): LedgerUnionRecordRead => {
     if (mode === "partial") return { ...read, ok: false };
     if (mode === "torn") return { ...read, torn: 1 };
@@ -160,9 +171,12 @@ test("W1-T20064 criterion 5: an incomplete history read records nothing and does
   };
   const recorder = createPrRecoveryRecorder(ledger.path, {
     read: async dir => { reads++; if (mode === "failed") throw new Error("history failed"); return incomplete(readLedgerUnionRecordsSync(dir)); },
-    current: dir => mode === "locked-partial" ? { ...readLedgerUnionRecordsSync(dir), ok: false } : readLedgerUnionRecordsSync(dir),
+    current: async dir => {
+      if (mode === "locked-failed") throw new Error("locked history failed");
+      return mode === "locked-partial" ? { ...readLedgerUnionRecordsSync(dir), ok: false } : readLedgerUnionRecordsSync(dir);
+    },
   });
-  for (const failure of ["failed", "partial", "torn", "unclassified", "empty", "cold", "locked-partial"] as const) {
+  for (const failure of ["failed", "partial", "torn", "unclassified", "empty", "cold", "locked-partial", "locked-failed"] as const) {
     mode = failure;
     assert.doesNotThrow(() => recorder.observe([observation()]));
     await recorder.settled();
@@ -171,7 +185,7 @@ test("W1-T20064 criterion 5: an incomplete history read records nothing and does
   mode = "good";
   recorder.observe([observation()]);
   await recorder.settled();
-  assert.equal(reads, 8);
+  assert.equal(reads, 9);
   assert.equal(recoveryRows(ledger.dir).length, 1);
 });
 
