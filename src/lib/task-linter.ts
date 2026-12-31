@@ -1563,7 +1563,8 @@ export function proofScopeViolations(task: Task, opts: LintOpts = {}): LintViola
         `criterion ${i + 1} ("${claimHead}") proof names "${path}", which is OUTSIDE this task's ` +
         `declared files: [${[...declared].join(", ")}]. The scope guard (run-task.ts's ` +
         "scopeGuardOutOfScopeFiles) holds publication and keeps a local recovery ref, logging " +
-        "run.publication_held. The review consequence is graded, not " +
+        "run.publication_held and scope_guard.overrun. For an in-scope diff with met publication " +
+        "preconditions, it does NOT refuse publication: it pushes the branch. The review consequence is graded, not " +
         `refused: judgeCriterion (review.ts) can only carve this proof out as not_yet_built when ` +
         `"${path}" is a member of this task's declared files: — since it is not, if "${path}" is ` +
         "still absent when this is reviewed, the criterion grades executed_fail instead, which " +

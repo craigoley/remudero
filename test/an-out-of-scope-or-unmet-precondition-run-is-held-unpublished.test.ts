@@ -109,5 +109,6 @@ test("publication hold guidance names the hold and its recovery ref", () => {
   const [violation] = proofScopeViolations(task);
   assert.match(violation.message, /holds publication and keeps a local recovery ref/);
   assert.match(violation.message, /run\.publication_held/);
+  assert.match(violation.message, /For an in-scope diff with met publication preconditions, it does NOT refuse publication: it pushes the branch/);
   assert.throws(() => publicationHoldMessage({ step: "verdict" }), /expected a publication hold receipt/);
 });
