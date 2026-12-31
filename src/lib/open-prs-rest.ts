@@ -37,11 +37,15 @@ export {
 /** W1-T2779: run-task.ts injects isInPlanScope to avoid plan-architect dependency cycles. */
 export type PlanPathPredicate = (path: string) => boolean;
 
+/** The most pull requests one open-list read can answer, over REST or GraphQL. BACKSTOP: GitHub's own page limit; a read
+ *  that fills it may have left out the oldest ones. */
+export const OPEN_PRS_PAGE_SIZE = 100;
+
 /** The open-PR list argv. `per_page=100` with no `--paginate` reproduces the exact truncation
  *  `--limit 100` had. Trap: bare `--paginate` emits one JSON array per page, which `JSON.parse`
  *  rejects, and the `--slurp` that fixes that cannot be combined with `--jq`. */
 export function openPrsRestArgs(owner: string, repo: string): string[] {
-  return ["api", `repos/${owner}/${repo}/pulls?state=open&per_page=100`];
+  return ["api", `repos/${owner}/${repo}/pulls?state=open&per_page=${OPEN_PRS_PAGE_SIZE}`];
 }
 
 /** The single-PR argv — the `rmd fix` path, which names one PR explicitly. */
