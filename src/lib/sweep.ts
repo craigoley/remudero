@@ -10184,7 +10184,7 @@ export interface SweepPolicy {
  *  default, never to unbounded spend, and the cost ceiling bounds RUNAWAY spend, not a budget.
  *  Several rows are COLLECTED from `plan/policy.yaml` rather than written as source literals, each a
  *  RELOCATION and never a retune. // Why: FROZEN AT IMPORT (W1-T331) — docs/forensics/sweep.md. */
-const { sweep: POLICY_SWEEP, sweepWallClockBoundMs: POLICY_SWEEP_WALL_CLOCK_BOUND_MS, fix: POLICY_FIX, githubEventWake: POLICY_GITHUB_EVENT_WAKE } = loadDefaultPolicy().values;
+const { sweep: POLICY_SWEEP, sweepWallClockBoundMs: POLICY_SWEEP_WALL_CLOCK_BOUND_MS, fix: POLICY_FIX, githubEventWake: POLICY_GITHUB_EVENT_WAKE, fixSpawnWallClockBoundMs: POLICY_FIX_SPAWN_WALL_CLOCK_BOUND_MS } = loadDefaultPolicy().values;
 
 /** W1-T1049 — reads `plan/policy.yaml`'s `sweep.reviewLanes` row DIRECTLY, never through
  *  `policy.ts`'s schema, which is outside this task's declared files. Validated like every other
@@ -22642,28 +22642,45 @@ export function riskJudgeCodeScanning(
   };
 }
 
-/** W1-T5633 — has this head already been ruled on to a terminal outcome the sweep must not redo? A
- *  false-positive ruling, or a fix dispatch (or its escalation). The hydration skips such a head. */
+/** Skip hydration for a false-positive ruling or a fix that still owns the head. Re-read alerts
+ *  after an empty round or its escalation so a changed set can receive a new ruling. */
 export function codeScanningHeadSettled(
   lines: ReadonlyArray<Record<string, unknown>>,
   prNumber: number,
   headSha: string,
+  nowMs = systemClock.now(),
 ): boolean {
   return lines.some(line => line.step === CODE_SCANNING_FALSE_POSITIVE_STEP &&
     line.pr_number === prNumber && line.head_sha === headSha) ||
-    codeScanningDispatchRead(lines, prNumber, headSha).kind === "held";
+    codeScanningDispatchRead(lines, prNumber, headSha, { nowMs }).kind === "held";
 }
 
-type CodeScanningDispatchRead = { kind: "none" | "held" } | { kind: "retry"; reason: string };
+type CodeScanningDispatchRead = { kind: "none" | "held" } | { kind: "retry" | "escalated"; reason: string } |
+  { kind: "empty"; reason: string; silent?: true };
+
+const CODE_SCANNING_FIX_REFUSALS = ["fix.commit_refused", "fix.refused"];
+
+function codeScanningAlertsMatch(recorded: unknown, observed: readonly number[]): boolean {
+  if (!Array.isArray(recorded) || recorded.length === 0) return true;
+  const numbers = new Set(recorded);
+  return numbers.size === new Set(observed).size && observed.every(number => numbers.has(number));
+}
 
 /** Preparation holds until its rung ends or a later current boot with preceding numeric-zero adoption ends its latest owner; unknown counts, another boot or later adopted/uncertain children hold. An older terminal cannot release a newer preparation. fix.dispatch accounts post-spawn work, not worker-start. */
 function codeScanningDispatchRead(
-  lines: ReadonlyArray<Record<string, unknown>>, prNumber: number, headSha: string, currentRunId?: string,
+  lines: ReadonlyArray<Record<string, unknown>>, prNumber: number, headSha: string,
+  { nowMs, currentRunId, alertNumbers }: { nowMs: number; currentRunId?: string; alertNumbers?: readonly number[] },
 ): CodeScanningDispatchRead {
-  const at = lines.findLastIndex(line => line.step === CODE_SCANNING_FIX_DISPATCH_STEP &&
-    line.pr_number === prNumber && line.head_sha === headSha);
+  const dispatchAtHead = (line: Record<string, unknown>) => line.step === CODE_SCANNING_FIX_DISPATCH_STEP &&
+    line.pr_number === prNumber && line.head_sha === headSha && line.phase !== "child_started";
+  const at = lines.findLastIndex(line => dispatchAtHead(line) &&
+    (alertNumbers === undefined || codeScanningAlertsMatch(line.alert_numbers, alertNumbers)));
   if (at < 0) return { kind: "none" };
   const intent = lines[at];
+  const identified = Array.isArray(intent.alert_numbers) && intent.alert_numbers.length > 0;
+  if (intent.escalated === true) {
+    return identified && typeof intent.reason === "string" ? { kind: "escalated", reason: intent.reason } : { kind: "held" };
+  }
   if (intent.phase === "deferred_review") {
     return { kind: "retry", reason: "the exact-head review ended before the code-scanning fix rung started" };
   }
@@ -22671,25 +22688,29 @@ function codeScanningDispatchRead(
   // this process or a fix child) writes only its sweep.fix_deferred_review_in_flight row. That row, newer than this
   // preparation and not followed by a real round, retires the preparation exactly as the deferred_review phase does.
   const roundTask = fixLedgerTaskIdFor({ ...(typeof intent.task_id === "string" ? { taskId: intent.task_id } : {}), prNumber });
+  const later = lines.slice(at + 1);
+  const next = later.findIndex(dispatchAtHead);
+  const after = next < 0 ? later : later.slice(0, next);
   // W1-T15455: a round the work host held for review precedence after memory admission retires its preparation the same way.
-  const deferredAt = lines.findLastIndex((line, index) => index > at && line.pr_number === prNumber && line.head_sha === headSha &&
+  const deferredAt = after.findLastIndex(line => line.pr_number === prNumber && line.head_sha === headSha &&
     (line.step === FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP || isChildAdmissionYield(line)));
-  if (deferredAt >= 0 && !lines.slice(deferredAt + 1).some((line) => (line.step === "fix.dispatch" || line.step === "fix.retrigger") &&
+  if (deferredAt >= 0 && !after.slice(deferredAt + 1).some((line) => (line.step === "fix.dispatch" || line.step === "fix.retrigger") &&
       line.head_sha === headSha && line.task_id === roundTask)) {
     return { kind: "retry",
       reason: "the code-scanning fix yielded to an exact-head review before its rung started; this round re-checks that review" };
   }
   const taskId = typeof intent.task_id === "string" ? fixLedgerTaskIdFor({ taskId: intent.task_id, prNumber }) : undefined;
   const ownerRunId = typeof intent.run_id === "string" && intent.run_id !== "" ? intent.run_id : undefined;
-  if (intent.escalated === true || !taskId || !ownerRunId ||
+  if (!taskId || !ownerRunId ||
       (intent.phase !== undefined && intent.phase !== "preparing") ||
       (intent.dispatched !== undefined && typeof intent.dispatched !== "boolean")) return { kind: "held" };
-  const after = lines.slice(at + 1);
-  const latestEngagementAt = lines.findLastIndex((line, index) => index > at &&
-    ((line.task_id === taskId && (line.head_sha === undefined || line.head_sha === headSha) && String(line.step).startsWith("fix.")) ||
+  const forRung = (line: Record<string, unknown>) => line.task_id === taskId &&
+    (line.head_sha === undefined || line.head_sha === headSha) && (line.pr_number === undefined || line.pr_number === prNumber);
+  const latestEngagementAt = after.findLastIndex(line =>
+    ((forRung(line) && String(line.step).startsWith("fix.")) ||
       (line.pr_number === prNumber && line.head_sha === headSha &&
         (line.step === "sweep.fix.prepare_timing" || isOwnerClaimDecline(line) || isDetachedFixDispatchFailure(line)))));
-  const effectiveAt = latestEngagementAt >= 0 ? latestEngagementAt : at;
+  const effectiveAt = at + latestEngagementAt + 1;
   const effectiveOwner = lines[effectiveAt].run_id;
   if (typeof effectiveOwner !== "string" || effectiveOwner === "") return { kind: "held" };
   if (lines[effectiveAt].step === "fix.stood_down" && lines[effectiveAt].outcome === "handed_off") return { kind: "held" };
@@ -22700,15 +22721,39 @@ function codeScanningDispatchRead(
   const activeRunId = currentRunId ?? (typeof boot?.run_id === "string" ? boot.run_id : undefined);
   const endedAtBoot = activeRunId !== undefined && activeRunId !== "" &&
     continuationEndedAtEmptyBoot(lines, effectiveAt, effectiveOwner, taskId, activeRunId);
-  if (effectiveOwner !== ownerRunId) return endedAtBoot
+  if (identified && typeof intent.ts === "string" && nowMs - Date.parse(intent.ts) >= POLICY_FIX_SPAWN_WALL_CLOCK_BOUND_MS &&
+      !after.some(line => forRung(line) && String(line.step).startsWith("fix."))) {
+    return { kind: "empty", reason: "no fix row was recorded within the fix lane's round bound", silent: true };
+  }
+  const scannerReceipt = identified && effectiveOwner !== ownerRunId && after.some(line => {
+    return line.pr_number === prNumber && line.head_sha === headSha &&
+      line.step === CODE_SCANNING_FIX_DISPATCH_STEP && line.phase === "child_started" &&
+      line.run_id === ownerRunId && line.child_run_id === effectiveOwner;
+  });
+  if (effectiveOwner !== ownerRunId && !scannerReceipt) return endedAtBoot
     ? { kind: "retry", reason: "the latest code-scanning continuation ended at a clean boot" }
     : { kind: "held" };
-  const own = (line: Record<string, unknown>) => line.run_id === ownerRunId && line.task_id === taskId;
+  const own = (line: Record<string, unknown>) => line.run_id === effectiveOwner && forRung(line);
   const exactHead = (line: Record<string, unknown>) => line.head_sha === headSha;
+  const rung = after.filter(own);
+  if (identified) {
+    const end = rung.findLast(line => ["fix.dispatch", "fix.retrigger", "fix.done", ...CODE_SCANNING_FIX_REFUSALS].includes(String(line.step)));
+    if (rung.some(line => line.step === "fix.done" && typeof line.pushed_head_sha === "string" && line.pushed_head_sha !== headSha)) {
+      return { kind: "held" };
+    }
+    if (end && (CODE_SCANNING_FIX_REFUSALS.includes(String(end.step)) ||
+        (end.step === "fix.done" && exactHead(end) && end.worker_exit !== "not_spawned" &&
+          !["admission_abandoned", "spawn_withheld", "round_yielded", "scope_amendment_pending"].includes(String(end.subtype))))) {
+      const refusal = end.step === "fix.done" && typeof end.round_id === "string" ? rung.findLast(line =>
+        line.step === "fix.commit_refused" && line.round_id === end.round_id) : undefined;
+      const outcome = refusal ?? end;
+      const detail = outcome.reason ?? outcome.subtype;
+      return { kind: "empty", reason: `${outcome.step}${typeof detail === "string" ? ` (${detail.slice(0, 400)})` : ""} left the head unchanged` };
+    }
+  }
   const accountedAt = after.findLastIndex(line => own(line) && exactHead(line) && line.step === "fix.dispatch" &&
     typeof line.mode === "string" && line.mode !== "");
   if (accountedAt >= 0) {
-    const rung = after.filter(line => own(line) && (line.head_sha === undefined || exactHead(line)));
     const lastRungStep = rung.at(-1)?.step;
     const terminal = ["fix.done", "fix.commit_refused", "fix.review", "fix.stood_down", "fix.ci_not_green"].includes(String(lastRungStep));
     const unchangedSuccess = after.slice(accountedAt + 1).some(line => own(line) && exactHead(line) &&
@@ -23236,8 +23281,8 @@ export async function observeCodeqlConfigurationWarning(deps: SweepDeps, lines: 
 
 type CodeScanningGate =
   | { kind: "proceed" }
-  | { kind: "hold"; reason: string }
-  | { kind: "fix"; reason: string; alerts: readonly CodeqlHeadAlert[] };
+  | { kind: "hold"; reason: string; fixOwnsHold?: true }
+  | { kind: "fix" | "escalate"; reason: string; alerts: readonly CodeqlHeadAlert[] };
 
 /** W1-T5633 — decide the `mergeable` arm's code-scanning question for one head. See the block comment
  *  above. The ruling is read back from its ledger row, so a judgment that lands after the pass that
@@ -23245,35 +23290,48 @@ type CodeScanningGate =
 async function codeScanningGateForHead(
   pr: OpenPrView,
   lines: ReadonlyArray<Record<string, unknown>>,
-  deps: Pick<SweepDeps, "judgeCodeScanningAlerts" | "postCodeScanningRuling" | "ledgerPath" | "runId">,
+  deps: Pick<SweepDeps, "judgeCodeScanningAlerts" | "postCodeScanningRuling" | "ledgerPath" | "runId" | "now" | "readLedger">,
   appendLine: typeof appendLedger,
   log: (step: string, extra?: Record<string, unknown>) => void,
   pool: HandedOffHeadJudgmentPool,
 ): Promise<CodeScanningGate> {
   const mine = (line: Record<string, unknown>) => line.pr_number === pr.prNumber && line.head_sha === pr.headSha;
   if (lines.some((line) => line.step === CODE_SCANNING_FALSE_POSITIVE_STEP && mine(line))) return { kind: "proceed" };
-  const dispatch = codeScanningDispatchRead(lines, pr.prNumber, pr.headSha, deps.runId);
-  const observed = pr.codeqlHeadAlerts;
-  if (observed === undefined || observed.headSha !== pr.headSha) {
+  const alerts = pr.codeqlHeadAlerts?.headSha === pr.headSha ? pr.codeqlHeadAlerts.alerts : undefined;
+  const alertNumbers = alerts?.map(a => a.alertNumber);
+  const inputs = { nowMs: deps.now?.() ?? systemClock.now(), currentRunId: deps.runId, alertNumbers };
+  let dispatch = codeScanningDispatchRead(lines, pr.prNumber, pr.headSha, inputs);
+  if (dispatch.kind === "empty" && dispatch.silent && alerts !== undefined && !deps.readLedger) {
+    const history = await readSweepRepairHistory(deps.ledgerPath, [pr]);
+    if (!history.ok) return { kind: "hold", reason: "code-scanning fix history could not be read", fixOwnsHold: true };
+    dispatch = codeScanningDispatchRead(mergePriorRoundHistory(history.rows, lines), pr.prNumber, pr.headSha, inputs);
+  }
+  if (dispatch.kind === "escalated") return { kind: "hold", reason: dispatch.reason, fixOwnsHold: true };
+  if (alerts === undefined || alertNumbers === undefined) {
     return dispatch.kind !== "none"
-      ? { kind: "hold", reason: "a code-scanning fix was already dispatched for this head — awaiting its outcome" }
+      ? { kind: "hold", reason: "a code-scanning fix was already dispatched for this head — awaiting its outcome", fixOwnsHold: true }
       : { kind: "proceed" };
   }
-  const alerts = observed.alerts;
   const head = pr.headSha.slice(0, 7);
   if (dispatch.kind === "held") {
-    return { kind: "hold", reason: `a code-scanning fix was already dispatched for head ${head} — awaiting its outcome` };
+    return { kind: "hold", reason: `a code-scanning fix was already dispatched for head ${head} — awaiting its outcome`, fixOwnsHold: true };
+  }
+  if (dispatch.kind === "empty") {
+    const named = alerts.map(alert => `#${alert.alertNumber} ${alert.ruleId} at ${alert.path}:${alert.line}`).join(", ");
+    return { kind: "escalate", reason: `CodeQL alerts ${named} remain open on head ${pr.headSha} after one empty fix round: ${dispatch.reason}`, alerts };
   }
   if (dispatch.kind === "retry") return { kind: "fix", reason: dispatch.reason, alerts };
   const priorFix = lines.findLast((line) => line.step === CODE_SCANNING_FIX_STEP && mine(line));
-  if (priorFix !== undefined) return { kind: "fix", reason: String(priorFix.reason ?? "ruled a fix"), alerts };
+  if (priorFix !== undefined && codeScanningAlertsMatch(priorFix.alert_numbers, alertNumbers)) {
+    return { kind: "fix", reason: String(priorFix.reason ?? "ruled a fix"), alerts };
+  }
   const key = `code-scanning:${pr.prNumber}@${pr.headSha}`;
   if (pool.flights.has(key)) {
     return { kind: "hold", reason: `code-scanning judgment in flight for head ${head} — holding the arm; the next pass reads its ruling` };
   }
   const row = (step: string, extra: Record<string, unknown>) => appendLine(deps.ledgerPath, {
     run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step, pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha,
-    alert_numbers: alerts.map((a) => a.alertNumber), rule_ids: alerts.map((a) => a.ruleId), ...extra,
+    alert_numbers: alertNumbers, rule_ids: alerts.map((a) => a.ruleId), ...extra,
   });
   const settleFix = (source: string, reason: string): CodeScanningGate => {
     row(CODE_SCANNING_FIX_STEP, { source, reason });
@@ -23817,6 +23875,7 @@ export interface RepairHistorySubject { taskId?: string; prNumber?: number; head
 
 const SWEEP_REPAIR_HISTORY_SLICE: EscalationTriageSlice = { holder: "sweep.repair-history",
   steps: [...SWEEP_REFRESH_STEPS, ...FIX_ROUND_ARCHIVE_STEPS, "fix.scope_amendment", PR_TERMINAL_STEP, PLAN_LINT_REPAIR_STEP,
+    CODE_SCANNING_FIX_DISPATCH_STEP, ...CODE_SCANNING_FIX_REFUSALS,
     "fix.progress_judged", "fix.progress_reused", "panel.question_answered", FIX_CI_WAIT_HANDOFF_STEP, "fix.live_round_resumed",
     "review.finding", "review.posted"], project: projectFixReviewChronology, packBy: repairHistoryKeys };
 const sweepRepairHistoryReaders = new Map<string, EscalationTriageHistoryReader>();
@@ -31383,7 +31442,8 @@ async function runSweepPinned(
   /** W1-T9114 — a fix dispatch the installed host starts as a run child. SPAWNED BEFORE THE FIX-BRANCH CLAIM: nothing here takes it, the
    *  child takes its own through the native helper once it has rechecked the PR. What this pass held is the in-process mutex key,
    *  which the registry takes over (it holds until the child settles), so a restart waits for nothing it does not own. `false`: stay in process. */
-  async function hostFixDispatch(pr: OpenPrView, evidence: FixDispatchEvidence, claim: DetachedFixClaim, dedupeKey?: string): Promise<boolean | string> {
+  async function hostFixDispatch(pr: OpenPrView, evidence: FixDispatchEvidence, claim: DetachedFixClaim, dedupeKey?: string,
+    codeScanning = false): Promise<boolean | string> {
     const hostedFix = claim.hostedFix;
     if (hostedFix === undefined) return false;
     const { host, digest } = hostedFix;
@@ -31499,6 +31559,10 @@ async function runSweepPinned(
         inputs: { dedupeKey, resumesFixCi: evidence.resumeCi !== undefined } },
       settled: hosted.settled, ...(hosted.acknowledge === undefined ? {} : { acknowledge: hosted.acknowledge }),
     }, log);
+    if (codeScanning) {
+      appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: CODE_SCANNING_FIX_DISPATCH_STEP,
+        pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, phase: "child_started", child_run_id: hosted.runId });
+    }
     log("sweep.fix.child", { pr_number: pr.prNumber, head_sha: pr.headSha, fix_key: claim.fixKey, child_run_id: hosted.runId });
     return true;
   }
@@ -31516,7 +31580,7 @@ async function runSweepPinned(
    *  otherwise started in this process and handed to the registry a restart drains. */
   async function detachFixDispatch(pr: OpenPrView,
     work: (onPhase: DetachedFixPhaseObserver, decided?: FixDispatchEvidence) => Promise<unknown>, claim: DetachedFixClaim,
-    dedupeKey?: string, evidence?: FixDispatchEvidence): Promise<string | undefined> {
+    dedupeKey?: string, evidence?: FixDispatchEvidence, codeScanning = false): Promise<string | undefined> {
     // W1-T15005: decide here, in the sweep that holds the review mutex, before a fix child is started: a child's own mutex
     // is empty, so it could never see the review. The decision rides on, to the child's envelope or the in-process work.
     if (evidence !== undefined) {
@@ -31526,7 +31590,7 @@ async function runSweepPinned(
     }
     const decided = evidence;
     if (decided !== undefined) {
-      const hosted = await hostFixDispatch(pr, decided, claim, dedupeKey);
+      const hosted = await hostFixDispatch(pr, decided, claim, dedupeKey, codeScanning);
       if (hosted) return typeof hosted === "string" ? hosted : undefined;
     }
     if (deps.fixAdmissionLockDir !== undefined && !fixCapacityReleases.has(fixCapacityKey(pr))) {
@@ -32016,7 +32080,8 @@ async function runSweepPinned(
     };
     if (armOutcome !== "armed" && armOutcome !== "direct-merged" && !gardenRecordRefusals.has(pr.prNumber)) {
       const repairStarted = acted && spent !== false && (disposition === "conflicted" || disposition === "blocked-fixable");
-      const escalationHandled = (disposition === "blocked-ambiguous" || disposition === "refused-escalate") &&
+      const escalationHandled = extraDisposedFields?.code_scanning_fix_owns_hold === true ||
+        (disposition === "blocked-ambiguous" || disposition === "refused-escalate") &&
         (acted || deduped || actionError !== undefined || (pr.isPlanFiling === true && !pr.taskId)) ||
         // Ownerless stages still report immediately; the disposition owns repairs, waits and prior escalations.
         (blockerRow.blocker_owner === "NONE" && (acted || deduped || actionError !== undefined || disposition === "wait" ||
@@ -34580,10 +34645,11 @@ async function runSweepPinned(
               if (codeScanning.kind === "hold") {
                 acted = false;
                 standDownReason = codeScanning.reason;
+                if (codeScanning.fixOwnsHold) extraDisposedFields = { ...extraDisposedFields, code_scanning_fix_owns_hold: true };
                 break;
               }
               const fixRoute: SweepFixRoute | undefined = riskStopEvidence !== undefined ? { what: "the risk judge stopped this head",
-                reason: RISK_STOP_FIX_REASON, disposed: { risk_judge_fix_preparing: true }, ciFailures: [] } : codeScanning.kind !== "fix" ? withheldRatchetFixRoute(pr, armLines) : {
+                reason: RISK_STOP_FIX_REASON, disposed: { risk_judge_fix_preparing: true }, ciFailures: [] } : codeScanning.kind === "proceed" ? withheldRatchetFixRoute(pr, armLines) : {
                 what: "CodeQL reported a new high alert", reason: codeScanning.reason, dispatchRow: { alert_numbers: codeScanning.alerts.map((a) => a.alertNumber) },
                 disposed: { code_scanning_fix_preparing: true, code_scanning_fix_reason: codeScanning.reason }, ciFailures: codeScanningFixCiFailures(codeScanning.alerts, codeScanning.reason) };
               if (fixRoute !== undefined) {
@@ -34595,15 +34661,29 @@ async function runSweepPinned(
                   break;
                 }
                 const fixTaskId = pr.taskId;
-                const unfixable = fixTaskId === undefined ||
+                const unfixable = codeScanning.kind === "escalate" ? codeScanning.reason : fixTaskId === undefined ||
                   !fixHeadAcceptable(pr.headRefName, fixTaskId, isSyntheticOrchestratorLaneId(fixTaskId))
                   ? "the head is not this PR task's rmd-owned run branch, so no fix worker may push to it"
                   : undefined;
                 if (unfixable !== undefined) {
                   // A fix that cannot be dispatched must still never sit silent: ask once per head.
-                  const reason = `${fixRoute.what} and ${unfixable} (${fixRoute.reason})`;
+                  const reason = codeScanning.kind === "escalate" ? unfixable : `${fixRoute.what} and ${unfixable} (${fixRoute.reason})`;
+                  const alertNumbers = codeScanning.kind === "escalate" ? codeScanning.alerts.map(a => a.alertNumber) : undefined;
+                  if (alertNumbers !== undefined) {
+                    extraDisposedFields = { ...extraDisposedFields, code_scanning_fix_owns_hold: true };
+                    const latest = readLedger(deps.ledgerPath);
+                    const fresh = codeScanningDispatchRead(latest, pr.prNumber, pr.headSha,
+                      { nowMs: passClockMs(), currentRunId: deps.runId, alertNumbers });
+                    if (fresh.kind !== "empty" || inFlightFixKeys.has(`${fixLedgerTaskIdFor(pr)}@${pr.headSha}`) ||
+                        deps.fixRoundHoldsBranch?.(pr, latest)) {
+                      acted = false;
+                      standDownReason = fresh.kind === "escalated" ? fresh.reason : "the code-scanning fix state must settle before escalating";
+                      break;
+                    }
+                  }
                   if (fixRoute.dispatchRow !== undefined) appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: CODE_SCANNING_FIX_DISPATCH_STEP,
-                    pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, dispatched: false, escalated: true, reason });
+                    pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, dispatched: false, escalated: true, reason,
+                    ...(alertNumbers === undefined ? {} : { alert_numbers: alertNumbers }) });
                   await deps.escalate(pr, reason, renderClarificationQuestion(pr, reason, pr.strikeHistory ?? []));
                   acted = false;
                   standDownReason = reason;
@@ -34650,7 +34730,7 @@ async function runSweepPinned(
                     const notRun = fixClaimDeclinedReason(outcome) ?? fixRoundNotRunReason(outcome);
                     if (notRun) riskStopRow("refused", notRun);
                     return outcome;
-                  }).catch(riskStopThrew), fixClaim, undefined, fixEvidence).catch(riskStopThrew);
+                  }).catch(riskStopThrew), fixClaim, undefined, fixEvidence, codeScanning.kind === "fix").catch(riskStopThrew);
                   if (refusal) riskStopRow("refused", refusal);
                   if (refusal?.startsWith("fix round waits: review ") && fixRoute.dispatchRow !== undefined) {
                     appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
