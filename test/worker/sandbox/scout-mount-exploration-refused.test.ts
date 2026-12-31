@@ -18,9 +18,11 @@ async function dispatch(taskType: string, risk: string, provider: string, model:
     if (explorationSampleUnit({ ...identity, runId }) < 0.05) break;
   }
   const arms = [["claude", mounts.capabilities!.claudeAliasLead!.balanced], [provider, model]].map(([p, m], i) => ({
-    armKey: `${p}::${m}::high`, provider: p, servedModel: m, effort: "high", n: 200 - i * 100,
+    cellKey, armKey: `${p}::${m}::high`, provider: p, servedModel: m, effort: "high", n: 200 - i * 100,
+    outcomes: { passing: 200 - i * 100, blockedCi: 0, redispatched: 0 },
+    costP50: null, costP90: null, costMax: null, costPerCompletedTaskUsd: null,
   }));
-  const cells = [{ cellKey, type: taskType, risk, taskClass: "src", arms, comparisons: [] }] as MountHeadroomCell[];
+  const cells: MountHeadroomCell[] = [{ cellKey, type: taskType, risk, taskClass: "src", arms, comparisons: [] }];
   const rows: { step: string; fields: Record<string, unknown> }[] = [];
   const out = await resolveMountExplorationDispatch({ ...identity, runId, currentMount, config, enabledProviders: ["claude", "codex"] }, {
     loadCells: async () => cells,
