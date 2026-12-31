@@ -952,6 +952,27 @@ test("W1-T19899 criterion 3: a taskless PR disposition still affects a saved boa
   assert.equal(next.said.find(({ step }) => step === "read_model.board_not_resumed")?.extra.reason, "facts_moved");
 });
 
+test("W1-T19899 criterion 3: a removed fact that newer rows replaced still forces a full read when an answer counted it", (t) => {
+  for (const [step, taskId] of [["run.start", "W1-T1"], ["sweep.disposed", null]] as const) {
+    const w = world(t, taskId !== null ? undefined : [...[5, 4, 3, 2].map((n): Row => ({
+      ts: at(NOW0 - 9 * DAY - n * 1_000), host: "h1", step, pr_number: 1234, pr_url: url(1234), disposition: n % 2 ? "waiting" : "merge", reason: `pass ${n}`,
+    })), ...history()]);
+    const removed = Number(w.db.prepare("SELECT seq FROM fact WHERE step = ? AND task_id IS ? ORDER BY ts_ms, seq LIMIT 1").get(step, taskId)!.seq);
+    w.db.prepare("UPDATE fact SET body = body || ' ' WHERE seq = ?").run(removed);
+    const first = resuming(w);
+    drain(first.board);
+    const saved = deserialize(gunzipSync(w.db.prepare("SELECT state FROM board_resume").get()!.state as Uint8Array)) as {
+      kept: Map<Row, { ord: readonly number[] }>;
+    };
+    assert.ok(![...saved.kept.values()].some(({ ord }) => ord[1] === 0 && ord[2] === removed), `control: the save no longer holds the ${step} row`);
+    healBoardFacts(w, removed);
+    const next = resuming(w);
+    const read = next.board.update({ force: true, readerNowMs: w.clock.now() });
+    assert.equal(read.newRows, Number(w.db.prepare("SELECT count(*) AS n FROM fact").get()!.n), `${step}: the restart read the entire store`);
+    assert.equal(next.said.find(({ step: said }) => said === "read_model.board_not_resumed")?.extra.reason, "facts_moved");
+  }
+});
+
 test("W1-T19899 criterion 3: a failed resume watch reports unreadable and cold-loads", (t) => {
   const w = world(t);
   const saved = resuming(w);
