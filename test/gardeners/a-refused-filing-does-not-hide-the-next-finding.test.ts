@@ -19,8 +19,8 @@ import { GARDEN_REFUSAL_RETRY_MS, gardenStatePath, readGardenState, runGardenAsy
 const HOUR = 3_600_000;
 const NOW = Date.UTC(2026, 11, 29);
 const OWNER = "src/lib/ledger-union.ts";
-const COSTLY = "census-rename-dodge: readOne → readOneAsync leaves an unchanged reader";
-const CHEAPER = "census-rename-dodge: hostGit → hostGitAsync leaves an unchanged reader";
+const COSTLY = "the round left readOne with an unchanged reader";
+const CHEAPER = "the round left hostGit with an unchanged reader";
 const originOf = (cause: string) => `fix-lane:commit-refused:${cause}`;
 
 function fixture(t: TestContext) {

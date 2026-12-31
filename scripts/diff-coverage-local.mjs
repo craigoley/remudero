@@ -214,6 +214,12 @@ export function runInstrumentedTests(nodeArgs, lcovPath, { keepRaw = false, spaw
     rmSync(lcovPath, { force: true });
     mkdirSync(dirname(lcovPath), { recursive: true });
   }
+  for (const arg of nodeArgs) {
+    if (!arg.startsWith(REPORTER_DESTINATION_PREFIX)) continue;
+    const destination = arg.slice(REPORTER_DESTINATION_PREFIX.length);
+    if (destination === "stdout" || destination === "stderr") continue;
+    mkdirSync(dirname(resolve(cwd, destination)), { recursive: true });
+  }
   const rawDir = mkdtempSync(join(tmpdir(), "rmd-diff-coverage-raw-"));
   try {
     const run = spawn(process.execPath, nodeArgs, {

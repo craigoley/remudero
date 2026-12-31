@@ -228,6 +228,7 @@ const PUSHES: Record<string, string> = {
   "src/lib/plan-task-move.ts": "scannedPushArgs",
   "src/lib/onboard/synthesize.ts": "scannedPushArgs",
   "src/lib/feedback-landing.ts": "secretScanArgs in both runners",
+  "src/lib/handed-start.ts": "no content: deletes a start branch",
   "src/lib/branch-reaper.ts": "no content: archives and deletes commits origin already has",
   "src/lib/task-id-release.ts": "no content: deletes a reservation",
   "src/lib/task-id-reservation.ts": "no content: an empty-tree reservation",
