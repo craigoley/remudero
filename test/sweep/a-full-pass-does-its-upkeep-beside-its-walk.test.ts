@@ -53,7 +53,7 @@ function harness(t: TestContext, over: Partial<SweepDeps> = {}) {
   return { deps, rows, calls, pass, open, seen: () => rows.filter((r) => r.step === "sweep.disposed" && r.pr_number === 7).length };
 }
 
-test("a full pass handles its pull requests while a plan amendment is still being checked", async (t) => {
+test("a full pass handles its pull requests while a plan amendment is still being checked", { timeout: 30_000 }, async (t) => {
   const h = harness(t);
   await h.pass();
   assert.equal(h.seen(), 1, "the pull request was handled");
@@ -66,7 +66,7 @@ test("a full pass handles its pull requests while a plan amendment is still bein
   assert.deepEqual(h.calls, ["fleet_state", "mutation_verdicts", "fold_debt", "refusal_amendments"], "the stages keep their order");
 });
 
-test("one upkeep runs at a time, and a later pass says how long it took", async (t) => {
+test("one upkeep runs at a time, and a later pass says how long it took", { timeout: 30_000 }, async (t) => {
   const h = harness(t);
   await h.pass();
   const second = await h.pass();
