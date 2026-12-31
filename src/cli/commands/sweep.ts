@@ -23,7 +23,7 @@ import { readLedgerLines, buildBatchedGithub, planCreditOverridePath, readRequir
 import { liveInflightRuns } from "../../lib/report-commands.js";
 import { worktreeRemove, worktreeRemoveAsync, releaseReviewWorktree, runWorktreeReapRung, type WorktreeReapSummary } from "../../lib/worker.js";
 import { automaticBranchReapStateFileName, readAutomaticBranchReapState, writeAutomaticBranchReapState, type AutomaticBranchReapState } from "../../lib/branch-reaper.js";
-import { withMainHealthOnLightPass } from "../../lib/main-health-rung.js";
+import { withMainHealthOnLightPass, type MainHealthOutcome } from "../../lib/main-health-rung.js";
 import { lightPassArmAdmitted, lightPassFixAdmitted, type LightPassScope, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
 import type { BoardSnapshotCache } from "../../lib/board-snapshot-cache.js";
 import type { PanelGraphDeps } from "../../lib/panel-graph.js";
@@ -1244,7 +1244,7 @@ export function buildSweepHook(
   // W1-T2683: main's own rollup observer, supplied only by the real daemon wiring. Trailing and
   // optional so offline callers gain no network I/O. Its own boundary below preserves PR sweep
   // liveness even when a test injection or future implementation accidentally throws.
-  mainHealthRung?: () => Promise<void>,
+  mainHealthRung?: () => Promise<MainHealthOutcome | void>,
   snapshotCache?: BoardSnapshotCache,
   // W1-T3581 and W1-T3585 independently appended optional positional seams here. Preserve both
   // already-shipped call shapes: a recovery object first (then isMerged/readMainPlan), or the
@@ -1359,9 +1359,9 @@ export function buildSweepHook(
     // W1-T13255: a contained stage logs its throw and the pass carries on, exactly as before; what the pass saw of
     // it (threw, completed, or `false` for not run or not fully read) is kept for the watch below.
     const stageOutcomes = new Map<string, SweepStageOutcome>();
-    const contained = (stage: string, errorStep: string, run: () => Promise<boolean>): Promise<void> => prelude.time(stage, async () => {
+    const contained = (stage: string, errorStep: string, run: () => Promise<SweepStageOutcome>): Promise<void> => prelude.time(stage, async () => {
       try {
-        stageOutcomes.set(stage, { clean: await run() });
+        stageOutcomes.set(stage, await run());
       } catch (e) {
         const error = String((e as Error)?.message ?? e);
         log(errorStep, { error });
@@ -1378,17 +1378,17 @@ export function buildSweepHook(
         if (!github) await refreshEscalationTriageEvidence(triageRuntime, ledgerPath, log);
       }),
       contained("main_health", "main.health.error", async () => {
-        await mainHealthRung?.();
-        return mainHealthRung !== undefined;
+        const outcome = await mainHealthRung?.();
+        return outcome?.ok === false ? { error: outcome.error } : { clean: mainHealthRung !== undefined };
       }),
       // W1-T4471: land owner replies in `plan/questions.ndjson` BEFORE `buildOpenPrViews` reads it,
       // so a reply steers this same tick. Contained like `mainHealthRung` above.
       contained("escalation_answers", "escalation_answers.error", async () => {
-        if (!escalationAnswerGateway) return false;
+        if (!escalationAnswerGateway) return { clean: false };
         const answers = await readEscalationAnswers(repoRoot, runId, escalationAnswerGateway,
           { ledgerPath, ...(escalationFeedbackReply ? { feedback: escalationFeedbackReply } : {}) });
         if (answers.unreadable > 0) log("escalation_answers.unreadable", { ...answers });
-        return answers.unreadable === 0;
+        return { clean: answers.unreadable === 0 };
       }),
     ]);
     // W1-T13255: a stage whose streak outlasts the streaks it has recovered from opens one needs-human issue, and its
@@ -1744,7 +1744,7 @@ export function buildSweepLightHook(
   isMergedOrReadMainPlan?: MergedResolver | ((root: string) => Plan),
   readMainPlan?: (root: string) => Plan,
   planAccessor?: () => Plan,
-  mainHealthRung?: () => Promise<void>,
+  mainHealthRung?: () => Promise<MainHealthOutcome | void>,
   io: {
     /** W1-T12236: undefined leaves the hook on its own read. W1-T13831: `read` names the pass's read or a refill. */
     openPrViews?: (scope?: LightPassScope, read?: "pass" | "refill") =>

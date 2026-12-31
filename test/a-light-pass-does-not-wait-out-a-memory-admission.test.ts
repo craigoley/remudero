@@ -230,6 +230,52 @@ test("a light-pass action that waits for memory keeps its own start time once de
   }
 });
 
+test("W1-T20371 a held head says it is running once its action has its memory, and waiting again when it waits again", async (t) => {
+  // 2026-12-31: #25808's action had its memory after 72 s, and 22 minutes later the pass still wrote that it was waiting for memory.
+  const f = fixture(t);
+  let clock = NOW;
+  f.deps.now = () => clock;
+  let finish!: () => void;
+  const working = new Promise<void>((resolve) => { finish = resolve; });
+  f.deps.fixProgressJudge = productionFixProgressJudge({ cwd: ".", settingsFile: "settings/worker.json",
+    mount: { model: "test-model", effort: "low", maxTurns: 1, contextBudget: 10000 },
+    spawn: async (args: SpawnWorkerArgs): Promise<WorkerResult> => {
+      const wait = () => awaitMemoryAdmission({ workerClass: "advisory", root: join(f.deps.ledgerPath, "..") }, {
+        ...admissionPorts(f.host), ...args.memoryShadow, sleep: async () => { await args.memoryShadow?.sleep?.(0); await delay(5); } });
+      await wait();
+      f.host.availableMib = 2500;
+      clock += 600_000;
+      await delay(300);
+      await wait();
+      await working;
+      return { text: 'FIX_PROGRESS: {"verdict":"continue","reason":"first round"}' } as never;
+    } });
+  const reasonNow = async () => {
+    await runSweepLightPass([ownRed()], f.deps);
+    return String(f.disposed(12267).at(-1)?.reason);
+  };
+  const pass = runSweepLightPass([ownRed()], f.deps);
+  try {
+    assert.equal(await returnsWhileHeld(pass), true);
+    clock += 30_000;
+    assert.match(await reasonNow(), /is still waiting for memory admission \(detached 30s ago\)/);
+    clock += 42_000;
+    f.host.availableMib = 9000;
+    while (f.host.availableMib === 9000) await delay(2);
+    assert.match(await reasonNow(), /is running \(admitted 600s ago after waiting 72s for memory\) — not re-admitted until it settles/);
+    await delay(500);
+    assert.match(await reasonNow(), /is still waiting for memory admission \(detached 0s ago\)/, "a second wait of the same action is a wait");
+    f.host.availableMib = 9000;
+    await delay(100);
+    assert.match(await reasonNow(), /is running \(admitted 0s ago after waiting 0s for memory\)/);
+  } finally {
+    f.host.availableMib = 9000;
+    finish();
+    await pass;
+    await drainDetachedSweepActions();
+  }
+});
+
 /** The installed work host starts each fix as a run child, through production's own reservation; only the host's readings are the test's. */
 function childFixture(t: TestContext) {
   const f = fixture(t);
