@@ -9755,7 +9755,7 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
     `   merely because a changed path was not declared, and do not invent new criteria.`,
     ``,
     // REVIEW-stage headlines from CLAUDE.md, selected in docs/research/claude-md-headlines-by-stage.md.
-    `ADVISORY REVIEW CHECKS FROM CLAUDE.md:`,
+    `ADVISORY REVIEW CHECKS FROM THE REPOSITORY RULES:`,
     `Record evidenced issues from these checks only as REVIEW_FINDING records.`,
     `A finding from these checks alone must never change a REVIEW_VERDICT. Apply the existing verdict rules to the stated criteria and preservation constraints.`,
     `- A deps object that supplies some fakes leaves every other seam on its real default. Relaxing a guard can then fire a previously-dead default, in a file the diff never touched.`,

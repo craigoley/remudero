@@ -10,7 +10,7 @@ const input = {
   repo: "remudero",
   headSha: "a".repeat(40),
 };
-const heading = "ADVISORY REVIEW CHECKS FROM CLAUDE.md:";
+const heading = "ADVISORY REVIEW CHECKS FROM THE REPOSITORY RULES:";
 
 test("W1-T13769 criterion 1: the production prompt includes all eight REVIEW headlines under an advisory heading", () => {
   const prompt = buildReviewPrompt({ ...input, evidencePath: "/input.json", proofEvidencePath: "/proofs.json" });
