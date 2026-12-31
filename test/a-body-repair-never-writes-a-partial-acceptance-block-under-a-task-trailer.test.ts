@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
+// @ts-expect-error The gate script has no declaration file.
 import { evaluateGate } from "#scripts/acceptance-author-gate.mjs";
 import { acceptanceBlockRegion, parseAcceptanceBlock } from "#src/lib/review.js";
 import { acceptanceGateBodyRepair, repairPrMetadata } from "#test/helpers/run-task-test.js";
