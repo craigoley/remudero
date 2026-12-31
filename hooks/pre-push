@@ -765,6 +765,18 @@ if [ "$own_tree" -eq 0 ]; then
   for plan_lint_sha in $plan_lint_shas; do
     git diff --quiet --no-ext-diff "origin/main...$plan_lint_sha" -- plan/ MASTER-PLAN.md 2>/dev/null || plan_lint_needed=1
   done
+  plan_lint_absent_from_candidate() {
+    absent_base="$(git merge-base origin/main "$1" 2>/dev/null)" || {
+      [ -f src/lib/task-linter.ts ] && return 1
+      for absent_file in scripts/lint-plan-*.mjs; do [ -f "$absent_file" ] && return 1; done
+      return 0
+    }
+    for absent_tree in "$absent_base" "$1"; do
+      absent_paths="$(git ls-tree -r --name-only "$absent_tree" -- src/lib/task-linter.ts scripts/ 2>/dev/null)" || return 1
+      printf '%s\n' "$absent_paths" | grep -Eq '^(src/lib/task-linter\.ts|scripts/lint-plan-.*\.mjs)$' && return 1
+    done
+    return 0
+  }
   if [ "$plan_lint_needed" -eq 0 ]; then
     :
   elif [ -n "$tsx_loader" ] && [ -f "$gate_root/src/lib/git-push.ts" ]; then
@@ -784,8 +796,16 @@ if [ "$own_tree" -eq 0 ]; then
       plan_lint_held=1
     fi
   else
-    echo "pre-push: plan lint HELD this push: no loader or src/lib/git-push.ts under $gate_root" >&2
-    plan_lint_held=1
+    plan_lint_absent=1
+    for plan_lint_sha in $plan_lint_shas; do
+      if ! plan_lint_absent_from_candidate "$plan_lint_sha"; then plan_lint_absent=0; fi
+    done
+    if [ "$plan_lint_absent" -eq 1 ]; then
+      echo "pre-push: plan lint absent from the candidate tree and its merge base; no lint can run" >&2
+    else
+      echo "pre-push: plan lint HELD this push: no loader or src/lib/git-push.ts under $gate_root" >&2
+      plan_lint_held=1
+    fi
   fi
 fi
 # END trusted plan lint

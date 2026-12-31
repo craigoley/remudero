@@ -1190,6 +1190,19 @@ export const PLAN_LINT_WAKE = "the proof sandbox probe reads bwrap on this host,
 const LINTER_PATH = "src/lib/task-linter.ts";
 const LINT_ENTRY = "src/run-task.ts";
 const isLintScript = (path: string): boolean => path.startsWith("scripts/lint-plan-") && path.endsWith(".mjs");
+/** A lint can only exist in one of these tracked files. Used as a data-only presence check on both trees. */
+async function treeHasPlanLint(ref: string, git: (args: string[]) => Promise<string>): Promise<boolean> {
+  return (await git(["ls-tree", "-r", "--name-only", ref, "--", LINTER_PATH, "scripts/"]))
+    .split("\n").some((path) => path === LINTER_PATH || isLintScript(path));
+}
+function hasPlanLintOnDisk(tree: string): boolean {
+  if (existsSync(join(tree, LINTER_PATH))) return true;
+  try {
+    return readdirSync(join(tree, "scripts")).some((name) => isLintScript(`scripts/${name}`));
+  } catch {
+    return false;
+  }
+}
 /** The line the lint prints when it has judged the tasks; an exit code without it is no verdict. */
 const LINT_SUMMARY = "task(s) checked";
 const PLAN_LINT_GIT = { maxBuffer: 1 << 28 };
@@ -1255,14 +1268,18 @@ export async function trustedPlanLintOverCandidate({ tree, candidate = "HEAD", g
     changed = (await git(["diff", "--name-only", "--no-renames", "-z", base, sha])).split("\0").filter(Boolean);
     masterPlan = relative(tree, resolveRepoLayout(tree).masterPlan);
     const planChanged = changed.some((path) => path.startsWith("plan/") || path === masterPlan);
-    if ((await git(["ls-tree", "--name-only", base, "--", LINTER_PATH])).trim() === "") {
+    const [baseHasLint, candidateHasLint] = await Promise.all([
+      treeHasPlanLint(base, git), treeHasPlanLint(sha, git),
+    ]);
+    if (!baseHasLint && !candidateHasLint) return { kind: "not_needed" };
+    if (!baseHasLint) {
       if (!planChanged) return { kind: "not_needed" };
       return held("the candidate's merge base has no plan lint to match");
     }
     if (!planChanged) return { kind: "not_needed" };
   } catch (error) {
     // A folder that is no checkout has nothing to publish, and one without the linter has no lint to match.
-    if (!existsSync(join(tree, ".git")) || !existsSync(join(tree, LINTER_PATH))) return held(`the candidate tree has no readable plan lint: ${firstErrorLine(error)}`);
+    if (!hasPlanLintOnDisk(tree)) return { kind: "not_needed" };
     return held(`the candidate or its merge base with origin/main could not be read: ${firstErrorLine(error)}`);
   }
   const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}plan-lint-home-`));

@@ -360,6 +360,19 @@ test("W1-T11763: a foreign plan tree without a matching base lint is held withou
   assert.equal((await push.trustedPlanLintOverCandidate({ tree: repo.dir, candidate: "HEAD^", gateRoot: REPO_ROOT, probe }, neverRun)).kind, "not_needed");
 });
 
+test("W1-T11763: a plan change with no lint in either tree is absent, not held", async (t) => {
+  const repo = gitRepo({ scope: t, kind: "t11763-no-plan-lint" });
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  put(join(repo.dir, "plan/x.yaml"), "x: 1\n");
+  repo.git("add", "plan/x.yaml");
+  repo.git("commit", "-q", "-m", "docs: plan without lint");
+  const probe = () => ({ mode: "unavailable" as const, reason: "fixture" });
+  const neverRun: push.PlanLintRun = () => assert.fail("no lint exists to run");
+  assert.equal((await push.trustedPlanLintOverCandidate({ tree: repo.dir, gateRoot: REPO_ROOT, probe }, neverRun)).kind, "not_needed");
+  const unreadable = ownedFixtureDir(t, "t11763-unreadable-no-plan-lint").dir;
+  assert.equal((await push.trustedPlanLintOverCandidate({ tree: unreadable, gateRoot: REPO_ROOT, probe }, neverRun)).kind, "not_needed");
+});
+
 test("W1-T11763: MASTER-PLAN.md alone is plan data and starts the trusted lint", async (t) => {
   const f = fixture(t, { real: true });
   f.commit({ "MASTER-PLAN.md": "# Fixture plan\n" });
