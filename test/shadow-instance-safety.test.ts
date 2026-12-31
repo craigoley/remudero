@@ -1611,12 +1611,15 @@ test("selected runtime concurrent and escaped invocations cannot borrow another 
   } finally { a.cleanup(); b.cleanup(); }
 });
 
-test("a shadow instance opens pull requests ready for review under the no-draft rule", () => {
+test("a shadow instance opens pull requests ready for review under the no-draft rule, whatever this checkout changed", () => {
+  // The command builds its text from the branch's own diff, so the branch is a fixture's and never the pull request under test.
+  const repo = gitRepo();
   assert.equal(parseInstanceRegistry(registry("shadow")).instances[0]?.mode, "shadow");
   assert.equal(instanceMode("owner/repo", registry("shadow")), "shadow");
   const command = withLiveWritesAllowed(() =>
-    ghPrCreateFillCommand(process.cwd(), "owner", "repo", "shadow-fixture", "test: shadow PR"),
+    ghPrCreateFillCommand(repo.dir, "owner", "repo", "shadow-fixture", "test: shadow PR"),
   );
+  repo.cleanup();
   assert.ok(command.args.includes("base=main"));
   assert.ok(!command.args.some((arg) => arg.startsWith("draft=")), "the create API opens ready by default");
 });
