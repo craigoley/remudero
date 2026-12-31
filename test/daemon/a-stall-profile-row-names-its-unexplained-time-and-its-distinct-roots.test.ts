@@ -43,3 +43,23 @@ test("W1-T13415 criterion 4: old rankings stay fixed and aggregates stay bounded
   assert.deepEqual(row.top_inclusive.map(f => f.total_ms), [6, 6, 6, 6, 6]);
   assert.equal(row.sync_spawn_profiled_ms, 0);
 });
+
+const ORIGIN_MAIN_STALL_PIN = {
+  top_frames: [
+    { function: "inner", url: "file:///work.ts", line: 6, self_ms: 6,
+      caller: { function: "c", url: "file:///work.ts", line: 5 } },
+    { function: "other", url: "file:///work.ts", line: 7, self_ms: 2 },
+  ],
+  top_callers: [
+    { function: "inner", url: "file:///work.ts", line: 6, self_ms: 6 },
+    { function: "other", url: "file:///work.ts", line: 7, self_ms: 2 },
+  ],
+};
+
+test("W1-T20389 criterion 1: the preservation fixture's top_frames keep their origin/main values", () => {
+  assert.deepEqual(summarizeStallFold(fold()).top_frames, ORIGIN_MAIN_STALL_PIN.top_frames);
+});
+
+test("W1-T20389 criterion 2: the preservation fixture's top_callers keep their origin/main values", () => {
+  assert.deepEqual(summarizeStallFold(fold()).top_callers, ORIGIN_MAIN_STALL_PIN.top_callers);
+});
