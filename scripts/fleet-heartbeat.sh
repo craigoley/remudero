@@ -1894,7 +1894,7 @@ const git = (...args) => execFileSync("git", ["-C", dir, ...args], {encoding:"ut
 const preventTracking = () => {
   const key = `remote.${remote}.fetch`;
   const exclusion = `^refs/heads/${branch}`;
-  // --get-all exits 1 when no fetch refspec is configured.
+  // --get-all exits 1 when no fetch refspec is configured; the gardener's explicit-refspec fetch overrides this exclusion, so keeping it is safe.
   let specs;
   try { specs = git("config", "--get-all", key).split("\n"); }
   catch (error) { if (error.status !== 1) throw error; specs = []; }
