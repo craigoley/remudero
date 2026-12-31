@@ -1,11 +1,20 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { join } from "node:path";
 import { test } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-const scriptModule = "#scripts/fork-point-removal-report.mjs";
-const { exportedSymbols, removedMainAdditions, reportRemovals } = await import(scriptModule);
+const require = createRequire(import.meta.url);
+const { exportedSymbols, removedMainAdditions, reportRemovals } = require("#scripts/fork-point-removal-report.mjs") as {
+  exportedSymbols(source: string, path?: string): Set<string>;
+  removedMainAdditions(base: string, main: string, branch: string, path: string): string[];
+  reportRemovals(mainRef?: string, branchRef?: string): {
+    mergeBase: string;
+    findings: { path: string; symbol: string }[];
+    unmeasured: { path: string; reason: string }[];
+  };
+};
 
 test("W1-T4215: a branch removing a symbol main added after the fork is reported", () => {
   assert.deepEqual(removedMainAdditions(
