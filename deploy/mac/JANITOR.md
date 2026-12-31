@@ -187,17 +187,8 @@ RSS alone also omits compressed memory; use Activity Monitor's pressure and swap
 observations when investigating a capacity refusal:
 <https://support.apple.com/guide/activity-monitor/view-memory-usage-actmntr1004/mac>.
 
-The installer also installs `cache-reclaim.py` and `retire-legacy-sweeper.py` in
-both layouts. `--retire-legacy-sweeper` is an explicit additional installer option,
-composable with `--shared`. It disables future launch admission only for the
-known `com.craigoley.disk-sweep` job after verifying its exact plist arguments
-and executable (an explicit `Program` must equal `/bin/zsh`), ownership and
-historical script hash. The plist is retained with a disabled
-suffix. It never stops a running process, changes cron entries, or retires an
-unknown/replaced job. Ordinary code-only installation does not change schedules.
-Retirement verification accepts the exact `disabled` token printed by macOS 27
-and the older `true` spelling. Unknown, enabled or duplicate job rows remain
-unverified, with the original plist retained.
+The installer also installs `cache-reclaim.py` in both layouts.
+The installer does not install `retire-legacy-sweeper.py`, which stays in the repository, uninstalled, until it moves to the home repo.
 
 The scan includes `~/Remudero`, nested disposable checkouts below the protected
 operator checkout `~/Remudero/remudero`, `~/rmd-work`, and temporary roots.
