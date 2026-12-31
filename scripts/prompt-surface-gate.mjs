@@ -5,7 +5,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { parse as parseYaml } from "yaml";
-import { renderMacroSkill } from "./generate-macro-skills.mjs";
+import { renderCodexMacroSkill, renderMacroSkill } from "./generate-macro-skills.mjs";
 import { isMainModule } from "./lib/argv.mjs";
 import { git } from "./lib/git.mjs";
 import { REPO_ROOT } from "./lib/repo-root.mjs";
@@ -277,26 +277,23 @@ function touchedSymbolSurfaces(root, base, head, file) {
 export const MACRO_TABLE_PATH = "settings/macros.yaml";
 
 /**
- * W1-T4332: whether every row of a macro table renders to a skill no model loads unasked — the
- * frontmatter carries `disable-model-invocation: true` and no `applies-to:` (the key
- * `loadInjectableSkills` selects on). Such a table reaches no worker prompt and no judge, so the
- * golden verdict this gate demands for a prompt surface could only be theater. Rendered through
- * the generator's own `renderMacroSkill`, never a second renderer, so a generator change that drops
- * the flag makes the table a surface again. FAILS CLOSED: an unreadable, empty or unparseable table
- * is NOT operator-only, so it stays gated.
+ * The Claude render must block model invocation and worker injection. The Codex render must
+ * declare an explicit-only policy in its own metadata file. Check the generator's actual output
+ * so a missing policy or an unreadable render keeps the table gated.
  */
-export function isOperatorOnlyMacroTable(text, render = renderMacroSkill) {
-  let rows;
+export function isOperatorOnlyMacroTable(text, render = renderMacroSkill, renderCodex = renderCodexMacroSkill) {
   try {
-    rows = parseYaml(text)?.macros;
+    const rows = parseYaml(text)?.macros;
+    if (!Array.isArray(rows) || rows.length === 0) return false;
+    return rows.every((row) => {
+      const front = /^---\n([\s\S]*?)\n---/.exec(render(row))?.[1] ?? "";
+      if (!/^disable-model-invocation: true$/m.test(front) || /^applies-to:/m.test(front)) return false;
+      const metadata = renderCodex(row)["agents/openai.yaml"];
+      return typeof metadata === "string" && parseYaml(metadata)?.policy?.allow_implicit_invocation === false;
+    });
   } catch {
     return false;
   }
-  if (!Array.isArray(rows) || rows.length === 0) return false;
-  return rows.every((row) => {
-    const front = /^---\n([\s\S]*?)\n---/.exec(render(row))?.[1] ?? "";
-    return /^disable-model-invocation: true$/m.test(front) && !/^applies-to:/m.test(front);
-  });
 }
 
 function touchedPathSurfaces(root, head, file) {
