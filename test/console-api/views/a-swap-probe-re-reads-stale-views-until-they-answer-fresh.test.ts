@@ -209,7 +209,11 @@ test("W1-T13885 coverage: rejected follow-up work is reported and clears cancell
       reader: { names: ["view"], mode: () => "serve", requiredParams: () => [], read: async () => ({ status: 503, code: "warming", stale: false }) },
       heldKeys: () => [], ledgerPath, seen: new Set(), settle,
       schedule: (callback) => { run = callback; return () => undefined; },
-      clock: { now: () => { calls += 1; if (calls === 5) throw new Error("clock failed after follow-up"); return calls; }, iso: () => "" },
+      clock: {
+        now: () => { calls += 1; if (calls === 5) throw new Error("clock failed after follow-up"); return calls; },
+        date: () => new Date(0),
+        iso: () => "",
+      },
       log: (_step, extra) => { reports.push(extra); },
     };
     await runSwapProbe({ trigger: "handoff", generation: 1, sha: "error" }, opts);
