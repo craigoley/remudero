@@ -3070,7 +3070,13 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
   }
   // A reviewer mount normally pins its provider. A re-admission exclusion takes precedence only when it names that provider.
   if (args.mountProvider && args.excludeProviders?.includes(args.mountProvider) &&
-      args.routingFallback?.rule !== "overflow-fallback") args.mountProvider = undefined;
+      args.routingFallback?.rule !== "overflow-fallback") {
+    // A spawn pinned to one cash deployment has no other route: the auction would hand that model to an excluded provider.
+    if (args.cashPinnedDeployment !== undefined) {
+      throw new Error(`this spawn is pinned to ${args.mountProvider}:${args.cashPinnedDeployment}, and its caller excluded ${args.mountProvider}`);
+    }
+    args.mountProvider = undefined;
+  }
   if (args.mountProvider && !enabledWorkerProviders(config).includes(args.mountProvider)) {
     throw new Error(`mount provider '${args.mountProvider}' is not enabled by the committed host config`);
   }
@@ -9861,6 +9867,9 @@ export async function startWorkerEgressProxy(
   const sockets = new Set<Socket>();
   const track = (socket: Socket) => {
     sockets.add(socket);
+    // INVARIANT owned-error: every socket of this proxy has a listener for its whole life. Node takes its own off a client
+    // before the "connect" and "upgrade" events, so a refused client that dropped its connection ended the daemon.
+    socket.on("error", () => socket.destroy());
     socket.once("close", () => sockets.delete(socket));
     socket.setTimeout(EGRESS_IDLE_MS, () => socket.destroy());
     return socket;
@@ -9926,7 +9935,6 @@ export async function startWorkerEgressProxy(
   });
   const socks = createTcpServer((client) => {
     track(client);
-    client.on("error", () => client.destroy());
     let buffer = Buffer.alloc(0);
     let greeted = false;
     const receive = (data: Buffer) => {

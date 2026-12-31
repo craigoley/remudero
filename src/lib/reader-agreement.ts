@@ -76,6 +76,14 @@ const TS_PREFIX = '{"ts":"';
 const token = (value: string): string => JSON.stringify(value);
 const FIGURE_STEP_TOKENS = ["dispatch.circuit_broken", "deploy.ok"].map(token);
 
+/** True for a line holding one of `texts`, found in one pass over the line. The check asks this of every line in its
+ *  window, and a search per text took most of its time. */
+export function holdsAnyOf(texts: readonly string[]): (line: string) => boolean {
+  if (texts.length === 0) return () => false; // an empty pattern would match every line
+  const pattern = new RegExp(texts.map(text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"));
+  return line => pattern.test(line);
+}
+
 /** Notes `line`'s `ts` without parsing a line that leads with it, as every ledger writer's line does. */
 function noteLine(scan: WindowScan, line: string): void {
   scan.scanned++;
@@ -112,17 +120,19 @@ function noteArchive(scan: WindowScan, archive: WindowScan): void {
 
 /** The first pass: every line is noted, and only the halted set's and the deploys' steps are kept. */
 function keepFigureSteps(scan: WindowScan): (line: string) => boolean {
+  const named = holdsAnyOf(FIGURE_STEP_TOKENS);
   return line => {
     noteLine(scan, line);
-    return FIGURE_STEP_TOKENS.some(step => line.includes(step));
+    return named(line);
   };
 }
 
 /** A later pass: the lines naming one of `tokens`, `names` (when given) or the window's newest-`ts` line. */
 function keepNamed(scan: WindowScan, tokens: string[], names?: (line: string) => boolean): (line: string) => boolean {
+  const named = holdsAnyOf(tokens);
   return line => {
     scan.scanned++;
-    return line === scan.newestLine || tokens.some(name => line.includes(name)) || names?.(line) === true;
+    return line === scan.newestLine || named(line) || names?.(line) === true;
   };
 }
 
@@ -160,7 +170,8 @@ class HeldArchives {
    *  a later one also keeps the newest line that the first one noted. */
   pass(scan: WindowScan, tokens: readonly string[], keep: (line: string) => boolean, first: boolean): HeldPass {
     this.expect(tokens);
-    const wanted = [...this.tokens];
+    const wanted = holdsAnyOf([...this.tokens]);
+    const asked = holdsAnyOf(tokens);
     const inWindow = new Map<string, HeldArchive>();
     let reading: HeldArchive | undefined;
     let noted = false;
@@ -177,9 +188,9 @@ class HeldArchives {
         else noteLine(reading, line);
         if (line === reading.newestLine) reading.newestAt = reading.lines.length;
         const newest = !first && line === scan.newestLine;
-        if (!wanted.some(name => line.includes(name))) return newest;
+        if (!wanted(line)) return newest;
         reading.lines.push(line);
-        return newest || tokens.some(name => line.includes(name));
+        return newest || asked(line);
       },
       heldLines: async entry => {
         settle();
@@ -228,15 +239,18 @@ function heldBy(reader: keyof typeof heldArchives, ledgerPath: string): HeldArch
 }
 
 const TASK_ID_SHAPE = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+$/;
-const TASK_ID_TOKEN = /"([A-Za-z0-9]+(?:-[A-Za-z0-9]+)+)"/g;
 
-/** True for a line naming a plan task as a whole JSON string, as its `task_id` or `task` does. */
-function namesPlanTask(plan: Plan): (line: string) => boolean {
+/** True for a line naming a plan task as a whole JSON string, as its `task_id` or `task` does. The pattern starts with
+ *  the plan's own first segments (`W1`), so the search stops only where an id can begin, not at every quote. */
+export function namesPlanTask(plan: Pick<Plan, "tasks">): (line: string) => boolean {
   const ids = new Set(plan.tasks.map(task => task.id).filter(id => TASK_ID_SHAPE.test(id)));
-  const others = plan.tasks.map(task => task.id).filter(id => !TASK_ID_SHAPE.test(id)).map(token);
+  const other = holdsAnyOf(plan.tasks.map(task => task.id).filter(id => !TASK_ID_SHAPE.test(id)).map(token));
+  if (ids.size === 0) return other;
+  const heads = new Set([...ids].map(id => id.slice(0, id.indexOf("-"))));
+  const taskIdToken = new RegExp(`"((?:${[...heads].join("|")})(?:-[A-Za-z0-9]+)+)"`, "g");
   return line => {
-    for (const match of line.matchAll(TASK_ID_TOKEN)) if (ids.has(match[1]!)) return true;
-    return others.some(id => line.includes(id));
+    for (const match of line.matchAll(taskIdToken)) if (ids.has(match[1]!)) return true;
+    return other(line);
   };
 }
 

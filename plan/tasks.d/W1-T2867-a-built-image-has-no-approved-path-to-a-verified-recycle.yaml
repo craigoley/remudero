@@ -4,7 +4,6 @@
   depends_on: [W1-T2841, W1-T2857, W1-T2858]
   type: implement
   verify: auto
-  dispatch_hold: true # waits for an operator decision: since #6647 the watchdog recycles onto a new image by itself
   principles: {tdd: strict}
   risk: high
   band_meaning: span
@@ -22,7 +21,8 @@
     - "src/lib/config-schema.ts"
   origin: "operator-session#automatic-build-to-approved-verified-deploy-2026-09-05"
   plan_refs: ["W1-T1010", "W1-T496", "W1-T1021", "W1-T2841", "W1-T2857", "W1-T2858"]
-  status: queued
+  status: blocked
+  retirement: withdrawn # by the operator, 2026-12-31: core recycles onto a new image by itself since #6647
   attempts: 0
   rationale: |
     OBSERVED AT ORIGIN/MAIN 2026-09-05. W1-T2841 now starts `.github/workflows/acr-build.yml`
@@ -117,3 +117,7 @@
     This task is daemon-container deployment only. Serve's own source-refresh/replacement contract,
     automatic retry of a failed GitHub ACR workflow and multi-host rollout policy are separate
     concerns. This record performs no operational install, build, pause, recycle or deployment.
+
+    WITHDRAWN 2026-12-31 by the operator's decision. Since #6647 (2026-09-22) the watchdog recycles
+    onto a new image by itself, so no build waits for a person at a shell. The build made for this
+    task, #25764, stays closed at 89fa05c896b0763e1e1d3e30e1eee3c10999ceab.
