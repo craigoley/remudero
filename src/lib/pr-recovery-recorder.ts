@@ -1,51 +1,40 @@
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { systemClock, type Clock } from "./clock.js";
+import { tornLineCouldBeStep } from "./draft-routing.js";
 import { NEEDS_HUMAN_LABEL, type Escalation } from "./escalate.js";
 import { appendLedger } from "./ledger.js";
 import { PR_TERMINAL_STEP, prUrlKey } from "./ledger-carry.js";
-import { listedLedgerFiles, readLedgerUnionRecords, realLedgerFs,
-  type LedgerUnionRecordRead } from "./ledger-union.js";
-import { isRecoveryEscalationCause, reconcilePrRecoveries, type RecoveryObservation } from "./pr-recovery-record.js";
+import type { LedgerUnionRecordRead } from "./ledger-union.js";
+import { isRecoveryEscalationCause, RECOVERY_STEPS, reconcilePrRecoveries, type RecoveryObservation } from "./pr-recovery-record.js";
 
-const HISTORY_STEPS = ["pr.recovery.opened", "pr.recovery.acted", "pr.recovery.woke", "pr.recovery.terminal",
-  PR_TERMINAL_STEP, "escalation.issue_opened"];
+const HISTORY_STEPS = [...RECOVERY_STEPS, PR_TERMINAL_STEP, "escalation.issue_opened"] as const;
 const prKey = (pr: { repo: string; pr_number: number }) => `${pr.repo.toLowerCase()}#${pr.pr_number}`;
 
-async function readRecoveryHistory(stateDir: string): Promise<LedgerUnionRecordRead> {
-  const unread: string[] = [];
-  const sources = new Set<string>();
-  let liveFileRead = false;
-  let torn = 0;
-  let coldExcluded: LedgerUnionRecordRead["coldExcluded"];
-  const rows = await readLedgerUnionRecords(stateDir, {
-    step: HISTORY_STEPS,
-    onUnreadArchive: path => unread.push(path),
-    onUnreadLive: path => unread.push(path),
-    onUnreadDirectory: path => unread.push(path),
-    onMalformedRow: () => { torn++; },
-    onColdExcluded: cold => { coldExcluded = cold; },
-    onSourceRead: source => { sources.add(source.path); if (source.form === "live") liveFileRead = true; },
-  });
-  const corpus = listedLedgerFiles(stateDir, realLedgerFs, path => unread.push(path));
-  const archiveFiles = corpus.rotations.map(entry => entry.path);
-  // A rotation that arrived after the stream finished needs a fresh read, never a partial reconcile.
-  const ok = unread.length === 0 && archiveFiles.every(path => sources.has(path));
-  return {
-    stateDir, archiveFiles, archiveCount: archiveFiles.length, liveFileRead, unread,
-    unclassified: corpus.unclassified, auxiliary: corpus.auxiliary, ok, rows, torn, filesRead: sources.size,
-    ...(coldExcluded === undefined ? {} : { coldExcluded }),
-  };
-}
+/** The recorder's part of the ledger, for the sweep's cached history reader. */
+export const PR_RECOVERY_HISTORY_SLICE = { holder: "pr-recovery.history", steps: HISTORY_STEPS, version: "1" } as const;
 
-interface RecoveryHistory {
+/** A reader that loads every archive off the loop, and answers `current` from what that load kept. */
+export interface PrRecoveryHistory {
   read: (stateDir: string) => Promise<LedgerUnionRecordRead>;
   current: (stateDir: string) => LedgerUnionRecordRead | Promise<LedgerUnionRecordRead>;
 }
 
-function complete(read: LedgerUnionRecordRead): boolean {
-  return read.ok && read.coldExcluded === undefined && read.filesRead > 0 && read.liveFileRead &&
-    read.torn === 0 && read.unclassified.length === 0;
+/** The row that says why a round's observations were kept back. Written when the reason changes, not each round. */
+export const PR_RECOVERY_HELD_STEP = "sweep.pr_recovery_held";
+
+/**
+ * Why this history cannot be trusted, or undefined when it can. A damaged line counts only when it could have been a
+ * recovery row: archives keep a line some other writer damaged for good, and one of those would hold every round.
+ */
+function incompleteReason(read: LedgerUnionRecordRead): string | undefined {
+  if (read.coldExcluded !== undefined) return "archive-in-cold-storage";
+  if (!read.ok || read.unread.length > 0) return "archive-unread";
+  if (read.unclassified.length > 0) return "unknown-ledger-file";
+  if (read.filesRead === 0 || !read.liveFileRead) return "live-ledger-unread";
+  const damaged = read.tornLines === undefined ? read.torn
+    : read.tornLines.filter(line => tornLineCouldBeStep(line, RECOVERY_STEPS)).length;
+  return damaged > 0 ? "damaged-recovery-row" : undefined;
 }
 
 function withHistory(rows: readonly Record<string, unknown>[], observed: Map<string, RecoveryObservation>): RecoveryObservation[] {
@@ -80,23 +69,37 @@ function withHistory(rows: readonly Record<string, unknown>[], observed: Map<str
 
 export function createPrRecoveryRecorder(
   ledgerPath: string,
-  history: RecoveryHistory = { read: readRecoveryHistory, current: readRecoveryHistory },
+  history: PrRecoveryHistory,
   clock: Clock = systemClock,
 ) {
   const stateDir = dirname(ledgerPath);
   const observations = new Map<string, RecoveryObservation>();
   let running: Promise<void> | undefined;
+  let heldFor: string | undefined;
+  const held = (reason: string, detail?: string): void => {
+    if (reason === heldFor) return;
+    try {
+      appendLedger(ledgerPath, { run_id: "PR-RECOVERY", task_id: "SWEEP", step: PR_RECOVERY_HELD_STEP, reason,
+        ...(detail === undefined ? {} : { error: detail }), observations: observations.size });
+      heldFor = reason;
+    } catch (error) {
+      // The ledger itself may be what failed: the next round tries this row again.
+      console.error(`pull request recovery hold not recorded: ${String(error)}`);
+    }
+  };
   const record = async (): Promise<void> => {
     let lock: DatabaseSync | undefined;
     try {
       const started = clock.now();
       const read = await history.read(stateDir);
-      if (!complete(read)) return;
+      const unusable = incompleteReason(read);
+      if (unusable !== undefined) return held(unusable);
       lock = new DatabaseSync(join(stateDir, "pr-recovery.lock.sqlite"), { timeout: 0 });
       lock.exec("BEGIN IMMEDIATE");
       const current = await history.current(stateDir);
       const historyReadMs = Math.max(0, clock.now() - started);
-      if (!complete(current)) return;
+      const stale = incompleteReason(current);
+      if (stale !== undefined) return held(stale);
       const result = reconcilePrRecoveries({ priorRows: current.rows,
         observed: withHistory(current.rows, new Map(observations)), nowMs: clock.now() });
       if (result.reason) throw new Error(result.reason);
@@ -105,6 +108,7 @@ export function createPrRecoveryRecorder(
         pr_url: `https://github.com/${row.key.repo}/pull/${row.key.pr_number}`,
       });
       observations.clear();
+      heldFor = undefined;
     } finally {
       lock?.close();
     }
@@ -116,6 +120,7 @@ export function createPrRecoveryRecorder(
       // Even the reader's synchronous prelude runs after the sweep has handed off its observations.
       running = new Promise<void>(resolve => setImmediate(resolve)).then(record).catch(error => {
         console.error(`pull request recovery recording failed: ${String(error)}`);
+        held("recording-failed", String(error));
       }).finally(() => { running = undefined; });
     },
     settled: (): Promise<void> => running ?? Promise.resolve(),
@@ -125,8 +130,8 @@ export function createPrRecoveryRecorder(
 const recorders = new Map<string, ReturnType<typeof createPrRecoveryRecorder>>();
 
 /** Effects are rebuilt each poll; the ledger's recorder and running read survive those rebuilds. */
-export function prRecoveryRecorder(ledgerPath: string): ReturnType<typeof createPrRecoveryRecorder> {
+export function prRecoveryRecorder(ledgerPath: string, history: () => PrRecoveryHistory): ReturnType<typeof createPrRecoveryRecorder> {
   let recorder = recorders.get(ledgerPath);
-  if (!recorder) recorders.set(ledgerPath, recorder = createPrRecoveryRecorder(ledgerPath));
+  if (!recorder) recorders.set(ledgerPath, recorder = createPrRecoveryRecorder(ledgerPath, history()));
   return recorder;
 }
