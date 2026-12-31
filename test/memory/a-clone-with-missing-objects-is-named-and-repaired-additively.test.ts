@@ -8,7 +8,7 @@ import { addWorktreeFromCheckedBase, waitForManagedCheckout } from "#src/cli/com
 import { cloneIntegrityPreflight, repairMissingObjects } from "#src/lib/clone-integrity.js";
 import { BOOT_RECEIPT_DIR } from "#src/lib/object-reaper.js";
 import { acquireInflightLock } from "#src/lib/inflight-lock.js";
-import { originWithClone, type GitRepo } from "#test/helpers/git-repo.js";
+import { gitRepo, originWithClone, type GitRepo } from "#test/helpers/git-repo.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -171,6 +171,96 @@ test("no clone-integrity path prunes or replaces a store and a still-missing sto
   } finally {
     refresh.release();
   }
+});
+
+type Exec = Parameters<typeof waitForManagedCheckout>[0]["execFilePromise"];
+
+/** A clone with one blob missing on a branch of its own, and an origin whose main is one commit ahead of the clone's tracking ref. */
+async function behindBesideDamage(t: TestContext) {
+  const { origin, clone, dir } = fixture(t);
+  clone.git("switch", "--orphan", "damaged");
+  writeFileSync(join(clone.dir, "lost.txt"), "only on the damaged branch\n");
+  clone.git("add", "lost.txt");
+  clone.git("commit", "-m", "damaged branch");
+  removeBlob(clone, "lost.txt");
+  clone.git("switch", "--force", "main");
+  const upstream = gitRepo({ scope: t, kind: "upstream", seedCommit: false, cloneFrom: origin.dir });
+  writeFileSync(join(upstream.dir, "newer.txt"), "newer main\n");
+  upstream.git("add", "newer.txt");
+  upstream.git("commit", "-m", "newer main");
+  upstream.git("push", "--quiet", "origin", "HEAD:refs/heads/main");
+  clone.git("config", "remote.origin.prune", "true");
+  const before = clone.git("rev-parse", "refs/remotes/origin/main");
+  const newer = upstream.git("rev-parse", "HEAD");
+  assert.notEqual(before, newer, "the tracking ref starts behind");
+  const { log, rows } = logRows();
+  const refresh = async (run: Exec = exec) => {
+    const refreshed = await waitForManagedCheckout(
+      { execFilePromise: run }, clone.dir, join(dir, "managed.lock"), log, () => assert.fail("must keep the existing install"),
+      undefined, undefined, { neededRefs: ["refs/remotes/origin/main"], prepareHealthyStore: async () => assert.fail("must defer housekeeping") },
+    );
+    refreshed.release();
+    if (refreshed.kind !== "skipped") assert.fail("expected degraded checkout");
+    assert.equal(refreshed.integrityIncomplete, true);
+    return refreshed.reason;
+  };
+  return { clone, upstream, dir, before, newer, log, rows, refresh, tracking: () => clone.git("rev-parse", "refs/remotes/origin/main") };
+}
+
+test("degraded worktree provisioning catches up to advanced upstream main", async (t) => {
+  const { clone, dir, before, newer, log, rows, refresh } = await behindBesideDamage(t);
+  clone.git("update-ref", "refs/remotes/origin/retired", before);
+  const head = clone.git("rev-parse", "HEAD");
+  assert.doesNotMatch(await refresh(), /not caught up/);
+  const lane = join(dir, "lane");
+  await addWorktreeFromCheckedBase(clone.dir, lane, "run-lane", { log });
+  assert.equal((await exec("git", ["-C", lane, "rev-parse", "HEAD"], { encoding: "utf8" })).stdout.trim(), newer);
+  assert.equal(readFileSync(join(lane, "newer.txt"), "utf8"), "newer main\n");
+  assert.equal(clone.git("rev-parse", "refs/remotes/origin/retired"), before, "a retired ref stays although pruning is configured");
+  assert.equal(clone.git("rev-parse", "HEAD"), head, "the managed checkout itself is left alone");
+  assert.deepEqual(rows.filter(({ step }) => step === "worktree.base_caught_up").map(({ fields }) => fields), [{ from: before, to: newer, attempt: 1 }]);
+});
+
+test("a tracking ref whose commit is gone neither stops the catch-up nor is deleted by it", async (t) => {
+  const { clone, upstream, newer, refresh, tracking } = await behindBesideDamage(t);
+  upstream.git("switch", "-c", "gone");
+  upstream.git("commit", "--allow-empty", "-m", "gone");
+  const gone = upstream.git("rev-parse", "HEAD");
+  writeFileSync(join(clone.dir, ".git", "refs", "remotes", "origin", "gone"), `${gone}\n`);
+  const fetches: string[] = [];
+  const reason = await refresh(async (file, args, options) => {
+    try {
+      return await exec(file, [...args], options);
+    } catch (error) {
+      if (args.includes("fetch")) fetches.push((error as Error).message);
+      throw error;
+    }
+  });
+  assert.equal(fetches.length, 1);
+  assert.match(fetches[0], /bad object refs\/remotes\/origin\/gone/, "positive control: Git calls this fetch failed");
+  assert.doesNotMatch(reason, /not caught up/);
+  assert.equal(tracking(), newer);
+  assert.equal(readFileSync(join(clone.dir, ".git", "refs", "remotes", "origin", "gone"), "utf8").trim(), gone);
+});
+
+test("a base that cannot be caught up keeps its commit and says why", async (t) => {
+  const { before, newer, refresh, tracking, clone } = await behindBesideDamage(t);
+  const answer = (verb: string, stdout: () => string): Exec => async (file, args, options) =>
+    args.includes(verb) ? { stdout: stdout(), stderr: "" } : exec(file, [...args], options);
+
+  assert.match(await refresh(async (file, args, options) => {
+    if (args.includes("fetch")) throw new Error("origin hung up");
+    return exec(file, [...args], options);
+  }), /main was not caught up: .*origin hung up/s, "nothing arrived");
+  assert.equal(tracking(), before);
+
+  assert.match(await refresh(answer("rev-list", () => `?${newer}`)), new RegExp(`not caught up: objects of main ${newer} are missing: \\?${newer}`));
+  assert.equal(tracking(), before, "a base with a missing object is never taken");
+
+  const heads = [newer, before, newer, before];
+  assert.match(await refresh(answer("ls-remote", () => `${heads.shift()}\trefs/heads/main`)), /main moved on 3 times during the catch-up/);
+  assert.equal(heads.length, 0);
+  assert.equal(clone.git("cat-file", "-t", tracking()), "commit");
 });
 
 test("managed checkout refresh defers a lane with missing objects on its needed ref", async (t) => {
