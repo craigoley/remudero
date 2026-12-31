@@ -184,7 +184,7 @@ test("W1-T13551 criterion 4 keeps ordinary Linux calibration output and refuses 
   assert.deepEqual(drive(repo.dir, "linux", allPass), []);
   assert.deepEqual(stdout, [
     'census-reader-calibration: {"file":"test/reader.test.ts","context":"same","tests":3,"cases":["0:portable","0:option gate","0:body gate"],"measuredMs":1500,"assurance":"observation-not-qualification"}',
-    'census-reader-runtime: {"file":"test/reader.test.ts","context":"same","tests":3,"cases":["0:portable","0:option gate","0:body gate"],"calibrationMs":1500,"budgetMs":6000,"measuredMs":1500,"assurance":"fresh-timing-only-no-cached-verdict"}',
+    'census-reader-runtime: {"width":1,"file":"test/reader.test.ts","context":"same","tests":3,"cases":["0:portable","0:option gate","0:body gate"],"calibrationMs":1500,"budgetMs":6000,"measuredMs":1500,"assurance":"fresh-timing-only-no-cached-verdict"}',
   ]);
   assert.throws(() => drive(repo.dir, "linux", MIXED), UNKNOWN);
   assert.throws(() => drive(repo.dir, "linux", ALL_GATED), UNKNOWN);
@@ -198,6 +198,6 @@ test("W1-T13551 criterion 4 preserves the existing Linux verdict for a legacy in
   assert.deepEqual(drive(repo.dir, "linux", tap("ok - portable", "ok - option gate # SKIP")), []);
   assert.deepEqual(stdout, [
     'census-reader-calibration: {"file":"test/reader.test.ts","context":"same","tests":2,"cases":["0:portable","0:option gate # SKIP"],"measuredMs":1500,"assurance":"observation-not-qualification"}',
-    'census-reader-runtime: {"file":"test/reader.test.ts","context":"same","tests":2,"cases":["0:portable","0:option gate # SKIP"],"calibrationMs":1500,"budgetMs":6000,"measuredMs":1500,"assurance":"fresh-timing-only-no-cached-verdict"}',
+    'census-reader-runtime: {"width":1,"file":"test/reader.test.ts","context":"same","tests":2,"cases":["0:portable","0:option gate # SKIP"],"calibrationMs":1500,"budgetMs":6000,"measuredMs":1500,"assurance":"fresh-timing-only-no-cached-verdict"}',
   ]);
 });

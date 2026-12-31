@@ -1589,7 +1589,7 @@ function* runCensusSuitesViaChildSteps({ root, files, run = runCensusChild, prio
     if (!calibration.passed) throw new Error("source-reader runtime is UNKNOWN: calibration has no complete unskipped pass");
     if (calibration.gated.length === calibration.tests) deferToCi(calibration, "deferred calibration");
     const measurement = { ...calibration, tests: calibration.tests - calibration.gated.length, context, complete: true, passed: true };
-    console.log(`census-reader-calibration: ${JSON.stringify({ width, file: files[0], context, tests: measurement.tests,
+    console.log(`census-reader-calibration: ${JSON.stringify({ file: files[0], context, tests: measurement.tests,
       cases: calibration.identities, measuredMs: Math.ceil(calibration.elapsedMs), ...platformEvidence(calibration),
       assurance: "observation-not-qualification" })}`);
     // As the fast gate judges a RUNAWAY (ci-parity.ts): a first overrun is re-measured once, against the budget
