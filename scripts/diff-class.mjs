@@ -679,9 +679,13 @@ function trackedFileWalkers(code, areas) {
  *  `areas`, each itself or through a function it calls. `test/` does not count: the test runners list
  *  it, and every test of a runner would join each diff that touches a test. */
 function sourceTreeWalkers(code, areas) {
+  return listersNaming(code, new Set([...areas].filter((area) => !area.startsWith("test/"))));
+}
+
+/** The top-level functions of `code` that list files and name one of `walked`. */
+function listersNaming(code, walked) {
   const bodies = topLevelBodies(code);
   const lists = withCallers(bodies, enumeratesPopulation);
-  const walked = new Set([...areas].filter((area) => !area.startsWith("test/")));
   return withCallers(bodies, (body, name) => lists.has(name) && namesAreaLoosely(body, walked));
 }
 
@@ -696,7 +700,7 @@ const sourceSpellings = (abs) => [abs.replace(/\.(m?)js$/, ".$1ts"), abs];
 /** One module's walkers, kept while its text and the areas stay the same: hundreds of suites import one. */
 const walkersByModule = new Map();
 function walkersOf(rel, text, find, areas) {
-  const key = [...areas].sort().join(" ");
+  const key = [find.name, ...[...areas].sort()].join(" ");
   const kept = walkersByModule.get(rel);
   if (kept !== undefined && kept.text === text && kept.key === key) return kept.walkers;
   const walkers = find(runOrReadScanner().stripComments(text), areas);
@@ -745,6 +749,47 @@ export function callsHelperWalker(content, testDir, root, areas) {
     }
   }
   return false;
+}
+
+const LOADED_MODULE = /\bconst\s+(\{[^}]*\}|[A-Za-z_$][\w$]*)\s*=\s*\(*\s*await\s+import\s*\(\s*/g;
+
+/** The repository module the path expression `expr` spells, itself or through the constants it names:
+ *  `SCRIPT`, for `const SCRIPT = join(REPO_ROOT, "scripts", "x.mjs")`. `undefined` when it spells none. */
+function spelledModule(expr, content, depth = 0) {
+  const parts = [...expr.matchAll(/["'`]([^"'`]+)["'`]/g)].map((m) => m[1].replace(/^(?:\.\.\/)+|^#/, ""));
+  const first = parts.findIndex((part) => /^(?:scripts|src|bin)(?:\/|$)/.test(part));
+  const last = parts.findIndex((part, i) => i >= first && /\.m?[jt]s$/.test(part));
+  if (first !== -1 && last !== -1) return parts.slice(first, last + 1).join("/");
+  if (depth === 3) return undefined;
+  for (const name of new Set(expr.match(/\b[A-Za-z_$][\w$]*/g) ?? [])) {
+    for (const init of initialisersOf(name, content)) {
+      const found = spelledModule(init, content, depth + 1);
+      if (found !== undefined) return found;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Whether the suite `content` hands the repository itself to a walker of a module it loads by a computed
+ * path, `await import(pathToFileURL(SCRIPT).href)`. The two arms above follow a written specifier alone, so
+ * the census of temp folder names went unrun for a test-only diff that removed two of them, and main turned
+ * red (#25772). Here a walk of `test/` counts: only a call on the repository selects the suite.
+ */
+export function callsLoadedWalker(content, root, areas) {
+  if (!/\bimport\s*\(\s*[^"'\s]/.test(content)) return false;
+  const code = runOrReadScanner().stripComments(content);
+  const paths = enumerationCalls(code, LOADED_MODULE);
+  return [...code.matchAll(LOADED_MODULE)].some(([, bound], i) => {
+    const rel = spelledModule(paths[i], code);
+    const file = rel && sourceSpellings(join(root, rel)).find((path) => fs.existsSync(path));
+    if (!file) return false;
+    const walkers = walkersOf(rel, fs.readFileSync(file, "utf8"), listersNaming, areas);
+    const names = bound.startsWith("{")
+      ? bound.slice(1, -1).split(",").map((name) => name.trim().split(/\s*:\s*/))
+      : [...walkers].map((name) => [name, `${bound}.${name}`]);
+    return names.some(([name, local = name]) => walkers.has(name) && callsOnTheRepository(code, local));
+  });
 }
 
 /**
@@ -798,7 +843,8 @@ export function censusSuiteFiles(changedFiles, root = REPO_ROOT, unresolved = ne
     const walksAnArea =
       (enumeratesPopulation(content) && namesAreaLoosely(content, areas)) ||
       importedWalkerWalksArea(content, dirname(abs), root, areas) ||
-      callsHelperWalker(content, dirname(abs), root, areas);
+      callsHelperWalker(content, dirname(abs), root, areas) ||
+      callsLoadedWalker(content, root, areas);
     // W1-T13788: a test path read only inside a comment is named, not read.
     const namesATest = content.includes(".test.ts");
     const code = namesATest ? stripComments(content) : content;
