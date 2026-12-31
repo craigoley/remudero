@@ -982,7 +982,7 @@
     {
       "path": "docs/forensics/inbox-draft-turns.md",
       "title": "inbox_draft turn distribution (W1-T15264)",
-      "summary": "Measured over every `inbox.draft_synthesized` row in the retained ledger union",
+      "summary": "The inbox draft mount caps workers at 54 turns based on 1,564 lint-clean drafts.",
       "grepHint": "inbox_draft turn distribution (W1-T15264)"
     },
     {
