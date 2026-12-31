@@ -7738,12 +7738,26 @@ function retireSupersededWholeTypecheckSeed(worktreePath: string): void {
         statSync(source).mtimeMs > before.mtimeMs && statSync(target).mtimeMs >= statSync(source).mtimeMs;
     });
     if (!complete) continue;
-    // The donor was verified above and the replacement is complete. Unlink it directly:
-    // a stat/read followed by unlink can race with another compiler replacing the path.
-    try { unlinkSync(donor); }
+    // Move the pathname out of the way, then identify what was actually moved. A whole check may
+    // atomically replace the donor between the validation above and this rename.
+    const retired = `${donor}.${process.pid}.${randomUUID()}.retired`;
+    try { renameSync(donor, retired); }
     catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
     }
+    const moved = statSync(retired);
+    if (moved.dev === before.dev && moved.ino === before.ino && readFileSync(retired, "utf8") === text) {
+      unlinkSync(retired);
+      return;
+    }
+    // The rename caught a newer donor. Restore it without replacing anything a concurrent check
+    // has published at the original path; a hard link makes that check-and-restore atomic.
+    try { fs.linkSync(retired, donor); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    unlinkSync(retired);
     return;
   }
 }

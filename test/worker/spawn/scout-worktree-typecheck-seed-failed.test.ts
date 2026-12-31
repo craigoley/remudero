@@ -34,7 +34,10 @@ test("W1-T20157: worktree.typecheck_seed_failed no longer recurs", async (t) => 
   assert.ok(parts.length >= 2, "the real compiler produced the replacement part set");
   assert.equal(JSON.parse(readFileSync(donor, "utf8")).version, "7.0.2", "checking in parts leaves the obsolete whole donor untouched");
 
-  for (const condition of ["missing-part", "old-parts", "wrong-version-part", "unusable-part", "failed-publication", "retirement-unwritable", "retirement-disappeared", "complete"] as const) {
+  for (const condition of [
+    "missing-part", "old-parts", "wrong-version-part", "unusable-part", "failed-publication",
+    "retirement-unwritable", "retirement-disappeared", "concurrent-whole-replacement", "complete",
+  ] as const) {
     await t.test(condition, async (t: TestContext) => {
       const managed = gitRepo({ scope: t, cloneFrom: install.dir, kind: "seed-upgrade-managed" });
       symlinkSync(join(install.dir, "node_modules"), join(managed.dir, "node_modules"));
@@ -47,22 +50,35 @@ test("W1-T20157: worktree.typecheck_seed_failed no longer recurs", async (t) => 
       if (condition === "unusable-part") writeFileSync(part, JSON.stringify({ version: installedTypescriptVersion(install.dir) }));
       if (condition === "failed-publication") mkdirSync(join(managed.dir, ".git", parts[0]!));
       if (condition === "retirement-unwritable") {
-        const unlink = fs.unlinkSync;
-        const mock = t.mock.method(fs, "unlinkSync", (path: fs.PathLike) => {
-          if (path === donor) throw Object.assign(new Error("retirement denied"), { code: "EACCES" });
-          return unlink(path);
+        const rename = fs.renameSync;
+        const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+          if (from === donor) throw Object.assign(new Error("retirement denied"), { code: "EACCES" });
+          return rename(from, to);
         });
         syncBuiltinESMExports();
         t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
       }
       if (condition === "retirement-disappeared") {
-        const unlink = fs.unlinkSync;
-        const mock = t.mock.method(fs, "unlinkSync", (path: fs.PathLike) => {
-          if (path === donor) {
-            unlink(path);
+        const rename = fs.renameSync;
+        const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+          if (from === donor) {
+            fs.unlinkSync(donor);
             throw Object.assign(new Error("donor disappeared"), { code: "ENOENT" });
           }
-          return unlink(path);
+          return rename(from, to);
+        });
+        syncBuiltinESMExports();
+        t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+      }
+      if (condition === "concurrent-whole-replacement") {
+        const rename = fs.renameSync;
+        const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+          if (from === donor) {
+            writeFileSync(donor, JSON.stringify({
+              version: installedTypescriptVersion(install.dir), fileNames: ["fresh"], fileInfos: ["fresh"],
+            }));
+          }
+          return rename(from, to);
         });
         syncBuiltinESMExports();
         t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
@@ -72,7 +88,7 @@ test("W1-T20157: worktree.typecheck_seed_failed no longer recurs", async (t) => 
         const log = (step: string, extra?: Record<string, unknown>) => { if (step === "worktree.typecheck_seed_failed") failures.push(extra!); };
         worktreeAdd(managed.dir, join(managed.dir, "lane-1"), "run-upgrade-1", "origin/main", { log, warn: () => {} });
         assert.equal(failures[0]?.outcome, "mismatch", "the initial failure remains observable");
-        if (condition !== "complete" && condition !== "retirement-disappeared") {
+        if (condition !== "complete" && condition !== "retirement-disappeared" && condition !== "concurrent-whole-replacement") {
           assert.ok(existsSync(donor), "a failed retirement or unproven replacement leaves the donor intact");
           if (condition === "retirement-unwritable") {
             assert.equal(failures[1]?.operation, "retire-superseded-whole");
@@ -81,7 +97,12 @@ test("W1-T20157: worktree.typecheck_seed_failed no longer recurs", async (t) => 
           }
           return;
         }
-        assert.equal(existsSync(donor), false, "the obsolete donor is retired rather than retried forever");
+        if (condition === "concurrent-whole-replacement") {
+          assert.equal(JSON.parse(readFileSync(donor, "utf8")).version, installedTypescriptVersion(install.dir),
+            "retirement preserves a concurrent current-version whole-check donor");
+        } else {
+          assert.equal(existsSync(donor), false, "the obsolete donor is retired rather than retried forever");
+        }
         assert.equal(failures.length, 1, "a donor already gone during retirement is not an unwritable failure");
         const version = installedTypescriptVersion(install.dir);
         for (const name of parts) assert.ok(hasUsableTypecheckBuildInfo(join(managed.dir, ".git", name), version));
@@ -97,8 +118,8 @@ test("W1-T20157: worktree.typecheck_seed_failed no longer recurs", async (t) => 
         for (const name of parts) assert.ok(hasUsableTypecheckBuildInfo(join(managed.dir, ".git", name), version));
       } finally {
         writeFileSync(part, saved);
-        if (!existsSync(donor)) writeFileSync(donor, savedDonor);
-        if (existsSync(donor)) utimesSync(donor, new Date(0), new Date(0));
+        writeFileSync(donor, savedDonor);
+        utimesSync(donor, new Date(0), new Date(0));
       }
     });
   }
