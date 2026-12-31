@@ -452,6 +452,7 @@ const ROWS_AS_BEFORE: Record<string, string> = {
   "play-report-start-play": "403a2e46f110c7d3",
   "head-identity-trailer-commit": "085ad46113c08b28",
   "issue-close-panel-action": "677537872479a8a6",
+  "remove-handed-start": "36cc8c81700e0db5",
 };
 
 function rowDigest(row: AuthorityReportRow, line: string): string {

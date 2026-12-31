@@ -81,7 +81,7 @@ test("a lesson lands in the private plan when new tasks go there", async (t) => 
 });
 
 test("a lesson and its own golden verdict pass the size check under the path the plan stores", () => {
-  const text = ciLearningShardYaml(draftOf(9801, "coverage-shard (3/8)"), "W1-T96001");
+  const text = ciLearningShardYaml(draftOf(9801, "CodeQL (javascript/typescript)"), "W1-T96001");
   assert.deepEqual(ciLearningRecordVerdict(text, "plan/tasks.d/W1-T96001-the-gate-refused.yaml"), { ok: true, reason: "" });
   const task = loadPlanFromYaml(text, "plan/tasks.d/W1-T96001-the-gate-refused.yaml").tasks[0]!;
   const another = { ...task, files: [task.files![0]!, "test/fixtures/golden-verdicts/another-case/criteria.yaml"] };
