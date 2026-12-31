@@ -24,7 +24,7 @@ async function repair(report: string, commitOutsideScope = false) {
       worktreePath: repo.dir, initialSessionId: "", mount,
       settingsFile: join(repo.dir, "settings.json"), config: {} as Config, budgetUsd: 5, strikeCap: 1,
       initialReview: {
-        state: "failure", criteria: [{ claim: "repair", proof, met: true, proof_exec: "executed_stale" }],
+        state: "failure", criteria: [{ claim: "repair", proof, met: true, reason: "proof also passes at base", proof_exec: "executed_stale" }],
         testTheater: false, summary: "stale proof", floorDegraded: false, capped: true,
         keywordOnly: false, planOnly: false, headSha: head, reviewerOutcome: "sweep-reconstructed",
       },
