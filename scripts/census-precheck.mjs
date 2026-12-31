@@ -1359,7 +1359,9 @@ export function runCensusSuitesViaChild({ root, files, run = runCensusChild, pri
         observe?.(res);
       } finally {
         finishedMs = now();
-        console.log(`census-precheck: suite child ${JSON.stringify({ files, elapsedMs: res.durationMs ?? finishedMs - startedMs, startLoad })}`);
+        if (run === runCensusChild && readerRuntimePolicy === undefined) {
+          console.log(`census-precheck: suite child ${JSON.stringify({ files, elapsedMs: res.durationMs ?? finishedMs - startedMs, startLoad })}`);
+        }
       }
       const nodeDeadline = String(res.stdout ?? "").split(/^\s*\.\.\.\s*$/m).some((block) =>
         /^\s*failureType: ['"]testTimeoutFailure['"]\s*$/m.test(block) &&
