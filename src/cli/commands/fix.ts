@@ -7021,7 +7021,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       censusSnapshotPath, currentMergeConflict !== undefined, deps.writeFixCensusSnapshot, deps.log), deps.log);
     let censusCheck = await checkRoundCensus();
     // W1-T16295: the report text a proof amendment is read from, extended by each answered turn below.
-    let proofAnchorReport = workerTranscript(fixResult);
+    let fixReport = workerTranscript(fixResult);
+    let proofAnchorReport = fixReport;
     const checkRoundRename = async (head?: "HEAD") => {
       const base = renameDodgeBaseSha ?? roundStartSha;
       return base === undefined ? undefined : renameDodgeAt(base, head, evidence, proofAnchorReport);
@@ -7046,8 +7047,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
             "Change the worktree so this check passes, then end with your REPORT."].join("\n"),
           resumeSessionId: fixResult.sessionId, continuation: workerContinuation(fixResult, prompt, opts.worktreePath),
         }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } }));
-        if (turn.kind === "spawned") {
-          renameTurnCostUsd = accountWriter(turn.result).costUsd ?? 0;
+        if (turn.kind === "spawned" && turn.result.notStarted === undefined) {
+          const answer = accountWriter(turn.result);
+          renameTurnCostUsd = answer.costUsd ?? 0;
+          const answerReport = workerTranscript(answer);
+          // A rename repair answers the refusal, not the worker's earlier design decision. Keep that
+          // decision unless the repair turn itself names a design blocker for this same finding.
+          if (anchoredFixOutcome(answerReport)?.kind === "NEEDS_DESIGN") fixReport = `${fixReport}\n${answerReport}`;
           renameRefusal = await checkRoundRename();
         }
         deps.log("fix.rename_dodge_turn", { ...row, outcome: turn.kind !== "spawned" ? turn.kind : renameRefusal === undefined ? "cleared" : "still_refused",
@@ -7127,7 +7133,6 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         },
       });
     };
-    let fixReport = workerTranscript(fixResult);
     let outcome = anchoredFixOutcome(fixReport);
     const attributeRed = async (outcome: TypedFixOutcome | undefined) => outcome?.kind !== "NEEDS_SCOPE" ? undefined : readRedAttribution({
       failingTestFiles: baseReproductionFiles(priorCiFailures ?? []), headSha: priorHeadSha, prNumber, ledger: roundLedger, rerunReproduced: refutedFlake,
