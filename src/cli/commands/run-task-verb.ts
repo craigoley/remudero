@@ -4528,6 +4528,8 @@ export async function runTask(
     reapStartupObjects?: RunTaskBodyOptions["reapStartupObjects"];
     /** W1-T18702: why the daemon has no worker free for this build's comparison copies. */
     comparisonHold?: string;
+    /** W1-T20385: green pull requests that waited for a review when the daemon let this build in. */
+    reviewsWaiting?: number;
     /** Test ports for the model trials' paired builds; production uses the committed trials and live readings. */
     trialBuilds?: Partial<TrialBuildInput>;
     /** W1-T5115: the daemon's git credential socket, handed to every spawn below. Only the daemon passes it — a direct
@@ -4642,6 +4644,7 @@ export async function runTask(
       assertProviderProven: providerProof.assertProven,
       // A dispatch run builds in its task worktree: its workers reserve (and learn) host memory as "implement".
       workerClass: effectiveSpawnArgs.workerClass ?? "implement",
+      reviewsWaiting: opts.reviewsWaiting,
       // Join routing and terminal rows by run identity. Notify injected observers after logging.
       runId: effectiveSpawnArgs.runId ?? runId,
       taskId: effectiveSpawnArgs.taskId ?? taskId,

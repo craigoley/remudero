@@ -8,6 +8,11 @@
  *
  * AN UNREADABLE ANSWER IS NOT "NO FILE". Every read here either answers or throws, and the callers keep the id.
  *
+ * EACH FILE IS READ ONCE (W1-T20373). A live branch holds main's thousands of task files again: on 2026-12-31 one
+ * question read 503 whole branches, 2.5 million hits and three CPU minutes, for 6,326 files that differ from main.
+ * Main is searched whole; of the other branches only the files main does not hold, each once. Nothing is remembered
+ * between questions, so no answer can be out of date.
+ *
  * NO REF IS WRITTEN. The heads are fetched as objects only (`--refmap=`), so two lanes never contend for a
  * remote-tracking ref. A reason names the repository's role, never the private repository, branch or path.
  */
@@ -34,34 +39,62 @@ export type FiledIdVerdict = { filed: false } | { filed: true; where: string } |
 
 const HEADS = "refs/heads/";
 const SHA = /^[0-9a-f]{40}(?:[0-9a-f]{24})?$/;
-const HIT = /^([0-9a-f]{40,64}):.+?:\s*(?:-\s+)?id:\s*["']?([A-Z0-9]+-T\d+)["']?\s*$/;
+/** A hit names the commit and path on main, and the file's object alone on a branch. */
+const HIT = /^[0-9a-f]{40,64}:(?:.+?:)?\s*(?:-\s+)?id:\s*["']?([A-Z0-9]+-T\d+)["']?\s*$/;
 
-function* answered(place: FiledIdPlace, args: string[], also?: number): Protocol<GitAnswer> {
+/** One read of `git grep` takes this many object names, well below the kernel's limit on a command line. */
+const FILES_PER_READ = 2000;
+
+const linesOf = (text: string): string[] => text.split("\n").filter(Boolean);
+
+function* answered(place: FiledIdPlace, args: string[]): Protocol<string> {
   const answer = yield* call(() => place.run(args));
-  if (answer.status !== 0 && answer.status !== also) throw new Error(`${place.name}: git ${args[0]} exited ${answer.status}`);
-  return answer;
+  if (answer.status !== 0) throw new Error(`${place.name}: git ${args[0]} exited ${answer.status}`);
+  return answer.stdout;
+}
+
+/**
+ * The wanted ids that the task files of `where` name: a commit and a path, or the objects of single files.
+ *
+ * git grep exits 1 for no match, and a git that was killed or cut off reaches us as 1 too. So "no match" is believed
+ * only when a second search then lists every one of the files as a file without a match.
+ */
+function* namedIn(place: FiledIdPlace, ids: readonly string[], where: readonly string[], files: () => Protocol<number>): Protocol<Set<string>> {
+  const pattern = `^[[:space:]]*(-[[:space:]]+)?id:[[:space:]]*["']?${ids.length === 1 ? ids[0]! : "[A-Z0-9]+-T[0-9]+"}["']?[[:space:]]*$`;
+  const hits = yield* call(() => place.run(["grep", "--full-name", "--no-line-number", "--no-color", "-o", "-E", "-e", pattern, ...where]));
+  if (hits.status === 1 && hits.stdout === "") {
+    const all = yield* files();
+    const without = all === 0 ? "" : yield* answered(place, ["grep", "-L", "--full-name", "--no-color", "-E", "-e", pattern, ...where]);
+    if (linesOf(without).length !== all) throw new Error(`${place.name}: git grep did not read every file`);
+  } else if (hits.status !== 0) throw new Error(`${place.name}: git grep exited ${hits.status}`);
+  const named = new Set(linesOf(hits.stdout).map((line) => HIT.exec(line)?.[1]));
+  return new Set(ids.filter((wanted) => named.has(wanted)));
 }
 
 function* filedInPlace(ids: readonly string[], place: FiledIdPlace): Protocol<Map<string, string>> {
   const found = new Map<string, string>();
   const listed = yield* answered(place, ["ls-remote", "--heads", "origin"]);
-  const heads = listed.stdout.split("\n").filter(Boolean).map((line) => line.trim().split(/\s+/) as [string, string]);
+  const heads = linesOf(listed).map((line) => line.trim().split(/\s+/) as [string, string]);
   if (heads.length === 0) return found; // a repository with no branch holds no file
   if (heads.some(([sha, ref]) => !SHA.test(sha) || ref === undefined || !ref.startsWith(HEADS))) throw new Error(`${place.name}: the branch listing is malformed`);
   const main = heads.find(([, ref]) => ref === `${HEADS}main`);
   if (!main) throw new Error(`${place.name}: it has branches but no main`);
   const read = place.branches === "main" ? [main] : heads;
   yield* answered(place, ["fetch", "--quiet", "--no-tags", "--no-write-fetch-head", "--refmap=", "origin", ...read.map(([, ref]) => ref)]);
-  const id = ids.length === 1 ? ids[0]! : "[A-Z0-9]+-T[0-9]+";
-  // git grep exits 1 for no match; a tree it cannot read exits 128.
-  const hits = yield* answered(place, ["grep", "--full-name", "--no-line-number", "--no-color", "-o", "-E",
-    "-e", `^[[:space:]]*(-[[:space:]]+)?id:[[:space:]]*["']?${id}["']?[[:space:]]*$`, ...new Set(read.map(([sha]) => sha)), "--", place.planDir ?? "plan"], 1);
-  const wanted = new Set(ids);
-  for (const line of hits.stdout.split("\n")) {
-    const [, sha, taskId] = HIT.exec(line) ?? [];
-    if (taskId === undefined || !wanted.has(taskId)) continue;
-    if (sha === main[0]) found.set(taskId, `a task file on the main branch of ${place.name}`);
-    else if (!found.has(taskId)) found.set(taskId, `a task file on a live branch of ${place.name}`);
+  const plan = place.planDir ?? "plan";
+  const onMain = function* () { return linesOf(yield* answered(place, ["ls-tree", "-r", "--name-only", main[0], "--", plan])).length; };
+  for (const id of yield* namedIn(place, ids, [main[0], "--", plan], onMain)) found.set(id, `a task file on the main branch of ${place.name}`);
+  const others = [...new Set(read.map(([sha]) => sha))].filter((sha) => sha !== main[0]);
+  const open = ids.filter((id) => !found.has(id));
+  if (open.length === 0 || others.length === 0) return found;
+  // Only main's plan folder is left out, not main: a file main holds elsewhere is a task file on a branch that has it in its plan.
+  const mainPlan = (yield* answered(place, ["ls-tree", main[0], "--", plan])).split(/\s+/)[2];
+  const files = linesOf(yield* answered(place, ["rev-list", "--objects", "--no-object-names", "--filter=object:type=blob", "--filter-provided-objects",
+    ...others.map((sha) => `${sha}^{tree}`), ...(mainPlan === undefined ? [] : [`^${mainPlan}`]), "--", plan]));
+  if (files.some((file) => !SHA.test(file))) throw new Error(`${place.name}: the file listing is malformed`);
+  for (let at = 0; at < files.length; at += FILES_PER_READ) {
+    const some = files.slice(at, at + FILES_PER_READ);
+    for (const id of yield* namedIn(place, open, some, function* () { return some.length; })) found.set(id, `a task file on a live branch of ${place.name}`);
   }
   return found;
 }
