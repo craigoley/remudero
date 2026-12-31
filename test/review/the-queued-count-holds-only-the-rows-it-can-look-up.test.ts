@@ -85,6 +85,11 @@ test("W1-T20441: a line that mentions no task and no step is never parsed", () =
     assert.equal(parsed, 0, "a task's own row is known by its leading fields, so only the read parses it");
     assert.equal(keep(JSON.stringify(REPORTS[0])), false);
     assert.equal(parsed, 1, "control: a line that only mentions a task is judged by its own fields");
+    // The leading fields only ever keep a row. One whose own fields come later, or are escaped, is parsed in full.
+    for (const late of [{ n: 1, list: [], task_id: WAITING }, { n: 1, why: { a: "b" }, task: HELD }, { why: "a \"quote\"", step: "verdict" }]) {
+      assert.equal(keep(JSON.stringify(late)), true, JSON.stringify(late));
+    }
+    assert.equal(parsed, 4, "each of the three was parsed");
   } finally {
     JSON.parse = original;
   }
