@@ -261,7 +261,7 @@ import {
 import { operatorIdentityFromFile, type OperatorIdentityFileIo } from "./operator-identity-file.js";
 import { DEFAULT_HOST_INSTANCE_REGISTRY_PATH, InstanceRegistryError, parseInstanceRegistry, requirePrimaryInstance } from "./instance-registry.js";
 import { daemonInstallationRegistry, startProcessInstallationBudget } from "./installation-budget-start.js";
-import { GoLiveError, readShadowEvidence, requestGoLive, type GoLiveWiring } from "./onboarding-golive.js";
+import { GoLiveError, overlayGoLiveTarget, readShadowEvidence, requestGoLive, type GoLiveWiring } from "./onboarding-golive.js";
 import {
   INSTANCES_VIEW_NAME,
   legacyRegistryBody,
@@ -2132,10 +2132,12 @@ export function buildOnboardingGoLiveRoutes(deps: ServeDeps,
           const actor = verifiedActor(req);
           if (!actor) return sendJson(res, 403, { error: "verified_operator_required" });
           try {
-            const registryRepository = onboardingGoLive ? onboardingGoLive.registryRepository
+            const registryTarget = onboardingGoLive ? onboardingGoLive.registryTarget
+              : (deps.questionsRoot ? overlayGoLiveTarget(deps.questionsRoot) : undefined);
+            const registryRepository = registryTarget !== undefined ? onboardingGoLive?.registryRepository
               : deps.onboardingGoLive?.registryRepository ?? deps.assistantRepository ?? requirePrimaryInstance(registry).repo;
             const receipt = await requestGoLive({ instance: instance.name, actor }, {
-              ...(onboardingGoLive ?? deps.onboardingGoLive), registryRepository, stateDir, ledgerPath: deps.ledgerPath,
+              ...(onboardingGoLive ?? deps.onboardingGoLive), registryTarget, registryRepository, stateDir, ledgerPath: deps.ledgerPath,
             });
             sendJson(res, 202, receipt);
           } catch (cause) {

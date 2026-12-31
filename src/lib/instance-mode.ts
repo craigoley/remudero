@@ -42,12 +42,22 @@ const OVERLAY_POINTER_FS: OverlayPointerIO = { readIfExists: readFileIfExists };
 /** W1-T14348: only ENOENT on the pointer and ENOTDIR on `.remudero` mean "no pointer"; any other failure, a denied
  *  search included, leaves the pointer unobservable and refuses rather than resolving live. */
 function overlayRegistryDeclared(repoRoot: string, io: OverlayPointerIO): boolean {
+  return overlayRegistryTarget(repoRoot, io) !== undefined;
+}
+
+/** The selected home registry target, when this tree declares one. */
+export function overlayRegistryTarget(
+  repoRoot: string,
+  io: OverlayPointerIO = OVERLAY_POINTER_FS,
+): { repository: string; filePath: string } | undefined {
   try {
     const text = io.readIfExists(join(repoRoot, ".remudero", "overlay-home.json"));
-    return text !== undefined
-      && parseOverlayHome(text).paths.includes(posix.join(".remudero", DAEMON_INSTANCE_REGISTRY_BASENAME));
+    if (text === undefined) return undefined;
+    const pointer = parseOverlayHome(text);
+    const filePath = posix.join(".remudero", DAEMON_INSTANCE_REGISTRY_BASENAME);
+    return pointer.paths.includes(filePath) ? { repository: pointer.repo, filePath } : undefined;
   } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return false;
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return undefined;
     // The pointer's contents and host path can appear in the underlying error.
     throw new InstanceRegistryRuntimeError("overlay_pointer_unreadable");
   }
