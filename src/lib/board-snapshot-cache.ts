@@ -11,6 +11,7 @@ const DEFAULT_MAX_BYTES = 128 * 1024 * 1024;
 const DEFAULT_MAX_ROWS = 100_000;
 const DEFAULT_MAX_LINE_BYTES = 512 * 1024;
 const READ_CHUNK_BYTES = 64 * 1024;
+const WRITE_CHUNK_BYTES = 16 * 1024 * 1024;
 const OPEN_SNAPSHOT_SCHEMA = 1;
 export const OPEN_SNAPSHOT_RESAVE_MS = 60_000;
 /** W1-T18789: a write takes seconds, so a stage file that nothing wrote to for a day has lost its writer. The process id in
@@ -259,6 +260,12 @@ function writeFully(io: BoardSnapshotIo, fd: number, buffer: Buffer): void {
     const written = io.write(fd, buffer, offset, buffer.length - offset);
     if (!Number.isSafeInteger(written) || written <= 0) throw new SnapshotRefusal("write_failed");
     offset += written;
+  }
+}
+
+function* snapshotChunks(buffer: Buffer): Generator<Buffer> {
+  for (let offset = 0; offset < buffer.length; offset += WRITE_CHUNK_BYTES) {
+    yield buffer.subarray(offset, offset + WRITE_CHUNK_BYTES);
   }
 }
 
@@ -855,7 +862,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
   // W1-T13332: the write-behind queue: the one write in flight and the latest commit waiting behind it.
   const writeBehind = options.writeBehind ? (options.writeBehind === true ? writeSnapshotFileAsync : options.writeBehind.write ?? writeSnapshotFileAsync) : undefined;
   let writing = false;
-  let queued: { lines: Buffer[]; channel: keyof SnapshotRows; rows: number; observedAt?: string } | undefined;
+  let queued: { lines: Buffer[]; bytes: number; channel: keyof SnapshotRows; rows: number; observedAt?: string } | undefined;
   // A write that failed: the next commit retries it, even an unchanged one, so the file cannot stay behind memory.
   let failed: typeof queued;
   const rowLine = (channel: keyof SnapshotRows, disk: DiskRow, next: RowLines): Buffer => {
@@ -876,11 +883,12 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       for (let next = queued; next !== undefined; next = queued) {
         queued = undefined;
         const stage = `${path}.tmp-${process.pid}-${randomUUID()}`;
-        const digest = createHash("sha256");
-        let bytes = 0;
-        for (const buffer of next.lines) { digest.update(buffer); bytes += buffer.length; }
+        const { bytes } = next;
+        let sha256: string;
         try {
-          await writeBehind!(stage, path, next.lines);
+          const buffer = Buffer.concat(next.lines, bytes);
+          sha256 = createHash("sha256").update(buffer).digest("hex");
+          await writeBehind!(stage, path, [...snapshotChunks(buffer)]);
           heldFileVersion = fileVersion(io.stat(path));
         } catch (writeError) {
           // Carried, not erased: the refusal row below records it, and the next commit retries the write.
@@ -896,7 +904,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
         }
         failed = undefined;
         // A replaced data file is a new identity: no earlier sidecar can certify it.
-        dataIdentity = { sha256: digest.digest("hex"), bytes };
+        dataIdentity = { sha256, bytes };
         headerObservedAt = next.observedAt;
         try {
           io.unlink(observationPath);
@@ -1035,7 +1043,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       rowLines.closed = nextLines.closed;
       rowLines.issues = nextLines.issues;
       linesState = { closed: nextState.closed, issues: nextState.issues };
-      queued = { lines, channel, rows: rows.length, ...(nextState.closedObservedAt === undefined ? {} : { observedAt: nextState.closedObservedAt }) };
+      queued = { lines, bytes: expectedBytes, channel, rows: rows.length, ...(nextState.closedObservedAt === undefined ? {} : { observedAt: nextState.closedObservedAt }) };
       if (!writing) void drainWrites();
       return true;
     }
@@ -1043,16 +1051,16 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
     const stage = `${path}.tmp-${process.pid}-${randomUUID()}`;
     let fd: number | undefined;
     let writtenBytes = 0;
-    const digest = createHash("sha256");
     try {
+      const lines = [...boundedRecords()];
+      const buffer = Buffer.concat(lines, expectedBytes);
       io.mkdir(dirname(path), 0o700);
       fd = io.openWrite(stage, 0o600);
-      // W1-T18935: a line is dropped once it is written. A row that is refused on the way leaves the earlier file as it was.
-      for (const buffer of boundedRecords()) {
-        writeFully(io, fd, buffer);
-        digest.update(buffer);
-        writtenBytes += buffer.length;
+      for (const chunk of snapshotChunks(buffer)) {
+        writeFully(io, fd, chunk);
+        writtenBytes += chunk.length;
       }
+      const sha256 = createHash("sha256").update(buffer).digest("hex");
       io.fsync(fd);
       io.close(fd);
       fd = undefined;
@@ -1064,7 +1072,7 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       rowLines.issues = nextLines.issues;
       linesState = { closed: nextState.closed, issues: nextState.issues };
       // A replaced data file is a new identity: no earlier sidecar can certify it.
-      dataIdentity = { sha256: digest.digest("hex"), bytes: writtenBytes };
+      dataIdentity = { sha256, bytes: writtenBytes };
       headerObservedAt = nextState.closedObservedAt;
       // Retire the stale sidecar only after the replacement is published; a failed publication keeps it.
       try {
@@ -1129,10 +1137,19 @@ export function createBoardSnapshotCache(root: string, owner: string, repo: stri
       if (released) return;
       const at = clock.iso(), complete = outcome.ok && outcome.truncated !== true && outcome.persisted === true && state.closed !== undefined;
       if (complete) collectionSuccessAt = at;
-      if (state.closed !== digestRows) {
-        digestRows = state.closed;
-        rowsDigest = digestRows ? boardClosedRowsDigest(digestRows.values(), digestJson) : null;
-        if (digestRows) for (const number of digestJson.keys()) if (!digestRows.has(number)) digestJson.delete(number);
+      const current = state.closed;
+      if (current && current !== digestRows) {
+        const prior = digestRows;
+        const rows = [...current.values()];
+        // A row can disappear and return with changed disk fields within a timestamp's precision.
+        if (!prior || !sameVersions(prior, rows, prKey) || rows.some((row) => {
+          const held = prior.get(row.number)!;
+          return held !== row && !sameFlatRow(closedForDisk(held), closedForDisk(row));
+        })) {
+          rowsDigest = boardClosedRowsDigest(rows, digestJson);
+          for (const number of digestJson.keys()) if (!current.has(number)) digestJson.delete(number);
+        }
+        digestRows = current;
       }
       const receipt: BoardClosedCollectionReceipt = { version: 2, repository, lastAttemptAt: at, lastSuccessAt: collectionSuccessAt,
         state: complete ? "complete" : outcome.ok && outcome.truncated ? "partial" : "unavailable",
