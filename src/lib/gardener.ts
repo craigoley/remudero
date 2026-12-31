@@ -750,16 +750,10 @@ function gardenActionShard(target: string, paths: readonly string[]): string | u
 }
 
 /** W1-T14640: what a refused action's record is matched on: its shard's bytes in the planning checkout, or itself. */
-function refusedActionBlob(repoRoot: string, action: GardenAction<string>, path: string | undefined): string {
+function refusedActionBlob(repoRoot: string, action: GardenAction<string> | undefined, path: string | undefined): string {
   const h = createHash("sha256");
-  if (path !== undefined) return refusedShardBlob(repoRoot, path);
-  h.update(`action\0${JSON.stringify(action)}`);
-  return h.digest("hex");
-}
-
-function refusedShardBlob(repoRoot: string, path: string): string {
-  const h = createHash("sha256");
-  h.update(`shard\0${path}\0${existsSync(join(repoRoot, path)) ? readFileSync(join(repoRoot, path), "utf8") : "\u0001absent"}`);
+  if (path === undefined) h.update(`action\0${JSON.stringify(action)}`);
+  else h.update(`shard\0${path}\0${existsSync(join(repoRoot, path)) ? readFileSync(join(repoRoot, path), "utf8") : "\u0001absent"}`);
   return h.digest("hex");
 }
 
@@ -767,9 +761,10 @@ function refusedShardBlob(repoRoot: string, path: string): string {
  *  changes, but a record that was never filed has no shard to change, while the drafter, the check or the plan may have. */
 export const GARDEN_REFUSAL_RETRY_MS = 3 * 24 * 3_600_000;
 
-/** Whether a refusal still holds back an action whose shard, or whose self when it has none, hashes to `blob`. */
-const refusalHolds = (r: RefusedGardenAction | undefined, blob: (path?: string) => string, repoRoot: string, now: number): r is RefusedGardenAction =>
-  r !== undefined && r.blob === blob(r.path) && !(r.path !== undefined && !existsSync(join(repoRoot, r.path)) && now - Date.parse(r.at) >= GARDEN_REFUSAL_RETRY_MS);
+/** Whether a refusal still holds back `action`, or with none any filing under its key that has a shard of its own. */
+const refusalHolds = (r: RefusedGardenAction | undefined, action: GardenAction<string> | undefined, repoRoot: string, now: number): r is RefusedGardenAction =>
+  r !== undefined && r.blob === refusedActionBlob(repoRoot, action, r.path) &&
+  !(r.path !== undefined && !existsSync(join(repoRoot, r.path)) && now - Date.parse(r.at) >= GARDEN_REFUSAL_RETRY_MS);
 
 /** W1-T20379: when the filing for `origin` was refused, while that refusal still holds it back. A garden that offers one finding a
  *  pass asks this, so it goes on to its next finding. An unreadable state fails the pass, as it does everywhere else. */
@@ -779,7 +774,7 @@ export function gardenRefusedAt(deps: Pick<GardenerDeps, "stateDir" | "repoRoot"
   return (origin) => {
     const r = records[origin];
     // A record with no shard is matched on the whole action, and its redraft is judged by its bytes.
-    return r?.path !== undefined && refusalHolds(r, (path) => refusedShardBlob(deps.repoRoot, path!), deps.repoRoot, now) ? r.at : undefined;
+    return r?.path !== undefined && refusalHolds(r, undefined, deps.repoRoot, now) ? r.at : undefined;
   };
 }
 
@@ -788,7 +783,7 @@ export function gardenRefusedAt(deps: Pick<GardenerDeps, "stateDir" | "repoRoot"
  *  judges as before. */
 function gardenOffered<C extends string, A extends GardenAction<C>>(actions: A[], state: GardenState<C>, repoRoot: string, now: number): { offered: A[]; dropped: string[] } {
   const records = state.refusedActions ?? {};
-  const refused = (a: A): boolean => refusalHolds(records[gardenActionKey(a)], (path) => refusedActionBlob(repoRoot, a, path), repoRoot, now);
+  const refused = (a: A): boolean => refusalHolds(records[gardenActionKey(a)], a, repoRoot, now);
   const open = actions.filter((a) => !refused(a));
   const lone = open.length === 0 && actions.length === 1 && records[gardenActionKey(actions[0]!)]!.path === undefined;
   return lone ? { offered: actions, dropped: [] } : { offered: open, dropped: actions.filter(refused).map(gardenActionKey) };
