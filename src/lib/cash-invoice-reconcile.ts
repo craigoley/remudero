@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { existsSync, readdirSync, statSync } from "node:fs";
 import { readFile as readFileAsync, readdir as readdirAsync, stat as statAsync } from "node:fs/promises";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { cashDeploymentEndpoint, type Config } from "./config-schema.js";
 import { appendLedger } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
@@ -21,7 +21,7 @@ import { CODEX_NOTIONAL_PRICES, isFoundryClaudeDeployment, OPENWEIGHT_PRICES, tr
  * billing is not disputed). A control counts only when it carried traffic, its receipts are complete, the export has
  * rows for it and every one of them names a meter this module knows. A day with no control decides nothing: every open-weight deployment is `unreconcilable`.
  *
- * A deployment with no traffic on the day stays `unreconcilable`. A reconciliation never sends a request to create
+ * A deployment with no traffic on the day stays `unreconcilable`, and so does one that was paid for but not counted. A reconciliation never sends a request to create
  * traffic.
  */
 
@@ -77,12 +77,14 @@ export interface CashInvoiceDeploymentFigures {
   /** Present when the figures come from the day's paid requests: `receipts` then counts requests, and this is how many
    *  more had no answer about their cost. */
   heldRequests?: number;
+  /** Present when the day's paid requests were not used as the metered figure: how many of them there were. */
+  uncountedRequests?: number;
 }
 
 export type CashInvoiceVerdict =
   | { verdict: "reconciled" }
   | { verdict: "diverged"; meter: CashInvoiceMeter; meteredUsd: number; billedUsd: number; divergence: number | null }
-  | { verdict: "unreconcilable"; reason: "no traffic" | "no control" | "no export rows" | "incomplete receipts" | "unclassified meter" };
+  | { verdict: "unreconcilable"; reason: "no traffic" | "not counted" | "no control" | "no export rows" | "incomplete receipts" | "unclassified meter" };
 
 export type CashInvoiceDeploymentVerdict = CashInvoiceDeploymentFigures & CashInvoiceVerdict;
 
@@ -302,7 +304,7 @@ export function reconcileCashInvoice(input: CashInvoiceInput): CashInvoiceReconc
       divergence: metered[meter] > 0 ? Math.abs(billed[meter] - metered[meter]) / metered[meter] : null,
     }));
     return { deployment, control: price.unbilledAzureOpenAi429 === true, receipts, incompleteReceipts, exportRows, unclassifiedUsd, meters,
-      ...(paid ? { heldRequests: paid.held } : {}) };
+      ...(paid ? { heldRequests: paid.held } : total ? { uncountedRequests: total.requests + total.unmetered + total.held } : {}) };
   });
   const traffic = (f: CashInvoiceDeploymentFigures): boolean => f.meters.some((m) => m.meteredUsd > 0);
   const controls = figures.filter((f) => f.control && traffic(f) && f.incompleteReceipts === 0 && f.exportRows > 0);
@@ -312,7 +314,9 @@ export function reconcileCashInvoice(input: CashInvoiceInput): CashInvoiceReconc
   const band = spreads.length > 0 ? Math.max(...spreads) : null;
   const verdicts = figures.filter((f) => !f.control).map((f): CashInvoiceDeploymentVerdict => {
     if (f.unclassifiedUsd !== 0) return { ...f, verdict: "unreconcilable", reason: "unclassified meter" };
-    if (!traffic(f)) return { ...f, verdict: "unreconcilable", reason: "no traffic" };
+    // Azure billed it, or the day's paid requests name it: the traffic is real and core's own count of it is missing.
+    if (!traffic(f)) return { ...f, verdict: "unreconcilable",
+      reason: (f.uncountedRequests ?? 0) > 0 || f.meters.some((m) => m.billedUsd > 0) ? "not counted" : "no traffic" };
     if (f.incompleteReceipts > 0) return { ...f, verdict: "unreconcilable", reason: "incomplete receipts" };
     if (f.exportRows === 0) return { ...f, verdict: "unreconcilable", reason: "no export rows" };
     if (band === null) return { ...f, verdict: "unreconcilable", reason: "no control" };
@@ -396,40 +400,63 @@ export function recordCashInvoiceFailure(stateDir: string, day: string, source: 
 export interface CostExportSource { path: string; digest: string; text: string }
 export type CostExportCandidate = CostExportSource & ({ day: string } | { refused: string });
 
+/** A month's last day has no later day in its own file. The copy job (deploy/cost-export-copy.sh) gives this name to a
+ *  file that Azure wrote more than a day after the month in the name ended, so the file's newest day is whole. */
+const WHOLE_MONTH = /^whole-month-(\d{4})(\d{2})(\d{2})_/;
+
 /** Azure writes the daily export in the middle of a day, so the file's own newest day holds only part of that day's bill, also
- *  after midnight. It is never judged; the next file is. */
-function newestCompleteDay(days: readonly string[], today: string): string | undefined {
+ *  after midnight. It is never judged; the next file is. A {@link WHOLE_MONTH} file is judged for its month's last day
+ *  only, and only when that is its newest day. */
+function completeDayOf(path: string, days: readonly string[], today: string): string | undefined {
   const ordered = [...new Set(days)].sort();
   const last = ordered.pop();
+  const monthEnd = WHOLE_MONTH.exec(basename(path))?.slice(1).join("-");
+  if (monthEnd !== undefined) return last === monthEnd && last < today ? last : undefined;
   return last === undefined ? undefined : ordered.filter((day) => day < today).pop();
+}
+
+/** The files to look at, in order: the newest daily one, then the newest whole month. */
+function exportFiles(files: readonly { path: string; mtimeMs: number }[]): string[] {
+  const newest = [...files].sort((a, b) => b.mtimeMs - a.mtimeMs || b.path.localeCompare(a.path));
+  const whole = (file: { path: string }): boolean => WHOLE_MONTH.test(basename(file.path));
+  return [newest.find((file) => !whole(file)), newest.find(whole)].flatMap((file) => file === undefined ? [] : [file.path]);
+}
+
+/** What one file still has to give, or `undefined` when its day was reconciled or its refusal was recorded. */
+function exportCandidate(path: string, text: string, today: string, history: readonly Record<string, unknown>[]): CostExportCandidate | undefined {
+  const digest = costExportDigest(text);
+  const seen = history.filter((row) => row.export_digest === digest);
+  let days: string[];
+  try { days = parseCostExport(text).map((row) => row.day); }
+  catch (error) {
+    if (seen.some((row) => row.step === CASH_INVOICE_RECONCILE_FAILED_STEP)) return undefined;
+    return { path, digest, text, refused: error instanceof Error ? error.message : String(error) };
+  }
+  const day = completeDayOf(path, days, today);
+  if (day === undefined || seen.some((row) => row.day === day)) return undefined;
+  return { path, digest, text, day };
 }
 
 /**
  * The measurement cadence's input: the newest `.csv` under `<state>/cost-exports/` (by modification time), and the
- * newest UTC day in it before `today` that the file holds whole ({@link newestCompleteDay}). `undefined` when there is no directory or file, when the
- * file has no such day, or when that day and file were already reconciled; so each day and file runs once. A file the
- * parser refuses comes back once as `refused`, so the cadence ledgers why, and is not read again until it changes.
+ * newest UTC day in it before `today` that the file holds whole ({@link completeDayOf}); when that file has nothing left,
+ * the newest whole month. `undefined` when there is no directory or file, when no file has such a day, or when that day
+ * and file were already reconciled; so each day and file runs once. A file the parser refuses comes back once as
+ * `refused`, so the cadence ledgers why, and is not read again until it changes.
  */
 export async function newestCostExport(stateDir: string, today: string, read: (path: string) => string): Promise<CostExportCandidate | undefined> {
   const dir = join(stateDir, COST_EXPORTS_DIR);
   if (!existsSync(dir)) return undefined;
-  const newest = readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((name) => name.toLowerCase().endsWith(".csv"))
-    .map((name) => join(dir, name)).map((path) => ({ path, stat: statSync(path) })).filter((file) => file.stat.isFile())
-    .sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs || b.path.localeCompare(a.path))[0];
-  if (!newest) return undefined;
-  const text = read(newest.path);
-  const digest = costExportDigest(text);
-  const history = (await readLedgerUnionRecords(stateDir, { step: [CASH_INVOICE_RECONCILED_STEP, CASH_INVOICE_RECONCILE_FAILED_STEP] }))
-    .filter((row) => row.export_digest === digest);
-  let days: string[];
-  try { days = parseCostExport(text).map((row) => row.day); }
-  catch (error) {
-    if (history.some((row) => row.step === CASH_INVOICE_RECONCILE_FAILED_STEP)) return undefined;
-    return { path: newest.path, digest, text, refused: error instanceof Error ? error.message : String(error) };
+  const files = readdirSync(dir, { recursive: true, encoding: "utf8" }).filter((name) => name.toLowerCase().endsWith(".csv"))
+    .map((name) => join(dir, name)).map((path) => ({ path, stat: statSync(path) })).filter((file) => file.stat.isFile());
+  const paths = exportFiles(files.map(({ path, stat }) => ({ path, mtimeMs: stat.mtimeMs })));
+  if (paths.length === 0) return undefined;
+  const history = await readLedgerUnionRecords(stateDir, { step: [CASH_INVOICE_RECONCILED_STEP, CASH_INVOICE_RECONCILE_FAILED_STEP] });
+  for (const path of paths) {
+    const found = exportCandidate(path, read(path), today, history);
+    if (found) return found;
   }
-  const day = newestCompleteDay(days, today);
-  if (day === undefined || history.some((row) => row.day === day)) return undefined;
-  return { path: newest.path, digest, text, day };
+  return undefined;
 }
 
 /** The daemon-loop variant of {@link newestCostExport}; directory, export and ledger reads are asynchronous. */
@@ -441,26 +468,19 @@ export async function newestCostExportAsync(stateDir: string, today: string): Pr
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
     throw error;
   }
-  const files = await Promise.all(names.map(async (path) => ({ path, stat: await statAsync(path) })));
-  const newest = files.filter((file) => file.stat.isFile())
-    .sort((a, b) => b.stat.mtimeMs - a.stat.mtimeMs || b.path.localeCompare(a.path))[0];
-  if (!newest) return undefined;
-  const text = await readFileAsync(newest.path, "utf8");
-  const digest = costExportDigest(text);
+  const files = (await Promise.all(names.map(async (path) => ({ path, stat: await statAsync(path) })))).filter((file) => file.stat.isFile());
+  const paths = exportFiles(files.map(({ path, stat }) => ({ path, mtimeMs: stat.mtimeMs })));
+  if (paths.length === 0) return undefined;
   const unread: string[] = [];
   const history = (await readLedgerUnionRecords(stateDir, { step: [CASH_INVOICE_RECONCILED_STEP, CASH_INVOICE_RECONCILE_FAILED_STEP],
     onUnreadArchive: (path) => unread.push(path), onUnreadLive: (path) => unread.push(path),
     onUnreadDirectory: (path) => unread.push(path) }));
   if (unread.length > 0) throw new Error(`cash invoice history ledger unreadable: ${unread.join(", ")}`);
-  let days: string[];
-  try { days = parseCostExport(text).map((row) => row.day); }
-  catch (error) {
-    if (history.some((row) => row.export_digest === digest && row.step === CASH_INVOICE_RECONCILE_FAILED_STEP)) return undefined;
-    return { path: newest.path, digest, text, refused: error instanceof Error ? error.message : String(error) };
+  for (const path of paths) {
+    const found = exportCandidate(path, await readFileAsync(path, "utf8"), today, history);
+    if (found) return found;
   }
-  const day = newestCompleteDay(days, today);
-  if (day === undefined || history.some((row) => row.export_digest === digest && row.day === day)) return undefined;
-  return { path: newest.path, digest, text, day };
+  return undefined;
 }
 
 async function csvPaths(dir: string): Promise<string[]> {

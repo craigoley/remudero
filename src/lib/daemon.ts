@@ -1584,14 +1584,15 @@ const ALERT_INBOX_ADDED_STEP = "ops.alert_inbox";
 const ALERT_INBOX_RETIRED_STEP = "ops.alert_inbox_retired";
 const ALERT_POLL_HISTORY_STEPS: readonly string[] = ["escalation.issue_opened", ALERT_INBOX_ADDED_STEP, ALERT_INBOX_RETIRED_STEP];
 
-/** Cache only ALERT_POLL_HISTORY_STEPS per rotation, filtering off-loop once per process; later polls parse live rows. Retain matches, never the window. */
+/** Cache only ALERT_POLL_HISTORY_STEPS per rotation, filtering off-loop once and keeping the matches on disk; later polls parse live rows. Retain matches, never the window. */
 const alertPollHistory = createLedgerRotationMemo(
   (rows) => rows.filter((row) => typeof row.step === "string" && ALERT_POLL_HISTORY_STEPS.includes(row.step)),
-  { pattern: /"step"\s*:\s*"(?:escalation\.issue_opened|ops\.alert_inbox(?:_retired)?)"/ },
+  { holder: "alert-poll-history", durableDigest: { reducerVersion: "1" },
+    pattern: /"step"\s*:\s*"(?:escalation\.issue_opened|ops\.alert_inbox(?:_retired)?)"/ },
 );
 const alertInboxRetirementHistory = createLedgerRotationMemo(
   (rows) => rows.filter((row) => row.step === ALERT_INBOX_RETIRED_STEP),
-  { pattern: /"step"\s*:\s*"ops\.alert_inbox_retired"/ },
+  { holder: "alert-inbox-retirements", durableDigest: { reducerVersion: "1" }, pattern: /"step"\s*:\s*"ops\.alert_inbox_retired"/ },
 );
 
 function alertInboxId(owner: string, repo: string, alert: Pick<RawAlert, "source" | "id">): string {

@@ -15449,7 +15449,8 @@ function measuredSilenceBound(gaps: number[]): number | undefined {
 
 /** The claim history's archived rows, kept per rotation so a repeat read parses only the live file. */
 const reviewClaimHistoryMemo = createLedgerRotationMemo((rows) => rows.filter(isReviewClaimHistoryRow), {
-  holder: "review-claim-heartbeats", pattern: /"step":"review\.(?:heartbeat|posted|stood_down|post_refused|replay_input|skipped_closed_lifecycle|run_threw)"/,
+  holder: "review-claim-heartbeats", durableDigest: { reducerVersion: "1" },
+  pattern: /"step":"review\.(?:heartbeat|posted|stood_down|post_refused|replay_input|skipped_closed_lifecycle|run_threw)"/,
 });
 
 /** Claim heartbeats beside `ledgerPath`: live rows plus rotations within the lock TTL (at least 48). Undefined if any file is unread: a missing newer beat would look silent. W1-T16241: `runs` asks for those runs' own rows too, since a review in its proofs writes rows and no beat. */
