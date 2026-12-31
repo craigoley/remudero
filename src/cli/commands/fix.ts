@@ -7635,7 +7635,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     // W1-T18453, W1-T19175: before a preflight refusal, the writer gets its diagnostics once, with a fresh handoff if needed.
     // `undefined` leaves the refusal standing; "refused" means the repair commit was itself refused and recorded.
-    const healRedPreflight = async (head: string, refusal: FixPreflightRefusal): Promise<{ head: string } | "refused" | undefined> => {
+    const healRedPreflight = async (head: string, refusal: FixPreflightRefusal,
+      excludedPaths: readonly string[] = []): Promise<{ head: string } | "refused" | undefined> => {
       if (fixResult.isError) return undefined;
       try {
         const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-${refusal.reason}`,
@@ -7649,11 +7650,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         additionalFixCostUsd += result.costUsd ?? 0;
         const report = workerTranscript(result);
         const answered = anchoredFixOutcome(report);
-        if (answered !== undefined && answered.kind !== "FIXED") return undefined;
+        if (answered !== undefined && answered.kind !== "FIXED" && !(answered.kind === "NEEDS_SCOPE" &&
+          excludedPaths.length > 0 && answered.paths.every(path => excludedPaths.includes(path)))) return undefined;
         if (fixHarnessOwnsGit && fixLeftEdits()) {
           await (deps.harnessCommitForShellLessWorker ?? host.harnessCommitForShellLessWorker)({
             harnessOwnsGit: true, commitCount: 0, ...(opts.guardRoundHead ? { priorHeadSha: head, branch: opts.branch } : {}),
-            report, worktreePath: opts.worktreePath, declaredPaths: [...fixDeclaredPaths, ...ownRows],
+            report, worktreePath: opts.worktreePath, declaredPaths: [...fixDeclaredPaths, ...ownRows]
+              .filter(path => !excludedPaths.some(excluded => path === excluded || path.startsWith(`${excluded}/`))),
             acceptance: opts.task.acceptance, admitTests: admitFixTests, assignmentId: result.selectionAssignmentId,
             prTaskId: readPrTaskId,
             derivedCommit: derivedFixCommit(unmet[0]?.claim ?? opts.task.title, opts.prUrl), log: deps.log, say: deps.say,
@@ -7661,6 +7664,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         }
         const repaired = (await hostWorktreeGitAsync(opts.worktreePath, ["rev-parse", "HEAD"])).trim();
         if (repaired === head) return undefined;
+        if (excludedPaths.length > 0) {
+          const paths = (await hostWorktreeGitAsync(opts.worktreePath,
+            ["diff", "--name-only", "--no-renames", "-z", roundStartSha!, repaired])).split("\0").filter(Boolean);
+          if (paths.some(path => protectedScopePath(path) ||
+            excludedPaths.some(excluded => path === excluded || path.startsWith(`${excluded}/`)))) return undefined;
+        }
         const renamed = await checkRoundRename("HEAD");
         if (renamed) {
           refuseRename(renamed);
@@ -7680,14 +7689,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // against the start before that commit so its newly red tests cannot become the retry's baseline.
       const start = preflightRefusedBaseSha ?? roundStartHeadSha;
       if (!head || head === start) return false;
-      const preflight = (sha: string) => checkFixRoundPreflight(opts.worktreePath, start, sha,
+      const preflight = (sha: string, retainedTypecheck?: PartialRepairTypecheck) => checkFixRoundPreflight(opts.worktreePath, start, sha,
         suiteCount => deps.log("fix.preflight_started", { round_id: roundId, suite_count: suiteCount, head_sha: sha, start_head_sha: start }),
         { branch: opts.branch, startHead: preflightStartHead,
           unread: reason => deps.log("fix.gate_read_error", { site: "rung.preflight", read: "remote_head_reapply", round_id: roundId, reason }),
           retry: (attempt, reason) => deps.log("fix.gate_read_retry", { site: "rung.preflight", read: "remote_head_reapply", round_id: roundId, attempt, reason }) },
         opts.fixPreflightBudgetMs,
-        scopeTypecheck, opts.partialRepairTypecheck);
-      let result = await preflight(head);
+        retainedTypecheck, opts.partialRepairTypecheck);
+      let result = await preflight(head, scopeTypecheck);
       if (heal && result.outcome === "refused") {
         const refusal = result;
         const fields = { round_id: roundId, strike: attempt, head_sha: priorHeadSha, candidate_head_sha: head };
@@ -8287,14 +8296,20 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           if (assertionRefusal) return assertionRefusal;
           // W1-T15206: this push is gated as the strike push is, so a commit that did not reproduce (this strike's,
           // or one an earlier strike held back beneath it) stays local instead of reaching the PR.
-          const candidate: string = partialHead;
-          const repairDecision = reproduction && reproductionReview && candidate !== priorHeadSha
-            ? await checkReproduction(reproduction, candidate, 0, "scope-repair") : undefined;
-          if (repairDecision?.state === "not-reproduced" && !(await ciRedCleared(repairDecision, candidate, 0, "scope-repair"))) {
+          const scopeReproduced = async (candidate: string): Promise<boolean> => {
+            const decision = reproduction && reproductionReview && candidate !== priorHeadSha
+              ? await checkReproduction(reproduction, candidate, 0, "scope-repair") : undefined;
+            if (decision?.state !== "not-reproduced" || await ciRedCleared(decision, candidate, 0, "scope-repair")) return true;
             deps.say(`fix rung: scope repair ${candidate.slice(0, 12)} not pushed: its proof-named tests did not reproduce the review`);
-            return undefined;
-          }
-          if (await refuseRedCandidate(candidate, repair?.typecheck)) return undefined;
+            return false;
+          };
+          const candidate: string = partialHead;
+          if (!(await scopeReproduced(candidate))) return undefined;
+          if (await refuseRedCandidate(candidate, repair?.typecheck,
+            async (head, refusal) => refusal.reason === "affected-suite-red"
+              ? healRedPreflight(head, refusal, [...paths, ...(repair?.blocked ?? [])]) : undefined)) return undefined;
+          partialHead = expectedHeadShaForPush;
+          if (partialHead !== candidate && !(await scopeReproduced(partialHead))) return undefined;
           const lease = workerCommit === undefined && opts.guardRoundHead && ownedSessionPushGuard === undefined ? roundPushBaseSha : undefined;
           const pushed = await landRoundPush(() => deps.push(opts.worktreePath, opts.branch, partialHead, lease, ownedSessionPushGuard),
             partialHead, "rung.strike", lease, pushJoinFields);
