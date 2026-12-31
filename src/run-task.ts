@@ -417,7 +417,7 @@ import { sameHost } from "./lib/host-identity.js";
 import { gitBlobSha, isDuplicateKeyError, repairDuplicateKeyShard } from "./lib/plan-shard-repair.js";
 import { gardenPrState, knowledgeGardenSpec, runGardenPass as runKnowledgeGardenPass, type GardenWorkspace } from "./lib/knowledge-gardener.js";
 import { foldNarrativeStore, type NarrativeFoldKind } from "./lib/narrative-fold.js";
-import { GardenMintBudget, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, gardenPrRepository, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
+import { GardenMintBudget, gardenMintDurationsPath, GardenMintTimedOutError, GARDEN_FILING_RETRY_BASE_MS, gardenClosePr, gardenPassDue, gardenPendingSignal, gardenPrRepository, isGardenLandRefused, isGardenLandWaiting, isPromiseLike, landedPrUrl, runStepsEager, runGardenAsync, type GardenAction, type GardenLandOpts, type GardenLandRefusal, type GardenLandResult, type GardenCheckout, type GardenCheckoutAsync, type GardenerDeps, type GardenSpec, type GardenTaskIdRelease, type PrState } from "./lib/gardener.js";
 import { gardenChildCpuReporter } from "./lib/garden-child-cpu.js";
 import { sampleChildCpu } from "./lib/run-child-cpu.js";
 import { docsGardenPass } from "./lib/docs-gardener.js";
@@ -437,7 +437,7 @@ import { productionQueueJudgeGarden, queueJudgeRouteWindow, type QueueJudgeSourc
 import { redesignGardenSpec, redesignOpsLandTaskFiles } from "./lib/redesign-gardener.js";
 import { papercutGardenSpec, papercutToolResolver, readPapercutRepositoryPaths, runPapercutGarden } from "./lib/papercuts.js";
 import { GENERIC_ROUTE_TOOL_BOUNDS, withoutPapercutDeclarations } from "./lib/worker.js";
-import { SCOUT_WINDOW_MS, scoutAfterCheck, scoutGardenSpec, withoutScoutWaits } from "./lib/scout-gardener.js";
+import { rowMatchesCause, SCOUT_WINDOW_MS, scoutAfterCheck, scoutGardenSpec, scoutStep, withoutScoutWaits } from "./lib/scout-gardener.js";
 import { readScoutLedgerRows } from "./lib/scout-ledger-rows.js";
 import { isRepeatCause, liveRepeatPorts, repeatReading, REPEATS_READ_STEP } from "./lib/scout-repeats.js";
 import { gateGardenSpec, loadGateProbes } from "./lib/gate-gardener.js";
@@ -6073,10 +6073,9 @@ export function rewriteAcceptanceBlockFromPlan(
   return { kind: "rewritten", repairedBody, removedProofs, planProofs: [...planProofs] };
 }
 
-/** W1-T5544 — THE DETERMINISTIC CURE FOR `acceptance-author-gate: REFUSED (trailer-body-proof-divergence)`. The plan is authoritative (review resolves a
- * trailered PR's criteria from the plan at head), so the body's own block is made equal to it, verbatim claim and proof. Only the plan's PROOFED criteria
- * are rendered — a `satisfied_by` row carries no proof text, so rendering one would invent a proof the gate would then compare. `undefined`: no trailer, no
- * proofed plan criterion to render, no block to diverge, or a block already equal. */
+/** Repair trailer/body proof divergence using the task criteria. Drop a partial copy so the
+ * trailer supplies the criteria. Where the body names different proofs, render the plan's proofed
+ * criteria. Return undefined when there is no trailer, no proofed plan criterion, no block, or no divergence. */
 export function trailerBodyDivergenceRepair(
   body: string,
   planCriteria: readonly AcceptanceCriterion[],
@@ -6085,9 +6084,18 @@ export function trailerBodyDivergenceRepair(
   if (taskId === undefined) return undefined;
   const proofed = planCriteria.filter((c) => !c.satisfied_by && (c.proof ?? "").trim() !== "" && (c.claim ?? "").trim() !== "");
   const rewrite = rewriteAcceptanceBlockFromPlan(body, taskId, proofed);
-  return rewrite.kind === "rewritten"
-    ? { defect: "trailer-body-proof-divergence", repairedBody: rewrite.repairedBody }
-    : undefined;
+  if (rewrite.kind !== "rewritten") return undefined;
+  if (rewrite.removedProofs.length === 0) {
+    // A partial copy can delegate to the plan by dropping the redundant block.
+    const region = acceptanceBlockRegion(body)!;
+    const lines = body.split("\n");
+    lines.splice(region.headerLine, region.endLine - region.headerLine);
+    const repairedBody = lines.join("\n");
+    if (acceptanceBlockRegion(repairedBody) === undefined && extractTaskTrailerId(repairedBody) === taskId) {
+      return { defect: "trailer-body-proof-divergence", repairedBody };
+    }
+  }
+  return { defect: "trailer-body-proof-divergence", repairedBody: rewrite.repairedBody };
 }
 
 /** W1-T10336: the gate refusals the body alone decides. Under any other class the body does not show why the gate is red. */
@@ -15155,26 +15163,46 @@ export async function prepareGardenTaskIdMinter(
 const gardenMintBudgets = new Map<string, GardenMintBudget>();
 
 /** The shared reservation path, with a learned deadline for CLI pushes and daemon children.
- *  Budgets survive rebuilding a spec; a timeout never releases an id that may already be held. */
+ *  Budgets survive rebuilding a spec, and the process too: their durations are kept in the instance's state directory
+ *  (W1-T20239). A timeout never releases an id that may already be held. */
 
 export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields: Record<string, unknown>) => void,
   executeAsync: (file: string, args: string[], options: { maxBuffer: number; timeout: number; killSignal: "SIGKILL" }) => Promise<{ stdout: string; stderr?: string }> = (file, args, options) => execFileRouted(file, args, { ...options, encoding: "utf8" }),
   opts: { budget?: GardenMintBudget; clock?: Pick<Clock, "now">; pollIntervalMs?: () => number;
     loadPolicy?: () => { values: Pick<Policy["values"], "pollIntervalMs"> }; destinationSnapshot?: TaskIdDestinationSnapshot | null; destinationFailure?: string; destinationStateDir?: () => string | undefined } = {}):
   ((filingBranch?: string) => string) & { async: (filingBranch: string) => Promise<string>; heldSha: (taskId: string) => string | undefined } & GardenTaskIdRelease {
-  let budget = opts.budget ?? gardenMintBudgets.get(root);
-  if (!budget) {
-    const readPolicy = opts.loadPolicy ?? loadDefaultPolicy;
-    budget = new GardenMintBudget(opts.pollIntervalMs ?? (() => readPolicy().values.pollIntervalMs));
-    gardenMintBudgets.set(root, budget);
-  }
-  const mintBudget = budget;
+  const sharedBudget = (): GardenMintBudget => {
+    const stateDir = (opts.destinationStateDir ?? instanceStateDirIfConfigured)();
+    const key = JSON.stringify([root, stateDir]);
+    let budget = gardenMintBudgets.get(key);
+    if (!budget) {
+      const readPolicy = opts.loadPolicy ?? loadDefaultPolicy;
+      budget = new GardenMintBudget(opts.pollIntervalMs ?? (() => readPolicy().values.pollIntervalMs),
+        stateDir === undefined ? undefined : gardenMintDurationsPath(stateDir));
+      gardenMintBudgets.set(key, budget);
+    }
+    return budget;
+  };
+  const mintBudget = opts.budget ?? sharedBudget();
   const clock = opts.clock ?? clockFromMillisFn(() => performance.now());
   const now = () => clock.now();
   // The sha each id's ref was left at, so a refused filing can release exactly its own claim.
   const held = new Map<string, string>();
   const gitAt = (args: string[], timeout: number) => spawnSync("git", args, { cwd: root, encoding: "utf8", timeout, killSignal: "SIGKILL" });
-  const mintSync = (filingBranch?: string) => {
+  // W1-T20239: a reservation that hit its limit needed at least the time it had used, so that counts for the next limit.
+  // A held loop can put its end long after the limit, and that wait was not the reservation's.
+  const countTimeout = (error: unknown): void => {
+    if (error instanceof GardenMintTimedOutError) mintBudget.observe(Math.min(error.elapsedMs, error.boundMs), true);
+  };
+  const mintSync = (filingBranch?: string): string => {
+    try {
+      return reserveSync(filingBranch);
+    } catch (error) {
+      countTimeout(error);
+      throw error;
+    }
+  };
+  const reserveSync = (filingBranch?: string) => {
     if (opts.destinationFailure) throw new Error(opts.destinationFailure);
     const started = now();
     const bound = mintBudget.boundMs();
@@ -15288,8 +15316,10 @@ export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields
         mintBudget.observe(now() - started);
         return result.id;
       } catch (error) {
-        if (error instanceof LoopBoundedChildTimeout || (error as NodeJS.ErrnoException)?.code === "ETIMEDOUT" || (error as { killed?: boolean })?.killed) throw new GardenMintTimedOutError(now() - started, bound);
-        throw error;
+        const childExpired = error instanceof LoopBoundedChildTimeout || (error as NodeJS.ErrnoException)?.code === "ETIMEDOUT" || (error as { killed?: boolean })?.killed;
+        const failure = childExpired ? new GardenMintTimedOutError(now() - started, bound) : error;
+        countTimeout(failure);
+        throw failure;
       }
     },
   });
@@ -36989,7 +37019,7 @@ export function productionMechanicalPort(opts: {
   return {
     read: (tasks) => {
       const nowMs = clock.now();
-      const scoutSteps = [...new Set(tasks.flatMap((t) => (t.origin?.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])).map((step) => isRepeatCause(step) ? REPEATS_READ_STEP : step))];
+      const scoutSteps = [...new Set(tasks.flatMap((t) => (t.origin?.startsWith("scout:") ? [t.origin.slice("scout:".length)] : [])).map((name) => isRepeatCause(name) ? REPEATS_READ_STEP : scoutStep(name)))];
       let scoutRows: readonly Record<string, unknown>[] | undefined;
       let ciRecords: LedgerRecord[] | undefined;
       let ciRounds: ReturnType<typeof ciFrictionRoundsFromLedger> | undefined;
@@ -37009,7 +37039,10 @@ export function productionMechanicalPort(opts: {
             const step = origin.slice("scout:".length);
             if (isRepeatCause(step)) return repeatReading(scoutRows, step, nowMs, SCOUT_WINDOW_MS);
             const filing = filingEvidenceOf(task, SCOUT_WINDOW_MS);
-            return { ...countStepRows(scoutRows, step, nowMs, SCOUT_WINDOW_MS), ...(filing ? { filing } : {}), ...corpus() };
+            // A filing for one cause is read by that cause's rows. OBSERVED 2026-12-30: its whole name was read as a step, no row
+            // carried it, and 48 filings were retired as "cause stopped" and then filed again.
+            const rows = scoutRows.filter((row) => rowMatchesCause(row, step));
+            return { ...countStepRows(rows, scoutStep(step), nowMs, SCOUT_WINDOW_MS), ...(filing ? { filing } : {}), ...corpus() };
           }
           const cause = parseCiFrictionOrigin(origin);
           if (cause === undefined) return undefined;

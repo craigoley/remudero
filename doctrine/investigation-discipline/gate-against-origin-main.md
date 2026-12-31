@@ -1,5 +1,5 @@
-- **(h) A GATE RUN FROM A CHECKOUT that is BEHIND answers about a file and a threshold that both
-  moved — run it against `origin/main`'s blobs and report the behind-count.** MEASURED: the
+- **(h) A gate run from a checkout that is behind answers about a file and a threshold that both
+  moved. Run it against `origin/main`'s blobs and report the behind-count.** MEASURED: the
   operator checkout sat 465 commits behind, and `node scripts/claude-md-budget-ratchet.mjs` there
   printed `60965 bytes (cap 61046) OK` while `git show origin/main:CLAUDE.md` is 63798 against a
   cap of 65536 raised 2026-08-22 — BOTH operands stale, exit 0, no warning. The failure is

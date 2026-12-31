@@ -1,5 +1,5 @@
-- **When every test injects a fake, the seam's DEFAULT implementation and each `catch` arm are
-  unreachable — write one test that really shells out, and one per catch arm.** #978 shipped 182
+- **If every test injects a fake, the seam's default implementation and each `catch` arm are
+  unreachable. Write one test that really shells out, and one per catch arm.** #978 shipped 182
   lines of tests that all supplied their own `PreflightSpawn`, so `defaultPreflightSpawn` never ran
   and 1 of 3 catch arms was exercised (9 uncovered lines). Fix shape: append the injectable
   parameter LAST so no positional caller shifts, cover the wiring with a recorder, and assert the

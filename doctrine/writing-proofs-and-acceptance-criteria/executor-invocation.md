@@ -1,4 +1,4 @@
-- **Verify a `grep:` proof with the executor's REAL invocation — `grep -arn -- '<pattern>' <path>` —
+- **Verify a `grep:` proof with the executor's real invocation, `grep -arn -- '<pattern>' <path>`,
   never with `grep -F`.** The executor passes no `-F`, so the pattern is a BASIC REGEX and a
   glob-looking one is silently wrong: `learnings/*.yaml` matches nothing. That is not a soft cap —
   `executed_fail` OVERRIDES keyword coverage and FAILS the PR. Also require the pattern to MISS the

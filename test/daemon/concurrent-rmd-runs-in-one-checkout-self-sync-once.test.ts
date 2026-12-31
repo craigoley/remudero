@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
+import { existsSync, readFileSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -133,7 +133,7 @@ test("W1-T11147 criterion 2: a held lock or failed fast-forward returns a named 
   assert.equal(existsSync(lock), false);
 });
 
-test("a self-sync lock left by an exited holder is reclaimed before fast-forwarding", async (t) => {
+test("W1-T20250 criterion 5: a self-sync lock whose holder exited is reclaimed and the sync fast-forwards", async (t) => {
   const { local, newSha, lock } = fixture(t);
   const startedAt = new Date().toISOString();
   const exited = exec(process.execPath, ["-e", ""]);
@@ -148,3 +148,42 @@ test("a self-sync lock left by an exited holder is reclaimed before fast-forward
   assert.equal(result.reexecs, 1);
   assert.equal(existsSync(lock), false);
 });
+
+for (const [description, bytes] of [
+  ["W1-T20250 criterion 1: an empty self-sync lock older than the grace window is reclaimed and the sync fast-forwards", ""],
+  ["W1-T20250 criterion 2: a torn self-sync holder record older than the grace window is reclaimed and the sync fast-forwards", '{"pid":'],
+] as const) {
+  test(description, async (t) => {
+    const { local, newSha, gitDir, lock } = fixture(t);
+    writeFileSync(join(gitDir, "rmd-self-sync-duration-ms"), "10");
+    writeFileSync(lock, bytes);
+    const aged = new Date(Date.now() - 60_000);
+    utimesSync(lock, aged, aged);
+    const result = await runFreshness(local.dir);
+    assert.equal(result.status, "synced");
+    assert.equal(result.newSha, newSha);
+    assert.equal(result.reexecs, 1);
+    assert.equal(local.git("rev-parse", "HEAD"), newSha);
+    assert.equal(existsSync(lock), false);
+  });
+}
+
+for (const [description, live] of [
+  ["W1-T20250 criterion 3: an empty self-sync lock still inside the grace window is not reclaimed", false],
+  ["W1-T20250 criterion 4: a self-sync lock held by a live pid is not reclaimed", true],
+] as const) {
+  test(description, async (t) => {
+    const { local, oldSha, gitDir, lock } = fixture(t);
+    writeFileSync(join(gitDir, "rmd-self-sync-duration-ms"), "10");
+    const bytes = live ? JSON.stringify({ pid: process.pid, host: hostname(), startedAt: new Date().toISOString() }) : "";
+    writeFileSync(lock, bytes);
+    const stamp = new Date(Date.now() + (live ? -60_000 : 3_600_000));
+    utimesSync(lock, stamp, stamp);
+    const result = await runFreshness(local.dir);
+    assert.equal(result.status, "degraded");
+    assert.match(result.reason, /self-sync lock timeout/);
+    assert.equal(result.reexecs, 0);
+    assert.equal(local.git("rev-parse", "HEAD"), oldSha);
+    assert.equal(readFileSync(lock, "utf8"), bytes);
+  });
+}

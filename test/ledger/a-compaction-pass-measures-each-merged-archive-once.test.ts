@@ -90,12 +90,12 @@ test("W1-T13371 criterion 2: an archive whose compressed size or mtime changed i
 test("W1-T13371 criterion 3: invariant oversized-still-repaired, an oversized archive is still repaired and an unreadable identity is never trusted", t => {
   const { dir, small, merged } = corpus(t);
   pass(dir);
-  // Lower the ceiling under every merged archive. The remembered sizes now say oversized, so the repair path admits the
-  // oldest merged archive alone (every other eligible archive is deferred), and only that source is read, to plan it.
+  // Lower the ceiling under every merged archive. The remembered sizes now say oversized, so W1-T13385 defers all three
+  // and reads none of them.
   for (const repair of [pass(dir, 64 * 1024), pass(dir, 64 * 1024)]) {
     const report = repair.report as unknown as { eligibleCount: number; sizeSkippedCount?: number };
-    assert.equal(report.sizeSkippedCount, report.eligibleCount - 1, "the oversized archive is taken alone for repair");
-    assert.deepEqual(mergedReads(repair.reads, merged), [merged[0]!], "no merged archive is measured again; only the repaired source is read");
+    assert.equal(report.sizeSkippedCount, merged.length, "every oversized archive is deferred");
+    assert.deepEqual(mergedReads(repair.reads, merged), [], "no oversized archive is measured again or read");
   }
   // Without a readable size and mtime there is no identity to match, so every pass measures again.
   const throwing = (reads: string[]): LedgerCompactFs => ({ ...countingFs(reads), mtimeMs: () => { throw new Error("EACCES"); } });

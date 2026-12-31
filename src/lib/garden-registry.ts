@@ -265,14 +265,21 @@ export function gardenCpuBudget(load: HostLoad, runningShare: number): number {
   return Math.max(1, cores - TEST_RUN_HEADROOM_CORES - Math.max(0, busy - runningShare));
 }
 
+/** The minute over which the host's load is averaged. A pass's CPU share is averaged over at least as long, so the two compare,
+ *  and a line that waits for room reads the load again this often. */
+const GARDEN_LOAD_WINDOW_MS = 60_000;
+
 /**
  * W1-T15725: share the host across all garden starters by MEASURED CPU, not a count of passes. #2026-12-02 05:38-06:36Z:
  * export (47 s of CPU in 2,580 s) and gate (148 s in 2,338 s) held both slots of the fixed width of two while test
  * waited 46 min for a 7.7 s pass. Each pass is charged its garden's CPU share from its last pass (CPU over the time from
- * its process start to its settle), and passes start in queue order while the running shares fit
- * {@link gardenCpuBudget}. The first pass that does not fit waits for running passes to settle, and no later pass
- * starts ahead of it, so none starves; with nothing running, the first pass always starts. A busy garden keeps its own
- * pending pass. With a `stateDir`, the shares outlive the daemon ({@link GARDEN_CPU_SHARES_FILE}).
+ * its process start to its settle, or over {@link GARDEN_LOAD_WINDOW_MS} when it was shorter), and passes start in queue order while the running shares fit
+ * {@link gardenCpuBudget}. The first pass that does not fit waits until a running pass settles or the host has more room,
+ * and no later pass starts ahead of it, so none starves; with nothing running, the first pass always starts. A busy garden
+ * keeps its own pending pass, so its timer never asks again: the line looks by itself. With a `stateDir`, the shares outlive the
+ * daemon ({@link GARDEN_CPU_SHARES_FILE}). 2026-12-31: passes that used about 0.1 of a core stood up to 46 minutes behind four or
+ * five others like them. A pass that finds nothing to do spends two seconds starting, so it was charged most of a core, and so
+ * was that garden's next pass however long it ran.
  */
 export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: {
   load?: () => HostLoad; nowMs?: () => number; stateDir?: string; log?: (step: string, extra?: Record<string, unknown>) => void;
@@ -320,13 +327,15 @@ export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: {
         running.delete(slot);
         const elapsedMs = startedMs === undefined ? 0 : nowMs() - startedMs;
         if (cpuMs !== undefined && elapsedMs > 0) {
-          shares.set(next.name, cpuMs / elapsedMs);
+          shares.set(next.name, cpuMs / Math.max(elapsedMs, GARDEN_LOAD_WINDOW_MS));
           if (sharesPath !== undefined) save(sharesPath);
         }
         admit();
       });
   };
+  let recheck: ReturnType<typeof setTimeout> | undefined;
   const admit = (): void => {
+    clearTimeout(recheck);
     if (pending.length === 0) return;
     const room = gardenCpuBudget(load(), runningShare());
     while (pending.length > 0) {
@@ -337,7 +346,11 @@ export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: {
         continue;
       }
       const share = shares.get(next.name) ?? UNMEASURED_GARDEN_CPU_SHARE;
-      if (running.size > 0 && runningShare() + share > room) return;
+      if (running.size > 0 && runningShare() + share > room) {
+        recheck = setTimeout(admit, GARDEN_LOAD_WINDOW_MS);
+        recheck.unref?.();
+        return;
+      }
       pending.shift();
       start(next, share);
     }

@@ -64,7 +64,7 @@ import { isSelfServeBaseline, judgeSelfServeRound, selfServeBaselinesForFailures
 import { isInPlanScope } from "../../lib/plan-architect.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "../../lib/plan-filing-fix-guard.js";
 import { createPlanPrRest, probeExistingPlanPr, renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
-import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requestOpsScopeAmendment, requestScopeAmendment, isUngrantableInstrumentPath, instrumentScopeForRound, SCOPE_AMENDMENT_RETRYABLE_REFUSALS, saveScopeAmendmentWork, restoreScopeAmendmentWork, ScopeRecoveryConflictError, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentOutcome } from "../../lib/proof-amendment.js";
+import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requestOpsScopeAmendment, opsScopeRequestMissing, requestScopeAmendment, isUngrantableInstrumentPath, instrumentScopeForRound, SCOPE_AMENDMENT_RETRYABLE_REFUSALS, saveScopeAmendmentWork, restoreScopeAmendmentWork, ScopeRecoveryConflictError, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentOutcome } from "../../lib/proof-amendment.js";
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger, isSpawnInfraBlockedError, LEDGER_COST_TAG_INFRA } from "../../lib/ledger.js";
 import { PR_TERMINAL_STEP, prUrlKey } from "../../lib/ledger-carry.js";
@@ -4083,7 +4083,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     }
   }
   const amendScope = async (paths: string[], changedPaths: string[], headSha: string, saveWork = false,
-    extra: { retry?: 1; dropped_paths?: string[]; judged_on_request?: true; replaces_pinned?: readonly ReplacedPin[]; saved_paths?: readonly string[] } = {}, pendingCatalog?: "ops",
+    extra: { lost_amendment_number?: number; retry?: 1; dropped_paths?: string[]; judged_on_request?: true; replaces_pinned?: readonly ReplacedPin[]; saved_paths?: readonly string[] } = {}, pendingCatalog?: "ops",
     scopeTests: readonly string[] = refusedTests(),
   ): Promise<ScopeAmendmentOutcome> => {
     let outcome: ScopeAmendmentOutcome;
@@ -4092,7 +4092,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       const body = await (deps.fetchPrBody ?? host.fetchPrBodyViaGh)(opts.prUrl);
       const trailers = [...body.matchAll(/^Remudero-Task:[ \t]*(\S+)[ \t]*$/gm)];
       const request: ScopeAmendmentRequest = { taskId: opts.taskId, prNumber: prNumber!, prUrl: opts.prUrl,
-        headSha, paths, changedPaths, trailerTaskId: trailers.length === 1 ? trailers[0][1] : undefined,
+        headSha, paths, changedPaths, lostAmendmentNumber: extra.lost_amendment_number, trailerTaskId: trailers.length === 1 ? trailers[0][1] : undefined,
         headRef: opts.branch, refusedTests: scopeTests, ...(extra.replaces_pinned ? { replacesPinned: extra.replaces_pinned } : {}), ...(extra.judged_on_request ? { mode: "judged-on-request" as const } : {}) };
       const params = {
         taskId: opts.taskId, worktreePath: opts.worktreePath, config: opts.config,
@@ -4100,7 +4100,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ledgerLinesNow: (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))(), log: deps.log,
         gitOps: host.buildProofAmendmentGitOps(), amendmentKind: "scope_amendment" as const,
       };
-      const askOps = (sourcePath?: string) => {
+      const askOps = async (sourcePath?: string) => {
+        if (sourcePath === undefined && extra.lost_amendment_number !== undefined) {
+          const found = await readScopeCatalog();
+          if (found.outcome === "found") sourcePath = found.task.sourcePath;
+        }
         const { lookupIdentity, recordIdentity } = deps.scopeAmendmentWritePorts ?? host.buildProofAmendmentWritePorts({
           ...params, log: (step, fields) => deps.log(step, { ...fields, catalog: "ops" }),
         }, deps.scopeAmendmentPortsIo);
@@ -4140,7 +4144,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       }
     }
     if (outcome.kind !== "amendment_merged") deps.log("fix.scope_amendment", { outcome: outcome.kind, ...outcome, paths, head_sha: headSha,
-      pr_number: prNumber, amendment_url: "amendmentUrl" in outcome ? outcome.amendmentUrl : undefined, ...recovery, ...extra,
+      pr_number: prNumber, ...(extra.lost_amendment_number !== undefined && "amendmentNumber" in outcome
+        ? { amendment_number: outcome.amendmentNumber } : {}), amendment_url: "amendmentUrl" in outcome ? outcome.amendmentUrl : undefined, ...recovery, ...extra,
       ...(catalog === "ops" ? { catalog, task_id: opts.taskId } : {}) });
     return outcome;
   };
@@ -6138,7 +6143,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let scopeMergeRecovery: ScopeMergeRecovery | undefined;
     let scopeRecoveryEvidence: string | undefined;
     let conflictRepairMainSha: string | undefined;
-    if (pendingScope && Array.isArray(pendingScope.paths)) {
+    scopeResume: if (pendingScope && Array.isArray(pendingScope.paths)) {
       const paths = pendingScope.paths as string[];
       const opsScope = pendingScope.catalog === "ops";
       const resumed = scopeAnswer!;
@@ -6175,8 +6180,32 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const declaredFiles = contract?.taskDeclaredFiles;
         if (!contract || !declaredFiles || !paths.every((path) => declaredFiles.includes(path)) ||
             !askedPins.every((pin) => contract.taskReplacesPinned?.some((held) => held.path === pin.path && held.value === pin.value))) {
+          let readReason: string | undefined;
+          if (roundLedger.some(row => row.step === "fix.scope_amendment" && row.task_id === opts.taskId &&
+              row.pr_number === prNumber && row.outcome === "ops_catalog_pending" && row.amendment_number === resumed.amendmentNumber)) {
+            const held = await opsScopeRequestMissing(opts.taskId, paths, askedPins,
+              found.outcome === "found" ? found.task.sourcePath : undefined, {
+                ...host.buildOpsScopeAmendmentIo(opts.config, opts.reviewBase, deps.log, deps.opsScopeAmendment),
+                ...deps.opsScopeAmendment?.io,
+              });
+            readReason = held.reason;
+            if (held.missing) {
+              const retryRowsStart = roundRows.length;
+              const retried = await amendScope(paths, paths, priorHeadSha, false, {
+                lost_amendment_number: resumed.amendmentNumber, replaces_pinned: askedPins,
+                ...(Array.isArray(pendingScope.saved_paths) ? { saved_paths: pendingScope.saved_paths as string[] } : {}),
+              }, "ops", paths);
+              if (retried.kind !== "refused") return { outcome: "stood_down", review, strikes, retriggers,
+                reason: "awaiting scope amendment merge" };
+              deps.log("fix.commit_refused", { head_sha: priorHeadSha,
+                reason: `${retried.reason}: ${retried.detail}`, scope_amendment_detail: `NEEDS_SCOPE ${paths.join(",")}` });
+              scopeRecoveryEvidence = `Scope amendment refused: ${retried.reason}: ${retried.detail}. Repair without editing ${paths.join(", ")}.`;
+              roundLedger = [...roundLedger, ...roundRows.slice(retryRowsStart)];
+              break scopeResume;
+            }
+          }
           deps.log("fix.scope_amendment", { outcome: "ops_catalog_pending", catalog: "ops",
-            reason: found.outcome === "unreadable" ? found.reason : "catalog does not yet admit the amended paths",
+            reason: readReason ?? (found.outcome === "unreadable" ? found.reason : "catalog does not yet admit the amended paths"),
             task_id: opts.taskId, paths, head_sha: priorHeadSha, pr_number: prNumber, amendment_number: resumed.amendmentNumber });
           return { outcome: "stood_down", review, strikes, retriggers, reason: "ops_catalog_pending" };
         }

@@ -59,6 +59,8 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "onColdExcluded marks the read unread, and it throws" },
   { file: "src/lib/worker-provider.ts", site: "applyClaudeRefusalHold", cold: "refuses",
     reason: "an unread archive makes refusal history incomplete, so Claude capacity is unreadable" },
+  { file: "src/lib/worker-provider.ts", site: "readPipelineValueRows", cold: "full-history",
+    reason: "reads the last week's routing result rows with no cold check; a moved archive only leaves the shadow choice unweighted" },
   { file: "src/lib/fix-routing-learner.ts", site: "onAcceptedRecord", cold: "full-history",
     reason: "the dispatch history and evidence reads: every archive, however old the dispatch, with no cold check" },
   { file: "src/lib/host-alarm-rows.ts", site: "readBackupRows", cold: "refuses",

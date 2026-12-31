@@ -173,6 +173,8 @@ export interface EngineBuildOptions {
   materialize?: (treeRoot: string, storeRoot: string, expectedHash?: string) => StoreLookup;
   /** Whether a run directory's child is live, for the advance's "named by a live run" check; default the real probe. */
   probe?: RunChildProbe;
+  /** How a build waits for the engine's pin before it replaces or publishes one. */
+  pinWait?: EnginePinOptions;
 }
 
 export type EngineBuildResult =
@@ -254,30 +256,51 @@ async function buildEngine(stateRoot: string, sha: string, sourceHash: string, d
   const git = deps.git ?? hardenedEngineGit;
   const final = enginePath(stateRoot, sourceHash);
   const roots = deps.worktreeRoots ?? workerWritableRoots(stateRoot);
-  const present = readRecord(final);
   let replacedUnsafeReason: string | undefined;
-  if (present?.sourceHash === sourceHash) {
-    const existing = engineModules(final, present.nodeModulesTarget, roots);
+  /** Why no launch may use this engine, or undefined while one may. */
+  const faultOf = (engine: EngineRecord): { fault: string; reason: string } | undefined => {
+    const existing = engineModules(final, engine.nodeModulesTarget, roots);
     const unsafe = modulesUnsafe(existing);
     // An engine on another lock file's packages is one no launch picks. It is cut again only once its own packages are there.
     const foreign = unsafe ? undefined : foreignPackage(final);
-    if (!unsafe && (foreign === undefined || lockedModules(stateRoot, final, roots, clock) === undefined)) {
+    if (!unsafe && (foreign === undefined || lockedModules(stateRoot, final, roots, clock) === undefined)) return undefined;
+    const fault = unsafe ? existing.kind : "of-another-lock";
+    return { fault, reason: `node-modules-${fault}: ${unsafe ? existing.detail : foreign}` };
+  };
+  const published = (): EngineRecord | undefined => {
+    const record = readRecord(final);
+    return record?.sourceHash === sourceHash ? record : undefined;
+  };
+  const builder = `build-${process.pid}`;
+  const present = published();
+  if (present !== undefined) {
+    if (faultOf(present) === undefined) {
       return present.sha === sha ? { kind: "present", root: final } : advanceEngine(stateRoot, final, present, sha, deps, git, clock);
     }
-    const fault = unsafe ? existing.kind : "of-another-lock";
-    const reason = `node-modules-${fault}: ${unsafe ? existing.detail : foreign}`;
-    let named: ReturnType<typeof namedByLiveRuns>;
+    // Judged again under the pin: another process may have replaced this engine since, and its new one is kept.
+    const pin = await waitForPin(stateRoot, sourceHash, builder, clock, deps.pinWait);
+    if ("unavailable" in pin) return { kind: "failed", reason: pin.unavailable };
     try {
-      named = namedByLiveRuns(stateRoot, realRunChildProbe);
-    } catch (err) {
-      return { kind: "failed", reason: `node-modules-${fault}: held; live runs unreadable: ${reasonOf(err)}` };
+      const current = published();
+      const faulty = current && faultOf(current);
+      if (current && !faulty) return { kind: "present", root: final };
+      if (current && faulty) {
+        let named: ReturnType<typeof namedByLiveRuns>;
+        try {
+          named = namedByLiveRuns(stateRoot, realRunChildProbe);
+        } catch (err) {
+          return { kind: "failed", reason: `node-modules-${faulty.fault}: held; live runs unreadable: ${reasonOf(err)}` };
+        }
+        if ("undecidable" in named) return { kind: "failed", reason: `node-modules-${faulty.fault}: held; ${named.undecidable}` };
+        if (named.hashes.has(sourceHash) || named.shas.has(current.sha)) {
+          return { kind: "failed", reason: `node-modules-${faulty.fault}: held; named by a live run` };
+        }
+        await removeEngineDir(final, deps.repoDir, git);
+        replacedUnsafeReason = faulty.reason;
+      }
+    } finally {
+      pin.release();
     }
-    if ("undecidable" in named) return { kind: "failed", reason: `node-modules-${fault}: held; ${named.undecidable}` };
-    if (named.hashes.has(sourceHash) || named.shas.has(present.sha)) {
-      return { kind: "failed", reason: `node-modules-${fault}: held; named by a live run` };
-    }
-    await removeEngineDir(final, deps.repoDir, git);
-    replacedUnsafeReason = reason;
   }
   // Resolved before anything is cut: an install under a worker's worktree, or none, publishes nothing.
   const modules = resolveTrustedModules(
@@ -307,13 +330,22 @@ async function buildEngine(stateRoot: string, sha: string, sourceHash: string, d
     if (lookup.outcome !== "hit") return { kind: "failed", reason: `store-${lookup.reason}` };
     // The stored key is the tree's own source hash: a checkout that moved between the build and this cut keys elsewhere.
     if (lookup.hash !== sourceHash) return { kind: "failed", reason: `source-moved: tree hashes to ${lookup.hash}` };
-    if (existsSync(final)) {
-      // Unrecorded: a leftover of a build that died after its move.
-      await removeEngineDir(final, deps.repoDir, git);
+    // Held from the last look through the record write. Runs started together each cut this engine in a process of their own
+    // (2026-12-30): the later one deleted the engine the first had just published, moved its tree inside it, or failed the move.
+    const pin = await waitForPin(stateRoot, sourceHash, builder, clock, deps.pinWait);
+    if ("unavailable" in pin) return { kind: "failed", reason: pin.unavailable };
+    try {
+      if (published() !== undefined) return { kind: "present", root: final };
+      if (existsSync(final)) {
+        // Unrecorded, and no build holds the pin: a leftover of a build that died after its move.
+        await removeEngineDir(final, deps.repoDir, git);
+      }
+      await git(deps.repoDir, ["worktree", "move", temp, final]);
+      const record: EngineRecord = { sha, sourceHash, builtAt: clock.now(), nodeModulesTarget: target };
+      writeAtomic(join(final, ENGINE_RECORD), `${JSON.stringify(record)}\n`);
+    } finally {
+      pin.release();
     }
-    await git(deps.repoDir, ["worktree", "move", temp, final]);
-    const record: EngineRecord = { sha, sourceHash, builtAt: clock.now(), nodeModulesTarget: target };
-    writeAtomic(join(final, ENGINE_RECORD), `${JSON.stringify(record)}\n`);
     return { kind: "built", root: final, ms: clock.now() - started, nodeModulesTarget: target, replacedUnsafeReason };
   } catch (err) {
     return { kind: "failed", reason: reasonOf(err) };
@@ -361,6 +393,18 @@ export interface EnginePinOptions {
   clock?: Clock;
 }
 
+/** The pin of `sourceHash`'s engine once its holder lets go, or why it stayed busy past {@link ENGINE_PIN_WAIT_MS}. */
+async function waitForPin(stateRoot: string, sourceHash: string, runId: string, clock: Clock, opts: EnginePinOptions = {}): Promise<InflightLockHandle | { unavailable: string }> {
+  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
+  const deadline = clock.now() + (opts.waitMs ?? ENGINE_PIN_WAIT_MS);
+  for (;;) {
+    const held = tryAcquirePin(stateRoot, sourceHash, runId);
+    if (!(held instanceof InflightLockError)) return held;
+    if (clock.now() >= deadline) return { unavailable: `engine ${sourceHash.slice(0, 12)} pin busy: ${held.message}` };
+    await sleep(opts.pollMs ?? 100);
+  }
+}
+
 /**
  * Re-read `sourceHash`'s published record under the pin lock and hand its current revision to `publish` (which
  * writes the run's spec naming it), releasing the lock after. Resolves to the revision published, or to
@@ -373,24 +417,16 @@ export async function pinEngineForRun(
   publish: (engine: { sourceHash: string; sha: string }) => void,
   opts: EnginePinOptions = {},
 ): Promise<{ sourceHash: string; sha: string } | { unavailable: string }> {
-  const clock = opts.clock ?? systemClock;
-  const sleep = opts.sleep ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms)));
-  const deadline = clock.now() + (opts.waitMs ?? ENGINE_PIN_WAIT_MS);
-  for (;;) {
-    const held = tryAcquirePin(stateRoot, sourceHash, runId);
-    if (!(held instanceof InflightLockError)) {
-      try {
-        const record = readRecord(enginePath(stateRoot, sourceHash));
-        if (!record || record.sourceHash !== sourceHash) return { unavailable: `engine ${sourceHash.slice(0, 12)} is no longer published` };
-        const pinned = { sourceHash, sha: record.sha };
-        publish(pinned);
-        return pinned;
-      } finally {
-        held.release();
-      }
-    }
-    if (clock.now() >= deadline) return { unavailable: `engine ${sourceHash.slice(0, 12)} pin busy: ${held.message}` };
-    await sleep(opts.pollMs ?? 100);
+  const pin = await waitForPin(stateRoot, sourceHash, runId, opts.clock ?? systemClock, opts);
+  if ("unavailable" in pin) return pin;
+  try {
+    const record = readRecord(enginePath(stateRoot, sourceHash));
+    if (!record || record.sourceHash !== sourceHash) return { unavailable: `engine ${sourceHash.slice(0, 12)} is no longer published` };
+    const pinned = { sourceHash, sha: record.sha };
+    publish(pinned);
+    return pinned;
+  } finally {
+    pin.release();
   }
 }
 

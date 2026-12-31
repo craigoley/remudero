@@ -1,3 +1,8 @@
+- **Treat a `unit test:` title as a literal substring, matched after escaping. A `grep:` pattern is
+  the opposite: a basic regex.**
+
+*(Headline rewritten in plain language by W1-T12042: the frozen W1-T3323 bullet below keeps its original wording, and its id resolves here through `doctrine/merged-rules.json`.)*
+
 - **A `unit test:` title is matched as a LITERAL substring after escaping — the OPPOSITE of a
   `grep:` pattern, which is a BASIC REGEX.** `parseTestTarget` (`src/lib/review.ts`) compiles a
   bare title to `--test-name-pattern escapeRegExp(trimmed)`, so `.` `(` `)` `[` `]` and every other
