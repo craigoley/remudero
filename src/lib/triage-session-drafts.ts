@@ -11,7 +11,7 @@ import { dirname, join, relative } from "node:path";
 import { isMap, isScalar, isSeq, parse as parseYaml, parseDocument, Scalar, YAMLSeq, type Pair, type YAMLMap } from "yaml";
 
 import { systemClock, type Clock } from "./clock.js";
-import { feedbackEntryRepoPath, setFeedbackStatus, WAITING_TASK_DRAFT, type FeedbackEntry } from "./feedback.js";
+import { feedbackEntryRepoPath, stageFeedbackStatus, WAITING_TASK_DRAFT, type FeedbackEntry } from "./feedback.js";
 import { slug } from "./feedback-docket.js";
 import {
   feedbackRecordDigest, readQueuedFeedbackRecords, setAsideTaskFiles, stagedTaskFileTexts,
@@ -230,7 +230,7 @@ export async function runSessionDraftPass(p: SessionDraftPorts): Promise<void> {
   let holds: (id: string) => boolean = () => false;
   const answer = (draft: SessionDraftEntry, status: "accepted" | "rejected", said: string, proposalPr?: string): void => {
     const outcome = status === "accepted" ? said : said.replace(/\b[A-Z][A-Z0-9]*-T\d+[A-Za-z]?\b/g, (id) => holds(id) ? id : "W1-T<n>");
-    setFeedbackStatus(at.checkoutDir, draft.entry.id, status, {
+    stageFeedbackStatus(at.checkoutDir, draft.entry.id, status, {
       draft: { entry: draft.entry, outcome }, ...(proposalPr === undefined ? {} : { proposalPr }),
       land: { stateRoot: p.stateRoot, basis: feedbackRecordDigest(draft.text) },
     });
