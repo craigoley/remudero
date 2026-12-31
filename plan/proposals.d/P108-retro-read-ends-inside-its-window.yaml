@@ -19,6 +19,15 @@
 # written from a partial read. Distinct from P54 (two windows differ): here one window has a hole at its start. P70 is the opposite, a repeat.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
 # identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R168: the start was lost again. The marker is 2026-12-30T18:36Z and the earliest run printed started at 23:26Z, so the runs of four hours and fifty
+# minutes are in no run table. Of the 86 ships R167 expected again, 63 came back; the other 23 were already logged.
+# The cause is narrower than the mint says. Rotation keeps the newest 200 `run.start` rows (MAX_RETAINED_LINES_PER_STEP in src/lib/ledger.ts), and the
+# weekly-burn table counts 200 to 202 runs in R162, R163, R164, R166, R167 and here. So the retro sees about its last 200 runs, wherever its marker is.
+# The archives add little. `retro.ledger_read` and `retro.synthesized` are not kept by rotation, and this gather holds neither the read row R167's run
+# wrote near 17:09Z, 4.6 hours earlier, nor any retro's spend. That also explains the $2.83 row above, which a lost start alone does not.
+# G-17's table is built from the same rows: reviewer rows total 286 in R167 and R168, 201 of them for one model, whose kept quota is 200.
+# Forecast: 200 runs took 22.3 hours and the next marker is near 2026-12-31T04:24Z, so a retro that starts after about 02:40Z on 1 January loses its
+# start again. This is read from printed tables and the code; this worker cannot open the ledger.
 id: P108
 title: 'The retro''s bounded ledger read can end inside its own window, and the marker then moves past runs it never saw'
 status: open
