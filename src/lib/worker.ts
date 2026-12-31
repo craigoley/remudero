@@ -7715,6 +7715,17 @@ function finishWorktreeAdd(repoDir: string, worktreePath: string, deps: Worktree
   routeFleetTscEntry(repoDir, worktreePath, deps);
 }
 
+/** One open file gives the text and the identity, so a replacement between two reads of the path can't mix them. */
+function readOpenedFile(path: string): { text: string; dev: number; ino: number; mtimeMs: number } {
+  const fd = openSync(path, "r");
+  try {
+    const { dev, ino, mtimeMs } = fstatSync(fd);
+    return { text: readFileSync(fd, "utf8"), dev, ino, mtimeMs };
+  } finally {
+    closeSync(fd);
+  }
+}
+
 // A compiler upgrade followed by checks in parts leaves the old whole-check donor behind indefinitely.
 // Retire only that incompatible cache, AFTER recording the failure and proving a complete newer replacement
 // reached the canonical checkout. Neither corrupt donors nor incomplete/failed replacements qualify.
@@ -7723,9 +7734,8 @@ function retireSupersededWholeTypecheckSeed(worktreePath: string): void {
   const donor = owner === undefined ? undefined : worktreeBuildInfoPath(owner);
   const version = installedTypescriptVersion(worktreePath);
   if (donor === undefined || canonical === undefined || version === undefined || resolve(donor) === resolve(canonical.buildInfo)) return;
-  const text = readFileSync(donor, "utf8"), info = JSON.parse(text) as { version?: unknown } | null;
+  const before = readOpenedFile(donor), info = JSON.parse(before.text) as { version?: unknown } | null;
   if (info === null || typeof info !== "object" || typeof info.version !== "string" || info.version === version) return;
-  const before = statSync(donor);
   const names = readdirSync(dirname(donor)).filter((name) => /^rmd-typecheck\.\d+of\d+\.tsbuildinfo$/.test(name));
   for (const name of names) {
     const match = /^rmd-typecheck\.1of(\d+)\.tsbuildinfo$/.exec(name);
@@ -7746,8 +7756,8 @@ function retireSupersededWholeTypecheckSeed(worktreePath: string): void {
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
       throw error;
     }
-    const moved = statSync(retired);
-    if (moved.dev === before.dev && moved.ino === before.ino && readFileSync(retired, "utf8") === text) {
+    const moved = readOpenedFile(retired);
+    if (moved.dev === before.dev && moved.ino === before.ino && moved.text === before.text) {
       unlinkSync(retired);
       return;
     }
