@@ -6,8 +6,16 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-// W1-T20189 extends the one comment that explains the exclusion. The count needs no git history, so it holds on every checkout.
-test("W1-T20189 criterion 2: the heartbeat script's comment-line count is unchanged", () => {
+test("W1-T20302 criterion 1: the heartbeat comment change has distinct evidence from the count guard", () => {
+  const source = readFileSync(join(REPO_ROOT, "scripts/fleet-heartbeat.sh"), "utf8");
+  const body = /^const preventTracking = \(\) => \{\n(.*?)^\};/ms.exec(source)?.[1];
+  assert.ok(body, "preventTracking is in the script");
+  assert.ok(body.split("\n").includes("  // --get-all exits 1 when no fetch refspec is configured; the gardener's explicit-refspec fetch overrides this exclusion, so keeping it is safe."),
+    "preventTracking retains the exact comment added by PR #25716");
+});
+
+// Regression guard: the one-comment count holds on main too; it is not evidence of PR #25716's change.
+test("W1-T20302 criterion 2: the heartbeat script's comment-line count is unchanged", () => {
   const source = readFileSync(join(REPO_ROOT, "scripts/fleet-heartbeat.sh"), "utf8");
   const body = /^const preventTracking = \(\) => \{\n(.*?)^\};/ms.exec(source)?.[1];
   assert.ok(body, "preventTracking is in the script");
