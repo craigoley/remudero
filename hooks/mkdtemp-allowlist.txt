@@ -569,9 +569,7 @@ test/recon-degrade.test.ts	runtask-recon-degrade-seed- # pre-existing at W1-T278
 test/recon-degrade.test.ts	w1t501- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/recon-degrade.test.ts	w1t501-foreign- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/recon-gaps-relayed.test.ts	gaps-bin- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
-test/recon-gaps-relayed.test.ts	gaps-origin- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/recon-gaps-relayed.test.ts	gaps-root- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
-test/recon-gaps-relayed.test.ts	gaps-seed- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/recon-names-its-task.test.ts	recon-names-its-task- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/recycle-container.test.ts	recycle-mutant- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending
 test/recycle-container.test.ts	recycle-mutant-pull- # pre-existing at W1-T2786 re-key — W1-T2775 tranche migration pending

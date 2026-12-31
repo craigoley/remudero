@@ -519,6 +519,15 @@ export interface StallSummary {
 
 const toMs = (us: number): number => Math.round(us / 1000);
 
+function apportionMs(sharesUs: number[], totalUs: number): number[] {
+  const ms = sharesUs.map(us => Math.floor(us / 1000));
+  const ranked = sharesUs.map((us, i) => ({ i, remainder: us / 1000 - ms[i]! }))
+    .sort((a, b) => b.remainder - a.remainder || a.i - b.i);
+  const leftover = toMs(totalUs) - ms.reduce((sum, value) => sum + value, 0);
+  for (let i = 0; i < leftover; i++) ms[ranked[i]!.i]!++;
+  return ms;
+}
+
 /** The `n` longest entries, longest first. A tie keeps the fold's order: the deeper frame first. */
 function longest(entries: Map<string, StallFoldEntry>, n: number): StallFoldEntry[] {
   return [...entries.values()].sort((a, b) => b.us - a.us).slice(0, n);
@@ -532,12 +541,14 @@ export function summarizeStallFold(fold: StallFold, n = LOOP_STALL_TOP_FRAMES): 
     else groups.push({ stack: chain.stack, us: chain.us });
   }
   const selected = groups.sort((a, b) => b.us - a.us).slice(0, n);
+  const unexplainedUs = Math.max(0, fold.profiledUs - selected.reduce((sum, c) => sum + c.us, 0));
+  const chainMs = apportionMs([...selected.map(c => c.us), unexplainedUs], fold.profiledUs);
   return {
     program_ms: toMs(fold.programUs ?? 0),
     idle_ms: toMs(fold.idleUs ?? 0),
-    unexplained_ms: toMs(Math.max(0, fold.profiledUs - selected.reduce((sum, c) => sum + c.us, 0))),
-    top_chains: selected.map(c => ({ outermost: c.stack[0]!.frame,
-      innermost: c.stack[c.stack.length - 1]!.frame, total_ms: toMs(c.us) })),
+    unexplained_ms: chainMs[selected.length]!,
+    top_chains: selected.map((c, i) => ({ outermost: c.stack[0]!.frame,
+      innermost: c.stack[c.stack.length - 1]!.frame, total_ms: chainMs[i]! })),
     profiled_ms: toMs(fold.profiledUs),
     chunks: fold.chunks,
     top_frames: longest(fold.self, n).map(({ frame, caller, via, us }) => ({ ...frame, self_ms: toMs(us),
