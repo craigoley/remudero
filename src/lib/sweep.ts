@@ -1,4 +1,6 @@
 import { recordRepositoryFlowChecks, recordRepositoryFlowHistory } from "./repository-flow-history.js";
+import { type RecoveryObservation } from "./pr-recovery-record.js";
+import { prRecoveryRecorder } from "./pr-recovery-recorder.js";
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
 import { fixLearningsRoundsToGreen } from "./fix-rounds-to-green.js";
@@ -2583,6 +2585,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "readMainChangedPaths",
   "readOpenEscalations",
   "reconcilePrimaryShadowAlert",
+  "observePrRecoveries",
   "recordFlowBacklog", // W1-T8707
   "reviewProductPlanPulls",
   "deferToLiveFixRound", // W1-T13991
@@ -3344,6 +3347,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "readMainChangedPaths"
   | "readOpenEscalations"
   | "reconcilePrimaryShadowAlert"
+  | "observePrRecoveries"
   | "reviewProductPlanPulls"
 > & {
   /** W1-T3618 — see `reviewerCodeStaleThisPassImpl`. Not a `SweepDeps` member: it is a read-back on
@@ -4280,6 +4284,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       });
     },
     reconcilePrimaryShadowAlert: () => maintainPrimaryShadowAlert(primaryShadowAlerts.reconcile).catch(primaryShadowAlertFailed),
+    observePrRecoveries: prRecoveryRecorder(ledgerPath).observe,
     reviewProductPlanPulls: deps.productionProgressJudge && repoMode === "live" && repo === "remudero" && repo === localRepoName
       ? productPlanReviewSweep(deps, readJsonImpl, reviewCommandImpl) : undefined,
     readOpenEscalations: () => openEscalationIssues.listOpen?.(NEEDS_HUMAN_LABEL) ?? [],
@@ -20669,6 +20674,7 @@ export interface SweepDeps {
   readReviewEvidenceRecord?: typeof readReviewEvidenceRecord;
   /** Awaited once per effects instance; unknown selection never closes a shadow notice. */
   reconcilePrimaryShadowAlert?: () => Promise<void>;
+  observePrRecoveries?: (observations: readonly RecoveryObservation[]) => void;
   reviewProductPlanPulls?: (mayStart: () => boolean) => Promise<void>;
   /** One shared open needs-human snapshot per pass; missing or unreadable fails toward fixing. */
   readOpenEscalations?: () => OpenIssue[] | Promise<OpenIssue[]>;
@@ -29221,6 +29227,21 @@ export async function runSweep(
   }
 }
 
+const RECOVERY_ACTION: Record<Disposition, string> = {
+  mergeable: "arm or merge", "blocked-fixable": "repair the current head",
+  "refused-escalate": "route the review refusal", stale: "close the stale pull request",
+  "blocked-ambiguous": "route the unresolved blocker", "dep-review": "review the dependency update",
+  "post-review": "review the current head", conflicted: "repair the merge conflict", wait: "recheck the blocker",
+  "held-draft": "wait for ready-for-review", "review-reused": "repost the existing review",
+  "discriminate-only": "rerun proof discrimination",
+};
+
+function recoveryPrIdentity(pr: Pick<OpenPrView, "prUrl" | "prNumber">): { repo: string; pr_number: number } | undefined {
+  const key = prUrlKey(pr.prUrl)?.toLowerCase();
+  const suffix = `#${pr.prNumber}`;
+  return key?.endsWith(suffix) ? { repo: key.slice(0, -suffix.length), pr_number: pr.prNumber } : undefined;
+}
+
 async function runSweepPinned(
   openPrs: OpenPrView[],
   sweepDeps: SweepDeps,
@@ -29243,6 +29264,13 @@ async function runSweepPinned(
   const endedEarly = (): SweepSummary => ({ total: openPrs.length, byDisposition: ZERO_COUNTS(), actionsTaken: 0,
     actionsFailed: 0, actions: [], noneCount: 0 });
   if (endsForRestart("start")) return endedEarly();
+  const recoveryObserved = new Map<string, RecoveryObservation>();
+  if (sweepDeps.observePrRecoveries && !sweepDeps.dryRun) for (const pr of openPrs) {
+    const identity = recoveryPrIdentity(pr);
+    if (identity) recoveryObserved.set(`${identity.repo}#${pr.prNumber}`, {
+      ...identity, state: "open", head_sha: pr.headSha, evidence: pr.prUrl,
+    });
+  }
   if (!sweepDeps.dryRun && sweepDeps.repairAdmissionSurface !== "light") {
     await sweepDeps.reconcilePrimaryShadowAlert?.();
   }
@@ -32078,6 +32106,21 @@ async function runSweepPinned(
         blocker.startsWith("security-") ? securityText : sharedCommitsBlockerCause(blocker, extraDisposedFields) ?? policyCause, pr.headSha),
       ...(blockerReadFailure ? { blocker_read_error: blockerReadFailure.reason } : {}),
     };
+    const recoveryPr = deps.observePrRecoveries && !deps.dryRun ? recoveryPrIdentity(pr) : undefined;
+    if (recoveryPr) {
+      const backstop = policy.stageBackstops[blocker];
+      const sloMs = blockerDeadlineOf(blocker) ?? (backstop === undefined ? undefined : backstop.minutes * 60_000);
+      recoveryObserved.set(`${recoveryPr.repo}#${pr.prNumber}`, armOutcome === "direct-merged" ? {
+        ...recoveryPr, state: "merged", atMs: now, evidence: `direct-merged ${pr.prUrl} at ${pr.headSha}`,
+      } : {
+        ...recoveryPr, state: "open", head_sha: pr.headSha, evidence: shownReason,
+        ...(pr.rollupUnreadable === true || blockerReadFailure ? {} : {
+          failures: [{ failureClass: blocker, owner: blockerRow.blocker_owner, action: RECOVERY_ACTION[disposition],
+            sinceMs: Date.parse(blockerRow.blocker_since), sloMs, evidence: shownReason,
+            ...(acted || actionError ? { acted: { id: deps.runId, outcome: actionError ?? shownReason } } : {}) }],
+        }),
+      });
+    }
     if (armOutcome !== "armed" && armOutcome !== "direct-merged" && !gardenRecordRefusals.has(pr.prNumber)) {
       const repairStarted = acted && spent !== false && (disposition === "conflicted" || disposition === "blocked-fixable");
       const escalationHandled = extraDisposedFields?.code_scanning_fix_owns_hold === true ||
@@ -37822,6 +37865,8 @@ async function runSweepPinned(
         ? "review lanes taken by repairs queued before their reviews — re-derived next pass"
         : "review admissions stopped — re-derived next pass"), undefined, holdClass);
   }
+
+  if (!deps.dryRun) deps.observePrRecoveries?.([...recoveryObserved.values()]);
 
   const summary: SweepSummary = {
     total: openPrs.length + memoryHeld.length,
