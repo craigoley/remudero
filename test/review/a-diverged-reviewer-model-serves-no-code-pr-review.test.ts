@@ -22,7 +22,7 @@ import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type ReviewDispatchPr,
 type Row = Record<string, unknown>;
 
 const NOW = Date.now();
-const LADDER = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.5"];
+const LADDER = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"];
 const DIVERGED = "gpt-6.2-sol";
 const incidentId = (model: string): string => `reviewer-model-divergence-${model}`;
 const PR_URL = "https://github.com/o/r/pull/21342";
@@ -304,7 +304,7 @@ async function incidentCapacity(t: TestContext, preferred = DIVERGED) {
     codexBin: process.execPath, codexHome: join(root, "codex") } } as Config, {
     requestedModel: "sonnet", requestedEffort: "high", forceRefresh: true,
     preferredModel: { capability: "balanced", effort: "high", model: preferred },
-    spawn: () => appServer() as never, refusedModels: await refusedReviewerModels(stateDir),
+    spawn: () => appServer([...LADDER, "fixture-unmapped-model"]) as never, refusedModels: await refusedReviewerModels(stateDir),
   });
   const decision = capacity.modelDecision!;
   assert.ok(decision);
@@ -335,8 +335,8 @@ test("W1-T19913 criterion 3: a refused model's status row reads back divergence-
 });
 
 test("W1-T19913 criterion 4: a model the ladder never maps still reads unmapped on its option and as a bypass", async (t) => {
-  const { decision } = await incidentCapacity(t, "gpt-5.5");
-  const option = decision.options.find((o) => o.id === "gpt-5.5");
+  const { decision } = await incidentCapacity(t, "fixture-unmapped-model");
+  const option = decision.options.find((o) => o.id === "fixture-unmapped-model");
   assert.ok(option);
   assert.equal(option.reason, "unmapped");
   assert.equal(option.mapped, false);

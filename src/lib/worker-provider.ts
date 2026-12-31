@@ -1154,9 +1154,9 @@ interface CodexModelListResult {
 /** W1-T2573: last-resort candidates ONLY when mounts' capabilities are unavailable/omitted.
  * Real routing uses {@link CapabilityLadder.codex}; missing data preserves fail-soft dispatch. */
 const FALLBACK_CODEX_MODELS: Record<CodexModelTier, string[]> = {
-  economy: ["gpt-6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
-  balanced: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"],
-  frontier: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.5"],
+  economy: ["gpt-6-luna"],
+  balanced: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"],
+  frontier: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"],
 };
 const SAFE_CODEX_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,95}$/;
 // Use Codex's deployment-id grammar: Azure embeds it in a URL, so typos could change the target.

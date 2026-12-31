@@ -136,9 +136,9 @@ test("W1-T14200 criterion 2: each window is judged on its own rung, and both res
 
 const CAPABILITIES = loadMounts(mountsPath(REPO_ROOT)).capabilities!;
 const CODEX_CONFIG = { claudeBin: "/unused", root: REPO_ROOT, workerProviders: { enabled: ["claude" as const, "codex" as const], reservePercent: 5 } };
-const SPARK: CodexModelInfo = {
-  id: "gpt-5.3-codex-spark",
-  displayName: "GPT-5.3-Codex-Spark",
+const LUNA: CodexModelInfo = {
+  id: "gpt-6-luna",
+  displayName: "GPT-6-Luna",
   defaultReasoningEffort: "low",
   supportedReasoningEfforts: [{ reasoningEffort: "low" }],
 };
@@ -180,18 +180,18 @@ test("W1-T14200 criterion 3: the auction's helpers, its draw key and its recorde
 });
 
 test("W1-T14200 criterion 3: selectCodexModel admits a final-rung codex window on subscription, not only on credits", () => {
-  const select = (rateLimits: unknown, timing?: ProviderHeadroomTiming) => selectCodexModel([SPARK], rateLimits, CODEX_CONFIG,
+  const select = (rateLimits: unknown, timing?: ProviderHeadroomTiming) => selectCodexModel([LUNA], rateLimits, CODEX_CONFIG,
     "haiku", "low", CAPABILITIES, timing ? { headroomTiming: timing } : {});
   const finalRung = select(codexRateLimits(97, NOW + 7 * HOUR), TIMING);
   assert.equal(finalRung.readable, true);
   assert.equal(finalRung.exhausted, undefined);
-  const option = finalRung.modelDecision?.options.find((entry) => entry.id === SPARK.id);
+  const option = finalRung.modelDecision?.options.find((entry) => entry.id === LUNA.id);
   assert.equal(option?.eligible, true);
   assert.equal(option?.lane, undefined);
   assert.equal(providerEligibility(finalRung, 5, TIMING).lane, undefined);
   // With credits on the bucket the subscription still carries it, so the credits lane is not drawn.
   const withCredits = select(codexRateLimits(97, NOW + 7 * HOUR, { credits: { hasCredits: true, unlimited: false, balance: "250" } }), TIMING);
-  assert.equal(withCredits.modelDecision?.options.find((entry) => entry.id === SPARK.id)?.lane, undefined);
+  assert.equal(withCredits.modelDecision?.options.find((entry) => entry.id === LUNA.id)?.lane, undefined);
   // Control: the flat reserve marks the same reading exhausted.
   const flat = select(codexRateLimits(97, NOW + 7 * HOUR));
   assert.equal(flat.readable, false);
@@ -417,8 +417,8 @@ test("W1-T14200 criterion 4: invariant:the-reserve-holds-outside-the-final-rung"
   // The codex reader agrees: beyond the final rung it is exhausted with or without the curve.
   for (const used of [94, 95, 97]) {
     const rateLimits = codexRateLimits(used, NOW + 30 * HOUR);
-    const timed = selectCodexModel([SPARK], rateLimits, CODEX_CONFIG, "haiku", "low", CAPABILITIES, { headroomTiming: TIMING });
-    const flat = selectCodexModel([SPARK], rateLimits, CODEX_CONFIG, "haiku", "low", CAPABILITIES);
+    const timed = selectCodexModel([LUNA], rateLimits, CODEX_CONFIG, "haiku", "low", CAPABILITIES, { headroomTiming: TIMING });
+    const flat = selectCodexModel([LUNA], rateLimits, CODEX_CONFIG, "haiku", "low", CAPABILITIES);
     assert.deepEqual(timed, flat, `codex ${used}% resetting in 30 h`);
   }
 });

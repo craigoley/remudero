@@ -64,6 +64,7 @@ const LIVE_MODELS: CodexModelInfo[] = [
   ["gpt-6.2-sol", ["low", "medium", "high", "xhigh", "max", "ultra"], true],
   ["gpt-6-astra", ["low", "medium", "high", "xhigh", "max", "ultra"]],
   ["gpt-6.1-sol", ["low", "medium", "high", "xhigh", "max", "ultra"]],
+  ["gpt-6-sol", ["low", "medium", "high", "xhigh", "max", "ultra"]],
   ["gpt-6-luna", ["low", "medium", "high", "xhigh", "max"]],
   ["gpt-5.6-sol", ["low", "medium", "high", "xhigh", "max", "ultra"]],
   ["gpt-5.6-terra", ["low", "medium", "high", "xhigh", "max", "ultra"]],
@@ -101,7 +102,7 @@ test("GPT-6 Luna serves economy, Sol leads balanced and frontier, and Codex omit
     assert.equal(codex.balanced[effort].some((model) => model.includes("luna")), false, `no Luna in balanced/${effort}`);
   }
   // The high-effort Sol-vs-Sonnet A/B still runs. Lower efforts gain the same capability boundary.
-  assert.deepEqual(codex.balanced.high, ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"]);
+  assert.deepEqual(codex.balanced.high, ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"]);
   for (const effort of ["low", "medium", "high"]) assert.equal(codex.frontier[effort][0], "gpt-6.2-sol");
 });
 
@@ -123,12 +124,12 @@ test("replayed against the observed account model list, balanced and frontier pi
 test("without GPT-6 Sol on the account, balanced falls to older Sol and never to Luna", () => {
   const withoutSix = LIVE_MODELS.filter((model) => model.id !== "gpt-6.2-sol" && model.id !== "gpt-6.1-sol");
   const picked = selectCodexModel(withoutSix, LIVE_LIMITS, {} as never, "sonnet", "medium", ladder());
-  assert.equal(picked.model, "gpt-5.6-sol");
+  assert.equal(picked.model, "gpt-6-sol");
   const lunaOnly = LIVE_MODELS.filter((model) => model.id === "gpt-6-luna" || model.id === "gpt-5.6-luna");
   const blocked = selectCodexModel(lunaOnly, LIVE_LIMITS, {} as never, "sonnet", "medium", ladder());
   assert.equal(blocked.readable, false, "a Luna-only account cannot authorize a balanced Codex worker");
   assert.equal(blocked.model, undefined, "no Luna is misreported as a selected balanced model");
-  assert.deepEqual(blocked.modelDecision?.mappedCandidates, ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"]);
+  assert.deepEqual(blocked.modelDecision?.mappedCandidates, ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"]);
 });
 
 test("an automatic policy takes the frontier preference and nothing else changes", () => {

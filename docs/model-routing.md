@@ -144,8 +144,9 @@ reserve inside the fleet allowance before transport. No cash candidate is promot
 list-price comparison or an insufficient sample, and public trial release stays separately held.
 
 **2026-10-02 Sol 6.1 switch.** `gpt-6.1-sol` now leads every subscription balanced and frontier
-Sol seat. `gpt-6-sol` and `gpt-5.6-sol` trail for account availability and supported effort fallback.
-Claude keeps frontier preference; economy keeps Luna/Spark. No effort or subscription share changes.
+Sol seat. The current rows lead with `gpt-6.2-sol`, then `gpt-6.1-sol` and `gpt-6-sol`
+for account availability and supported effort fallback. Claude keeps frontier preference;
+economy keeps Luna. No effort or subscription share changes.
 The old concrete-model experiments remain readable. New high-effort epochs `sol61-vs-sonnet55`
 and `sol61-vs-sonnet5` start on October 2 and are reviewed daily from that day. The minimum remains
 20 tasks per arm; daily observations are provisional, and reaching the minimum is not a winner.
@@ -191,7 +192,7 @@ merge, runtime boot and first selected/served timestamps are separate switch evi
 private deployment/probe receipt and refresh `rmd field-trials` after runtime activation.
 
 **2026-09-24 balanced-lane guard.** Codex `balanced.low`, `.medium`, and `.high` now offer
-`gpt-6-sol`, then `gpt-5.6-sol`. They do not offer Luna or the retiring `gpt-5.5`. A Sonnet mount
+`gpt-6.2-sol`, then `gpt-6.1-sol` and `gpt-6-sol`. They do not offer Luna or retired models. A Sonnet mount
 can execute a multi-turn worker chain at any effort, and its high-effort Sol fallback previously
 dropped to Luna if Sol was unavailable. The high-effort GPT-6 Sol-versus-Sonnet A/B remains tagged
 only when GPT-6 Sol serves the Codex arm, and is scheduled for review on 2026-10-08. The older Sol
@@ -241,8 +242,8 @@ economy rows, and Terra was phased out:
   reserve or unreadable (`capabilities.provider_preference` in `.remudero/mounts.yaml`). Before
   this, the auction split frontier work by headroom alone, and 84 of 127 Opus-requested runs went
   to `gpt-5.6-sol`.
-- Codex economy rows put Spark first at low and high effort, with `gpt-6-luna` next. The
-  medium-effort row puts Luna first. The original balanced Luna policy was superseded above.
+- Codex economy rows now list only `gpt-6-luna` at every effort. The original balanced Luna
+  policy was superseded above.
 - Every assignment an automatic auction decided under that preference records
   `routing.capabilityPreference`; a Sol fallback also records `routing.preferenceBypass`.
 - GPT-6 models reach the Codex subscription before the pay-per-token cash (Azure) ladder.
@@ -256,6 +257,13 @@ The earlier Luna-first balanced experiment preferred `gpt-5.6-luna`, then `gpt-5
 Historical assignments, ledger entries, telemetry and experiment receipts keep their original
 model IDs so results can still be compared with the current ladder. Cash deployment ordering
 continues to use measured task shapes, context limits, and per-request receipts.
+
+**Codex retirements with ChatGPT sign-in.** The configured rows and code-side defaults omit
+`gpt-5.4-mini` (August 31, 2026), `gpt-5.3-codex-spark` (September 14), `gpt-5.5`
+(October 14), and `gpt-5.6-sol` (removed from the picker December 2; existing threads switched
+December 23). See the [OpenAI changelog](https://learn.chatgpt.com/docs/changelog).
+The surviving candidates keep their order, and existing price rows remain for historical runs.
+Removing Spark and Mini leaves economy with one candidate; this change adds no replacement.
 
 ## What is measured
 

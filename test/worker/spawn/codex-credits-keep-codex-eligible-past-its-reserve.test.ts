@@ -27,9 +27,9 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 // generated `CreditsSnapshot` (`codex app-server generate-ts`): hasCredits, unlimited, balance.
 const CAPABILITIES = loadMounts(mountsPath(REPO_ROOT)).capabilities!;
 const CONFIG = { claudeBin: "/unused", root: REPO_ROOT, workerProviders: { enabled: ["claude" as const, "codex" as const], reservePercent: 5 } };
-const SPARK: CodexModelInfo = {
-  id: "gpt-5.3-codex-spark",
-  displayName: "GPT-5.3-Codex-Spark",
+const LUNA: CodexModelInfo = {
+  id: "gpt-6-luna",
+  displayName: "GPT-6-Luna",
   defaultReasoningEffort: "low",
   supportedReasoningEfforts: [{ reasoningEffort: "low" }],
 };
@@ -44,7 +44,7 @@ const bucket = (extra: Record<string, unknown>) => ({
   ...extra,
 });
 const reading = (extra: Record<string, unknown>) => ({ rateLimitsByLimitId: { codex: bucket(extra) } });
-const select = (rateLimits: unknown) => selectCodexModel([SPARK], rateLimits, CONFIG, "haiku", "low", CAPABILITIES);
+const select = (rateLimits: unknown) => selectCodexModel([LUNA], rateLimits, CONFIG, "haiku", "low", CAPABILITIES);
 /** A stdio app-server stand-in: answers initialize, rateLimits and model/list, and records every method asked. */
 function fakeAppServer(rateLimits: unknown, models: CodexModelInfo[], methods: string[]) {
   const stdin = new PassThrough(), stdout = new PassThrough(), stderr = new PassThrough();
@@ -75,9 +75,9 @@ test("W1-T10382: codex past its reserve with credits is routed as the credits la
   const capacity = select(reading({ credits: CREDITS }));
   assert.equal(capacity.readable, true, "a credits-carried model is selected, not refused as exhausted");
   assert.equal(capacity.exhausted, undefined);
-  assert.equal(capacity.model, SPARK.id);
+  assert.equal(capacity.model, LUNA.id);
   assert.deepEqual(capacity.credits, { hasCredits: true, unlimited: false, balance: 63581.784514 });
-  assert.equal(capacity.modelDecision?.options.find((option) => option.id === SPARK.id)?.lane, "codex-credits");
+  assert.equal(capacity.modelDecision?.options.find((option) => option.id === LUNA.id)?.lane, "codex-credits");
   assert.deepEqual(providerEligibility(capacity, 5), { eligible: true, lane: "codex-credits", headroomPercent: 5 });
 
   // Claude is full: before this change the auction threw ProviderCapacityBlockedError, which is
@@ -185,7 +185,7 @@ test("W1-T10382: a credits-lane assignment records its lane and balance", () => 
   assert.equal(row.selected.provider, "codex");
   assert.equal(row.routing.decision?.rule, "codex-credits");
   assert.deepEqual(row.routing.decision?.considered.find((entry) => entry.provider === "codex"), {
-    provider: "codex", model: SPARK.id, eligible: true, selected: true, lane: "codex-credits", creditsBalance: 63581.784514,
+    provider: "codex", model: LUNA.id, eligible: true, selected: true, lane: "codex-credits", creditsBalance: 63581.784514,
   });
   assert.deepEqual(row.routing.decision?.considered.find((entry) => entry.provider === "claude"), {
     provider: "claude", eligible: false, selected: false, reason: "below-reserve",
@@ -211,9 +211,9 @@ test("W1-T10382: a live read admits the credits lane without asking the app-serv
     workerProviders: { ...CONFIG.workerProviders, codexBin: process.execPath, codexHome: join(root, "codex") },
   }, {
     capabilities: CAPABILITIES, forceRefresh: true, requestedModel: "haiku", requestedEffort: "low",
-    spawn: () => fakeAppServer({ ...reading({ credits: CREDITS }), rateLimitResetCredits: RESET }, [SPARK], methods) as never,
+    spawn: () => fakeAppServer({ ...reading({ credits: CREDITS }), rateLimitResetCredits: RESET }, [LUNA], methods) as never,
   });
-  assert.equal(capacity.model, SPARK.id);
+  assert.equal(capacity.model, LUNA.id);
   assert.deepEqual(providerEligibility(capacity, 5), { eligible: true, lane: "codex-credits", headroomPercent: 5 });
   assert.deepEqual(methods, ["initialize", "initialized", "account/rateLimits/read", "model/list"]);
   assert.ok(!methods.some((method) => /consume/i.test(method)), "a reset credit is never spent");
@@ -253,13 +253,14 @@ test("W1-T10382: a credits-lane codex never enrols a routing experiment nor outr
   assert.equal(decision?.considered.find((entry) => entry.provider === "codex")?.lane, "codex-credits");
 
   // Within Codex, a model with headroom is served over the one its credits carry, even when preferred.
-  const LUNA: CodexModelInfo = { id: "gpt-6-luna", displayName: "GPT-6-Luna", defaultReasoningEffort: "low",
+  const OTHER: CodexModelInfo = { id: "fixture-economy-model", displayName: "Fixture-Economy-Model", defaultReasoningEffort: "low",
     supportedReasoningEfforts: [{ reasoningEffort: "low" }] };
   const both = { rateLimitsByLimitId: { codex: bucket({ credits: CREDITS }),
-    luna: { limitId: "luna", limitName: "GPT-6-Luna", primary: { usedPercent: 30, windowDurationMins: 10080 } } } };
-  const preferred = selectCodexModel([SPARK, LUNA], both, CONFIG, "haiku", "low", CAPABILITIES,
-    { preferredModel: { capability: "economy", effort: "low", model: SPARK.id } });
-  assert.equal(preferred.model, LUNA.id);
+    other: { limitId: "other", limitName: OTHER.displayName, primary: { usedPercent: 30, windowDurationMins: 10080 } } } };
+  const preferred = selectCodexModel([LUNA, OTHER], both, CONFIG, "haiku", "low",
+    { ...CAPABILITIES, codex: { ...CAPABILITIES.codex, economy: { low: [LUNA.id, OTHER.id] } } },
+    { preferredModel: { capability: "economy", effort: "low", model: LUNA.id } });
+  assert.equal(preferred.model, OTHER.id);
   assert.equal(preferred.modelDecision?.preferenceBypass, "below-reserve");
-  assert.equal(preferred.modelDecision?.options.find((option) => option.id === SPARK.id)?.lane, "codex-credits");
+  assert.equal(preferred.modelDecision?.options.find((option) => option.id === LUNA.id)?.lane, "codex-credits");
 });

@@ -717,13 +717,13 @@ function productionTable(h: ReturnType<typeof harness>) {
   return { text, mounts: loadMounts(join(h.root, MOUNTS)) };
 }
 
-test("W1-T12143 criterion 1: on the production table a concluded Claude winner is one candidate, though the Codex row lists a model the account cannot run ahead of the arm it measured", async (t) => {
+test("W1-T12143 criterion 1: on a table with an unavailable Codex candidate ahead of the measured arm, a concluded Claude winner is one candidate", async (t) => {
   const h = harness(t);
-  const { mounts } = productionTable(h);
+  const { text } = productionTable(h);
+  writeFileSync(join(h.root, MOUNTS), text.replace("[gpt-6-luna]", "[fixture-account-absent, gpt-6-luna]"));
+  const mounts = loadMounts(join(h.root, MOUNTS));
   const listed = mounts.capabilities!.codex.economy!.low!;
-  // Positive controls: the production row leads with Spark, and the experiment enrolls only when the account's model
-  // list leaves Spark out and Luna serves the Codex arm (routingExperimentFor, the selector's own test).
-  assert.equal(listed[0], "gpt-5.3-codex-spark");
+  assert.equal(listed[0], "fixture-account-absent");
   assert.ok(listed.includes("gpt-6-luna"));
   const considered = (codex: string) => [{ provider: "claude" as const, model: "claude-haiku-5-5", eligible: true }, { provider: "codex" as const, model: codex, eligible: true }];
   assert.equal(routingExperimentFor({ capability: "economy", effort: "low", considered: considered("gpt-6-luna") }), "haiku55-vs-luna6-low");

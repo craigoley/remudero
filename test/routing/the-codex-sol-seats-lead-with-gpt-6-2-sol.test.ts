@@ -14,16 +14,16 @@ const SOL61 = "gpt-6.1-sol";
 const EFFORTS = ["low", "medium", "high"] as const;
 const SOL_TIERS = ["balanced", "frontier"] as const;
 
-// The Codex Sol rows as they stood on origin/main before the bump (base 64fd1e318e).
+// The pre-bump Sol rows, with retired candidates removed.
 const ORIGIN_SOL_ROWS: Record<(typeof SOL_TIERS)[number], string[]> = {
-  balanced: [SOL61, "gpt-6-sol", "gpt-5.6-sol"],
-  frontier: [SOL61, "gpt-6-sol", "gpt-5.6-sol", "gpt-5.5"],
+  balanced: [SOL61, "gpt-6-sol"],
+  frontier: [SOL61, "gpt-6-sol"],
 };
-// The W1-T4081 follow-up removes the retired Luna from the economy rows.
+// Only the current Luna survives the economy retirements.
 const CODEX_ECONOMY = {
-  low: ["gpt-5.3-codex-spark", "gpt-6-luna", "gpt-5.4-mini"],
-  medium: ["gpt-6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
-  high: ["gpt-5.3-codex-spark", "gpt-6-luna", "gpt-5.4-mini"],
+  low: ["gpt-6-luna"],
+  medium: ["gpt-6-luna"],
+  high: ["gpt-6-luna"],
 };
 const CASH_ECONOMY = ["gpt-oss-120b", "gpt-6-luna", "claude-haiku-5-5"];
 // Cash keeps its prior order with Sol 6.2 inserted directly before Sol 6.1.

@@ -11,9 +11,9 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const CAPABILITIES = loadMounts(mountsPath(REPO_ROOT)).capabilities!;
 const CONFIG = { claudeBin: "/unused", root: REPO_ROOT, workerProviders: { enabled: ["codex" as const], reservePercent: 5 } };
-const SPARK: CodexModelInfo = {
-  id: "gpt-5.3-codex-spark",
-  displayName: "GPT-5.3-Codex-Spark",
+const LUNA: CodexModelInfo = {
+  id: "gpt-6-luna",
+  displayName: "GPT-6-Luna",
   defaultReasoningEffort: "low",
   supportedReasoningEfforts: [{ reasoningEffort: "low" }],
 };
@@ -21,15 +21,15 @@ const claude: ProviderCapacity = { provider: "claude", readable: true, windows: 
 
 const reading = (used: number) => ({
   rateLimitsByLimitId: {
-    spark: {
-      limitId: "spark",
-      limitName: "GPT-5.3-Codex-Spark",
+    luna: {
+      limitId: "luna",
+      limitName: "GPT-6-Luna",
       primary: { usedPercent: used, windowDurationMins: 300 },
       secondary: { usedPercent: 95, windowDurationMins: 10080 },
     },
   },
 });
-const select = (rateLimits: unknown) => selectCodexModel([SPARK], rateLimits, CONFIG, "haiku", "low", CAPABILITIES);
+const select = (rateLimits: unknown) => selectCodexModel([LUNA], rateLimits, CONFIG, "haiku", "low", CAPABILITIES);
 const POLICY: EffectiveProviderRoutingPolicy = {
   provenance: "overridden",
   committed: {
@@ -66,7 +66,7 @@ test("W1-T10383: an exhausted codex capacity reads below-reserve in considered",
   assert.equal(row.selected.provider, "claude");
   assert.deepEqual(row.routing.preferenceBypass, { provider: "codex", reason: "below-reserve" });
   assert.deepEqual(row.routing.decision?.considered.find((candidate) => candidate.provider === "codex"), {
-    provider: "codex", model: SPARK.id, eligible: false, selected: false, reason: "below-reserve",
+    provider: "codex", model: LUNA.id, eligible: false, selected: false, reason: "below-reserve",
   });
   assert.equal(row.routing.decision?.headroomPercent.codex, 4.5);
 });
@@ -87,8 +87,8 @@ test("W1-T10383: an unreadable codex probe still reads unreadable", async (t) =>
   const missing = select({});
   assert.equal(missing.exhausted, undefined);
   assert.deepEqual(providerEligibility(missing, 5), { eligible: false, reason: "unreadable", headroomPercent: null });
-  const unreadable = select({ rateLimitsByLimitId: { spark: { limitId: "spark", limitName: "GPT-5.3-Codex-Spark" } } });
-  assert.equal(unreadable.modelDecision?.options.find((option) => option.id === SPARK.id)?.reason, "quota-unreadable");
+  const unreadable = select({ rateLimitsByLimitId: { luna: { limitId: "luna", limitName: "GPT-6-Luna" } } });
+  assert.equal(unreadable.modelDecision?.options.find((option) => option.id === LUNA.id)?.reason, "quota-unreadable");
   for (const capacity of [failed, missing, unreadable]) {
     assert.equal(capacity.readable, false);
     assert.equal(capacity.exhausted, undefined);
