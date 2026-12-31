@@ -26,5 +26,6 @@
 id: P77
 title: 'A gate whose remedy needs an authority no worker holds is a deadlock re-dispatch cannot clear'
 status: open
-falsifier: 'grep: authorityRequired in src/lib/compaction.ts'
+falsifier: 'grep: pinsThatAdmit in src/lib/fix-pin-request.ts'
+note: 'The replaces_pinned remedy landed as pinsThatAdmit (src/lib/fix-pin-request.ts, wired from src/cli/commands/fix.ts); it is a trial ending 2027-01-16, after which a repair asks for no replaced value again. The operator-only remedies (Azure export, template policy choice, operator-withdrawn constraint) are unbuilt, so status stays open.'
 source: 'R54 mint; DEBT (7)'

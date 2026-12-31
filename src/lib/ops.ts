@@ -9,7 +9,7 @@ import { escalate, NEEDS_HUMAN_LABEL, splitConcatenatedJsonPages, type Escalatio
 import { queuedFeedbackDir, readQueuedFeedbackRecords, releaseQueuedFeedback, type LandFeedbackOpts, type QueuedFeedbackRecord } from "./feedback-landing.js";
 import { classifyGhFailure, isGhRateLimitError, readLedgerLines } from "./status.js";
 import {
-  feedbackCaptured, feedbackDir, feedbackEntryRepoPath, feedbackHeld, readFeedbackEntry, setFeedbackStatus, stageFeedbackCapture,
+  feedbackCaptured, feedbackDir, feedbackEntryRepoPath, feedbackHeld, readFeedbackEntry, setFeedbackStatusAsync, stageFeedbackCapture,
   type FeedbackEntry, type FeedbackOrigin,
 } from "./feedback.js";
 import { belowFloorRetirementReason, recaptureReason } from "./feedback-record-merge.js";
@@ -849,7 +849,7 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
       if (route.kind === "requeue" && previous?.step === OPS_FEEDBACK_RECAPTURED_STEP && previous.reason === route.reason) continue;
       const successorId = route.kind === "successor" ? `${ids[0]}-risen-${ids.length}` : undefined;
       if (successorId === undefined) {
-        setFeedbackStatus(deps.root, feedbackId, "new", { land, settledReason: route.reason });
+        await setFeedbackStatusAsync(deps.root, feedbackId, "new", { land, settledReason: route.reason });
       } else {
         file(alert, successorId, `\n\nCaptured again: it rose into the capture floor after ${feedbackId} was retired below it.`);
         // A queued move back to `new` that the landed retirement overtook can never land.
@@ -879,7 +879,7 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
       const held = queued?.get(feedbackEntryRepoPath(feedbackId)) ?? heldAlertRecord(deps.root, feedbackId);
       const recaptured = /^alert rose into the capture floor \(after retirement #([1-9][0-9]*)\)$/.exec(String(held?.settled_reason));
       const reason = belowFloor ? belowFloorRetirementReason(1 + Number(recaptured?.[1] ?? 0)) : "alert is no longer open (dismissed or fixed)";
-      setFeedbackStatus(deps.root, feedbackId, "rejected", { land, ...(belowFloor ? { settledReason: reason } : {}) });
+      await setFeedbackStatusAsync(deps.root, feedbackId, "rejected", { land, ...(belowFloor ? { settledReason: reason } : {}) });
       reconciled.push(feedbackId);
       appendLedger(deps.ledgerPath, {
         run_id: deps.runId,

@@ -1187,7 +1187,7 @@ function fixTaskContextDigestFor(context: ReturnType<typeof sweepPlanContext>, p
   };
 }
 
-async function readRecordedOpenPrSet(ledgerPath: string, repository: string): Promise<unknown> {
+async function readRecordedOpenPrSet(ledgerPath: string, repository: string): Promise<{ open_prs?: unknown; whole?: unknown } | undefined> {
   let live: string;
   try {
     live = await readFile(ledgerPath, "utf8");
@@ -1199,7 +1199,7 @@ async function readRecordedOpenPrSet(ledgerPath: string, repository: string): Pr
     if (!line.includes(SWEEP_OPEN_PRS_STEP)) continue;
     try {
       const row = JSON.parse(line);
-      if (row?.step === SWEEP_OPEN_PRS_STEP && row.repo === repository) return row.open_prs;
+      if (row?.step === SWEEP_OPEN_PRS_STEP && row.repo === repository) return row;
     } catch (error) {
       console.error(`ledger: dropping unparseable open PR snapshot in ${ledgerPath}:`, error);
     }
@@ -1446,8 +1446,10 @@ export function buildSweepHook(
         const repository = `${owner}/${repo}`;
         const open_prs = [...new Set(openNumbers.map((number) => `${repository}#${number}`))].sort();
         const previous = await readRecordedOpenPrSet(ledgerPath, repository);
-        if (JSON.stringify(previous) !== JSON.stringify(open_prs)) {
-          log(SWEEP_OPEN_PRS_STEP, { repo: repository, open_prs });
+        // W1-T20452: only a list known to hold every open pull request may show that one is no longer open.
+        const whole = tickRead?.openPrRowsWhole === true;
+        if (JSON.stringify(previous?.open_prs) !== JSON.stringify(open_prs) || (whole && previous?.whole !== true)) {
+          log(SWEEP_OPEN_PRS_STEP, { repo: repository, open_prs, ...(whole ? { whole } : {}) });
         }
       }
       // W1-T4002 — derived ONLY from the `openPrs` just built: no second GitHub read.

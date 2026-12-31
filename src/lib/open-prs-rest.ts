@@ -37,11 +37,15 @@ export {
 /** W1-T2779: run-task.ts injects isInPlanScope to avoid plan-architect dependency cycles. */
 export type PlanPathPredicate = (path: string) => boolean;
 
+/** The most pull requests one open-list read can answer, over REST or GraphQL. BACKSTOP: GitHub's own page limit; a read
+ *  that fills it may have left out the oldest ones. */
+export const OPEN_PRS_PAGE_SIZE = 100;
+
 /** The open-PR list argv. `per_page=100` with no `--paginate` reproduces the exact truncation
  *  `--limit 100` had. Trap: bare `--paginate` emits one JSON array per page, which `JSON.parse`
  *  rejects, and the `--slurp` that fixes that cannot be combined with `--jq`. */
 export function openPrsRestArgs(owner: string, repo: string): string[] {
-  return ["api", `repos/${owner}/${repo}/pulls?state=open&per_page=100`];
+  return ["api", `repos/${owner}/${repo}/pulls?state=open&per_page=${OPEN_PRS_PAGE_SIZE}`];
 }
 
 /** The single-PR argv — the `rmd fix` path, which names one PR explicitly. */
@@ -2104,8 +2108,44 @@ interface RestPrFile {
 export const PLAN_FILING_FILE_RESPONSE_CAP = 100;
 /** BACKSTOP: retained complete observations stay far above the measured open-PR population. */
 export const PLAN_FILING_FILE_CACHE_MAX_ENTRIES = 256;
-/** BACKSTOP: uncached file reads a pass may spend, the value W1-T2439 derived; W1-T9824 learns it (W1-T11148 moved it). */
+/** BACKSTOP: the prior read bound, used only when a learning input is unreadable. */
 export const PLAN_FILING_FILE_MISS_CAP = 3;
+
+/** DERIVED: fit the uncached backlog into the existing cadence and installation allowance. */
+export function derivePlanFilingFileMissCap(input: {
+  uncachedHeads: number;
+  readCostMs: number | undefined;
+  cadenceMs: number;
+  readGapMs: number;
+  quotaReads: number | undefined;
+}): { bound: number; fallback: string[] } {
+  const fallback = Object.entries(input).filter(([name, value]) =>
+    value === undefined || !Number.isFinite(value) || value < 0 ||
+    (name === "readCostMs" && value === 0),
+  ).map(([name]) => name);
+  if (fallback.length > 0) return { bound: PLAN_FILING_FILE_MISS_CAP, fallback };
+  if (input.uncachedHeads === 0) return { bound: 0, fallback };
+  return {
+    bound: Math.max(1, Math.min(input.uncachedHeads, Math.floor(input.quotaReads!),
+      Math.floor(input.cadenceMs / Math.max(input.readCostMs!, input.readGapMs)))),
+    fallback,
+  };
+}
+
+export function planFilingFileReadCost(
+  rows: readonly { step?: unknown; repository?: unknown; read_timing?: unknown }[],
+  repository: string,
+): number | undefined {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.step !== "sweep.plan_filing_file_bound" || row.repository !== repository) continue;
+    const timing = row.read_timing as { elapsed_ms?: number; reads?: number } | undefined;
+    if (timing?.reads === 0) continue;
+    return typeof timing?.reads === "number" && timing.reads > 0 && typeof timing.elapsed_ms === "number"
+      ? timing.elapsed_ms / timing.reads : undefined;
+  }
+  return undefined;
+}
 
 export interface PlanFilingFileCandidate {
   number: number;
