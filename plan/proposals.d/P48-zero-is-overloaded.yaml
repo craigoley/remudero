@@ -16,6 +16,8 @@
 # R165: the goals section names three goals with an after of null and asks for "a lower priority or another remedy". The row is
 # `goal.unmeasured` and carries a `reason` (src/lib/goals.ts), but the line rendered in src/lib/retro.ts omits it, so the reader cannot tell
 # a voided read from an empty sample, or either from a goal that did not move. Remedy: print `reason`, and ask for a remedy only on `goal.unmoved`.
+# R166: the goals section prints its heading and nothing else. No goal due, no goal row in the window and a failed read all look the same, so the
+# section needs a sentence for its empty case as well as the reason R165 asked for.
 id: P48
 title: 'A boundary read''s empty answer must say which empty it is; no naked zero enters a decision without a positive control'
 status: open

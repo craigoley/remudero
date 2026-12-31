@@ -35,6 +35,8 @@
 # repeat R162 or R163. An idempotency key would stop the repeat; bounding the ship lists by the same cap would too.
 # R165: R164's prediction held. The 64 ships it expected again are all here, with nine from runs before the marker: 73 of 84 repeat R164's
 # entry and 11 are new. 50 ships come from runs past the new 40-run cap and will be printed to R166.
+# R166: R165's prediction held. The 50 ships it expected again are all here, with ten whose run ids predate the marker: 60 of 112 repeat an earlier
+# entry and 52 are new. 77 ships come from runs past the new 40-run cap and will be printed to R167.
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'
 status: open
