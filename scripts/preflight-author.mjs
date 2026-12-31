@@ -29,6 +29,7 @@ import { authorDependencyProvenance, reprimeOwnSeedMaterialization, sameAuthorDe
 import { AUTHOR_CONTEXT_FORMAT, observeAuthorContext, requireAuthorContext } from './lib/author-context-compatibility.mjs';
 import { homedir, tmpdir } from 'node:os';
 import { accountAuthorPhases } from './lib/author-phase-accounting.mjs';
+import { authorFlightKey, defaultAuthorFlightRoot, finishAuthorFlight, joinAuthorFlight } from './lib/author-single-flight.mjs';
 import { AUTHOR_WORKFLOW_CONTRACT_MAX_MS, AUTHOR_WORKFLOW_CONTRACT_SUITES, authorWorkflowContractInputs } from './lib/author-workflow-contract.mjs';
 import { evaluateHeadIdentityGate } from './head-identity-gate.mjs';
 import { changedPathsAtRange, commitTaskTrailersAtRange, evaluateCommitTrailerGate, planTaskFilesResolver } from './acceptance-author-gate.mjs';
@@ -672,13 +673,16 @@ export function recordAuthorVerdict(receipt, { ledger = configuredAuthorLedger, 
   return result;
 }
 
+/** The exit status one verdict maps to. */
+const authorExitCode = (verdict) => (['passed', 'not-run'].includes(verdict) ? 0 : verdict === 'over-capacity' ? OVER_CAPACITY_EXIT : 1);
+
 /** The one exit of an author run: print the verdict, fix the exit code, and only then try the ledger row. */
 export function concludeAuthorRun(receipt, { announce = true, ...context } = {}) {
   if (announce) {
     console.log(`author verdict: ${receipt.verdict}; hosted full-suite/coverage remains REQUIRED, not proven by this run`);
     console.log(`author push-eligible: ${receipt.pushEligible}; ${receipt.pushEligibleReason}`);
   }
-  const exitCode = ['passed', 'not-run'].includes(receipt.verdict) ? 0 : receipt.verdict === 'over-capacity' ? OVER_CAPACITY_EXIT : 1;
+  const exitCode = authorExitCode(receipt.verdict);
   recordAuthorVerdict(receipt, { ...context, exitCode });
   return exitCode;
 }
@@ -782,6 +786,7 @@ export function reusableAuthorStages(previous, current) {
   const none = (reason) => ({ state: 'none', reason, stages: [] });
   if (!previous || previous.unreadable) return none(`no readable last receipt (${previous?.unreadable ?? 'absent'})`);
   if (typeof previous.startedAt !== 'string') return none('the last receipt names no run start time');
+  if (previous.singleFlight?.role === 'follower') return none('the last run followed another run and measured no stage of its own');
   const stageRefusal = stoppedAtStageOrAdmission(previous);
   if (previous.dryRun !== false || (previous.error !== undefined && !stageRefusal) ||
       (!['passed', 'failed', 'over-capacity'].includes(previous.verdict) && !stageRefusal)) {
@@ -1340,7 +1345,17 @@ export function npmUnderRunningNode({ execPath = process.execPath, exists = exis
   return { file: execPath, args: [cli], binDir };
 }
 
-export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap = nightlyReadMap, fetchImpactMap = nightlyImpactMap, readMainFailures = mainRecentFailures,
+/** W1-T11850: one author run. A run that leads a flight publishes its end however it ends, so no follower waits on it for nothing. */
+export function main(argv, deps = {}) {
+  const seat = { finish() {} };
+  try { return authorRun(argv, deps, seat); }
+  finally {
+    const error = 'the run ended before it reached a verdict';
+    seat.finish({ verdict: 'refused', receiptPath: null, error, pushEligible: false, pushEligibleReason: error });
+  }
+}
+
+function authorRun(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap = nightlyReadMap, fetchImpactMap = nightlyImpactMap, readMainFailures = mainRecentFailures,
   readBudget = (suites) => readImpactBudgetInputs(suites, { ledger: verdictLedger.ledger }),
   select = (changed, range) => authorSelection(root, changed, range, spawnSync, { fetchReadMap, fetchImpactMap, readBudget }), host, admitHost = () => undefined,
   // W1-T16665: the real sampler pairs with the real host reader; an injected `host` sizes nothing unless a test hands one in.
@@ -1349,7 +1364,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
   // W1-T17941: a test names its own reader, so no suite reads the live catalog.
   readTaskHold = deriveLedgerActor() === 'test' ? undefined : readTaskHoldInChild,
   // W1-T16438: likewise, a test names its own ops reader, so no suite reads the live ops catalog.
-  readOpsScopes = deriveLedgerActor() === 'test' ? undefined : readTrailerOpsScopesInChild, receiptIo } = {}) {
+  readOpsScopes = deriveLedgerActor() === 'test' ? undefined : readTrailerOpsScopesInChild, receiptIo,
+  // W1-T11850: only a run of this script's own checkout joins the account's record; a fixture root names its own `recordRoot`.
+  singleFlight = root === REPO_ROOT && deriveLedgerActor() !== 'test' ? { recordRoot: defaultAuthorFlightRoot() } : undefined }, seat) {
   const { values, helpRequested } = parseArgv(argv, {
     'dry-run': { type: 'boolean' },
     deadline: { type: 'string' },
@@ -1370,6 +1387,8 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
   let diagnosticsRoot;
   // W1-T12842: the class and stage the refusal site named, when the run ends at one.
   let refusedAt = {};
+  // W1-T11850: the finished run of the same identity this one took its verdict from.
+  let followed;
   const deadline = values.deadline === undefined ? undefined : Date.parse(values.deadline);
   const run = (file, args, extra = {}) => spawn(file, args, {
     cwd: root, encoding: 'utf8', maxBuffer: 100 * 1024 * 1024,
@@ -1420,6 +1439,45 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       return;
     }
     holder?.release();
+  };
+  /** W1-T11850: take this run's place among the runs of its exact identity. The answer is what it follows, or undefined to measure. */
+  const enterFlight = () => {
+    const independent = (reason) => { receipt.singleFlight = { role: 'independent', reason }; };
+    if (singleFlight === undefined) return independent('no record root for this root');
+    const { key, unknown, detail } = authorFlightKey({ root, run, headSha: receipt.headSha, baseSha: receipt.baseSha,
+      headRef: values['head-ref'], declaredSha: values['head-sha'], runtimeProfile: values['runtime-profile'], authorProfile: values['author-profile'] });
+    if (unknown) {
+      console.log(`single flight: not joined; ${unknown} is unreadable (${detail})`);
+      return independent(`key-unknown: ${unknown}`);
+    }
+    ensureDiagnostics();
+    const flight = joinAuthorFlight({ ...singleFlight, key, diagnosticsDir: diagnosticsRoot,
+      deadline: deadline === undefined ? undefined : deadline - AUTHOR_SHUTDOWN_RESERVE_MS,
+      onFollow: (leader) => {
+        console.log(`single flight: the same run is already in flight as pid ${leader.pid} on ${leader.host} since ${leader.startedAt}; following it (${leader.diagnosticsDir})`);
+        progress({ name: 'single-flight-follow', leader: { pid: leader.pid, host: leader.host, startedAt: leader.startedAt } });
+      } });
+    if (flight.role === 'leader') {
+      receipt.singleFlight = { role: 'leader', keyDigest: flight.keyDigest, ...(flight.takenOverFrom ? { takenOverFrom: flight.takenOverFrom } : {}) };
+      seat.finish = (end) => {
+        seat.finish = () => {};
+        const finished = finishAuthorFlight(flight, { ...end, exitCode: authorExitCode(end.verdict), censusNotMeasured: receipt.censusNotMeasured ?? null });
+        if (!finished.written) console.error(`single flight: this run's end was not published (${finished.reason}); a follower measures for itself once this process ends`);
+      };
+      return undefined;
+    }
+    const { terminal, leader, waitedMs } = flight;
+    receipt.singleFlight = { role: 'follower', keyDigest: flight.keyDigest, leader: leader && { pid: leader.pid, host: leader.host, startedAt: leader.startedAt },
+      ...(terminal ? { consumedReceipt: terminal.receiptPath, leaderExitCode: terminal.exitCode } : { reason: flight.reason }), waitedMs };
+    if (!terminal) {
+      receipt.censusNotMeasured = { reason: 'single-flight', checkedBy: 'CI' };
+      receipt.affectedTestsNotRunReason = `the run this one followed was not measured: ${flight.reason}`;
+      throw new Error(`NOT_MEASURED: single flight ended without a usable result (${flight.reason}); record ${flight.leaderPath}. ` +
+        'No census, static or test phase was started; CI runs them');
+    }
+    if (terminal.censusNotMeasured) receipt.censusNotMeasured = terminal.censusNotMeasured;
+    receipt.affectedTestsNotRunReason = `this run followed pid ${leader.pid}, which ended ${terminal.verdict}; its receipt is ${terminal.receiptPath ?? 'unwritten'}`;
+    return terminal;
   };
   const git = (args) => {
     const result = run('git', args);
@@ -1649,7 +1707,8 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
     // A repo-wide count suite imports nothing that names the change, so no reach arm puts it in the selection.
     const reached = new Set(partial ? partial.suites : receipt.suites);
     const joining = Object.keys(recentRed.suites).filter((suite) => !reached.has(suite) && existsSync(join(root, suite)));
-    if (!values['dry-run']) {
+    if (values['dry-run']) receipt.singleFlight = { role: 'independent', reason: 'dry-run' };
+    else {
       let dependencyBefore=authorDependencyProvenance(root);
       // W1-T11468: a checkout's own seed materialization behind its lockfile is re-primed once, then re-checked.
       const reprime=reprimeOwnSeedMaterialization(root,dependencyBefore,{run});
@@ -1693,23 +1752,34 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       receipt.authorPathKept = ciSplit.kept;
       console.log(leftToCiLine(ciSplit.leftToCi));
       for (const { job, reason } of ciSplit.kept) console.log(`kept on the author path: ${job} — ${reason}`);
-      const censusReused = Boolean(reuseStage('census-precheck'));
-      const census = censusReused ? { status: 0 } : runStep('census-precheck', authorCensusPrecheckArgs(root, receipt.baseSha, ciSplit.censusCountsOnly,
-        stepLimitMs(AUTHOR_STEP_RUNTIME_MS)));
-      receipt.censusFullPass = censusReused ? previous.censusFullPass ?? { skipped: false } : censusFullPassNote(census);
-      if (receipt.censusFullPass.skipped) console.log(`census full pass SKIPPED - ${receipt.censusFullPass.reliedOn}`);
-      const censusTimeBound = censusTimeBoundOnly(census);
-      const censusDeferred = censusDeferredSuites(census);
-      const censusOk = (census.status === 0 || censusTimeBound || censusDeferred !== undefined) && !census.signal && !census.error;
-      const failedSuite = !censusOk && /^  census-suite: (test\/.+?) fails — /m.exec(census.stderr ?? '')?.[1];
-      if (!censusReused) report('census-precheck', census, censusOk, censusDeferred ? { notMeasured: 'over-capacity' } : censusTimeBound ? { notMeasured: 'time-bound' }
-        : failedSuite ? { failedCheck: failedSuite } : {});
-      if (censusDeferred) recordDeferred('census-precheck', censusDeferred);
-      if (censusTimeBound) {
-        receipt.censusNotMeasured = { reason: 'time-bound', checkedBy: 'CI' };
-        console.log('census suites NOT MEASURED (time bound) — CI runs them');
-      } else if (!censusDeferred && (census.status === 2 || census.signal || census.error || census.status === null)) {
-        throw new Error('census precheck could not measure the author tree; expensive validation was not started');
+      // W1-T11850: an identical run in flight answers for this one; it starts no census, static or test child of its own.
+      followed = enterFlight();
+      let censusOk = false, censusTimeBound = false, censusDeferred;
+      if (followed) {
+        const ok = ['passed', 'over-capacity'].includes(followed.verdict), finishedAt = Date.now();
+        const notMeasured = followed.censusNotMeasured?.reason ?? (followed.verdict === 'over-capacity' ? 'over-capacity' : undefined);
+        report('single-flight-follow', { status: ok ? 0 : followed.exitCode, durationMs: receipt.singleFlight.waitedMs,
+          startedAt: new Date(finishedAt - receipt.singleFlight.waitedMs).toISOString(), finishedAt: new Date(finishedAt).toISOString(),
+          stdout: `${receipt.affectedTestsNotRunReason}\n`, stderr: '' }, ok, notMeasured ? { notMeasured } : {});
+      } else {
+        const censusReused = Boolean(reuseStage('census-precheck'));
+        const census = censusReused ? { status: 0 } : runStep('census-precheck', authorCensusPrecheckArgs(root, receipt.baseSha, ciSplit.censusCountsOnly,
+          stepLimitMs(AUTHOR_STEP_RUNTIME_MS)));
+        receipt.censusFullPass = censusReused ? previous.censusFullPass ?? { skipped: false } : censusFullPassNote(census);
+        if (receipt.censusFullPass.skipped) console.log(`census full pass SKIPPED - ${receipt.censusFullPass.reliedOn}`);
+        censusTimeBound = censusTimeBoundOnly(census);
+        censusDeferred = censusDeferredSuites(census);
+        censusOk = (census.status === 0 || censusTimeBound || censusDeferred !== undefined) && !census.signal && !census.error;
+        const failedSuite = !censusOk && /^  census-suite: (test\/.+?) fails — /m.exec(census.stderr ?? '')?.[1];
+        if (!censusReused) report('census-precheck', census, censusOk, censusDeferred ? { notMeasured: 'over-capacity' } : censusTimeBound ? { notMeasured: 'time-bound' }
+          : failedSuite ? { failedCheck: failedSuite } : {});
+        if (censusDeferred) recordDeferred('census-precheck', censusDeferred);
+        if (censusTimeBound) {
+          receipt.censusNotMeasured = { reason: 'time-bound', checkedBy: 'CI' };
+          console.log('census suites NOT MEASURED (time bound) — CI runs them');
+        } else if (!censusDeferred && (census.status === 2 || census.signal || census.error || census.status === null)) {
+          throw new Error('census precheck could not measure the author tree; expensive validation was not started');
+        }
       }
       if (censusOk) {
         const workflowInputs = authorWorkflowContractInputs(receipt.changedFiles);
@@ -2074,9 +2144,12 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       if(!sameAuthorDependencyProvenance(dependencyBefore,dependencyAfter))throw new Error('installed dependency donor changed during author validation; receipt refused');
     }
     // An over-capacity run is never green: its tests were skipped, or only the subset that fits ran.
-    receipt.verdict = values['dry-run'] ? 'not-run' : !receipt.steps.every((step) => step.ok) ? 'failed'
+    // A follower's verdict is its leader's, never derived again from the one step it ran.
+    receipt.verdict = values['dry-run'] ? 'not-run' : followed ? followed.verdict : !receipt.steps.every((step) => step.ok) ? 'failed'
       : receipt.deferredWork || ['over-capacity', 'bounded-fallback'].includes(receipt.selection) ? 'over-capacity' : 'passed';
+    if (followed?.error) receipt.error = `the followed run ended ${followed.verdict}: ${followed.error}`;
   } catch (error) {
+    followed = undefined;
     const macCapacity = error instanceof MacAuthorCapacityRefusal;
     const suiteCapacity = error.suiteCapacity;
     const overCapacity = macCapacity || Boolean(suiteCapacity);
@@ -2108,7 +2181,8 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
     for (const line of refusalLines) console.error(line);
   }
   // W1-T11914: the one place a caller reads "may I push?"; derived from the verdict just set, never an input to it.
-  Object.assign(receipt, authorPushEligibility(receipt));
+  Object.assign(receipt, followed ? { pushEligible: followed.pushEligible === true,
+    pushEligibleReason: `the identical run it followed: ${followed.pushEligibleReason}` } : authorPushEligibility(receipt));
   if (receipt.ciOwns) console.log(ciOwnsLine(receipt.ciOwns));
   receipt.durationMs = Date.now() - startedAt;
   receipt.phaseAccounting = accountAuthorPhases(receipt);
@@ -2121,6 +2195,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
     writeFileSync(join(diagnosticsRoot, 'receipt.json'), serialized, { mode: 0o600, flag: 'wx' });
     writeAtomic(summaryPath, serialized, { io: receiptIo });
     progress();
+    // Published only now: the per-run receipt alone can say `passed` for a run whose shared summary could not be written.
+    seat.finish({ verdict: receipt.verdict, receiptPath: join(diagnosticsRoot, 'receipt.json'), error: receipt.error ?? null,
+      pushEligible: receipt.pushEligible, pushEligibleReason: receipt.pushEligibleReason });
   } catch (error) {
     receipt.verdict = 'refused';
     receipt.error = `author receipt could not be written: ${summaryPath}: ${error.message}`;
@@ -2130,6 +2207,8 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       try { progress(); }
       catch (progressError) { console.error(`refused progress receipt unavailable: ${progressError.message}`); }
     }
+    seat.finish({ verdict: receipt.verdict, receiptPath: null, error: receipt.error, pushEligible: receipt.pushEligible,
+      pushEligibleReason: receipt.pushEligibleReason });
     return concludeAuthorRun(receipt, { ...rowContext, refusalClass: refusedAt.refusalClass ?? 'other', announce: false });
   }
   return concludeAuthorRun(receipt, rowContext);
