@@ -889,8 +889,18 @@ function withDeploymentCard(route: Route, deps: ServeDeps): Route {
         return;
       }
       const { staleness, ...status } = JSON.parse(snapshot.body) as { staleness: ConsoleResponseStaleness };
-      const deployment = deploymentCard(deps.fleetControlRoot, readDeploymentReadiness(deps.fleetControlRoot, nowMs), runtimeHealthFor(deps, nowMs));
-      const body = JSON.stringify({ ...status, deployment });
+      // Some route consumers assemble only the status read model. Production Serve always has this
+      // root, but keep those partial consumers from turning an optional projection into a read failure.
+      const body = typeof deps.fleetControlRoot === "string" && deps.fleetControlRoot.length > 0
+        ? JSON.stringify({
+          ...status,
+          deployment: deploymentCard(
+            deps.fleetControlRoot,
+            readDeploymentReadiness(deps.fleetControlRoot, nowMs),
+            runtimeHealthFor(deps, nowMs),
+          ),
+        })
+        : JSON.stringify(status);
       const headers = snapshot.headers;
       const etag = headers.etag ? snapshotEtag(body) : undefined;
       delete headers["content-length"];
