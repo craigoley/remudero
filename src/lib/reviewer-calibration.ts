@@ -40,7 +40,7 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { join } from "node:path";
 import { fixedClock, type Clock } from "./clock.js";
 import { isWorkerProviderId, type Config } from "./config.js";
-import { WORKER_PROVIDER_IDS, type WorkerProviderId } from "./config-schema.js";
+import { otherWorkerProviders, type WorkerProviderId } from "./config-schema.js";
 import { judgeInstanceLiveness, LIVENESS_WINDOW_MS } from "./fleet-liveness.js";
 import type { UsageSnapshot } from "./headroom.js";
 import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
@@ -1009,7 +1009,7 @@ export async function runCalibrationCase(
   const pull = pullOf(c.prUrl);
   if (pull === undefined) return { verdict: null, costUsd: null, reason: `the case's pull request URL ${c.prUrl} names no repository` };
   const sinceIso = w.clock.iso();
-  const excludeProviders = WORKER_PROVIDER_IDS.filter((provider) => provider !== model.provider);
+  const excludeProviders = otherWorkerProviders(model.provider);
   const args = [
     String(pull.number), "--repo", `${pull.owner}/${pull.repo}`, REVIEWER_SHADOW_FLAG, CALIBRATION_HEAD_FLAG, c.headSha,
     REVIEWER_MODEL_PIN_FLAG, modelKey(model), w.ownStartFlag,

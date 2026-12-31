@@ -34,6 +34,11 @@ export function canonicalWorkerProviderId(id: string): string {
   return WORKER_PROVIDER_ID_ALIASES[id] ?? id;
 }
 
+/** Every provider id but `provider` itself, under any spelling: what a caller that pins one provider excludes. */
+export function otherWorkerProviders(provider: string): WorkerProviderId[] {
+  return WORKER_PROVIDER_IDS.filter((id) => canonicalWorkerProviderId(id) !== canonicalWorkerProviderId(provider));
+}
+
 /** One operator approval for a human-gated model id. Lives only in the host's config.json. */
 export interface ModelApproval {
   model: string;

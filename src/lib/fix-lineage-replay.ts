@@ -3,7 +3,8 @@ import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { randomUUID } from "node:crypto";
 import { parseArgs } from "node:util";
-import { WORKER_PROVIDER_IDS, isWorkerProviderId, workerModel, type Config, type WorkerProviderId } from "./config.js";
+import { isWorkerProviderId, workerModel, type Config, type WorkerProviderId } from "./config.js";
+import { otherWorkerProviders } from "./config-schema.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { metCriteriaForFix } from "./fix-self-check.js";
 import { whilePairedCopyLive } from "./inflight-lock.js";
@@ -551,7 +552,7 @@ Promise<{ held: boolean; ran: boolean; stopped?: string; fault?: string; interru
             short = reason !== undefined;
             if (reason) return;
             const argv = [...shadowReviewArgs(`${trial.owner}/${trial.repo}`, reviewer, head.sha),
-              "--execution-mode", "semantic", ...WORKER_PROVIDER_IDS.filter(p => p !== reviewer.provider)
+              "--execution-mode", "semantic", ...otherWorkerProviders(reviewer.provider)
                 .flatMap(provider => ["--exclude-provider", provider])];
             grade = recordGrade(before, await ports.shadow(trial, data, head, argv));
           });
