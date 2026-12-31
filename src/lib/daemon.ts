@@ -7979,12 +7979,15 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   let measuredStandbyReady: Promise<boolean> | undefined;
   let advanceEvidence: { stale_since_ms: number; last_pass_completed_ms: number | null } | undefined;
   let pendingRebuild: PendingFreshnessRebuild | undefined;
+  const buildsLeftRunning = (): boolean => children.size + pendingChildren.size > 0;
   const prepareFreshnessExit = async (
     freshness: Extract<DaemonFreshness, { stale: true }>,
     dispatchLatchAtMs?: number,
     advanceSinceMs?: number,
   ): Promise<FreshnessPass> => {
-    try { pendingRebuild = rebuildState?.pending(); }
+    // A rebuild waits for every running build, and an exit leaves its builds running (W1-T9114). So with a build running no deploy tick can take the
+    // offer, and this exit would wait a whole tick and then boot cold. It hands over as usual instead; the tick starts the rebuild by its own rules.
+    try { pendingRebuild = buildsLeftRunning() ? undefined : rebuildState?.pending(); }
     catch (error) { log("daemon.freshness_rebuild_handoff", { action: "state_error", reason: String(error) }); }
     // Watchdog requests restart this process in place at its current code sha. Only a code advance has a
     // different tree for a standby to run, so never prepare a handover for the same-sha request path.
@@ -8061,7 +8064,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   ): Promise<DaemonSummary> => {
     const preExitPass = await (preparedFreshnessExit ??= prepareFreshnessExit(freshness, dispatchLatchAtMs, advanceSinceMs));
     deps.takeRequestedHeapSnapshot?.();
-    const rebuildWait = await freshnessRebuildHandoff({ state: rebuildState, pending: pendingRebuild, clock: daemonClock,
+    const rebuildWait = await freshnessRebuildHandoff({ state: rebuildState, pending: buildsLeftRunning() ? undefined : pendingRebuild, clock: daemonClock,
       sleep: deps.sleep, pollIntervalMs, interrupted: () => signalStop !== undefined || deps.checkStop?.() !== undefined, log });
     // W1-T14545: the drain is done; a ready standby takes over, and anything else is today's exit.
     const handoff = handoffStart ? await handoffStart : undefined;
