@@ -1863,7 +1863,7 @@ import {
   parseHeadReflog,
   type HeadReflogEntry,
 } from "./lib/review-provider-provenance.js";
-import { decideAutoTriage, failedFireBackoff, feedbackClassOf, feedbackWaitingByClass, orderFeedbackByClass, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult, fetchFeedbackMains, withFollowUpBatch, recordFollowUpBatch, FOLLOW_UP_BATCH_ID } from "./lib/auto-triage.js";
+import { decideAutoTriage, failedFireBackoff, feedbackClassOf, feedbackWaitingByClass, orderFeedbackByClass, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult, fetchFeedbackMains, withFollowUpBatch, recordFollowUpBatch, FOLLOW_UP_BATCH_ID, alarmHadLastTurn, waitingAlarmIds } from "./lib/auto-triage.js";
 import { decideDispatchClaim, gitDispatchClaimReserver, gitDispatchClaimReserverAsync, gitClaimRunnerAsync, dispatchClaimRef, claimDropRefusal, renewDispatchClaim, DISPATCH_CLAIM_RENEW_INTERVAL_MS, type DispatchClaimRenewal, type DispatchClaimReserver, type DispatchClaimReserverAsync } from "./lib/dispatch-claim.js";
 import {
   checkGithubPosture,
@@ -2420,14 +2420,14 @@ function acceptedReviewAttemptId(value: unknown, prNumber?: number): string | un
     (prNumber === undefined || value.startsWith(`review-PR${prNumber}-`)) ? value : undefined;
 }
 
-export function reviewOptionFlags(opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "askedByFixPid">): string[] {
+export function reviewOptionFlags(opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "crossLabExclusion" | "noPassWhenChosen" | "askedByFixPid">): string[] {
   return reviewOptionFlagsFromModule(reviewCommandHost(), opts);
 }
 
 /** W1-T9727 — a fresh-tree review child is handed no start reading, so it takes its own (see {@link reviewCommand}). */
 export const JUDGE_AT_OWN_START_FLAG = "--judge-at-own-start";
 
-export function reviewOptionsFromFlags(rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "askedByFixPid"> {
+export function reviewOptionsFromFlags(rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "crossLabExclusion" | "noPassWhenChosen" | "askedByFixPid"> {
   return reviewOptionsFromFlagsFromModule(reviewCommandHost(), rest);
 }
 
@@ -20426,7 +20426,7 @@ function retroTriggerDecide(now: Date, ctx: RetroTriggerContext, shipped: Shippe
 // W1-T2694: declare a version next to each gated rung and bump it only for an operation change a ratifier should reread.
 // test/ratification-pin.test.ts checks RUNG_CONTRACT_VERSIONS against GATED_RUNGS.
 // Headroom exports a version for enumeration. Keep it outside ratificationPinCheck because refusing its throttle would widen dispatch.
-export const AUTO_TRIAGE_CONTRACT_VERSION = "v3-operator-feedback-class-order";
+export const AUTO_TRIAGE_CONTRACT_VERSION = "v4-alarms-and-reports-take-turns";
 export const MEASUREMENT_CADENCE_CONTRACT_VERSION = "v1";
 export const DIGEST_CADENCE_CONTRACT_VERSION = "v1";
 export const INTAKE_CADENCE_CONTRACT_VERSION = "v1";
@@ -20570,7 +20570,8 @@ export function buildAutoTriageDaemonHooks(deps: {
       // RECORD THE FIRE FIRST, deliberately. If triage throws or the process dies mid-run, the
       // marker has already advanced and the interval bound still holds — the failure costs one
       // skipped period rather than authorising an immediate, unbounded retry at ~$2.00 a time.
-      recordAutoTriageFire(autoTriageMarkerPath(configFor().root), deps.now?.() ?? new Date(), 24 * 60 * 60 * 1000);
+      const alarm = feedbackClassOf(feedbackId) === "incident" ? waitingAlarmIds(deps.feedbackRoot ?? repoRoot).has(feedbackId) : undefined;
+      recordAutoTriageFire(autoTriageMarkerPath(configFor().root), deps.now?.() ?? new Date(), 24 * 60 * 60 * 1000, alarm);
       await runTriage(feedbackId);
     },
   };
@@ -20697,12 +20698,15 @@ export async function autoTriageCheck(
   // (operator feedback ahead of machine-filed follow-ups), oldest first within a class.
   const repairs = repairFirst.filter((id) => repairFirst.indexOf(id) < candidates.indexOf(id));
   const batch = candidates.filter((id) => id === FOLLOW_UP_BATCH_ID);
-  const ordered = [...batch, ...repairs, ...orderFeedbackByClass(repairFirst.filter((id) => !repairs.includes(id) && !batch.includes(id)))];
+  const alarms = waitingAlarmIds(feedbackRoot);
+  const ordered = [...batch, ...repairs, ...orderFeedbackByClass(repairFirst.filter((id) => !repairs.includes(id) && !batch.includes(id)),
+    alarms, alarmHadLastTurn(inputs.marker))];
   const decision = decideAutoTriage({ ...passInputs, candidates: ordered, backedOffCandidates,
     ...(sweep === undefined ? {} : { heldCandidates: sweep }) });
   if (!decision.fire) return decision;
   const id = decision.feedbackId;
   const why = batch.includes(id) ? "a week has passed since the last batch of reviewer follow-ups; " : repairs.includes(id) ? "verified aged dependency repair precedes ordinary FIFO feedback; "
+    : alarms.has(id) ? "core's own alarms and ordinary reports take turns; "
     : ordered.indexOf(id) < candidates.indexOf(id) ? `${feedbackClassOf(id)} feedback precedes later classes; ` : "";
   return { ...decision, reason: `${why}${decision.reason}; waiting by class ${feedbackWaitingByClass(waiting)}` };
 }
