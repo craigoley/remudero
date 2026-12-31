@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { setImmediate as turn } from "node:timers/promises";
 import { instanceBoardSnapshotSeed, OPEN_SNAPSHOT_RESAVE_MS } from "./board-snapshot-cache.js";
 import { appendLedger } from "./ledger.js";
 import { createGithubKeepWarm } from "./github-refresh-pacer.js";
@@ -446,11 +447,7 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
     if (!union.ok || !union.liveFileRead || union.unclassified.length) throw new Error("independent ledger corpus is incomplete");
     if (scan.malformed !== undefined) throw scan.malformed;
     stats.kept += union.rawLines.length;
-    return union.rawLines.map(raw => {
-      const row: unknown = JSON.parse(raw);
-      if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("independent ledger row is not an object");
-      return row as Row;
-    });
+    return parseInTurns(union.rawLines);
   };
   const steps = await readRows(keepFigureSteps(scan), FIGURE_STEP_TOKENS);
   const halted = haltedTasks(steps);
@@ -481,6 +478,23 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
       names => readRows(keepNamed(scan, CREDIT_STEP_TOKENS, names)));
   }
   return { dispatchStreaks, healthyDeploys, openPrCount, queuedTaskCount };
+}
+
+/** Characters parsed between two turns of the loop, a few milliseconds of work. */
+const CHARS_PER_TURN = 1 << 18;
+
+/** The rows of `lines` in order. A week of a plan's rows took seconds to parse in one go, and the daemon did nothing else then. */
+async function parseInTurns(lines: readonly string[]): Promise<Row[]> {
+  const rows: Row[] = [];
+  let read = 0;
+  for (const raw of lines) {
+    const row: unknown = JSON.parse(raw);
+    if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("independent ledger row is not an object");
+    rows.push(row as Row);
+    read += raw.length;
+    if (read >= CHARS_PER_TURN) { read = 0; await turn(); }
+  }
+  return rows;
 }
 
 export async function checkReaderAgreement(options: ReaderAgreementOptions): Promise<ReaderDisagreement[]> {
