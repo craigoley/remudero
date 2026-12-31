@@ -5,6 +5,7 @@ import { escalateAsync, NEEDS_HUMAN_LABEL, type AsyncIssueGateway } from "./esca
 import { parseInflightLockInfo } from "./inflight-lock.js";
 import { execFileLoopBounded } from "./loop-bounded-child.js";
 import { BOOT_RECEIPT_DIR } from "./object-reaper.js";
+import { hostWorktreeGitAsync, hostWorktreeGitEnv, pinWorktreeGit, WorktreePointerRefusedError } from "./worktree-git.js";
 
 interface GitReading {
   code: number;
@@ -62,18 +63,35 @@ const ORIGIN = "refs/remotes/origin/";
 
 async function runGit(dir: string, args: readonly string[], budgetMs: number): Promise<GitReading> {
   try {
-    const out = await execFileLoopBounded("git", ["--no-optional-locks", "-C", dir, ...args], {
+    const pin = pinWorktreeGit(dir);
+    // Read the overrides vetted by the async leaf. The scan needs both streams,
+    // and the additive fetch must bypass the ordinary retry that can change refs.
+    const configBudget = Math.min(budgetMs, 10_000);
+    const config = await hostWorktreeGitAsync(dir, ["config", "--list", "--show-scope", "--null", "--no-includes"], {
+      timeout: configBudget, configReadTimeoutMs: configBudget,
+    });
+    if (pinWorktreeGit(dir).gitDir !== pin.gitDir) throw new Error(`Git directory changed while reading config for ${dir}`);
+    const overrides: [string, string][] = Array.from(config.matchAll(/(?:^|\0)command\0([^\n\0]+)\n([^\0]*)/g),
+      ([, key, value]) => [key, value]);
+    if (!overrides.some(([key, value]) => key === "credential.helper" && value === "")) {
+      throw new Error(`Git did not report the hardened credential configuration for ${dir}`);
+    }
+    const env = hostWorktreeGitEnv(pin, {
+      LC_ALL: "C", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_TERMINAL_PROMPT: "0",
+    }, process.env, overrides);
+    const out = await execFileLoopBounded("git", ["--no-optional-locks", ...args], {
       encoding: "utf8", timeout: budgetMs, escalateAfterMs: 2_000, maxBuffer: 16 * 1024 * 1024,
-      env: { ...process.env, LC_ALL: "C", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_TERMINAL_PROMPT: "0" },
+      env,
     });
     return { code: 0, ...out };
   } catch (error) {
     // A non-zero git exit is data: the caller reads code, stdout and stderr, and code -1 marks a spawn or timeout failure.
     const failure = error as Error & { code?: number; stdout?: string; stderr?: string };
+    const refused = error instanceof WorktreePointerRefusedError && error.observed === "<absent>";
     return {
       code: typeof failure.code === "number" ? failure.code : -1,
       stdout: failure.stdout ?? "",
-      stderr: failure.stderr || failure.message,
+      stderr: failure.stderr || (refused ? `not a git repository with a readable .git entry: ${failure.message}` : failure.message),
     };
   }
 }
