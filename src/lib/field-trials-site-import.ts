@@ -57,6 +57,8 @@ export const SITE_CONSENTED_DATA_FILES: ReadonlySet<string> = new Set([
   "data/model-verified-outcome.json",
   // Approved on its own card, the same day: the registered trials of one model against another (W1-T17712).
   "data/model-trials.json",
+  // Approved on 2026-12-28: the replays of a failed review's first fix.
+  SITE_FIX_LINEAGE_FILE,
 ]);
 /** The branch these staged files publish on: the fleet's only when every one of them is approved. */
 export function siteImportBranchFor(files: readonly string[]): string {
