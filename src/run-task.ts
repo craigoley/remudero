@@ -6073,10 +6073,9 @@ export function rewriteAcceptanceBlockFromPlan(
   return { kind: "rewritten", repairedBody, removedProofs, planProofs: [...planProofs] };
 }
 
-/** W1-T5544 — THE DETERMINISTIC CURE FOR `acceptance-author-gate: REFUSED (trailer-body-proof-divergence)`. The plan is authoritative (review resolves a
- * trailered PR's criteria from the plan at head), so the body's own block is made equal to it, verbatim claim and proof. Only the plan's PROOFED criteria
- * are rendered — a `satisfied_by` row carries no proof text, so rendering one would invent a proof the gate would then compare. `undefined`: no trailer, no
- * proofed plan criterion to render, no block to diverge, or a block already equal. */
+/** Repair trailer/body proof divergence using the task criteria. Drop a partial copy so the
+ * trailer supplies the criteria. Where the body names different proofs, render the plan's proofed
+ * criteria. Return undefined when there is no trailer, no proofed plan criterion, no block, or no divergence. */
 export function trailerBodyDivergenceRepair(
   body: string,
   planCriteria: readonly AcceptanceCriterion[],
@@ -6085,9 +6084,18 @@ export function trailerBodyDivergenceRepair(
   if (taskId === undefined) return undefined;
   const proofed = planCriteria.filter((c) => !c.satisfied_by && (c.proof ?? "").trim() !== "" && (c.claim ?? "").trim() !== "");
   const rewrite = rewriteAcceptanceBlockFromPlan(body, taskId, proofed);
-  return rewrite.kind === "rewritten"
-    ? { defect: "trailer-body-proof-divergence", repairedBody: rewrite.repairedBody }
-    : undefined;
+  if (rewrite.kind !== "rewritten") return undefined;
+  if (rewrite.removedProofs.length === 0) {
+    // A partial copy can delegate to the plan by dropping the redundant block.
+    const region = acceptanceBlockRegion(body)!;
+    const lines = body.split("\n");
+    lines.splice(region.headerLine, region.endLine - region.headerLine);
+    const repairedBody = lines.join("\n");
+    if (acceptanceBlockRegion(repairedBody) === undefined && extractTaskTrailerId(repairedBody) === taskId) {
+      return { defect: "trailer-body-proof-divergence", repairedBody };
+    }
+  }
+  return { defect: "trailer-body-proof-divergence", repairedBody: rewrite.repairedBody };
 }
 
 /** W1-T10336: the gate refusals the body alone decides. Under any other class the body does not show why the gate is red. */
