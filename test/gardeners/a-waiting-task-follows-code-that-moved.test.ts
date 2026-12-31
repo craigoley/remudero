@@ -13,7 +13,7 @@ import { originWithClone, gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 /** What an extraction leaves in the old file, by a host object or by an import alias. */
-const OLD = `import { fixRound as fixRoundFromModule } from "./cli/fix.js";
+const OLD = `import { fixRound as fixRoundFromModule } from "#src/cli/fix.js";
 export async function fixRound(
   opts: Options,
 ): Promise<number> {

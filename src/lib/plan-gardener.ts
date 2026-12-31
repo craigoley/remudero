@@ -695,7 +695,7 @@ export function planStateAgreementGarden(
 }
 
 /** W1-T20473: read at origin/main, as the ops catalog's own reads are; a failed read is named on the scorecard. */
-async function movedCode(inv: PlanInventory, repoRoot: string, claimedIds: NonNullable<PlanGardenOps["claimedIds"]>): Promise<PlanInventory["moved"]> {
+async function codeThatMoved(inv: PlanInventory, repoRoot: string, claimedIds: NonNullable<PlanGardenOps["claimedIds"]>): Promise<PlanInventory["moved"]> {
   try {
     const waiting = inv.open.filter((t) => t.type === "implement");
     const [functions, claimed] = await Promise.all([movedFunctions(waiting, repoRoot, "refs/remotes/origin/main"), claimedIds()]);
@@ -729,7 +729,7 @@ export function planGardenSpec(deps: GardenerDeps, opsSeam?: PlanGardenOps): Gar
       const [opsRead, upstream] = await Promise.all([opsSeam.read(), upstreamPlanInventory(deps.repoRoot)]);
       const reserved = opsSeam.reservedIds ? (await opsSeam.reservedIds()) ?? "unreadable" : undefined;
       const inv = inventoryOf(opsRead, reserved, upstream);
-      if (opsSeam.claimedIds) inv.moved = await movedCode(inv, deps.repoRoot, opsSeam.claimedIds);
+      if (opsSeam.claimedIds) inv.moved = await codeThatMoved(inv, deps.repoRoot, opsSeam.claimedIds);
       return inv;
     } } : {}),
     fingerprint: (inv) => `${inv.all.length}:${inv.open.map((t) => t.id).join(",")}${repointCandidates(inv).map((a) => `:${a.target}+${a.addFiles!.join("+")}`).join("")}`,
