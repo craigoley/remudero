@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { posix, relative, sep } from "node:path";
 import { maskLiterals, stripComments } from "./test-impact-map.js";
 import type { AcceptanceCriterion, MachineFilingAdmissionContext, Plan, Task, TaskStatus } from "./plan.js";
-import { PlanError, RETIREMENT_REASONS, machineFilingAdmissionViolations, mergePlanBlobs, unmetDependencies, withoutOneMovedFromLine } from "./plan.js";
+import { PlanError, RETIREMENT_REASONS, computedTestFolder, machineFilingAdmissionViolations, mergePlanBlobs, unmetDependencies, withoutOneMovedFromLine } from "./plan.js";
 import { isInPlanScope } from "./plan-architect.js";
 import {
   isDemonstrationProof,
@@ -90,6 +90,7 @@ export type LintCheck =
   | "ruling-verify"
   | "rule15-filing"
   | "created-path-undeclared"
+  | "placement-divergence"
   | "duplicate-title"
   | "duplicate-surface"
   | "pinning-tests"
@@ -3713,7 +3714,8 @@ export interface LintOpts {
   planOnlyFiling?: boolean;
   creditedBuild?: boolean;
   /** W1-T2835 — did the path exist at base? Absent silences
-   *  {@link proofBaseDiscriminationViolations} and {@link proofUnitTestBaseWrapperViolations}. */
+   *  {@link proofBaseDiscriminationViolations}, {@link proofUnitTestBaseWrapperViolations}
+   *  and {@link testPlacementViolations}. */
   pathExistsAtBase?: (repoRelPath: string) => boolean;
   /** W1-T3748 — changed files for {@link creditedFileCoverageViolations}; absent is silent. */
   creditedDiffFiles?: readonly string[];
@@ -3972,6 +3974,28 @@ function statusDoneWithoutRetirementViolations(task: Task, opts: LintOpts): Lint
   }];
 }
 
+/** W1-T20222: only an unlanded queued or blocked task's tests known to be new are placement-judged. */
+function testPlacementViolations(task: Task, opts: LintOpts): LintViolation[] {
+  if (!opts.pathExistsAtBase || (task.status !== "queued" && task.status !== "blocked")) return [];
+  if (opts.mergedTaskIds?.has(task.id) === true) return [];
+  if (opts.postMergeAmendment?.statusResolvable === true && opts.postMergeAmendment.merged) return [];
+  const files = task.files ?? [];
+  const out: LintViolation[] = [];
+  for (const path of files) {
+    if (!/^test\/[\w./-]+\.test\.ts$/.test(path) || opts.pathExistsAtBase(path)) continue;
+    const slug = posix.basename(path, ".test.ts");
+    const folder = computedTestFolder(slug, files, slug);
+    if (posix.dirname(path) === `test/${folder}`) continue;
+    out.push({
+      check: "placement-divergence",
+      severity: "block",
+      message: `task ${task.id}: new test ${JSON.stringify(path)} is outside its computed folder; ` +
+        `use ${JSON.stringify(`test/${folder}/${slug}.test.ts`)} (\`rmd test-place\` prints placement for an existing test)`,
+    });
+  }
+  return out;
+}
+
 export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   const violations: LintViolation[] = [];
   const sizing = sizingViolation(task, opts);
@@ -4040,6 +4064,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   const rule15 = rule15FilingViolation(task);
   if (rule15) violations.push(rule15);
   violations.push(...createdPathUndeclaredViolations(task, opts));
+  violations.push(...testPlacementViolations(task, opts));
   const declaredScope = declaredScopeViolation(task);
   if (declaredScope) violations.push(declaredScope);
   violations.push(...dispatchPriorityViolations(task));
