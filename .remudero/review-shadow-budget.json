@@ -1,0 +1,11 @@
+{
+  "version": "review-shadow-budget-v1",
+  "mode": "observe",
+  "maxPer24h": 120,
+  "shares": {
+    "high": { "*": 0.4 },
+    "medium": { "*": 0.5 },
+    "low": { "*": 0.5 },
+    "unknown": { "*": 0.25 }
+  }
+}

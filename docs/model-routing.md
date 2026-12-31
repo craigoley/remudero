@@ -688,6 +688,26 @@ refusal is not marked trialed and is tried again on a later pass. The figures ar
 `state/judge-shadow-pool.json`, and the proposal adds a table of them beside the inbox-draft table,
 naming each model that stays out and why.
 
+## Optional shadow reviews on Codex share one budget
+
+W1-T20384. After a live review by Claude, the same head can be reviewed once more on Codex. That shadow
+review publishes nothing; it is evidence about the reviewers (`src/lib/review-shadow-pairs.ts`).
+`.remudero/review-shadow-budget.json` bounds how many of them run:
+
+- `mode` is `off`, `observe` or `enforce`. Under `observe` every shadow runs as before, and its
+  `review.shadow_pair` row says in `review_budget` what the budget would have decided.
+- `shares` gives the share of heads to sample, by task risk and then by live reviewer model; `*` covers
+  every other model. The draw is a hash of the pull request and the commit, so it does not depend on the
+  verdict or the hour.
+- `maxPer24h` is the most heads admitted in any 24 hours by all instances together. It is a backstop for
+  a busy day. A limit that is reached every day leaves out the heads that come late, so lower a share
+  instead. The count is one SQLite file beside `workerProviders.fleetCashAllowancePath`. An instance
+  without that path has no fleet count, and under `enforce` it starts no shadow on Codex.
+
+A waiting live review, a restart that waits, and the capacity readings still decide first. A place is taken
+last and is not given back. Shadows on Claude, the reviews of a model trial and the known-answer cases are
+not counted. To undo the budget, set `mode` to `observe` or `off`, or revert the change.
+
 ## Rollback
 
 The policy switch is the candidate membership and order of `capabilities.codex.balanced` in

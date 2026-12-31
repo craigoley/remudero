@@ -595,7 +595,11 @@ const SEED_ROWS: readonly SeedRow[] = [
       "headroom, and every criterion the two reviews read differently (null when the shadow gave no verdict, with " +
       "its reason). skipped: no shadow ran because the shadow provider's measured headroom did not admit one, its " +
       "capacity could not be read, no live review names a model to pin, or no pairing covers the live provider; " +
-      "the row names that short resource. unread: the pairing could not read the whole ledger union. " +
+      "the row names that short resource. On a shadow that would run on codex, review_budget names the fleet budget's " +
+      "mode, the head's stratum (task risk and live reviewer model), its share and draw, and the decision with the " +
+      "places used in the last 24 hours. Under mode enforce a head it does not admit is skipped, and short_resource says " +
+      "budget-sample, budget-spent, budget-duplicate or budget-unread; under mode observe the shadow runs all the same. " +
+      "unread: the pairing could not read the whole ledger union. " +
       "On a paired or skipped row, pr_url and head_sha are the join key, and " +
       "its envelope run_id names the sweep run that wrote the row, not a run branch.",
     writer: ["pairLiveReview", "buildSweepEffects"],
