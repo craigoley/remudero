@@ -313,6 +313,26 @@ async function get(api: OpsCatalogApi, path: string): Promise<unknown> {
   }
 }
 
+/**
+ * GETs sent before the read that wants them, by path. Each still reaches GitHub, is handed out once, and passes the
+ * checks of the read that takes it; one that nothing takes is dropped with its failure.
+ */
+class ReadsAhead {
+  private readonly sent = new Map<string, Promise<unknown>>();
+  constructor(private readonly api: OpsCatalogApi) {}
+  send(path: string): void {
+    const answer = this.api(path);
+    answer.catch(() => undefined); // The read that takes it meets the failure; with no taker it says nothing.
+    this.sent.set(path, answer);
+  }
+  /** The api with those answers in place, unclassified: the taker's own {@link get} names a failure. */
+  readonly take: OpsCatalogApi = (path) => {
+    const answer = this.sent.get(path);
+    this.sent.delete(path);
+    return answer ?? this.api(path);
+  };
+}
+
 interface TreeEntry { path: string; type: string; mode: string; sha: string }
 interface KeptBlob { text: string; bytes: number }
 
@@ -338,6 +358,7 @@ interface Pass {
   hits: number;
   reusedPreviousPass: boolean;
   bound: boolean;
+  ahead: ReadsAhead;
   /** W1-T14368: the readings this read's derived bounds judge on. */
   limits: ReadLimits;
 }
@@ -353,7 +374,7 @@ function treeEntries(answer: unknown, treeSha: string): TreeEntry[] {
   });
 }
 
-async function readTree(api: OpsCatalogApi, repo: string, treeSha: string, pass: Pass): Promise<TreeEntry[]> {
+async function readTree(repo: string, treeSha: string, pass: Pass): Promise<TreeEntry[]> {
   const counts = pass.counts;
   let entries = pass.kept.trees.get(treeSha);
   if (entries) {
@@ -362,7 +383,7 @@ async function readTree(api: OpsCatalogApi, repo: string, treeSha: string, pass:
     counts.treeEntries += entries.length;
   } else {
     pass.fetched++;
-    entries = treeEntries(await get(api, `${repo}/git/trees/${treeSha}`), treeSha);
+    entries = treeEntries(await get(pass.ahead.take, `${repo}/git/trees/${treeSha}`), treeSha);
     counts.treeEntries += entries.length;
   }
   pass.used.trees.set(treeSha, entries);
@@ -623,9 +644,11 @@ function verifiedBlob(blobSha: string, bytes: Uint8Array): KeptBlob {
   return { text, bytes: bytes.length };
 }
 
+const refPath = (repo: string, branch: string): string => `${repo}/git/ref/heads/${encodeURIComponent(branch)}`;
+
 /** The commit a branch names now: one ref GET. `repo` is `repos/<owner>/<name>`. Throws a refusal on any failure. */
 export async function readBranchSha(api: OpsCatalogApi, repo: string, branch: string): Promise<string> {
-  const ref = rec(rec(await get(api, `${repo}/git/ref/heads/${encodeURIComponent(branch)}`)).object);
+  const ref = rec(rec(await get(api, refPath(repo, branch))).object);
   if (ref.type !== "commit") throw new Refusal("malformed");
   return sha(ref.sha);
 }
@@ -638,6 +661,7 @@ function digestOf(binding: OpsCatalogBinding): string {
 }
 
 interface PassRead {
+  trees: KeptTrees;
   monolith: TreeEntry;
   shardDir?: TreeEntry;
   shardEntries: TreeEntry[];
@@ -651,24 +675,24 @@ async function readPass(
   const counts = pass.counts;
   atStage("commit");
   pass.fetched++;
-  const commitBody = rec(await get(api, `${repo}/git/commits/${commit}`));
+  const commitBody = rec(await get(pass.ahead.take, `${repo}/git/commits/${commit}`));
   if (sha(commitBody.sha) !== commit) throw new Refusal("malformed");
   const rootSha = sha(rec(commitBody.tree).sha);
   pass.bound = true;
   atStage("root_tree");
-  const root = await readTree(api, repo, rootSha, pass);
+  const root = await readTree(repo, rootSha, pass);
   atStage("plan_tree");
   const planDir = one(root, "plan");
   if (!planDir) throw new Refusal("source_absent");
   if (planDir.type !== "tree" || planDir.mode !== "040000") throw new Refusal("malformed");
-  const planEntries = await readTree(api, repo, planDir.sha, pass);
+  const planEntries = await readTree(repo, planDir.sha, pass);
   const monolith = one(planEntries, "tasks.yaml");
   if (!monolith) throw new Refusal("source_absent");
   if (!regular(monolith)) throw new Refusal("malformed");
   atStage("shard_tree");
   const shardDir = one(planEntries, "tasks.d");
   if (shardDir && (shardDir.type !== "tree" || shardDir.mode !== "040000")) throw new Refusal("malformed");
-  const shardEntries = shardDir ? (await readTree(api, repo, shardDir.sha, pass))
+  const shardEntries = shardDir ? (await readTree(repo, shardDir.sha, pass))
     .filter((e) => e.path.endsWith(".yaml") || e.path.endsWith(".yml"))
     .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)) : [];
   if (!shardEntries.every(regular)) throw new Refusal("malformed");
@@ -686,7 +710,7 @@ async function readPass(
     await giveTurn();
     blobs.push({ label: `tasks.d/${e.path}`, text: await readBlob(api, repo, e.sha, pass) });
   }
-  return { monolith, shardDir, shardEntries, blobs };
+  return { trees: { root: rootSha, plan: planDir.sha }, monolith, shardDir, shardEntries, blobs };
 }
 
 /** One task's ops record as ops main held it at a time. `undecided` proves nothing: the whole catalog must answer. */
@@ -746,6 +770,12 @@ async function read(
   atStage("repository_identity");
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(target.repository)) throw new Refusal("unreadable");
   const repo = `repos/${target.repository}`;
+  // The newest accepted read says what this one will most likely ask for, so those GETs go out side by side. MEASURED
+  // 2026-12-31: one after another, about 2 s each, they were 14 s of a repair's start. The ref read below decides
+  // whether the commit is still that one, and the closing ref read still comes after everything else.
+  const last = stateDir === undefined || blobsOnly ? undefined : lastRead(stateDir, target.repository, io);
+  const ahead = new ReadsAhead(api);
+  if (last) ahead.send(refPath(repo, last.branch));
   const meta = rec(await get(api, repo));
   const repositoryId = meta.id;
   if (typeof repositoryId !== "number" || !Number.isSafeInteger(repositoryId) || repositoryId < 1
@@ -753,17 +783,23 @@ async function read(
     || typeof meta.default_branch !== "string" || !meta.default_branch) throw new Refusal("malformed");
   const branch = meta.default_branch;
   atStage("branch_ref");
-  let commit = await readBranchSha(api, repo, branch);
+  let commit = await readBranchSha(ahead.take, repo, branch);
   const blobFiles: BlobFiles | undefined = stateDir === undefined ? undefined : { dir: opsCatalogBlobCacheDir(stateDir, repositoryId), blobsOnly };
   let kept = emptyCache();
   if (treeCache?.current?.repositoryId === repositoryId) kept.trees = treeCache.current.trees;
+  if (last?.binding.repositoryId === repositoryId && last.binding.commit === commit) {
+    ahead.send(`${repo}/git/commits/${commit}`);
+    for (const tree of [last.trees.root, last.trees.plan, last.binding.shardTreeSha]) {
+      if (tree !== "" && !kept.trees.has(tree)) ahead.send(`${repo}/git/trees/${tree}`);
+    }
+  }
   const limits = readLimits(io);
   // Each pass reads one commit whole. A pass whose closing ref read still names its commit is the answer; a moved ref
   // starts the next pass at the commit it names. If a later pass moves again and shares no object with its
   // predecessor, the read refuses ref_moved.
   for (;;) {
     const pass: Pass = {
-      repositoryId, blobFiles, kept, used: emptyCache(), counts, fetched: 0, hits: 0, reusedPreviousPass: false, bound: false, limits,
+      repositoryId, blobFiles, kept, used: emptyCache(), counts, fetched: 0, hits: 0, reusedPreviousPass: false, bound: false, ahead, limits,
     };
     counts.passes++;
     counts.treeEntries = 0;
@@ -800,7 +836,7 @@ async function read(
 
 function adopt(
   api: OpsCatalogApi, store: PlanRevisionStore, pass: Pass, branch: string, commit: string,
-  { monolith, shardDir, shardEntries, blobs }: PassRead, atStage: (stage: OpsCatalogRefusalStage) => void,
+  { trees, monolith, shardDir, shardEntries, blobs }: PassRead, atStage: (stage: OpsCatalogRefusalStage) => void,
 ): OpsCatalogSnapshot {
   const { counts, repositoryId } = pass;
   const shardTreeSha = shardDir ? shardDir.sha : "";
@@ -808,6 +844,7 @@ function adopt(
     repositoryId, ref: `refs/heads/${branch}`, commit, tasksYamlBlob: monolith.sha, shardTreeSha,
     shardBlobs: Object.freeze(Object.fromEntries(shardEntries.map((e) => [e.path, e.sha]))) as Record<string, string>,
   });
+  treesOfBinding.set(binding, trees);
   const identityDigest = digestOf(binding);
   atStage("strict_parse");
   let plan: Plan;
@@ -1070,13 +1107,24 @@ export function opsCatalogLastGoodFile(stateDir: string, repository: string): st
   return join(stateDir, "cache", "ops-catalog-last-good", `${encodeURIComponent(repository.toLowerCase())}.json`);
 }
 
+/** The two trees between a commit and its shard tree. No part of a snapshot's identity: only a later read's first guess. */
+interface KeptTrees { root: string; plan: string }
+const treesOfBinding = new WeakMap<OpsCatalogBinding, KeptTrees>();
+
+/** What the newest accepted read read, when its record names every tree. A wrong guess only costs GETs nothing takes. */
+function lastRead(stateDir: string, repository: string, io: OpsCatalogBoundsIo): { branch: string; binding: OpsCatalogBinding; trees: KeptTrees } | undefined {
+  const { record } = readLastGoodRecord(opsCatalogLastGoodFile(stateDir, repository), opsCatalogHeapByteBound((io.heap ?? getHeapStatistics)()));
+  if (!record?.trees || record.repository !== repository.toLowerCase()) return undefined;
+  return { branch: record.binding.ref.slice("refs/heads/".length), binding: record.binding, trees: record.trees };
+}
+
 /** The accepted binding and when it was accepted, written whole under a private temporary name and renamed. */
 function writeLastGoodBinding(stateDir: string, repository: string, binding: OpsCatalogBinding, acceptedAt: number): void {
   const path = opsCatalogLastGoodFile(stateDir, repository);
   const temp = `${path}.${process.pid}.${randomUUID()}.tmp`;
   try {
     fs.mkdirSync(join(stateDir, "cache", "ops-catalog-last-good"), { recursive: true, mode: 0o700 });
-    fs.writeFileSync(temp, `${JSON.stringify({ version: 1, repository: repository.toLowerCase(), acceptedAt, binding })}\n`, { mode: 0o600, flag: "wx" });
+    fs.writeFileSync(temp, `${JSON.stringify({ version: 1, repository: repository.toLowerCase(), acceptedAt, binding, trees: treesOfBinding.get(binding) })}\n`, { mode: 0o600, flag: "wx" });
     fs.renameSync(temp, path);
   } catch (error) {
     void error; // A binding that cannot be kept changes only a later refused read, which then has no snapshot, as before.
@@ -1092,7 +1140,7 @@ export type OpsCatalogLastGood =
   | { outcome: "none"; reason: OpsCatalogLastGoodMiss };
 
 /** The kept record, read through one descriptor that does not follow a link (the loadGrowth discipline). */
-function readLastGoodRecord(path: string, maxBytes: number): { record?: { repository: string; acceptedAt: number; binding: OpsCatalogBinding; bytes: number }; miss?: OpsCatalogLastGoodMiss } {
+function readLastGoodRecord(path: string, maxBytes: number): { record?: { repository: string; acceptedAt: number; binding: OpsCatalogBinding; trees?: KeptTrees; bytes: number }; miss?: OpsCatalogLastGoodMiss } {
   let fd: number;
   try { fd = fs.openSync(path, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK); }
   catch (error) {
@@ -1115,7 +1163,9 @@ function readLastGoodRecord(path: string, maxBytes: number): { record?: { reposi
     const shardBlobs = Object.fromEntries(names.sort().map((n) => [n, sha(blobs[n])]));
     const binding: OpsCatalogBinding = { repositoryId: b.repositoryId, ref: b.ref, commit: sha(b.commit), tasksYamlBlob: sha(b.tasksYamlBlob),
       shardTreeSha: b.shardTreeSha, shardBlobs };
-    return { record: { repository: raw.repository, acceptedAt: raw.acceptedAt, binding, bytes: bytes.length } };
+    // A record written before the trees were kept has none, and is as good a snapshot without them.
+    const trees = raw.trees === undefined ? undefined : { root: sha(rec(raw.trees).root), plan: sha(rec(raw.trees).plan) };
+    return { record: { repository: raw.repository, acceptedAt: raw.acceptedAt, binding, ...(trees ? { trees } : {}), bytes: bytes.length } };
   } catch (error) {
     void error; // An unreadable descriptor, JSON or field damage: the record names no snapshot, so the read stays refused.
     return { miss: "record_malformed" };
