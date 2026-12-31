@@ -361,6 +361,8 @@ export function startCredentialHelperSocket(opts: {
   // MEASURED against Node 22.22.3 rather than assumed.
   const server = createNetServer({ allowHalfOpen: true }, (socket: Socket) => {
     let buf = "";
+    // A git that ends before the mint answers leaves nobody to reply to. Unheard, the failed write would end this thread.
+    socket.on("error", () => socket.destroy());
     socket.on("data", (chunk) => {
       buf += chunk.toString("utf8");
     });

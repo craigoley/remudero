@@ -9861,6 +9861,9 @@ export async function startWorkerEgressProxy(
   const sockets = new Set<Socket>();
   const track = (socket: Socket) => {
     sockets.add(socket);
+    // INVARIANT owned-error: every socket of this proxy has a listener for its whole life. Node takes its own off a client
+    // before the "connect" and "upgrade" events, so a refused client that dropped its connection ended the daemon.
+    socket.on("error", () => socket.destroy());
     socket.once("close", () => sockets.delete(socket));
     socket.setTimeout(EGRESS_IDLE_MS, () => socket.destroy());
     return socket;
@@ -9926,7 +9929,6 @@ export async function startWorkerEgressProxy(
   });
   const socks = createTcpServer((client) => {
     track(client);
-    client.on("error", () => client.destroy());
     let buffer = Buffer.alloc(0);
     let greeted = false;
     const receive = (data: Buffer) => {
