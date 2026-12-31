@@ -1867,7 +1867,7 @@ export function defaultReviewFollowUpFiler(ledgerPath: string): ReviewFollowUpFi
 
 /** W1-T15995: share the sweep's routing rule. Private feedback needs a named destination that accepts feedback and has a checkout. Entries already
  * in the public tree continue landing there. */
-export async function opsFollowUpsWithheldReason(stateDir: string, publicRoot: string, entryIds: readonly string[]): Promise<string | undefined> {
+export async function opsFollowUpsWithheldReason(stateDir: string, publicRoot: string, entryIds: readonly string[]): Promise<string | { repository: string }> {
   const destination = planDestinationRepository(stateDir);
   if (destination.outcome === "off") return "the plan destination is off, so queued feedback lands in the public repository";
   if (destination.outcome === "unreadable" || !planDestinationCheckoutPresent(destination.checkoutDir)) {
@@ -1881,7 +1881,7 @@ export async function opsFollowUpsWithheldReason(stateDir: string, publicRoot: s
       return "an entry for this pull request is already held by the public repository, so an update would land there";
     }
   }
-  return undefined;
+  return { repository: `${destination.owner}/${destination.repo}` };
 }
 
 /** W1-T15491: file after publication, only with follow-ups and a PR number. Record filing failure without throwing. */
@@ -1889,27 +1889,29 @@ export async function fileFollowUpsAfterPost(filer: ReviewFollowUpFiler | null, 
   prNumber: number | undefined;
   /** W1-T15995: an ops-catalog task's follow-ups file only where `opsWithheld` finds a private destination. */
   catalog?: "public" | "ops";
-  opsWithheld?: (entryIds: readonly string[]) => Promise<string | undefined>;
+  opsWithheld?: (entryIds: readonly string[]) => ReturnType<typeof opsFollowUpsWithheldReason>;
 }, log: (step: string, extra?: Record<string, unknown>) => void): Promise<void> {
   const { prNumber, catalog, opsWithheld, ...filing } = input;
   if (filer === null || input.followUps.length === 0 || prNumber === undefined) return;
+  let privateRepository: string | undefined;
   if (catalog === "ops") {
     const ids = [...new Set(input.followUps.map((f) => reviewFollowUpEntryId(input.owner, input.repo, prNumber, f.criterion)))];
-    let withheld: string | undefined;
+    let checked: string | { repository: string };
     try {
-      withheld = opsWithheld === undefined ? "no private plan destination check was given" : await opsWithheld(ids);
+      checked = opsWithheld === undefined ? "no private plan destination check was given" : await opsWithheld(ids);
     } catch (error) {
       // A check that cannot answer withholds: the follow-ups stay private, and the reason carries the error.
-      withheld = `the plan destination check failed (${String((error as Error)?.message ?? error)})`;
+      checked = `the plan destination check failed (${String((error as Error)?.message ?? error)})`;
     }
-    if (withheld !== undefined) {
+    if (typeof checked === "string") {
       log(REVIEW_FOLLOW_UP_FILING_FAILED_STEP, { pr_number: prNumber, head_sha: input.headSha, follow_ups: input.followUps.length,
-        withheld: true, reason: `withheld: ${withheld}; an ops-catalog task's follow-ups stay in their private review.follow_up_finding rows` });
+        withheld: true, reason: `withheld: ${checked}; an ops-catalog task's follow-ups stay in their private review.follow_up_finding rows` });
       return;
     }
+    privateRepository = checked.repository;
   }
   try {
-    const result = await filer({ ...filing, prNumber });
+    const result = await filer({ ...filing, prNumber, ...(privateRepository === undefined ? {} : { privateRepository }) });
     log(REVIEW_FOLLOW_UP_FILED_STEP, { pr_number: prNumber, head_sha: input.headSha, ...result });
   } catch (error) {
     log(REVIEW_FOLLOW_UP_FILING_FAILED_STEP, { pr_number: prNumber, head_sha: input.headSha, follow_ups: input.followUps.length,

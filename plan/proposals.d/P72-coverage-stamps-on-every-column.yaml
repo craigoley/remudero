@@ -9,6 +9,8 @@
 # R164: the calibration, class, verdict and MAST tables describe the 40 oldest runs of the window (23:42Z to about 03:30Z), beside ship lists
 # that reach 16:15Z. `buildGather` returns `runsDeferred`, but the renderer prints only `Runs in scope: 40`, so no reader can see the
 # cap. The turn column is bimodal too: eight of the 77 new ships hold 431 of 512 turns and the other 69 print two or fewer.
+# R166: the run tables again describe 40 runs (08:01Z to about 12:03Z) beside ship lists that reach 04:13Z the next day, and `runsDeferred` is still
+# not printed. The turn column stays bimodal: six of the 52 new ships hold 418 of 473 turns, and the other 46 print one or two.
 id: P72
 title: 'Coverage stamps must follow every derived column''s input population'
 status: open

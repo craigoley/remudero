@@ -7628,10 +7628,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       strikes = attempt;
       logFixDone(undefined, "commit_refused");
     };
-    // W1-T18453, W1-T19175: before a preflight refusal, the writer that made the commit gets its diagnostics once, in session.
+    // W1-T18453, W1-T19175: before a preflight refusal, the writer gets its diagnostics once, with a fresh handoff if needed.
     // `undefined` leaves the refusal standing; "refused" means the repair commit was itself refused and recorded.
     const healRedPreflight = async (head: string, refusal: FixPreflightRefusal): Promise<{ head: string } | "refused" | undefined> => {
-      if (!fixResult.sessionId || fixResult.isError) return undefined;
+      if (fixResult.isError) return undefined;
       try {
         const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-${refusal.reason}`,
           systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath), { prUrl: opts.prUrl, roundId });

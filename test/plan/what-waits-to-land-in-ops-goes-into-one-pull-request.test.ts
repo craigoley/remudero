@@ -42,6 +42,18 @@ function host(t: TestContext) {
   writeFileSync(planDestinationPath(stateDir), JSON.stringify({ repository: `${OPS.owner}/${OPS.repo}`, kinds: ["feedback"] }));
   const pub = originWithClone(join(root, "repos", "remudero"), { scope: t });
   const ops = originWithClone(join(root, "repos", OPS.repo), { scope: t });
+  const ssh = join(home, "fixture-ssh");
+  writeFileSync(ssh, `#!/bin/sh
+for arg do verb="$arg"; done
+case "$verb" in
+  "git-upload-pack '${OPS.owner}/${OPS.repo}.git'") exec git-upload-pack "${ops.origin.dir}" ;;
+  "git-receive-pack '${OPS.owner}/${OPS.repo}.git'") exec git-receive-pack "${ops.origin.dir}" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  git(ops.clone.dir, "remote", "set-url", "origin", `git@github.com:${OPS.owner}/${OPS.repo}.git`);
+  git(ops.clone.dir, "config", "core.sshCommand", ssh);
+  git(ops.clone.dir, "config", "remote.origin.pushurl", `git@github.com:${OPS.owner}/${OPS.repo}.git`);
   const oldHome = process.env.HOME;
   process.env.HOME = home;
   t.after(() => {
@@ -50,6 +62,7 @@ function host(t: TestContext) {
   });
   const created: string[][] = [];
   const gh = (args: string[]): string => {
+    if (args[0] === "api" && args[1] === `repos/${OPS.owner}/${OPS.repo}`) return "true";
     if (args[0] === "pr" && args[1] === "list") return "[]";
     if (args[0] === "pr" && args[1] === "create") {
       created.push(args);
@@ -73,7 +86,8 @@ function host(t: TestContext) {
       return rows.filter((row) => row.plan_destination === "destination").at(-1);
     },
     queue: (id: string, status = "new", ts = start) => {
-      const text = `id: ${id}\nts: ${fixedClock(ts).iso()}\nraw: text of ${id}\nattachments: []\norigin: cli\nstatus: ${status}\n`;
+      const binding = id.startsWith("review-follow-up-") ? `review_follow_up_repository: ${OPS.owner}/${OPS.repo}\n` : "";
+      const text = `id: ${id}\nts: ${fixedClock(ts).iso()}\nraw: text of ${id}\nattachments: []\norigin: cli\nstatus: ${status}\n${binding}`;
       assert.deepEqual(landFeedbackStatusContent(ops.clone.dir, rel(id), text, { stateRoot: root }).queued, [rel(id)]);
     },
     findings: (minutes = 0, content = "# findings\n") => withLiveWritesAllowed(() => landReviewFindingsAsync(stateDir, { prNumber: 7, headSha: HEAD, content },
@@ -144,7 +158,7 @@ test("a note that is written again keeps its age, and one that can't be read nev
 
   const broken = host(t);
   broken.queue("review-follow-up-o-r-pr2-c0");
-  const abs = join(broken.root, "state", "feedback-landing-pending", rel("review-follow-up-o-r-pr0-c0"));
+  const abs = join(broken.root, "state", "feedback-landing-pending", rel("incident-fedcba9876543210"));
   mkdirSync(dirname(abs), { recursive: true });
   writeFileSync(abs, "status: [\n");
   assert.equal((await broken.pass())?.waiting_for_company, undefined);

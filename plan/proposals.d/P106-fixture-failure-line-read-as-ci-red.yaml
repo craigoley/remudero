@@ -16,6 +16,8 @@
 # Distinct from P79 (a check goes red on clock or load): here the named suite never ran as a check at all.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
 # identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R166: W1-T13206's fix round (#25726) asks why test/reads-text.test.ts reads `renamedMarker` where it expects `keptMarker`. Both words are the
+# fixture's, so a fourth task was sent after it.
 id: P106
 title: 'A passing suite prints its fixture''s failure line, and the CI log readers hand it to a fix round'
 status: open
