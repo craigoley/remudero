@@ -4,10 +4,18 @@ import { existsSync, mkdirSync, readFileSync, realpathSync, rmSync, symlinkSync,
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parse } from "yaml";
-import { isOperatorOnlyMacroTable } from "#scripts/prompt-surface-gate.mjs";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { WORKER_HOME_SYMLINKS } from "#src/lib/worker-home.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+// @ts-expect-error The JavaScript gate is outside the TypeScript project.
+const { isOperatorOnlyMacroTable } = (await import("#scripts/prompt-surface-gate.mjs")) as {
+  isOperatorOnlyMacroTable: (
+    text: string,
+    render?: (row: { name: string }) => string,
+    renderCodex?: (row: { name: string }) => Record<string, string | undefined>,
+  ) => boolean;
+};
 
 const table = readFileSync(join(REPO_ROOT, "settings", "macros.yaml"), "utf8");
 const macros = parse(table).macros as { name: string; expansion: string }[];
