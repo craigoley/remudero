@@ -4,6 +4,7 @@
   depends_on: [W1-T2841, W1-T2857, W1-T2858]
   type: implement
   verify: auto
+  dispatch_hold: true # waits for an operator decision: since #6647 the watchdog recycles onto a new image by itself
   principles: {tdd: strict}
   risk: high
   band_meaning: span
