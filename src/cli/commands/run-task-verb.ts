@@ -141,7 +141,7 @@ import { classifyGhFailure, projectPlan, readLedgerLines, type GitHub, type GhFa
 import { DEFAULT_SWEEP_POLICY } from "../../lib/sweep.js";
 import { buildFixProgressInput, terminalStateReason, type ActionableGateFailure, type CiFailure, type FixDispatchSnapshot, type FixSuperseded, type LiveStateResult, type MergeConflictEvidence, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type RedBaseRefreshFacts, type SweepDeps, type RegistrationChange, trackRepairLadder, type FixRoundBranchClaim } from "../../lib/sweep.js";
 import { classifyNoPrShape } from "../../lib/fix-rung-classify.js";
-import { readClaudeProviderCapacity, DEFAULT_PRUNE_GRACE_MS, JUDGE_SHADOW_TRIAL_ID, appendQuestion, ghJson, parseDecisionRequest, parseLearningsUsed, parseSkillsUsed, parseWorkerPapercuts, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, spawnWorker, cacheTokenLedgerFields, capStderrExcerpt, STDERR_EXCERPT_CAP, noPrReportExcerpt, withoutPapercutDeclarations, listRegisteredWorktrees, readRunLock, workerLedgerFields, workerTranscript, resolveCommitAssignment, linkWorktreeNodeModules, reprovisionWorktreeDependencies, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreesDir, writeRunLock, runLockRecord, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type WorkerRulePullMeta, type SpawnWorkerArgs, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, deliverOperatorAnswerToRunningWorker, workerContinuation, renderTaskInputAnswer, taskInputAnswerWithLedger } from "../../lib/worker.js";
+import { readClaudeProviderCapacity, DEFAULT_PRUNE_GRACE_MS, JUDGE_SHADOW_TRIAL_ID, appendQuestion, ghJson, parseDecisionRequest, parseLearningsUsed, parseSkillsUsed, parseWorkerPapercuts, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, spawnWorker, cacheTokenLedgerFields, capStderrExcerpt, STDERR_EXCERPT_CAP, noPrReportExcerpt, withoutPapercutDeclarations, listRegisteredWorktrees, readRunLock, workerLedgerFields, workerTranscript, resolveCommitAssignment, linkWorktreeNodeModules, reprovisionWorktreeDependencies, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreesDir, writeRunLock, runLockRecord, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, WORKTREE_CATCH_UP_ATTEMPTS, type RunLockInfo, type WorkerRulePullMeta, type SpawnWorkerArgs, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, deliverOperatorAnswerToRunningWorker, workerContinuation, renderTaskInputAnswer, taskInputAnswerWithLedger } from "../../lib/worker.js";
 import { QuietRoundEndedError, createQuietBoundHistory, guardSpawnWithQuietWatchdog, productionQuietWorkerJudge, quietHistoryOptions, runQuietWorkerWatchdog, type QuietBoundHistory, type QuietWorkerJudge } from "../../lib/quiet-worker-watchdog.js";
 import { isCodexWorkerOutputLimitError } from "../../lib/worker-provider.js";
 import { type AddedTestAliasRewrite, type TestAliasRewriter } from "../../lib/added-test-alias-rewrite.js";
@@ -3112,8 +3112,49 @@ function refreshManagedCheckout(
     throw new ManagedCheckoutRefreshRefusedError(`could not acquire ${lockPath} (${String((error as Error)?.message ?? error)})`);
   }
   // Async, so a fetch over a slow origin never holds the daemon loop (2026-10-08 profile: 20.1 s and 29.5 s blocks).
-  const git = async (...args: string[]) => (await execFilePromise("git", ["-C", repoDir, ...args], { encoding: "utf8" })).stdout.trim();
-  return refreshHeldManagedCheckout(repoDir, () => lock.release(), log, runInstall, git, hasDependencies, storeScanPath(lockPath), integrity);
+  const run = async (args: string[], timeout?: number) => (await execFilePromise("git", ["-C", repoDir, ...args], { encoding: "utf8", timeout })).stdout.trim();
+  return refreshHeldManagedCheckout(repoDir, () => lock.release(), log, runInstall, (...args) => run(args), hasDependencies, storeScanPath(lockPath), integrity,
+    (...args) => run(args, DEGRADED_CATCH_UP_GIT_MS));
+}
+
+/** BACKSTOP for one git call of {@link catchUpDegradedBase}, the same bound as the repair's own fetch. */
+const DEGRADED_CATCH_UP_GIT_MS = 120_000;
+
+/**
+ * W1-T20407: brings refs/remotes/origin/main up to the remote's main while other refs of the store are damaged. Returns why it could not, else
+ * undefined. The usual `fetch origin` may prune or delete a damaged ref, so this one receives objects and moves no ref. Git ends such a fetch with an
+ * error whenever ANY ref is broken, although main's objects arrived: what the store holds decides, never the exit code. The tracking ref moves last,
+ * and only to a commit whose new objects can all be read.
+ */
+async function catchUpDegradedBase(
+  git: (...args: string[]) => Promise<string>, log: (step: string, extra?: Record<string, unknown>) => void,
+): Promise<string | undefined> {
+  const tracking = "refs/remotes/origin/main";
+  let fetchFailure = "";
+  try {
+    for (let attempt = 1; ; attempt++) {
+      fetchFailure = "";
+      const from = await git("rev-parse", "--verify", `${tracking}^{commit}`);
+      const head = (await git("ls-remote", "--exit-code", "origin", "refs/heads/main")).split(/\s+/)[0];
+      if (head === from) return undefined;
+      if (attempt > WORKTREE_CATCH_UP_ATTEMPTS) return `main moved on ${WORKTREE_CATCH_UP_ATTEMPTS} times during the catch-up`;
+      try {
+        await git("-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "--quiet", "--no-prune", "--no-prune-tags", "--no-tags",
+          "--no-auto-maintenance", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=", `--negotiation-tip=${tracking}`, "origin", "refs/heads/main");
+      } catch (error) {
+        // Not yet a refusal: the read below says whether main's objects arrived, and this reason is named if they did not.
+        fetchFailure = ` (${String((error as Error)?.message ?? error)})`;
+      }
+      const absent = await git("rev-list", "--objects", "--missing=print", "--quiet", head, `^${from}`);
+      if (absent) return `objects of main ${head} are missing: ${absent.slice(0, 512)}${fetchFailure}`;
+      // The old value makes this a compare-and-swap: a ref another fetch moved meanwhile is left alone.
+      await git("update-ref", tracking, head, from);
+      log("worktree.base_caught_up", { from, to: head, attempt });
+    }
+  } catch (error) {
+    // The caller names this reason; the base keeps the commit it had, and the currency check of the worktree add still judges it.
+    return `${String((error as Error)?.message ?? error)}${fetchFailure}`;
+  }
 }
 
 const storeScanPath = (lockPath: string): string => `${lockPath.replace(/\.lock$/, "")}.object-scan.json`;
@@ -3147,32 +3188,35 @@ async function refreshHeldManagedCheckout(
   git: (...args: string[]) => Promise<string>,
   hasDependencies: boolean,
   scanPath: string,
-  integrity?: ManagedCheckoutIntegrity,
+  integrity: ManagedCheckoutIntegrity | undefined,
+  boundedGit: (...args: string[]) => Promise<string>,
 ): Promise<ManagedCheckoutRefresh> {
   const skip = (reason: string): Extract<ManagedCheckoutRefresh, { kind: "skipped" }> => {
     log("managed_checkout.refresh_skipped", { reason });
     return { kind: "skipped", reason, release };
+  };
+  const scrub = integrity?.scrub ?? ((text: string) => text);
+  const incomplete = async (reason: string): Promise<ManagedCheckoutRefresh> => {
+    const behind = await catchUpDegradedBase(boundedGit, log);
+    return { ...skip(behind === undefined ? reason : `${reason}; main was not caught up: ${scrub(behind)}`), integrityIncomplete: true };
   };
   try {
     const neededRefs = integrity?.neededRefs ?? ["refs/remotes/origin/main"];
     if (await neededRefsReadable(repoDir, neededRefs, integrity)) {
       const scan = await lastStoreScan(scanPath);
       if (scan && scan.kind !== "clean") {
-        return { ...skip(`Git objects ${scan.kind === "missing" ? "still missing elsewhere" : "unreadable elsewhere"} in ${repoDir}: ${scan.reason}`),
-          integrityIncomplete: true };
+        return await incomplete(`Git objects ${scan.kind === "missing" ? "still missing elsewhere" : "unreadable elsewhere"} in ${repoDir}: ${scan.reason}`);
       }
     } else {
       const reading = await cloneIntegrityPreflight(repoDir, { ...integrity, neededRefs });
       if (reading.kind !== "clean") {
-        const scrub = integrity?.scrub ?? ((text: string) => text);
         if (reading.kind === "unreadable") throw new Error(scrub(reading.reason));
         const repaired = await repairMissingObjects(reading, { ...integrity, neededRefs, log });
         if (repaired.kind === "unreadable") throw new Error(scrub(repaired.reason));
         if (repaired.kind === "missing") {
           const affected = neededRefs.filter((ref) => repaired.unreadRefs.includes(ref) || repaired.byRef.some((group) => group.ref === ref));
           if (affected.length) throw new Error(`Git objects still missing or unreadable for ${affected.join(", ")}: ${scrub(repaired.reason)}`);
-          return { ...skip(`Git objects still missing elsewhere in ${repaired.store}: ${scrub(repaired.reason)}`),
-            integrityIncomplete: true };
+          return await incomplete(`Git objects still missing elsewhere in ${repaired.store}: ${scrub(repaired.reason)}`);
         }
       }
     }
