@@ -19,10 +19,10 @@ import { basename, dirname, join, resolve } from "node:path";
 
 import { buildAffectedSuitesGraph, stripComments } from "./affected-suites.js";
 import type { Clock } from "./clock.js";
-import type { Task } from "./plan.js";
+import { readBlobsAtRefAsync, type Task } from "./plan.js";
 import type { LintViolation } from "./task-linter.js";
 import { IMPACT_MAP_STALENESS_BOUND, impactDrift, readImpactMap } from "./test-impact-map.js";
-import { hostWorktreeGit } from "./worktree-git.js";
+import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 
 export const PINNING_TESTS_BUDGET_MS = 10_000;
 /** The message names at most this many tests; the stderr event lists every one. */
@@ -270,6 +270,54 @@ function movedCode(task: PinningTask, codeRoot: string): PinningElsewhere[] {
     if (!first.has(d.symbol)) first.set(d.symbol, d.path);
   }
   return [...first].slice(0, ELSEWHERE_NAMED).map(([symbol, file]) => ({ symbol, file }));
+}
+
+/** W1-T20473: a function that a design names. `from`, a declared file, now only forwards it; `to` is every other file that holds its body. */
+export interface MovedFunction { taskId: string; symbol: string; from: string; to: string[] }
+
+/** Whether `text`'s function `symbol` ends by returning a call of the same name in another module, directly or by an
+ *  import alias. That is what an extraction here leaves behind (`runFixRung` calls `runFixRungFromModule`). */
+function onlyForwards(text: string, symbol: string): boolean {
+  const start = new RegExp(`^(?:export )?(?:async )?function \\*?${symbol}[<(]`, "m").exec(text)!.index;
+  const body = text.slice(start, text.indexOf("\n}", start));
+  const aliases = [...text.matchAll(new RegExp(`(?<![\\w$])${symbol} as (\\w+)`, "g"))].map((m) => `|(?<![\\w$.])${m[1]}`);
+  return new RegExp(`^\\n {2}return (?:await )?[\\w$.()\\s]*?(?:\\.${symbol}${aliases.join("")})\\(`).test(body.slice(body.lastIndexOf("\n  return ")));
+}
+
+/**
+ * W1-T20473: the functions that each task's design names and that left its declared files, at `rev`. One grep answers for
+ * every task. A named function that no declared file declares is not reported: designs also name what they only call. On
+ * 2026-12-31 all 24 waiting tasks of that shape named functions that had never been in their files.
+ */
+export async function movedFunctions(tasks: readonly PinningTask[], codeRoot: string, rev: string): Promise<MovedFunction[]> {
+  const named = tasks.map((task) => ({ task, src: declaredSrcPaths(task),
+    symbols: designSymbols({ ...task, title: "", rationale: undefined }).filter((w) => /^[a-z]/.test(w)) }));
+  const symbols = new Set(named.flatMap((n) => n.src.length > 0 ? n.symbols : []));
+  if (symbols.size === 0) return [];
+  let out = "";
+  try {
+    out = await hostWorktreeGitAsync(codeRoot, ["grep", "-n", "-I", "-E",
+      `^(export )?(async )?function \\*?(${[...symbols].join("|")})[<(]`, rev, "--", "src/"], { maxBuffer: 1 << 26 });
+  } catch (error) {
+    if ((error as { code?: unknown }).code !== 1) throw error; // exit 1 is git grep's "no match"
+  }
+  const homes = new Map<string, Set<string>>();
+  for (const line of out.split("\n")) {
+    const m = /^(.+?):\d+:(?:export )?(?:async )?function \*?(\w+)/.exec(line.slice(rev.length + 1));
+    if (m) homes.set(m[2]!, (homes.get(m[2]!) ?? new Set()).add(m[1]!));
+  }
+  // Only a declared file that shares a function's name with another file can hold a forward.
+  const shared = named.flatMap(({ task, src, symbols }) => symbols.flatMap((symbol) => {
+    const files = [...(homes.get(symbol) ?? [])];
+    return files.length > 1 && files.some((f) => src.includes(f)) ? [{ task, src, symbol, files }] : [];
+  }));
+  const paths = [...new Set(shared.flatMap((s) => s.files))];
+  const texts = await readBlobsAtRefAsync((args, input, opts) => hostWorktreeGitAsync(codeRoot, args, { input, maxBuffer: opts?.maxBuffer }), rev, paths);
+  const forwards = (path: string, symbol: string): boolean => onlyForwards(texts[paths.indexOf(path)]!, symbol);
+  return shared.flatMap(({ task, src, symbol, files }) => {
+    const holds = files.filter((path) => !forwards(path, symbol));
+    return holds.some((path) => src.includes(path)) ? [] : [{ taskId: task.id, symbol, from: files.find((f) => src.includes(f))!, to: holds }];
+  });
 }
 
 /** The advisory: one warn naming at most 10 listed tests (25 with the map), one warn when the code may have moved,
