@@ -16,6 +16,7 @@ import { loadPlan } from "#src/lib/plan.js";
 import { drawTrialArm, RECON_BRIEF_TRIAL } from "#src/lib/orientation-cost.js";
 import { renderPrerequisiteOutcomeBlock, withPrerequisiteOutcomes } from "#src/lib/prompt-render.js";
 import { renderTaskRecordContext } from "#src/lib/task-record-context.js";
+import { resolveOwnerRepo } from "#src/lib/repo-location.js";
 import { dispatchTaskRecord } from "#src/cli/commands/run-task-verb.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
@@ -423,10 +424,11 @@ test("W1-T14356 criterion 1: prerequisites only append their block to the receiv
   assert.match(String(spawnCalls[0].prompt), /You are a RECON worker/);
   assert.match(String(spawnCalls[1].prompt), /You are an IMPLEMENT worker/);
   assert.equal(dependent.expectedReconPrompt, baselinePrompt, "depends_on changes no other recon input");
+  const owner = resolveOwnerRepo().owner;
   const block = renderPrerequisiteOutcomeBlock({
-    taskId: "T-GAPS", repo: "craigoley/remudero", dependsOn: ["T-DEP"], childBaseSha: dependent.childBaseSha,
+    taskId: "T-GAPS", repo: `${owner}/remudero`, dependsOn: ["T-DEP"], childBaseSha: dependent.childBaseSha,
     evidenceFor: () => ({ merged: true, prNumber: depPr.number, prUrl: depPr.url, prState: depPr.state, source: "trailer" }),
-    snapshotFor: () => ({ repo: "craigoley/remudero" }),
+    snapshotFor: () => ({ repo: `${owner}/remudero` }),
   });
   assert.equal(String(spawnCalls[0].prompt), withPrerequisiteOutcomes(baselinePrompt, block), "only the appended block differs");
   for (const [lane, call] of [["recon", spawnCalls[0]], ["implement", spawnCalls[1]]] as const) {
