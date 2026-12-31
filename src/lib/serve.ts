@@ -3845,6 +3845,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     return outcome;
   };
   const swapProbesRun = new Set<string>();
+  const swapProbeSettle = {};
   // W1-T17589: the supervisor's over-budget ask; the read-model child answers the same ask for its own threads.
   const profileGenerationThreads = createThreadProfileResponder("generation", (step, extra) => deps.log?.(step, extra));
   // W1-T14986: the supervisor's hook listener answers webhooks off this thread; this generation gives it its config
@@ -3862,7 +3863,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
       if (hookChannel && !stopHookConfigPush) stopHookConfigPush = startGithubHookConfigPush(hookChannel, () => githubHookConfigOf(deps), (step, extra) => deps.log?.(step, extra));
     },
     swapProbe: (request) => void runSwapProbe(request, { reader: routeAssembly.viewProbeReader(), heldKeys: (view) => heldViewKeys(readModel?.bodies, view),
-      ledgerPath: deps.ledgerPath, seen: swapProbesRun, log: deps.log }),
+      ledgerPath: deps.ledgerPath, seen: swapProbesRun, settle: swapProbeSettle, log: deps.log }),
     shed: () => analyticsCache.shed(),
     restore: (reason) => void analyticsCache.restore(reason),
     shedWorkers,
