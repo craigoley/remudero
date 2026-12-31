@@ -224,3 +224,49 @@ test("W1-T20225 criterion 2: restoring after the reset retry limit converges to 
   assert.ok(fresh.update({ force: true }).caughtUp);
   assert.deepEqual(extended.rows(), fresh.rows(), "the restored fold converges in all retained rows");
 });
+
+test("W1-T20363 criterion 1: a cold load places each old run without walking the rows after it", (t) => {
+  const f = fixture(t);
+  const runs = 1_200;
+  const many = (step: string, name: string, from: number): Row[] =>
+    Array.from({ length: runs }, (_, i) => row(step, `${name}-${i}`, from + i / 100, { task_id: `W1-T${name}${i}` }));
+  // Every run row is older than every fact row, so each one belongs before all of them.
+  f.append(...many("worker.tool_lineage", "1", 0), ...many("implement.done", "2", 30));
+  const cold = f.board();
+  const get = Map.prototype.get;
+  let lookups = 0;
+  Map.prototype.get = function (key: unknown): unknown {
+    lookups++;
+    return get.call(this, key);
+  };
+  try {
+    while (!cold.update({ force: true }).caughtUp);
+  } finally {
+    Map.prototype.get = get;
+  }
+  assert.equal(standIns(cold).length, runs);
+  const stamps = cold.rows().slice(1).map((entry) => String(entry.ts));
+  assert.deepEqual(stamps, [...stamps].sort());
+  assert.ok(lookups < runs * 300, `${lookups} lookups for ${runs} runs: the load walks the rows it already holds`);
+});
+
+test("W1-T20363 criterion 2: a restored slot asks for the newest fact of the runs that can take it, not of every run", (t) => {
+  const f = fixture(t);
+  let asked = 0;
+  const counted: ReadModelDb = {
+    ...f.db,
+    prepare(sql, options) {
+      const statement = f.db.prepare(sql, options);
+      if (!sql.startsWith("SELECT MAX(ts_ms) AS ms FROM fact WHERE task_id = ? AND run_id = ?")) return statement;
+      return { ...statement, get: (...args) => (asked++, statement.get(...args)) };
+    },
+  };
+  const older = Array.from({ length: 200 }, (_, i) => activity(`older-${i}`, 10 + i / 100));
+  f.append(sweep("newer", 1), ...older, activity("newer", 20));
+  const extended = f.board(counted);
+  assert.deepEqual(f.parity(extended), [[TASK, "newer", time(20)]]);
+  asked = 0;
+  f.append(sweep("newer", 30));
+  assert.deepEqual(f.parity(extended), [[TASK, "older-199", time(11.99)]]);
+  assert.ok(asked > 0 && asked < 10, `${asked} reads for 200 older runs`);
+});
