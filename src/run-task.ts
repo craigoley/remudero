@@ -8866,17 +8866,10 @@ export function workerErrorVerdict(
 
 /** The verdict + ledger payload for a terminal-SUCCESS worker that produced NO PR. */
 
-/** Terminal verdict for a worker that reached a SUCCESS subtype but committed nothing and opened no PR — a SILENT NO-OP (run W1-T12a-1784117152056:
- * subtype:success, num_turns:10, no pr.opened). It gets its OWN honest, distinct verdict `no_pr` with a truthful reason — NEVER `verdict:failed` with a
- * contradictory "worker error … : success" reason — so the unattended daemon can reason about it rather than choke on a self-contradicting label. BLOCK vs
- * RETRIABLE (decided + justified): `no_pr` is a NON-MERGED verdict, so it stops the drain (stop-on-block), like every other non-merged terminal state. A
- * no-op success is anomalous — the worker believed it was done yet produced nothing to merge — and a blind auto-retry carries NO new information, so under
- * the unattended daemon it risks an unbounded no-op loop; halting with a DISTINCT verdict is safer than silent retry. The distinct label is exactly what
- * the future block-reasoner (W1-T46) needs to later classify retry-vs-escalate. `commitsAheadCount` (W1-T407) is the SAME value the SILENT NO-OP GUARD's
- * own predicate just computed at the call site — appended LAST, after `stage`, so no existing positional caller shifted
- * (`test/no-pr-verdict-shape.test.ts`). `reason` distinguishes a worker that left its own account of why (a report to read, riding the row via {@link
- * noPrReportExcerpt} as `report_excerpt`) from one that said nothing at all — the fixed sentence this function used to return unconditionally is now
- * reserved for the genuinely silent case. */
+/** A successful worker with no commit or PR is a terminal `no_pr` outcome, not a failure or retry.
+ * Retrying a silent no-op adds no information and can loop forever. `commitsAheadCount` is the
+ * guard's call-site value (W1-T407); `reason` preserves a worker report, while the default sentence
+ * is reserved for silence. See `test/no-pr-verdict-shape.test.ts` and W1-T12a-1784117152056. */
 
 export function noPrVerdict(
   r: WorkerResult,
@@ -40393,17 +40386,10 @@ async function projectCommand(rest: string[]): Promise<number> {
   return 0;
 }
 
-/** `rmd onboard <target-dir> --phase inventory [--owner <o> --repo <r>]` — phase 1 of the four-phase `rmd onboard` family (MASTER-PLAN ★P24(1), W1-T82): a
- * DETERMINISTIC, NO-LLM repo inventory over a TARGET checkout — languages, build/CI systems, docs presence, branch-protection state, issue/milestone
- * counts, test-signal presence — via policy-as-data detector tables (src/lib/onboard/inventory.ts) plus `gh api` reads. Read-only against the target
- * checkout + GitHub; the ONLY write is `<target-dir>/plan/onboarding/inventory.json`. GitHub facts this command could not resolve (auth/network failure)
- * render as the literal `"unknown"` — never guessed or silently defaulted. `--phase` is REQUIRED; `inventory` (this function's own body), `recon` ({@link
- * reconCommand}), and `session` ({@link sessionCommand}) — both routed to BELOW before inventory.ts's own parser ever runs — its `KNOWN_ONBOARD_PHASES`
- * stays `["inventory"]` exactly as W1-T82 shipped it — are implemented; synthesis is W1-T85, a separate future task not built here; any other `--phase`
- * value fails loud (usage + non-zero exit, zero work done) before any fs/gh call, the same `parseProjectInitArgs`-style validate-first discipline `rmd
- * project init` already applies (Standing rule / LEARNINGS.md control-surface-fail-loud-stop-one-shot). `--owner`/`--repo` override auto-detection;
- * omitted, they are derived from the target checkout's own `git remote.origin.url` ({@link resolveTargetOwnerRepo}) — unresolved leaves every GitHub fact
- * `"unknown"` rather than guessing an owner/repo to query. */
+/** `rmd onboard ... --phase inventory` reads a target checkout and GitHub, then writes only
+ * `<target-dir>/plan/onboarding/inventory.json`. Unresolved GitHub facts stay `"unknown"`.
+ * `--phase` is required and invalid values fail before I/O; owner/repo default to the target's
+ * origin remote. Recon and session route to their own handlers. W1-T82, MASTER-PLAN ★P24(1). */
 interface OnboardCommandDeps {
   fs?: OnboardFsDeps;
   gh?: OnboardGhGateway;
