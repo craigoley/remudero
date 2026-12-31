@@ -7276,6 +7276,16 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     ...(restartInterruptibleDetachedActionCount() > 0 ? ["detached_work"] : []),
     ...(directMergeOperationsInFlight().length > 0 ? ["direct_merge"] : []),
   ];
+  // W1-T19451: the running reviews the next daemon would adopt, by the question asked of each lane. With a handoff the old
+  // daemon works until its standby is ready, so none of these holds an idle restart. Undefined with no handoff to ask about.
+  const adoptableReviewCount = (): number | undefined => {
+    const adoptable = deps.runChildAdoptable;
+    const stateDir = machineShareStateDir;
+    if (deps.handoff?.enabled() !== true || adoptable === undefined || stateDir === undefined) return undefined;
+    // A review that has posted its verdict has already left `childWorkCount("review")`.
+    return restartDrainInventory({ children: true }).filter((item) => item.what === "review" && item.run_id !== undefined &&
+      item.phase !== "posted" && adoptable(join(stateDir, "runs", item.run_id))).length;
+  };
   const scoreFreshness = (changes: readonly DeployWorthChange[] | undefined, nowMs: number,
     lanes: readonly (string | undefined)[] = [], stallShare = 0) => {
     const staleAtMs = staleSinceMs!;
@@ -7398,12 +7408,14 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     const expedite = deps.taskExpedite ? pendingExpedite(freshness.changes, deps.taskExpedite) : undefined;
     const reviewsWaiting = greenHeadsWaitingForReview(nowMs, pollIntervalMs);
     const reviewsRunning = childWorkCount("review");
+    const reviewsAdoptable = adoptableReviewCount();
     const coalesce = (scored: typeof decision): ReturnType<typeof coalesceFreshnessRestart> => coalesceFreshnessRestart({
       decision: scored, newSha: freshness.newSha, lastAdvanceAtMs: lastAdvanceAtMs!,
       staleSinceMs: staleAtMs, nowMs, window: freshnessQuietWindow, installInputsChanged: changesInstallInputs(freshness.changes),
       threshold: bounds.threshold, ageHorizonMs: decision.horizonMs ?? bounds.stalenessHorizonMs,
       lifetimeStartedAtMs: bootGateStartedAtMs, minLifetimeMs: bounds.minLifetimeMs, stallShare: stall.share,
-      ...(expedite ? { expedite } : {}), ...(reviewsWaiting === undefined ? {} : { reviewsWaiting }), reviewsRunning,
+      ...(expedite ? { expedite } : {}), ...(reviewsWaiting === undefined ? {} : { reviewsWaiting }),
+      reviewsRunning: Math.max(0, reviewsRunning - (reviewsAdoptable ?? 0)),
     });
     const coalesced = coalesce(decision);
     const lifetimeEvidence = {
@@ -7416,6 +7428,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       // W1-T17764: the queue the idle release was judged on; absent when no reading was current.
       ...(reviewsWaiting === undefined ? {} : { reviews_waiting: reviewsWaiting }),
       reviews_running: reviewsRunning,
+      ...(reviewsAdoptable === undefined ? {} : { reviews_adoptable: reviewsAdoptable }),
       // W1-T14360: the expedite fast path names the task and its declared reason on both rows.
       ...(coalesced.expedite
         ? { fast_path: EXPEDITE_RELEASE, expedite_task_id: coalesced.expedite.taskId, expedite_reason: coalesced.expedite.reason }
@@ -7456,6 +7469,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       busy,
       busy_reasons: busyReasons,
       ...(adoptableLanes !== undefined ? { adoptable_lanes: adoptableLanes } : {}),
+      ...(pendingChildren.size > 0 && deps.handoff?.enabled() === true ? { waiting_lanes: pendingChildren.size } : {}),
       // W1-T15401: whether a busy daemon could hand over now, and why not.
       ...(handover ? { handover: handover.safe ? { safe: true, detail: handover.detail } : { safe: false, reason: handover.reason } } : {}),
       background,
@@ -11426,7 +11440,11 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     const inFlightTasks = new Set<Task>();
     const occupiedPoolLanes = (): number => inFlightTasks.size + targetJobLanes();
     // W1-T14662: each live lane's run-child directory for the freshness question; a lane with no child reads undefined.
-    const freshnessLanes = (): (string | undefined)[] => [...inFlightTasks].map((task) => batchChildren.get(task)?.dir);
+    // Under a handoff it leaves out a run that waits for its child's memory: no child exists yet, and a decided restart
+    // abandons the wait (W1-T10000), so it is nothing a restart interrupts. Counted as in-process, it held the restart.
+    const freshnessLanes = (): (string | undefined)[] => [...inFlightTasks]
+      .filter((task) => !(deps.handoff?.enabled() === true && batchChildren.get(task) === undefined && pendingChildren.has(task.id)))
+      .map((task) => batchChildren.get(task)?.dir);
     // W1-T13695: a grow is a never-started lane's proposal: no finished task, and the reading that admitted it.
     type LaneGrow = { target: number; inFlight: number };
     const refillAdmissions = new WeakMap<Task, {

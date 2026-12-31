@@ -48,7 +48,7 @@ type Transition = Opened
 type RecoveryRow = Transition & { key: RecoveryKey; transition_id: string };
 type RecoveryState = { key: RecoveryKey; opened?: Opened; woke?: boolean; terminal?: boolean };
 
-const RECOVERY_STEPS = ["pr.recovery.opened", "pr.recovery.acted", "pr.recovery.woke", "pr.recovery.terminal"] as const;
+export const RECOVERY_STEPS = ["pr.recovery.opened", "pr.recovery.acted", "pr.recovery.woke", "pr.recovery.terminal"] as const;
 const ESCALATION_CAUSES: readonly EscalationCause[] = ["stage-stall", "ci", "review", "conflict"];
 const HEAD_SHA = /^[0-9a-f]{40}$/i;
 const iso = (ms: number) => fixedClock(ms).iso();

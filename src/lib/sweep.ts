@@ -1,6 +1,6 @@
 import { recordRepositoryFlowChecks, recordRepositoryFlowHistory } from "./repository-flow-history.js";
 import { type RecoveryObservation } from "./pr-recovery-record.js";
-import { prRecoveryRecorder } from "./pr-recovery-recorder.js";
+import { PR_RECOVERY_HISTORY_SLICE, prRecoveryRecorder, type PrRecoveryHistory } from "./pr-recovery-recorder.js";
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
 import { fixLearningsRoundsToGreen } from "./fix-rounds-to-green.js";
@@ -4285,7 +4285,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       });
     },
     reconcilePrimaryShadowAlert: () => maintainPrimaryShadowAlert(primaryShadowAlerts.reconcile).catch(primaryShadowAlertFailed),
-    observePrRecoveries: prRecoveryRecorder(ledgerPath).observe,
+    observePrRecoveries: prRecoveryRecorder(ledgerPath, prRecoveryHistory).observe,
     reviewProductPlanPulls: deps.productionProgressJudge && repoMode === "live" && repo === "remudero" && repo === localRepoName
       ? productPlanReviewSweep(deps, readJsonImpl, reviewCommandImpl) : undefined,
     readOpenEscalations: () => openEscalationIssues.listOpen?.(NEEDS_HUMAN_LABEL) ?? [],
@@ -13559,6 +13559,12 @@ function refusedHeadContract(lines: readonly Record<string, unknown>[], pr: Open
     typeof row.contract_revision === "string");
 }
 
+/** The recovery recorder's history: each archive is read once, off the loop, and leaves a digest for the next process. */
+export function prRecoveryHistory(): PrRecoveryHistory {
+  const read = createEscalationTriageHistoryReader({ slice: PR_RECOVERY_HISTORY_SLICE, parseAll: true });
+  return { read: stateDir => read(stateDir), current: stateDir => read.current(stateDir) };
+}
+
 /** A public round reads its contract at the PR head. When it stood down because main's record declares paths that
  *  contract lacked, the next public round can read that declaration only from a head that took main. */
 function movedPublicScopeRound(lines: readonly Record<string, unknown>[], taskId: string | undefined, headSha: string) {
@@ -20324,11 +20330,14 @@ function watchWithheldFixProgressJudge(judge: FixProgressJudge | undefined):
 }
 
 const FLEET_PAUSE_REFUSAL = /PAUSE held on |cannot reach origin|origin.*unreadable/;
+const FIX_CHILD_PAUSE_REFUSAL = "fix dispatch refused: worker admission is held: PAUSE: ";
 
 function dispatchFailureCause(row: Record<string, unknown>): string {
   const reason = String(row.owner_recovery_reason ?? row.error ?? row.reason ?? "unreadable dispatch failure");
   // W1-T19128: a start dropped before its worker began is a pause or a retired daemon, not a failed round, so it goes once no pause is read.
   if (FLEET_PAUSE_REFUSAL.test(reason) || row.reason === "admission-abandoned") return "fleet-held";
+  if (reason.startsWith(FIX_CHILD_PAUSE_REFUSAL) &&
+      isRecyclePauseDetail(reason.slice(FIX_CHILD_PAUSE_REFUSAL.length))) return "fleet-held";
   // A verified preservation does not prove that a failed index reset has cleared.
   if (isOwnerClaimDecline(row) && reason === "owner_stale_dirty_reset_failed") return `reset:${reason}`;
   // This failure has no separate cause probe: a worktree liveness check cannot establish that the untracked preservation operation will succeed on retry.
