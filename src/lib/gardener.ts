@@ -752,20 +752,43 @@ function gardenActionShard(target: string, paths: readonly string[]): string | u
 /** W1-T14640: what a refused action's record is matched on: its shard's bytes in the planning checkout, or itself. */
 function refusedActionBlob(repoRoot: string, action: GardenAction<string>, path: string | undefined): string {
   const h = createHash("sha256");
-  if (path === undefined) h.update(`action\0${JSON.stringify(action)}`);
-  else h.update(`shard\0${path}\0${existsSync(join(repoRoot, path)) ? readFileSync(join(repoRoot, path), "utf8") : "\u0001absent"}`);
+  if (path !== undefined) return refusedShardBlob(repoRoot, path);
+  h.update(`action\0${JSON.stringify(action)}`);
   return h.digest("hex");
+}
+
+function refusedShardBlob(repoRoot: string, path: string): string {
+  const h = createHash("sha256");
+  h.update(`shard\0${path}\0${existsSync(join(repoRoot, path)) ? readFileSync(join(repoRoot, path), "utf8") : "\u0001absent"}`);
+  return h.digest("hex");
+}
+
+/** How long a refused new record is left out before it is tried again (W1-T20379). A refused edit is tried again once its shard
+ *  changes, but a record that was never filed has no shard to change, while the drafter, the check or the plan may have. */
+export const GARDEN_REFUSAL_RETRY_MS = 3 * 24 * 3_600_000;
+
+/** Whether a refusal still holds back an action whose shard, or whose self when it has none, hashes to `blob`. */
+const refusalHolds = (r: RefusedGardenAction | undefined, blob: (path?: string) => string, repoRoot: string, now: number): r is RefusedGardenAction =>
+  r !== undefined && r.blob === blob(r.path) && !(r.path !== undefined && !existsSync(join(repoRoot, r.path)) && now - Date.parse(r.at) >= GARDEN_REFUSAL_RETRY_MS);
+
+/** W1-T20379: when the filing for `origin` was refused, while that refusal still holds it back. A garden that offers one finding a
+ *  pass asks this, so it goes on to its next finding. An unreadable state fails the pass, as it does everywhere else. */
+export function gardenRefusedAt(deps: Pick<GardenerDeps, "stateDir" | "repoRoot" | "clock">, name: string): (origin: string) => string | undefined {
+  const records = readGardenState(gardenStatePath(deps.stateDir, name), []).refusedActions ?? {};
+  const now = (deps.clock ?? systemClock).now();
+  return (origin) => {
+    const r = records[origin];
+    // A record with no shard is matched on the whole action, and its redraft is judged by its bytes.
+    return r?.path !== undefined && refusalHolds(r, (path) => refusedShardBlob(deps.repoRoot, path!), deps.repoRoot, now) ? r.at : undefined;
+  };
 }
 
 /** W1-T14640: of one class's actions, those on offer to a draft. An action a refused landing was attributed to is
  *  left out while its record matches — except a lone action with no shard of its own, whose redraft the byte guard
  *  judges as before. */
-function gardenOffered<C extends string, A extends GardenAction<C>>(actions: A[], state: GardenState<C>, repoRoot: string): { offered: A[]; dropped: string[] } {
+function gardenOffered<C extends string, A extends GardenAction<C>>(actions: A[], state: GardenState<C>, repoRoot: string, now: number): { offered: A[]; dropped: string[] } {
   const records = state.refusedActions ?? {};
-  const refused = (a: A): boolean => {
-    const r = records[gardenActionKey(a)];
-    return r !== undefined && r.blob === refusedActionBlob(repoRoot, a, r.path);
-  };
+  const refused = (a: A): boolean => refusalHolds(records[gardenActionKey(a)], (path) => refusedActionBlob(repoRoot, a, path), repoRoot, now);
   const open = actions.filter((a) => !refused(a));
   const lone = open.length === 0 && actions.length === 1 && records[gardenActionKey(actions[0]!)]!.path === undefined;
   return lone ? { offered: actions, dropped: [] } : { offered: open, dropped: actions.filter(refused).map(gardenActionKey) };
@@ -773,8 +796,8 @@ function gardenOffered<C extends string, A extends GardenAction<C>>(actions: A[]
 
 /** W1-T14640: the actions a pass drafts: those on offer, or while a refused landing's actions are suspects, the first
  *  half of the suspects still on offer (log2(n) drafts). */
-function gardenDraft<C extends string, A extends GardenAction<C>>(plan: GardenPlan<C, A>, state: GardenState<C>, repoRoot: string): { plan: GardenPlan<C, A>; dropped: string[]; bisecting: boolean } {
-  const { offered, dropped } = gardenOffered(plan.actions, state, repoRoot);
+function gardenDraft<C extends string, A extends GardenAction<C>>(plan: GardenPlan<C, A>, state: GardenState<C>, repoRoot: string, now: number): { plan: GardenPlan<C, A>; dropped: string[]; bisecting: boolean } {
+  const { offered, dropped } = gardenOffered(plan.actions, state, repoRoot, now);
   const suspects = new Set(state.refusedSuspects?.keys ?? []);
   const suspected = offered.filter((a) => suspects.has(gardenActionKey(a)));
   const actions = suspected.length > 0 ? suspected.slice(0, Math.ceil(suspected.length / 2)) : offered;
@@ -1063,6 +1086,9 @@ export interface GardenSpec<C extends string, I, A extends GardenAction<C>, W ex
   metric?: (inventory: I, actionClass: C) => Outcome;
   /** Every action any class could take now. Called after the class draws, with the same rng and class records. */
   candidates: (inventory: I, rng: () => number, declined?: readonly DeclinedGardenTarget<string>[], classes?: Readonly<GardenState<C>["classes"]>) => A[];
+  /** W1-T20379: the origins a garden of one finding a pass left out because their filing was refused ({@link gardenRefusedAt}). They
+   *  are still in the inventory, so their records and their ids are kept. */
+  setAside?: (inventory: I) => readonly string[];
   /** W1-T15073: an action that cannot wait on a draw (a deadline, not a preference). When a candidate
    *  satisfies it, that candidate's class acts this pass whatever the classes drew. */
   preempt?: (action: A) => boolean;
@@ -1768,10 +1794,10 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
         candidates: () => (seen = spec.candidates(inventory, rng, state.declinedTargets ?? [], state.classes)),
         switchedOff: (c) => existsSync(join(deps.stateDir, `${spec.name.toUpperCase()}_OFF-${c}`)),
         preempt: spec.preempt,
-        offered: (actions) => gardenOffered(actions, state, deps.repoRoot).offered,
+        offered: (actions) => gardenOffered(actions, state, deps.repoRoot, clock.now()).offered,
         canAct: (actions) => {
           if (state.refusedActions === undefined) return true;
-          const { offered, dropped } = gardenOffered(actions, state, deps.repoRoot);
+          const { offered, dropped } = gardenOffered(actions, state, deps.repoRoot, clock.now());
           if (offered.length > 0) return true;
           skippedRefusals.push(...dropped);
           return false;
@@ -1779,7 +1805,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
       });
   // W1-T12834: a refused finding no candidate names any longer has left the inventory, and its id goes back.
   const findingIds = state.refusedFindingIds ?? {};
-  const gone = seen === undefined ? [] : Object.keys(findingIds).filter((key) => !seen!.some((a) => gardenFindingKey(a) === key));
+  const aside = spec.setAside?.(inventory) ?? [];
+  const gone = seen === undefined ? [] : Object.keys(findingIds).filter((key) => !aside.includes(key) && !seen!.some((a) => gardenFindingKey(a) === key));
   if (gone.length > 0) {
     yield* step(() => giveBackFindingIds(spec.name, gone.map((key) => findingIds[key]!.id), `${spec.name} gardener: the finding left the inventory`, async));
     deps.log(`${spec.name}.finding_ids_released`, { findings: gone, ids: gone.map((key) => findingIds[key]!.id) });
@@ -1789,7 +1816,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   }
   // W1-T14640: a refused action or suspect no candidate names any longer has left the inventory.
   if (seen !== undefined && (state.refusedActions !== undefined || state.refusedSuspects !== undefined)) {
-    const live = new Set(seen.map(gardenActionKey));
+    const live = new Set([...seen.map(gardenActionKey), ...aside]);
     const records = Object.fromEntries(Object.entries(state.refusedActions ?? {}).filter(([key]) => live.has(key)));
     const suspects = (state.refusedSuspects?.keys ?? []).filter((key) => live.has(key));
     const pruned: GardenState<C> = { ...state, refusedActions: Object.keys(records).length > 0 ? records : undefined,
@@ -1800,7 +1827,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
     }
   }
   // W1-T14640: one refused action no longer wedges the class: it is left out, and a refused batch is bisected.
-  const draft = gardenDraft(plan, state, deps.repoRoot);
+  const draft = gardenDraft(plan, state, deps.repoRoot, clock.now());
   const drafted = draft.plan;
   const dropped = [...skippedRefusals, ...draft.dropped];
   if (dropped.length > 0) deps.log(`${spec.name}.garden_refused_actions_dropped`, { actions: dropped });
