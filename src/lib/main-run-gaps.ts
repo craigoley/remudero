@@ -203,6 +203,13 @@ export interface MainRunGapHistory {
   dispatched: ReadonlyMap<string, ReadonlySet<string>>;
 }
 
+export function findMainRunGapDispatch(
+  lines: ReadonlyArray<Record<string, unknown>>, commit: string, workflow: string,
+): Record<string, unknown> | undefined {
+  return lines.find((line) => line.step === MAIN_RUN_GAP_STEP && line.commit === commit &&
+    Array.isArray(line.workflows) && line.workflows.includes(workflow));
+}
+
 /** Fold the ledger's {@link MAIN_RUN_GAP_STEP} rows into the dedupe history. */
 export function mainRunGapHistoryFromLedger(lines: ReadonlyArray<Record<string, unknown>>): MainRunGapHistory {
   const complete = new Set<string>();

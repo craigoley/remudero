@@ -29,12 +29,13 @@ const ended = (pr: number, state: string): Row => row(pr, "pr.terminal", { pr_ur
 const noise = (): Row[] => Array.from({ length: 200 }, (_, i) =>
   ({ ts: at(), run_id: "n", task_id: "n", step: "cli.invoked", pad: "x".repeat(400), i }));
 
-/** One row of every spent step for `pr`, shaped as its producer writes it: most carry the number and no url. */
-const spent = (pr: number): Row[] => [
+/** Shared rows for `pr`, shaped as their producers write them: most carry the number and no url. */
+const shaped = (pr: number): Row[] => [
   row(pr, "refresh.clearance", { arm: "fix-rung", refresh: false, evidence: "merged-probe", main_sha: MAIN, test_files: ["test/a.test.ts"] }),
   row(pr, "fix.progress_judged", { verdict: "continue", round_count: 2, reason: "r", input_key: "k" }),
   row(pr, "fix.progress_reused", { verdict: "continue", input_key: "k" }),
   row(pr, "fix.learnings_shadow", { round_id: "one", selection: "observed", matches: [] }),
+  row(pr, "fix.remedy_path_execution", { repair_pr_url: url(pr), prevention_execution: { state: "observed" } }),
   { ...row(pr, "review.finding", { pr_url: url(pr), finding_id: "f", lineage_key: "l" }), pr_number: undefined },
   row(pr, "risk_judge.decision", { action: "escalate", reason: "touches the gate", availability: "available" }),
   row(pr, "risk_judge.escalated", { pr_url: url(pr) }), // not a spent step: the hold the decision's reason explains
@@ -46,7 +47,29 @@ const spent = (pr: number): Row[] => [
   row(pr, "pr.stuck", { pr_url: url(pr), blocker: "awaiting-ci", blocker_since: "s" }),
   row(pr, "pr.stuck.resolved", { pr_url: url(pr), blocker: "awaiting-ci", blocker_since: "s" }),
   row(pr, "sweep.fix.prepare_timing", { stage: "head-lookup", elapsed_ms: 5 }),
+  row(pr, "sweep.review_eligible", { review_key: `k${pr}` }),
+  row(pr, "review.replay_input", { pr_url: url(pr) }),
+  row(pr, "review.stood_down", { pr_url: url(pr), reason: "head moved" }),
+  row(pr, "sweep.fix_deferred_review_in_flight", { head: head(pr), review_run: "r" }),
+  row(pr, "sweep.check_requeued", { check_name: "ci" }),
+  row(pr, "sweep.check_requeue.deferred", { check_name: "lint", outcome: "deferred" }),
+  row(pr, "automerge.rearmed_after_disarm", { pr_url: url(pr) }),
+  row(pr, "automerge.arm_failed", { pr_url: url(pr), error: "e" }),
+  row(pr, "automerge.clean_status_direct_merge", { pr_url: url(pr) }),
+  row(pr, "pr.head_provider", { pr_url: url(pr), availability: "known", provider: "claude" }),
+  row(pr, "report.followups", { pr_url: url(pr), entries: [] }),
+  row(pr, "review.unwired_advisory", { pr_url: url(pr) }),
+  row(pr, "review.post_failed", { pr_url: url(pr), attempted_state: "pending" }),
+  row(pr, "security.codeql_summary_wording_captured", { pr_url: url(pr), check_id: 10 }),
+  row(pr, "security.codeql_summary_wording_escalated", { pr_url: url(pr), check_id: 10 }),
+  row(pr, "sweep.repeat_escalated", { disposition: "blocked-fixable", streak: 50 }),
 ];
+/** The shaped rows, and a plain row for each spent step that has none: a new spent step needs no edit here. */
+const spent = (pr: number, steps: Iterable<string> = MERGED_PR_SPENT_STEPS): Row[] => {
+  const rows = shaped(pr);
+  const have = new Set(rows.map(each => each.step));
+  return [...rows, ...[...steps].filter(step => !have.has(step)).map(step => row(pr, step, { pr_url: url(pr) }))];
+};
 /** The row that names an open pull request's url, as each sweep pass writes it. */
 const swept = (pr: number, repo?: string): Row => row(pr, "sweep.disposed", { pr_url: url(pr, repo), disposition: "awaiting-ci" });
 
@@ -73,8 +96,17 @@ const answers = (rows: Row[], pr: number) => {
   };
 };
 
+test("a new spent step gets a plain fixture row that names its pull request, and a shaped step keeps its one row", () => {
+  const rows = spent(1, [...MERGED_PR_SPENT_STEPS, "invented.step"]);
+  assert.deepEqual(rows.filter(each => each.step === "invented.step").map(each => [each.pr_number, each.pr_url]), [[1, url(1)]]);
+  assert.equal(new Set(rows.map(each => each.step)).size, rows.length, "no step has two rows");
+});
+
 test("W1-T18004 criterion 1: a merged pull request's spent rows leave the live file and the archive holds them", t => {
-  const rows = [...spent(1), ended(1, "merged"), ...spent(2), swept(2)];
+  const rows = [
+    ...spent(1), ended(1, "merged"),
+    ...spent(2), swept(2),
+  ];
   assert.deepEqual(spentRowsOf(rows, 1), [...MERGED_PR_SPENT_STEPS].sort(), "the fixture covers every spent step");
   const { live, archived } = rotate(t, rows);
   assert.deepEqual(spentRowsOf(live, 1), []);

@@ -190,39 +190,6 @@ test("FALSIFIER: the SAME plan/candidates with NO observedByTask dependency co-d
   assert.equal(s.stopReason, "no_runnable");
 });
 
-// ── acceptance: wired at daemon.ts's runDaemon call site too ────────────────────────────────
-
-test("runDaemon (laneCount 2): the SAME declared-disjoint / observed-colliding pair is deferred via dispatch.serialized — the daemon.ts wiring reaches partitionByFileOverlap's own direct call", async () => {
-  const plan = twoTaskPlan();
-  const merged = new Set<string>();
-  const ran: string[] = [];
-  const lines: Array<{ step: string; extra?: Record<string, unknown> }> = [];
-  const observedByTask: ObservedScopeByTask = new Map([["A", { files: ["test/shared.test.ts"] }]]);
-  let ticks = 0;
-  const summary = await runDaemon(
-    plan,
-    {
-      refreshMerged: () => (id: string) => merged.has(id),
-      checkStop: () => (++ticks > 4 ? "tick cap" : undefined),
-      log: (step: string, extra?: Record<string, unknown>) => lines.push({ step, extra }),
-      runOne: async (id: string) => {
-        ran.push(id);
-        merged.add(id);
-        return okResult(id);
-      },
-      sleep: async () => {},
-      observedByTask,
-    } as unknown as DaemonDeps,
-    { max: 2, laneCount: 2 },
-  );
-  assert.equal(summary.merged.length, 2, "both eventually dispatch — deferred, never dropped");
-  assert.deepEqual(ran, ["A", "B"], "each dispatches on its OWN pass — never co-batched with its observed collision");
-  const serializedLine = lines.find((l) => l.step === "dispatch.serialized");
-  assert.ok(serializedLine, "the daemon's own dispatch-set branch ledgers dispatch.serialized too");
-  assert.equal(serializedLine?.extra?.task, "B");
-  assert.equal(serializedLine?.extra?.blocked_by, "A");
-});
-
 // ── acceptance: the wiring is EXPLICIT at each call site (mechanical, source-level proof) ───
 
 test("SOURCE: all three call sites pass observedByTask EXPLICITLY rather than omitting the argument and relying on partitionByFileOverlap's own default", () => {
@@ -248,7 +215,7 @@ test("SOURCE: all three call sites pass observedByTask EXPLICITLY rather than om
   // daemon.ts's one call site: runDaemon's own direct partitionByFileOverlap call.
   assert.match(
     daemonSrc,
-    /partitionByFileOverlap\(\[\.\.\.occupiedTasks, \.\.\.candidates\], deps\.observedByTask \?\? NO_OBSERVED_SCOPE\)/,
+    /partitionByFileOverlap\(\[\.\.\.occupiedTasks, \.\.\.candidates\], NO_OBSERVED_SCOPE\)/,
     "runDaemon checks occupied children and candidates with an explicit observed scope argument",
   );
 

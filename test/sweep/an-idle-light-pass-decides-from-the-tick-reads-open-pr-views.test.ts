@@ -124,8 +124,8 @@ function hookFixture(ownPr: OpenPrView) {
     } };
 }
 
-function generation(publishedAtMs: number, views: OpenPrView[], openPrError?: string): ReadGeneration<TickReadFacts> {
-  return { generation: 1, source: "inline", publishedAtMs,
+function generation(readStartedAtMs: number, views: OpenPrView[], openPrError?: string): ReadGeneration<TickReadFacts> {
+  return { generation: 1, source: "inline", readStartedAtMs,
     facts: { openPrViews: views, ...(openPrError === undefined ? {} : { openPrError }) } as unknown as TickReadFacts };
 }
 
@@ -135,10 +135,29 @@ test("W1-T13709 criterion 1: idle and drain scoped passes serve a fresh error-fr
   for (const scope of [IDLE, DRAIN]) {
     const served = serve(scope, "pass");
     assert.ok(served);
-    assert.equal(served.servedReadStartedAtMs, published.publishedAtMs);
+    assert.equal(served.servedReadStartedAtMs, published.readStartedAtMs);
     assert.deepEqual(await served, [view("tick-head")]);
   }
   assert.equal(serve(undefined, "refill"), undefined, "a refill read continues to read its own views");
+});
+
+test("W1-T16939 criterion 2: a served pass ages its open-PR list from the generation's read start, not from its settle time", async () => {
+  const readStartedAtMs = STARTED_AT + 10;
+  const settledAtMs = readStartedAtMs + 20;
+  const published = { ...generation(readStartedAtMs, [view("tick-head")]), settledAtMs };
+  const serve = servedOpenPrViews(() => published, () => STARTED_AT);
+  const maxAgeMs = LIGHT_PASS_VIEWS_FALLBACK_MAX_AGE_MS;
+  let now = settledAtMs;
+  const list = createLightPassOpenPrList<OpenPrView>({ clock: { now: () => now }, log: () => {}, runId: "W1-T16939",
+    deadlineMs: 1_000, maxAgeMs });
+
+  const result = await list.read(serve(IDLE, "pass"), async () => assert.fail("the pass uses the tick's list"));
+  assert.equal(result.source, "tick_read");
+  assert.equal(result.readStartedAtMs, readStartedAtMs);
+  now = readStartedAtMs + maxAgeMs;
+  assert.deepEqual(list.lastGoodHolding(() => true)?.views, [view("tick-head")]);
+  now++;
+  assert.equal(list.lastGoodHolding(() => true), undefined);
 });
 
 test("W1-T13709 criterion 2: stale, errored, or pre-tick generations are not served", () => {

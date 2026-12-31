@@ -15,6 +15,15 @@ export interface CarriedRow {
   step?: string;
 }
 
+export const SWEEP_OPEN_PRS_STEP = "sweep.open_prs";
+/** W1-T20050: the most review judge calls that ever ran at once with no refusal among them, where the provider bound starts
+ *  (sweep.ts's seedReviewProviderBound). While this row is in the live log, no old call is kept to work that number out. */
+export const REVIEW_PROVIDER_SEED_STEP = "review.provider_bound_seed";
+
+/** The distinct outcomes a row's entries carry, as one key. */
+const outcomeSet = (entries: unknown): string => JSON.stringify([...new Set((Array.isArray(entries) ? entries : [])
+  .map((entry: { outcome?: unknown } | null) => String(entry?.outcome)))].sort());
+
 /**
  * Steps whose every reader takes only the NEWEST row for a key, so older rows for that key are
  * never read from the live file. `main.health.observed`: sweep.ts `mainLatestRunFromLedger` keeps
@@ -24,12 +33,85 @@ export interface CarriedRow {
  * `plan.move.stand_down` row (W1-T14448 keeps the live file showing why the mover last stood down): newest per reason.
  */
 export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, unknown>) => string> = new Map([
+  [SWEEP_OPEN_PRS_STEP, (row: Record<string, unknown>) => String(row.repo)],
+  // A held provider is not launched, so its newest hold is the one that counts.
+  ["provider.refusal_hold", (row: Record<string, unknown>) => String(row.provider)],
   ["main.health.observed", () => ""],
+  [REVIEW_PROVIDER_SEED_STEP, () => ""], // each row holds the highest value so far
+  ["intervention.share", () => ""], // one row a day: the publisher asks for yesterday's and the board shows the newest
+  ["docs_garden.shadow", () => ""], // the docs garden asks only whether today has a row
+  ["docs_garden.unreadable", () => ""],
   ["dep-review.decided", (row: Record<string, unknown>) => String(row.task_id)],
   ["dispatch.cost_of_delay.ready", () => ""],
   ["dispatch.cost_of_delay.fallback", () => ""],
   ["plan.move.stand_down", (row: Record<string, unknown>) => String(row.reason)],
+  // W1-T9824: planFilingFileReadCost takes a repository's newest row that timed a read, so a pass that read nothing never replaces it.
+  ["sweep.plan_filing_file_bound", (row: Record<string, unknown>) =>
+    `${String(row.repository)} ${(row.read_timing as { reads?: unknown } | undefined)?.reads === 0 ? "idle" : "timed"}`],
+  // W1-T20049: the refresh pacing takes the newest admission and the newest one that asked GitHub for a refresh, which its
+  // entries' outcomes tell, so the newest row of each set of outcomes answers both.
+  ["sweep.base_red.refresh_admission", (row: Record<string, unknown>) => outcomeSet(row.admitted)],
+  ["queue_judge.scorecard", () => ""],
+  ["queue_judge.packs_left_out", () => ""],
+  ["host_resource.janitor_pass", (row: Record<string, unknown>) => String(row.host)],
+  // Their readers take the archives, and no reader asks the live file for an older row.
+  ["operator.intervention", () => ""],
+  ["escalation.judged", () => ""],
+  ["escalation.deduped", (row: Record<string, unknown>) => `${String(row.task_id)}:${String(row.issue_url)}`],
+  // W1-T8621: a busy run writes several a minute, so a count of rows would drop the newest one of a run gone quiet.
+  ["worker.state", (row: Record<string, unknown>) => String(row.run_id)],
 ]);
+
+/** W1-T15942: a call that served no model (a swallowed sign-in failure logged as a "success") never trains the bound.
+ *  It is marked by all three at once: OBSERVED usage of 0 input and 0 output tokens, and no served model. A reply whose
+ *  usage was unavailable (counters default to 0), or that names its served model, or that carries real tokens with
+ *  `served_model` null (adapters that report none), still counts. */
+function servedNoModel(row: Record<string, unknown>): boolean {
+  const tokens = row.tokens;
+  if (typeof tokens !== "object" || tokens === null) return false;
+  const { input, output } = tokens as Record<string, unknown>;
+  const usageObserved = row.token_usage_state === undefined || row.token_usage_state === "observed";
+  return input === 0 && output === 0 && usageObserved && row.served_model == null;
+}
+
+/** How many of a model's latest calls the bound is fit to. MEASURED on the fleet's review status timelines: from the
+ *  merge of W1-T14038 (Dec 2 12:20 UTC) to Dec 5 14:00 UTC, 139 of 679 review runs (20%) were taken over as "owner
+ *  proven dead", against 19 of 915 (2%) in the four days before, and those runs held 24% of review lane time. The
+ *  remudero-ops withheld-verdict holds (#2668, #2702, #3032) name every withheld attempt in those chains
+ *  reviewer-duration-tail. A fit to the whole live ledger is fixed at what a quiet host takes, so when a burst slows
+ *  every review, the slow ones are stopped and rerun from the start, on the host that is already short of lanes.
+ *  A fit to the latest calls judges a run against what reviews take now. MEASURED, the durations are right-skewed and
+ *  their spread is a multiple, not a fixed number of ms: the log sd is 1.34 for sonnet and 0.40 for gpt-6.2-sol. A
+ *  three-sigma rule on raw ms puts a heavy-tailed model's bound near its median and stops its healthy slow reviews, so
+ *  the bound is fit to log durations, where that spread is symmetric. */
+export const REVIEWER_TAIL_RECENT_CALLS = 50;
+
+/** A reviewer call whose duration trains its model's bound (reviewer-duration-tail.ts), whatever its step name. */
+export function isHealthyReviewerCall(row: Record<string, unknown>): boolean {
+  const ms = row.worker_duration_ms;
+  return row.subtype === "success" && (row.verdict === undefined || row.verdict === "success") && row.worker_exit !== "signal" &&
+    !servedNoModel(row) && typeof ms === "number" && Number.isFinite(ms) && ms > 0;
+}
+
+/**
+ * W1-T20050: which `review.reviewer` rows a rotation keeps by count. The medians take the newest rows of the step, `newest`
+ * of them. The duration bound is fit to each model's latest {@link REVIEWER_TAIL_RECENT_CALLS} calls: that many healthy
+ * ones always cover it, because a fit that also counts a stopped call counts fewer of them. The provider bound starts from
+ * its own row. Without that row this answers undefined, and each model keeps its own newest rows, as since #21768.
+ */
+export function neededReviewerCalls<T extends CarriedRow>(rows: readonly T[], newest: number): ReadonlySet<T> | undefined {
+  const seed = rows.find((row) => row.step === REVIEW_PROVIDER_SEED_STEP);
+  if (typeof seed?.json?.value !== "number") return undefined;
+  const calls = rows.filter((row) => row.step === "review.reviewer");
+  const healthy = new Map<unknown, T[]>();
+  for (const call of calls) {
+    if (!call.json || !isHealthyReviewerCall(call.json)) continue;
+    const model = healthy.get(call.json.routed_model) ?? [];
+    model.push(call);
+    healthy.set(call.json.routed_model, model);
+  }
+  return new Set([...calls.slice(-newest), ...[...healthy.values()].flatMap((model) => model.slice(-REVIEWER_TAIL_RECENT_CALLS))]);
+}
 
 /**
  * W1-T18004: steps whose rows no live-file reader asks for once their pull request has MERGED. Each reader of a step
@@ -38,12 +120,26 @@ export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, u
  * spend). A step some live reader still counts over ended work is left out, and says so by its absence:
  * `sweep.base_reproduction` (main's known reds), `sweep.review_admitted` and `review.pending_posted` (measured waits),
  * `sweep.blocker_cleared` (each blocker's dwell), `fix.dispatch`, `fix.done`, `verdict` (a task's own history).
+ * W1-T19725: nor may `ratify.approved` leave, by which a proposal is known to be filed, nor `fix.scope_amendment`, by
+ * which a task's amendment is found again after its pull request merged.
  * A CLOSED pull request keeps its rows: it can be reopened on the same head.
  */
 export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
+  "pr.recovery.opened", "pr.recovery.acted", "pr.recovery.woke", "pr.recovery.terminal",
   "refresh.clearance", "fix.progress_judged", "fix.progress_reused", "fix.learnings_shadow", "review.finding",
+  "fix.remedy_path_execution", // W1-T10955: both of its readers take the archives too.
   "risk_judge.decision", "sweep.ratchet_judge.decided", "sweep.update_branch.skipped_not_open", "automerge.arm_skipped",
   "sweep.merge_probe", "review.provider_provenance", "pr.stuck", "pr.stuck.resolved", "sweep.fix.prepare_timing",
+  // W1-T19725: each is asked for by an open pull request, its head or its url; the other readers take the archives too.
+  "sweep.review_eligible", "review.replay_input", "review.stood_down", "sweep.fix_deferred_review_in_flight",
+  "sweep.check_requeued", "sweep.check_requeue.deferred", "fix.flake_requeue_failed", "automerge.rearmed_after_disarm", "automerge.arm_failed",
+  "automerge.clean_status_direct_merge", "pr.head_provider", "report.followups", "review.unwired_advisory", "review.post_failed",
+  "security.codeql_summary_wording_captured",
+  "security.codeql_summary_wording_escalated",
+  "sweep.repeat_escalated",
+  // W1-T20049: the first is read from the archives only, the others by one open pull request or its head, and by gardens from the archives.
+  // `fix.commit_refused` and `fix.stood_down` stay: they end a TASK's round (sweep.ts's readFixRungEnd), whose `fix.dispatch` row stays too.
+  "fix.self_check", "fix.learnings_outcome", "fix.pin_request", "sweep.fix.dispatch_failed",
 ]);
 
 /** review.ts's re-review request, named here because review.ts reaches this module through ledger.ts. */
@@ -51,6 +147,12 @@ const REVIEW_REQUEUED_STEP = "sweep.review_requeued";
 
 /** W1-T5318: one row per closed PR, merged or not, written by the sweep from GitHub's own closed state. */
 export const PR_TERMINAL_STEP = "pr.terminal";
+
+/**
+ * W1-T11888: a finding's next action, always written with its `pr_url`, so only that url ends it. The fix prompt asks for an
+ * open (or closed, then reopened) pull request's routes; the retro's ownership and harvest read the archives too.
+ */
+const FINDING_ROUTED_STEP = "review.finding_routed";
 
 const CLEARED_BLOCKER_STEP = "sweep.blocker_cleared";
 
@@ -117,6 +219,28 @@ export const OPEN_PR_RECEIPT_STEPS: ReadonlyMap<string, (row: Record<string, unk
   ["automerge.direct_merge_updated", isOwnFileRefreshRow],
   ["sweep.update_branch.updated", isOwnFileRefreshRow],
 ]);
+
+/** How the rows of a carried step leave the live log: their pull request merges, a newer row takes their place, a set time
+ *  passes, or the step's newest-N cap drops the oldest. */
+export type CarriedStepEnd = "merge" | "newer_row" | "age" | "count";
+
+/** Steps that {@link pruneCarriedRows} ends at the merge by a rule of their own, beside {@link MERGED_PR_SPENT_STEPS}. */
+const OWN_MERGE_RULE_STEPS: ReadonlySet<string> = new Set(["sweep.disposed", "review.posted", REVIEW_REQUEUED_STEP, "fix.ci_wait_handoff",
+  FINDING_ROUTED_STEP]);
+
+/**
+ * W1-T19726: steps whose rows only the newest-N cap ends, each with why no merge, newer row or age may end them. A new
+ * carried step whose rows need the cap is named here: rows with no other end fill the file until something else must go.
+ */
+export const COUNT_ENDED_STEPS: ReadonlyMap<string, string> = new Map([]);
+
+/** When the rows of `step` leave the live log, or undefined when nothing says so. `endsByAge` is ledger.ts's own time bounds. */
+export function carriedStepEnd(step: string, endsByAge: (step: string) => boolean): CarriedStepEnd | undefined {
+  if (MERGED_PR_SPENT_STEPS.has(step) || OPEN_PR_RECEIPT_STEPS.has(step) || OWN_MERGE_RULE_STEPS.has(step)) return "merge";
+  if (LATEST_ROW_LEDGER_STEPS.has(step)) return "newer_row";
+  if (endsByAge(step)) return "age";
+  return COUNT_ENDED_STEPS.has(step) ? "count" : undefined;
+}
 
 /** A row {@link OPEN_PR_RECEIPT_STEPS} keeps for its PR's open life. */
 export function isOpenPrReceiptRow(row: Record<string, unknown>): boolean {
@@ -235,6 +359,29 @@ export function prUrlKey(prUrl: unknown): string | undefined {
   return match ? `${match[1]}#${match[2]}` : undefined;
 }
 
+export function recordedOpenPrTest(rows: readonly CarriedRow[]): (row: Record<string, unknown>) => boolean {
+  const latest = new Map<string, unknown[]>();
+  for (const { step, json } of rows) {
+    if (step === SWEEP_OPEN_PRS_STEP && typeof json?.repo === "string" && Array.isArray(json.open_prs)) {
+      latest.set(json.repo, json.open_prs);
+    }
+  }
+  const keys = new Set<string>();
+  const numbers = new Set<number>();
+  for (const [repo, openPrs] of latest) {
+    for (const key of openPrs) {
+      if (typeof key !== "string" || !key.startsWith(`${repo}#`)) continue;
+      keys.add(key);
+      numbers.add(Number(key.slice(repo.length + 1)));
+    }
+  }
+  if (keys.size === 0) return () => false;
+  return (row) => {
+    const key = prUrlKey(row.pr_url);
+    return key === undefined ? typeof row.pr_number === "number" && numbers.has(row.pr_number) : keys.has(key);
+  };
+}
+
 /**
  * The compact stand-in for a merged PR's plan-only `review.posted` row (E6b, 2026-10-03). Measured on the
  * fleet host's live file: review.posted was 947 KB of the 4.14 MB carried core, 89 of its 200 rows belonged
@@ -309,6 +456,7 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] 
   const carried = rows.filter((row, index) => {
     if (!row.json || row.step === undefined) return true;
     if (row.step === "fix.ci_wait_handoff") return ciWaits.has(row);
+    if (row.step === FINDING_ROUTED_STEP) return !merged.has(prUrlKey(row.json.pr_url) ?? "");
     const keyOf = LATEST_ROW_LEDGER_STEPS.get(row.step);
     if (keyOf) return latestByKey.get(`${row.step}\u0000${keyOf(row.json)}`) === row;
     if (MERGED_PR_SPENT_STEPS.has(row.step)) return !aboutMerged(row.json);

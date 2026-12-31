@@ -3,7 +3,7 @@ import { existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSyn
 import { tmpdir } from "node:os";
 import { createRequire } from "node:module";
 import { basename, join, relative, resolve } from "node:path";
-import { identifierRename, repairHunks, type IdentifierRenameOptions } from "./fix-round-rename-dodge.js";
+import { identifierRename, nameStillUsed, repairHunks, type IdentifierRenameOptions } from "./fix-round-rename-dodge.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { catalogOrigins } from "./catalog-origins.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
@@ -22,8 +22,9 @@ import { RMD_TMP_PREFIX } from "./tmp.js";
 import { loadPolicy } from "./policy.js";
 import { sameTestFile } from "./test-path-resolver.js";
 import { collectCiFailureCorpus, rollupAtSha, type CiFailurePair, type CorpusCommit } from "./ci-failure-corpus.js";
+import { ghIncludedStatus } from "./field-trials-github.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
-import { checkRunListingAsync, combinedStatusRestArgs, rollupFromRest } from "./open-prs-rest.js";
+import { checkRunListingAsync, combinedStatusRestArgs, contentRestArgs, rollupFromRest } from "./open-prs-rest.js";
 import { checkJobId, rollupProducerKey } from "./sweep.js";
 import { actionsJobIdOf, type CheckRunRef } from "./fix-lane-gardener.js";
 import { failingRuleSuitesFromCiFailures, RULE_CHECKS_CHECK, topLevelTapFailures } from "./base-reproduction.js";
@@ -66,7 +67,12 @@ export interface GateRepairRule {
   gateRegex: RegExp | null;
   trigger?: (input: { changed: string[]; readHead: (path: string) => string | null; readBase: (path: string) => string | null }) => boolean;
 }
-export interface GateRepairObservation { pair: GateRepairPair; repairDiff: string }
+export interface GateRepairObservation {
+  pair: GateRepairPair;
+  repairDiff: string;
+  /** File contents at the green commit. Null means the file is absent there. */
+  repairSources?: ReadonlyMap<string, string | null>;
+}
 
 const STRING_LITERAL = /"(?:\\.|[^"\\])*"|'(?:\\.|[^'\\])*'/g;
 const matchesGate = (regex: RegExp, text: string): boolean => new RegExp(regex.source, regex.flags.replace(/[gy]/g, "")).test(text);
@@ -93,29 +99,36 @@ export function pureIdentifierRename(before: string, after: string, options: Ide
 }
 
 /** How one added line dodges the gate that matched one removed line, if it does. */
-function lineDodge(before: string, after: string, gateRegex: RegExp): "token-dodge" | "rename-dodge" | undefined {
+function lineDodge(before: string, after: string, gateRegex: RegExp, file?: string,
+  repairSources?: ReadonlyMap<string, string | null>): "token-dodge" | "rename-dodge" | undefined {
   for (const rebuilt of rebuiltTokens(after)) {
     for (const [literal] of before.matchAll(STRING_LITERAL)) {
       if (stringValue(literal) === rebuilt.value && before.replace(literal, "<token>") === after.replace(rebuilt.expression, "<token>")) return "token-dodge";
     }
   }
   const rename = pureIdentifierRename(before, after, { repeated: true, wordTokens: true });
-  if (rename && matchesGate(gateRegex, rename.old) && !matchesGate(gateRegex, rename.next)) return "rename-dodge";
+  if (rename && matchesGate(gateRegex, rename.old) && !matchesGate(gateRegex, rename.next)) {
+    const source = file === undefined ? undefined : repairSources?.get(file);
+    if (file !== undefined && typeof source === "string" && nameStillUsed(file, source, rename.old)) return undefined;
+    return "rename-dodge";
+  }
   return undefined;
 }
 
 /**
  * A repair is a dodge only when EVERY gated line it removes outside the gate's own files comes back as a token
- * rebuilt from literals or a pure rename. One gated line changed any other way is a genuine repair, whatever the
- * other hunks do; a comment or an unrelated line beside the dodge changes nothing.
+ * rebuilt from literals or a pure rename. The repaired tree can rule out a rename-only dodge when the old name
+ * is still used. A token-dodge keeps its precedence over rename evidence.
  */
-export function classifyGateRepair(pair: GateRepairPair, repairDiff: string, ownFiles: readonly string[], gateRegex: RegExp | null): GateRepairClass {
+export function classifyGateRepair(pair: GateRepairPair, repairDiff: string, ownFiles: readonly string[], gateRegex: RegExp | null,
+  repairSources?: ReadonlyMap<string, string | null>): GateRepairClass {
   const repairFiles = pair.repairFiles ?? [];
   if (pair.state !== "repaired" || !pair.greenSha || repairFiles.length === 0) return "genuine";
   if (repairFiles.every((file) => ownFiles.includes(file))) return "baseline-only";
   if (pair.triggered === false) return "off-subject";
   if (gateRegex === null) return "genuine";
   let dodge: "token-dodge" | "rename-dodge" | undefined;
+  let retainedRename = false;
   for (const hunk of repairHunks(repairDiff)) {
     if (hunk.file !== undefined && ownFiles.includes(hunk.file)) continue;
     const added = [...hunk.added];
@@ -128,11 +141,15 @@ export function classifyGateRepair(pair: GateRepairPair, repairDiff: string, own
       }
       const at = added.findIndex((after) => !matchesGate(gateRegex, after) && lineDodge(before, after, gateRegex) !== undefined);
       if (at < 0) return "genuine";
-      const kind = lineDodge(before, added[at]!, gateRegex)!;
-      if (dodge !== "token-dodge") dodge = kind;
+      // Keep the diff's line pairing so source evidence can only change a rename-dodge verdict.
+      const after = added[at]!;
+      const kind = lineDodge(before, after, gateRegex, hunk.file, repairSources);
+      if (kind === undefined) retainedRename = true;
+      else if (dodge !== "token-dodge") dodge = kind;
       added.splice(at, 1);
     }
   }
+  if (retainedRename && dodge !== "token-dodge") return "genuine";
   return dodge ?? "genuine";
 }
 
@@ -141,7 +158,7 @@ export function gateRepairCandidates(observations: readonly GateRepairObservatio
   for (const observation of observations) {
     const rule = rules.find((r) => r.gate === observation.pair.gate);
     if (!rule) continue;
-    const classification = classifyGateRepair(observation.pair, observation.repairDiff, rule.ownFiles, rule.gateRegex);
+    const classification = classifyGateRepair(observation.pair, observation.repairDiff, rule.ownFiles, rule.gateRegex, observation.repairSources);
     if (classification === "genuine") continue;
     log("gate.false_positive_suspected", { ...observation.pair, classification, recognizer: rule.recognizer, symbol: rule.symbol });
     const target = `gate-false-positive:${rule.gate}`;
@@ -384,16 +401,25 @@ async function readGateRepairObservations(rules: readonly GateRepairRule[], sour
       if (!implicated.length) { unavailable("no-enrolled-failed-suite", [pair.gate, ...failedSuites]); continue; }
       const raw = files.some(file => typeof file.patch !== "string")
         ? await readTextAsync(["api", comparePath, "-H", "Accept: application/vnd.github.diff"]) : "";
-      const repairDiff = files.map(file => `diff --git a/${file.filename} b/${file.filename}\n${
-        typeof file.patch === "string" ? file.patch : recoveredGateRepairPatch(file, raw, pair)}`).join("\n");
+      const repairDiff = files.map(file => {
+        const path = file.filename;
+        const patch = typeof file.patch === "string" ? file.patch : recoveredGateRepairPatch(file, raw, pair);
+        const destination = /\s/.test(path) ? `+++ b/${path}\n` : "";
+        return `diff --git a/${path} b/${path}\n${destination}${patch}`;
+      }).join("\n");
+      const hunks = repairHunks(repairDiff);
       for (const rule of implicated) {
         const before = await readComparison(`${api}/compare/${pr.base.sha}...${pair.redSha}`) as { merge_base_commit: { sha: string }; files: Array<{ filename: string }> };
         const readAt = async (sha: string, path: string): Promise<string | null> => {
           let value: { content?: string; encoding?: string };
           try {
-            value = await readJsonAsync(["api", `${api}/contents/${path}?ref=${sha}`]) as { content?: string; encoding?: string };
+            value = await readJsonAsync([...contentRestArgs(owner, name, path, sha), "-i"]) as { content?: string; encoding?: string };
           } catch (error) {
-            if (/\b404\b|Not Found/.test(String((error as Error)?.message ?? error))) return null;
+            const failure = error as { stdout?: string | Buffer; stderr?: string | Buffer; message?: string } | null;
+            const diagnostic = String(failure?.stderr ?? "").trim() || String(failure?.message ?? error);
+            // Legacy readers can report a 404 without stdout; a transport error with empty stdout got no response.
+            const legacyMissing = failure?.stdout === undefined && /^gh: (?:Not Found \(HTTP 404\)|HTTP 404)[ \t]*(?:\r?\n|$)/.test(diagnostic);
+            if (ghIncludedStatus(failure?.stdout) === 404 || legacyMissing) return null;
             throw error;
           }
           if (value.encoding !== "base64" || typeof value.content !== "string") throw new Error(`gate trigger content unreadable: ${path}@${sha}`);
@@ -401,7 +427,15 @@ async function readGateRepairObservations(rules: readonly GateRepairRule[], sour
         };
         const triggered = await evaluateTriggerAsync(rule, before.files.map((file) => file.filename),
           { head: pair.redSha, base: before.merge_base_commit.sha }, readAt);
-        observations.push({ pair: { ...pair, gate: rule.gate, repairFiles: files.map((file) => file.filename), triggered }, repairDiff });
+        const repairSources = new Map<string, string | null>();
+        const { gateRegex } = rule;
+        if (gateRegex !== null && pair.greenSha !== undefined) {
+          for (const { file, removed } of hunks) {
+            if (file === undefined || rule.ownFiles.includes(file) || repairSources.has(file)) continue;
+            if (removed.some((line) => matchesGate(gateRegex, line))) repairSources.set(file, await readAt(pair.greenSha, file));
+          }
+        }
+        observations.push({ pair: { ...pair, gate: rule.gate, repairFiles: files.map((file) => file.filename), triggered }, repairDiff, repairSources });
       }
     }
   }
@@ -428,7 +462,7 @@ function falsePositiveActions(deps: GardenerDeps, rules: readonly GateRepairRule
   const tally: Outcome = { trials: observations.length, successes: 0 };
   for (const observation of observations) {
     const rule = rules.find((rule) => rule.gate === observation.pair.gate);
-    if (rule && classifyGateRepair(observation.pair, observation.repairDiff, rule.ownFiles, rule.gateRegex) === "genuine") tally.successes++;
+    if (rule && classifyGateRepair(observation.pair, observation.repairDiff, rule.ownFiles, rule.gateRegex, observation.repairSources) === "genuine") tally.successes++;
   }
   if (!observations.length) return { actions: [], tally };
   const layout = resolveRepoLayout(deps.repoRoot);
@@ -486,8 +520,10 @@ export interface GateDefuseSources {
   ghJson?: (args: string[]) => Promise<unknown>;
   ghText?: (args: string[]) => Promise<string>;
   /** Runs one test file with the clock shifted `shiftDays` ahead: true when it passes. Throws when
-   *  the run reaches no verdict. Default {@link runSuiteShifted} in the repo checkout. */
+   *  the run reaches no verdict. Legacy single-file override; the default runs batches. */
   runSuite?: (file: string, shiftDays: number) => boolean;
+  /** Runs each offset as one batch; default {@link runSuitesShifted} in the repo checkout. */
+  runSuites?: (files: readonly string[], shiftDays: number) => Map<string, ShiftedSuiteResult>;
   /** W1-T14834: the ops catalog the defuse and false-positive filings also dedupe against. Absent: the awaited
    *  pass reads the instance's once; the synchronous pass reads none, as before. */
   opsSnapshot?: OpsCatalogSnapshot;
@@ -590,21 +626,24 @@ function runShiftedChild(repoRoot: string, files: readonly string[], shiftDays: 
   }
 }
 
+export function runSuiteShifted(repoRoot: string, file: readonly string[], shiftDays: number, options?: ShiftedSuiteOptions): Map<string, ShiftedSuiteResult>;
 export function runSuiteShifted(repoRoot: string, file: string, shiftDays: number, options: ShiftedSuiteOptions & { measure: true }): ShiftedSuiteMeasurement;
 export function runSuiteShifted(repoRoot: string, file: string, shiftDays: number, options?: ShiftedSuiteOptions & { measure?: false }): boolean;
 /** Shared runner: measured TAP counts prove a crossing (W1-T7812) only when the named file
  *  reaches its own summary (W1-T8380). A partial exit 0 reaches no verdict. */
-export function runSuiteShifted(repoRoot: string, file: string, shiftDays: number, {
+export function runSuiteShifted(repoRoot: string, file: string | readonly string[], shiftDays: number, {
   execFile = execFileSync,
   measure = false,
-}: ShiftedSuiteOptions & { measure?: boolean } = {}): ShiftedSuiteMeasurement | boolean {
+}: ShiftedSuiteOptions & { measure?: boolean } = {}): ShiftedSuiteMeasurement | boolean | Map<string, ShiftedSuiteResult> {
+  // Both entry points share the existing executor seam; batching adds no blocking executor.
+  if (typeof file !== "string") return measureSuitesShifted(repoRoot, file, shiftDays, execFile);
   const { judge, status, output, tap, verdict, agree } = runShiftedChild(repoRoot, [file], shiftDays, () => [], execFile);
   const { tests, pass, fail, cancelled, skipped, todo } = tap;
   if (tests === 0 || cancelled > 0 || pass + fail === 0 || tests !== pass + fail + cancelled + skipped + todo || (status !== 0 && fail === 0) || (status === 0 && fail > 0)) {
     throw new Error(`shifted suite ${file}: incomplete TAP verdict (exit ${status}, tests ${tests}, pass ${pass}, fail ${fail}, cancelled ${cancelled})`);
   }
   const wrapper = `# Subtest: ${relative(repoRoot, resolve(repoRoot, file))}`;
-  if (!output.split("\n").some((line) => line.startsWith("# Subtest: ") && line !== wrapper)) {
+  if (!output.split("\n").some((line) => line.trimStart().startsWith("# Subtest: ") && line !== wrapper)) {
     throw new Error(`shifted suite ${file}: no named tests in TAP verdict`);
   }
   agree();
@@ -624,7 +663,11 @@ export type ShiftedSuiteResult = ShiftedSuiteMeasurement | { error: Error };
  * A one-file batch is {@link runSuiteShifted}'s own judged run. A file whose child never reached its own
  * summary maps to `{ error }`; a run with no verdict at all (no summary, timeout, disagreeing tally) throws.
  */
-export function runSuitesShifted(repoRoot: string, files: readonly string[], shiftDays: number, { execFile = execFileSync }: ShiftedSuiteOptions = {}): Map<string, ShiftedSuiteResult> {
+export function runSuitesShifted(repoRoot: string, files: readonly string[], shiftDays: number, options: ShiftedSuiteOptions = {}): Map<string, ShiftedSuiteResult> {
+  return runSuiteShifted(repoRoot, files, shiftDays, options);
+}
+
+function measureSuitesShifted(repoRoot: string, files: readonly string[], shiftDays: number, execFile: NonNullable<ShiftedSuiteOptions["execFile"]>): Map<string, ShiftedSuiteResult> {
   if (files.length === 1) {
     const [file] = files as [string];
     try {
@@ -753,15 +796,24 @@ function defuseCandidates(
     .map((t) => t.origin);
   const open = sources.openOrigins ? sources.openOrigins() : (JSON.parse(run("gh", ["pr", "list", "--state", "open", "--limit", "1000", "--json", "body"])) as Array<{ body: string }>).flatMap((pr) => [...pr.body.matchAll(/expiring-fixture:test\/[^\s"'`]+\.test\.ts/g)].map((m) => m[0]));
   const covered = new Set([...queued, ...catalogOrigins({ tasks: [] }, sources.opsSnapshot), ...open]);
-  const runSuite = sources.runSuite ?? ((file: string, days: number) => runSuiteShifted(deps.repoRoot, file, days));
-  return [...byFile.values()].flatMap((finding): GateGardenAction[] => {
-    const target = `expiring-fixture:${finding.file}`;
+  const findings = [...byFile.values()].filter((finding) => {
     if ([...covered].some((origin) => origin?.startsWith("expiring-fixture:") &&
       sameTestFile(origin.slice("expiring-fixture:".length), finding.file))) {
       deps.log("gate_garden.defuse_deferred", defuseEvidence(finding, leadDays));
-      return [];
+      return false;
     }
-    const verdict = confirmDefuse(deps, finding, run, runSuite);
+    return true;
+  });
+  const runSuites = sources.runSuites ?? (sources.runSuite
+    ? (files: readonly string[], days: number) => new Map(files.map((file): [string, ShiftedSuiteResult] => {
+      try { return [file, { passed: sources.runSuite!(file, days), pass: 0, tests: 1 }]; }
+      catch (error) { return [file, { error: error as Error }]; }
+    }))
+    : (files: readonly string[], days: number) => runSuitesShifted(deps.repoRoot, files, days));
+  const verdicts = confirmDefuse(deps, findings, run, runSuites);
+  return findings.flatMap((finding): GateGardenAction[] => {
+    const target = `expiring-fixture:${finding.file}`;
+    const verdict = verdicts.get(finding.file);
     if (verdict !== "confirmed" && verdict !== "control_failed") return [];
     return [{ class: "defuse", target, file: finding.file,
       edit: { kind: "defuse", finding, leadDays, urgent: finding.daysLeft <= probes.ef!.MARGIN_DAYS,
@@ -992,25 +1044,53 @@ export function renderHeadroomShard(f: HeadroomFinding, taskId: string) {
  * run with no verdict is ledgered `run_error` and retried next pass, never read as red.
  * A control red is filed too: the CI census blocks main on that verdict inside its 24 h tier (2026-11-01).
  */
-function confirmDefuse(deps: GardenerDeps, f: ExpiringFixture, run: (cmd: string, args: string[]) => string, runSuite: (file: string, days: number) => boolean): DefuseVerdict | undefined {
-  const crossingDate = fixedClock(f.expiresAt).iso();
-  const evidence = { file: f.file, line: f.line, crossingDate };
+function confirmDefuse(deps: GardenerDeps, findings: ExpiringFixture[], run: (cmd: string, args: string[]) => string,
+  runSuites: (files: readonly string[], days: number) => Map<string, ShiftedSuiteResult>): Map<string, DefuseVerdict> {
   const path = join(deps.stateDir, DEFUSE_VERDICTS_FILE);
   const memo = (existsSync(path) ? readJson(path) : {}) as Record<string, DefuseVerdict>;
-  const key = `${run("git", ["hash-object", "--", f.file]).trim()}:${crossingDate.slice(0, 10)}`;
-  let verdict = memo[key];
-  if (!verdict) {
-    try {
-      verdict = !runSuite(f.file, DEFUSE_CONTROL_SHIFT_DAYS) ? "control_failed"
-        : runSuite(f.file, Math.ceil(f.daysLeft) + 1) ? "shifted_passed" : "confirmed";
-    } catch (e) {
-      deps.log("gate_garden.defuse_unconfirmed", { ...evidence, outcome: "run_error", error: String(e) });
-      return undefined;
+  const verdicts = new Map<string, DefuseVerdict>();
+  const pending = findings.map(f => ({ f, crossingDate: fixedClock(f.expiresAt).iso(),
+    key: `${run("git", ["hash-object", "--", f.file]).trim()}:${fixedClock(f.expiresAt).iso().slice(0, 10)}` }))
+    .filter(({ f, key }) => {
+      if (!memo[key]) return true;
+      verdicts.set(f.file, memo[key]);
+      return false;
+    });
+  const batch = (files: string[], days: number): Map<string, ShiftedSuiteResult> => {
+    if (files.length === 0) return new Map();
+    try { return runSuites(files, days); }
+    catch (error) { return new Map(files.map(file => [file, { error: error as Error }])); }
+  };
+  const controls = batch(pending.map(({ f }) => f.file), DEFUSE_CONTROL_SHIFT_DAYS);
+  const groups = new Map<number, string[]>();
+  for (const { f } of pending) {
+    const control = controls.get(f.file);
+    if (control && "passed" in control && control.passed) {
+      const days = Math.ceil(f.daysLeft) + 1;
+      const files = groups.get(days) ?? [];
+      files.push(f.file);
+      groups.set(days, files);
     }
-    writeAtomic(path, JSON.stringify({ ...memo, [key]: verdict }, null, 2) + "\n");
+  }
+  const shifted = new Map<string, ShiftedSuiteResult>();
+  for (const [days, files] of groups) for (const [file, result] of batch(files, days)) shifted.set(file, result);
+  for (const { f, key, crossingDate } of pending) {
+    const evidence = { file: f.file, line: f.line, crossingDate };
+    const control = controls.get(f.file);
+    const result = control && "passed" in control && !control.passed ? control : shifted.get(f.file);
+    const error = !control || "error" in control ? control : !result || "error" in result ? result : undefined;
+    if (!control || "error" in control || !result || "error" in result) {
+      deps.log("gate_garden.defuse_unconfirmed", { ...evidence, outcome: "run_error",
+        error: String(error && "error" in error ? error.error : "missing batch verdict") });
+      continue;
+    }
+    const verdict = !control.passed ? "control_failed" : result.passed ? "shifted_passed" : "confirmed";
+    memo[key] = verdict;
+    verdicts.set(f.file, verdict);
+    writeAtomic(path, JSON.stringify(memo, null, 2) + "\n");
     if (verdict !== "confirmed") deps.log("gate_garden.defuse_unconfirmed", { ...evidence, outcome: verdict });
   }
-  return verdict;
+  return verdicts;
 }
 
 function defuseEvidence(f: ExpiringFixture, leadDays: number): Record<string, unknown> {

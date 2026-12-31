@@ -41,8 +41,10 @@ happens is a **row** in the **ledger**.
 | Term | Meaning | Do not use | Source |
 |---|---|---|---|
 | plan | The master plan and every task. | backlog (for the whole plan), roadmap | `docs/architecture.md` |
-| task | One unit of planned work, with an id, acceptance criteria and a risk. | ticket, item, shard | `docs/architecture.md` |
-| task file | The YAML file under `plan/tasks.d/` that holds one task. | shard, plan record, task record | `docs/architecture.md` |
+| task | One unit of planned work, with an id, acceptance criteria and a risk. | ticket, item, shard (for this meaning) | `docs/architecture.md` |
+| task file | The YAML file under `plan/tasks.d/` that holds one task. | shard (for this meaning), plan record, task record | `docs/architecture.md` |
+| shard | One task record. | task file (for this meaning) | `plan/tasks.d/` |
+| rung | One stage in a sequence of work. | step (for this meaning) | `plan/` |
 | queue | The tasks that are ready to build, in priority order. | backlog (for this meaning) | `src/lib/queue-judge-gardener.ts` |
 | filing | Adding a task to the plan through a pull request. | minting, registering | `src/lib/machine-filing.ts` |
 | amendment | A reviewed change to a task that is already filed. | edit, tweak | `src/lib/proof-amendment.ts` |
@@ -141,7 +143,7 @@ A caretaker is a part of the fleet that looks after the fleet itself. Each kind 
 | gardener | Improves something the fleet owns, then measures whether it helped. Each has a name, such as the flow gardener. | garden, optimizer | `src/lib/gardener.ts` |
 | overseer | The gardener that watches the other gardeners. | supervisor | `src/lib/gardener-overseer.ts` |
 | janitor | Removes what is finished: old workspaces and temporary files. | cleaner, sweeper | `deploy/mac/JANITOR.md` |
-| reaper | Removes what was abandoned: branches, clones and processes with no owner. | janitor (for this meaning), killer | `src/lib/clone-reaper.ts` |
+| reaper | Removes abandoned resources such as worktrees and worker homes. | janitor (for this meaning), killer | `src/lib/worker-home.ts` |
 | tuner | Adjusts one setting from a measurement, such as a memory limit. | optimizer | `deploy/memory-high-tuner.sh` |
 | watchdog | Restarts or reports something that stopped making progress. | monitor, guardian | `src/lib/progress-watchdog.ts` |
 

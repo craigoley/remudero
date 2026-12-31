@@ -216,19 +216,19 @@ test("Foundry Opus reports a failed tool instead of continuing a fabricated chai
   try {
     let sent = 0;
     const result = await spawnOpenWeightWorker({
-      cwd: f.root, workerHome: join(f.root, "home"), prompt: "Read the file", tools: ["Read"],
+      cwd: f.root, workerHome: join(f.root, "home"), prompt: "Change the file", tools: ["Read", "Edit"],
       maxTurns: 3, cashSqueezed: true, env, clock: fixedClock(NOW),
       fetchImpl: async () => {
         sent++;
         return new Response(JSON.stringify({
           id: "msg-tool", stop_reason: "tool_use",
-          content: [{ type: "tool_use", id: "tool-1", name: "read_file", input: { path: "../outside.txt" } }],
+          content: [{ type: "tool_use", id: "tool-1", name: "edit_file", input: { path: "../outside.txt", old_string: "a", new_string: "b" } }],
           usage: { input_tokens: 50, output_tokens: 20 },
         }), { status: 200 });
       },
     }, f.config, { model: "claude-opus-5-5", effort: "medium" });
     assert.equal(result.isError, true);
-    assert.match(result.stderr, /cash Opus tool read_file failed: tool path escapes/);
+    assert.match(result.stderr, /cash Opus tool edit_file failed: tool path escapes/);
     assert.equal(sent, 1, "a failed tool must not buy or run another model turn");
   } finally { f.cleanup(); }
 });

@@ -425,7 +425,7 @@ test("W1-T2735: listTrackedScripts really shells git and returns only executable
   assert.ok(tracked.length > 10, `expected the real scripts/ corpus; got ${tracked.length}`);
   assert.ok(tracked.every((f) => f.startsWith("scripts/")), "every entry is under scripts/");
   assert.ok(tracked.every((f) => mod.EXECUTABLE_RE.test(f)), "data files (*.json) are not executables");
-  const control = execFileSync("git", ["ls-files", "scripts/"], { cwd: REPO_ROOT, encoding: "utf8" });
+  const control = execFileSync("git", ["ls-files", "scripts/"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 });
   assert.ok(control.includes("scripts/coverage-baseline.json"), "control: git DOES list the json data files");
   assert.ok(!tracked.includes("scripts/coverage-baseline.json"), "and the filter drops them");
 });

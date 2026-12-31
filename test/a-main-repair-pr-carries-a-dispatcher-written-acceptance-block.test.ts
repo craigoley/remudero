@@ -265,7 +265,7 @@ test("W1-T8572: an undialected no-test-file body is ledgered and never opened as
     assert.ok(!pr.body!.includes(`| ${PROSE}`), "the inert bullet is never opened as written");
     assert.deepEqual(
       parseAcceptanceBlock(pr.body!).map((c) => c.proof),
-      ['grep: "refresh\\.clearance", in src/lib/ledger.ts'],
+      ['grep: refresh\\.clearance in src/lib/ledger.ts'],
       "one grep of a line the pushed fix adds",
     );
     assert.deepEqual(inertAcceptanceProofs(pr.body!), []);
@@ -426,11 +426,11 @@ test("W1-T13351: a worker proof the gate would grade stale at the base is replac
   try {
     assert.equal(await h.run(req), FIX_PR);
     assert.deepEqual(graded, [`unit test: ${STALE_SUITE}`], "the opened body's proof was graded at the base");
-    assert.deepEqual(parseAcceptanceBlock(h.opened[0]!.body!).map((c) => c.proof), ['grep: "refresh\\.clearance", in src/lib/ledger.ts']);
+    assert.deepEqual(parseAcceptanceBlock(h.opened[0]!.body!).map((c) => c.proof), ['grep: refresh\\.clearance in src/lib/ledger.ts']);
     const row = rowsOf(h.ledgerPath, "main-repair.stale_proofs").at(-1);
     assert.deepEqual(row?.stale_proofs, [`unit test: ${STALE_SUITE}`]);
     assert.equal(row?.resolution, "rewritten");
-    assert.equal(row?.anchor, 'grep: "refresh\\.clearance", in src/lib/ledger.ts');
+    assert.equal(row?.anchor, 'grep: refresh\\.clearance in src/lib/ledger.ts');
   } finally { h.cleanup(); }
 });
 

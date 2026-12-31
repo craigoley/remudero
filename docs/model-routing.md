@@ -88,9 +88,10 @@ reaches this garden. To stop one step, create `state/MODEL-ADOPTION_OFF-<step>`;
 close its PR.
 
 **A trial that can't win on cost hands over.** A record that waits for another (`after`) may name `afterSettled`. Once both
-arms of the earlier trial have that many settled tasks, and its candidate costs more than it may to win, the daily pass writes
-`handed_over` on its `model_trial.result` row, with the figures. New tasks then go to the waiting trial. The earlier one keeps
-the tasks it has entered and ends when they have settled. No success rate is read for this, so the earlier result isn't biased.
+arms of the earlier trial have taken that many tasks, half of them have settled, and its candidate costs more than it may to
+win, the daily pass writes `handed_over` on its `model_trial.result` row, with the figures. New tasks then go to the waiting
+trial. The earlier one keeps the tasks it has taken and ends when they have settled, so it ends with at least that number. No
+success rate is read for this, so the earlier result isn't biased.
 
 **A same-price Codex release takes the same steps.** The successor watch records the Codex account's
 catalog in `state/codex-release-watch.json`. A release is a newer generation of a family that leads a
@@ -255,6 +256,28 @@ The earlier Luna-first balanced experiment preferred `gpt-5.6-luna`, then `gpt-5
 Historical assignments, ledger entries, telemetry and experiment receipts keep their original
 model IDs so results can still be compared with the current ladder. Cash deployment ordering
 continues to use measured task shapes, context limits, and per-request receipts.
+
+### A measured share of balanced builds can go to the headroom auction (W1-T20385)
+
+Balanced work prefers Codex, so a balanced build goes there also while Claude has room to spare.
+`capabilities.preference_cohort` in `.remudero/mounts.yaml` names a sample of builds that enter the
+normal auction then, which weighs both subscriptions by headroom and time to reset.
+
+- `share` is the part of the builds in the sample, from 0 to 1. **The shipped value is 0: no build
+  moves.** The task id decides, so every attempt at a task gets the same answer.
+- A sampled build leaves its preference only when Claude's reading is fresh, each of its windows
+  has more than `review_reserve_percent` left, and no green pull request waited for a review when
+  the daemon let the build in. In every other case, and when a reading is missing, it goes to
+  Codex at once.
+- A later turn of a build that began on Codex stays there: a new provider would start from a
+  summary only.
+- Only builds are sampled. Reviews, fix rounds and an operator's own provider choice are not. The
+  auction for a sampled build has the same credits and cash limits as before.
+- The `worker.assignment` row keeps the answer in `routing.capabilityPreference.cohort`: the
+  cohort's `id` and an `outcome`. The sample is drawn last: `stood-aside` is a build the auction
+  placed, `not-sampled` is one that could have moved and is the group to compare with, and any other
+  word is the reason a build could not move.
+- To roll back, set `share` to 0. Change `id` for a new sample.
 
 ## What is measured
 
@@ -686,6 +709,26 @@ judge replay; a decision model gets the judge replay only. A replay that stopped
 refusal is not marked trialed and is tried again on a later pass. The figures are kept in
 `state/judge-shadow-pool.json`, and the proposal adds a table of them beside the inbox-draft table,
 naming each model that stays out and why.
+
+## Optional shadow reviews on Codex share one budget
+
+W1-T20384. After a live review by Claude, the same head can be reviewed once more on Codex. That shadow
+review publishes nothing; it is evidence about the reviewers (`src/lib/review-shadow-pairs.ts`).
+`.remudero/review-shadow-budget.json` bounds how many of them run:
+
+- `mode` is `off`, `observe` or `enforce`. Under `observe` every shadow runs as before, and its
+  `review.shadow_pair` row says in `review_budget` what the budget would have decided.
+- `shares` gives the share of heads to sample, by task risk and then by live reviewer model; `*` covers
+  every other model. The draw is a hash of the pull request and the commit, so it does not depend on the
+  verdict or the hour.
+- `maxPer24h` is the most heads admitted in any 24 hours by all instances together. It is a backstop for
+  a busy day. A limit that is reached every day leaves out the heads that come late, so lower a share
+  instead. The count is one SQLite file beside `workerProviders.fleetCashAllowancePath`. An instance
+  without that path has no fleet count, and under `enforce` it starts no shadow on Codex.
+
+A waiting live review, a restart that waits, and the capacity readings still decide first. A place is taken
+last and is not given back. Shadows on Claude, the reviews of a model trial and the known-answer cases are
+not counted. To undo the budget, set `mode` to `observe` or `off`, or revert the change.
 
 ## Rollback
 

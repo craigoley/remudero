@@ -37,6 +37,25 @@ if [ -n "$MARKERS" ]; then
   exit 1
 fi
 
+# Keep these names in parity with SANDBOX_PLACEHOLDER_ROOT_NAMES in src/lib/porcelain-status.ts.
+# Read index sizes, not working files: the sandbox can recreate or remove a placeholder after staging.
+PLACEHOLDERS=()
+while IFS= read -r -d '' PLACEHOLDER_PATH; do
+  case "$PLACEHOLDER_PATH" in
+    .bash_profile|.bashrc|.gitconfig|.gitmodules|.idea|.mcp.json|.profile|.ripgreprc|.vscode|.zprofile|.zshrc) ;;
+    .claude/*) [[ "$PLACEHOLDER_PATH" =~ ^\.claude/[^/]+$ ]] || continue ;;
+    *) continue ;;
+  esac
+  if [ "$(git cat-file -s ":$PLACEHOLDER_PATH")" = 0 ]; then
+    PLACEHOLDERS+=("$PLACEHOLDER_PATH")
+  fi
+done < <(git diff --cached --name-only --diff-filter=ACMR -z)
+if [ "${#PLACEHOLDERS[@]}" -gt 0 ]; then
+  echo "pre-commit refused: empty sandbox placeholders are staged. Remove them before committing:" >&2
+  printf '  %s\n' "${PLACEHOLDERS[@]}" >&2
+  exit 1
+fi
+
 # W1-T7741: the cold count took 48 s, so restrict it to staged src/test .ts/.mjs files.
 # Counts only, as in the author gate; bounded TAP suites stay in CI, as pre-push directs.
 if git diff --cached --name-only | grep -qE '^(src|test)/.*\.(ts|mjs)$'; then

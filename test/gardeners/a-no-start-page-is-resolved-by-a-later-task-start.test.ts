@@ -157,5 +157,5 @@ test("W1-T16311 criterion 1: the production port reads run.start and dispatch.cl
     },
   });
   assert.deepEqual(ports.queueDispatchStartAfter?.(T), { runId: "W1-T9-2", ts: "2026-12-09T00:00:00.000Z" });
-  assert.deepEqual(reads, [{ steps: ["run.start", "dispatch.claim"], since: T }]);
+  assert.deepEqual(reads, [{ steps: ["run.start", "dispatch.claim", "daemon.spawn_infra_blocked"], since: T }]);
 });

@@ -8,7 +8,7 @@
  * | `task_question` | core's `plan/questions.ndjson`: a QUESTION with no later answer for its task, on an open task | `POST /v1/questions/answer {taskId, answer}` |
  * | `task_question` | a queued task's `needs_input` question with no answer (W1-T13940) | `POST /v1/questions/answer {taskId, answer}` |
  * | `manual_approval` | a board task whose open escalation is class MANUAL | `POST /v1/manual/approve {taskId, issueUrl}` |
- * | `escalation` | any other open escalation on the board | `POST /v1/escalation/mark-handled {taskId, issueUrl, class, disposition}` |
+ * | `escalation` | every open escalation on the board, including MANUAL beside Approve | `POST /v1/escalation/mark-handled {taskId, issueUrl, class, disposition}` |
  *
  * An escalation is answered on its OWN instance: another instance's routes are `/v1/i/<instance>/…`.
  *
@@ -155,20 +155,63 @@ export function instanceAnswerPath(instance: string, isCore: boolean, path: stri
   return isCore ? path : `/v1/i/${instance}/${path.slice("/v1/".length)}`;
 }
 
-/** Each open escalation on the board with an issue to act on: MANUAL ones are approved, the rest marked handled, each on its own instance's route. */
-export function escalationDecisions(instance: string, tasks: readonly BoardRow[], opened: ReadonlyMap<string, { class?: string; ts?: string }>, isCore = true): NowDecision[] {
+export interface SnoozedEscalation {
+  taskId: string;
+  issueUrl: string;
+  snoozedUntil: string;
+}
+
+interface EscalationSnoozeContext {
+  rows: ReadonlyArray<Record<string, unknown>>;
+  nowMs: number;
+  snoozed: SnoozedEscalation[];
+}
+
+function escalationSnoozes(rows: EscalationSnoozeContext["rows"]) {
+  const snoozes = new Map<string, { at: number; until: string }>();
+  const opened = new Map<string, number>();
+  const deduped = new Map<string, number>();
+  for (const row of rows) {
+    const at = typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
+    if (!Number.isFinite(at) || typeof row.task_id !== "string") continue;
+    if (row.step === "escalation.issue_opened") {
+      opened.set(row.task_id, Math.max(opened.get(row.task_id) ?? -Infinity, at));
+    } else if (row.step === "escalation.deduped" && typeof row.issue_url === "string") {
+      const key = JSON.stringify([row.task_id, row.issue_url]);
+      deduped.set(key, Math.max(deduped.get(key) ?? -Infinity, at));
+    } else if (row.step === "panel.escalation_marked_handled" && row.disposition === "snoozed_until"
+      && typeof row.issue_url === "string" && typeof row.snoozed_until === "string"
+      && at >= (snoozes.get(row.issue_url)?.at ?? -Infinity)) {
+      snoozes.set(row.issue_url, { at, until: row.snoozed_until });
+    }
+  }
+  return { snoozes, opened, deduped };
+}
+
+/** Each open escalation with an issue offers mark-handled; MANUAL also offers Approve, each on its own instance's route. */
+export function escalationDecisions(instance: string, tasks: readonly BoardRow[], opened: ReadonlyMap<string, { class?: string; ts?: string }>,
+  isCore = true, context?: EscalationSnoozeContext): NowDecision[] {
+  const history = context && escalationSnoozes(context.rows);
   return tasks.flatMap((t): NowDecision[] => {
     if (!t.needsHuman || !t.escalationIssueUrl) return [];
+    const snooze = history?.snoozes.get(t.escalationIssueUrl);
+    if (context && history && snooze && Date.parse(snooze.until) > context.nowMs
+      && (history.opened.get(t.taskId) ?? -Infinity) <= snooze.at
+      && (history.deduped.get(JSON.stringify([t.taskId, t.escalationIssueUrl])) ?? -Infinity) <= snooze.at) {
+      context.snoozed.push({ taskId: t.taskId, issueUrl: t.escalationIssueUrl, snoozedUntil: snooze.until });
+      return [];
+    }
     const row = opened.get(t.taskId);
     const cls = row?.class;
     const askedAt = t.escalationOpenedAt ?? row?.ts;
     const title = firstLine(t.escalationTitle ?? t.title, TITLE_CHARS) || t.taskId;
     const base = { instance, taskId: t.taskId, title, prompt: bounded(t.escalationTitle ?? t.title), ...(askedAt ? { askedAt } : {}) };
+    const decisions: NowDecision[] = [];
     if (cls === "MANUAL") {
-      return [{ ...base, id: `manual:${t.taskId}:${t.escalationIssueUrl}`, kind: "manual_approval",
-        answer: { method: "POST", path: instanceAnswerPath(instance, isCore, "/v1/manual/approve"), tier: ESCALATION_OPTION_ROUTES["/v1/manual/approve"], fields: { taskId: t.taskId, issueUrl: t.escalationIssueUrl }, input: "none" } }];
+      decisions.push({ ...base, id: `manual:${t.taskId}:${t.escalationIssueUrl}`, kind: "manual_approval",
+        answer: { method: "POST", path: instanceAnswerPath(instance, isCore, "/v1/manual/approve"), tier: ESCALATION_OPTION_ROUTES["/v1/manual/approve"], fields: { taskId: t.taskId, issueUrl: t.escalationIssueUrl }, input: "none" } });
     }
-    return [{ ...base, id: `escalation:${t.taskId}:${t.escalationIssueUrl}`, kind: "escalation", options: [...ESCALATION_DISPOSITIONS],
+    return [...decisions, { ...base, id: `escalation:${t.taskId}:${t.escalationIssueUrl}`, kind: "escalation", options: [...ESCALATION_DISPOSITIONS],
       answer: { method: "POST", path: instanceAnswerPath(instance, isCore, "/v1/escalation/mark-handled"), tier: ESCALATION_OPTION_ROUTES["/v1/escalation/mark-handled"],
         fields: { taskId: t.taskId, issueUrl: t.escalationIssueUrl, class: cls ?? "UNKNOWN" }, input: "choice" } }];
   });

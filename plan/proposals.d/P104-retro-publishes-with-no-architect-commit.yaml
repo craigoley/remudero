@@ -1,0 +1,25 @@
+# P104 — minted by R161 (RETRO-1798559312732). Highest prior id was P103 across the records and the MASTER-PLAN index.
+# A retro whose Architect commits nothing still opens and merges a PR, and its marker still advances. In
+# src/run-task.ts `regenerateHarnessArtifacts()` commits docs/ORIENTATION.md before the guard
+# `commitsAhead(worktreePath, "origin/main") === 0` runs. ORIENTATION carries a fresh timestamp, so there is always a
+# harness commit to count and the guard fires only if regeneration itself fails. The marker then moves past runs no retro wrote up.
+# W1-T14916 (#20970) named this outcome and closed one entrance to it: a worker that never started
+# (`worker.notStarted`). A worker that starts and leaves no commit still reaches publication.
+# Evidence, read in git: #25294, #25322, #25348 and #25366 (2026-12-29T04:24Z to 11:36Z) are four consecutive retro
+# PRs that change only docs/ORIENTATION.md. The 32 retro plan-syncs before them, from #23583 on, all change
+# MASTER-PLAN.md. The four windows held 160 runs and 57 ships absent from the SHIPPED log until R161 added them from
+# the committed ORIENTATION files.
+# Not known: why the four Architects left no commit. That needs their ledger rows (`retro.synthesized` subtype and
+# stop reason), which the gather does not print.
+# Remedy: count the Architect's own commits before the harness adds any, and at zero log `retro.no_op`, publish
+# nothing and leave the marker where it was. A resumed draft already carries the Architect's patch and must still
+# publish.
+# Distinct from P69 (a retro PR cannot be credited): here the PR has nothing in it to credit. Distinct from P70 (a
+# window re-reads old merges): here a window is skipped, not repeated.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
+# identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P104
+title: 'A retro whose Architect commits nothing still publishes the regenerated ORIENTATION and moves the marker past runs nobody read'
+status: open
+falsifier: 'grep: architectCommitCount in src/run-task.ts'
+source: 'R161 mint'

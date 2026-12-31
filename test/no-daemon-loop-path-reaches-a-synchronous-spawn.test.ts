@@ -18,7 +18,19 @@
 // @source-text-subject: src/**/*.ts — the claim is a property of EVERY function the loop can reach,
 // including paths no single execution drives; the same shape as test/gh-transport-census.
 import assert from "node:assert/strict";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
+
+import type { Config } from "#src/lib/config.js";
+import { parkedVerifyHumanCandidateTasks } from "#src/lib/measurement-cadence.js";
+import { loadPlan, type Task } from "#src/lib/plan.js";
+import { readMergeCreditedTaskIdsAsync } from "#src/lib/status.js";
+import { buildOpenPrViewsAsync } from "#src/lib/tick-read-worker.js";
+import { namesIn } from "#test/helpers/daemon-loop-walk.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 import { codeOnly, factoryNames, loopCensusFunctions, loopReachable, MODULE_LOAD, splitObjectLiteral, topLevelFunctions, type Fn } from "./helpers/daemon-loop-walk.js";
 
@@ -78,8 +90,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   defaultListProcesses: 1,
   defaultMeasurementCadenceGitLog: 2,
   defaultMergeEvidenceLog: 2,
-  defaultOpenFileCount: 1,
-  defaultOriginOf: 1,
   defaultPlanRepairGit: 1,
   defaultPreflightSpawn: 1,
   defaultProbeLiveGitProcess: 1,
@@ -88,7 +98,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   defaultPushExec: 2,
   defaultReadMarkers: 1,
   defaultReadRemoteHead: 1,
-  defaultReadRemoteHeadSha: 1,
   defaultReconGhExec: 1,
   defaultRegistryLockSleep: 1,
   defaultRetroDiffText: 1,
@@ -127,7 +136,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   fixCommand: 1,
   fixRebaseMergeFactsFromRest: 2,
   fixRungCiFailures: 1,
-  gardenCheckout: 3,
   ghAlertGateway: 1,
   ghEscalationAnswerGateway: 1,
   ghExec: 4,
@@ -168,10 +176,8 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   mergedTriageSubjects: 1,
   openPrFileScopes: 1,
   openPrMintTexts: 1,
-  opportunityIntakePortsOver: 1,
   originUrlAtCut: 1,
   pinnedConfigValue: 1,
-  planPrPreflightAtCommit: 1,
   planSafetyGitSync: 1,
   postReviewPending: 1,
   prepareDefuseTaskIds: 1,
@@ -229,7 +235,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   run: 1,
   runCoverageImprovementCadence: 1,
   runGhPrCreate: 1,
-  runInTree: 1, // W1-T9660: via defaultPreflightChecks; W1-T9695/W1-T9696/W1-T9734/W1-T9735 moved the boot sweep, daemon landContent, CI-learning, daemon feedback captures, decision records, alert status flips, fold debt and knowledge garden off it; by name only, the planPrPreflight option and the sweepFeedbackLanding dep
   runMachineFilingJudge: 1,
   runNpmScriptViaSpawn: 1,
   runPrewarmChannelsSync: 1,
@@ -323,7 +328,6 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   productionIssueRevalidationPorts: 1,
   productionMachineFilingJudgePorts: 2,
   productionMechanicalPort: 2,
-  productionOpportunityOutcomePorts: 1,
   projectPlan: 1,
   readBacklogLedgerRecords: 1,
   readCiFrictionLedgerRecords: 1,
@@ -436,6 +440,7 @@ const WHOLE_CORPUS_LOOP_BASELINE: Readonly<Record<string, number>> = {
   createWipeTestEvidenceReader: 1,
   daemonCommand: 2,
   decideCashTrial: 1,
+  defaultVerifyHumanCadenceResult: 1,
   evaluateForeignPauseDetectors: 1,
   evaluateIdleCapacityDetectors: 1,
   evaluateReviewerHealthNow: 2,
@@ -458,10 +463,8 @@ const WHOLE_CORPUS_LOOP_BASELINE: Readonly<Record<string, number>> = {
   measurementCadenceDigestUnion: 1,
   mirrorReviewReasons: 1,
   observeAdmissionFlow: 1,
-  openOpportunityOutcomePorts: 1,
   pairLiveReview: 1,
   primaryShadowOperatorChannel: 1,
-  productionOpportunityOutcomePorts: 2,
   randomisedRecommendationSource: 1,
   readActionRows: 1,
   readDelegationProfiles: 1,
@@ -484,7 +487,6 @@ const WHOLE_CORPUS_LOOP_BASELINE: Readonly<Record<string, number>> = {
   readTestGardenFlakeRows: 1,
   recentRows: 1,
   reclaimSilentDispatchClaim: 1,
-  reconcileManagedImprovementEffects: 1,
   recordWorkerProvidersAtStart: 1,
   resolveLedgerUnion: 1,
   retroTriggerCheck: 1,
@@ -699,7 +701,7 @@ function mergePlanReadRefusals(fns: Fn[]): string[] {
 }
 
 test("census: the seed and the population are real, so the walk cannot pass vacuously", () => {
-  const fns = loopCensusFunctions();
+  const fns = loopCensusFunctions({ valueReferences: true });
   assert.ok(fns.some((f) => f.name === "daemonCommand"), "the walk must find daemonCommand to seed from");
   const pop = population(fns);
   const reach = loopReachable(fns, "daemonCommand");
@@ -713,7 +715,7 @@ test("census: the seed and the population are real, so the walk cannot pass vacu
 });
 
 test("unit test: test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts — the census names a loop-reachable function that gains a synchronous spawn", () => {
-  const fns = loopCensusFunctions();
+  const fns = loopCensusFunctions({ valueReferences: true });
   assert.deepEqual(refusals(fns, SYNC_SPAWN_LOOP_BASELINE), [], "a new daemon-loop path reaches a synchronous spawn");
 
   // Falsifier, driven on the real source: a loop-reached function with NO row gains execFileSync.
@@ -747,7 +749,7 @@ test("unit test: test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts �
 
 test("W1-T19064: a planted call is refused in every form the rules accept, though each body is read once", () => {
   const plant = (fns: Fn[], text: string): Fn[] => fns.map((f) => (f.name === "sweepLandingSteps" ? { ...f, body: `${f.body}\n${text}` } : f));
-  const fns = loopCensusFunctions();
+  const fns = loopCensusFunctions({ valueReferences: true });
   const before = refusals(fns, SYNC_SPAWN_LOOP_BASELINE);
   assert.deepEqual(before, []);
   const spawns = {
@@ -792,7 +794,7 @@ test("W1-T19064: a planted call is refused in every form the rules accept, thoug
 });
 
 test("unit test: test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts — a count below its row fails and names the row to lower", () => {
-  const fns = loopCensusFunctions();
+  const fns = loopCensusFunctions({ valueReferences: true });
   // Exact on the real source: no row holds slack today.
   assert.deepEqual(refusals(fns, SYNC_SPAWN_LOOP_BASELINE), [], "every row equals its loop-reachable count");
 
@@ -838,7 +840,7 @@ test("unit test: test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts �
   }
 
   // The two loop stalls of 2026-10-10 that spawned through a seam default are counted and reached, never zero.
-  const fns = loopCensusFunctions();
+  const fns = loopCensusFunctions({ valueReferences: true });
   const pop = population(fns);
   const reach = loopReachable(fns, "daemonCommand");
   assert.ok((pop.get("mergeDirectViaRest") ?? 0) > 0 && reach.has("mergeDirectViaRest"), "mergeDirectViaRest hands a sync primitive to its own call and is reached");
@@ -856,13 +858,13 @@ test("unit test: test/no-daemon-loop-path-reaches-a-synchronous-spawn.test.ts �
   assert.match(named[0]!, /^sweepLandingSteps makes 1 synchronous spawn call\(s\) and is reachable from the daemon loop/);
 
   // The garden idle checks that froze the loop for up to 17.9 s hold no row: a sync HEAD read there is refused.
-  for (const spec of ["ciFrictionGardenSpec", "gateGardenSpec", "hotFileGardenSpec"]) {
+  for (const spec of ["ciFrictionGardenSpec", "gateGardenSpec"]) {
     assert.ok(reach.has(spec) && !(spec in SYNC_SPAWN_LOOP_BASELINE), `${spec} is reached and holds no sync-spawn row`);
   }
 });
 
 test("an emptied population scan fails the positive control", () => {
-  const fns = loopCensusFunctions();
+  const fns = loopCensusFunctions({ valueReferences: true });
   const blind = fns.map((f) => ({ ...f, body: f.body.replace(SYNC_SPAWN_CALL, "noop(").replace(SYNC_SPAWN_VALUE, " noop") }));
   assert.ok(!population(blind).has("syncPlanFromOrigin"), "a scan that matches nothing finds no population");
   assert.ok(population(fns).has("syncPlanFromOrigin"), "the real scan finds the positive control");
@@ -881,7 +883,7 @@ test("the baseline records only positive counts for real functions", () => {
 const SYNC_PREFLIGHT_CHAIN = ["landFeedback", "syncPreflightOf", "planPrPreflightAtCommit", "runInTree"] as const;
 
 test("W1-T9615: the SRE lane's daemon input reaches no synchronous plan-PR preflight", () => {
-  const fns = loopCensusFunctions();
+  const fns = loopCensusFunctions({ valueReferences: true });
   // Positive controls: this walk sees the whole chain from the inline capture, and the census's own walk cannot see runInTree.
   const fromCapture = loopReachable(fns, "captureFeedback");
   assert.deepEqual(SYNC_PREFLIGHT_CHAIN.filter((name) => !fromCapture.has(name)), [], "captureFeedback reaches the sync preflight chain");
@@ -903,11 +905,6 @@ test("W1-T9615: the SRE lane's daemon input reaches no synchronous plan-PR prefl
  *  triageCommandLocked), and the synchronous plan-PR preflight it ran on the loop until it awaited the async landing. */
 const TRIAGE_LANDING_SEEDS = ["landTriageStatusOutcome", "landPrivateTriageStatus"] as const;
 const TRIAGE_SYNC_PREFLIGHT = ["planPrPreflightAtCommit", "runInTree"] as const;
-/** Names the name walk crosses from those seeds that run no synchronous landing. `planPrPreflight` is the landing
- *  option key the async landing reads (W1-T9736 makes the walk read keys as keys). `escalation` is the member read
- *  `message.extra.escalation` in recordEscalationIntakeOutcome. `setFeedbackStatus` lands only when its `land` option
- *  has no `stateRoot`: landPrivateTriageStatus passes a `stateRoot` and landTriageStatusOutcome passes no `land`. */
-const TRIAGE_NO_LANDING_NAMES: ReadonlySet<string> = new Set(["planPrPreflight", "escalation", "setFeedbackStatus"]);
 
 /** The first path, as names, from `seed` to a name in `targets` that crosses none of `around`; undefined when none. */
 function pathAround(fns: Fn[], seed: string, targets: readonly string[], around: ReadonlySet<string>): string[] | undefined {
@@ -923,7 +920,7 @@ function pathAround(fns: Fn[], seed: string, targets: readonly string[], around:
       return path;
     }
     for (const f of byName.get(name) ?? []) {
-      for (const id of f.body.match(/[A-Za-z_$][\w$]*/g) ?? []) {
+      for (const id of namesIn(f)) {
         if (byName.has(id) && !parent.has(id) && !around.has(id)) {
           parent.set(id, name);
           queue.push(id);
@@ -937,22 +934,18 @@ function pathAround(fns: Fn[], seed: string, targets: readonly string[], around:
 /** One refusal per seed whose walk reaches the synchronous plan-PR preflight, naming the seed and the path. */
 function triageLandingRefusals(fns: Fn[]): string[] {
   return TRIAGE_LANDING_SEEDS.flatMap((seed) => {
-    const path = pathAround(fns, seed, TRIAGE_SYNC_PREFLIGHT, TRIAGE_NO_LANDING_NAMES);
+    const path = pathAround(fns, seed, TRIAGE_SYNC_PREFLIGHT, new Set());
     return path === undefined ? [] : [`${seed} reaches the synchronous plan-PR preflight: ${path.join(" > ")}`];
   });
 }
 
 test("W1-T12790 criterion 4: the triage status landing reaches no synchronous plan-PR preflight, and no census row rises", () => {
-  const fns = loopCensusFunctions();
+  const fns = loopCensusFunctions({ valueReferences: true });
   const daemon = loopReachable(fns, "daemonCommand");
   for (const seed of TRIAGE_LANDING_SEEDS) assert.ok(daemon.has(seed), `positive control: the daemon loop reaches ${seed}`);
   assert.deepEqual(triageLandingRefusals(fns), [], "a triage status landing runs the synchronous plan-PR preflight on the loop");
-  // Every name the walk goes around is still on a seed's walk: a name that left it must leave this list too.
-  const reached = new Set(TRIAGE_LANDING_SEEDS.flatMap((seed) => [...loopReachable(fns, seed)]));
-  for (const name of TRIAGE_NO_LANDING_NAMES) assert.ok(reached.has(name), `${name} is no longer on a seed's walk; delete it`);
-  // Positive control: the walk without those names does reach the preflight, so the check above cannot pass vacuously.
-  assert.ok(pathAround(fns, "landTriageStatusOutcome", TRIAGE_SYNC_PREFLIGHT, new Set()), "the plain walk reaches the preflight by name");
-  // Positive control: putting the synchronous landing call back fails with the seed's name.
+  // Positive control: the inline status writer still runs that preflight, and neither seed reaches it.
+  assert.ok(pathAround(fns, "setFeedbackStatus", TRIAGE_SYNC_PREFLIGHT, new Set()) !== undefined, "the walk sees the status writer's inline branch");
   for (const seed of TRIAGE_LANDING_SEEDS) {
     const reverted = fns.map((f) => (f.name === seed ? { ...f, body: `${f.body}\nlandFeedbackStatusContent(root, relPath, content, opts);` } : f));
     const found = triageLandingRefusals(reverted);
@@ -966,7 +959,7 @@ test("W1-T12790 criterion 4: the triage status landing reaches no synchronous pl
 const STAGED_CAPTURE_SEEDS = ["pollIssues", "pollAlerts", "productionIssueRevalidationPorts", "feedbackEvidenceCoverageFiler"] as const;
 
 test("W1-T9696: the staged daemon-loop captures reach no inline captureFeedback", () => {
-  const fns = loopCensusFunctions();
+  const fns = loopCensusFunctions({ valueReferences: true });
   // Positive control: the CLI verbs inject the inline capture, and this walk sees it.
   assert.ok(loopReachable(fns, "issuesCommand").has("captureFeedback") && loopReachable(fns, "opsCommand").has("captureFeedback"));
   for (const seed of STAGED_CAPTURE_SEEDS) {
@@ -976,33 +969,121 @@ test("W1-T9696: the staged daemon-loop captures reach no inline captureFeedback"
   }
 });
 
-/** Reached only through a column-0 object-literal const, so the function-only walk never saw them (W1-T9660). */
-const OBJECT_LITERAL_SPAWNERS = ["runInTree"] as const;
-
 test("W1-T9660: the daemon-wide census reaches a sync spawner named only inside an object-literal const", () => {
-  const fns = loopCensusFunctions();
-  const reach = loopReachable(fns, "daemonCommand");
-  const pop = population(fns);
-  assert.ok(reach.has("defaultPreflightChecks"), "the census walk reads plan-pr-emitter's defaultPreflightChecks object literal");
-  for (const name of OBJECT_LITERAL_SPAWNERS) {
-    assert.ok(reach.has(name) && (pop.get(name) ?? 0) > 0, `${name} is a reached sync spawner`);
-    assert.equal(SYNC_SPAWN_LOOP_BASELINE[name], pop.get(name), `${name} holds an exact row`);
-  }
-  // Every path to runInTree passes through an object literal: the function-only walk, strings stripped alike, is blind to it.
-  const functionsOnly = topLevelFunctions().map((f) => ({ ...f, body: codeOnly(f.body) }));
-  assert.ok(!loopReachable(functionsOnly, "daemonCommand").has("runInTree"), "the function-only walk does not reach runInTree");
-  assert.ok(loopReachable(functionsOnly, "daemonCommand").size < reach.size, "the object-literal walk reaches more");
-  const { runInTree: _dropped, ...withoutRow } = SYNC_SPAWN_LOOP_BASELINE;
-  assert.deepEqual(refusals(fns, withoutRow), [
-    "runInTree makes 1 synchronous spawn call(s) and is reachable from the daemon loop (daemonCommand), but is not in SYNC_SPAWN_LOOP_BASELINE — await an async seam instead",
+  const functions: Fn[] = [
+    { name: "daemonCommand", file: "fixture.ts", body: "startLoop(loopDeps);" },
+    { name: "syncThing", file: "fixture.ts", body: "function syncThing() { spawnSync(cmd); }" },
+  ];
+  const source = "const loopDeps = { run: () => syncThing() };";
+  const { reach } = splitObjectLiteral(source, source.indexOf("{"));
+  const fns = [...functions, { name: "loopDeps", file: "fixture.ts", body: reach }];
+  assert.deepEqual(refusals(functions, {}), []);
+  assert.deepEqual(refusals(fns, { syncThing: 1 }), []);
+  assert.deepEqual(refusals(fns, {}), [
+    "syncThing makes 1 synchronous spawn call(s) and is reachable from the daemon loop (daemonCommand), but is not in SYNC_SPAWN_LOOP_BASELINE — await an async seam instead",
   ]);
+});
+
+const SYNC_REFERENCE_FIXTURE: Fn = {
+  name: "syncThing", file: "fixture.ts", body: "function syncThing() { spawnSync(cmd); }",
+};
+
+test("W1-T9736: a property sharing a sync function name is not loop reach", () => {
+  for (const body of [
+    "await deps.syncThing();",
+    "deps?.syncThing?.();",
+    "class Deps { #syncThing() {} call() { this.#syncThing(); } }",
+    "const opts = { syncThing: runAsync };",
+    'const opts = { "syncThing": runAsync };',
+    'deps["syncThing"]();',
+    "interface Deps { syncThing?: () => void }",
+    "function caller(deps: { syncThing?: () => void }) { deps.syncThing?.(); }",
+    "type Result = ReturnType<typeof syncThing>;",
+    "const callback = runAsync satisfies typeof syncThing;",
+    'const label = "réécriture"; deps.syncThing();',
+    "const { syncThing } = opts; syncThing();",
+    "const { run: syncThing = runAsync } = opts; syncThing();",
+    "function caller(syncThing?: () => void) { syncThing?.(); }",
+  ]) {
+    const fns = [{ name: "caller", file: "caller.ts", body }, SYNC_REFERENCE_FIXTURE];
+    assert.ok(!loopReachable(fns, "caller").has("syncThing"), body);
+  }
+});
+
+test("W1-T9736: a value-position name and a bare call still reach", () => {
+  const propertyOnly: Fn = {
+    name: "propertyOnly", file: "fixture.ts", body: "function propertyOnly() { spawnSync(cmd); }",
+  };
+  for (const body of [
+    "const opts = { fallback: syncThing };",
+    'const opts = { "fallback": syncThing };',
+    "const opts = { syncThing: syncThing };",
+    "const opts = { syncThing };",
+    "syncThing();",
+    "const run = deps.syncThing ?? syncThing;",
+    "const { run: delegated = syncThing } = deps; delegated();",
+    "function nested() { const { run: syncThing } = deps; syncThing(); } syncThing();",
+    "const run = deps[syncThing];",
+    "const run = ready ? syncThing : runAsync;",
+    'const callable = typeof syncThing === "function";',
+  ]) {
+    const caller: Fn = { name: "caller", file: "caller.ts", body: `${body}\nawait deps.propertyOnly();` };
+    const fns = [caller, SYNC_REFERENCE_FIXTURE, propertyOnly];
+    assert.deepEqual(loopReachable(fns, "caller"), new Set(["caller", "syncThing"]), body);
+  }
+});
+
+test("W1-T9736: the daemon landing callbacks reach the async sweep and preflight default", () => {
+  const fns = loopCensusFunctions({ valueReferences: true });
+  const reach = loopReachable(fns, "daemonCommand");
+  assert.ok(reach.has("feedbackLandingSweepRungs") && reach.has("sweepFeedbackLandingAsync"));
+  assert.ok(!reach.has("sweepFeedbackLanding"), "the per-poll dependency is supplied by the async rung");
+
+  const land = fns.find((fn) => fn.name === "landContentAsync");
+  assert.ok(land);
+  const names = namesIn(land);
+  assert.ok(names.includes("planPrPreflightAtCommitAsync"), "the async preflight is the fallback value");
+  assert.ok(!names.includes("planPrPreflight"), "the injected preflight is a locally bound option");
+  const landingReach = loopReachable(fns, land.name);
+  assert.ok(landingReach.has("runInTreeAsync"), "the async landing reaches the awaited in-tree runner");
+  assert.ok(!landingReach.has("runInTree"), "the async landing reaches no synchronous in-tree runner");
+});
+
+test("W1-T9736: the daemon loop no longer reaches runInTree", () => {
+  const fns = loopCensusFunctions({ valueReferences: true });
+  const reach = loopReachable(fns, "daemonCommand");
+  if (reach.has("runInTree")) {
+    const path = pathAround(fns, "daemonCommand", ["runInTree"], new Set());
+    assert.fail(`The daemon loop reaches runInTree through ${path?.join(" > ") ?? "an unreported path"}`);
+  }
+  assert.ok(!Object.hasOwn(SYNC_SPAWN_LOOP_BASELINE, "runInTree"), "delete the unreachable runInTree row");
+});
+
+/** W1-T9736: the other rows this rule removes, each with the name through which the identifier walk still reaches it. */
+const VALUE_WALK_LOST_ROWS = {
+  defaultReadRemoteHeadSha: "sweepStrandedReviewWorktrees",
+  gardenCheckout: "buildRegisteredGarden",
+  planPrPreflightAtCommit: "syncPreflightOf",
+} as const;
+
+test("W1-T9736: every other row that leaves the census lost a named path, and no value reference to it remains", () => {
+  const byText = loopCensusFunctions();
+  const byValue = loopCensusFunctions({ valueReferences: true });
+  const textReach = loopReachable(byText, "daemonCommand");
+  const valueReach = loopReachable(byValue, "daemonCommand");
+  for (const [row, via] of Object.entries(VALUE_WALK_LOST_ROWS)) {
+    assert.ok((population(byText).get(row) ?? 0) > 0, `${row} still spawns synchronously, so losing its row matters`);
+    assert.ok(textReach.has(via) && byText.some((fn) => fn.name === via && namesIn(fn).includes(row)), `the identifier walk reaches ${row} through ${via}`);
+    assert.ok(!valueReach.has(row), `the daemon loop reaches ${row} by value`);
+    assert.ok(!Object.hasOwn(SYNC_SPAWN_LOOP_BASELINE, row), `${row} holds no row`);
+  }
 });
 
 /** Rows the loop "reached" only through a word in a string or a comment (drainCommand is named in daemonCommand's comments). */
 const TEXT_ONLY_ROWS = ["imessageChannel", "listRuleSuites", "readPushedRunBranchesOutput", "readRunBranchClosedPrsOutput"] as const;
 
 test("W1-T9660: the daemon-wide census ignores an identifier that appears only in a string or a comment", () => {
-  const fns = loopCensusFunctions();
+  const fns = loopCensusFunctions({ valueReferences: true });
   const reach = loopReachable(fns, "daemonCommand");
   // Positive control: the same walk with text kept reaches drainCommand from daemonCommand; the census walk does not.
   assert.ok(loopReachable(topLevelFunctions({ objectLiterals: true }), "daemonCommand").has("drainCommand"), "text-keeping walk reaches drainCommand");
@@ -1022,7 +1103,7 @@ test("W1-T9660: the daemon-wide census ignores an identifier that appears only i
 const MODULE_LOAD_CAPTURES = ["captureImportedModule", "executingHarnessRevision"] as const;
 
 test("W1-T9701: the census attributes a const initializer call to module load, not the loop", () => {
-  const fns = loopCensusFunctions();
+  const fns = loopCensusFunctions({ valueReferences: true });
   const reach = loopReachable(fns, "daemonCommand");
   const pop = population(fns);
   const atLoad = loopReachable(fns, MODULE_LOAD);
@@ -1041,7 +1122,7 @@ test("W1-T9701: the census attributes a const initializer call to module load, n
 });
 
 test("W1-T9701: an object literal member function is still loop reach", () => {
-  const fns = loopCensusFunctions();
+  const fns = loopCensusFunctions({ valueReferences: true });
   // Arrow members: plan-pr-emitter's defaultPreflightChecks still reaches the in-tree spawn its arrows call.
   assert.ok(loopReachable(fns, "defaultPreflightChecks").has("runInTree"), "an arrow member's callee is reached");
   // Handed-over values: REAL_ALERT_FIX_DISPATCH_DEPS still reaches the seams it hands the dispatch.
@@ -1075,7 +1156,7 @@ test("W1-T9701: an object literal member function is still loop reach", () => {
 });
 
 test("W1-T9737: a factory member of a const initializer stays loop reach", () => {
-  const fns = loopCensusFunctions();
+  const fns = loopCensusFunctions({ valueReferences: true });
   const factories = factoryNames(fns);
   // The real seam: a factory whose declared return type is `typeof spawnWorker`, handed to the alert-fix dispatch.
   assert.ok(factories.has("ledgeredNonDispatchSpawn"), "a `typeof <function>` return type makes a factory");
@@ -1128,7 +1209,7 @@ test("W1-T9737: a data-returning initializer call stays module load", () => {
 });
 
 test("W1-T12791 criterion 4: repairPrMetadata's merge-plan read awaits the async git leaf and no row rises", () => {
-  const fns = loopCensusFunctions();
+  const fns = loopCensusFunctions({ valueReferences: true });
   const reach = loopReachable(fns, "daemonCommand");
   assert.ok(reach.has("repairPrMetadata"), "the daemon loop reaches repairPrMetadata");
   for (const name of MERGE_PLAN_READERS) assert.ok(reach.has(name), `the daemon loop reaches ${name} through repairPrMetadata`);
@@ -1194,7 +1275,7 @@ test("W1-T15738 criterion 4: the daemon-loop merge-credit baseline row equals th
   assert.deepEqual(reads("readMergeCreditedTaskIdsAsync"), ["inboxFingerprintSliced"], "the serve pass reads merge credit through the sliced async reader");
   assert.deepEqual(reads("readMergeCreditedTaskIds"), [], "no serve-path caller reaches the synchronous whole-archive walk");
   // That call site was never one the daemon loop reached, so no loop-reachable site went with it: the row keeps
-  // the scans of the reader itself, held by the loop's own remaining callers (the branch reap and the cadence).
+  // the scans of the reader itself, held by the loop's remaining branch-reap caller.
   const real = population(fns, syncScanCalls).get("readMergeCreditedTaskIds")!;
   assert.equal(SYNC_LEDGER_SCAN_LOOP_BASELINE.readMergeCreditedTaskIds, real, "the row is exactly what the loop still reaches");
   assert.equal(real, 2);
@@ -1216,6 +1297,42 @@ test("W1-T12753 criterion 4: the daemon's verify-human cadence reads its ledger 
   assert.deepEqual(refusals(planted, SYNC_LEDGER_SCAN_LOOP_BASELINE, LEDGER_SCAN_CENSUS), [
     "defaultVerifyHumanCadenceResult makes 1 synchronous ledger scan(s) and is reachable from the daemon loop (daemonCommand), but is not in SYNC_LEDGER_SCAN_LOOP_BASELINE — await an async ledger reader instead",
   ]);
+});
+
+test("W1-T19220 criterion 1: the verify-human cadence body makes no synchronous merge-credit read", () => {
+  const fns = loopCensusFunctions();
+  const cadence = fns.find((f) => f.name === "defaultVerifyHumanCadenceResult");
+  assert.ok(cadence);
+  assert.ok(loopReachable(fns, "daemonCommand").has(cadence.name));
+  assert.doesNotMatch(cadence.body, /\breadMergeCreditedTaskIds\b/);
+  assert.match(cadence.body, /const\s*\{\s*credited\s*\}\s*=\s*await\s+readMergeCreditedTaskIdsAsync\(ledgerPath\)/);
+});
+
+test("W1-T19220 criterion 2: a merge-credited parked task is still judged merged by the verify-human cadence", async (t) => {
+  const { defaultVerifyHumanCadenceResult } = await import("#test/helpers/run-task-test.js");
+  for (const form of ["live", "plain", "gzip"] as const) {
+    const root = mkdtempSync(join(tmpdir(), "rmd-w1-t19220-"));
+    t.after(() => rmSync(root, { recursive: true, force: true }));
+    const checkout = join(root, "checkout");
+    mkdirSync(join(checkout, "plan", "tasks.d"), { recursive: true });
+    mkdirSync(join(checkout, ".remudero"), { recursive: true });
+    copyFileSync(join(REPO_ROOT, ".remudero", "mounts.yaml"), join(checkout, ".remudero", "mounts.yaml"));
+    const planPath = join(checkout, "plan", "tasks.yaml");
+    const id = "W1-T192200";
+    writeFileSync(planPath, `- id: ${id}\n  title: parked ruling\n  repo: remudero\n  type: implement\n  verify: human\n  files: [DECISIONS.md]\n  status: queued\n  depends_on: []\n`);
+    const plan = loadPlan(planPath);
+    assert.deepEqual(parkedVerifyHumanCandidateTasks(plan).map((task) => task.id), [id], "without credit this queued shard needs judgment");
+    const credit = { step: "verdict.merged", task_id: id, run_id: "MERGED", ts: new Date().toISOString() };
+    writeLedger(form === "live" ? [credit] : [], {
+      dir: join(root, "state"),
+      rotations: form === "live" ? [] : [{ at: credit.ts, rows: [credit], gz: form === "gzip" }],
+    });
+    const result = await defaultVerifyHumanCadenceResult(checkout, { root, claudeBin: "/unused" } as Config, "VH-CREDIT");
+    assert.notEqual(result.status, "refused", result.refusedReason);
+    assert.equal(result.parked, 0, `${form} merge credit removes the queued shard from judgment`);
+    assert.equal(result.judged, 0);
+    assert.deepEqual(result.judgeFailed, []);
+  }
 });
 
 test("W1-T12954 criterion 6: the sweep's repair-history read lowers its sync-ledger-scan row and no row rises", () => {
@@ -1430,7 +1547,10 @@ test("W1-T13416 criterion 4: measured rows are exact and no build-base row from 
   // W1-T18962: the queue governor takes the sweep's incremental rows and scans no whole ledger either.
   // W1-T18978: the open pull request views and the arm step take those rows too, and so does one read of buildSweepEffects.
   // An escalation's class tier comes from kept rows as well: one repair spent 8 min 41 s on that scan (2026-12-28).
-  const scansNow: Readonly<Record<string, number>> = { buildSweepEffects: 9, ledgerClassTier: 0, openPrViewSteps: 0, queueGovernorGateFor: 0, realArmDeps: 0, recordRoutingExperimentResults: 0 };
+  const scansNow: Readonly<Record<string, number>> = {
+    buildSweepEffects: 9, ledgerClassTier: 0, openPrViewSteps: 0, productionOpportunityOutcomePorts: 0,
+    queueGovernorGateFor: 0, realArmDeps: 0, recordRoutingExperimentResults: 0,
+  };
   const awaited = Object.keys(scansNow);
   assert.deepEqual(loweredRows(previous, SYNC_LEDGER_SCAN_LOOP_BASELINE), awaited, "every original ledger row is preserved, except those whose function makes fewer synchronous scans now");
   const measured = population(fns, syncScanCalls);
@@ -1439,4 +1559,80 @@ test("W1-T13416 criterion 4: measured rows are exact and no build-base row from 
   assert.deepEqual(loweredRows(previous, { ...SYNC_LEDGER_SCAN_LOOP_BASELINE, [first]: previous[first]! - 1 }), [first, ...awaited], "a lowered old row fails");
   const { [first]: _removed, ...without } = SYNC_LEDGER_SCAN_LOOP_BASELINE;
   assert.deepEqual(loweredRows(previous, without), [first, ...awaited], "a removed old row fails");
+});
+
+test("W1-T19211 criterion 1: openPrViewSteps names no synchronous merge-credit reader", () => {
+  const views = loopCensusFunctions().find((fn) => fn.name === "openPrViewSteps");
+  assert.ok(views);
+  assert.doesNotMatch(codeOnly(views.body), /\breadMergeCreditedTaskIds\b/);
+});
+
+function openPrCreditFixture() {
+  const task = (id: string, depends_on: string[] = [], status: Task["status"] = "queued"): Task => ({
+    id, title: id, repo: "r", depends_on, status, type: "implement", verify: "auto", risk: "medium", attempts: 0,
+  });
+  const subjects = [
+    task("W1-T192111", ["W1-T192115", "W1-T192116"]),
+    task("W1-T192112", ["W1-T192115", "W1-T192117"]),
+    task("W1-T192113", ["W1-T192118"], "blocked"),
+    task("W1-T192114", ["W1-T192116"]),
+  ];
+  const tasks = [...subjects, ...[5, 6, 7, 8].map((n) => task(`W1-T19211${n}`)),
+    task("W1-T192119", ["W1-T192120"])];
+  const openPrRows = subjects.map(({ id }, i) => ({
+    number: i + 1, url: `https://github.com/o/r/pull/${i + 1}`,
+    headRefName: `run-${id}-1790522000000`, headRefOid: String(i + 1).repeat(40),
+    updatedAt: new Date().toISOString(), body: `Remudero-Task: ${id}`, autoMergeRequest: null,
+  }));
+  return {
+    openPrRows,
+    heldPlan: () => ({ tasks, byId: new Map(tasks.map((t) => [t.id, t])) }),
+    isMerged: (t: Task) => t.id === "W1-T192116",
+    fetchAsync: async () => [],
+    requiredContexts: () => ["ci-gate"],
+    readCiGateRequired: () => [],
+  };
+}
+
+test("W1-T19211 criterion 2: the batched credit read names only ids a subject's corroboration asks for", async () => {
+  const ledgerPath = join(tmpdir(), "unused-w1-t19211-ledger.ndjson");
+  const fixture = openPrCreditFixture();
+  const reads: string[][] = [];
+  const readCredited = async (path: string, { candidates }: { candidates: ReadonlySet<string> }) => {
+    assert.equal(path, ledgerPath);
+    reads.push([...candidates].sort());
+    return { credited: new Set<string>() };
+  };
+  const views = await buildOpenPrViewsAsync("o", "r", ledgerPath, { ...fixture, readCredited });
+  assert.equal(views.length, 4);
+  assert.deepEqual(reads, [["W1-T192115", "W1-T192117"]]);
+  await buildOpenPrViewsAsync("o", "r", ledgerPath, { ...fixture, isMerged: () => true, readCredited });
+  assert.equal(reads.length, 1, "an empty union skips the reader");
+});
+
+test("W1-T19211 criterion 3: a credited unmet dependency clears the resequence reason as before", async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-w1-t19211-"));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const ledgerPath = join(dir, "ledger.ndjson");
+  writeFileSync(ledgerPath, JSON.stringify({ step: "verdict.merged", task_id: "W1-T192115" }) + "\n");
+  const fixture = openPrCreditFixture();
+  const expected = [
+    [undefined, undefined],
+    ["unmet dependency in the current plan: W1-T192117", ["W1-T192117"]],
+    ["blocked in the current plan", undefined],
+    [undefined, undefined],
+  ];
+  const reasons = (views: Awaited<ReturnType<typeof buildOpenPrViewsAsync>>) =>
+    views.map((view) => [view.planResequenceIneligible, view.planResequenceUnmetDependencies]);
+  assert.deepEqual(reasons(await buildOpenPrViewsAsync("o", "r", ledgerPath, fixture)), expected);
+  let reads = 0;
+  const views = await buildOpenPrViewsAsync("o", "r", ledgerPath, {
+    ...fixture,
+    readCredited: async (path, opts) => {
+      reads += 1;
+      return await readMergeCreditedTaskIdsAsync(path, opts);
+    },
+  });
+  assert.equal(reads, 1);
+  assert.deepEqual(reasons(views), expected);
 });

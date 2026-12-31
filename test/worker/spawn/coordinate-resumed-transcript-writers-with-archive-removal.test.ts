@@ -4,7 +4,7 @@
  * reports what this process really holds open; only the model is absent.
  */
 import assert from "node:assert/strict";
-import { chmodSync, existsSync, mkdirSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, promises, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { CLAUDE_BIN_ENV_OVERRIDE, createClaudeExecutableCache, spawnWorker, workerContinuation } from "#src/lib/worker.js";
@@ -49,9 +49,9 @@ function fleet(t: TestContext) {
 type QueryFn = NonNullable<Parameters<typeof spawnWorker>[0]["queryFn"]>;
 
 /** A resumed session that does `during` mid-turn and then succeeds. */
-const session = (during: () => void): QueryFn => (() => (async function* () {
+const session = (during: () => void | Promise<void>): QueryFn => (() => (async function* () {
   yield { type: "system", subtype: "init", session_id: SESSION, tools: [], plugins: [], mcp_servers: [] };
-  during();
+  await during();
   yield { type: "result", subtype: "success", session_id: SESSION, num_turns: 1, total_cost_usd: 0, result: "done" };
 })()) as unknown as QueryFn;
 
@@ -106,6 +106,68 @@ test("a resume whose transcript cannot be opened still runs and says it is unpro
     .filter((line) => line.includes("worker.resumed_transcript_unheld"));
   assert.equal(unheld.length, 1);
   assert.match(unheld[0], new RegExp(`${SESSION}.*ELOOP`));
+});
+
+async function resumeWithDiagnostics(t: TestContext, args: ReturnType<typeof fleet>["args"]) {
+  const errors = t.mock.method(console, "error", () => {});
+  const result = await spawnWorker({ ...args, queryFn: session(() => {}) });
+  const records = errors.mock.calls.map((call) => String(call.arguments[0]))
+    .filter((line) => line.includes('"worker.resumed_transcript_'))
+    .map((line) => JSON.parse(line));
+  return { result, records };
+}
+
+test("W1-T19467 criterion 1: a resume that matches no transcript logs one unmatched record", async (t) => {
+  const { project, args } = fleet(t);
+  writeFileSync(join(project, "99999999-idle.jsonl"), "{}\n");
+  const { records } = await resumeWithDiagnostics(t, args);
+
+  assert.deepEqual(records.filter(({ event }) => event === "worker.resumed_transcript_unmatched"), [{
+    event: "worker.resumed_transcript_unmatched",
+    session_id: SESSION,
+    reason: "no-transcript-file",
+  }]);
+});
+
+test("W1-T19467 criterion 2: a missing transcript is never reported as an unopenable one", async (t) => {
+  const { args } = fleet(t);
+  const { records } = await resumeWithDiagnostics(t, args);
+
+  assert.deepEqual(records.map(({ event }) => event), ["worker.resumed_transcript_unmatched"]);
+});
+
+test("W1-T19467 criterion 3: a matched transcript stays held open while the worker runs", async (t) => {
+  const { project, args } = fleet(t);
+  const filename = `${SESSION}.jsonl`;
+  writeFileSync(join(project, filename), "{}\n");
+  const open = t.mock.method(promises, "open");
+  let transcriptHandle: Awaited<ReturnType<typeof promises.open>> | undefined;
+  const result = await spawnWorker({ ...args, queryFn: session(async () => {
+    const call = open.mock.calls.find(({ arguments: [path] }) => typeof path === "string" && basename(path) === filename);
+    transcriptHandle = await call?.result;
+    assert.ok(transcriptHandle && transcriptHandle.fd >= 0, "the transcript is open during the turn");
+  }) });
+
+  assert.equal(result.isError, false);
+  assert.equal(transcriptHandle?.fd, -1, "the worker closes the transcript on exit");
+});
+
+test("W1-T19467 criterion 4: a resume with no matching transcript still completes unrefused", async (t) => {
+  const { args } = fleet(t);
+  const { result, records } = await resumeWithDiagnostics(t, args);
+
+  assert.ok(records.some(({ event }) => event === "worker.resumed_transcript_unmatched"));
+  assert.equal(result.isError, false);
+});
+
+test("W1-T19467 criterion 5: an unopenable transcript still logs the unheld record exactly once", async (t) => {
+  const { project, args } = fleet(t);
+  symlinkSync(`${SESSION}.jsonl`, join(project, `${SESSION}.jsonl`));
+  const { records } = await resumeWithDiagnostics(t, args);
+
+  assert.deepEqual(records.map(({ event }) => event), ["worker.resumed_transcript_unheld"]);
+  assert.equal(records[0].session_id, SESSION);
+  assert.match(records[0].reason, /ELOOP/);
 });
 
 test("transcript retention keeps the newest completed runs within the per-task bound", (t) => {

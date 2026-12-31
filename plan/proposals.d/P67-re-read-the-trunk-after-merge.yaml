@@ -4,6 +4,8 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # W1-T2608 (#3611) was commended by every instrument and red-lit main for 62 minutes. Falsifier pre-committed: two
 # TRUNK REDS zeros with main's check state read fold P67 into P48.
+# R160: two independent fix rounds (W1-T9868 #25136, W1-T19373 #25206) report `every-live-ledger-decision-step-survives-rotation`
+# possibly red on main after W1-T8621's #25171 changed retention; neither could re-read the trunk to confirm it.
 id: P67
 title: 'A merge is scored at the instant it lands and nothing re-reads the trunk'
 status: open

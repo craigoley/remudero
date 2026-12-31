@@ -16,7 +16,7 @@ import { FLEET_NOTICE_LABEL, NEEDS_HUMAN_LABEL, type AsyncIssueGateway, type Iss
 import { escalateStarvation, escalateStarvationCleared, starvationSettler, type StarvationCensus } from "#src/lib/escalation-catalogue.js";
 import { confirmEscalation, mainHealthEpisodes, readMainHealthEpisodes, starvationEpisodes, type EpisodeHistory } from "#src/lib/escalation-debounce.js";
 import { rotateLedger } from "#src/lib/ledger.js";
-import { buildMainHealthRung, type MainHealthRung } from "#src/lib/main-health-rung.js";
+import { buildMainHealthRung, type MainHealthOutcome, type MainHealthRung } from "#src/lib/main-health-rung.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -101,7 +101,7 @@ function world(t: TestContext, rowsAt: (now: number) => Row[], opts: { repo?: st
   };
 }
 /** Calls the rung every two minutes, as the light pass does, for `minutes`. */
-async function pass(w: ReturnType<typeof world>, rung: () => Promise<void>, minutes: number): Promise<void> {
+async function pass(w: ReturnType<typeof world>, rung: MainHealthRung, minutes: number): Promise<void> {
   for (let i = 0; i < minutes; i += 2) {
     w.clock.now += 2 * MIN;
     await rung();
@@ -226,8 +226,9 @@ test("W1-T4069: a starvation that outlasts its bound pages a person although the
 test("W1-T4069: the bounds are still learned after a real ledger rotation", async (t) => {
   const w = world(t, (now) => [...starvationPast(now), ...mainPast(now),
     ...Array.from({ length: 200 }, (_, i) => ({ ts: new Date(now).toISOString(), run_id: `n${i}`, task_id: "n", step: "ci.polling", detail: "x".repeat(64) }))]);
-  // Below the size of the rows it keeps, a rotation also sheds the oldest of them.
   assert.equal(rotateLedger(w.path, { ceilingBytes: 1_000 }).rotated, true);
+  // The live file of a host that rotated before W1-T19707, when a full file lost its oldest rows whatever they decide.
+  writeFileSync(w.path, "");
   assert.equal(w.rows().some((row) => String(row.step).startsWith("main.health.")), false, "main's rows left the live file, as on a host");
   assert.equal(confirmEscalation("dispatch-starvation", { edge: "open", sinceMs: 0, nowMs: 1, history: starvationEpisodes(w.rows()) }).basis, "no-history");
   assert.equal(confirmEscalation("main-health", { edge: "open", sinceMs: 0, nowMs: 1, history: await readMainHealthEpisodes(w.path) }).bound_ms, 30 * MIN);
@@ -316,7 +317,7 @@ async function daemonRun(t: TestContext, w: ReturnType<typeof world>, runId: str
   const ctx = { owner: "o", repo: w.repo, ledgerPath: w.path, runId, issues: w.gateway };
   let slept = 0;
   let ended = false;
-  let passing: Promise<void> | undefined;
+  let passing: Promise<MainHealthOutcome> | undefined;
   const rows: Array<Row & { step: string }> = [];
   const wakes: Array<number | undefined> = [];
   const summary = await runDaemon(loadPlan(file), {
@@ -329,7 +330,10 @@ async function daemonRun(t: TestContext, w: ReturnType<typeof world>, runId: str
     confirmedOpenPrCount: () => 0,
     idleStarvedSupervised: true,
     targetRepo: "remudero-site",
-    sweep: () => passing = rung(),
+    sweep: async () => {
+      passing = rung();
+      await passing;
+    },
     onStarvation: (census) => escalateStarvation(census, ctx),
     onStarvationCleared: (info) => escalateStarvationCleared(info, ctx),
     heldPageDueAtMs: rung.heldPageDueAtMs,

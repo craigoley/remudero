@@ -3,12 +3,14 @@
 // the pairing tests drive the live ports over a temp ledger with a fake review command.
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { join } from "node:path";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { PassThrough } from "node:stream";
 import { test } from "node:test";
 
 import { appendLedger } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import { mountsPath } from "#src/lib/mounts.js";
 import {
   latestModelOf, liveShadowPairPorts, pairingRowOf, pairLiveReview, readShadowPairRows, REVIEW_SHADOW_PAIR_STEP,
 } from "#src/lib/review-shadow-pairs.js";
@@ -83,6 +85,20 @@ test("W1-T16298 criterion 1: a pinned Codex reviewer spawns on its pinned model 
   await withTempDir("w1-t16298-pin-over-config", async (root) => {
     const spawned = await mountSpawn(root, "gpt-6.2-sol", "gpt-6-sol");
     assert.equal(spawned.argvModel, "gpt-6.2-sol", "the pin runs, not the configured model");
+    assert.equal(spawned.assignments[0]?.selected.model, "gpt-6.2-sol");
+  });
+});
+
+test("a reviewer of an old pull request runs its pinned Codex model although that checkout's table does not list it", async () => {
+  const committed = readFileSync(mountsPath(REPO_ROOT), "utf8");
+  const older = committed.replaceAll("gpt-6.2-sol, ", "");
+  assert.notEqual(older, committed, "the positive control: the running code's table lists the model");
+  await withTempDir("old-checkout-pin", async (root) => {
+    mkdirSync(dirname(mountsPath(root)), { recursive: true });
+    writeFileSync(mountsPath(root), older);
+    const spawned = await mountSpawn(root, "gpt-6.2-sol");
+    assert.equal(spawned.error, undefined);
+    assert.equal(spawned.argvModel, "gpt-6.2-sol");
     assert.equal(spawned.assignments[0]?.selected.model, "gpt-6.2-sol");
   });
 });

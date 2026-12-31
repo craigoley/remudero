@@ -182,7 +182,7 @@ test("the real mergeDirect is guarded by the live-write boundary before it can t
   );
   const start = src.indexOf("export function realArmDeps("), end = src.indexOf("\nexport function realArmDepsAsync(", start);
   assert.ok(start >= 0 && end > start, "the actual synchronous factory must exist");
-  const methods = [...stripComments(src.slice(start, end)).matchAll(/^    mergeDirect:\s*\(prUrl\)\s*=>\s*\{([\s\S]*?)^    \},/gm)];
+  const methods = [...stripComments(src.slice(start, end)).matchAll(/^    mergeDirect:\s*\(prUrl,\s*expectedHead\)\s*=>\s*\{([\s\S]*?)^    \},/gm)];
   assert.equal(methods.length, 1, "one actual returned mergeDirect method, not a textual byte window");
   const body = methods[0]![1]!;
   const guards = [...body.matchAll(/^      assertLiveWriteAllowed\(\s*["']gh-pr-merge["']\s*,/gm)];

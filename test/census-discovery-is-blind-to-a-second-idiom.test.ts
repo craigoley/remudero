@@ -146,7 +146,7 @@ test("W1-T2809: the ls-files and dir-walk populations are DISJOINT at head — t
   assert.ok(dirWalk.includes(CANONICAL_INSTANCE), "and visible only through the dir-walk population");
 
   const mentions = (pattern: RegExp): string[] =>
-    execFileSync("git", ["ls-files", "test/*.test.ts"], { cwd: REPO_ROOT, encoding: "utf8" })
+    execFileSync("git", ["ls-files", "test/*.test.ts"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 })
       .split("\n")
       .filter(Boolean)
       .filter((f) => {

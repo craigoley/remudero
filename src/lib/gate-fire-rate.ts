@@ -3,7 +3,7 @@ import { mkdirSync } from "node:fs";
 import { writeAtomic } from "./fs-race-safe.js";
 import { collectCiFailureCorpus, type CiFailureCorpusInput, type CorpusPr } from "./ci-failure-corpus.js";
 import { ranForPullRequest } from "./ci-learning-graphql.js";
-import { REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, dedupeRollupByLatestAttempt, rollupProducerKey } from "./sweep.js";
+import { REQUIRED_CHECK_FAIL, REQUIRED_CHECK_OK, classifyRollupSupersession, dedupeRollupByLatestAttempt, rollupProducerKey } from "./sweep.js";
 
 /**
  * lib/gate-fire-rate.ts (W1-T4115) — every gate knows how often it fires and what it costs.
@@ -31,6 +31,8 @@ export interface GateFireRate {
   prs: number;
   runs: number;
   redRuns: number;
+  /** Failed attempts replaced on the same commit, counted separately from the latest runs. */
+  supersededRedRuns?: number;
   refusals: number;
   repaired: number;
   overridden: number;
@@ -69,6 +71,7 @@ const stateOf = (e: { state?: string; conclusion?: string; status?: string }) =>
 export function measureGateFireRates(input: CiFailureCorpusInput): GateFireRateReport {
   const prs = input.prs as GateWindowPr[];
   const byGate = new Map<string, GateFireRate & { redMinutes: number; prSet: Set<number>; redPrSet: Set<number> }>();
+  const supersededByGate = new Map<string, number>();
   const rate = (gate: string) => {
     let r = byGate.get(gate);
     if (!r) byGate.set(gate, (r = { gate, prs: 0, runs: 0, redRuns: 0, refusals: 0, repaired: 0, overridden: 0, minutes: 0, redMinutes: 0,
@@ -82,7 +85,12 @@ export function measureGateFireRates(input: CiFailureCorpusInput): GateFireRateR
       commits++;
       if (commit.rollup === undefined) continue;
       read++;
-      for (const entry of dedupeRollupByLatestAttempt(commit.rollup)) {
+      const { latest, superseded } = classifyRollupSupersession(commit.rollup);
+      for (const { entry } of superseded) {
+        const gate = gateOf(entry);
+        supersededByGate.set(gate, (supersededByGate.get(gate) ?? 0) + 1);
+      }
+      for (const entry of latest) {
         const gate = gateOf(entry);
         const state = stateOf(entry);
         if (!gate || !(REQUIRED_CHECK_FAIL.has(state) || REQUIRED_CHECK_OK.has(state))) continue;
@@ -108,6 +116,10 @@ export function measureGateFireRates(input: CiFailureCorpusInput): GateFireRateR
     if (pair.state === "repaired") r.repaired++;
     else if (merged.has(pair.pr)) r.overridden++;
   }
+  for (const [gate, count] of supersededByGate) {
+    const r = byGate.get(gate);
+    if (r) r.supersededRedRuns = count;
+  }
   const gates = [...byGate.values()]
     .map(({ prSet, redPrSet, ...r }) => ({ ...r, prs: prSet.size, minutes: Math.round(r.minutes * 10) / 10,
       redMinutes: Math.round(r.redMinutes * 10) / 10, redPrs: redPrSet.size,
@@ -119,7 +131,7 @@ export function measureGateFireRates(input: CiFailureCorpusInput): GateFireRateR
     status,
     prsScanned: prs.length,
     gates: status === "measured" || status === "partial" ? gates : [],
-    neverFired: patterned.filter((g) => g.redRuns === 0).map((g) => g.gate),
+    neverFired: patterned.filter((g) => g.redRuns === 0 && g.supersededRedRuns === undefined).map((g) => g.gate),
     alwaysFired: patterned.filter((g) => g.redRuns === g.runs).map((g) => g.gate),
   };
 }

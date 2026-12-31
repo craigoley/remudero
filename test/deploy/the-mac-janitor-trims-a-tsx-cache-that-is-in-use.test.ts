@@ -328,6 +328,7 @@ test("W1-T17130 criterion 1: a tsx-cache-<uid> cache and its expiry marker are r
 
 test("W1-T12252 criterion 7: the scheduled janitor trims a cache with one held file and copies the line to its decision receipt", () => {
   const fx = janitorFixture();
+  const journal = join(fx.root, "scheduled-decisions.tsv");
   try {
     const bin = join(fx.root, "bin");
     const nativeStat = tool("stat");
@@ -355,7 +356,7 @@ exit 1
       ...process.env, HOME: fx.home, TMPDIR: fx.scratch, PATH: `${bin}:${process.env.PATH}`,
       REMUDERO_JANITOR_ACCOUNT_HOME: fx.home, REMUDERO_JANITOR_SCAN_ROOTS: fx.scratch,
       REMUDERO_JANITOR_LOG: join(fx.root, "mac.log"), REMUDERO_JANITOR_LOCK_DIR: join(fx.root, "mac.lock"),
-      RMD_RECLAIM_TSX_FIND: join(bin, "find-age"),
+      RMD_RECLAIM_TSX_FIND: join(bin, "find-age"), REMUDERO_JANITOR_DECISION_LOG: journal,
     } });
     assert.equal(r.status, 0, r.stderr + r.stdout);
     assert.ok(existsSync(held), r.stdout);
@@ -364,7 +365,11 @@ exit 1
     const line = /generated-cache: (pruned tsx cache files=2 bytes=\d+ kept-open=1 \(older than 360 min\): \S+)/.exec(r.stdout);
     assert.ok(line, r.stdout);
     assert.equal(dirname(held), realpathSync(cache));
-    const rows = readFileSync(join(fx.home, ".local/state/remudero/janitor-decisions.tsv"), "utf8").trim().split("\n").map(row => row.split("\t"));
+    const rows = readFileSync(journal, "utf8").trim().split("\n").map(row => row.split("\t"));
+    const decisions = rows.filter(row => row[3] === "removal_decided" && row[4]?.startsWith("tmp-reclaim: decided "));
+    assert.deepEqual(decisions.map(row => row[4]).sort(), files.slice(1).map(file => `tmp-reclaim: decided ${file}`).sort());
+    const summaryIndex = rows.findIndex(row => row[4]?.includes(line[1]!));
+    for (const decision of decisions) assert.ok(rows.indexOf(decision) < summaryIndex, r.stdout);
     assert.ok(rows.some(row => row[2] === "remove" && row[3] === "generated_cache_eligible" && row[4]!.includes(line[1]!)), r.stdout);
   } finally { rmSync(fx.root, { recursive: true, force: true }); }
 });

@@ -8,18 +8,52 @@ import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { TYPECHECK_BUILDINFO_NAME } from "#src/lib/typecheck-buildinfo.js";
 import { acquireTestSlot } from "#src/lib/test-slot.js";
 import { dirIsWritable, NPM_TYPECHECK_SLOT_LABEL, prepareTypecheckRun, runTypecheck, WORKTREE_BUILDINFO_NAME } from "#src/lib/typecheck-run.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
-const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), "..");
 const SCRIPT = join(REPO_ROOT, "scripts", "typecheck.mjs");
 const TSCONFIG = JSON.stringify({ compilerOptions: { types: [], noEmit: true, strict: true }, include: ["*.ts"] });
+
+test("W1-T10950: cold and warm compiler runs preserve diagnostics and maintain correctly scoped incremental state", (t) => {
+  slotEnv(t);
+  const tree = project(t);
+  const lane = tree.addWorktree(join(realpathSync(tree.dir), "budget-lane"), "budget-lane");
+  t.after(() => rmSync(lane.dir, { recursive: true, force: true }));
+  symlinkSync(join(REPO_ROOT, "node_modules"), join(lane.dir, "node_modules"));
+  const run = (dir: string) => spawnSync(process.execPath, [SCRIPT, "--pretty", "false"], {
+    cwd: dir, encoding: "utf8", timeout: 60_000,
+  });
+  const info = prepareTypecheckRun(lane.dir).buildInfo!;
+  const cold = run(lane.dir);
+  assert.equal(cold.status, 0, cold.stderr);
+  assert.match(cold.stderr, /"budget":\{"reservationBytes":/);
+  assert.ok(existsSync(info));
+  assert.ok(!existsSync(prepareTypecheckRun(tree.dir).buildInfo!));
+  const saved = readFileSync(info, "utf8");
+  assert.equal(run(lane.dir).status, 0);
+  assert.equal(readFileSync(info, "utf8"), saved);
+  writeFileSync(join(lane.dir, "a.ts"), 'export const a: number = "bad";\n');
+  const plain = spawnSync(join(lane.dir, "node_modules", ".bin", "tsc"), ["-p", "tsconfig.json", "--noEmit", "--pretty", "false"], {
+    cwd: lane.dir, encoding: "utf8", env: { ...process.env, RMD_TSC_ENTRY: "1" }, timeout: 60_000,
+  });
+  assert.equal(plain.status, 2, plain.stderr);
+  for (const invalidate of [false, true]) {
+    if (invalidate) writeFileSync(info, JSON.stringify({ ...JSON.parse(readFileSync(info, "utf8")), version: "invalid" }));
+    const red = run(lane.dir);
+    assert.equal(red.status, plain.status, red.stderr);
+    assert.equal(red.stdout, plain.stdout);
+  }
+  writeFileSync(join(lane.dir, "a.ts"), "export const a: number = 1;\n");
+  writeFileSync(join(lane.dir, "tsconfig.json"), JSON.stringify({ compilerOptions: { types: [], strict: true, noEmit: true, target: "es2022" }, include: ["*.ts"] }));
+  assert.equal(run(lane.dir).status, 0);
+  assert.equal(run(lane.dir).status, 0);
+});
 
 function slotEnv(t: TestContext): string {
   const slots = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}npm-typecheck-slots-`));

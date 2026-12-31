@@ -22,6 +22,9 @@ import { createKeptTexts } from "./ledger-union.js";
  * A returned array is never changed afterwards: a call over no new bytes returns the same array, and new rows
  * yield a new one, so a caller holds a stable snapshot without copying.
  * W1-T18978: `onKeep` is given each row once, before any caller sees it as kept, and `undefined` when the tail starts over.
+ * `keepAcrossRotation`: a rotation archives most rows, so a tail that starts over forgets a window it had already read.
+ * With this set, the tail holds the file it last read open. When a rotation puts another file in its place, it reads the
+ * old file to its end, then the new one, and drops from the new one the rows the rotation carried over.
  */
 export type LiveLedgerTail = (nowMs: number) => ReadonlyArray<Record<string, unknown>>;
 
@@ -109,7 +112,9 @@ function tentative<T>(text: string, reader: LineReader<T>, keepLine?: (line: str
   return !line || (keepLine && !keepLine(line)) ? undefined : reader.unfinished(line);
 }
 
-interface TailOptions<T> { keepUntimed?: boolean; keepLine?: RegExp; onTorn?: () => void; onKeep?: (rows: readonly T[] | undefined) => void }
+interface TailOptions<T> {
+  keepUntimed?: boolean; keepLine?: RegExp; onTorn?: () => void; onKeep?: (rows: readonly T[] | undefined) => void; keepAcrossRotation?: boolean;
+}
 
 export function createLiveLedgerTail(path: string, retainMs: number, opts: TailOptions<Record<string, unknown>> = {}): LiveLedgerTail {
   return createTail(path, retainMs, opts, PARSED_ROWS);
@@ -138,6 +143,12 @@ function createTail<T>(path: string, retainMs: number, opts: TailOptions<T>, rea
   let pendingBytes: Buffer = Buffer.alloc(0);
   let pendingRow: T | undefined;
   let withPending: readonly T[] | undefined;
+  let held: number | undefined; // the file last read, kept open under `keepAcrossRotation`
+  const release = (): void => {
+    const fd = held;
+    held = undefined;
+    if (fd !== undefined) closeSync(fd);
+  };
   const reset = (): void => {
     identity = undefined;
     seenStat = undefined;
@@ -154,12 +165,19 @@ function createTail<T>(path: string, retainMs: number, opts: TailOptions<T>, rea
     const out = Buffer.alloc(length);
     return out.subarray(0, length === 0 ? 0 : readSync(fd, out, 0, length, from));
   };
+  /** Every row of the file a rotation replaced: those already read, and those written to it since. */
+  const finishReplaced = (fd: number): readonly T[] => {
+    const appended: T[] = [];
+    takeLines(path, bytesAt(fd, offset, Math.max(0, fstatSync(fd).size - offset)).toString("utf8"), appended, reader, keepLine, opts.onTorn);
+    return appended.length > 0 ? rows.concat(appended) : rows;
+  };
   return (nowMs) => {
     let fd: number;
     try {
       fd = openSync(path, "r");
     } catch (error) {
       reset();
+      release();
       // A missing live ledger reads as no rows, as readLedgerLines' existsSync check returns; anything else is rethrown.
       if ((error as NodeJS.ErrnoException).code === "ENOENT") return [];
       throw error;
@@ -169,6 +187,7 @@ function createTail<T>(path: string, retainMs: number, opts: TailOptions<T>, rea
       const seen = `${stat.dev}:${stat.ino}`;
       // The bytes after `offset`: complete lines not yet parsed, then the pending line.
       let chunk: Buffer;
+      let replaced: readonly T[] = [];
       const unchanged = seen === identity && seenStat !== undefined && stat.size === seenStat.size &&
         stat.mtimeMs === seenStat.mtimeMs && stat.ctimeMs === seenStat.ctimeMs && stat.size === offset + pendingBytes.length;
       if (unchanged) {
@@ -187,6 +206,7 @@ function createTail<T>(path: string, retainMs: number, opts: TailOptions<T>, rea
           if (read.length < anchor.length || !read.subarray(0, anchor.length).equals(anchor) || !sameHead) read = undefined;
         }
         if (read === undefined) {
+          if (held !== undefined && identity !== undefined && seen !== identity) replaced = finishReplaced(held);
           reset();
           identity = seen;
           from = 0;
@@ -210,6 +230,10 @@ function createTail<T>(path: string, retainMs: number, opts: TailOptions<T>, rea
         start = pendingBytes.length + 1;
       }
       takeLines(path, chunk.subarray(start, end).toString("utf8"), appended, reader, keepLine, opts.onTorn);
+      if (replaced.length > 0) {
+        const known = new Set(replaced.map((row) => JSON.stringify(row)));
+        appended.splice(0, appended.length, ...replaced, ...appended.filter((row) => !known.has(JSON.stringify(row))));
+      }
       offset += end;
       if (appended.length > 0) opts.onKeep?.(appended);
       const cutoff = nowMs - retainMs;
@@ -235,7 +259,12 @@ function createTail<T>(path: string, retainMs: number, opts: TailOptions<T>, rea
       reset();
       throw error;
     } finally {
-      closeSync(fd);
+      if (opts.keepAcrossRotation && identity !== undefined) {
+        release();
+        held = fd;
+      } else {
+        closeSync(fd);
+      }
     }
   };
 }

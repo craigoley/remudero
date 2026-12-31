@@ -12,7 +12,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { loadPlan } from "#src/lib/plan.js";
 import { createReadModelWorker, READ_MODEL_PROCESS_SWITCH } from "#src/lib/read-model-worker.js";
 import { SERVE_MEMORY_STEP } from "#src/lib/serve-memory.js";
-import { buildServeServer, type ServeDeps } from "#src/lib/serve.js";
+import { buildServeServer, CONSOLE_SHA_UNKNOWN, type ServeDeps } from "#src/lib/serve.js";
 import { MAIN_THREAD_HEAP, readChildProcessMemory, readWorkerHeaps, threadHeapsAsker, workerThreads, type ChildProcessMemory, type WorkerHeapReading } from "#src/lib/worker-heaps.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
@@ -51,25 +51,26 @@ function assertMeasured(child: ChildProcessMemory): void {
   assert.ok(threads.some((heap) => heap.bytes > 0), `its threads: ${threads.map((heap) => heap.name).join(", ")}`);
 }
 
-test("W1-T18664 criterion 1: the serve.memory row names the read-model child process, its resident size, its peak and each thread's heap", async (t) => {
-  asChildProcess(t, "on");
-  const root = readModelFixtureDir(t, "child-memory-serve").dir;
+const USAGE = { rss: 900 * MB, heapTotal: 300 * MB, heapUsed: 200 * MB, external: 50 * MB, arrayBuffers: MB };
+
+/** A real serve whose memory timer runs until a row passes `found`; the rows end with that one. */
+async function serveRows(t: Parameters<typeof readModelFixtureDir>[0], name: string, consoleSha: string, found: (row: Row) => boolean): Promise<{ rows: Row[] }> {
+  const root = readModelFixtureDir(t, name).dir;
   mkdirSync(join(root, "state"), { recursive: true });
   mkdirSync(join(root, "plan"), { recursive: true });
   const ledgerPath = join(root, "state", "ledger.ndjson"), planPath = join(root, "plan", "tasks.yaml");
   writeFileSync(ledgerPath, "");
   writeFileSync(planPath, "- id: CORE-T1\n  title: one\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n");
   const github = fakeGitHub(), rows: Row[] = [], ticks: Array<() => void> = [];
-  const usage = { rss: 900 * MB, heapTotal: 300 * MB, heapUsed: 200 * MB, external: 50 * MB, arrayBuffers: MB };
   const deps: ServeDeps = {
     board: { plan: loadPlan(planPath), ledgerPath, github },
     panelGraph: { root, planPath, ledgerPath, github: { prView: () => null }, statusGithub: github, ratify: { approve() {}, reframe() {} } },
     ledgerPath, issues: { close() {} }, fleetControlRoot: root, questionsRoot: root, tokens: { read: "read", write: "write" },
-    consoleSha: "test-sha", resolveCurrentSha: () => "test-sha", gatewayCheckout: async () => ({ state: "clean" }) as never,
+    consoleSha, resolveCurrentSha: () => consoleSha, gatewayCheckout: async () => ({ state: "clean" }) as never,
     githubAppRefresh: { start: () => ({ armed: false, stop() {} }) as never },
     readModel: { tickMs: 100 },
     log: (step, extra) => void rows.push({ step, ...extra }),
-    serveMemory: { usage: () => usage, headroom: () => undefined, workers: () => [],
+    serveMemory: { usage: () => USAGE, headroom: () => undefined, workers: () => [],
       setInterval: ((run: () => void) => { ticks.push(run); return { unref() {} }; }) as unknown as typeof setInterval, clearInterval: (() => {}) as typeof clearInterval },
   };
   const server = buildServeServer(deps);
@@ -80,14 +81,24 @@ test("W1-T18664 criterion 1: the serve.memory row names the read-model child pro
     row = await until(async () => {
       ticks.forEach((tick) => tick());
       await sleep(300);
-      return rows.findLast((r) => r.step === SERVE_MEMORY_STEP && (r.child_processes as ChildProcessMemory[] | undefined)?.[0]?.heaps?.some((heap) => heap.name !== MAIN_THREAD_HEAP && heap.bytes > 0));
-    }, "a serve.memory row names the child and sizes one of its threads");
+      return rows.findLast(found);
+    }, "the serve.memory row");
   } finally {
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+  return { rows: rows.slice(0, rows.indexOf(row) + 1) };
+}
+
+test("W1-T18664 criterion 1: the serve.memory row names the read-model child process, its resident size, its peak and each thread's heap", async (t) => {
+  asChildProcess(t, "on");
+  // The row that names the child and sizes one of its threads.
+  const { rows } = await serveRows(t, "child-memory-serve", "test-sha", (r) => r.step === SERVE_MEMORY_STEP &&
+    ((r.child_processes as ChildProcessMemory[] | undefined)?.[0]?.heaps ?? []).some((heap) => heap.name !== MAIN_THREAD_HEAP && heap.bytes > 0));
+  const row = rows.at(-1)!;
   assertMeasured((row.child_processes as ChildProcessMemory[])[0]!);
-  assert.equal(row.unattributed_bytes, usage.rss - usage.heapTotal - usage.external, "a child's memory is never taken from serve's own remainder");
+  assert.ok(Number.isSafeInteger(row.swap_bytes), "serve's own swap reading must be a safe integer");
+  assert.equal(row.unattributed_bytes, USAGE.rss - USAGE.heapTotal - USAGE.external + (row.swap_bytes as number), "a child's memory is never taken from serve's own remainder");
 });
 
 test("W1-T18664 criterion 2: a child that answers no heap request keeps its resident size, and a child whose status is unreadable keeps its heaps, each naming what is missing", async () => {
@@ -118,4 +129,14 @@ test("W1-T18664 criterion 3: read-model threads inside serve are not named twice
     return read.length > 1 ? read : undefined;
   }, "serve reads the thread and the threads it spawned");
   assert.ok(heaps.every((heap) => heap.name !== MAIN_THREAD_HEAP), `a thread's answer leaves out its own heap, which serve reads: ${heaps.map((heap) => heap.name).join(", ")}`);
+});
+
+test("W1-T19768: the serve.memory row says how old the process is and which commit it runs", async (t) => {
+  asChildProcess(t, undefined);
+  for (const [sha, named] of [["0123abc", "0123abc"], [CONSOLE_SHA_UNKNOWN, undefined]] as const) {
+    const { rows } = await serveRows(t, `process-age-${named ?? "none"}`, sha, (r) => r.step === SERVE_MEMORY_STEP);
+    const row = rows.at(-1)!;
+    assert.equal(row.boot_head_sha, named);
+    assert.ok(Number.isInteger(row.uptime_s) && Math.abs((row.uptime_s as number) - process.uptime()) < 60, `the process's own age: ${row.uptime_s}`);
+  }
 });

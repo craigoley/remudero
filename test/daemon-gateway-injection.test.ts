@@ -334,7 +334,7 @@ test("observed scope producer: the async read-plane refresh publishes the open r
       startReadPlane: (() => ({
         read: async (input: { plan?: Plan }) => {
           reads++;
-          return { generation: reads, source: "inline", publishedAtMs: Date.now(), settledAtMs: Date.now(),
+          return { generation: reads, source: "inline", readStartedAtMs: Date.now(), settledAtMs: Date.now(),
             facts: { plan: input.plan, projection: [], openBranches: [{ ...observedOpenPr(15679, "run-W1-T9796-1793544678400"), headRefOid }],
               creditUpdates: [] } };
         },

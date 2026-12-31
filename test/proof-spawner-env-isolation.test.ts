@@ -17,7 +17,16 @@
 // test/check-proof-base.test.ts) already uses.
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { execFileSync } from "node:child_process";
+import { pathToFileURL } from "node:url";
 import { buildProofEnv, defaultProofSpawner, PROOF_ENV_ALLOWLIST, proofSandboxStatus } from "#src/lib/review.js";
+import { once } from "node:events";
+import { closeSync, existsSync, mkdirSync, openSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { defaultRunChildSpawn } from "#src/lib/run-child.js";
+import { withoutNodeTestContext, withoutTestRunnerGuard } from "#src/lib/node-test-environment.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 /** Run the REAL `defaultProofSpawner` with a tiny node one-liner that dumps its own
  *  `process.env` back out as JSON, and parse the result. */
@@ -181,4 +190,159 @@ test("the same sha reviewed under two different orchestrator environments reache
   const withoutHome = ({ HOME: _home, TMPDIR: _tmp, ...rest }: Record<string, string | undefined>) => rest;
   assert.deepEqual(withoutHome(observedA), withoutHome(observedB),
     "a proof's child process must observe the identical declared env either way");
+});
+
+test("W1-T10952: default proof children preserve TAP completeness and isolated authentication boundaries", async (t) => {
+  const { dir } = ownedFixtureDir(t, "native-proof-context");
+  const home = join(dir, "synthetic-home");
+  mkdirSync(home);
+  const suite = join(dir, "native.test.mjs"), tap = join(dir, "native.tap"), stderr = join(dir, "stderr");
+  writeFileSync(suite, `
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+test('native child really executed', () => {
+  assert.equal(process.env.GH_TOKEN, 'synthetic-token');
+  assert.equal(process.env.HOME, ${JSON.stringify(home)});
+  assert.equal(process.env.NODE_OPTIONS, undefined);
+});
+`);
+  assert.ok(existsSync(suite), "verify the file before asking Node to run it");
+  const parent = Object.freeze({ PATH: process.env.PATH, HOME: home, GH_TOKEN: "synthetic-token",
+    NODE_TEST_CONTEXT: "child-v8", NODE_OPTIONS: "--require=/missing-parent-loader.cjs" });
+  const fd = openSync(stderr, "w");
+  try {
+    const child = defaultRunChildSpawn(process.execPath, ["--test", "--test-reporter=tap",
+      `--test-reporter-destination=${tap}`, suite], { cwd: REPO_ROOT, env: parent, stderrFd: fd });
+    const [code, signal] = await once(child, "exit");
+    assert.equal(signal, null);
+    assert.equal(code, 0, readFileSync(stderr, "utf8"));
+    const output = readFileSync(tap, "utf8");
+    assert.match(output, /ok 1 - native child really executed/);
+    assert.match(output, /# tests 1\b/);
+    assert.match(output, /# pass 1\b/);
+    assert.match(output, /# fail 0\b/);
+    const failed = defaultRunChildSpawn(join(dir, "missing-executable"), [], { cwd: dir, env: parent, stderrFd: fd });
+    const [error] = await once(failed, "error");
+    assert.equal(error.code, "ENOENT", "a failed default spawn remains an error");
+  } finally { closeSync(fd); }
+  assert.equal(parent.NODE_TEST_CONTEXT, "child-v8");
+  assert.equal(parent.NODE_OPTIONS, "--require=/missing-parent-loader.cjs");
+  assert.deepEqual(withoutNodeTestContext({}), {});
+
+  // Proofs have a separate credential-free boundary, even when the orchestrator is authenticated.
+  const keys = ["HOME", "GH_TOKEN", "GITHUB_TOKEN", "NODE_TEST_CONTEXT", "NODE_OPTIONS"] as const;
+  const saved = Object.fromEntries(keys.map(key => [key, process.env[key]]));
+  try {
+    Object.assign(process.env, parent, { GITHUB_TOKEN: "synthetic-github-token" });
+    const first = spawnAndReadEnv(), second = spawnAndReadEnv();
+    for (const env of [first, second]) {
+      assert.equal(env.GH_TOKEN, undefined);
+      assert.equal(env.GITHUB_TOKEN, undefined);
+      assert.equal(env.NODE_TEST_CONTEXT, undefined);
+      assert.equal(env.NODE_OPTIONS, undefined);
+      assert.notEqual(env.HOME, home);
+      assert.equal(existsSync(env.HOME!), false, "default spawner cleans up its private home");
+    }
+    assert.notEqual(first.HOME, second.HOME);
+    writeFileSync(suite, `
+import assert from 'node:assert/strict';
+import { test } from 'node:test';
+test('isolated proof really executed', () => {
+  assert.equal(process.env.GH_TOKEN, undefined);
+  assert.equal(process.env.GITHUB_TOKEN, undefined);
+  assert.equal(process.env.NODE_OPTIONS, undefined);
+  assert.notEqual(process.env.HOME, ${JSON.stringify(home)});
+});
+`);
+    const proofTap = defaultProofSpawner(process.execPath, ["--test", "--test-reporter=tap", suite], dir, 30_000);
+    assert.match(proofTap, /ok 1 - isolated proof really executed/);
+    assert.match(proofTap, /# tests 1\b/);
+    assert.match(proofTap, /# fail 0\b/);
+    writeFileSync(suite, "import { test } from 'node:test'; test('proof failure', () => { throw Error('intentional proof failure'); });");
+    assert.throws(() => defaultProofSpawner(process.execPath, ["--test", "--test-reporter=tap", suite], dir, 30_000), (error: unknown) => {
+      const output = String((error as { stdout?: string }).stdout ?? "");
+      assert.match(output, /# tests 1\b/);
+      assert.match(output, /# fail 1\b/);
+      return true;
+    });
+    assert.throws(() => defaultProofSpawner(process.execPath, ["--test", join(dir, "ghost.test.mjs")], dir, 30_000));
+  } finally {
+    for (const key of keys) {
+      if (saved[key] === undefined) delete process.env[key];
+      else process.env[key] = saved[key];
+    }
+  }
+});
+
+for (const [kind, title] of [
+  ["run", "W1-T20186 criterion 1: a default run child spawned from a shifted parent reads the shifted clock"],
+  ["probe", "W1-T20186 criterion 2: the default probe spawn reads the shifted clock from an inherited preload"],
+] as const) {
+  test(title, (t) => {
+    const { dir } = ownedFixtureDir(t, "inherited-clock");
+    const output = join(dir, "clock.json");
+    const preload = pathToFileURL(join(REPO_ROOT, "scripts/clock-shift.mjs")).href;
+    const module = pathToFileURL(join(REPO_ROOT, "src/lib/run-child.ts")).href;
+    const childCode = `require('node:fs').writeFileSync(${JSON.stringify(output)}, JSON.stringify({now: Date.now(), guard: process.env.NODE_TEST_CONTEXT ?? null}))`;
+    const before = performance.timeOrigin + performance.now();
+    // Load the TypeScript graph before shifting fs timestamps used by tsx's loader cache.
+    // The parent is still shifted before it spawns, and the child gets only the inherited preload.
+    execFileSync(process.execPath, ["--import", "tsx", "--input-type=module", "-e", `
+      import { once } from 'node:events';
+      import { ${kind === "run" ? "defaultRunChildSpawn" : "defaultProbeSpawn"} } from ${JSON.stringify(module)};
+      await import(${JSON.stringify(preload)});
+      process.env.NODE_TEST_CONTEXT = 'child-v8';
+      const args = ['-e', ${JSON.stringify(childCode)}];
+      const child = ${kind === "run"
+        ? "defaultRunChildSpawn(process.execPath, args, {cwd: process.cwd(), env: process.env, stderrFd: 2})"
+        : "defaultProbeSpawn(process.execPath, args, {cwd: process.cwd()})"};
+      const [code, signal] = await once(child, 'exit');
+      if (code !== 0 || signal !== null) throw Error('child failed: ' + code + '/' + signal);
+    `], { cwd: REPO_ROOT, env: { ...withoutNodeTestContext(process.env), FK_SHIFT_DAYS: "7",
+      RMD_TEST_LIVE_DENY_ROOT: dir, TMPDIR: dir }, timeout: 30_000, stdio: "pipe" });
+    const observed = JSON.parse(readFileSync(output, "utf8"));
+    const shift = 7 * 86_400_000;
+    assert.ok(observed.now >= before + shift);
+    assert.ok(observed.now <= performance.timeOrigin + performance.now() + shift);
+    assert.equal(observed.guard, null);
+  });
+}
+
+test("W1-T20186 criterion 3: a default run child drops NODE_TEST_CONTEXT and runs its own test runner", async (t) => {
+  const { dir } = ownedFixtureDir(t, "own-runner");
+  const suite = join(dir, "child.test.mjs"), tap = join(dir, "child.tap");
+  writeFileSync(suite, "import { test } from 'node:test'; test('child executed', () => {});");
+  assert.ok(existsSync(suite));
+  const child = defaultRunChildSpawn(process.execPath, ["--test", "--test-reporter=tap",
+    `--test-reporter-destination=${tap}`, suite], { cwd: dir,
+    env: { ...process.env, NODE_TEST_CONTEXT: "child-v8" }, stderrFd: 2 });
+  assert.deepEqual(await once(child, "exit"), [0, null]);
+  assert.match(readFileSync(tap, "utf8"), /# tests 1\b/);
+  assert.match(readFileSync(tap, "utf8"), /# pass 1\b/);
+});
+
+test("W1-T20186 criterion 4: a parent --require preload never reaches a default run child", async (t) => {
+  const { dir } = ownedFixtureDir(t, "parent-loader");
+  const output = join(dir, "env.json");
+  const child = defaultRunChildSpawn(process.execPath, ["-e",
+    `require('node:fs').writeFileSync(${JSON.stringify(output)}, JSON.stringify(process.env))`], {
+    cwd: dir, env: { ...process.env, NODE_OPTIONS: "--require=/missing-parent-loader.cjs" }, stderrFd: 2,
+  });
+  assert.deepEqual(await once(child, "exit"), [0, null]);
+  assert.equal(JSON.parse(readFileSync(output, "utf8")).NODE_OPTIONS, undefined);
+});
+
+test("W1-T20186 criterion 5: withoutNodeTestContext still drops every NODE_OPTIONS entry", () => {
+  const parent = Object.freeze({ NODE_TEST_CONTEXT: "child-v8", NODE_OPTIONS: "--import=file:///clock.mjs --trace-warnings", PATH: "canary" });
+  assert.deepEqual(withoutNodeTestContext(parent), { PATH: "canary" });
+});
+
+test("the runner guard strips loader forms and preserves other runtime options without mutating the parent", () => {
+  for (const loader of ["--require=x", "-r x", "--require x", "--loader=x", "--loader x",
+    "--experimental-loader=x", "--experimental-loader x"]) {
+    const parent = Object.freeze({ NODE_TEST_CONTEXT: "child-v8", NODE_OPTIONS: `  --trace-warnings ${loader} --import=file:///clock.mjs  ` });
+    assert.deepEqual(withoutTestRunnerGuard(parent), { NODE_OPTIONS: "--trace-warnings --import=file:///clock.mjs" });
+    assert.deepEqual(withoutTestRunnerGuard({ NODE_OPTIONS: loader }), {});
+  }
+  assert.deepEqual(withoutTestRunnerGuard({}), {});
 });

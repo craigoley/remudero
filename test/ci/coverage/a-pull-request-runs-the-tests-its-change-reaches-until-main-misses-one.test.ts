@@ -19,7 +19,7 @@ import { fixedClock } from "#src/lib/clock.js";
 import type { Escalation } from "#src/lib/escalate.js";
 import { selectorShadowGardenPass } from "#src/lib/garden-registry.js";
 import {
-  AFFECTED_TESTS_OFF_REF, exceededSwitchBound, REFRESH_SHORT_RUN_STATE_FILE, REFRESH_SHORT_RUN_SWITCH_STEP, runRefreshShortRunMisses, SWITCH_BOUNDS,
+  AFFECTED_TESTS_OFF_REF, countMainMerges, exceededSwitchBound, REFRESH_SHORT_RUN_STATE_FILE, REFRESH_SHORT_RUN_SWITCH_STEP, runRefreshShortRunMisses, SWITCH_BOUNDS, switchLimit,
 } from "#src/lib/refresh-short-run-misses.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -213,12 +213,14 @@ const sha = (n: number) => n.toString(16).padStart(40, "0");
 function world(spells: number, stateDir = scratch("state")) {
   const rows: Array<Record<string, unknown>> = [];
   const notices: Escalation[] = [];
-  const gh = { refs: [] as string[], created: [] as string[][], spells, createWorks: true, noticeWorks: true };
+  const gh = { refs: [] as string[], created: [] as string[][], spells, createWorks: true, noticeWorks: true, merges: 0 };
+  const counted: Array<[number, number]> = [];
   const numbers = () => Array.from({ length: gh.spells }, (_, i) => i + 1);
   const now = START + 48 * HOUR;
   const pass = (at = now) => runRefreshShortRunMisses({
     owner: "o", repo: "r", stateDir, clock: fixedClock(at), log: (name, extra) => { rows.push({ step: name, ...extra }); },
     mainFailures: async () => ["test/skipped.test.ts"],
+    mainMerges: async (since, until) => { counted.push([since, until]); return gh.merges; },
     readZip: (args) => zipOf(JSON.stringify({ schema: 1, pr: Number(/artifacts\/(\d+)\/zip/.exec(args[1]!)![1]), head_sha: sha(Number(/artifacts\/(\d+)\/zip/.exec(args[1]!)![1])),
       run_id: 5, ran: ["test/ran.test.ts"] })),
     escalate: async (notice) => {
@@ -240,7 +242,7 @@ function world(spells: number, stateDir = scratch("state")) {
       return {};
     },
   });
-  return { gh, rows, notices, pass, now, stateDir, switched: () => rows.filter((row) => row.step === REFRESH_SHORT_RUN_SWITCH_STEP) };
+  return { gh, rows, notices, counted, pass, now, stateDir, switched: () => rows.filter((row) => row.step === REFRESH_SHORT_RUN_SWITCH_STEP) };
 }
 /** A zip with one stored member named record.json. */
 function zipOf(content: string): Buffer {
@@ -267,7 +269,7 @@ test("W1-T18396: repeated misses set the switch and the next decision is full", 
   const w = world(WORST + 1);
   await w.pass();
   assert.deepEqual(w.gh.created, [["-f", `ref=${AFFECTED_TESTS_OFF_REF}`, "-f", `sha=${sha(7)}`]]);
-  assert.deepEqual(w.switched(), [{ step: REFRESH_SHORT_RUN_SWITCH_STEP, ref: AFFECTED_TESTS_OFF_REF, spells: WORST + 1, days: 3, worst_before: WORST,
+  assert.deepEqual(w.switched(), [{ step: REFRESH_SHORT_RUN_SWITCH_STEP, ref: AFFECTED_TESTS_OFF_REF, spells: WORST + 1, days: 3, worst_before: WORST, merges: 0, limit: WORST,
     issue_url: "https://example.invalid/issues/1" }]);
   assert.equal(REF_CI_READS, AFFECTED_TESTS_OFF_REF, "the pass writes the ref that CI reads");
   assert.deepEqual(pullRequest(["src/feature.ts"], w.gh.refs.join(" ")).answer(),
@@ -305,18 +307,70 @@ test("W1-T18396: a switch that cannot be read back is an error, and the slower w
   assert.equal(existsSync(join(w.stateDir, REFRESH_SHORT_RUN_STATE_FILE)), false, "the next pass tries again");
   const now = START + 7 * 24 * HOUR;
   const daily = (count: number) => Array.from({ length: count }, (_, i) => now - i * 15 * HOUR);
-  assert.equal(exceededSwitchBound(daily(SWITCH_BOUNDS[1].worst), now), undefined);
-  assert.deepEqual(exceededSwitchBound(daily(SWITCH_BOUNDS[1].worst + 1), now), { ...SWITCH_BOUNDS[1], count: SWITCH_BOUNDS[1].worst + 1 });
+  const { days, worst } = SWITCH_BOUNDS[1];
+  assert.equal(await exceededSwitchBound(daily(worst), now, async () => 0), undefined);
+  assert.deepEqual(await exceededSwitchBound(daily(worst + 1), now, async () => 0), { days, worst, count: worst + 1, merges: 0, limit: worst });
 });
 
-test("W1-T18396: the garden pass the daemon runs files the notice as an issue", async () => {
+test("the short-run switch allows more red spells in a window that took more merges", () => {
+  const [fast, slow] = SWITCH_BOUNDS;
+  assert.deepEqual([0, 1, fast.merges].map((merges) => switchLimit(fast, merges)), [7, 7, 7], "a quiet window keeps the old bound");
+  assert.equal(switchLimit(fast, 1075), 16, "the three days before the switch of 2026-12-28");
+  assert.deepEqual([slow.merges, 2 * slow.merges].map((merges) => switchLimit(slow, merges)), [10, 20]);
+});
+
+test("a busy window keeps short runs on until main is red more often than its merges allow", async () => {
+  const w = world(WORST + 1);
+  w.gh.merges = 2 * SWITCH_BOUNDS[0].merges;
+  await w.pass();
+  assert.deepEqual([w.gh.created, w.notices, w.switched()], [[], [], []], "twice the merges allow twice the red spells");
+
+  const now = START + 7 * 24 * HOUR;
+  const hourly = (count: number) => Array.from({ length: count }, (_, i) => now - i * HOUR);
+  const busy = async (since: number) => 2 * SWITCH_BOUNDS.find((bound) => bound.days * 24 * HOUR === now - since)!.merges;
+  assert.equal(await exceededSwitchBound(hourly(2 * WORST), now, busy), undefined);
+  assert.deepEqual(await exceededSwitchBound(hourly(2 * WORST + 1), now, busy),
+    { days: 3, worst: WORST, count: 2 * WORST + 1, merges: 2 * SWITCH_BOUNDS[0].merges, limit: 2 * WORST });
+});
+
+test("merges from before the last switch buy no red spell after it", async () => {
+  const w = world(WORST + 1);
+  await w.pass();
+  assert.deepEqual(w.counted, [[w.now - 3 * 24 * HOUR, w.now]], "the first switch counts the whole window");
+  const now = START + 7 * 24 * HOUR;
+  const switchedAt = now - 10 * HOUR;
+  const asked: number[] = [];
+  const spells = Array.from({ length: WORST + 1 }, (_, i) => now - i * HOUR);
+  const found = await exceededSwitchBound([...spells, switchedAt], now, async (since) => { asked.push(since); return 0; }, switchedAt);
+  assert.deepEqual([asked, found?.count], [[switchedAt], WORST + 1], "neither the merges nor the spell of the last switch count again");
+});
+
+test("main's merges are counted between two times from the checkout's own origin/main", async (t) => {
+  const repo = gitRepo({ scope: t, kind: "main-merges", seedCommit: false });
+  const file = join(scratch("commit"), "commit");
+  const tree = repo.git("write-tree");
+  let tip = "";
+  for (const hour of [1, 2, 3, 4]) {
+    const who = `a <a@example.invalid> ${(START + hour * HOUR) / 1000} +0000`;
+    writeFileSync(file, `tree ${tree}\n${tip && `parent ${tip}\n`}author ${who}\ncommitter ${who}\n\nmerge ${hour}\n`);
+    tip = repo.git("hash-object", "-t", "commit", "-w", file);
+  }
+  await assert.rejects(countMainMerges(repo.dir, START, START + 5 * HOUR), "a checkout without origin/main has no count, and that is not zero");
+  repo.git("update-ref", "refs/remotes/origin/main", tip);
+  assert.equal(await countMainMerges(repo.dir, START, START + 5 * HOUR), 4);
+  assert.equal(await countMainMerges(repo.dir, START + 2 * HOUR, START + 3 * HOUR), 2);
+});
+
+test("W1-T18396: the garden pass the daemon runs files the notice as an issue", async (t) => {
   const stateDir = scratch("garden");
+  const checkout = gitRepo({ scope: t, kind: "garden-checkout" });
+  checkout.git("update-ref", "refs/remotes/origin/main", "HEAD");
   const now = START + 48 * HOUR;
   const spells = Object.fromEntries(Array.from({ length: WORST + 1 }, (_, i) => [String(i), now - (i + 1) * HOUR]));
   writeFileSync(join(stateDir, REFRESH_SHORT_RUN_STATE_FILE), JSON.stringify({ spells }));
   const rows: Array<Record<string, unknown>> = [];
   const issues: string[] = [];
-  await selectorShadowGardenPass({ stateDir, repoRoot: stateDir, clock: fixedClock(now), openWorkspace: () => { throw new Error("unused"); },
+  await selectorShadowGardenPass({ stateDir, repoRoot: checkout.dir, clock: fixedClock(now), openWorkspace: () => { throw new Error("unused"); },
     log: (step, extra) => { rows.push({ step, ...extra }); } }, "o", "r", () => "W1-T1", {
     readText: async () => "",
     readJson: async (args) => (args[1]!.includes("/git/matching-refs/") ? [AFFECTED_TESTS_OFF_REF] : []),

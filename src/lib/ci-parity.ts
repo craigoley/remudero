@@ -9,6 +9,7 @@ import { parse as parseYaml } from "yaml";
 import { readAffectedSuitesInput, selectAffectedSuites, type AffectedSuitesInput } from "./affected-suites.js";
 import { flagValue } from "./cli-args.js";
 import { defaultPreflightSpawn, spawnFailureDetail, typecheckStep, type PreflightSpawn } from "./commit-message.js";
+import { LEDGER_STEP_FACTS_ENV, ownLedgerStepFacts } from "./ledger-step-facts.js";
 import { CENSUS_POPULATION, isRuleSuitePath, type CensusPopulationMember } from "./rule-suites.js";
 import { resolveTestPath } from "./test-path-resolver.js";
 import { maskLiterals, stripComments } from "./test-impact-map.js";
@@ -3943,7 +3944,9 @@ function censusPrecheckLeaf(repoRoot: string, spawn: PreflightSpawn, stepLog?: P
   const label = `node scripts/census-precheck.mjs --base origin/main${countsOnly ? " --counts-only" : ""}`;
   const args = ["scripts/census-precheck.mjs", "--base", "origin/main", ...(countsOnly ? ["--counts-only"] : [])];
   const res = withoutNodeTestContext(() =>
-    spawn(process.execPath, args, { cwd: repoRoot, ...(stepLog ? { env: { [CENSUS_COUNTS_LOG_ENV]: stepLog.path } } : {}) }));
+    // Always set, so that no value from outside reaches the child: the file is this harness's own, or none (W1-T19878).
+    spawn(process.execPath, args, { cwd: repoRoot,
+      env: { [LEDGER_STEP_FACTS_ENV]: ownLedgerStepFacts() ?? "", ...(stepLog ? { [CENSUS_COUNTS_LOG_ENV]: stepLog.path } : {}) } }));
   const spawnFailed = spawnFailureDetail(label, res);
   if (spawnFailed) return { ok: false, detail: spawnFailed };
   if (res.status === 2) {
@@ -3972,6 +3975,8 @@ export interface SandboxFastStep {
 
 export interface FastProfile {
   repository: string;
+  /** The quality checks' scope, reported with every result rather than implying task-linter coverage. */
+  scope: string;
   steps: readonly SandboxFastStep[];
 }
 
@@ -4006,7 +4011,11 @@ const SANDBOX_FAST_STEPS: readonly SandboxFastStep[] = [
 ];
 
 /** The registered fast profiles, keyed by explicit `owner/repo`. The harness and consumers are deliberately absent. */
-export const FAST_PROFILES: readonly FastProfile[] = [{ repository: SANDBOX_REPOSITORY, steps: SANDBOX_FAST_STEPS }];
+export const FAST_PROFILES: readonly FastProfile[] = [{
+  repository: SANDBOX_REPOSITORY,
+  scope: "scoped quality profile — script syntax only; does not satisfy the §5C task pre-flight gate's plan-PR and pre-dispatch task-linter obligations",
+  steps: SANDBOX_FAST_STEPS,
+}];
 
 /** The profile registered for exactly this `owner/repo`, or undefined: the caller then keeps its existing selection. */
 export function fastProfileFor(repository: string | undefined): FastProfile | undefined {
@@ -4014,7 +4023,10 @@ export function fastProfileFor(repository: string | undefined): FastProfile | un
 }
 
 function runProfileFast(repoRoot: string, profile: FastProfile, spawn: PreflightSpawn, onPhase?: PreflightPhaseReporter): PreflightFastResult {
-  const steps = profile.steps.map((step) => runStep(step.job, () => observeSynchronousPreflightPhase(step.job, () => step.run(repoRoot, spawn), onPhase)));
+  const steps = profile.steps.map((step) => {
+    const result = runStep(step.job, () => observeSynchronousPreflightPhase(step.job, () => step.run(repoRoot, spawn), onPhase));
+    return { ...result, detail: `${result.detail}\n${profile.scope}` };
+  });
   return { steps, ok: steps.every((s) => s.ok) };
 }
 

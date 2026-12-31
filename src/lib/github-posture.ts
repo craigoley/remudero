@@ -356,7 +356,7 @@ export interface GithubPostureFinding {
  * marked `"paid"` still flags, carrying its cost (state b); anything disabled and unlisted flags
  * plainly (state a). Sorted by capability name for a deterministic finding order.
  */
-export function classifyGithubPosture(snapshot: GithubPostureSnapshot): GithubPostureFinding[] {
+function classifyGithubPosture(snapshot: GithubPostureSnapshot): GithubPostureFinding[] {
   const findings: GithubPostureFinding[] = [];
   for (const [capability, status] of Object.entries(snapshot)) {
     const allow = GITHUB_POSTURE_ALLOWLIST[capability];

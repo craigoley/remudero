@@ -18,7 +18,6 @@ import { flowGardenSpec, type FlowGardenSources } from "../src/lib/flow-remedy-g
 import { gateGardenSpec, type GateProbes } from "../src/lib/gate-gardener.js";
 import { runGarden, type GardenCheckout, type GardenerDeps, type GardenSpec } from "../src/lib/gardener.js";
 import { fileConsumerVia, type ConsumerFiling } from "../src/lib/host-resource-gardener.js";
-import { hotFileGardenSpec, hotFileRemedy, hotFileShardStem, hotFileShardYaml, type HotFileGardenSources, type HotFilePrice } from "../src/lib/hot-file-gardener.js";
 import { flowFollowUpStem, renderFlowFollowUp, type FlowStageStat } from "../src/lib/flow-gardener.js";
 import { machineShardFilingRefusal, machineShardLandingGuard, machineShardLandingRefusal } from "../src/lib/machine-filing.js";
 import { loadPlanFromYaml, machineFilingAdmissionViolations } from "../src/lib/plan.js";
@@ -98,10 +97,9 @@ test("every registered spec gardener that files shards carries the landing guard
     ciFrictionGardenSpec(deps, { ownerSearch: { filesContaining: () => [], fileExists: () => false } } as unknown as CiFrictionGardenSources),
     flowGardenSpec(deps, {} as FlowGardenSources),
     gateGardenSpec(deps, {} as GateProbes),
-    hotFileGardenSpec(deps, {} as HotFileGardenSources),
     scoutGardenSpec(deps, { mintTaskId: never }),
   ];
-  assert.deepEqual(specs.map((s) => s.name).sort(), ["ci-friction", "flow-remedy", "gate", "hot-file", "scout"]);
+  assert.deepEqual(specs.map((s) => s.name).sort(), ["ci-friction", "flow-remedy", "gate", "scout"]);
   for (const spec of specs) {
     assert.ok(spec.landingRefusal, `${spec.name} lands shards with no landing guard`);
     assert.match(spec.landingRefusal(root, [path]) ?? "", /machine-filing-admission/, `${spec.name}'s guard admitted a refused draft`);
@@ -238,27 +236,6 @@ function admitted(yaml: string, path: string, onMain: readonly string[]): { admi
     refusal: machineShardFilingRefusal(yaml, path, { pathExists }),
   };
 }
-
-test("the real hot-file restructuring shard passes lint-plan's machine-filing admission for every remedy", () => {
-  const files = ["scripts/test-tier-manifest.json", "scripts/comment-load-baseline.json", "docs/ci-friction-garden-log.md", ".gitignore", ".github/workflows/ci.yml"];
-  assert.deepEqual(files.map((f) => hotFileRemedy(f)), ["generate-in-ci", "split-per-entry", "append-only", "merge-driver", "merge-driver"]);
-  for (const file of files) {
-    const price = { file, minutes: 40, rounds: 3, prs: 5, inferredMinutes: 0, recordedMinutes: 40 } as HotFilePrice;
-    const yaml = hotFileShardYaml(price, "W1-T9061");
-    const task = loadPlanFromYaml(yaml, "x.yaml").tasks[0]!;
-    assert.equal(task.files?.[0], file, "the shard declares the hot file itself");
-    assert.ok(!task.files?.includes("docs/hot-file-remedies.md"), "never a docs file that does not exist");
-    const verdict = admitted(yaml, `plan/tasks.d/W1-T9061-${hotFileShardStem(file)}.yaml`, [file]);
-    assert.deepEqual(verdict, { admission: [], refusal: undefined }, `${file}: ${JSON.stringify(verdict)}`);
-  }
-});
-
-test("a hot-file shard that declares any file but its own hot file first is refused", () => {
-  const yaml = hotFileShardYaml({ file: "scripts/test-tier-manifest.json", minutes: 40, rounds: 3, prs: 5, inferredMinutes: 0, recordedMinutes: 40 } as HotFilePrice, "W1-T9062")
-    .replace("    - scripts/test-tier-manifest.json\n", "    - scripts/test-tier-manifest.json\n    - src/lib/plan.ts\n");
-  const verdict = admitted(yaml, `plan/tasks.d/W1-T9062-${hotFileShardStem("scripts/test-tier-manifest.json")}.yaml`, ["scripts/test-tier-manifest.json", "src/lib/plan.ts"]);
-  assert.match(verdict.admission.join(" "), /verify:human/);
-});
 
 test("the real flow follow-up shard passes lint-plan's machine-filing admission for a sweep and a CI stage", () => {
   for (const [stage, owner] of [["ready_to_merged", "src/lib/sweep.ts"], ["ci_wall_clock", ".github/workflows/ci.yml"]] as const) {

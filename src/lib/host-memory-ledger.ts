@@ -29,7 +29,7 @@ import { AsyncLocalStorage } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import { createRequire } from "node:module";
 import type { DatabaseSync } from "node:sqlite";
-import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { homedir, hostname } from "node:os";
 import { basename, dirname, join } from "node:path";
 import { isDeepStrictEqual } from "node:util";
@@ -99,8 +99,7 @@ export interface MemoryReservationEntry {
   /** Why and when the incomplete-walk hold began: the listing's reason from the walk that first missed. `walk` is
    *  overwritten by every later walk, so without this the cause of a hold that lasts for hours is lost. */
   holdCause?: { at: string; reason: string };
-  /** W1-T13658: on a finished entry held for an incomplete walk whose recorded tree is gone, the orphans (and their
-   *  descendants) that may be its escaped processes. Absent: the entry reads exactly as before this field existed. */
+  /** The orphans and descendants that may have escaped an incomplete walk, including while the work still runs. */
   orphans?: ProcessIdentity[];
 }
 
@@ -198,6 +197,8 @@ export interface ReadingEntry {
   path: string;
   /** Root processes that own this reservation; admission uses these for per-worker RSS attribution. */
   rootPids?: number[];
+  /** Possible escaped processes, known only after a complete listing in this container generation. */
+  possibleOrphans?: ProcessIdentity[];
   /** The work it reserved for has ended; only processes it left behind still hold memory, and they cannot grow into the
    *  estimate. Absent on a reading built before this field existed. */
   occupancyReleased?: boolean;
@@ -421,6 +422,12 @@ interface Context {
   limits: WalkLimits;
 }
 
+function prepareLedgerDirectory(dir: string): void {
+  mkdirSync(dir, { recursive: true, mode: 0o777 });
+  const stat = statSync(dir);
+  if ((stat.mode & 0o777) !== 0o777 && stat.uid === process.getuid?.()) chmodSync(dir, 0o777);
+}
+
 function contextOf(deps: HostMemoryLedgerOptions): Context {
   const location = (deps.location ?? defaultMemoryLedgerLocation)();
   const clock = deps.clock ?? systemClock;
@@ -431,14 +438,14 @@ function contextOf(deps: HostMemoryLedgerOptions): Context {
     clock,
     probe: deps.probe ?? defaultProbe,
     write: deps.write ?? ((path, content) => {
-      mkdirSync(location.dir, { recursive: true });
+      prepareLedgerDirectory(location.dir);
       writeAtomic(path, content);
     }),
     read: deps.read ?? ((path) => readFileSync(path, "utf8")),
     list: deps.list ?? ((dir) => readdirSync(dir)),
     remove: deps.remove ?? ((path) => rmSync(path, { force: true })),
     createSentinel: deps.createSentinel ?? ((path, content) => {
-      mkdirSync(dirname(path), { recursive: true });
+      prepareLedgerDirectory(dirname(path));
       writeFileSync(path, content, { flag: "wx", mode: 0o666 });
     }),
     listProcesses: deps.listProcesses ?? ((limits) => defaultListProcesses(limits, clock)),
@@ -828,7 +835,9 @@ function judgeAfterGap(
   const occupancyOver = entry.occupancyReleasedAt !== undefined || identityState(ctx, entry.owner) === "gone";
   // While the work runs its tree is judged by the walk alone, as an entry never held is.
   const states = occupancyOver ? walked.tree.map((identity) => identityState(ctx, identity)) : ["alive"];
-  if (states.some((state) => state !== "gone")) return { keep: orphans.length > 0 || states.includes("unknown") ? hold : walked };
+  if (states.some((state) => state !== "gone")) {
+    return { keep: orphans.length > 0 || states.includes("unknown") ? { ...hold, ...(!occupancyOver ? { orphans } : {}) } : walked };
+  }
   if (orphans.length === 0) return { release: "tree-gone-after-gap" };
   return { keep: { ...hold, orphans } };
 }
@@ -905,6 +914,8 @@ function readingOf(
       walkComplete: entry.walk ? entry.walk.complete : null,
       path,
       rootPids: entry.roots.map((root) => root.pid),
+      ...(owned && entry.holdReason === INCOMPLETE_WALK_HOLD && entry.walk?.complete === true && Array.isArray(entry.orphans)
+        ? { possibleOrphans: entry.orphans } : {}),
       occupancyReleased: entry.occupancyReleasedAt !== undefined,
       ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),
       ...(entry.holdReason && entry.holdCause ? { holdCause: entry.holdCause } : {}),

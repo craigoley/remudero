@@ -62,6 +62,8 @@ const keyOf = (text: string): string => createHash("sha256").update(text).digest
 const msOf = (row: Row): number => Date.parse(String(row.ts));
 const taskOf = (row: Row): string => String(row.task_id ?? row.task ?? "");
 const scopeOf = (row: Row): string => String(row.repo ?? row.repository ?? "");
+/** W1-T18221: a pass whose judge or read failed grouped nothing, so only a measured one ends a window; a row with no status is measured. */
+const isMeasuredPass = (row: Row): boolean => (row.refusal_clusters as Partial<RefusalClusterResult>).status !== "refused";
 const isMergeRow = (row: Row): boolean => row.step === "verdict.merged" || (row.step === "verdict" && row.verdict === "merged");
 
 /** The merged and queued task ids the plan records name; a record without a status is queued. */
@@ -124,6 +126,7 @@ export function refusalClusterPorts(cwd: string, stateDir: string, sinceMs: numb
       const rows: Row[] = [];
       // Keep the watermark and hold receipts, rather than retaining whole cadence reports.
       let latestPass: Row | undefined;
+      let latestMeasured: Row | undefined;
       const holdIds = new Set<string>();
       for await (const row of openLedgerUnion(stateDir, {
         step: REFUSAL_LEDGER_STEPS,
@@ -140,11 +143,14 @@ export function refusalClusterPorts(cwd: string, stateDir: string, sinceMs: numb
         const pass = row.refusal_clusters as RefusalClusterResult | undefined;
         if (!pass) continue;
         for (const id of pass.holdEscalatedIds ?? []) holdIds.add(id);
-        if (!latestPass || msOf(row) >= msOf(latestPass)) latestPass = {
-          step: row.step, ts: row.ts, refusal_clusters: { holdEscalatedIds: [] },
-        };
+        const mark = { step: row.step, ts: row.ts };
+        if (!latestPass || msOf(row) >= msOf(latestPass)) latestPass = mark;
+        if (isMeasuredPass(row) && (!latestMeasured || msOf(row) >= msOf(latestMeasured))) latestMeasured = mark;
       }
-      if (latestPass) rows.push({ ...latestPass, refusal_clusters: { holdEscalatedIds: [...holdIds] } });
+      // With no measured pass yet, the hold receipts still ride a row, marked refused so it ends no window.
+      const holdEscalatedIds = [...holdIds];
+      if (latestMeasured) rows.push({ ...latestMeasured, refusal_clusters: { holdEscalatedIds } });
+      else if (latestPass) rows.push({ ...latestPass, refusal_clusters: { status: "refused", holdEscalatedIds } });
       return rows;
     },
     shards: readShards,
@@ -299,7 +305,8 @@ export async function clusterRefusalReasons(opts: {
     const rows = (await ports.rows()).filter(r => Number.isFinite(msOf(r)) && msOf(r) <= nowMs);
     const prior = rows.filter(r => r.step === "measurement_cadence.ran" && r.refusal_clusters)
       .sort((a, b) => msOf(a) - msOf(b));
-    const since = Math.max(nowMs - opts.windowMs, prior.length ? msOf(prior.at(-1)!) : -Infinity);
+    const measured = prior.findLast(isMeasuredPass);
+    const since = Math.max(nowMs - opts.windowMs, measured ? msOf(measured) : -Infinity);
     const latest = new Map<string, Row>();
     for (const row of rows) {
       if (msOf(row) <= since || row.step !== "verdict" || (row.verdict !== "no_pr" && row.stage !== "pr_open.refused")) continue;

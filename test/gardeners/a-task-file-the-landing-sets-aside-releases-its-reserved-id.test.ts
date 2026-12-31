@@ -154,7 +154,7 @@ test("W1-T12410 criterion 1: a new task file a later landing call sets aside rel
   // The plan preflight refused it in a later batch.
   const refused = world(t);
   refused.seal();
-  const waited = await file(refused, "hot-file");
+  const waited = await file(refused, "scout");
   const [held] = waited.ids;
   assert.ok(isGardenLandWaiting(waited.result), "the file waits behind the open landing PR");
   assert.deepEqual(refused.released, [], "the gardener's pass keeps the id of a file that waits");

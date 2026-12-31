@@ -1,7 +1,7 @@
 import type { Config } from "#src/lib/config.js";
 import type { AlertLaneAlert } from "#src/lib/alert-lane.js";
 import type { MainRepairFixRequest } from "#src/lib/main-health-rung.js";
-import { alertTaskId } from "#src/lib/ops.js";
+import { repoAlertTaskId } from "#src/lib/ops.js";
 import { withWorkspaceCleanup } from "#src/lib/workspace-cleanup-contract.js";
 import { alertFixPrompt, dispatchAlertFixRun, dispatchMainRepairFixRun,
   mainRepairFixPrompt, type AlertFixDispatchDeps } from "#src/run-task.js";
@@ -20,5 +20,5 @@ export function expectedClaudeRepairPrompts(
   request: MainRepairFixRequest, alert: AlertLaneAlert, bodyFile: string,
 ): [string, string] {
   return [withWorkspaceCleanup(mainRepairFixPrompt(request, bodyFile)),
-    withWorkspaceCleanup(alertFixPrompt(alert, alertTaskId(alert)))];
+    withWorkspaceCleanup(alertFixPrompt(alert, repoAlertTaskId("fixture", "repair", alert)))];
 }

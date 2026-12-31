@@ -60,8 +60,6 @@ const SERVE_SYNC_SPAWN_ROUTE_BASELINE: Readonly<Record<string, number>> = {
   defaultLaneListGit: 1,
   defaultListCandidates: 1,
   defaultListProcesses: 1,
-  defaultOpenFileCount: 1,
-  defaultOriginOf: 1,
   defaultPlanRepairGit: 1,
   defaultProbeLiveGitProcess: 1,
   defaultProofRunner: 1,

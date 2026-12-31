@@ -99,7 +99,46 @@ test("a calibration pass run without an incident writes result rows with no inci
   );
 });
 
-test("a calibration pass run without an incidentId while a divergence incident is open keeps that incident's id on its rows", async (t) => {
+async function scoringPassesWithOpenIncidents(t: TestContext, incidentId: string): Promise<Row[]> {
+  const stateDir = ownedFixtureDir(t, "w1t19893-incidents").dir;
+  const rows: Row[] = [];
+  const ports: cal.ReviewerCalibrationPorts = {
+    ...fakePorts(stateDir, rows, incidentId),
+    divergenceIncidents: async () => [
+      { id: INCIDENT_ID, ...MODELS[1]!, baselineModels: [MODELS[0]!.model] },
+      { id: "reviewer-model-divergence-sonnet", ...MODELS[0]!, baselineModels: [MODELS[1]!.model] },
+    ],
+    capacity: async (provider) => ({ provider, readable: true, windows: [{ name: "weekly", usedPercent: 10 }] }),
+    reservePercent: 20,
+  };
+  await cal.scoreReviewersAgainstKnownAnswers(ports);
+  assert.equal((await cal.scoreReviewersAgainstKnownAnswers(ports)).ran, 2);
+  return rows.filter((r) => r.step === cal.REVIEW_CALIBRATION_RESULT_STEP);
+}
+
+test("W1-T19893 criterion 1: an explicit incident selects its own baselines", async (t) => {
+  const incidentId = "reviewer-model-divergence-sonnet";
+  const rows = await scoringPassesWithOpenIncidents(t, incidentId);
+  assert.equal(rows.length, 2 * MODELS.length);
+  assert.deepEqual(new Set(rows.map((r) => r.outcome)), new Set(["no-cases", "scored"]));
+  for (const row of rows) {
+    assert.equal(row.incident_id, incidentId);
+    assert.deepEqual(row.baseline_models, [MODELS[1]!.model]);
+  }
+});
+
+test("W1-T19893 criterion 2: an unknown explicit incident has no baselines", async (t) => {
+  const incidentId = "reviewer-model-divergence-closed";
+  const rows = await scoringPassesWithOpenIncidents(t, incidentId);
+  assert.equal(rows.length, 2 * MODELS.length);
+  assert.deepEqual(new Set(rows.map((r) => r.outcome)), new Set(["no-cases", "scored"]));
+  for (const row of rows) {
+    assert.equal(row.incident_id, incidentId);
+    assert.equal("baseline_models" in row, false);
+  }
+});
+
+test("W1-T19893 criterion 3: role incident baselines remain on rows without an explicit incident", async (t) => {
   const stateDir = ownedFixtureDir(t, "w1t16383-open").dir;
   const rows: Row[] = [];
   const pass = async (usedPercent: number): Promise<Row[]> => {
@@ -112,10 +151,15 @@ test("a calibration pass run without an incidentId while a divergence incident i
     });
     return rows.slice(from).filter((r) => r.step === cal.REVIEW_CALIBRATION_RESULT_STEP);
   };
-  await pass(10); // freezes the epoch
+  const frozen = await pass(10); // freezes the epoch
   const refused = (await pass(95)).filter((r) => r.outcome === "refused");
   const scored = (await pass(10)).filter((r) => r.outcome === "scored");
   assert.ok(refused.length > 0);
   assert.equal(scored.length, MODELS.length);
   assert.ok([...refused, ...scored].every((r) => r.incident_id === INCIDENT_ID));
+  assert.equal(frozen.length, MODELS.length);
+  for (const row of [...frozen, ...scored]) {
+    assert.equal(row.incident_id, INCIDENT_ID);
+    assert.deepEqual(row.baseline_models, [MODELS[0]!.model]);
+  }
 });

@@ -1286,7 +1286,89 @@ def reference_probe():
     return 0
 
 
-def remove_target(workspace, target, kind, metadata, budget, anchor=None):
+class DecisionReceiptError(Exception):
+    """The reclaim pass must report failure if a removal decision is unavailable."""
+
+
+def sync_directory(path):
+    fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def ensure_journal_directory(path):
+    if not path.is_dir():
+        ensure_journal_directory(path.parent)
+        path.mkdir(mode=0o700, exist_ok=True)
+        sync_directory(path.parent)
+
+
+class ReclaimJournal:
+    def __init__(self, home):
+        self.path = Path(os.environ.get("REMUDERO_JANITOR_DECISION_LOG")
+                         or home / ".local/state/remudero/janitor-decisions.tsv").absolute()
+        self.pass_id = f"{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}-{os.getpid()}"
+        self.identity = ""
+
+    def record(self, target, source, action="decided"):
+        path = self.path
+        try:
+            destination = path.resolve()
+            removal = target.resolve()
+            if destination == removal or removal in destination.parents:
+                raise OSError("removal would contain the decision journal")
+            ensure_journal_directory(path.parent)
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            code = "removal_decided" if action == "decided" else "removed"
+            message = f"{source}: {action} {target}"
+            for char in "%\t\n\r":
+                message = message.replace(char, f"%{ord(char):02X}")
+            data = os.fsencode("\t".join((self.pass_id, stamp, action, code, message, "unknown", "unknown")) + "\n")
+            fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+            try:
+                st = os.fstat(fd)
+                identity = f"{st.st_dev}:{st.st_ino}"
+                if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                    raise OSError("not a regular file of this account")
+                if self.identity and self.identity != identity:
+                    raise OSError("replaced during the pass")
+                if st.st_size and os.pread(fd, 1, st.st_size - 1) != b"\n":
+                    data = b"\n" + data
+                if os.write(fd, data) != len(data):
+                    raise OSError("partial write")
+                offset = os.lseek(fd, 0, os.SEEK_CUR) - len(data)
+                if os.pread(fd, len(data), offset) != data:
+                    raise OSError("read-back mismatch")
+                if offset and not data.startswith(b"\n") and os.pread(fd, 1, offset - 1) != b"\n":
+                    raise OSError("decision row joined a concurrent partial write")
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            sync_directory(path.parent)
+            now = path.lstat()
+            if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+                raise OSError("replaced while recording")
+            self.identity = identity
+        except (OSError, RuntimeError) as error:
+            raise DecisionReceiptError(f"decision receipt unavailable for {target}: {path}: {error}") from error
+
+
+def record_temp_decision(argv):
+    target, pass_id, pinned, action = argv
+    journal = ReclaimJournal(Path.home())
+    journal.pass_id, journal.identity = pass_id, pinned
+    try:
+        journal.record(Path(target), "tmp-reclaim", action)
+    except DecisionReceiptError as error:
+        print(error, file=sys.stderr)
+        return 2
+    print(journal.identity)
+    return 0
+
+
+def remove_target(workspace, target, kind, metadata, budget, journal, anchor=None):
     if not getattr(shutil.rmtree, "avoids_symlink_attacks", False):
         raise Hold("fd-safe-removal-unavailable")
     packages = kind == "packages"
@@ -1300,6 +1382,7 @@ def remove_target(workspace, target, kind, metadata, budget, anchor=None):
     unchanged(target, metadata, packages)
     if anchor:
         unchanged(anchor[0], anchor[1], True)
+    journal.record(target, "cache-reclaim")
     try:
         if packages:
             stage.mkdir(mode=0o700)
@@ -1386,7 +1469,7 @@ def node_compile_files(root, budget, deadline):
         entries[p] = identity(s)
 
 
-def reclaim_node_compile(root, budget, apply):
+def reclaim_node_compile(root, budget, apply, journal):
     row = {"path": str(root), "kind": "node-compile", "action": "keep"}
     deadline = budget.started + MAX_SECONDS - 1
     try:
@@ -1419,6 +1502,7 @@ def reclaim_node_compile(root, budget, apply):
                     expected_parent = entries[path.parent]
                     if identity(os.fstat(fd))[:4] != expected_parent[:4]:
                         raise Hold("node-cache-parent-replaced")
+                    journal.record(path, "cache-reclaim")
                     if identity(os.stat(path.name, dir_fd=fd, follow_symlinks=False)) != expected:
                         raise Hold("node-cache-changed-before-stage")
                     os.rename(path.name, name, src_dir_fd=fd, dst_dir_fd=fd)
@@ -1443,6 +1527,10 @@ def reclaim_node_compile(root, budget, apply):
             row.update(action="removed", removedFiles=removed)
         else:
             row.update(action="would-remove", selectedFiles=len(selected))
+    except DecisionReceiptError as error:
+        row.update(removedFiles=removed, reason=str(error), receiptFailed=True)
+        if removed:
+            row.update(action="removed", partial=True)
     except (Hold, OSError) as error:
         if apply and locals().get("removed", 0):
             if str(error) == "inspection-budget":
@@ -1454,7 +1542,7 @@ def reclaim_node_compile(root, budget, apply):
     return row
 
 
-def reclaim_artifacts(home, root, budget, apply, decisions, inspection):
+def reclaim_artifacts(home, root, budget, apply, decisions, inspection, journal):
     candidates, pending, anchors, rows = [], [], {}, {}
     try:
         discovery(root, budget, candidates)
@@ -1508,9 +1596,11 @@ def reclaim_artifacts(home, root, budget, apply, decisions, inspection):
                         raise Hold("retained-complete-payload-anchor")
                     anchor = anchors[signature]
                 if apply:
-                    remove_target(workspace, target, kind, metadata, budget, anchor)
+                    remove_target(workspace, target, kind, metadata, budget, journal, anchor)
                 row.update(action="removed" if apply else "would-remove", pathAllocatedBytes=allocated)
                 budget.current["complete"] = True
+            except DecisionReceiptError as error:
+                row.update(reason=str(error), receiptFailed=True)
             except RemovedUnverified as error:
                 row.update(action="removed-unverified", reason=str(error), deferred=False)
                 return
@@ -1562,7 +1652,10 @@ def main(argv=None):
     parser.add_argument("--node-compile-cache", type=Path)
     parser.add_argument("--apply", action="store_true")
     parser.add_argument("--reference-probe", action="store_true", help="read-only peer metadata protocol on stdin")
+    parser.add_argument("--record-temp-decision", nargs=4, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
+    if args.record_temp_decision:
+        return record_temp_decision(args.record_temp_decision)
     if args.reference_probe:
         if args.apply or args.node_compile_cache:
             parser.error("reference probes cannot apply cleanup")
@@ -1574,6 +1667,7 @@ def main(argv=None):
     home = args.home.resolve()
     root = home / ".codex/work-artifacts"
     budget, decisions = Budget(), []
+    journal = ReclaimJournal(home) if args.apply else None
     inspection = {"mode": "artifacts", "discoveryComplete": False,
                   "referencesRequired": False, "referencesComplete": False,
                   "candidateEvaluationComplete": False, "discoveredCandidateCount": 0,
@@ -1585,7 +1679,7 @@ def main(argv=None):
         budget.phase("node-compile", args.node_compile_cache)
         try:
             with cache_owner(home):
-                decisions.append(reclaim_node_compile(args.node_compile_cache, budget, args.apply))
+                decisions.append(reclaim_node_compile(args.node_compile_cache, budget, args.apply, journal))
         except (Hold, OSError) as error:
             decisions.append({"action": "keep", "reason": str(error)})
     elif root.is_dir() and not root.is_symlink() and root.resolve() == root:
@@ -1595,7 +1689,7 @@ def main(argv=None):
                 budget.progress = progress
                 inspection["progress"] = progress.stats
                 try:
-                    reclaim_artifacts(home, root, budget, args.apply, decisions, inspection)
+                    reclaim_artifacts(home, root, budget, args.apply, decisions, inspection, journal)
                 finally:
                     try:
                         progress.save()
@@ -1615,7 +1709,7 @@ def main(argv=None):
               "beforeAvailableBytes": before, "afterAvailableBytes": shutil.disk_usage(home).free,
               "inspection": inspection, "decisions": decisions, "sourceOrGitRetired": False}
     print("cache-reclaim: " + json.dumps(result, separators=(",", ":")))
-    return 2 if any(row["action"] == "removed-unverified" for row in decisions) else 0
+    return 2 if any(row["action"] == "removed-unverified" or row.get("receiptFailed") for row in decisions) else 0
 
 
 if __name__ == "__main__":

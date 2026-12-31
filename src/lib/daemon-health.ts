@@ -92,6 +92,16 @@ export function deriveLastPoll(
   return { lastPollTs: bestTs, pollIntervalMs: bestPollIntervalMs ?? defaultPollIntervalMs };
 }
 
+/** PRIMARY CONTROL (W1-T19008): a daemon silent this long no longer reads its state root. A live one writes a row each minute. */
+export const DAEMON_GONE_AFTER_MS = 24 * 60 * 60_000;
+
+/** W1-T19008: the newest daemon row's time when it is more than {@link DAEMON_GONE_AFTER_MS} old, else undefined.
+ *  No daemon row is no evidence: rotation or a fresh state root can leave none. */
+export function goneDaemonLastSeen(lines: ReadonlyArray<Record<string, unknown>>, nowMs: number): string | undefined {
+  const { lastPollTs } = deriveLastPoll(lines);
+  return lastPollTs !== undefined && nowMs - Date.parse(lastPollTs) > DAEMON_GONE_AFTER_MS ? lastPollTs : undefined;
+}
+
 /** Minimal shape {@link readDiskFreeBytes} needs off a `statfs` result — real `fs.statfsSync`
  *  returns more fields; only these two are consulted. */
 export interface StatfsLike {

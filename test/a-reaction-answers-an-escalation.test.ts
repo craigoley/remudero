@@ -17,21 +17,23 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
-import { operatorVerdictEvidence } from "../src/lib/sweep.js";
+import { test, type TestContext } from "node:test";
+import { createEscalationTriageHistoryReader, operatorVerdictEvidence } from "#src/lib/sweep.js";
 import { renderIssueBody, type Escalation, type OpenIssue } from "../src/lib/escalate.js";
 import { readLedgerLines } from "../src/lib/status.js";
 import { fixedClock } from "../src/lib/clock.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import {
+  ESCALATION_ANSWER_HISTORY_SLICE,
   ghEscalationAnswerGateway,
   isOwnerReaction,
   reactionAnswerText,
   readEscalationAnswers,
   type EscalationAnswerGateway,
   type EscalationIssueReaction,
-} from "../src/lib/escalation-answers.js";
+} from "#src/lib/escalation-answers.js";
 import { ghShim, type GhShimRoute } from "./helpers/gh-shim.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const CLOCK_MS = Date.UTC(2026, 8, 29, 12, 0, 0);
 const OWNER_LOGIN = "craigoley";
@@ -468,4 +470,165 @@ test("W1-T19176 criterion 7: a post-answer +1 from a configured operator lands n
   Object.assign(kept.gateway, { operatorLogins: operators });
   assert.deepEqual(await kept.pass(), { accepted: 2, ignored: 0, unreadable: 0 });
   assert.deepEqual(kept.rows("panel.question_answered").map((r) => r.authority), ["configured-operator", "configured-operator"]);
+});
+
+function adminRefusalFixture(t: TestContext, reactions = [humanReaction(101, "reader", "+1", BEFORE_ANSWER)]) {
+  const root = ownedFixtureDir(t, "admin-reaction-refusal").dir;
+  const ledgerPath = join(root, "ledger.ndjson");
+  const issue: OpenIssue = { number: 1201, url: "https://github.com/craigoley/remudero/issues/1201", body: renderIssueBody(escalation()) };
+  const permissionReads: string[] = [];
+  const gateway = Object.assign(fakeGateway(issue, reactions), {
+    isRepoAdmin: async (login: string) => { permissionReads.push(login); return false; },
+  });
+  return {
+    root, ledgerPath, issue, gateway, permissionReads, reactions,
+    pass: () => readEscalationAnswers(root, "RUN", gateway, { ledgerPath }, fixedClock(CLOCK_MS)),
+    rows: () => readLedgerLines(ledgerPath),
+  };
+}
+
+test("W1-T19684 criterion 1: a refused admin-path reaction is ledgered once per origin as reaction-not-admin", async t => {
+  const f = adminRefusalFixture(t);
+  const reads: string[] = [];
+  const production = ghEscalationAnswerGateway(OWNER_LOGIN, "remudero", async ([verb, path]) => {
+    assert.equal(verb, "api");
+    reads.push(path!);
+    if (path === `repos/${OWNER_LOGIN}/remudero/issues/1201/reactions?per_page=100`) {
+      return JSON.stringify([101, 102].map((id, index) => ({
+        id, content: index === 0 ? "+1" : "-1", user: { login: "reader", type: "User" }, created_at: BEFORE_ANSWER,
+      })));
+    }
+    assert.equal(path, `repos/${OWNER_LOGIN}/remudero/collaborators/reader/permission`);
+    return JSON.stringify({ permission: "read" });
+  });
+  Object.assign(f.gateway, { listReactions: production.listReactions, isRepoAdmin: production.isRepoAdmin });
+
+  assert.deepEqual(await f.pass(), { accepted: 0, ignored: 2, unreadable: 0 });
+  assert.deepEqual(await f.pass(), { accepted: 0, ignored: 2, unreadable: 0 });
+  const rows = f.rows();
+  assert.equal(rows.length, 2);
+  assert.deepEqual(rows.map(row => [row.origin, row.reason]), [
+    ["issue#1201:reaction:101", "reaction-not-admin"], ["issue#1201:reaction:102", "reaction-not-admin"],
+  ]);
+  for (const row of rows) {
+    assert.equal(row.step, "escalation_answer.ignored");
+    assert.equal(row.run_id, "RUN");
+    assert.equal(row.task_id, escalation().taskId);
+    assert.equal(row.author_login, "reader");
+    assert.equal(row.author_type, "User");
+    assert.equal(row.issue_url, f.issue.url);
+    assert.equal(typeof row.pass_id, "string");
+  }
+  assert.equal(reads.filter(path => path.endsWith("/permission")).length, 1, "the existing gateway cache still owns permission reads");
+});
+
+test("W1-T19684 criterion 2: a refused admin-path reaction is counted in ignored on every pass", async t => {
+  const f = adminRefusalFixture(t);
+  f.gateway.listComments = () => [{ id: 201, body: "retry", authorLogin: "reader", authorType: "User", authorAssociation: "MEMBER" }];
+  for (let pass = 0; pass < 3; pass++) {
+    assert.deepEqual(await f.pass(), { accepted: 0, ignored: 2, unreadable: 0 }, "both refused channels count on every pass");
+  }
+  assert.deepEqual(f.rows().map(row => row.reason), ["not-owner", "reaction-not-admin", "not-owner", "not-owner"]);
+});
+
+test("W1-T19684 criterion 3: a refused admin-path reaction still lands no answer and gets no eyes acknowledgement", async t => {
+  const f = adminRefusalFixture(t, [humanReaction(101, "reader", "+1", BEFORE_ANSWER), humanReaction(102, "reader", "-1", BEFORE_ANSWER)]);
+  assert.deepEqual(await f.pass(), { accepted: 0, ignored: 2, unreadable: 0 });
+  assert.deepEqual(readQuestionsStore(f.root), []);
+  assert.deepEqual(f.gateway.reactedOnIssue, []);
+  assert.deepEqual(f.rows().map(row => [row.step, row.reason, row.authority]), [
+    ["escalation_answer.ignored", "reaction-not-admin", undefined], ["escalation_answer.ignored", "reaction-not-admin", undefined],
+  ]);
+});
+
+test("W1-T19684 criterion 4: an admin-read-accepted +1 still lands as repository-admin with eyes", async t => {
+  const f = adminRefusalFixture(t, [humanReaction(101, "reader", "+1", BEFORE_ANSWER), humanReaction(102, ADMIN_LOGIN, "+1", BEFORE_ANSWER)]);
+  f.gateway.isRepoAdmin = async login => login === ADMIN_LOGIN;
+  assert.deepEqual(await f.pass(), { accepted: 1, ignored: 1, unreadable: 0 });
+  assert.deepEqual(f.rows().map(row => [row.step, row.origin, row.reason, row.authority]), [
+    ["escalation_answer.ignored", "issue#1201:reaction:101", "reaction-not-admin", undefined],
+    ["panel.question_answered", "issue#1201:reaction:102", undefined, "repository-admin"],
+  ]);
+  assert.deepEqual(readQuestionsStore(f.root).map(row => [row.origin, row.answer, row.reaction_acknowledgement]), [
+    ["issue#1201:reaction:102", "retry", "eyes"],
+  ]);
+  assert.deepEqual(f.gateway.reactedOnIssue, [1201]);
+  assert.equal((await f.pass()).accepted, 0);
+  assert.deepEqual(f.gateway.reactedOnIssue, [1201]);
+});
+
+test("W1-T19684 criterion 5: a reaction-not-admin row raises no alarm and no unreadable alarm when the needs-human read fails", async t => {
+  const f = adminRefusalFixture(t, [101, 102, 103].map(id => humanReaction(id, "reader", "+1", BEFORE_ANSWER)));
+  const alarmReads: string[] = [];
+  let raised = 0;
+  Object.assign(f.gateway, { refusalIssues: {
+    listOpen: async (label: string) => { alarmReads.push(label); throw new Error("needs-human unavailable"); },
+    create: async () => { raised++; return "https://github.com/craigoley/remudero/issues/9999"; },
+  } });
+  for (let pass = 0; pass < 3; pass++) assert.deepEqual(await f.pass(), { accepted: 0, ignored: 3, unreadable: 0 });
+  assert.equal(f.rows().length, 3);
+  assert.ok(f.rows().every(row => row.step === "escalation_answer.ignored" && row.reason === "reaction-not-admin"));
+  assert.deepEqual(alarmReads, []);
+  assert.equal(raised, 0);
+});
+
+test("W1-T19684 criterion 6: an unreadable admin read on a reaction writes no row and defers the issue", async t => {
+  const control = adminRefusalFixture(t);
+  assert.deepEqual(await control.pass(), { accepted: 0, ignored: 1, unreadable: 0 }, "a readable false permission is an observable refusal");
+  const f = adminRefusalFixture(t, [
+    ownerReaction(100, "+1"), humanReaction(101, "reader", "+1", BEFORE_ANSWER), humanReaction(102, ADMIN_LOGIN, "-1", BEFORE_ANSWER),
+  ]);
+  f.gateway.listComments = () => [{ id: 201, body: "retry", authorLogin: OWNER_LOGIN, authorType: "User", authorAssociation: "OWNER" }];
+  f.gateway.isRepoAdmin = async login => {
+    if (login === ADMIN_LOGIN) throw new Error("permission HTTP 502");
+    return false;
+  };
+  assert.deepEqual(await f.pass(), {
+    accepted: 0, ignored: 0, unreadable: 1,
+    reactionPermissionFailures: [{ issue_url: f.issue.url, author_login: ADMIN_LOGIN, reason: "permission HTTP 502" }],
+  });
+  assert.deepEqual(f.rows(), []);
+  assert.deepEqual(readQuestionsStore(f.root), []);
+  assert.deepEqual(f.gateway.reactedOnIssue, []);
+});
+
+test("W1-T19684 criterion 7: bot, configured-list and unattributed reactions keep their rows and gain no reaction-not-admin row", async t => {
+  const f = adminRefusalFixture(t, [fleetReaction(100, "+1"), humanReaction(101, "reader", "+1", BEFORE_ANSWER)]);
+  assert.deepEqual(await f.pass(), { accepted: 0, ignored: 1, unreadable: 0 });
+  assert.deepEqual(f.permissionReads, ["reader"], "bots still require no permission read or refusal row");
+  assert.deepEqual(f.rows().map(row => [row.origin, row.reason]), [["issue#1201:reaction:101", "reaction-not-admin"]]);
+
+  const kept = adminRefusalFixture(t, [
+    fleetReaction(100, "+1"), humanReaction(102, "outsider", "+1", BEFORE_ANSWER), ownerReaction(103, "+1"),
+  ]);
+  Object.assign(kept.gateway, { operatorLogins: [OWNER_LOGIN] });
+  mkdirSync(join(kept.root, "plan"), { recursive: true });
+  writeFileSync(questionsStorePath(kept.root), `${JSON.stringify({
+    ts: ANSWERED_AT, task: escalation().taskId, answer: "retry", origin: "issue#1201:reaction:1",
+  })}\n`);
+  for (let pass = 0; pass < 2; pass++) assert.deepEqual(await kept.pass(), { accepted: 0, ignored: 1, unreadable: 0 });
+  assert.deepEqual(kept.permissionReads, []);
+  assert.deepEqual(kept.rows().map(row => [row.origin, row.reason]), [["issue#1201:reaction:103", UNATTRIBUTED]]);
+  assert.deepEqual(kept.gateway.reactedOnIssue, []);
+});
+
+test("W1-T19684 criterion 8: a non-vote reaction writes no reaction-not-admin row", async t => {
+  const f = adminRefusalFixture(t, [
+    humanReaction(100, "reader", "heart", BEFORE_ANSWER), humanReaction(101, "reader", "+1", BEFORE_ANSWER),
+    humanReaction(102, "reader", "eyes", BEFORE_ANSWER),
+  ]);
+  assert.deepEqual(await f.pass(), { accepted: 0, ignored: 1, unreadable: 0 });
+  assert.deepEqual(f.permissionReads, ["reader"], "non-votes never enter the admin read");
+  assert.deepEqual(f.rows().map(row => [row.origin, row.reason]), [["issue#1201:reaction:101", "reaction-not-admin"]]);
+});
+
+test("W1-T19684 criterion 9: the refusal-history slice projects a reaction-not-admin row to its four fields", async t => {
+  const f = adminRefusalFixture(t);
+  assert.deepEqual(await f.pass(), { accepted: 0, ignored: 1, unreadable: 0 });
+  const [row] = f.rows();
+  assert.equal(row.reason, "reaction-not-admin");
+  assert.equal(row.author_login, "reader", "control: the writer supplies the full provenance row");
+  const read = await createEscalationTriageHistoryReader({ slice: ESCALATION_ANSWER_HISTORY_SLICE })(f.root);
+  assert.equal(read.ok, true);
+  assert.deepEqual(read.rows, [{ step: row.step, ts: row.ts, reason: row.reason, origin: row.origin }]);
 });

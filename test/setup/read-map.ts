@@ -12,26 +12,35 @@
  *     reader of every file in it; `{ recursive: true }` records `dir/**`, because one call walks the
  *     whole subtree.
  *   - It is a NO-OP when `RMD_READ_MAP_DIR` is unset (one property read), in a worker thread, and in a
- *     process whose entry file is not a `test/**.test.ts` suite (a spawned child is credited to nobody).
+ *     process that is neither a `test/**.test.ts` suite nor a hooked child of one.
  *   - A patched function keeps EVERY own property of the original — `name`, `length`, and the
  *     `util.promisify.custom` symbol — so a promisified caller still gets the original's shape.
  *     Dropping that symbol is the falsifier: `promisify(fn)` would fall back to the callback
  *     convention and resolve the wrong shape for a function that defines its own.
- *   - Unobserved child-process reads make coverage UNKNOWN, not an empty reusable read set.
+ *   - A NODE CHILD the suite starts is credited to that suite (W1-T12536). {@link hookedLaunch} adds this file
+ *     to the child's NODE_OPTIONS; the child writes one record of its own, and the suite merges it at flush.
+ *     The preload is this file, not tmp-hygiene.ts: that one replaces HOME, PATH and the exit code, which
+ *     would change what a child under test does. It runs under node's own type stripping, so keep this file
+ *     free of repository imports and of syntax that has to be compiled.
+ *   - Any other child leaves coverage UNKNOWN, not an empty reusable read set: one that is not node, that was
+ *     given an environment without these variables, or that left no record.
  *     Child custom promisifiers are wrapped too while preserving their native output shape.
  */
 import fs from "node:fs";
 import childProcess from "node:child_process";
 import { promisify } from "node:util";
-import { devNull } from "node:os";
-import { syncBuiltinESMExports } from "node:module";
-import { isAbsolute, join, relative, resolve, sep } from "node:path";
-import { fileURLToPath } from "node:url";
-import { isMainThread } from "node:worker_threads";
+import { devNull, tmpdir } from "node:os";
+import { registerHooks, syncBuiltinESMExports } from "node:module";
+import { basename, delimiter, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
+import { fileURLToPath, pathToFileURL } from "node:url";
+import workerThreads, { isMainThread } from "node:worker_threads";
 
 export const READ_RECORD_FORMAT = "rmd-read-record-v2";
 export const READ_MAP_DIR_ENV = "RMD_READ_MAP_DIR";
 export const READ_MAP_ROOT_ENV = "RMD_READ_MAP_ROOT";
+/** Set only in a hooked child, which removes both as it starts: the suite its reads belong to, and its own record file. */
+export const READ_MAP_PARENT_SUITE_ENV = "RMD_READ_MAP_PARENT_SUITE";
+export const READ_MAP_CHILD_RECORD_ENV = "RMD_READ_MAP_CHILD_RECORD";
 
 /** One test file's record: the non-code paths it read, and the directories it listed. */
 export interface ReadRecord {
@@ -43,16 +52,25 @@ export interface ReadRecord {
   unknownDescriptors: boolean;
 }
 
+/** A hooked child's record. `ppid` proves that the process its parent launched wrote it, not a descendant of that one. */
+interface ChildReadRecord extends ReadRecord {
+  ppid: number;
+}
+
 const CODE_FILE = /\.(?:ts|mts|cts|mjs|js|cjs)$/;
 const SUITE = /^test\/.*\.test\.ts$/;
+
+/** The path an fs call was handed, as a string: undefined for a file descriptor or a non-file URL. */
+function pathOf(raw: unknown): string | undefined {
+  if (typeof raw === "string") return raw;
+  if (Buffer.isBuffer(raw)) return raw.toString("utf8");
+  return raw instanceof URL && raw.protocol === "file:" ? fileURLToPath(raw) : undefined;
+}
 
 /** The repo-relative form of a path an fs call was handed, or undefined when it is not a repo path
  *  worth recording: a file descriptor, a non-file URL, anything outside `root`, node_modules, .git. */
 export function repoRelative(raw: unknown, root: string, cwd: string = process.cwd()): string | undefined {
-  let abs: string | undefined;
-  if (typeof raw === "string") abs = raw;
-  else if (Buffer.isBuffer(raw)) abs = raw.toString("utf8");
-  else if (raw instanceof URL) abs = raw.protocol === "file:" ? fileURLToPath(raw) : undefined;
+  const abs = pathOf(raw);
   if (abs === undefined || abs === "") return undefined;
   const rel = relative(root, resolve(cwd, abs)).split(sep).join("/");
   if (rel === "") return ".";
@@ -252,10 +270,175 @@ const mkdirSync = fs.mkdirSync;
 const existsSync = fs.existsSync;
 const nativeFstat = fs.fstatSync;
 const nativeOpen = fs.promises.open;
+const accessSync = fs.accessSync;
+const mkdtempSync = fs.mkdtempSync;
+const renameSync = fs.renameSync;
+const rmSync = fs.rmSync;
+const realpathSync = fs.realpathSync.native;
+const NODE = process.execPath;
 
-/** Installs the hook for `suite`, recording into `dir`. */
-export async function installReadMap(opts: { dir: string; root: string; suite: string; target?: { promises?: unknown } }): Promise<ReadMapHandle> {
-  const recorder = createReadRecorder(opts.root, opts.suite);
+/** What a hooked child's NODE_OPTIONS starts with: this file, loaded before any preload the launch itself names. */
+const PRELOAD_FLAG = `--import=${pathToFileURL(fileURLToPath(import.meta.url)).href}`;
+
+/** The node options a hooked child may carry. Any other leaves it unhooked, so its suite stays UNKNOWN: `--require`,
+ *  `--env-file` and `--snapshot-blob` read files before the hook loads, `--test` and `--watch` start processes of
+ *  their own, `--permission` refuses the hook, and the flag that exposes node's internals reaches reads that no fs entry point sees. */
+const FLAGS = new Set(["--enable-source-maps", "--no-warnings", "--trace-warnings", "--trace-uncaught", "--expose-gc",
+  "--expose_gc", "--max-old-space-size", "--max-semi-space-size", "--stack-trace-limit", "--unhandled-rejections"]);
+const VALUE_FLAGS = new Set(["--import", "--eval", "-e", "--print", "-p", "-pe", "--input-type", "--conditions", "-C", "--disable-warning"]);
+
+/** Whether every node option in `argv`, up to the script or a `--`, is one the hook can observe under. */
+export function hookableNodeOptions(argv: readonly string[]): boolean {
+  for (let i = 0; i < argv.length; i += 1) {
+    const arg = argv[i]!;
+    if (arg === "--" || arg === "-" || !arg.startsWith("-")) return true;
+    const assigned = arg.startsWith("--") && arg.includes("=");
+    const name = assigned ? arg.slice(0, arg.indexOf("=")) : arg;
+    if (VALUE_FLAGS.has(name)) i += assigned ? 0 : 1;
+    else if (!FLAGS.has(name)) return false;
+  }
+  return true;
+}
+
+/** Whether launching `file` runs this node binary itself: its path, or a bare `node` that `path` finds. A shim is not. */
+function runsNode(file: unknown, path: string | undefined): boolean {
+  if (typeof file !== "string") return false;
+  if (isAbsolute(file)) return realpathSync(file) === realpathSync(NODE);
+  if (file !== "node") return false;
+  for (const dir of (path ?? "").split(delimiter)) {
+    if (!isAbsolute(dir)) return false;
+    try {
+      accessSync(join(dir, file), fs.constants.X_OK);
+    } catch {
+      continue; // Not in this directory: the launch looks in the next one too.
+    }
+    return realpathSync(join(dir, file)) === realpathSync(NODE);
+  }
+  return false;
+}
+
+/** The arguments that start this node child with the hook, writing to `record`; or undefined for a launch the hook cannot
+ *  follow: a shell, another program, an option it cannot observe under, or an environment that is not this run's own. */
+function hookedLaunch(api: string, args: readonly unknown[], opts: { dir: string; root: string; suite: string }, record: () => string): unknown[] | undefined {
+  if (api === "exec" || api === "execSync") return undefined;
+  const at = Array.isArray(args[1]) || (args[1] == null && args.length > 1) ? 2 : 1;
+  const given = args[at];
+  const absent = given === undefined || typeof given === "function";
+  if (!absent && (given === null || typeof given !== "object")) return undefined;
+  const options = (absent ? {} : { ...given }) as { env?: NodeJS.ProcessEnv; shell?: unknown; execPath?: string; execArgv?: readonly string[] };
+  const env: NodeJS.ProcessEnv = {};
+  // for-in, as child_process itself copies an environment: inherited keys reach the child too.
+  const source = options.env ?? process.env;
+  for (const key in source) env[key] = source[key];
+  if (env[READ_MAP_DIR_ENV] !== opts.dir || (env[READ_MAP_ROOT_ENV] ?? opts.root) !== opts.root) return undefined;
+  const fork = api === "fork";
+  if (!fork && options.shell) return undefined;
+  const argv = fork ? options.execArgv ?? process.execArgv : Array.isArray(args[1]) ? args[1] : [];
+  const inherited = env.NODE_OPTIONS;
+  if (!runsNode(fork ? options.execPath ?? NODE : args[0], env.PATH) || !hookableNodeOptions(argv.map(String))) return undefined;
+  if (inherited !== undefined && (/["\\]/.test(inherited) || !hookableNodeOptions(inherited.split(/\s+/).filter(Boolean)))) return undefined;
+  options.env = {
+    ...env, [READ_MAP_ROOT_ENV]: opts.root, [READ_MAP_PARENT_SUITE_ENV]: opts.suite, [READ_MAP_CHILD_RECORD_ENV]: record(),
+    NODE_OPTIONS: inherited === undefined ? PRELOAD_FLAG : `${PRELOAD_FLAG} ${inherited}`,
+  };
+  const out = [...args];
+  out.splice(at, typeof given === "function" ? 0 : 1, options);
+  return out;
+}
+
+/** The record the child launched with `file` wrote for `suite`, or undefined when it left none this process can credit. */
+function childRecord(file: string, suite: string): ReadRecord | undefined {
+  let value: Partial<ChildReadRecord> | null;
+  try {
+    value = JSON.parse(readFileSync(file, "utf8")) as Partial<ChildReadRecord> | null;
+  } catch {
+    return undefined; // Killed, still running, or never loaded the hook: the caller answers UNKNOWN for each.
+  }
+  const paths = (list: unknown) => Array.isArray(list) && list.every((path) => typeof path === "string");
+  return value?.format === READ_RECORD_FORMAT && value.suite === suite && value.ppid === process.pid && paths(value.reads) &&
+    paths(value.listed) && typeof value.unknownDescriptors === "boolean" ? value as ReadRecord : undefined;
+}
+
+/** The recorder of a child process. Its suite was UNKNOWN before children were credited, so it also credits a path that
+ *  reaches the repository through a symlink, and answers UNKNOWN where a path cannot be judged. */
+function childRecorder(recorder: ReadRecorder, root: string): ReadRecorder {
+  const realRoot = realpathSync(root);
+  const both = (raw: unknown, credit: (path: unknown) => void) => {
+    try {
+      credit(raw);
+      const path = pathOf(raw);
+      if (path === undefined || path === "") return;
+      // A missing file still names a path: resolve the links of the nearest directory that exists.
+      let found = resolve(path);
+      let missing = "";
+      for (; !existsSync(found); found = dirname(found)) missing = join(basename(found), missing);
+      const inside = relative(realRoot, join(realpathSync(found), missing));
+      if (inside !== ".." && !inside.startsWith(`..${sep}`) && !isAbsolute(inside)) credit(join(root, inside));
+    } catch {
+      recorder.unknown(); // A removed working directory or an unreadable link: the read happened, and names no path here.
+    }
+  };
+  return {
+    ...recorder,
+    read: (raw) => both(raw, (path) => recorder.read(path)),
+    list: (raw, recursive) => both(raw, (path) => recorder.list(path, recursive)),
+  };
+}
+
+/** esbuild's own worker thread, which tsx uses for every module it has not cached. A `transform` is handed its source
+ *  and reads no file; any other command (`build`) may read the tree. */
+const ESBUILD = /[\\/]node_modules[\\/]esbuild[\\/]lib[\\/]main\.js$/;
+
+/** What a child reads past the entry points {@link patchFsForReadMap} covers. A worker thread's reads and a glob's walk
+ *  are not observed, so each is UNKNOWN. Modules are seen as they load: tsx reads a JSON module on its own thread,
+ *  and node reads the package.json files above a module without calling fs. */
+function patchChildOnlyReads(recorder: ReadRecorder, undo: Array<() => void>): void {
+  for (const table of [fs, fs.promises] as unknown as Patchable[]) {
+    patchTable(table, ["exists", "copyFile", "copyFileSync", "watch", "watchFile"], (args) => recorder.read(args[0]), undo);
+    patchTable(table, ["cp", "cpSync"], (args) => { recorder.read(args[0]); recorder.list(args[0], true); }, undo);
+    patchTable(table, ["glob", "globSync"], () => recorder.unknown(), undo);
+  }
+  const { Worker } = workerThreads;
+  workerThreads.Worker = new Proxy(Worker, {
+    construct(target, args, newTarget) {
+      const worker = Reflect.construct(target, args, newTarget) as workerThreads.Worker;
+      if (typeof args[0] !== "string" || !ESBUILD.test(args[0])) recorder.unknown();
+      else {
+        const post = worker.postMessage;
+        worker.postMessage = function (this: unknown, ...sent: unknown[]) {
+          if ((sent[0] as { command?: unknown } | undefined)?.command !== "transform") recorder.unknown();
+          return Reflect.apply(post, this, sent) as void;
+        };
+      }
+      return worker;
+    },
+  });
+  undo.push(() => { workerThreads.Worker = Worker; });
+  const scopes = new Set<string>();
+  const scope = (from: string) => {
+    for (let dir = from; !scopes.has(dir); dir = dirname(dir)) {
+      scopes.add(dir);
+      recorder.read(join(dir, "package.json"));
+    }
+  };
+  scope(process.cwd());
+  const hooks = registerHooks({
+    load(url, context, nextLoad) {
+      if (url.startsWith("file:")) {
+        const path = fileURLToPath(url);
+        recorder.read(path);
+        scope(dirname(path));
+      }
+      return nextLoad(url, context);
+    },
+  });
+  undo.push(() => hooks.deregister());
+}
+
+/** Installs the hook for `suite`, recording into `dir`, or into `childRecord` in a child process of that suite. */
+export async function installReadMap(opts: { dir: string; root: string; suite: string; target?: { promises?: unknown }; childRecord?: string }): Promise<ReadMapHandle> {
+  const own = createReadRecorder(opts.root, opts.suite);
+  const recorder = opts.childRecord === undefined ? own : childRecorder(own, opts.root);
   let handlePrototype: object | undefined;
   if (opts.target === undefined || opts.target === fs) {
     const probe = await nativeOpen(devNull, "r");
@@ -264,16 +447,55 @@ export async function installReadMap(opts: { dir: string; root: string; suite: s
   const restoreFs = patchFsForReadMap(recorder, opts.target, handlePrototype);
   const childUndo: Array<() => void> = [];
   const realFs = opts.target === undefined || opts.target === fs;
+  // Records of hooked children not merged yet. A child shares its parent's directory; the suite makes and removes it.
+  const pending: string[] = [];
+  const merged = { reads: new Set<string>(), listed: new Set<string>() };
+  const temp = tmpdir();
+  let childDir = opts.childRecord === undefined ? undefined : dirname(opts.childRecord);
+  let launched = 0;
+  const nextRecord = () => {
+    childDir ??= mkdtempSync(join(temp, `rmd-test-read-map-children-${process.pid}-`));
+    launched += 1;
+    return join(childDir, `${process.pid}-${launched}.json`);
+  };
+  const settleChildren = () => {
+    for (const path of pending.splice(0)) {
+      const child = childRecord(path, opts.suite);
+      if (child === undefined || child.unknownDescriptors) recorder.unknown();
+      for (const read of child?.reads ?? []) merged.reads.add(read);
+      for (const list of child?.listed ?? []) merged.listed.add(list);
+    }
+    if (opts.childRecord === undefined && childDir !== undefined) {
+      rmSync(childDir, { recursive: true, force: true });
+      childDir = undefined;
+    }
+  };
   if (realFs) {
-    // Observing a launch does not observe its reads. Do not credit an empty parent read set to a
-    // descendant, forward preloads/credentials, or infer what an executable is going to read.
+    // Observing a launch does not observe its reads. Only a record the child itself wrote does; every other
+    // launch is UNKNOWN. Never infer what an executable is going to read.
+    let launching = 0;
     const table = childProcess as unknown as Patchable;
     for (const name of ["exec", "execSync", "execFile", "execFileSync", "spawn", "spawnSync", "fork"]) {
       const original = table[name];
       if (typeof original !== "function") { recorder.unknown(); continue; }
       const marked = (fn: AnyFn): AnyFn => function (this: unknown, ...args: unknown[]) {
-        recorder.unknown();
-        return Reflect.apply(fn, this, args);
+        let hooked: unknown[] | undefined;
+        try {
+          hooked = hookedLaunch(name, args, opts, () => {
+            const record = nextRecord();
+            pending.push(record);
+            return record;
+          });
+        } catch {
+          hooked = undefined; // An unresolvable program or no temp directory: launch it as given, UNKNOWN.
+        }
+        if (hooked === undefined) recorder.unknown();
+        launching += 1;
+        try {
+          return Reflect.apply(fn, this, hooked ?? args);
+        } finally {
+          launching -= 1;
+        }
       };
       const wrapper = marked(original as AnyFn);
       // Node's custom promisifier closes over the native function, bypassing a plain API wrapper.
@@ -288,9 +510,19 @@ export async function installReadMap(opts: { dir: string; root: string; suite: s
       table[name] = wrapper;
       childUndo.push(() => { table[name] = original; });
     }
+    // node:test's own runner reaches past the patched entry points to this method.
+    const prototype = childProcess.ChildProcess.prototype as unknown as Patchable;
+    const spawn = prototype.spawn as AnyFn;
+    prototype.spawn = preserveProperties(spawn, function (this: unknown, ...args: unknown[]) {
+      if (launching === 0) recorder.unknown();
+      return Reflect.apply(spawn, this, args);
+    });
+    childUndo.push(() => { prototype.spawn = spawn; });
+    if (opts.childRecord !== undefined) patchChildOnlyReads(recorder, childUndo);
     syncBuiltinESMExports();
   }
-  const file = join(opts.dir, recordFileName(opts.suite));
+  const ppid = process.ppid;
+  const file = opts.childRecord ?? join(opts.dir, recordFileName(opts.suite));
   return {
     recorder,
     restore: () => {
@@ -299,12 +531,25 @@ export async function installReadMap(opts: { dir: string; root: string; suite: s
       if (realFs) syncBuiltinESMExports();
     },
     flush() {
-      const own = recorder.snapshot();
-      let merged = own;
+      settleChildren();
+      const seen = recorder.snapshot();
+      const own: ReadRecord = {
+        ...seen,
+        reads: [...new Set([...seen.reads, ...merged.reads])].sort(),
+        listed: [...new Set([...seen.listed, ...merged.listed])].sort(),
+      };
+      if (opts.childRecord !== undefined) {
+        // Renamed into place, so a parent never reads half a record. The directory is the suite's to make: gone means
+        // the suite has already answered.
+        writeFileSync(`${file}.part`, JSON.stringify({ ...own, ppid } satisfies ChildReadRecord));
+        renameSync(`${file}.part`, file);
+        return file;
+      }
+      let union = own;
       if (existsSync(file)) {
         // A retry pass re-runs the same file in a fresh process: keep what the first pass saw too.
         const before = JSON.parse(readFileSync(file, "utf8")) as Partial<ReadRecord>;
-        merged = {
+        union = {
           ...own,
           reads: [...new Set([...(before.reads ?? []), ...own.reads])].sort(),
           listed: [...new Set([...(before.listed ?? []), ...own.listed])].sort(),
@@ -312,18 +557,51 @@ export async function installReadMap(opts: { dir: string; root: string; suite: s
         };
       }
       mkdirSync(opts.dir, { recursive: true });
-      writeFileSync(file, `${JSON.stringify(merged)}\n`);
+      writeFileSync(file, `${JSON.stringify(union)}\n`);
       return file;
     },
   };
 }
 
-/** The preload's entry: a no-op unless `RMD_READ_MAP_DIR` is set, this is the main thread, and the
- *  process's entry file is a test suite. Flushes the record at process exit. */
+const CHILD_HANDLE = Symbol.for("remudero.read-map.child-handle");
+const processState = globalThis as { [CHILD_HANDLE]?: ReadMapHandle };
+
+/** The child half of {@link hookedLaunch}. The variables it added are removed first, so the program under test sees the
+ *  environment its caller passed, and a grandchild started past the hook cannot write this child's record. */
+async function installInChild(env: NodeJS.ProcessEnv, dir: string, root: string): Promise<ReadMapHandle | undefined> {
+  const { [READ_MAP_PARENT_SUITE_ENV]: suite, [READ_MAP_CHILD_RECORD_ENV]: record, NODE_OPTIONS: options } = env;
+  delete env[READ_MAP_PARENT_SUITE_ENV];
+  delete env[READ_MAP_CHILD_RECORD_ENV];
+  if (options === PRELOAD_FLAG) delete env.NODE_OPTIONS;
+  else if (options?.startsWith(`${PRELOAD_FLAG} `)) env.NODE_OPTIONS = options.slice(PRELOAD_FLAG.length + 1);
+  if (suite === undefined || record === undefined) return undefined;
+  const handle = await installReadMap({ dir, root, suite, childRecord: record });
+  processState[CHILD_HANDLE] = handle;
+  // Wrapping emit, not adding a listener: the record is written after every "exit" listener has done its own reads.
+  const emit = process.emit as AnyFn;
+  process.emit = function (this: unknown, ...args: unknown[]) {
+    const result = Reflect.apply(emit, this, args);
+    if (args[0] === "exit") {
+      try {
+        handle.flush();
+      } catch {
+        // No record leaves the suite UNKNOWN. The child's own output and exit code must not change.
+      }
+    }
+    return result;
+  } as typeof process.emit;
+  return handle;
+}
+
+/** The preload's entry: a no-op unless `RMD_READ_MAP_DIR` is set, this is the main thread, and the process is a test
+ *  suite or a hooked child of one. Flushes the record at process exit. */
 export async function installReadMapFromEnv(env: NodeJS.ProcessEnv = process.env, entry: string | undefined = process.argv[1]): Promise<ReadMapHandle | undefined> {
   const dir = env[READ_MAP_DIR_ENV];
   if (dir === undefined || dir === "" || !isMainThread) return undefined;
   const root = env[READ_MAP_ROOT_ENV] ?? process.cwd();
+  if (env[READ_MAP_CHILD_RECORD_ENV] !== undefined) return installInChild(env, dir, root);
+  // A hooked child that also loads the suite preload, a test file run as a child: its reads are already credited.
+  if (processState[CHILD_HANDLE] !== undefined) return processState[CHILD_HANDLE];
   const suite = suiteOfEntry(entry, root);
   if (suite === undefined) return undefined;
   const handle = await installReadMap({ dir, root, suite });
@@ -332,4 +610,13 @@ export async function installReadMapFromEnv(env: NodeJS.ProcessEnv = process.env
     handle.flush();
   });
   return handle;
+}
+
+// Only a hooked child starts with this variable set, and it loads this file as its preload.
+if (process.env[READ_MAP_CHILD_RECORD_ENV] !== undefined) {
+  try {
+    await installReadMapFromEnv();
+  } catch {
+    // The child runs as it would have without the hook, and its missing record leaves the suite UNKNOWN.
+  }
 }

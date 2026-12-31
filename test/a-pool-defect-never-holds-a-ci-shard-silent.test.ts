@@ -30,7 +30,7 @@ const pool = (await import(pathToFileURL(join(REPO_ROOT, "scripts", "pure-test-p
   POOL_ISOLATION_FLAG: string;
   runShardWithPool: (
     files: string[],
-    opts: { fast: string[]; readFile?: (path: string) => string; run: (files: string[], opts: RunOpts) => number; log?: (line: string) => void },
+    opts: { now?: () => number; fast: string[]; readFile?: (path: string) => string; run: (files: string[], opts: RunOpts) => number; log?: (line: string) => void },
   ) => { status: number; poolDefect: null | { leaker: string | null; victim: string | null } };
   locateLeak: (pooled: string[], runPool: (subset: string[]) => number) => { leaker: string | null; victim: string | null };
 };
@@ -114,14 +114,19 @@ test("unit test: only a --test runner with isolation off counts as running its t
 const SHARD = ["test/a.test.ts", "test/b.test.ts", "test/c.test.ts", "test/spawner.test.ts"];
 const sourceOf = (p: string) => (p.endsWith("spawner.test.ts") ? `${PURE}spawnSync("ls");\n` : PURE);
 
-test("unit test: a pool defect runs the shard's isolated rest BEFORE any locate probe, and logs every probe", () => {
+function assertVerdictBeforeLocate(probeDelayMs: number): void {
+  const fixedClock = () => 0;
   const roles: string[] = [];
   const log: string[] = [];
   const result = pool.runShardWithPool(SHARD, {
     fast: SHARD,
+    now: fixedClock,
     readFile: sourceOf,
     log: (line) => log.push(line),
     run: (files, opts) => {
+      if (opts.role === "locate" && probeDelayMs > 0) {
+        Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, probeDelayMs);
+      }
       roles.push(opts.role);
       return opts.pool && files.includes("test/b.test.ts") && files.includes("test/c.test.ts") ? 1 : 0;
     },
@@ -133,6 +138,14 @@ test("unit test: a pool defect runs the shard's isolated rest BEFORE any locate 
   assert.deepEqual(roles.slice(0, firstLocate), ["pool", "rerun", "rest"], "the shard's verdict is complete before locating starts");
   const probeLines = log.filter((l) => l.startsWith("pure-test-pool: locate probe "));
   assert.equal(probeLines.length, roles.length - firstLocate, "one log line per probe, so a long location reads as progress");
+}
+
+test("unit test: a pool defect runs the shard's isolated rest BEFORE any locate probe, and logs every probe", () => {
+  assertVerdictBeforeLocate(0);
+});
+
+test("W1-T19862 criterion 2: a slow locate probe still names the leak after the shard verdict", () => {
+  assertVerdictBeforeLocate(3);
 });
 
 test("unit test: the leak locator needs O(log n) pool runs, not one per predecessor", () => {

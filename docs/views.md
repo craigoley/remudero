@@ -53,12 +53,23 @@ inside that same window, and no Console reads of any old path. Fleet reads do no
 answer. The evidence comes from mode-change ledger rows and the route rollup's per-consumer
 `lastAt`, including the active hour and each view answered within a batch request.
 
+A restart of Serve keeps the evidence. A view that is promoted again within 15 minutes of the start keeps the
+time it was first served; a later promotion starts the seven days again. A clean stop hands its partial hour to
+the next Serve, also when it had no read, so the hourly coverage has no gap. A Serve that crashed leaves one.
+`state/view-retirement-evidence.json` holds the evidence, so only the first report reads the whole ledger; each
+later one reads from the last complete read on, with one hour of overlap.
+
 `not_met` names every missing condition with its view or path, reason and `lastSeenAt` (`null`
 when never observed). `unknown` means evidence could not be read or cannot establish the full
 seven days. Missing or damaged rollup files, unreadable ledger sources, gaps in the hourly
 coverage and missing mode history never establish a measured zero. Reports contain `asOf` and
 `windowStart` so their window can be checked. These rows describe evidence; they change no
-switch, remove no route and release no hold.
+switch and remove no route.
+
+A held record of one of these tasks can name the report as its condition:
+`dispatch_hold_until: ["gate:view-retirement"]`. The daemon then ends the hold when the newest report of that task
+is `met` and not older than two days. Any other answer, or no readable report, keeps it. The daemon reads the
+report from `state/view-retirement-evidence.json` and measures nothing itself.
 
 ## Source freshness (Phase 4)
 
@@ -110,12 +121,13 @@ reads no file and no SQLite.
   says which. A re-judged `stale` changes the ETag.
 - **Keys.** The query string, sorted by parameter name, selects the body (`?instance=console`); an
   unkeyed view has the empty key.
-- **Switches: dark by default.** `state/read-model/switches.json` holds `{"projector": "on"|"off", "push"?: "on"|"off", "views":
-  {"<name>": "serve"|"shadow"|"off"|"auto"}}`, and serve re-reads it every 5 s off the request path. A view
-  with no entry, or no file at all, is **dark**: it answers as `off`. Only the `read-model` status view
-  serves without an entry. An absent file writes one `read_model.switch_absent` row and an unreadable
-  one a `read_model.switch_unreadable` row (once per distinct reason); an unreadable file turns every
-  view back to its default, so a half-written `off` never reads as `serve`.
+- **Switches.** `state/read-model/switches.json` holds `{"projector": "on"|"off", "push"?: "on"|"off", "views":
+  {"<name>": "serve"|"shadow"|"off"|"auto"}}`, and serve re-reads it every 5 s off the request path.
+  With no entry, `read-model`, `agent`, `inbox-thread`, `inbox-threads`, and `changes` default to
+  `serve`. Every other view defaults to `off`. The `rmd read-model switch` receipt uses these same
+  defaults when it names the previous mode. An absent file writes one `read_model.switch_absent`
+  row. An unreadable file writes a `read_model.switch_unreadable` row (once per distinct reason)
+  and returns every view to its default.
   - `off`: the view's Phase 0 computation in core answers where one exists (nav-badge), otherwise
     **404 `view_disabled`**, and the console reads its own legacy routes.
   - `shadow`: **legacy primary**. The Phase 0 computation answers where one exists (nav-badge),
@@ -141,13 +153,21 @@ reads no file and no SQLite.
   become ready. Once an hour (`READ_MODEL_COMPARE_EVERY_MS`) an ended lane that holds a view set to `auto` or `shadow` and
   not ready starts again for that view only.
   - The wake builds only those views. It ends as soon as each key it built has been compared, and within three
-    minutes in any case (`READ_MODEL_COMPARE_AWAKE_MS`; a build under way finishes first). Its thread then exits and its
+    minutes in any case (`READ_MODEL_COMPARE_AWAKE_MS`; a build under way keeps its own limit below). Its thread then exits and its
     memory goes back.
   - It does not count as a read. A Console read that needs a view of the lane takes the lane over: the views it needs are built
     too, and the 10 minutes apply again.
   - A lane that already runs, for the pages somebody reads, is handed such a view once an hour as well (W1-T19222).
+  - Each such view gets a wake of its own, one after the other, with its own three minutes: a slow view takes no time from the next (W1-T19830).
+  - A single heavy-lane build running longer than ten minutes (`READ_MODEL_HEAVY_BUILD_LIMIT_MS`) is ended with its thread.
+    `read_model.view_build_ended` names its view, instance when scoped, elapsed `ms`, and `retryInMs`. Its comparison turn ends
+    too, so the other views can go on. The limit counts the build's time, separately from the turn's time.
+    That unit waits an hour after the end before another comparison or saved-board rebuild; each further end doubles the
+    wait, up to one day. A read can start it during the wait. The last body and the old route answer meanwhile.
+    A heavy build that finishes after more than a minute logs `read_model.view_build_long_finished` with its view, instance
+    when scoped, and full elapsed `ms`, in addition to the watch's once-only `read_model.view_build_long` report.
   - `read_model.view_lane_restarted` with `reason: "comparison"` marks the wake. `read_model.view_lane_idle_ended` marks its end, with
-    `reason` (`compared` or `comparison time limit`), `awakeMs`, `keys`, `compared`, the thread's `cpuMs` and the largest heap seen,
+    `reason` (`compared`, `comparison time limit`, or `build time limit`), `awakeMs`, `keys`, `compared`, the thread's `cpuMs` and the largest heap seen,
     `peakHeapBytes`. `legacyMs` is how long computing the old side took, with `legacyUnfinished` when the wake ended first (W1-T19201).
   - The Workstreams comparison keeps the few rows that it uses of each ledger archive on disk, beside those of `GET /v1/operator-activity`,
     so the next wake opens only the archives that are new or changed.
@@ -156,6 +176,11 @@ reads no file and no SQLite.
   on average (`SHADOW_READY_HOURS`). Both ask for at least three times the view's daily requests in samples. A real difference
   starts both again. More than six hours with no matching sample (`SHADOW_HOURS_GAP_MS`) starts an unfinished count of hours
   again; a full one stays, because a ready view is no longer woken. Views judged page by page (`inbox`) use the daily rule only.
+  For per-project views (`now` and `agent`), every registered project with a committed page must earn its own daily or
+  hourly count. A quiet project remains required while its page is committed, and a newly committed project must earn
+  its count before the view can serve in `auto`. A real difference resets every project's count. If the committed page
+  list cannot be read, readiness is refused. Aggregate counts saved by earlier builds cannot qualify a project.
+  After a serve restart, a saved ready verdict stands only if it covered every page that the registered projects have now.
 - **GitHub fetcher (Phase 1 cutover).** `"github"?: "serve"|"worker"` in the same file picks who keeps
   serve's GitHub gateway warm. Absent or `serve`, serve does. `worker` hands the keep-warm to the
   read-model worker only while its thread is heard from and holds the core lease; otherwise serve's
@@ -209,7 +234,7 @@ data: {"reason":"recycle","retryMs":0}
 - **`view.emitted`** (P2-07): at most one ledger row per view key a minute samples an emitted event, with
   `rowTs` (the newest ledger row the body reflects), `emittedAt`, `cause`, `bytes`, `inline` and
   `subscribers`, so the host-side hops of the latency budget (row → screen) are measured on one clock.
-- Only views switched `serve` (and the read model's own status) emit. `?views=a,b` narrows the stream.
+- Views emit while their serving mode is `serve`, including views served by default. `?views=a,b` narrows the stream.
   Keys carry the instance (`instance=console`), so one stream covers every instance.
 - **Backpressure:** while a socket holds more than 64 KiB, a new event REPLACES the one pending for its
   key, so a slow reader costs at most one event per key. A reader backed up for 60 s gets `handover`
@@ -483,7 +508,7 @@ Schema: `ChangesView`. Served with no switch entry: no older route answers the s
 
 `GET /v1/views/agent?instance=&part=`: the agent pages' reads, one body per (instance, part) (arch Phase 4
 §1.1 and §7.1, P4-T12, W1-T5051, `src/lib/agent-view.ts`). Schema: `AgentView`. Both parameters are required.
-Dark until `switches.json` sets `agent` to `serve`; until then the console reads `/v1/operator-agent/*` as before.
+Served with no switch entry. When the switch holds it dark, the console can read `/v1/operator-agent/*`.
 
 `data`: `{ instance, part, repository?, body, scoped? }`. `body` is exactly what the part's route answers for the
 instance: `history` = `GET /v1/operator-agent/proposals`, `settings` = `GET /v1/operator-agent/settings` (with

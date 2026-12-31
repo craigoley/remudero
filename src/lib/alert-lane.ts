@@ -4,7 +4,7 @@ import { appendLedger } from "./ledger.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { WorkerNotStartedError } from "./worker.js";
 import { readLedgerLines } from "./status.js";
-import { alertOriginId, alertTaskId, priorEscalatedAlertIds, type AlertSeverity, type RawAlert } from "./ops.js";
+import { alertOriginId, alertTaskId, repoAlertTaskId, priorEscalatedAlertIds, type AlertSeverity, type RawAlert } from "./ops.js";
 
 /**
  * The alert-fix lane (W1-T90, MASTER-PLAN P20 — MASTER-PLAN.md:686, ratifies §5D lane 2).
@@ -38,7 +38,7 @@ import { alertOriginId, alertTaskId, priorEscalatedAlertIds, type AlertSeverity,
  *   - "escalate" -> `deps.escalate(alert)`, the REAL wiring (run-task.ts's `alertFixCommand`)
  *     implements this via the SAME `escalate()` (lib/escalate.ts) + `buildAlertEscalation`
  *     (ops.ts, reused verbatim — class MANUAL, options fix/dismiss, recommendation fix) `rmd ops`'s
- *     own critical/high poll already uses, with `taskId = alertTaskId(alert)` — so escalate()'s own
+ *     own critical/high poll already uses, with a repository-qualified taskId — so escalate()'s own
  *     `escalation.issue_opened` ledger line becomes the SAME dedup entry {@link
  *     import("./ops.js").priorEscalatedAlertIds} already reads. The two lanes therefore share ONE
  *     escalation-ledger namespace: an alert `rmd ops` already escalated is never escalated again
@@ -243,6 +243,7 @@ export function alertDispositionReason(alert: AlertLaneAlert, policy: AlertPolic
 // ── The orchestrator ──────────────────────────────────────────────────────────
 
 export interface AlertLaneDeps {
+  repository: { owner: string; repo: string };
   /**
    * Open a MANUAL escalation issue for an alert whose disposition is "escalate". The real wiring
    * (run-task.ts's `alertFixCommand`) implements this via `lib/escalate.ts`'s `escalate()` +
@@ -303,7 +304,7 @@ export async function runAlertLane(
 
   for (const alert of alerts) {
     if (alert.state !== "open") continue;
-    const taskId = alertTaskId(alert);
+    const taskId = repoAlertTaskId(deps.repository.owner, deps.repository.repo, alert);
     const disposition = decideAlertDisposition(alert, policy);
     appendLedger(deps.ledgerPath, {
       run_id: deps.runId,
@@ -325,7 +326,9 @@ export async function runAlertLane(
     }
 
     // act
-    if (priorDispatched.has(taskId)) {
+    // Legacy dispatches have no repository. Keep suppressing them to avoid paying for a fix twice;
+    // this can also suppress another repository's same alert number.
+    if (priorDispatched.has(taskId) || priorDispatched.has(alertTaskId(alert))) {
       skippedDuplicateDispatch.push(alert);
       continue;
     }

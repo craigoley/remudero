@@ -36,7 +36,8 @@ const execFileAsync = promisify(execFile);
  * person declares `review`: such a class is judged by its PR's outcome alone — merged credits, closed
  * debits ({@link judgeGardenDecision}) — not by a metric. EVERY garden PR, reviewed class or not, opens
  * ready for review and flows through the fleet's review and auto-merge; none is ever a draft or held
- * (operator ruling, 2026-09-24: a draft sits like a stuck PR).
+ * (operator ruling, 2026-09-24: a draft sits like a stuck PR). A class whose PR only files work declares `measuredLater`
+ * (W1-T19759): the merge says that the filing was well formed, not that it helped, so the class waits for the overseer's verdict.
  */
 
 /** Successes out of trials: the evidence a class is judged on. */
@@ -75,6 +76,8 @@ export interface GardenState<C extends string> {
   refusedActions?: Record<string, RefusedGardenAction>;
   /** W1-T14640: the actions of a refused landing of several, not yet told apart: the next drafts bisect them. */
   refusedSuspects?: { keys: string[]; at: string };
+  /** W1-T20367: since when each class has had something to do and landed nothing ({@link gardenTrialDue}). */
+  idleSince?: Partial<Record<C, string>>;
   /** W1-T12221: the last land's files wait for the shared landing PR of task files. No class acts while they
    *  wait; the landing PR that later carries them becomes `pending`. */
   waiting?: { paths: string[]; stateRoot: string; actionClass: C; baseline: Outcome; targets?: GardenTarget<C>[]; since: string };
@@ -98,6 +101,18 @@ export interface GardenEffect {
 }
 
 const GARDEN_FOLDED_EFFECTS_KEPT = 200;
+
+/**
+ * How many outcomes a class's record weighs when a measured effect arrives (W1-T19759). An older record is scaled down to this
+ * many with its mean unchanged, so no class loses its place on the day of the change, and new measurements can still move a
+ * record that hundreds of merges built.
+ */
+export const GARDEN_RECORD_WEIGHT = 20;
+function withRecentWeight(c: ClassRecord): ClassRecord {
+  const total = c.alpha + c.beta;
+  if (total <= GARDEN_RECORD_WEIGHT) return c;
+  return { ...c, alpha: (c.alpha * GARDEN_RECORD_WEIGHT) / total, beta: (c.beta * GARDEN_RECORD_WEIGHT) / total };
+}
 
 /** One entry a garden PR acts on; `into` is a merge's survivor. */
 export interface GardenTarget<C extends string> {
@@ -228,8 +243,9 @@ export function writeGardenEffects(path: string, effects: readonly GardenEffect[
   writeAtomic(path, JSON.stringify({ effects }, null, 2) + "\n");
 }
 
-/** Fold an ordered producer prefix, stopping before a class this consumer cannot acknowledge. */
-export function foldGardenEffects<C extends string>(state: GardenState<C>, effects: readonly GardenEffect[]): { state: GardenState<C>; applied: GardenEffect[]; remaining: GardenEffect[] } {
+/** Fold an ordered producer prefix, stopping before a class this consumer cannot acknowledge. A `measuredLater` class learns with
+ *  {@link GARDEN_RECORD_WEIGHT}. */
+export function foldGardenEffects<C extends string>(state: GardenState<C>, effects: readonly GardenEffect[], measuredLater: readonly C[] = []): { state: GardenState<C>; applied: GardenEffect[]; remaining: GardenEffect[] } {
   const seen = new Set(state.foldedEffects ?? []);
   const legacy = new Set(state.foldedLegacyEffects ?? ((state.foldedEffectThrough ?? 0) === 0 ? state.foldedEffects ?? [] : []));
   let foldedEffectThrough = state.foldedEffectThrough ?? 0;
@@ -257,8 +273,9 @@ export function foldGardenEffects<C extends string>(state: GardenState<C>, effec
       else legacy.add(e.id);
       continue;
     }
-    const c = classes[e.actionClass as C];
     if (!Object.hasOwn(classes, e.actionClass)) { remaining = effects.slice(i); break; }
+    const held = classes[e.actionClass as C];
+    const c = e.kind === "effect" && measuredLater.includes(e.actionClass as C) ? withRecentWeight(held) : held;
     classes[e.actionClass as C] = e.verdict === "credit" ? { ...c, alpha: c.alpha + 1 } : { ...c, beta: c.beta + 1 };
     applied.push(e);
     seen.add(e.id);
@@ -306,6 +323,8 @@ export interface GardenLandRefusal {
   path: string;
   reason: string;
   task_ids?: string[];
+  /** A timeout is a temporary lack of a verdict; it must remain eligible for a later landing. */
+  timedOut?: true;
 }
 
 /** W1-T14657: a landing that refused some of its paths. `opened` is the PR carrying the paths it did not refuse;
@@ -727,28 +746,46 @@ function gardenActionKey(action: GardenAction<string>): string {
   return gardenFindingKey(action) ?? `${action.class}:${action.target}`;
 }
 
-/** W1-T14640: the landed path that is `action`'s own task shard (`<target>-<slug>.yaml`), when the landing holds one. */
-function gardenActionShard(action: GardenAction<string>, paths: readonly string[]): string | undefined {
-  return paths.find((p) => /\.ya?ml$/.test(p) && (basename(p).startsWith(`${action.target}-`) || basename(p).replace(/\.ya?ml$/, "") === action.target));
+/** W1-T14640: the landed shard named for the target task or the draft's reserved id. */
+function gardenActionShard(target: string, paths: readonly string[]): string | undefined {
+  return paths.find((p) => /\.ya?ml$/.test(p) && (basename(p).startsWith(`${target}-`) || basename(p).replace(/\.ya?ml$/, "") === target));
 }
 
 /** W1-T14640: what a refused action's record is matched on: its shard's bytes in the planning checkout, or itself. */
-function refusedActionBlob(repoRoot: string, action: GardenAction<string>, path: string | undefined): string {
+function refusedActionBlob(repoRoot: string, action: GardenAction<string> | undefined, path: string | undefined): string {
   const h = createHash("sha256");
   if (path === undefined) h.update(`action\0${JSON.stringify(action)}`);
   else h.update(`shard\0${path}\0${existsSync(join(repoRoot, path)) ? readFileSync(join(repoRoot, path), "utf8") : "\u0001absent"}`);
   return h.digest("hex");
 }
 
+/** How long a refused new record is left out before it is tried again (W1-T20379). A refused edit is tried again once its shard
+ *  changes, but a record that was never filed has no shard to change, while the drafter, the check or the plan may have. */
+export const GARDEN_REFUSAL_RETRY_MS = 3 * 24 * 3_600_000;
+
+/** Whether a refusal still holds back `action`, or with none any filing under its key that has a shard of its own. */
+const refusalHolds = (r: RefusedGardenAction | undefined, action: GardenAction<string> | undefined, repoRoot: string, now: number): r is RefusedGardenAction =>
+  r !== undefined && r.blob === refusedActionBlob(repoRoot, action, r.path) &&
+  !(r.path !== undefined && !existsSync(join(repoRoot, r.path)) && now - Date.parse(r.at) >= GARDEN_REFUSAL_RETRY_MS);
+
+/** W1-T20379: when the filing for `origin` was refused, while that refusal still holds it back. A garden that offers one finding a
+ *  pass asks this, so it goes on to its next finding. An unreadable state fails the pass, as it does everywhere else. */
+export function gardenRefusedAt(deps: Pick<GardenerDeps, "stateDir" | "repoRoot" | "clock">, name: string): (origin: string) => string | undefined {
+  const records = readGardenState(gardenStatePath(deps.stateDir, name), []).refusedActions ?? {};
+  const now = (deps.clock ?? systemClock).now();
+  return (origin) => {
+    const r = records[origin];
+    // A record with no shard is matched on the whole action, and its redraft is judged by its bytes.
+    return r?.path !== undefined && refusalHolds(r, undefined, deps.repoRoot, now) ? r.at : undefined;
+  };
+}
+
 /** W1-T14640: of one class's actions, those on offer to a draft. An action a refused landing was attributed to is
  *  left out while its record matches — except a lone action with no shard of its own, whose redraft the byte guard
  *  judges as before. */
-function gardenOffered<C extends string, A extends GardenAction<C>>(actions: A[], state: GardenState<C>, repoRoot: string): { offered: A[]; dropped: string[] } {
+function gardenOffered<C extends string, A extends GardenAction<C>>(actions: A[], state: GardenState<C>, repoRoot: string, now: number): { offered: A[]; dropped: string[] } {
   const records = state.refusedActions ?? {};
-  const refused = (a: A): boolean => {
-    const r = records[gardenActionKey(a)];
-    return r !== undefined && r.blob === refusedActionBlob(repoRoot, a, r.path);
-  };
+  const refused = (a: A): boolean => refusalHolds(records[gardenActionKey(a)], a, repoRoot, now);
   const open = actions.filter((a) => !refused(a));
   const lone = open.length === 0 && actions.length === 1 && records[gardenActionKey(actions[0]!)]!.path === undefined;
   return lone ? { offered: actions, dropped: [] } : { offered: open, dropped: actions.filter(refused).map(gardenActionKey) };
@@ -756,8 +793,8 @@ function gardenOffered<C extends string, A extends GardenAction<C>>(actions: A[]
 
 /** W1-T14640: the actions a pass drafts: those on offer, or while a refused landing's actions are suspects, the first
  *  half of the suspects still on offer (log2(n) drafts). */
-function gardenDraft<C extends string, A extends GardenAction<C>>(plan: GardenPlan<C, A>, state: GardenState<C>, repoRoot: string): { plan: GardenPlan<C, A>; dropped: string[]; bisecting: boolean } {
-  const { offered, dropped } = gardenOffered(plan.actions, state, repoRoot);
+function gardenDraft<C extends string, A extends GardenAction<C>>(plan: GardenPlan<C, A>, state: GardenState<C>, repoRoot: string, now: number): { plan: GardenPlan<C, A>; dropped: string[]; bisecting: boolean } {
+  const { offered, dropped } = gardenOffered(plan.actions, state, repoRoot, now);
   const suspects = new Set(state.refusedSuspects?.keys ?? []);
   const suspected = offered.filter((a) => suspects.has(gardenActionKey(a)));
   const actions = suspected.length > 0 ? suspected.slice(0, Math.ceil(suspected.length / 2)) : offered;
@@ -772,15 +809,16 @@ function gardenDraft<C extends string, A extends GardenAction<C>>(plan: GardenPl
  */
 function attributeGardenRefusal<C extends string>(
   state: GardenState<C>, drafted: readonly GardenAction<C>[], paths: readonly string[], repoRoot: string, at: string,
-  refusal: { outcome: GardenLandingRefusedError["outcome"] | "lint"; text?: string; digest?: string; exact?: true },
+  refusal: { outcome: GardenLandingRefusedError["outcome"] | "lint"; text?: string; digest?: string; exact?: ExactGardenRefusal },
 ): { state: GardenState<C>; recorded: string[]; suspects?: string[] } {
   const keys = drafted.map(gardenActionKey);
   const suspects = state.refusedSuspects?.keys ?? [];
   const bisecting = keys.length > 0 && keys.every((k) => suspects.includes(k));
+  const shard = (a: GardenAction<C>) => refusal.exact?.shardsByFinding.get(gardenActionKey(a)) ?? gardenActionShard(a.target, paths);
   const record = (list: readonly GardenAction<C>[], digest?: string): GardenState<C> => {
     const next = { ...(state.refusedActions ?? {}) };
     for (const a of list) {
-      const path = gardenActionShard(a, paths);
+      const path = shard(a);
       next[gardenActionKey(a)] = { ...(path === undefined ? {} : { path }), blob: refusedActionBlob(repoRoot, a, path), ...(digest === undefined ? {} : { digest }), at };
     }
     return { ...state, refusedActions: next, ...(bisecting ? { refusedSuspects: undefined } : {}) };
@@ -789,14 +827,19 @@ function attributeGardenRefusal<C extends string>(
     if (refusal.outcome === "lint" && !bisecting) return { state, recorded: [] };
     return { state: record(drafted, refusal.digest), recorded: keys };
   }
-  const named = refusal.text === undefined ? [] : drafted.filter((a) => {
-    const path = gardenActionShard(a, paths);
-    return path !== undefined && refusal.text!.includes(path);
+  const named = drafted.filter((a) => {
+    const path = shard(a);
+    return path !== undefined && (refusal.exact?.paths.includes(path) ?? refusal.text?.includes(path));
   });
   // W1-T14657: the plan-PR preflight named these paths itself, so naming every drafted shard is a verdict, not a guess.
-  if (named.length > 0 && (refusal.exact === true || named.length < drafted.length)) return { state: record(named), recorded: named.map(gardenActionKey) };
+  if (named.length > 0 && (refusal.exact !== undefined || named.length < drafted.length)) return { state: record(named), recorded: named.map(gardenActionKey) };
   if (bisecting || refusal.outcome === "repeat") return { state: { ...state, refusedSuspects: { keys, at } }, recorded: [], suspects: keys };
   return { state, recorded: [] };
+}
+
+interface ExactGardenRefusal {
+  paths: readonly string[];
+  shardsByFinding: ReadonlyMap<string, string>;
 }
 
 /** W1-T14640: a landing of `drafted` opened or waits: none of its actions is refused or suspect any longer. */
@@ -949,16 +992,59 @@ export function releaseGardenTaskIds(ws: object, reason: string, async: boolean)
   }
 }
 
-/** Rolling p95 with three times the observed duration; first use inherits the poll cadence. */
-export class GardenMintBudget {
-  private durations: number[] = [];
-  constructor(private readonly pollIntervalMs: () => number) {}
-  boundMs(): number {
-    const sorted = [...this.durations].sort((a, b) => a - b);
-    return sorted.length ? 3 * sorted[Math.ceil(sorted.length * 0.95) - 1]! : this.pollIntervalMs();
+/** One reservation as {@link GardenMintBudget} saw it: how long it took, or how long it had run when its limit ended it. */
+type GardenMintDuration = { ms: number; timed_out?: true };
+
+/** W1-T20239: the file in an instance's state directory where its processes share those durations. */
+export function gardenMintDurationsPath(stateDir: string): string {
+  return join(stateDir, "garden-mint-durations.json");
+}
+
+/** The recorded durations, oldest first. A record that is missing, unreadable or damaged holds none: the first limit is
+ *  then the poll cadence, and the next reservation writes the record anew. */
+function readGardenMintDurations(path: string): GardenMintDuration[] {
+  let recorded: unknown;
+  try {
+    recorded = (JSON.parse(readFileSync(path, "utf8")) as { durations?: unknown } | null)?.durations;
+  } catch (error) {
+    void error; // missing, unreadable and not JSON have the one remedy above
+    return [];
   }
-  observe(elapsedMs: number): void {
-    if (elapsedMs > 0) this.durations = [...this.durations.slice(-31), elapsedMs];
+  const usable = (entry: unknown): entry is GardenMintDuration => {
+    const ms = (entry as GardenMintDuration | null)?.ms;
+    return typeof ms === "number" && Number.isFinite(ms) && ms > 0;
+  };
+  return Array.isArray(recorded) && recorded.every(usable) ? recorded : [];
+}
+
+/** Rolling p95 with three times the observed duration; first use inherits the poll cadence.
+ *  W1-T20239: each gardener runs in a process of its own, so with a `path` the durations are kept there and every process
+ *  starts from what the others saw. Such a limit never falls below the poll cadence, which each process used until then. */
+export class GardenMintBudget {
+  private durations: GardenMintDuration[] = [];
+  constructor(private readonly pollIntervalMs: () => number, private readonly path?: string) {
+    if (path !== undefined) this.durations = readGardenMintDurations(path);
+  }
+  boundMs(): number {
+    if (this.durations.length === 0) return this.pollIntervalMs();
+    const sorted = this.durations.map(({ ms }) => ms).sort((a, b) => a - b);
+    // The p95 of a full window passes over one long call, so the timeouts since the last success count by themselves:
+    // the next limit is always longer than the one that just ended a reservation.
+    const lastSuccess = this.durations.findLastIndex((seen) => !seen.timed_out);
+    const longest = Math.max(sorted[Math.ceil(sorted.length * 0.95) - 1]!, ...this.durations.slice(lastSuccess + 1).map(({ ms }) => ms));
+    return this.path === undefined ? 3 * longest : Math.max(3 * longest, this.pollIntervalMs());
+  }
+  observe(elapsedMs: number, timedOut = false): void {
+    // Without a record a stopped reservation trains nothing (W1-T9703): this process is the only one to learn from it.
+    if (!(elapsedMs > 0) || (timedOut && this.path === undefined)) return;
+    const recorded = this.path === undefined ? [] : readGardenMintDurations(this.path); // another gardener may have added to it
+    this.durations = [...(recorded.length ? recorded : this.durations).slice(-31), { ms: elapsedMs, ...(timedOut ? { timed_out: true as const } : {}) }];
+    if (this.path === undefined) return;
+    try {
+      writeAtomic(this.path, JSON.stringify({ durations: this.durations }) + "\n");
+    } catch (error) {
+      void error; // the id is reserved whether or not its duration is kept; this process still uses it
+    }
   }
 }
 
@@ -982,6 +1068,9 @@ export interface GardenSpec<C extends string, I, A extends GardenAction<C>, W ex
   /** Classes the metric does not measure, judged by their PR's decision like `review` but not a
    *  person's call, so their PR carries no review note (W1-T5825: the gate tally never sees a defuse). */
   decision?: readonly C[];
+  /** W1-T19759: classes whose PR only files work. Closing it is a debit. Merging it settles the PR and credits nothing: the
+   *  overseer credits or debits the class once it has measured the filed fix ({@link GardenEffect}). */
+  measuredLater?: readonly C[];
   cheapFingerprint: () => string;
   inventory: () => I;
   /** Daemon-only inventory work that needs network or another awaited read; sync callers remain fail-closed. */
@@ -994,6 +1083,9 @@ export interface GardenSpec<C extends string, I, A extends GardenAction<C>, W ex
   metric?: (inventory: I, actionClass: C) => Outcome;
   /** Every action any class could take now. Called after the class draws, with the same rng and class records. */
   candidates: (inventory: I, rng: () => number, declined?: readonly DeclinedGardenTarget<string>[], classes?: Readonly<GardenState<C>["classes"]>) => A[];
+  /** W1-T20379: the origins a garden of one finding a pass left out because their filing was refused ({@link gardenRefusedAt}). They
+   *  are still in the inventory, so their records and their ids are kept. */
+  setAside?: (inventory: I) => readonly string[];
   /** W1-T15073: an action that cannot wait on a draw (a deadline, not a preference). When a candidate
    *  satisfies it, that candidate's class acts this pass whatever the classes drew. */
   preempt?: (action: A) => boolean;
@@ -1066,6 +1158,7 @@ function gardenStateFault(parsed: unknown): string | undefined {
   }
   if (declinedTargets !== undefined && (!Array.isArray(declinedTargets) || !declinedTargets.every(isDeclined))) return "`declinedTargets` is not a list of declined targets";
   if (parsed.pendingRecordedAt !== undefined && (typeof parsed.pendingRecordedAt !== "string" || !Number.isFinite(Date.parse(parsed.pendingRecordedAt)))) return "`pendingRecordedAt` is not a timestamp";
+  if (parsed.idleSince !== undefined && (!isRecord(parsed.idleSince) || !Object.values(parsed.idleSince).every((v) => typeof v === "string" && Number.isFinite(Date.parse(v))))) return "`idleSince` is not a timestamp per class";
   if (lastPass !== undefined && (!isRecord(lastPass) || typeof lastPass.fingerprint !== "string" || (lastPass.landed !== undefined && typeof lastPass.landed !== "string"))) return "`lastPass` is not a fingerprint";
   if (lastCheap !== undefined && typeof lastCheap !== "string") return "`lastCheap` is not a string";
   if (filingFailures !== undefined && (!isRecord(filingFailures) || !isCount(filingFailures.count) || typeof filingFailures.lastAt !== "string" || typeof filingFailures.reason !== "string")) return "`filingFailures` is malformed";
@@ -1150,7 +1243,8 @@ export function judgeGardenPending<C extends string>(state: GardenState<C>, now:
 }
 
 /** Merges credit and closes debit; with a clock, an overdue open decision PR releases unjudged. */
-export function judgeGardenDecision<C extends string>(state: GardenState<C>, prState: PrState, clock?: Clock): { state: GardenState<C>; verdict: PendingVerdict } {
+/** `measuredLater`: a merge settles the PR and credits nothing. */
+export function judgeGardenDecision<C extends string>(state: GardenState<C>, prState: PrState, clock?: Clock, measuredLater = false): { state: GardenState<C>; verdict: PendingVerdict } {
   const pending = state.pending;
   if (!pending) return { state, verdict: "none" };
   if (prState === "open" && clock && state.pendingRecordedAt && clock.now() - Date.parse(state.pendingRecordedAt) >= GARDEN_DECISION_PENDING_RELEASE_MS) {
@@ -1159,19 +1253,44 @@ export function judgeGardenDecision<C extends string>(state: GardenState<C>, prS
   if (prState !== "merged" && prState !== "closed") return { state, verdict: "waiting" };
   const c = state.classes[pending.actionClass];
   const credit = prState === "merged";
+  if (credit && measuredLater) return { state: { ...state, pending: undefined, pendingRecordedAt: undefined }, verdict: "released" };
   const classes = { ...state.classes, [pending.actionClass]: credit ? { ...c, alpha: c.alpha + 1 } : { ...c, beta: c.beta + 1 } };
   return { state: { ...state, classes, pending: undefined, pendingRecordedAt: undefined }, verdict: credit ? "credit" : "debit" };
 }
 
 /** Whether `c` is judged by its PR's decision (merged credits, closed debits) rather than a metric. */
-function judgedByDecision<C extends string>(spec: Pick<GardenSpec<C, never, GardenAction<C>, GardenCheckout>, "review" | "decision">, c: C): boolean {
-  return Boolean(spec.review?.[c]) || spec.decision?.includes(c) === true;
+function judgedByDecision<C extends string>(spec: Pick<GardenSpec<C, never, GardenAction<C>, GardenCheckout>, "review" | "decision" | "measuredLater">, c: C): boolean {
+  return Boolean(spec.review?.[c]) || spec.decision?.includes(c) === true || spec.measuredLater?.includes(c) === true;
 }
 
 /** The evidence a metric-judged class is read on; a spec that leaves a class unreviewed must say how. */
 function metricOf<C extends string, I>(spec: { name: string; metric?: (inventory: I, actionClass: C) => Outcome }, inventory: I, actionClass: C): Outcome {
   if (!spec.metric) throw new Error(`gardener ${spec.name}: class ${actionClass} has no review and the spec has no metric`);
   return spec.metric(inventory, actionClass);
+}
+
+/**
+ * How long a class may have something to do and land nothing before it gets one turn whatever its record says (W1-T20367).
+ * A class learns only from what it lands, so without this a run of debits would end its evidence, and with it the class.
+ */
+export const GARDEN_TRIAL_AFTER_MS = 3 * 24 * 3_600_000;
+
+/** The class that has waited longest past {@link GARDEN_TRIAL_AFTER_MS}, if any. A class judged by a decision is never due:
+ *  its debit is a person closing its PR, which is a no and not a poor measurement. */
+export function gardenTrialDue<C extends string>(
+  spec: Pick<GardenSpec<C, never, GardenAction<C>, GardenCheckout>, "classes" | "review" | "decision" | "measuredLater">, state: GardenState<C>, now: number): C | undefined {
+  const waited = (c: C) => now - Date.parse(state.idleSince?.[c] ?? "");
+  return spec.classes.filter((c) => (spec.measuredLater?.includes(c) || !judgedByDecision(spec, c)) && waited(c) >= GARDEN_TRIAL_AFTER_MS)
+    .sort((a, b) => waited(b) - waited(a))[0];
+}
+
+/** The waits after a pass that chose with no PR in flight. A class waits while it has something to do; landing ends its wait,
+ *  and a due class that could land nothing waits anew, so it does not call for a full read on every tick. */
+function idleAfter<C extends string>(state: GardenState<C>, candidates: readonly GardenAction<C>[], landed: C | undefined, trial: C | undefined, at: string): GardenState<C>["idleSince"] {
+  const idle: Partial<Record<C, string>> = {};
+  for (const { class: c } of candidates) idle[c] = (c === trial && landed === undefined ? undefined : state.idleSince?.[c]) ?? at;
+  if (landed !== undefined) delete idle[landed];
+  return idle;
 }
 
 /**
@@ -1191,9 +1310,12 @@ export function planGarden<C extends string, A extends GardenAction<C>>(opts: {
   offered?: (classActions: A[]) => A[];
   /** Whether a class with candidates can act on its draw. */
   canAct?: (classActions: A[]) => boolean;
+  /** W1-T20367: a class due one turn whatever it draws. An urgent action still goes first. */
+  trial?: C;
 }): GardenPlan<C, A> {
   const draws = opts.classes.map((c) => ({ c, draw: opts.switchedOff?.(c) ? -1 : sampleBeta({ ...opts.state.classes[c], mean: 0 }, opts.rng) }));
-  const eligible = draws.filter((d) => d.draw >= 0.5).sort((a, b) => b.draw - a.draw).map((d) => d.c);
+  const due = (d: { c: C; draw: number }) => Number(d.c === opts.trial && d.draw >= 0);
+  const eligible = draws.filter((d) => d.draw >= 0.5 || due(d)).sort((a, b) => due(b) - due(a) || b.draw - a.draw).map((d) => d.c);
   const all = opts.candidates();
   // An urgent action preempts only while its draft would offer it, else its class takes the pass without it.
   const onOffer = (a: A): boolean => opts.offered?.(all.filter((b) => b.class === a.class)).includes(a) ?? true;
@@ -1209,7 +1331,10 @@ export function planGarden<C extends string, A extends GardenAction<C>>(opts: {
 
 /** The note a reviewed class's PR opens with: why its outcome is the verdict. It is never held — it
  *  is reviewed and auto-merges like every fleet PR, and closing it is how a person declines it. */
-export function judgedByOutcomeNote(name: string, actionClass: string, why: string): string {
+export function judgedByOutcomeNote(name: string, actionClass: string, why: string, measuredLater = false): string {
+  if (measuredLater) {
+    return `**Judged by its effect.** The ${name} gardener's \`${actionClass}\` changes are judged by whether the filed work helps, once that is measured: ${why} This PR is reviewed and auto-merges like every fleet PR; close it to decline, which debits the class. A merge alone credits nothing.\n\n`;
+  }
   return `**Judged by its outcome.** The ${name} gardener's \`${actionClass}\` changes are judged by whether this PR merges: ${why} It is reviewed and auto-merges like every fleet PR; close it to decline — a merge credits the class, a close debits it.\n\n`;
 }
 
@@ -1392,6 +1517,8 @@ export function readGardenPendingWatch(stateDir: string, name: string): GardenPe
   }
 }
 
+const PR_NOT_OPEN = "pr:not-open";
+
 /** What a pending PR waits on, from the board's persisted open-PR snapshot and origin/main's ref: the PR's
  *  head and update stamp while it is open, `not-open` once it leaves the open list, and main's sha. */
 export function gardenPendingSignal(
@@ -1400,7 +1527,7 @@ export function gardenPendingSignal(
   mainSha: string | undefined,
 ): string {
   const row = openRows?.find((r) => r.url === prUrl);
-  const pr = openRows === undefined ? "pr:unknown" : row ? `pr:${row.headRefOid}@${row.updatedAt}` : "pr:not-open";
+  const pr = openRows === undefined ? "pr:unknown" : row ? `pr:${row.headRefOid}@${row.updatedAt}` : PR_NOT_OPEN;
   return `${pr} main:${mainSha ?? "unknown"}`;
 }
 
@@ -1423,6 +1550,18 @@ function pendingPassDue<C extends string>(state: GardenState<C>, name: string, d
   const signal = deps.pendingSignal?.(prUrl);
   if (signal !== undefined && signal !== watch.signal) return true;
   return nowMs - last >= Math.max(0, last - Date.parse(watch.quietSince)) / GARDEN_PENDING_QUIET_DIVISOR;
+}
+
+/** W1-T19794: the part of {@link pendingPassDue} that a garden's own pace never holds: no pass has watched this PR yet, its
+ *  release clock ran out, or it left the open list, so the lane it holds can be given back. */
+function pendingSettleDue<C extends string>(state: GardenState<C>, name: string, deps: Pick<GardenerDeps, "stateDir" | "pendingSignal">, nowMs: number): boolean {
+  const prUrl = state.pending!.prUrl;
+  const watch = readGardenPendingWatch(deps.stateDir, name);
+  if (watch === undefined || watch.prUrl !== prUrl) return true;
+  const releaseAt = pendingReleaseAt(state);
+  if (releaseAt !== undefined && nowMs >= releaseAt && Date.parse(watch.lastPassAt) < releaseAt) return true;
+  const left = (signal: string | undefined): boolean => signal?.startsWith(PR_NOT_OPEN) === true;
+  return left(deps.pendingSignal?.(prUrl)) && !left(watch.signal);
 }
 
 /** After a pass: record what a still-pending PR was seen waiting on, or drop the watch once nothing is pending. */
@@ -1470,16 +1609,21 @@ function gardenFilingEscalation(name: string,failures: NonNullable<GardenState<s
  */
 export function gardenPassDue<C extends string>(
   spec: Pick<GardenSpec<C, unknown, GardenAction<C>, GardenCheckout>, "name" | "classes" | "cheapFingerprint">,
-  deps: Pick<GardenerDeps, "stateDir" | "clock" | "pendingSignal">,
+  deps: Pick<GardenerDeps, "stateDir" | "clock" | "pendingSignal"> & {
+    /** W1-T19794: whether the garden's own pace still holds it. It delays a look at changed inputs or at a PR that is still
+     *  open: never a verdict, a PR that closed or merged, a filing in flight, or the fresh look the overseer's heal asks for. */
+    ownPaceHolds?: () => boolean;
+  },
 ): boolean {
   const state = readGardenState(gardenStatePath(deps.stateDir, spec.name), spec.classes);
   if (existsSync(gardenEffectsPath(deps.stateDir, spec.name))) return true;
   if ((gardenFilingRetryAt(state.filingFailures) ?? 0) > (deps.clock ?? systemClock).now()) return false;
-  if (state.pending && pendingPassDue(state, spec.name, deps, (deps.clock ?? systemClock).now())) return true;
+  const ownPaceHolds = state.lastCheap !== undefined && (deps.ownPaceHolds?.() ?? false);
+  if (state.pending && (ownPaceHolds ? pendingSettleDue : pendingPassDue)(state, spec.name, deps, (deps.clock ?? systemClock).now())) return true;
   if (state.waiting) return true;
   const cheap = spec.cheapFingerprint();
   if (inventoryFailureHolds(readGardenInventoryFailure(deps.stateDir, spec.name), cheap, (deps.clock ?? systemClock).now())) return false;
-  return state.lastCheap !== cheap;
+  return state.lastCheap !== cheap && !ownPaceHolds;
 }
 
 /**
@@ -1519,6 +1663,11 @@ export interface GardenPassResult<C extends string, A extends GardenAction<C>> {
   plan?: GardenPlan<C, A>;
   prUrl?: string;
   scorecard?: Record<string, unknown>;
+}
+
+export function gardenQuietReason(seenCount: number, dropped: readonly string[]): "nothing_to_do" | "refused" | "lost_draw" {
+  if (seenCount === 0) return "nothing_to_do";
+  return dropped.length > 0 ? "refused" : "lost_draw";
 }
 
 /** A settled pending frees the lane. A `lastPass` that landed nothing was recorded while the pending
@@ -1567,7 +1716,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   const effectsPath = gardenEffectsPath(deps.stateDir, spec.name);
   const pendingEffects = readGardenEffects(effectsPath);
   if (pendingEffects.length > 0) {
-    const folded = foldGardenEffects(state, pendingEffects);
+    const folded = foldGardenEffects(state, pendingEffects, spec.measuredLater);
     state = folded.state;
     writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");
     if (folded.remaining.length > 0) writeGardenEffects(effectsPath, folded.remaining);
@@ -1590,10 +1739,11 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   }
   // Closing any PR is a debit and declines its targets; a reviewed class credits its merge; neither reads the corpus.
   if (pendingBefore && (prState === "closed" || (judgedByDecision(spec, pendingBefore.actionClass) && prState === "merged"))) {
-    const judged = judgeGardenDecision(state, prState);
+    const judged = judgeGardenDecision(state, prState, undefined, spec.measuredLater?.includes(pendingBefore.actionClass));
     state = heldPassForgotten(prState === "closed" ? rememberDeclined(judged.state, pendingBefore, clock.iso()) : judged.state);
     writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");
-    deps.log(`${spec.name}.gardener_judged`, { verdict: judged.verdict, classes: state.classes });
+    if (judged.verdict === "released") deps.log(`${spec.name}.pending_released`, { pr_url: pendingBefore.prUrl, action_class: pendingBefore.actionClass, reason: "merged; the filed work is measured later" });
+    else deps.log(`${spec.name}.gardener_judged`, { verdict: judged.verdict, classes: state.classes });
     if (state.lastCheap === cheap) return { ran: false };
   }
   // A metric class needs one inventory at merge to pin its baseline. Later observations follow
@@ -1606,7 +1756,9 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
     (!metricPending.mergeSeenAt || clock.now() - Date.parse(metricPending.mergeSeenAt) >= GARDEN_PENDING_RELEASE_MS);
   const decisionReleaseDue = state.pending && judgedByDecision(spec, state.pending.actionClass) && prState === "open" &&
     state.pendingRecordedAt !== undefined && clock.now() - Date.parse(state.pendingRecordedAt) >= GARDEN_DECISION_PENDING_RELEASE_MS;
-  if (state.lastCheap === cheap && !terminalMetric && !releaseDue && !decisionReleaseDue) return { ran: false };
+  // A wait ends on the clock too: a lost draw recorded these same inputs as seen.
+  const trial = state.pending || state.waiting ? undefined : gardenTrialDue(spec, state, clock.now());
+  if (state.lastCheap === cheap && !terminalMetric && !releaseDue && !decisionReleaseDue && trial === undefined) return { ran: false };
   // An inventory that threw over these same inputs throws again; it is retried on a growing wait, and at
   // once when an input changes.
   const failure = readGardenInventoryFailure(deps.stateDir, spec.name);
@@ -1658,7 +1810,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
     }
   }
   const trusted = state.pending !== undefined || state.waiting !== undefined || state.lastPass?.landed !== undefined || !spec.unfinished?.(inventory);
-  if (state.lastPass?.fingerprint === fingerprint && trusted) {
+  if (state.lastPass?.fingerprint === fingerprint && trusted && trial === undefined) {
     writeAtomic(statePath, JSON.stringify({ ...state, lastCheap: cheap }, null, 2) + "\n");
     return { ran: false };
   }
@@ -1673,11 +1825,12 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
         rng,
         candidates: () => (seen = spec.candidates(inventory, rng, state.declinedTargets ?? [], state.classes)),
         switchedOff: (c) => existsSync(join(deps.stateDir, `${spec.name.toUpperCase()}_OFF-${c}`)),
+        trial,
         preempt: spec.preempt,
-        offered: (actions) => gardenOffered(actions, state, deps.repoRoot).offered,
+        offered: (actions) => gardenOffered(actions, state, deps.repoRoot, clock.now()).offered,
         canAct: (actions) => {
           if (state.refusedActions === undefined) return true;
-          const { offered, dropped } = gardenOffered(actions, state, deps.repoRoot);
+          const { offered, dropped } = gardenOffered(actions, state, deps.repoRoot, clock.now());
           if (offered.length > 0) return true;
           skippedRefusals.push(...dropped);
           return false;
@@ -1685,7 +1838,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
       });
   // W1-T12834: a refused finding no candidate names any longer has left the inventory, and its id goes back.
   const findingIds = state.refusedFindingIds ?? {};
-  const gone = seen === undefined ? [] : Object.keys(findingIds).filter((key) => !seen!.some((a) => gardenFindingKey(a) === key));
+  const aside = spec.setAside?.(inventory) ?? [];
+  const gone = seen === undefined ? [] : Object.keys(findingIds).filter((key) => !aside.includes(key) && !seen!.some((a) => gardenFindingKey(a) === key));
   if (gone.length > 0) {
     yield* step(() => giveBackFindingIds(spec.name, gone.map((key) => findingIds[key]!.id), `${spec.name} gardener: the finding left the inventory`, async));
     deps.log(`${spec.name}.finding_ids_released`, { findings: gone, ids: gone.map((key) => findingIds[key]!.id) });
@@ -1695,7 +1849,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   }
   // W1-T14640: a refused action or suspect no candidate names any longer has left the inventory.
   if (seen !== undefined && (state.refusedActions !== undefined || state.refusedSuspects !== undefined)) {
-    const live = new Set(seen.map(gardenActionKey));
+    const live = new Set([...seen.map(gardenActionKey), ...aside]);
     const records = Object.fromEntries(Object.entries(state.refusedActions ?? {}).filter(([key]) => live.has(key)));
     const suspects = (state.refusedSuspects?.keys ?? []).filter((key) => live.has(key));
     const pruned: GardenState<C> = { ...state, refusedActions: Object.keys(records).length > 0 ? records : undefined,
@@ -1706,7 +1860,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
     }
   }
   // W1-T14640: one refused action no longer wedges the class: it is left out, and a refused batch is bisected.
-  const draft = gardenDraft(plan, state, deps.repoRoot);
+  const draft = gardenDraft(plan, state, deps.repoRoot, clock.now());
   const drafted = draft.plan;
   const dropped = [...skippedRefusals, ...draft.dropped];
   if (dropped.length > 0) deps.log(`${spec.name}.garden_refused_actions_dropped`, { actions: dropped });
@@ -1720,8 +1874,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   let refusalText: string | undefined;
   // W1-T14657: the actions a preflight-refused landing named, which the landing's other paths must not clear.
   let preflightRefused: string[] = [];
-  const attribute = (outcome: GardenLandingRefusedError["outcome"] | "lint", digest?: string, exact?: true): string[] => {
-    const attributed = attributeGardenRefusal(state, drafted.actions, landingPaths, deps.repoRoot, clock.iso(), { outcome, text: refusalText, digest, ...(exact ? { exact } : {}) });
+  const attribute = (outcome: GardenLandingRefusedError["outcome"] | "lint", digest?: string, exact?: ExactGardenRefusal): string[] => {
+    const attributed = attributeGardenRefusal(state, drafted.actions, landingPaths, deps.repoRoot, clock.iso(), { outcome, text: refusalText, digest, exact });
     if (attributed.recorded.length > 0 || attributed.suspects) deps.log(`${spec.name}.garden_refusal_attributed`, { refused: attributed.recorded, suspects: attributed.suspects ?? null });
     state = attributed.state;
     return attributed.recorded;
@@ -1770,7 +1924,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
             return { ran: true, plan: drafted, scorecard };
           }
           const why = spec.review?.[acting];
-          const landed: GardenLandResult = yield* step(() => ws.land(why ? { ...landing, body: judgedByOutcomeNote(spec.name, acting, why) + landing.body } : landing));
+          const landed: GardenLandResult = yield* step(() => ws.land(why ? { ...landing, body: judgedByOutcomeNote(spec.name, acting, why, spec.measuredLater?.includes(acting)) + landing.body } : landing));
           // W1-T12221: a wait is a filing in flight, not a failure: no streak, no refused draft, no id released.
           if (isGardenLandWaiting(landed)) waiting = landed.waiting;
           else prUrl = isGardenLandRefused(landed) ? landed.opened : landed;
@@ -1779,13 +1933,24 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
           // whatever the landing's other paths did: no bisection, and no filing-failure streak for a check working.
           const refusals = isGardenLandRefused(landed) ? landed.refused : isGardenLandWaiting(landed) ? landed.refused ?? [] : [];
           if (refusals.length > 0) {
-            refusalText = refusals.map((r) => r.path).join("\n");
-            deps.log(`${spec.name}.garden_landing_preflight_refused`, { paths: refusals.map((r) => r.path), task_ids: [...new Set(refusals.flatMap((r) => r.task_ids ?? []))], landed: prUrl ?? waiting?.paths ?? [] });
+            const paths = refusals.map((r) => r.path);
+            deps.log(`${spec.name}.garden_landing_preflight_refused`, { paths, task_ids: [...new Set(refusals.flatMap((r) => r.task_ids ?? []))], landed: prUrl ?? waiting?.paths ?? [], refusals });
+            // A new shard is named for its reserved id, while the action targets the finding's origin.
+            const permanentRefusals = refusals.filter((r) => r.timedOut !== true);
+            const refusedPaths = permanentRefusals.map((r) => r.path);
+            const refusedShards = refusedPaths.filter((p) => landingPaths.includes(p) && isTaskFile(p));
+            const shardsByFinding = new Map<string, string>();
+            for (const [id, finding] of gardenHeldIds.get(ws)?.findings ?? []) {
+              const path = gardenActionShard(id, refusedShards);
+              if (path !== undefined) shardsByFinding.set(finding, path);
+            }
             const before = state;
-            preflightRefused = attribute("not_opened", undefined, true);
+            if (permanentRefusals.length > 0) {
+              preflightRefused = attribute("not_opened", undefined, { paths: refusedPaths, shardsByFinding });
+            }
             if (state !== before) writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");
-            if (prUrl === undefined && waiting === undefined && preflightRefused.length > 0) {
-              unfiled = `the plan-PR preflight refused ${refusals.map((r) => r.path).join(", ")}`;
+            if (prUrl === undefined && waiting === undefined && (preflightRefused.length > 0 || permanentRefusals.length === 0)) {
+              unfiled = `the plan-PR preflight refused ${paths.join(", ")}`;
               settled = true;
               deps.log(`${spec.name}.scorecard`, { ...scorecard, acting: drafted.acting, actions: drafted.actions.length, pr_url: null, awaiting: state.pending?.prUrl ?? null, landing_refused: true });
               return { ran: true, plan: drafted, scorecard };
@@ -1840,7 +2005,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
       return { ran: true, plan: drafted, scorecard };
     }
   }
-  deps.log(`${spec.name}.scorecard`, { ...scorecard, acting: drafted.acting, actions: drafted.actions.length, pr_url: prUrl ?? null, awaiting: state.pending?.prUrl ?? null, ...(waiting ? { waiting: waiting.paths } : {}) });
+  deps.log(`${spec.name}.scorecard`, { ...scorecard, acting: drafted.acting, actions: drafted.actions.length, pr_url: prUrl ?? null, awaiting: state.pending?.prUrl ?? null, ...(waiting ? { waiting: waiting.paths } : {}),
+    ...(trial !== undefined && acting === trial ? { trial } : {}), ...(seen !== undefined && acting === undefined ? { quiet: gardenQuietReason(seen.length, dropped) } : {}) });
   if (prUrl || waiting) state = clearLandedActions(state, drafted.actions.filter((a) => !preflightRefused.includes(gardenActionKey(a))));
   // Only a class whose changes landed as a PR is judged, and only on its own metric from this moment.
   const baseline = (c: C): Outcome => (judgedByDecision(spec, c) ? { trials: 0, successes: 0 } : metricOf(spec, inventory, c));
@@ -1852,7 +2018,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   const pendingRecordedAt = prUrl && acting !== undefined ? (judgedByDecision(spec, acting) ? clock.iso() : undefined) : state.pendingRecordedAt;
   // W1-T14640: a pass that left a refused action out has not done its work: a change to that shard is read again.
   const lastPass = prUrl ? { fingerprint, landed: prUrl } : dropped.length > 0 || preflightRefused.length > 0 ? undefined : { fingerprint };
-  writeAtomic(statePath, JSON.stringify({ ...state, pending, pendingRecordedAt, waiting: waitingNow, lastCheap: cheap, lastPass, filingFailures: undefined }, null, 2) + "\n");
+  const idleSince = seen === undefined ? state.idleSince : idleAfter(state, seen, prUrl || waiting ? acting : undefined, trial, clock.iso());
+  writeAtomic(statePath, JSON.stringify({ ...state, idleSince, pending, pendingRecordedAt, waiting: waitingNow, lastCheap: cheap, lastPass, filingFailures: undefined }, null, 2) + "\n");
   return { ran: true, plan: drafted, prUrl, scorecard };
 }
 

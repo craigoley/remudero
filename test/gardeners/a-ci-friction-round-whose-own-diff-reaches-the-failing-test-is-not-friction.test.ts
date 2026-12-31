@@ -10,7 +10,7 @@ import { test } from "node:test";
 
 import { fixedClock } from "#src/lib/clock.js";
 import {
-  CI_FRICTION_LEDGER_STEPS, CI_FRICTION_OWN_RED_READS_PER_PASS, ciFrictionGardenSpec, ciFrictionLadder, ciFrictionRoundsFromLedger, ciFrictionShardYaml, ciFrictionWorkflowScriptOwner,
+  CI_FRICTION_LEDGER_STEPS, ciFrictionGardenSpec, ciFrictionLadder, ciFrictionRoundsFromLedger, ciFrictionShardYaml, ciFrictionWorkflowScriptOwner,
   gitCiFrictionOwnerSearch, withoutOwnRedRounds, type CiFrictionGardenSources,
 } from "#src/lib/ci-friction-gardener.js";
 import { locateCiFrictionOwner, type OwnerSearch } from "#src/lib/ci-friction-remedy.js";
@@ -186,14 +186,8 @@ test("W1-T13525 criterion 4: a red the diff cannot reach still files, and the wo
   assert.deepEqual(plain?.kind === "draft" ? plain.owner.files : undefined, [WORKFLOW]);
 });
 
-test("W1-T13525 criterion 1: a pass reads a bounded number of pull request diffs, and a birth round or an absent seam changes nothing else", () => {
-  const many = ciFrictionRoundsFromLedger(redRoundsOf(Array.from({ length: CI_FRICTION_OWN_RED_READS_PER_PASS + 2 }, (_, i) => [`h${i}`, i + 1] as [string, number])));
-  let reads = 0;
-  const bounded = withoutOwnRedRounds(many, { readSource: () => TEST_TEXT, readPrChangedPaths: () => { reads++; return [FILE]; } });
-  assert.equal(reads, CI_FRICTION_OWN_RED_READS_PER_PASS);
-  assert.equal(bounded.kept.length, 2, "the rounds past the bound are kept, unread");
-  assert.deepEqual(bounded.unread.map(u => u.reason), ["past the per-pass diff read bound", "past the per-pass diff read bound"]);
-  assert.equal(bounded.dropped.length, 0);
+test("W1-T13525 criterion 1: a birth round or an absent diff reader changes nothing else", () => {
+  const many = ciFrictionRoundsFromLedger(redRoundsOf([["h1", 1], ["h2", 2], ["h3", 3]]));
   assert.equal(withoutOwnRedRounds(many, {}).kept.length, many.length, "no diff seam keeps every round");
   const birth = withoutOwnRedRounds(many.slice(0, 3), { addedByPr: () => 2 });
   assert.deepEqual(birth.kept.map(r => r.pr), [1, 3], "the birth round is dropped as before");

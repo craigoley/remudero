@@ -5,6 +5,7 @@
  * Only a pass spares the branch update and the CI round behind it.
  * W1-T19116: the merged tree compiles against an install of its own package files, and the suites of each limits file main changed run on it.
  * A head that passed its review is checked while its own CI still runs, when no other check is in line ({@link checkMergedHeadEarly}).
+ * W1-T19764: a whole-code rule either side added since the merge base runs on it too. When that is all there is to judge, nothing else does.
  * W1-T18270: when main changed the write-only ledger step baseline as well, its gate runs on the merged tree too.
  */
 import { existsSync, rmSync, unlinkSync } from "node:fs";
@@ -20,6 +21,7 @@ import { ensureDepsAsync, proofChildEnv, proofSandboxArgv, proofSandboxStatus, r
 import { execFileRouted } from "./spawn-helper.js";
 import { StaticPlace } from "./test-slot.js";
 import { makeTempDir } from "./tmp.js";
+import { ruleVerdict, unseenRules, type UnseenRules } from "./unseen-rules.js";
 import { linkWorktreeNodeModules } from "./worker.js";
 
 /** `running`: this check, or another pull request's, has not ended, or main outran its pass once, so it is asked again. `cannot-run`: no answer. */
@@ -31,6 +33,11 @@ export interface MergedHeadJudgement {
   ledgerGate?: "pass" | "refused";
   /** The suites run on the merged tree because main changed the limits files they enforce. */
   limitsSuites?: string[];
+  /** W1-T19764: the new whole-code rules that ran on the merged tree, and the ones that gave no answer in two tries. */
+  rules?: string[];
+  rulesUnanswered?: string[];
+  /** The rules are all this check had to judge, so an answer it could not give holds nothing back. */
+  rulesOnly?: true;
   reason?: string;
   elapsedMs?: number;
   /** W1-T18348: the pull request merged or closed before its check answered, so there is no branch left to update. */
@@ -74,6 +81,8 @@ const LOCK_POLL_MS = 2_000;
 const sleepMs = (ms: number): Promise<unknown> => new Promise((resolve) => { setTimeout(resolve, ms).unref(); });
 /** BACKSTOP: the gate took 37 s on a busy host (#23093); one that never ends must not hold the check's lock. */
 const LEDGER_GATE_TIMEOUT_MS = 10 * 60_000;
+/** BACKSTOP: a rule suite takes 1 to 15 s; past this its answer is not worth the merge it holds. */
+const RULES_TIMEOUT_MS = 2 * 60_000;
 class NoAnswer extends RmdError {
   constructor(message: string) {
     super("github", 1, message);
@@ -133,13 +142,28 @@ async function movedSince(clone: string, target: MergedHeadTarget, mainSha: stri
     await read(git, ["fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "origin", `refs/heads/${target.baseRef}`]);
     await read(git, ["merge-base", "--is-ancestor", mainSha, now.mainSha]);
     const base = (await read(git, ["merge-base", mainSha, target.headSha])).trim();
-    const cause = distanceRefreshCause(0, await changedFiles(git, base, target.headSha),
-      { files: await changedFiles(git, mainSha, now.mainSha), truncated: false }, Infinity);
-    return cause.reason === undefined ? undefined : outrun(`${moved}, changing ${cause.files.join(",")}`);
+    const prFiles = await changedFiles(git, base, target.headSha), mainFiles = await changedFiles(git, mainSha, now.mainSha);
+    const cause = distanceRefreshCause(0, prFiles, { files: mainFiles, truncated: false }, Infinity);
+    if (cause.reason !== undefined) return outrun(`${moved}, changing ${cause.files.join(",")}`);
+    // Only main's own new rules: a pull request that adds one would otherwise be outrun by every merge that touches source.
+    const { main: rules } = await unseenRules(git, { base: mainSha, mainSha: now.mainSha, headSha: mainSha }, { prFiles, mainFiles: [] });
+    return rules.length === 0 ? undefined : outrun(`${moved}, adding the rule ${rules.join(",")}`);
   } catch (error) {
     // Reason: main's new commits were not read, so they may touch this pull request's files and the pass does not count.
     return outrun(`${moved}, and its new commits were not read: ${String((error as Error)?.message ?? error)}`);
   }
+}
+
+/** W1-T19764: the new whole-code rules a merge of this head has not been checked under. Fetches both tips first. */
+export async function rulesUnseenByCi(clone: string, target: MergedHeadTarget): Promise<string[]> {
+  const git = planSafetyGitAsync(clone);
+  const now = await tips(git, target);
+  if ("error" in now) throw new NoAnswer(now.error);
+  await read(git, ["fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "origin", `refs/heads/${target.baseRef}`, `refs/pull/${target.prNumber}/head`]);
+  const base = (await read(git, ["merge-base", now.mainSha, target.headSha])).trim();
+  const rules = await unseenRules(git, { base, mainSha: now.mainSha, headSha: target.headSha },
+    { prFiles: await changedFiles(git, base, target.headSha), mainFiles: await changedFiles(git, base, now.mainSha) });
+  return [...rules.main, ...rules.head];
 }
 
 const INSTALL_INPUTS = ["package.json", "package-lock.json"];
@@ -165,13 +189,14 @@ async function installMergedPackages(clone: string, wt: string, headSha: string,
 }
 
 /** Runs one of the merged tree's own checks in the proof sandbox. What it printed when it refuses, undefined when it passes. */
-async function runOnMergedTree(wt: string, name: string, args: readonly string[], ports: MergedHeadPorts, ran: (stdout: string) => boolean = () => true): Promise<string | undefined> {
+async function runOnMergedTree(wt: string, name: string, args: readonly string[], ports: MergedHeadPorts, ran: (stdout: string) => boolean = () => true,
+  timeout = LEDGER_GATE_TIMEOUT_MS): Promise<string | undefined> {
   const sandbox = (ports.sandbox ?? proofSandboxStatus)();
   if (sandbox.mode !== "bwrap") throw new NoAnswer(`no sandbox to run ${name} in: ${sandbox.reason}`);
   const home = makeTempDir("proof-home");
   try {
     const out = await execFileRouted(sandbox.binary, [...proofSandboxArgv({ cwd: wt, home }), process.execPath, ...args],
-      { cwd: wt, encoding: "utf8", maxBuffer: OUTPUT_CAP_BYTES, timeout: LEDGER_GATE_TIMEOUT_MS, env: { ...proofChildEnv(home), TMPDIR: "/tmp", NODE_V8_COVERAGE: "" } });
+      { cwd: wt, encoding: "utf8", maxBuffer: OUTPUT_CAP_BYTES, timeout, env: { ...proofChildEnv(home), TMPDIR: "/tmp", NODE_V8_COVERAGE: "" } });
     if (!ran(out.stdout)) throw new NoAnswer(`${name} ran no test`);
     return undefined;
   } catch (error) {
@@ -188,9 +213,49 @@ async function runOnMergedTree(wt: string, name: string, args: readonly string[]
 const runLedgerGate = (wt: string, mainSha: string, ports: MergedHeadPorts): Promise<string | undefined> =>
   runOnMergedTree(wt, WRITE_ONLY_LEDGER_GATE_SCRIPT, [WRITE_ONLY_LEDGER_GATE_SCRIPT, "--base", mainSha], ports);
 
+const SUITE_ARGS = ["--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", "--test", "--test-reporter=tap"];
+
+/** W1-T19764: the failed tests of one rule suite on the tree checked out in `wt`; undefined when two tries gave no answer. */
+async function runRule(wt: string, suite: string, ports: MergedHeadPorts): Promise<Map<string, string> | undefined> {
+  for (let tries = 0; tries < 2; tries++) {
+    try {
+      const said = await runOnMergedTree(wt, suite, [...SUITE_ARGS, suite], ports, (stdout) => ruleVerdict(stdout) !== undefined, RULES_TIMEOUT_MS);
+      const failed = said === undefined ? new Map<string, string>() : ruleVerdict(said);
+      if (failed !== undefined && (said === undefined || failed.size > 0)) return failed;
+    } catch (error) {
+      console.error(`(merged head check: rule ${suite}, try ${tries + 1}: ${String((error as Error)?.message ?? error).slice(0, REASON_CAP)})`);
+    }
+  }
+  return undefined;
+}
+
+/** Runs each new rule on the merged tree. A rule refuses the merge only for a test that passes on the tree of the side that added it. */
+async function judgeRules(wt: string, commit: string, sides: { rules: UnseenRules; mainSha: string; headSha: string }, ports: MergedHeadPorts):
+  Promise<Pick<MergedHeadJudgement, "rules" | "rulesUnanswered"> & { refusal?: string }> {
+  const ran: string[] = [], unanswered: string[] = [];
+  const fields = () => ({ ...(ran.length > 0 ? { rules: ran } : {}), ...(unanswered.length > 0 ? { rulesUnanswered: unanswered } : {}) });
+  const checkout = (sha: string) => read(planSafetyGitAsync(wt), ["checkout", "--quiet", "--detach", sha]);
+  for (const [suite, side] of [...sides.rules.main.map((s) => [s, sides.mainSha] as const), ...sides.rules.head.map((s) => [s, sides.headSha] as const)]) {
+    const merged = await runRule(wt, suite, ports);
+    if (merged === undefined) { unanswered.push(suite); continue; }
+    if (merged.size > 0) {
+      await checkout(side);
+      const alone = await runRule(wt, suite, ports);
+      await checkout(commit);
+      if (alone === undefined) { unanswered.push(suite); continue; }
+      const broken = [...merged].filter(([name]) => !alone.has(name));
+      ran.push(suite);
+      if (broken.length > 0) return { ...fields(), refusal: `the merge with main breaks the rule ${suite}: ${broken.map(([name, said]) => `${name}: ${said}`).join("; ")}` };
+      continue;
+    }
+    ran.push(suite);
+  }
+  return fields();
+}
+
 /** One limits file's suite as CI runs it. Its failed tests by name when it refuses. */
 async function runLimitsSuite(wt: string, suite: string, ports: MergedHeadPorts): Promise<string | undefined> {
-  const said = await runOnMergedTree(wt, suite, ["--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", "--test", "--test-reporter=tap", suite], ports,
+  const said = await runOnMergedTree(wt, suite, [...SUITE_ARGS, suite], ports,
     (stdout) => /^# pass [1-9]/m.test(stdout));
   return said === undefined ? undefined : said.split("\n").filter((line) => /^\s*not ok /.test(line)).join("; ") || said;
 }
@@ -214,8 +279,9 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
   const { headSha } = target;
   let mainSha: string | undefined;
   let wt: string | undefined;
+  let rulesOnly = false;
   const answer = (verdict: MergedHeadJudgement["verdict"], extra: Partial<MergedHeadJudgement> = {}): MergedHeadJudgement =>
-    ({ verdict, headSha, ...(mainSha === undefined ? {} : { mainSha }), ...extra, elapsedMs: systemClock.now() - started });
+    ({ verdict, headSha, ...(mainSha === undefined ? {} : { mainSha }), ...(rulesOnly ? { rulesOnly } : {}), ...extra, elapsedMs: systemClock.now() - started });
   try {
     const now = await tips(git, target);
     if ("error" in now) throw new NoAnswer(now.error);
@@ -224,7 +290,11 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
     await read(git, ["fetch", "--no-tags", "--quiet", "--no-write-fetch-head", "origin", `refs/heads/${target.baseRef}`, `refs/pull/${target.prNumber}/head`]);
     const base = (await read(git, ["merge-base", mainSha, headSha])).trim();
     const [prFiles, mainFiles] = [await changedFiles(git, base, headSha), await changedFiles(git, base, mainSha)];
-    if (!onlyOwnFilesRefresh(prFiles, { files: mainFiles, truncated: false })) {
+    const main = { files: mainFiles, truncated: false };
+    const rules = await unseenRules(git, { base, mainSha, headSha }, { prFiles, mainFiles });
+    const newRules = rules.main.length + rules.head.length > 0;
+    rulesOnly = newRules && distanceRefreshCause(0, prFiles, main, Infinity).reason === undefined;
+    if (!rulesOnly && !onlyOwnFilesRefresh(prFiles, main)) {
       return answer("cannot-run", { unneeded: true, reason: `main ${mainSha} changed more than the PR's own files, the CI workflows, the packages and the limits files it can judge` });
     }
     const merged = await git(["merge-tree", "--write-tree", "--no-messages", mainSha, headSha]);
@@ -234,20 +304,27 @@ export async function checkMergedHead(clone: string, target: MergedHeadTarget, p
     wt = makeTempDir(WORKTREE_KIND);
     await read(git, ["worktree", "add", "--quiet", "--force", "--detach", wt, headSha]);
     await installMergedPackages(clone, wt, headSha, tree, ports);
-    if (typecheckMergedTree === undefined) throw new NoAnswer("no type check: none is registered in this process");
-    const types = await typecheckMergedTree(wt, { mainRef: mainSha, ...(ports.place ? { place: ports.place } : {}) });
-    if (types.outcome === "merged_fails") return answer("refused", { reason: `the merge with main does not type-check: ${types.text}`.slice(0, REASON_CAP) });
-    if (types.outcome !== "passes") throw new NoAnswer(`no type check: ${types.outcome === "skipped" ? types.reason : types.outcome}`);
+    if (!rulesOnly) {
+      if (typecheckMergedTree === undefined) throw new NoAnswer("no type check: none is registered in this process");
+      const types = await typecheckMergedTree(wt, { mainRef: mainSha, ...(ports.place ? { place: ports.place } : {}) });
+      if (types.outcome === "merged_fails") return answer("refused", { reason: `the merge with main does not type-check: ${types.text}`.slice(0, REASON_CAP) });
+      if (types.outcome !== "passes") throw new NoAnswer(`no type check: ${types.outcome === "skipped" ? types.reason : types.outcome}`);
+    }
     const limitsSuites = limitsSuitesFor(mainFiles);
     const gated = mainFiles.includes(WRITE_ONLY_LEDGER_BASELINE);
-    if (!gated && limitsSuites.length === 0) return answer("pass");
+    if (!gated && limitsSuites.length === 0 && !newRules) return answer("pass");
     // An unreferenced commit of the merged tree, so the worktree's git answers for the tree under test.
     const commit = (await read(git, ["-c", "user.name=rmd", "-c", "user.email=rmd@localhost", "commit-tree", tree, "-p", mainSha, "-p", headSha, "-m", "merged head check"])).trim();
     await read(planSafetyGitAsync(wt), ["checkout", "--quiet", "--detach", commit]);
-    const ranSuites = limitsSuites.length > 0 ? { limitsSuites } : {};
+    let ranSuites: Partial<MergedHeadJudgement> = limitsSuites.length > 0 ? { limitsSuites } : {};
     for (const suite of limitsSuites) {
       const said = await runLimitsSuite(wt, suite, ports);
       if (said !== undefined) return answer("refused", { ...ranSuites, reason: `the merge with main fails ${suite}: ${said}`.slice(0, REASON_CAP) });
+    }
+    if (newRules) {
+      const { refusal, ...ruled } = await judgeRules(wt, commit, { rules, mainSha, headSha }, ports);
+      ranSuites = { ...ranSuites, ...ruled };
+      if (refusal !== undefined) return answer("refused", { ...ranSuites, reason: refusal.slice(0, REASON_CAP) });
     }
     if (!gated) return answer("pass", ranSuites);
     const refused = await runLedgerGate(wt, mainSha, ports);
@@ -292,7 +369,9 @@ function takeLock(lockPath: string, headSha: string): DrainLockHandle | MergedHe
 
 async function checkUnderLock(lock: DrainLockHandle, clone: string, target: MergedHeadTarget, ports: MergedHeadPorts): Promise<MergedHeadJudgement> {
   try {
-    const judged = await checkMergedHead(clone, target, ports);
+    let judged = await checkMergedHead(clone, target, ports);
+    // W1-T19764: the caller merges without this answer, so it gets a second chance first.
+    if (judged.verdict === "cannot-run" && judged.rulesOnly) judged = await checkMergedHead(clone, target, ports);
     return judged.verdict !== "pass" && await hasEnded(ports) ? { ...judged, ...endedJudgement(target.headSha) } : judged;
   } finally {
     lock.release();
@@ -410,6 +489,7 @@ export function outranJudgement(judged: MergedHeadJudgement, moved: MergedHeadMo
 /** What one judgement adds to the arm's own ledger row. */
 export function mergedHeadLedgerFields(j: MergedHeadJudgement): Record<string, unknown> {
   return { verdict: j.verdict, head_sha: j.headSha, ...(j.mainSha ? { main_sha: j.mainSha } : {}),
-    ...(j.ledgerGate ? { ledger_gate: j.ledgerGate } : {}), ...(j.limitsSuites ? { limits_suites: j.limitsSuites } : {}), ...(j.reason ? { reason: j.reason } : {}),
+    ...(j.ledgerGate ? { ledger_gate: j.ledgerGate } : {}), ...(j.limitsSuites ? { limits_suites: j.limitsSuites } : {}),
+    ...(j.rules ? { rules: j.rules } : {}), ...(j.rulesUnanswered ? { rules_unanswered: j.rulesUnanswered } : {}), ...(j.reason ? { reason: j.reason } : {}),
     ...(j.elapsedMs !== undefined ? { elapsed_ms: j.elapsedMs } : {}), ...(j.early ? { early: true } : {}) };
 }

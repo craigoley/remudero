@@ -185,3 +185,46 @@ test("W1-T12295 criterion 6: linux, a boot id, a pid namespace, another uid and 
     assert.equal(rows(lines, "test_slot.reclaimed_quiescent").length, 0, name);
   }
 });
+
+/** Run `body` as if this process belonged to another account: the records below stay owned by the real one. The slot
+ *  guard keeps the real account, because this process really creates that file and the guard checks who owns it. */
+function asAnotherAccount<T>(t: TestContext, body: () => T): T {
+  const other = t.mock.method(process as { getuid(): number }, "getuid", () =>
+    new Error().stack?.includes("test-slot-mutation") ? UID : UID + 1);
+  try { return body(); } finally { other.mock.restore(); }
+}
+
+test("W1-T19781 criterion 1: a waiter of another account frees a dead owner's slot once its beat is past the lease", t => {
+  const dir = slotDir(t, "account"), path = join(dir, "slot-1.json");
+  const started = Date.now() - 60_000;
+  writeRecord(path, macRecord(started));
+  const lines: string[] = [];
+  const lease = asAnotherAccount(t, () => acquireTestSlot("mac waiter", macWaiter(dir, lines, started + BEAT_AFTER_START_MS + TEST_SLOT_LEASE_MS + 60_000)));
+  t.after(() => lease.release());
+  assert.equal(lease.outcome, "acquired", `${lease.note}\n${lines.join("\n")}`);
+  assert.equal(rows(lines, "test_slot.reclaimed_quiescent")[0]?.coverage, "darwin-owner-pid");
+});
+
+test("W1-T19781 criterion 2: invariant:living-work-keeps-its-slot-across-accounts", t => {
+  const owner = liveChild(t), started = Date.now() - 60_000;
+  const late = started + BEAT_AFTER_START_MS + SEEN_AFTER_BEAT_MS;
+  // pid 1 belongs to root, so a signal probe from an ordinary account answers EPERM: that process is alive.
+  const root = testSlotProcessFacts(1)?.start;
+  assert.ok(root, "positive control: another account's process start is readable");
+  const cases: { name: string; record?: Partial<TestSlotHolder>; now?: number }[] = [
+    { name: "a living owner", record: { pid: owner.pid, processStart: owner.start, startedAt: new Date().toISOString() } },
+    { name: "a living owner that this account may not signal", record: { pid: 1, processStart: root } },
+    { name: "a dead owner inside its lease", now: started + BEAT_AFTER_START_MS + TEST_SLOT_LEASE_MS },
+    { name: "a file that does not belong to the account it names", record: { ownerUid: UID + 1 } },
+  ];
+  for (const { name, record, now } of cases) {
+    const dir = slotDir(t, "account-kept"), path = join(dir, "slot-1.json");
+    const held = macRecord(started, record);
+    writeRecord(path, held);
+    const lines: string[] = [];
+    const lease = asAnotherAccount(t, () => acquireTestSlot("mac waiter", macWaiter(dir, lines, now ?? late)));
+    lease.release();
+    assert.notEqual(lease.outcome, "acquired", `${name}: ${lease.note}`);
+    assert.equal(readFileSync(path, "utf8"), JSON.stringify(held), `${name}: the record is not changed`);
+  }
+});

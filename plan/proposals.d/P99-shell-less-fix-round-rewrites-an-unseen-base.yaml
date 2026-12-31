@@ -13,6 +13,14 @@
 # Its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R156: W1-T18640's fix round on #24936 asks that the assertion-removed refusal quote the removed assertions, because a worker
 # without a shell cannot restore them from counts alone, and that the test be restored from the pushed head first.
+# R161: W1-T8266's fix round (#25389) rebuilt a helper line without git access and asks that
+# test/the-sre-lane-evaluates-fleet-flow-detectors.test.ts be compared with origin/main.
+# R162: W1-T18881's fix round (#25431) rebuilt the ops worktree wiring without seeing main's version, and asks that the branch
+# name, worktree location and proof root be compared with it.
+# R165: W1-T13760's fix round (#25654) rebuilt a reverted line without seeing the original, and asks that
+# test/workspace-retirement-safety.test.ts be compared with the merge base before the revert is relied on.
+# R166: W1-T12042's fix round (#25709) edited doctrine bodies with no shell and asks that the byte-identical test be run after merge. R166 ran
+# test/the-doctrine-index-points-at-every-body.test.ts on the merged base and it passes, so no body changed unseen this time.
 id: P99
 title: 'A shell-less fix round rewrites a test whose base text it cannot read, so an assertion it drops is invisible to it'
 status: open

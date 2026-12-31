@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { PROOF_REUSE_SHADOW_STEP, runReview, type ReviewCommandHost } from "#src/cli/commands/review.js";
 import { ledgerColdIndexPath } from "#src/lib/ledger-cold-index.js";
 import { appendLedger } from "#src/lib/ledger.js";
+import { installLedgerRotationReadSink, type LedgerRotationReads } from "#src/lib/ledger-union.js";
 import { isReusableOutcome, proofReuseAuditShare } from "#src/lib/proof-reuse-audit.js";
 import { setProofSandboxForTests } from "#src/lib/review.js";
 // @ts-expect-error the hosted gate is a plain .mjs module.
@@ -173,4 +174,63 @@ test("the audit share changes no verdict byte and no proof execution", async t =
   assert.equal(verdictBytes(first.result), verdictBytes(second.result));
   assert.equal(first.result.proofUniqueRuns, 2);
   assert.equal(second.result.proofUniqueRuns, 2);
+});
+
+const historyRow = (ts: string, proofs: Array<{ agree?: boolean }>) => ({ ts, step: PROOF_REUSE_SHADOW_STEP, eligible: true, proofs });
+const historyArchives: LedgerRotationFixture[] = [
+  { at: "2026-01-03T00:00:00.000Z", gz: true, rows: [historyRow("2026-01-02T00:00:00.000Z", [agreement, {}])] },
+  { at: "2026-01-04T00:00:00.000Z", gz: true, rows: [historyRow("2026-01-01T00:00:00.000Z", [disagreement])] },
+];
+
+function moveArchive(from: string, to: string): void {
+  for (const name of readdirSync(from).filter(name => name.endsWith(".gz"))) renameSync(join(from, name), join(to, name));
+}
+
+function damageFiles(dir: string): void {
+  mkdirSync(dir, { recursive: true });
+  for (const entry of readdirSync(dir, { recursive: true, withFileTypes: true })) {
+    if (entry.isFile()) writeFileSync(join(entry.parentPath, entry.name), "not kept rows");
+  }
+}
+
+/** The archives each reader unpacked while `act` ran, by the name its reads are booked under. */
+async function unpackedBy(t: TestContext, act: () => Promise<unknown>): Promise<Record<string, number>> {
+  const reads: LedgerRotationReads[] = [];
+  let now = 0;
+  const restore = installLedgerRotationReadSink(read => reads.push(read), () => (now += 3_600_000));
+  t.after(restore);
+  await act();
+  restore();
+  const sites: Record<string, number> = {};
+  for (const { site, inflates } of reads.flatMap(read => read.sites)) sites[site] = (sites[site] ?? 0) + inflates;
+  return sites;
+}
+const OWN_SITE = "review.ts#proofReuseAgreementHistory";
+/** Counts the shared reader too, so a review that goes back to it does not read as one that unpacked nothing. */
+const forHistory = (sites: Record<string, number>) => (sites[OWN_SITE] ?? 0) + (sites["replay-harness.ts#readGoldenReplayLedger"] ?? 0);
+
+test("a review unpacks only the archives no earlier review read for the proof agreement history", async t => {
+  const { review, ledger } = reviewFixture(t, historyArchives);
+  assert.equal(forHistory(await unpackedBy(t, () => review())), 2);
+  assert.equal(forHistory(await unpackedBy(t, () => review())), 0);
+  writeLedger([], { dir: join(ledger.dir, "later"), rotations: [
+    { at: "2026-01-05T00:00:00.000Z", gz: true, rows: [historyRow("2026-01-05T00:00:00.000Z", [disagreement])] }] });
+  moveArchive(join(ledger.dir, "later"), ledger.dir);
+  assert.equal(forHistory(await unpackedBy(t, () => review())), 1);
+});
+
+test("the proof agreement read is booked under its own name", async t => {
+  const { review } = reviewFixture(t, historyArchives);
+  assert.equal((await unpackedBy(t, () => review()))[OWN_SITE], 2);
+});
+
+test("the recorded audit share is the same from kept rows as from the archives", async t => {
+  const { review, ledger } = reviewFixture(t, historyArchives);
+  const shares: unknown[] = [];
+  const kept = join(ledger.dir, "cache");
+  for (const before of [() => {}, () => {}, () => rmSync(kept, { recursive: true, force: true }), () => damageFiles(kept)]) {
+    before();
+    shares.push((await review()).row.recorded_audit_share);
+  }
+  assert.deepEqual(shares, [1 / 2, 1 / 4, 1 / 6, 1 / 8]);
 });

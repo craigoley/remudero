@@ -47,7 +47,7 @@ test("the census refuses a source file that opens a draft pull request", () => {
 
 test("no tracked source opens a draft pull request", () => {
   const files = execFileSync("git", ["ls-files", "--", "src/", "scripts/", "deploy/", ".github/"], {
-    cwd: REPO_ROOT, encoding: "utf8",
+    cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28,
   }).split("\n").filter(Boolean);
   assert.deepEqual(trackedFiles(REPO_ROOT), files, "the CLI helper scans the same repository population");
   assert.ok(files.length > 100, `the census must see the real tree (saw ${files.length} files)`);

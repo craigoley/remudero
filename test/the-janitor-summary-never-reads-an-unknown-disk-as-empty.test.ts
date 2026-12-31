@@ -119,7 +119,7 @@ test("deploy janitor aggregates a large dry-run reclaim cohort without rescannin
     assert.equal(r.status, 0, r.stderr);
     assert.equal(r.stderr, "");
     const totals = Array.from({ length: n / 2 }, (_, key) => {
-      const entries = key === 0 ? 3 : 2;
+      const entries = 2;
       return `rmd-host-cleanup: reclaim-total sweep /cohort/${key}: would reclaim ${entries} MB (${entries * 1048576} bytes) in ${entries} entries`;
     });
     const end = r.stdout.indexOf("\nCOMMANDS ");

@@ -55,7 +55,7 @@ function answers(t: TestContext, reactions: ReturnType<typeof reaction>[], readP
     pass: () => readEscalationAnswers(root, "RUN", {
       ...gateway, ownerLogin: ownerLogin ?? undefined, refusalIssues: undefined, listCommentsSince: undefined,
       listOpen: () => [question], listComments: () => [], acknowledgeIssueReaction: () => {},
-    }, { ledgerPath: join(root, "ledger.ndjson"), writeLedger: (_path, row) => { rows.push(row); } }, clock),
+    }, { ledgerPath: join(root, "ledger.ndjson"), writeLedger: (_path, row) => { if (row.reason !== "reaction-not-admin") rows.push(row); } }, clock),
   };
 }
 
@@ -97,7 +97,7 @@ test("W1-T15283 criterion 1: admin reactions land with repository-admin authorit
   const f = answers(t, [reaction(1, "cao825"), reaction(2, "CAO825", "-1"), reaction(3, "reader"),
     reaction(4, "irrelevant", "heart"), reaction(5, "fleet-admin", "eyes")],
     login => JSON.stringify({ permission: login === "cao825" || login === "fleet-admin" ? "admin" : "read" }));
-  assert.deepEqual(await f.pass(), { accepted: 2, ignored: 0, unreadable: 0 });
+  assert.deepEqual(await f.pass(), { accepted: 2, ignored: 1, unreadable: 0 });
   assert.deepEqual(f.permissions, ["cao825", "reader"]);
   assert.deepEqual(f.rows.map(r => [r.origin, r.authority, r.answer]), [
     ["issue#42:reaction:1", "repository-admin", "retry"], ["issue#42:reaction:2", "repository-admin", 'no — declining "retry"'],
@@ -155,13 +155,13 @@ test("W1-T15283 criterion 1: routed reaction authority follows the issue reposit
   Object.assign(gateway, { refusalIssues: undefined, listCommentsSince: undefined, acknowledgeIssueReaction: () => {} });
   const pass = () => readEscalationAnswers(root, "RUN", gateway, {
     ledgerPath: join(root, "ledger.ndjson"),
-    writeLedger: (_path, row) => { landed.push([row.origin, row.authority]); },
+    writeLedger: (_path, row) => { if (row.reason !== "reaction-not-admin") landed.push([row.origin, row.authority]); },
   }, clock);
 
   sweep = 1;
-  assert.deepEqual(await pass(), { accepted: 2, ignored: 0, unreadable: 0 });
+  assert.deepEqual(await pass(), { accepted: 2, ignored: 1, unreadable: 0 });
   sweep = 2;
-  assert.deepEqual(await pass(), { accepted: 1, ignored: 0, unreadable: 0 });
+  assert.deepEqual(await pass(), { accepted: 1, ignored: 2, unreadable: 0 });
   sweep = 3;
   assert.deepEqual(await pass(), {
     accepted: 0, ignored: 0, unreadable: 1,
@@ -198,7 +198,7 @@ test("W1-T15283 criterion 1: legacy fleet thumbs-ups never gain admin authority 
   };
   const f = answers(t, reactions, admin);
   seedDecline(f.root);
-  assert.deepEqual(await f.pass(), { accepted: 2, ignored: 0, unreadable: 0 });
+  assert.deepEqual(await f.pass(), { accepted: 2, ignored: 1, unreadable: 0 });
   assert.deepEqual(f.rows.map(r => [r.origin, r.authority]), [
     ["issue#42:reaction:3", "repository-admin"],
     ["issue#42:reaction:4", "repository-admin"],

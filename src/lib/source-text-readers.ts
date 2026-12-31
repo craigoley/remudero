@@ -2,6 +2,7 @@ import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join, posix } from "node:path";
 import { createScanner, SyntaxKind } from "./typescript-scanner.js";
+import { maskLiterals, stripComments } from "./test-impact-map.js";
 
 /**
  * WHICH TRACKED FILES A TEST SUITE READS AS TEXT — the population a source-text census walks, derived
@@ -14,8 +15,8 @@ import { createScanner, SyntaxKind } from "./typescript-scanner.js";
  * `readFileSync`. The census recognizer admits a suite only by an enumeration token (`ls-files`,
  * `readdirSync`, `globSync`), so it was blind to both: neither was even named as unmodelled.
  *
- * A read names its own path, so membership is DERIVED from it: every `readFileSync`/`readFile`
- * argument and every `git ls-files`/`git grep` pathspec that names a tracked root. A suite whose
+ * A read names its own path, so membership is DERIVED from it: filesystem read, directory walk,
+ * and stat arguments, and every `git ls-files`/`git grep` pathspec that names a tracked root. A suite whose
  * read the derivation cannot resolve DECLARES it with {@link CENSUS_READS_MARKER} followed by the
  * paths or globs it reads, and test/every-source-reading-suite-declares-what-it-reads.test.ts fails
  * on a source-reading suite that is neither derivable nor declared.
@@ -51,6 +52,7 @@ export function isUnplacedSourceReader(reader: SourceTextReader): boolean {
 }
 
 const STRING_LITERAL = /(['"`])((?:\\.|(?!\1)[^\\])*)\1/g;
+const FILESYSTEM_READER = "(readFile(Sync)?|readdir|statSync)";
 
 function callArgs(text: string, open: number): string {
   let depth = 0;
@@ -106,8 +108,7 @@ function walksFromArgs(args: string, roots: ReadonlySet<string>): string[] {
     const walk = toWalk(segments.join("/"), roots);
     if (walk) out.push(walk);
   }
-  // A standalone path literal (`"../src/run-task.ts"`, `${root}/src/lib/x.ts`). A bare root name is
-  // only ever a `join` segment, composed above; read alone here it would widen the walk to the root.
+  // Standalone paths with a slash include URL arguments and template paths rooted at the checkout.
   for (const lit of literals(args)) {
     const walk = lit.includes("/") ? toWalk(lit, roots) : undefined;
     if (walk) out.push(walk);
@@ -304,10 +305,22 @@ export function sourceTextReaderOf(
   closure: (seed: string) => readonly string[] = () => [],
 ): SourceTextReader {
   const walks = new Set<string>();
-  const readCall = /\breadFile(?:Sync)?\s*\(/g;
-  for (let m = readCall.exec(text); m; m = readCall.exec(text)) {
+  // Preserve the existing file-read walks. New walks require a call in code, outside fixture strings.
+  for (const m of text.matchAll(/\breadFile(?:Sync)?\s*\(/g)) {
     const args = withConstantsInlined(callArgs(text, m.index + m[0].length - 1), text);
     for (const walk of walksFromArgs(args, roots)) walks.add(walk);
+  }
+  const code = stripComments(text, { keepLines: true });
+  const readCall = new RegExp(`\\b${FILESYSTEM_READER}\\s*\\(`, "g");
+  for (const m of maskLiterals(code).matchAll(readCall)) {
+    const args = withConstantsInlined(callArgs(code, m.index + m[0].length - 1), code);
+    const barePath = /^\s*(['"`])([^/'"`\\]+)\1\s*(?:,|$)/.exec(args)?.[2];
+    const bareWalk = barePath === undefined ? undefined : toWalk(barePath, roots);
+    const derived = m[1] === "readdir" || m[1] === "statSync" ? walksFromArgs(args, roots) : [];
+    if (bareWalk) derived.push(bareWalk);
+    for (const walk of derived) {
+      walks.add(m[1] === "readdir" && !walk.endsWith("/") ? `${walk}/` : walk);
+    }
   }
   const gitWalks = [...walksFromGitArgv(text, roots), ...walksFromPathspecArrays(text, roots)];
   for (const walk of gitWalks) walks.add(walk);
@@ -339,7 +352,7 @@ export const SOURCE_TEXT_READER_PROBE_ARGV: readonly string[] = [
   "grep",
   "--untracked",
   "-lE",
-  `readFile(Sync)?[[:space:]]*\\(|ls-files|["'\`](grep|diff|status)["'\`]|${SOURCE_TEXT_SUBJECT_MARKER}|${CENSUS_READS_MARKER}|${CENSUS_CLOSURE_MARKER}`,
+  `${FILESYSTEM_READER}[[:space:]]*\\(|ls-files|["'\`](grep|diff|status)["'\`]|${SOURCE_TEXT_SUBJECT_MARKER}|${CENSUS_READS_MARKER}|${CENSUS_CLOSURE_MARKER}`,
   "--",
   "test/*.test.ts",
 ];

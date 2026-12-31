@@ -52,7 +52,7 @@ test("W1-T12834 criterion 1: three gardens refused by one lint check write one f
   try {
     h.rows.push(
       refusal("scout", T0 - 20 * HOUR), refusal("scout", T0 - 10 * HOUR), refusal("ci-friction", T0 - 6 * HOUR),
-      refusal("hot-file", T0 - 2 * HOUR, "design-invariant-proof", "lane"),
+      refusal("flow", T0 - 2 * HOUR, "design-invariant-proof", "lane"),
       refusal("scout", T0 - 30 * HOUR), // outside the trailing day: neither counted nor the first refusal
       refusal("flow", T0 - 3 * HOUR, "proof-test-only-discrimination"),
     );
@@ -62,13 +62,13 @@ test("W1-T12834 criterion 1: three gardens refused by one lint check write one f
     const blocked = h.events("filing_class_blocked");
     assert.equal(blocked.length, 1, "one class row for the one check that refused three gardens");
     assert.deepEqual([blocked[0]!.check, blocked[0]!.gardens, blocked[0]!.refusals, blocked[0]!.first_refusal_at, blocked[0]!.issue_url],
-      ["design-invariant-proof", ["ci-friction", "hot-file", "scout"], 4, iso(T0 - 20 * HOUR), "https://github.com/o/r/issues/1"]);
+      ["design-invariant-proof", ["ci-friction", "flow", "scout"], 4, iso(T0 - 20 * HOUR), "https://github.com/o/r/issues/1"]);
     assert.equal(h.escalations.length, 1, "one escalation, keyed by the check");
     const e = h.escalations[0]!;
     assert.equal(e.taskId, "filing-class-blocked:design-invariant-proof");
     assert.match(e.summary, /`design-invariant-proof` check refuses the filings of 3 gardens/);
     assert.ok(e.detail.includes("4 `plan_pr.preflight_refused` rows"), "it names the refusal count");
-    assert.ok(e.detail.includes("`ci-friction`, `hot-file`, `scout`"), "it names the gardens");
+    assert.ok(e.detail.includes("`ci-friction`, `flow`, `scout`"), "it names the gardens");
     assert.ok(e.detail.includes(iso(T0 - 20 * HOUR)), "it names the first refusal time");
     assert.equal(e.recommendation, "fix-check");
 
@@ -76,7 +76,7 @@ test("W1-T12834 criterion 1: three gardens refused by one lint check write one f
     h.rows.push(refusal("scout", T0 + HOUR, "pr-title"), refusal("flow", T0 + HOUR, "pr-title"), refusal("gate", T0 + HOUR, "pr-title", "lane"));
     h.pass(T0 + 2 * HOUR);
     assert.deepEqual(h.events("filing_class_blocked").map((r) => [r.check, r.gardens]),
-      [["design-invariant-proof", ["ci-friction", "hot-file", "scout"]], ["pr-title", ["flow", "gate", "scout"]]]);
+      [["design-invariant-proof", ["ci-friction", "flow", "scout"]], ["pr-title", ["flow", "gate", "scout"]]]);
     assert.equal(h.escalations.length, 2);
     assert.equal(h.escalations[1]!.taskId, "filing-class-blocked:pr-title");
   } finally { h.dispose(); }
@@ -85,7 +85,7 @@ test("W1-T12834 criterion 1: three gardens refused by one lint check write one f
 test("W1-T12834 criterion 2: a check still refusing raises nothing more, and clears with a cleared row after a quiet day", () => {
   const h = overseer();
   try {
-    h.rows.push(refusal("scout", T0 - 3 * HOUR), refusal("ci-friction", T0 - 2 * HOUR), refusal("hot-file", T0 - HOUR));
+    h.rows.push(refusal("scout", T0 - 3 * HOUR), refusal("ci-friction", T0 - 2 * HOUR), refusal("flow", T0 - HOUR));
     h.pass(T0);
     assert.equal(h.escalations.length, 1);
 
@@ -100,7 +100,7 @@ test("W1-T12834 criterion 2: a check still refusing raises nothing more, and cle
     h.pass(last + DAY);
     const cleared = h.events("filing_class_cleared");
     assert.deepEqual(cleared.map((r) => [r.check, r.since, r.gardens, r.issue_url]),
-      [["design-invariant-proof", iso(T0 - 3 * HOUR), ["ci-friction", "hot-file", "scout"], "https://github.com/o/r/issues/1"]]);
+      [["design-invariant-proof", iso(T0 - 3 * HOUR), ["ci-friction", "flow", "scout"], "https://github.com/o/r/issues/1"]]);
     const state = JSON.parse(readFileSync(join(h.dir, "gardener-overseer.json"), "utf8")) as { filingClasses: Record<string, unknown> };
     assert.deepEqual(state.filingClasses, {}, "the cleared class leaves the overseer's state");
     h.pass(last + DAY + HOUR);
@@ -134,9 +134,9 @@ test("W1-T12834 criterion 3: a check refusing two gardens keeps the per-garden n
     assert.equal(h.events("filing_class_cleared").length, 0);
 
     // The third garden is what makes it a class.
-    h.rows.push(refusal("hot-file", T0 + 3 * HOUR));
+    h.rows.push(refusal("flow", T0 + 3 * HOUR));
     h.pass(T0 + 3 * HOUR);
-    assert.deepEqual(h.events("filing_class_blocked").map((r) => r.gardens), [["ci-friction", "hot-file", "scout"]]);
+    assert.deepEqual(h.events("filing_class_blocked").map((r) => r.gardens), [["ci-friction", "flow", "scout"]]);
   } finally { h.dispose(); }
 });
 
@@ -145,7 +145,7 @@ function blockedClass() {
   const h = overseer();
   const closed: Array<[string, string]> = [];
   const closeIssue = (url: string, comment: string): void => void closed.push([url, comment]);
-  h.rows.push(refusal("scout", T0), refusal("ci-friction", T0), refusal("hot-file", T0));
+  h.rows.push(refusal("scout", T0), refusal("ci-friction", T0), refusal("flow", T0));
   h.pass(T0, { closeIssue });
   /** One garden pass an hour, after `from` and up to `to`: what the ledger of a working fleet holds. */
   const work = (from: number, to: number): void => {

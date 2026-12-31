@@ -3,7 +3,7 @@ import { posix } from "node:path";
 import { parse, type AnyNode, type Token } from "acorn";
 import { judgeSelfServeRound, WRITE_ONLY_LEDGER_BASELINE, type LedgerStepScanner, type SelfServeGit } from "./baseline-self-serve.js";
 import { ratchetEmittedSteps } from "./merged-ratchet-worker.js";
-import { isAdditiveRegistrationChange, SHRINKING_LIST_PATHS } from "./sweep.js";
+import { isAdditiveRegistrationChange, REVIEW_ADMITTED_ROW_PATHS, SHRINKING_LIST_PATHS } from "./sweep.js";
 
 /**
  * W1-T17470 invariant only-judged-edits-leave-the-scope-check: the paths outside an ops record's plain files: that review's
@@ -12,6 +12,7 @@ import { isAdditiveRegistrationChange, SHRINKING_LIST_PATHS } from "./sweep.js";
  * W1-T17883: a declared new test passes at its computed folder only when the W1-T11501 placement rule admits it.
  * W1-T19000: a new test passes when it declares the title of one of the record's own proofs, as the commit admits it.
  * A list of old exceptions passes when rows were taken out of it and nothing else changed, as the commit and the push admit it.
+ * A registry of ledger readers passes when whole new rows were added and nothing else changed, by that same judge.
  * Every refused, unread or unproven edit admits nothing, so the scope check judges it as before.
  */
 export interface ScopeAdmission {
@@ -52,12 +53,14 @@ export async function admittedOutsideScope(input: {
     }
   }
   for (const path of input.diffPaths) {
-    if (plain.has(path) || !SHRINKING_LIST_PATHS.includes(path)) continue;
+    const addsRows = REVIEW_ADMITTED_ROW_PATHS.includes(path);
+    if (plain.has(path) || !(addsRows || SHRINKING_LIST_PATHS.includes(path))) continue;
     try {
       const [before, after] = [await input.git(["show", `${input.mergeBase}:${path}`]), await input.git(["show", `${input.headSha}:${path}`])];
-      const shrunk = isAdditiveRegistrationChange({ path, before, after });
-      if (shrunk) paths.add(path);
-      notes.push(shrunk ? `rows taken out of a shrinking list admitted: ${path}` : `edit of ${path} not admitted: it does more than take rows out`);
+      const admitted = isAdditiveRegistrationChange({ path, before, after });
+      if (admitted) paths.add(path);
+      if (addsRows) notes.push(admitted ? `new registry rows admitted: ${path}` : `edit of ${path} not admitted: it does more than add whole new rows`);
+      else notes.push(admitted ? `rows taken out of a shrinking list admitted: ${path}` : `edit of ${path} not admitted: it does more than take rows out`);
     } catch (error) {
       // Either copy unread, a deleted list included: nothing is admitted, and the path is judged as before.
       notes.push(`edit of ${path} unread: ${String((error as Error)?.message ?? error).slice(0, 200)}`);

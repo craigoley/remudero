@@ -73,6 +73,15 @@ a checkout under `/Users`, `/private`, `/var/folders` or `/tmp`: the host owns t
 a bind mount keeps them, so the host reads the checkout's marker directly.
 Busy locks are never stolen by age. Interrupted locks require operator investigation.
 
+The host installer checks and converges the service account's standalone dependency seed tool,
+including its wrapper and every installed payload file, using the host's pinned Node. It runs
+the install as that account and preserves existing configuration. Temp-tree installs require
+an explicit `RMD_DEPENDENCY_TOOL_HOME` to enable this step.
+`bash deploy/install-dependency-seeds.sh --check` prints the status, repository version and
+installed version without writing files.
+An installed version that was changed or is incomplete is refused, not repaired: the installer
+prints a warning, installs everything else, and the next check still reports the drift.
+
 Roll out new worktrees on craigoley, then craigoleyagent, then Azure. Validate independent file
 mutation, local workspace resolution, warm reuse, occupied-directory preservation, and janitor
 retention before expanding. Disable future seed provisioning by setting `enabled` to false in

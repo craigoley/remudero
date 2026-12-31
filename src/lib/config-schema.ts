@@ -34,6 +34,11 @@ export function canonicalWorkerProviderId(id: string): string {
   return WORKER_PROVIDER_ID_ALIASES[id] ?? id;
 }
 
+/** Every provider id but `provider` itself, under any spelling: what a caller that pins one provider excludes. */
+export function otherWorkerProviders(provider: string): WorkerProviderId[] {
+  return WORKER_PROVIDER_IDS.filter((id) => canonicalWorkerProviderId(id) !== canonicalWorkerProviderId(provider));
+}
+
 /** One operator approval for a human-gated model id. Lives only in the host's config.json. */
 export interface ModelApproval {
   model: string;
@@ -584,6 +589,7 @@ export const ENV_REGISTRY: readonly EnvRegistryEntry[] = [
   envEntry("REMUDERO_TASK_ID", "Carries task attribution into worker process trees.", ["src/lib/worker-containment.ts"]),
   envEntry("REMUDERO_WORKER_SCOPE", "Carries worker scope attribution into process trees.", ["src/lib/worker-containment.ts", "src/lib/ledger.ts"]),
   envEntry("RMD_AUTHOR_CENSUS_ANSWERED", "Set only by the author preflight for its static stage: the HEAD sha and outcome its census-precheck step answered, so the fast gate does not run that census again.", ["src/lib/ci-parity.ts"]),
+  envEntry("RMD_LEDGER_STEP_FACTS", "Set only by harness code on its own runs of scripts/census-precheck.mjs: the file, in an engine tree, that holds what each of main's sources says to the write-only ledger step count, or empty for none.", ["src/lib/ledger-step-facts.ts"]),
   envEntry("RMD_CENSUS_COUNTS_LOG", "Set only by the fast gate's census-precheck leaf under rmd preflight --step-log: the step log census-precheck appends its counts verdict to, so a gate killed later still records it.", ["src/lib/ci-parity.ts"]),
   envEntry("RMD_ACCOUNT_FILE_PATH", "Points serve account-usage reads at the operator's account file copy.", ["src/lib/serve.ts"]),
   envEntry("RMD_ALLOW_LIVE_SPAWN", "Opt-in guard for live worker spawn boundaries.", ["src/lib/spawn-guard.ts"]),
@@ -598,7 +604,7 @@ export const ENV_REGISTRY: readonly EnvRegistryEntry[] = [
   envEntry("RMD_TEST_SLOTS", "How many test-suite runs may hold a host-wide slot at once; default one per four cores.", ["src/lib/test-slot.ts"]),
   envEntry("RMD_TEST_LIVE_DENY_ROOT", "Test-only operator root that ledger writes must never reach; propagated to children.", ["src/lib/live-write-guard.ts", "src/lib/env.ts"]),
   envEntry("RMD_BOOT_CHECKOUT_BLOCKED", "Set by deploy/entrypoint.sh on a STALE BOOT to the target sha its checkout could not reach; the daemon does not freshness-restart toward it (W1-T9631).", ["src/lib/daemon.ts"]),
-  envEntry("RMD_MAIN_ENTRY", "bundlemain: set by bin/rmd for the daemon verb to `<bundle|tsx>:<reason>`, the entry its main started from; the daemon ledgers it (daemon.entry.selected) and removes it from its environment.", ["src/lib/main-entry.ts"]),
+  envEntry("RMD_MAIN_ENTRY", "Records the selected entry as `<bundle|tsx>:<reason>`. bin/rmd sets it for daemon and review and for bundled launches of approve, reframe, host-alert, live-edits, progress-watchdog, and deploy-run. deploy/serve-container.sh sets it for the serve supervisor. The daemon records it in daemon.entry.selected and removes it from its environment.", ["src/lib/main-entry.ts", "src/lib/serve-supervisor-main.ts", "src/run-task.ts"]),
   envEntry("RMD_BUNDLED_WORKERS", "W1-T9370: \"0\" starts every worker a tsx parent spawns from its .ts source instead of a current worker bundle; read once per module at its first start.", ["src/lib/child-entry-argv.ts"]),
   envEntry("RMD_AUTOMATED_RETRO_DECISION", "Carries an automated retro decision into retro subprocess handling.", ["src/lib/retro-subprocess.ts", "src/run-task.ts"]),
   envEntry("RMD_CASH_EASTUS_API_KEY", "Daemon-only key for cash deployments on the EastUS Azure account.", ["src/lib/worker-provider.ts"]),
@@ -618,6 +624,7 @@ export const ENV_REGISTRY: readonly EnvRegistryEntry[] = [
   envEntry("RMD_GH_TOKEN_COPIED", "Set on an rmd child whose GH_TOKEN is a copy of its parent's: the child renews the copy, keeps it if it cannot, and drops this mark.", ["src/lib/cli-token-renewal.ts"]),
   envEntry("RMD_GH_TRANSPORT_FLOOR", "Selects advisory pacing, enforced refusal, or waiting for the GitHub transport cadence floor.", ["src/lib/github-transport.ts"]),
   envEntry("RMD_GITHUB_WEBHOOK_SECRET_FILE", "Names the file holding the GitHub webhook secret.", ["src/lib/github-event-wake.ts", "src/lib/serve.ts"]),
+  envEntry("RMD_GATE_STATE_ROOT", "Set by the host push leaf on the pre-push gate it starts: the state root whose ledger takes the gate's plan lint rows, since the gate's HOME is a throwaway one.", ["src/lib/git-push.ts"]),
   envEntry("RMD_HARNESS_HOOKS_DIR", "Replaces the harness's own hooks/ dir whose pre-push the host push leaf runs; daemon environment, never worker input.", ["src/lib/worktree-git.ts"]),
   envEntry("RMD_HEADROOM_ENABLED", "Overrides the headroom governor on or off for this process.", ["src/lib/config.ts"]),
   envEntry("RMD_IDLE_STARVED_SUPERVISED", "Enables supervised idle-starvation handling for a daemon targeting another repository without an explicit plan.", ["src/run-task.ts"]),

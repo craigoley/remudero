@@ -1,5 +1,5 @@
-- **A new `.ts` file's `DA:<line>,0` on a doc comment or `interface` body is EXEMPT — never reorder
-  a file to dodge it.** `--experimental-test-coverage` really does stamp those records across a new
+- **Treat a new `.ts` file's `DA:<line>,0` on a doc comment or `interface` body as exempt. Never
+  reorder a file to dodge it.** `--experimental-test-coverage` really does stamp those records across a new
   file's leading and trailing source lines (a source-map preamble/epilogue artifact), so a raw lcov
   read shows an interface's property lines as uncovered. **`diff-coverage` does not count them.**
   `isNonExecutableLine` carves out blank lines, `//` lines and block-comment furniture, saying why in

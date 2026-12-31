@@ -53,15 +53,17 @@ function assertPlainParents(root: string, path: string): void {
  * the tree is put back to HEAD, `run` is called, and the files and the index are returned as they were.
  *
  * A tree with a merge still open is left alone, as is one whose files could not be moved: `run` is told why.
+ * `place` puts some of the set-aside files into the tree the check reads.
  */
 export async function withoutLeftOutFiles<T>(
-  worktreePath: string, git: WorktreeGit, run: (leftOut: LeftOutFiles) => Promise<T>,
+  worktreePath: string, git: WorktreeGit, run: (leftOut: LeftOutFiles, place: (paths: readonly string[]) => void) => Promise<T>,
 ): Promise<T> {
   const status = await git(["status", "--porcelain", "-z", "--no-renames", "--untracked-files=all"]);
   const paths = porcelainChangedPaths(status).filter((path) => !isInstall(path));
-  if (paths.length === 0) return run({ paths });
+  const nothingToPlace = (): void => {};
+  if (paths.length === 0) return run({ paths }, nothingToPlace);
   const gitPath = async (name: string) => (await git(["rev-parse", "--path-format=absolute", "--git-path", name])).trim();
-  if (existsSync(await gitPath("MERGE_HEAD"))) return run({ paths, keptReason: "a merge is still open in the worktree" });
+  if (existsSync(await gitPath("MERGE_HEAD"))) return run({ paths, keptReason: "a merge is still open in the worktree" }, nothingToPlace);
 
   const index = await gitPath("index");
   const held = mkdtempSync(join(dirname(index), "rmd-left-out-"));
@@ -85,7 +87,7 @@ export async function withoutLeftOutFiles<T>(
   } catch (error) {
     // Nothing has moved yet: the check still runs, and the ledger row says why the files stayed.
     rmSync(held, { recursive: true, force: true });
-    return run({ paths, keptReason: `they could not be copied: ${String(error)}` });
+    return run({ paths, keptReason: `they could not be copied: ${String(error)}` }, nothingToPlace);
   }
   let keptReason: string | undefined;
   try {
@@ -100,9 +102,15 @@ export async function withoutLeftOutFiles<T>(
     keptReason = `the tree could not be put back to its commit: ${String(error)}`;
     putBack();
   }
-  if (keptReason !== undefined) return run({ paths, keptReason });
+  if (keptReason !== undefined) return run({ paths, keptReason }, nothingToPlace);
   try {
-    return await run({ paths });
+    return await run({ paths }, (chosen) => {
+      for (const path of chosen) {
+        assertPlainParents(worktreePath, path);
+        rmSync(join(worktreePath, path), { recursive: true, force: true });
+        copyExactly(heldFile(path), join(worktreePath, path));
+      }
+    });
   } finally {
     try {
       putBack();
@@ -110,6 +118,31 @@ export async function withoutLeftOutFiles<T>(
       throw new Error(`the worker's uncommitted files could not be put back; they are kept in ${held}: ${String(error)}`, { cause: error });
     }
   }
+}
+
+/**
+ * The fewest left-out files a proof needs, once it is known to fail on the commit and pass beside `leftOut`. The caller asks to
+ * add them to the task's files. Only files that `askable` allows and the worktree holds are tried. Undefined when the proof
+ * needs another one too, or when the files could not be set aside. Halving the set keeps the number of proof runs low.
+ */
+export async function leftOutFilesAProofNeeds(
+  worktreePath: string, git: WorktreeGit, leftOut: readonly string[], askable: (path: string) => boolean, proofPasses: () => Promise<boolean>,
+): Promise<string[] | undefined> {
+  const candidates = leftOut.filter((path) => askable(path) && lstatSync(join(worktreePath, path), { throwIfNoEntry: false })?.isFile() === true);
+  const passesBeside = (paths: readonly string[]): Promise<boolean> => withoutLeftOutFiles(worktreePath, git, async ({ keptReason }, place) => {
+    if (keptReason !== undefined) return false;
+    place(paths);
+    return proofPasses();
+  });
+  const needed = async (held: readonly string[], among: readonly string[]): Promise<string[]> => {
+    if (among.length < 2) return [...among];
+    const [first, second] = [among.slice(0, among.length >> 1), among.slice(among.length >> 1)];
+    const fromSecond = await passesBeside([...held, ...first]) ? [] : await needed([...held, ...first], second);
+    const fromFirst = await passesBeside([...held, ...fromSecond]) ? [] : await needed([...held, ...fromSecond], first);
+    return [...fromFirst, ...fromSecond];
+  };
+  if (candidates.length === 0 || !await passesBeside(candidates)) return undefined;
+  return needed([], candidates);
 }
 
 /** The ledger fields naming what a check ran without. Empty when the worker left nothing out. */

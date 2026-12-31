@@ -26,6 +26,12 @@
 
 import { join } from "node:path";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+
+/** Keep untrusted log text on one line; the final replace is a CodeQL log-injection barrier. */
+export function oneLogLine(text: string): string {
+  return text.replace(/(?=\n|\r)/g, " ").replace(/\n|\r/g, "");
+}
+
 /**
  * Every log file this policy rotates, EXPLICITLY named — see this module's header for why a
  * directory sweep is never acceptable here. `digest.*.log` and `supervisor.*.log` are the same

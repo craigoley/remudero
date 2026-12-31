@@ -48,7 +48,9 @@ function engineOver(dir: string) {
 /** The live log's own bytes change under the position in memory, as a rotation during a refresh leaves it. */
 function refuseTheHeldPosition(dir: string): void {
   const live = join(dir, "ledger.ndjson");
-  const held = readFileSync(live, "utf8");
+  const held = readFileSync(live, "utf8").split("\n")
+    .filter((line) => line.length > 0 && !line.includes('"step":"analytics.checkpoint_written"'))
+    .join("\n") + "\n";
   const cut = held.lastIndexOf("\n", held.length - 2) + 1;
   rotation(dir, 6, "echo");
   writeFileSync(live, `${held.slice(0, cut)}${row("later", "2026-10-06T07:00:00.000Z")}`);

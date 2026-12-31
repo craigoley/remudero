@@ -5,10 +5,13 @@
  * temporarily tune selection, but it cannot add an unconfigured provider, bypass capacity
  * readability/reserve, or survive beyond the bounded expiry recorded with it.
  */
+import { createHash } from "node:crypto";
 import { chmodSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { systemClock } from "./clock.js";
 import { enabledWorkerProviders, isWorkerProviderId, WORKER_PROVIDER_IDS, type Config, type WorkerProviderId } from "./config.js";
 import { buildDefaultHeadroomPolicy, headroomPolicyFromCurve, type HeadroomPolicy } from "./headroom.js";
+import type { PreferenceCohort } from "./mounts.js";
 import type { TaskRisk } from "./plan.js";
 import { loadPolicy, policyPath } from "./policy.js";
 import {
@@ -107,7 +110,7 @@ export interface ProviderRoutingPolicyReadDeps {
 }
 
 /** W1-T17796: `excluded` means the caller left the provider out on purpose, so its capacity was never judged. */
-export type ProviderPreferenceBypassReason = "unreadable" | "below-reserve" | "excluded";
+export type ProviderPreferenceBypassReason = "unreadable" | "below-reserve" | "refused-until-reset" | "excluded";
 
 export interface ProviderRoutingPolicySelection {
   selection: ProviderSelection;
@@ -467,7 +470,54 @@ export function resolveProviderRoutingPolicy(
 }
 
 /** W1-T14298: why a capability preference returned its spawn to the headroom auction. */
-export type CapabilityPreferenceStandAside = "expiring-budget";
+export type CapabilityPreferenceStandAside = "expiring-budget" | "cohort-headroom";
+
+/** W1-T20385: what the build cohort is judged on beside the capacities: the declared sample, this build and its review queue. */
+export interface PreferenceCohortInput {
+  cohorts: Readonly<Record<string, PreferenceCohort>> | undefined;
+  /** The task a build works on; absent for a spawn that is no build, which no cohort takes. */
+  buildTaskId: string | undefined;
+  /** Green pull requests that waited for a review when the build was let in; undefined when nobody could tell. */
+  reviewsWaiting: number | undefined;
+  /** The provider whose work this spawn continues, for a later turn of a build. */
+  continues?: string;
+}
+
+/** `stood-aside` and `not-sampled` are the two groups of builds that could move; any other word is why a build could not. */
+export type PreferenceCohortOutcome = "stood-aside" | "not-sampled" | "continues-preferred" | "reviews-waiting" | "review-queue-unread" |
+  "other-provider-excluded" | "other-provider-unread" | "other-provider-stale" | "other-provider-below-review-reserve";
+
+/** A capability preference as a routing decision used it, on the assignment row: whether it governed, and what the cohort said. */
+export interface RoutedCapabilityPreference {
+  capability: string;
+  provider: WorkerProviderId;
+  stoodAside?: CapabilityPreferenceStandAside;
+  cohort?: { id: string; outcome: PreferenceCohortOutcome };
+}
+
+/** A declared cohort's answer for one build, or undefined when the cohort is off or the spawn is no build. Every doubt keeps the preference. */
+function preferenceCohortDecision(cohort: PreferenceCohort | undefined, input: PreferenceCohortInput, preferred: WorkerProviderId,
+  budget: ExpiringBudgetInput, routable: readonly WorkerProviderId[]): { id: string; outcome: PreferenceCohortOutcome } | undefined {
+  if (cohort === undefined || cohort.share === 0 || input.buildTaskId === undefined) return undefined;
+  const answer = (outcome: PreferenceCohortOutcome) => ({ id: cohort.id, outcome });
+  // A later turn would start without the session that knows the work.
+  if (input.continues === preferred) return answer("continues-preferred");
+  if (input.reviewsWaiting === undefined) return answer("review-queue-unread");
+  if (input.reviewsWaiting > 0) return answer("reviews-waiting");
+  const other = preferred === "claude" ? "codex" : "claude";
+  if (!routable.includes(other) || budget.excludeProviders?.includes(other)) return answer("other-provider-excluded");
+  const capacity = budget.capacities.find(({ provider }) => provider === other);
+  if (capacity?.carriedForward !== undefined) return answer("other-provider-stale");
+  // One rung whatever the reset: the room that ordinary work may spend in a window's last day is still the reviews' here.
+  const reserve = cohort.reviewReservePercent;
+  const verdict = capacity && providerEligibility(capacity, reserve,
+    { nowMs: budget.timing?.nowMs ?? systemClock.now(), policy: [{ maxHoursToReset: Infinity, limitPct: 100 - reserve }] });
+  if (verdict === undefined || verdict.reason === "unreadable") return answer("other-provider-unread");
+  if (!verdict.eligible || verdict.lane !== undefined) return answer("other-provider-below-review-reserve");
+  // The draw comes last, so that "not-sampled" names only builds that could have moved: the group to compare with.
+  const draw = createHash("sha256").update(["preference-cohort/v1", cohort.id, input.buildTaskId].join("\0")).digest().readUInt32BE(0) / 0x1_0000_0000;
+  return answer(draw < cohort.share ? "stood-aside" : "not-sampled");
+}
 
 /** W1-T14298: what a capability preference is judged against: this decision's capacities, exclusions and timing. */
 export interface ExpiringBudgetInput {
@@ -521,6 +571,7 @@ export function learnedReviewersFromRows(rows: ReadonlyArray<Record<string, unkn
  * that share its capability stay in the headroom auction. W1-T14298: a CAPABILITY preference stands aside, leaving
  * the policy automatic, while another routable, unexcluded provider is in its final rung with budget left.
  * W1-T15449: a reviewer given its task's risk and that level's learned provider takes it in place of the declared one.
+ * W1-T20385: a capability preference also stands aside for a sampled build ({@link preferenceCohortDecision}).
  */
 export function policyForCapability(
   policy: EffectiveProviderRoutingPolicy,
@@ -533,9 +584,10 @@ export function policyForCapability(
     risk?: TaskRisk;
   },
   budget?: ExpiringBudgetInput,
+  cohort?: PreferenceCohortInput,
 ): {
   policy: EffectiveProviderRoutingPolicy;
-  capabilityPreference?: { capability: string; provider: WorkerProviderId; stoodAside?: CapabilityPreferenceStandAside };
+  capabilityPreference?: RoutedCapabilityPreference;
   rolePreference?: { role: string; provider: WorkerProviderId };
 } {
   if (policy.preference !== "automatic") return { policy };
@@ -554,7 +606,10 @@ export function policyForCapability(
     policy.routableProviders.includes(other.provider) && !budget!.excludeProviders?.includes(other.provider) &&
     inFinalRungWithBudget(other, policy.reservePercent, timing));
   if (expiring) return { policy, capabilityPreference: { capability: capability!, provider, stoodAside: "expiring-budget" } };
-  return { policy: { ...policy, preference: provider }, capabilityPreference: { capability: capability!, provider } };
+  const decided = budget && cohort && preferenceCohortDecision(cohort.cohorts?.[capability!], cohort, provider, budget, policy.routableProviders);
+  const recorded = { capability: capability!, provider, ...(decided ? { cohort: decided } : {}) };
+  if (decided?.outcome === "stood-aside") return { policy, capabilityPreference: { ...recorded, stoodAside: "cohort-headroom" } };
+  return { policy: { ...policy, preference: provider }, capabilityPreference: recorded };
 }
 
 /**

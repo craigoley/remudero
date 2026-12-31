@@ -68,7 +68,7 @@ test("the alert-fix prompt names an explicit pull request title rule", async () 
 test("the alert-fix prompt keeps the alert-fix lane's own report and trailer contract", async () => {
   const prompt = await capturedAlertFixPrompt();
   assert.match(prompt, /origin: alert#/);
-  assert.match(prompt, /Remudero-Task: alert-code-scanning-401/);
+  assert.match(prompt, /Remudero-Task: alert-craigoley-remudero-code-scanning-401/);
   assert.match(prompt, /End your REPORT with exactly: PR_URL: <the pull request url>/);
 });
 

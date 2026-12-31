@@ -194,13 +194,15 @@ function review(headSha: string): ReviewVerdict & { headSha: string; reviewerOut
     criteria: [{ claim: "the fix lands", proof: "unit test: the fix lands", met: false, reason: "still blocked", proof_exec: "not_executable" }] };
 }
 
-const PRIOR = "d8ac26a2cd8ac26a2cd8ac26a2cd8ac26a2cd8ac";
-const ROUND = "63540e37063540e37063540e37063540e37063540";
+const FIXTURE_REPO = gitRepo({ kind: "w1-t8833-commits" });
+const PRIOR = FIXTURE_REPO.git("rev-parse", "HEAD");
+FIXTURE_REPO.git("commit", "--allow-empty", "-qm", "fix(ci): repair the red");
+const ROUND = FIXTURE_REPO.git("rev-parse", "HEAD");
 
 /** The #11133 round: the worker reports FIXED and commits, and its leased push is rejected as stale. */
 async function staleLeaseRound() {
   const rows: Row[] = [];
-  const repo = gitRepo({ kind: "w1-t8833-rung" });
+  const repo = gitRepo({ kind: "w1-t8833-rung", cloneFrom: FIXTURE_REPO.dir });
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t8833-rung-`));
   const outcome = await runFixRung({
     taskId: TASK, runId: "DAEMON-8833", task: { id: TASK, title: "the fix lands", files: ["src/fix.ts"] },

@@ -36,7 +36,7 @@ test("W1-T16917 criterion 2: the other slow files are packed by duration as befo
   const manifest = { thresholdMs: 2, files, isolatedSlowFiles: [CLOCK_DRIFT] };
   const regular = Object.keys(files).filter(file => file !== CLOCK_DRIFT);
   const packed = tiers.balanceSlowFilesByDuration(Object.keys(files), manifest, 3);
-  assert.deepEqual(packed, [...tiers.balanceFilesByDuration(regular, manifest, 2), [CLOCK_DRIFT]]);
+  assert.deepEqual(packed, [...tiers.packFilesByMakespan(regular, manifest, 2, tiers.SLOW_TIER_WORKERS), [CLOCK_DRIFT]]);
   assert.deepEqual(tiers.tierFiles([CLOCK_DRIFT], { ...manifest, files: {} }), { fast: [], slow: [CLOCK_DRIFT] });
   assert.throws(() => tiers.balanceSlowFilesByDuration(Object.keys(files), manifest, 1), /shard/);
 });
@@ -45,7 +45,7 @@ test("W1-T16917 criterion 3: a manifest with no isolation field packs unchanged"
   const files = { "test/a.test.ts": 15, "test/b.test.ts": 4, "test/c.test.ts": 7 };
   const manifest = { thresholdMs: 2, files };
   const entries = Object.keys(files);
-  assert.deepEqual(tiers.balanceSlowFilesByDuration(entries, manifest, 2), tiers.balanceFilesByDuration(entries, manifest, 2));
+  assert.deepEqual(tiers.balanceSlowFilesByDuration(entries, manifest, 2), tiers.packFilesByMakespan(entries, manifest, 2, tiers.SLOW_TIER_WORKERS));
   assert.deepEqual(tiers.slowTierShardPlan(manifest, { ceilingMs: 100, headroom: 0.6 }), {
     count: 2, makespanMs: 15, budgetMs: 60, slowFiles: 3, fits: true,
   });

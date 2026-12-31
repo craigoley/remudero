@@ -2,6 +2,8 @@
 # Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Remedy (moved from DEBT (13) by R161): the selector-shadow gardener files under the id convention and dedupes per
+# edge, not per head.
 # R123 coherence: 190 disagreements over 5,350 shards, the same count as R122 over 463 fewer shards.
 id: P83
 title: 'A machine filing lane writes shards the id convention cannot see and re-files one edge per head'

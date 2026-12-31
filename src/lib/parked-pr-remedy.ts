@@ -652,13 +652,19 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
   }
   // W1-T16834: a close acts only on the head it was decided at. The sweep's own update-branch can move the head after the
   // pass's list was read; that head has had no review, so nothing is filed or closed and the next pass decides from it.
-  const liveHeadSha = decision.remedy === "close-and-rebuild" ? await movedLiveHead(pr, ctx.readLiveHead) : undefined;
-  if (liveHeadSha !== undefined) {
+  const headMoved = async (heldTaskId?: string): Promise<ParkedPrOutcome | undefined> => {
+    const liveHeadSha = await movedLiveHead(pr, ctx.readLiveHead);
+    if (liveHeadSha === undefined) return undefined;
     ctx.append({ run_id: ctx.runId, task_id: ctx.ledgerTaskId, step: "sweep.head_moved", pr_number: pr.prNumber, pr_url: pr.prUrl,
-      snapshot_head_sha: pr.headSha, live_head_sha: liveHeadSha, remedy: decision.remedy });
-    return { remedy: decision.remedy, liveHeadSha, reason: `head moved from ${pr.headSha.slice(0, 8)} to ${liveHeadSha.slice(0, 8)} ` +
-      "since this pass's snapshot, so the close-and-rebuild files nothing and closes nothing; the next pass decides from the live head (W1-T16834)" };
-  }
+      snapshot_head_sha: pr.headSha, live_head_sha: liveHeadSha, remedy: decision.remedy,
+      ...(heldTaskId === undefined ? {} : { held_task_id: heldTaskId }) });
+    const moved = `head moved from ${pr.headSha.slice(0, 8)} to ${liveHeadSha.slice(0, 8)} `;
+    return { remedy: decision.remedy, liveHeadSha, reason: moved + (heldTaskId === undefined
+      ? "since this pass's snapshot, so the close-and-rebuild files nothing and closes nothing; the next pass decides from the live head (W1-T16834)"
+      : `before the close ran, so nothing is closed and rebuild ${heldTaskId} stays held; the next pass decides from the live head (W1-T19925)`) };
+  };
+  const movedBefore = decision.remedy === "close-and-rebuild" ? await headMoved() : undefined;
+  if (movedBefore !== undefined) return movedBefore;
   let inputDigest: string | undefined;
   let refusalChecks: string[] | undefined;
   let landingRebuildId: string | undefined;
@@ -687,6 +693,8 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
       if (claimRoot !== undefined) finishDeadHandoffs([readClaimSlot(claimRoot, claimParent, rebuildClaimKey(pr))], claimParent, filed);
       // A prior landing may have succeeded before closing the PR failed (or the pass may have died between them).
       // Reusing the queued task is not a completed close-and-rebuild until this PR is actually closed.
+      const movedAtReuse = await headMoved(filed); // W1-T19925: a push since the first read keeps the pull request open
+      if (movedAtReuse !== undefined) return movedAtReuse;
       await host.closePr(pr.prUrl, `Closed by the sweep: the held rebuild task ${filed} already carries this pull request's ` +
         `findings and head. Answer it in the inbox and the rebuild runs.`);
       ctx.append({ ...row, outcome: "taken", reason: decision.reason, held_task_id: filed, reused: true });
@@ -819,6 +827,9 @@ export async function takeParkedPrRemedy(pr: ParkedPrSubject, decision: ParkedPr
     const partialRefusal = partial ? [...new Set([...otherRefusals, ...(landingError === undefined ? [] : [landingError])])].join("; ") : undefined;
     let landingPrUrl = landed.prUrl;
     if (closed) {
+      // W1-T19925: the landing takes minutes, so the head is read again (#25351 was closed 24 s after its fix was pushed).
+      const movedAtClose = await headMoved(heldTaskId);
+      if (movedAtClose !== undefined) return movedAtClose;
       // The result can name a sealed landing while this record waits for a later batch, so the row and reason claim
       // no landing then. The close comment still names where the staged record waits to land (W1-T15161 criterion 3).
       const queuedOnly = landingPrUrl !== undefined && fileStaged && claimRoot !== undefined &&

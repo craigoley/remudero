@@ -93,7 +93,7 @@ export function recordedVerdict(previous: Baseline, recorded: Baseline, live: ()
 
 export function readCodeTree(): Map<string, string> {
   const paths: string[] = (SNAPSHOT ? censusSnapshotPaths(SNAPSHOT) :
-    execFileSync("git", ["ls-files", "--", "src", "scripts", "bin", "test"], { cwd: ROOT, encoding: "utf8" })
+    execFileSync("git", ["ls-files", "--", "src", "scripts", "bin", "test"], { cwd: ROOT, encoding: "utf8", maxBuffer: 1 << 28 })
       .trim().split("\n")).filter((p: string) => /^(?:src|scripts|bin|test)\//.test(p) && CODE.test(p));
   // Include this new suite before the harness stages it; git lists it after the commit too.
   const own = "test/the-affected-suite-reach-ratchet.test.ts";

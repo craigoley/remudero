@@ -265,7 +265,9 @@ const FLOOR_REFUSAL = [
   "  `gh api rate_limit` is exempt. Deliberate burst: RMD_GH_COOLDOWN_S=0, a choice on the record.",
   "",
 ].join("\n");
-const withoutAge = (stderr: string): string => stderr.replace(/call \d+s after/, "call Ns after");
+const withoutAge = (stderr: string): string => stderr
+  .replace(/call \d+s after/, "call Ns after")
+  .replace(/^  next eligible at .*\n  One bounded read-only wait: .*\n?$/m, "");
 
 test("W1-T12938 criterion 3: with a broker directory whose heartbeat is stale, the floor's refusal names the broker as down, the heartbeat's age and the installer that restores it", (t) => {
   const installer = join(realpathSync(REPO_ROOT), "deploy/mac/install-gh-read-broker.sh");
@@ -305,6 +307,14 @@ test("W1-T12938 criterion 4: invariant:floor-and-routing-unchanged, a live broke
   const floored = fireHook("gh pr view 6", none);
   assert.equal(floored.status, 2);
   assert.equal(withoutAge(floored.stderr), FLOOR_REFUSAL, "exactly the text origin/main prints");
+  const lastReadMs = statSync(join(none, "remudero", "gh-last-read")).mtimeMs;
+  const eligibleAt = new Date(Math.floor(lastReadMs / 1000) * 1000 + 180_000).toISOString().replace(".000Z", "Z");
+  assert.ok(floored.stderr.includes(`  next eligible at ${eligibleAt}\n`), floored.stderr);
+  const waiterHint = [
+    "  One bounded read-only wait: node --import tsx scripts/gh-when-eligible.mjs -- <gh args>",
+    "",
+  ].join("\n");
+  assert.ok(floored.stderr.endsWith(waiterHint), floored.stderr);
   assert.equal(existsSync(ghBrokerDir({ RMD_GH_CACHE_HOME: none })!), false, "the hook made no broker directory");
 
   // Writes are never refused: with no broker, with a stale one, with a live one.

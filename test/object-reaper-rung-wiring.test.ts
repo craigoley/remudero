@@ -5,9 +5,10 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
-import { LOOSE_OBJECT_FLOOR, reapGitObjects } from "../src/lib/object-reaper.js";
+import { LOOSE_OBJECT_FLOOR, reapGitObjects, reapGitObjectsAsync } from "#src/lib/object-reaper.js";
 import { logDiskReclaimRung } from "../src/run-task.js";
 import { loadPolicy } from "../src/lib/policy.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 // W1-T3092 — the wiring, not the reaper. What must hold: OFF surveys and spawns nothing, the
 // survey runs the SAME predicate the armed path runs, ON prunes, a throw cannot reach the
@@ -16,26 +17,62 @@ import { loadPolicy } from "../src/lib/policy.js";
 const cfg = () => ({ root: mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}rung-`)) }) as never;
 const noSweeps = {
   sweepTempDirs: () => ({ removed: [] }) as never,
-  reapClonesSurvey: () => ({ reaped: [], bytesReclaimed: 0 }) as never,
   sweepWorkerHomes: () => ({ removed: [] }) as never,
   workerHomeRoot: () => "/nowhere",
-  objectRepoDir: () => "/repo",
-  objectInflightDir: () => "/inflight",
   ratifications: new Map(),
 };
 
 test("W1-T3116: dispatch never invokes the retired object reaper, regardless of its flag", async () => {
   for (const enabled of [false, true]) {
     const rows: string[] = [];
+    let readPolicy = false;
     const out = await logDiskReclaimRung(cfg(), (step) => rows.push(step), {
       ...noSweeps,
-      objectPolicy: () => { assert.fail("dispatch must not even load object maintenance policy"); },
-      reapObjects: () => { assert.fail(`dispatch must not survey or reap (flag ${enabled})`); },
+      objectPolicy: () => { readPolicy = true; return { enabled }; },
     });
+    assert.equal(readPolicy, false, `dispatch must leave object policy unread (flag ${enabled})`);
     assert.equal(out.objectsPruned, 0);
     assert.equal(out.objectsWouldPrune, 0);
     assert.deepEqual(rows, []);
   }
+});
+
+test("the one-shot object sweep reaches the managed checkout using real Git", async (t) => {
+  const repo = gitRepo({ scope: t, kind: "startup-reap" });
+  const trace = join(repo.dir, "git.trace");
+  const savedTrace = process.env.GIT_TRACE;
+  try {
+    process.env.GIT_TRACE = trace;
+    const result = await logDiskReclaimRung({ root: repo.dir } as never, () => {}, {
+      ...noSweeps,
+      objectSweep: { repoDir: repo.dir, reap: reapGitObjectsAsync },
+    });
+    assert.equal(result.objectsPruned, 0, "the new checkout is below the loose-object floor");
+    assert.match(readFileSync(trace, "utf8"), /built-in: git count-objects -v/);
+  } finally {
+    if (savedTrace === undefined) delete process.env.GIT_TRACE;
+    else process.env.GIT_TRACE = savedTrace;
+  }
+});
+
+test("a stale object ratification permits only a startup survey", async () => {
+  const rows: string[] = [];
+  const result = await logDiskReclaimRung(cfg(), (step) => rows.push(step), {
+    ...noSweeps,
+    ratifications: new Map([["objectReap", {
+      rung: "objectReap", operationHash: "old", ratifiedAt: "2026-10-01", ratifiedBy: "operator",
+    }]]),
+    objectSweep: {
+      repoDir: "/repo",
+      reap: (_repo, _inflight, { dryRun }) => {
+        assert.equal(dryRun, true);
+        return { pruned: 0, wouldPrune: 3, looseBefore: 9000 };
+      },
+    },
+  });
+  assert.equal(result.objectsWouldPrune, 3);
+  assert.equal(result.objectsPruned, 0);
+  assert.deepEqual(rows, ["rung.unratified", "run.disk_reclaim"]);
 });
 
 test("W1-T3092: survey and armed share ONE predicate — the survey returns past every refusal", () => {
@@ -72,15 +109,17 @@ test("W1-T3092: a surveying pass spawns NOTHING and leaves gc.log alone", () => 
   assert.equal(r.wouldPrune, 7);
 });
 
-test("W1-T3092: a throwing object sweep does not break the rung or its three siblings", async () => {
-  const out = await logDiskReclaimRung(cfg(), () => {}, {
+test("W1-T3092: a throwing object sweep does not break the rung or its siblings", async () => {
+  const rows: Record<string, unknown>[] = [];
+  const out = await logDiskReclaimRung(cfg(), (_step, fields) => rows.push(fields), {
     ...noSweeps,
     sweepTempDirs: () => ({ removed: ["a"] }) as never,
     objectPolicy: () => { throw new Error("policy exploded"); },
-    reapObjects: (() => assert.fail("unreachable")) as never,
+    objectSweep: { repoDir: "/repo", reap: () => assert.fail("an unreadable policy must stop the object sweep") },
   });
   assert.equal(out.objectsPruned, 0, "the object sweep degrades to zero");
   assert.equal(out.tempDirsRemoved, 1, "and its SIBLING still ran — the guard is per-sweep, not per-rung");
+  assert.equal(rows[0]?.object_reap_error, "Error: policy exploded");
 });
 
 test("W1-T3092: a malformed or absent policy block refuses at LOAD, never defaulting to armed", () => {

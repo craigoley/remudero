@@ -6,6 +6,8 @@
  *   daemon              `daemon.memory`: the live heap, each named holder, the share nothing names ({@link UNNAMED_PART}),
  *                       and what V8 counts outside the heap ({@link BUFFERS_PART}, {@link EXTERNAL_PART});
  *                       `daemon.alive`: the heap of its helper threads, by what they do
+ *   serve, read-model   `serve.memory`: the web server's process and its child process, by holder and by thread, each
+ *                       {@link SERVE_AGE_S one age} after its start (W1-T19768)
  *   build, review, fix  `run.agent_wait_heap` / `run.agent_wait_memory`: what a run child holds while its agent works
  *
  * TWO FINDINGS.
@@ -39,8 +41,11 @@ import { slug } from "./feedback-docket.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { HOST_MEMORY_SHARED_STEP } from "./lane-governor.js";
 import { openLedgerUnion } from "./ledger-union.js";
+import { SERVE_MEMORY_STEP } from "./incident-invariants.js";
 import { costPriority } from "./machine-filing.js";
 import { MEMORY_DECISIONS, MEMORY_FILES_TASKS, type MemoryDecision } from "./memory-decisions.js";
+import { SERVE_HEAP_PROFILE_STEP } from "./serve-heap-profile.js";
+import { MAIN_THREAD_HEAP, WORKER_HEAP_PREFIX } from "./worker-heaps.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 const DAY_MS = 86_400_000;
@@ -55,6 +60,8 @@ const MIN_DAYS = 5;
 const MIN_READINGS = 10;
 /** The daemon's heap rises for its first half hour (OBSERVED 2026-12-24), so a day of many restarts would read as a small one. */
 const SETTLED_UPTIME_S = 30 * 60;
+/** A web server is replaced several times a day, so its size depends on its age: only readings of this age compare. OBSERVED 2026-12-28: a server lived 54 to 153 minutes. */
+const SERVE_AGE_S = { from: 30 * 60, to: 90 * 60 };
 /** A task whose saving meets no comparable day this long after it closed is reported as unmeasured. It says nothing about the
  *  saving, so it files and raises nothing: the check goes on, and other parts no longer wait for it. */
 const CHECK_DAYS = 7;
@@ -66,6 +73,9 @@ export const TOTAL_PART = "total";
 export const BUFFERS_PART = "buffers outside the heap";
 export const EXTERNAL_PART = "other memory outside the heap";
 const THREAD_PREFIX = "thread: ";
+const SERVE = "serve", SERVE_CHILD = "read-model";
+/** Kinds of one long-lived process: it is one at a time, and a part missing from its reading holds nothing. */
+const LONG_LIVED: readonly string[] = ["daemon", SERVE, SERVE_CHILD];
 export const MEMORY_WASTE_OFF = "EFFICIENCY_OFF";
 const CHILD_SPAWNED_STEP = "run_child.spawned";
 const CHILD_SETTLED_STEP = "run_child.settled";
@@ -73,7 +83,7 @@ const CHILD_SETTLED_STEP = "run_child.settled";
 const SPAWN_LEAD_MS = 6 * 60 * 60_000;
 const DAEMON_ALIVE_STEP = "daemon.alive";
 const READ_STEPS = [DAEMON_MEMORY_STEP, DAEMON_ALIVE_STEP, DAEMON_HEAP_PROFILE_STEP, RUN_AGENT_WAIT_HEAP_STEP, RUN_AGENT_WAIT_MEMORY_STEP, CHILD_SPAWNED_STEP, CHILD_SETTLED_STEP,
-  HOST_MEMORY_SHARED_STEP] as const;
+  HOST_MEMORY_SHARED_STEP, SERVE_MEMORY_STEP, SERVE_HEAP_PROFILE_STEP] as const;
 
 type Row = Record<string, unknown>;
 interface KindDay {
@@ -92,6 +102,8 @@ export interface MemoryDay {
   free_p5_mib?: number;
   /** The code that allocated the most of the daemon's live heap, from its last heap profile of the day. */
   frames: string[];
+  /** The same for the web server's main heap. */
+  serve_frames?: string[];
   kinds: Record<string, KindDay>;
 }
 interface Level { bytes: number; spread: number; day: string }
@@ -165,7 +177,7 @@ function namesPart(text: string, kind: string, part: string): boolean {
   if (part === TOTAL_PART) return false;
   if (part.startsWith(THREAD_PREFIX)) return text.includes(part) || text.includes(`${part.slice(THREAD_PREFIX.length)} thread`);
   if (kind === "daemon" && ![UNNAMED_PART, BUFFERS_PART, EXTERNAL_PART].includes(part)) return text.includes(part);
-  return (part === UNNAMED_PART ? /\bunnamed (heap|memory)\b/.test(text) : text.includes(part)) && new RegExp(`\\b${kind.split("-")[0]}s?\\b`, "i").test(text);
+  return (part === UNNAMED_PART ? /\bunnamed (heap|memory)\b/.test(text) : text.includes(part)) && new RegExp(`\\b${kind === SERVE ? "(?:serve|web server)" : kind === SERVE_CHILD ? "read[ -]model" : `${kind.split("-")[0]}s?`}\\b`, "i").test(text);
 }
 
 export interface MemoryWastePorts {
@@ -187,13 +199,34 @@ const iso = (ms: number): string => clockFromMillisFn(() => ms).iso();
 const dayOf = (ms: number): string => iso(ms).slice(0, 10);
 const startOf = (day: string): number => Date.parse(`${day}T00:00:00.000Z`);
 const num = (value: unknown): number | undefined => typeof value === "number" && Number.isFinite(value) ? value : undefined;
+const sum = (...values: Array<number | undefined>): number | undefined => values.reduce((a, b) => a === undefined || b === undefined ? undefined : a + b);
 const mib = (bytes: number): string => `${Math.round(bytes / MIB).toLocaleString("en-US")} MiB`;
 const keyOf = (kind: string, part: string): string => `${kind}:${part}`;
 export const memoryOrigin = (kind: string, part: string, tries = 1): string => `memory:${kind}:${slug(part)}${tries > 1 ? `:${tries}` : ""}`;
 
+/** The code that allocated the most of a live heap, each with its nearest callers. */
+const framesOf = (top: unknown, name: (frame: Row) => string, callers: (frame: Row) => string[]): string[] | undefined =>
+  Array.isArray(top) ? (top as Row[]).slice(0, 5).map((f) => [`${mib(num(f.live_bytes) ?? 0)} ${name(f)}`, ...callers(f).slice(0, 3)].join(" < ")) : undefined;
+const serveFrame = (f: Row): string => `${String(f.function)} ${String(f.module ?? f.url ?? "")}`.trim();
+
+/** Each thread's used heap. One that could not be read is unknown, never nothing. */
+const threadParts = (heaps: readonly Row[]): Record<string, number | undefined> => Object.fromEntries(heaps.map((heap) =>
+  [`${THREAD_PREFIX}${String(heap.name).slice(WORKER_HEAP_PREFIX.length)}`, heap.error === undefined ? num(heap.used_bytes) : undefined]));
+
+/** The parts of the web server's own process in one `serve.memory` row. */
+function serveParts(row: Row): Record<string, number | undefined> {
+  const all = Array.isArray(row.holders) ? row.holders as Row[] : [];
+  const holders = all.filter((h) => h.kind !== "worker-heap").map((h): [string, number | undefined] => [String(h.name), h.error === undefined ? num(h.bytes) : undefined]);
+  const heap = num(row.heap_used_bytes), named = sum(0, ...holders.map(([, bytes]) => bytes));
+  const buffers = num(row.array_buffers_bytes), external = num(row.external_bytes);
+  return { [TOTAL_PART]: sum(num(row.rss_bytes), num(row.swap_bytes)), [UNNAMED_PART]: heap === undefined || named === undefined ? undefined : heap - named,
+    [BUFFERS_PART]: buffers, [EXTERNAL_PART]: buffers === undefined || external === undefined ? undefined : external - buffers,
+    ...Object.fromEntries(holders), ...threadParts(all.filter((h) => h.kind === "worker-heap")) };
+}
+
 /** Folds a stream of rows into days and keeps no row, so a week's read costs the garden no more heap than a day's. */
 export async function foldMemoryDays(rows: AsyncIterable<Row>, fromDay: string, throughDay: string): Promise<MemoryDay[]> {
-  interface Draft { day: MemoryDay; values: Map<string, { readings: number; parts: Map<string, number[]> }>; aliveMs: Map<string, number>; shas: Map<string, Set<string>>; free: number[] }
+  interface Draft { day: MemoryDay; values: Map<string, { readings: number; parts: Map<string, number[]>; unread: Map<string, number> }>; aliveMs: Map<string, number>; shas: Map<string, Set<string>>; free: number[] }
   const drafts = new Map<string, Draft>();
   const waits = new Map<string, { kind: string; from: number; draft: Draft; heap: number | undefined }>();
   const engines = new Map<string, string>();
@@ -202,11 +235,14 @@ export async function foldMemoryDays(rows: AsyncIterable<Row>, fromDay: string, 
   };
   let threadsDue = false; // One threads reading beside each settled heap reading, so both have the same weight in the day.
   const take = (draft: Draft, kind: string, parts: Record<string, number | undefined>, counts: boolean): void => {
-    const held = draft.values.get(kind) ?? { readings: 0, parts: new Map<string, number[]>() };
+    const held = draft.values.get(kind) ?? { readings: 0, parts: new Map<string, number[]>(), unread: new Map<string, number>() };
     draft.values.set(kind, held);
     if (counts) held.readings += 1;
     for (const [part, bytes] of Object.entries(parts)) {
-      if (bytes === undefined) continue;
+      if (bytes === undefined) {
+        held.unread.set(part, (held.unread.get(part) ?? 0) + 1);
+        continue;
+      }
       const list = held.parts.get(part) ?? [];
       held.parts.set(part, list);
       list.push(Math.max(0, bytes));
@@ -251,9 +287,20 @@ export async function foldMemoryDays(rows: AsyncIterable<Row>, fromDay: string, 
       }
       take(draft, "daemon", parts, false);
     } else if (row.step === DAEMON_HEAP_PROFILE_STEP) {
-      if (Array.isArray(row.top)) {
-        draft.day.frames = (row.top as Row[]).slice(0, 5).map((f) => [`${mib(num(f.live_bytes) ?? 0)} ${String(f.frame)}`,
-          ...(Array.isArray(f.callers) ? f.callers.slice(0, 3).map(String) : [])].join(" < "));
+      draft.day.frames = framesOf(row.top, (f) => String(f.frame), (f) => Array.isArray(f.callers) ? f.callers.map(String) : []) ?? draft.day.frames;
+    } else if (row.step === SERVE_HEAP_PROFILE_STEP) {
+      const frames = framesOf(row.top, serveFrame, (f) => Array.isArray(f.callers) ? (f.callers as Row[]).map(serveFrame) : []);
+      if (frames) draft.day.serve_frames = frames;
+    } else if (row.step === SERVE_MEMORY_STEP) {
+      ran(draft, SERVE, row.boot_head_sha);
+      ran(draft, SERVE_CHILD, row.boot_head_sha);
+      const age = num(row.uptime_s);
+      if (age === undefined || age < SERVE_AGE_S.from || age > SERVE_AGE_S.to) continue;
+      take(draft, SERVE, serveParts(row), true);
+      for (const child of Array.isArray(row.child_processes) ? row.child_processes as Row[] : []) {
+        if (child.name !== SERVE_CHILD || !Array.isArray(child.heaps)) continue; // Without its heaps no part of it is known.
+        const { [`${THREAD_PREFIX}${MAIN_THREAD_HEAP.slice(WORKER_HEAP_PREFIX.length)}`]: ownHeap, ...threads } = threadParts(child.heaps as Row[]);
+        take(draft, SERVE_CHILD, { [TOTAL_PART]: sum(num(child.rss_bytes), num(child.swap_bytes)), [UNNAMED_PART]: ownHeap, ...threads }, true);
       }
     } else if (row.step === RUN_AGENT_WAIT_HEAP_STEP) {
       const heap = num(row.heap_used_after_bytes);
@@ -283,12 +330,12 @@ export async function foldMemoryDays(rows: AsyncIterable<Row>, fromDay: string, 
     }
   }
   return [...drafts.values()].sort((a, b) => a.day.day < b.day.day ? -1 : 1).map(({ day, values, aliveMs, shas, free }) => {
-    for (const [kind, { readings, parts }] of [...values].sort(([a], [b]) => a < b ? -1 : 1)) {
-      // The daemon's holders are missing from a row when they hold nothing; a run child's second reading is missing when the agent was quick.
+    for (const [kind, { readings, parts, unread }] of [...values].sort(([a], [b]) => a < b ? -1 : 1)) {
+      // A long-lived process's holders and threads are missing from a row when they hold nothing; a run child's second reading is missing when the agent was quick.
       const medians = [...parts].filter(([, list]) => list.length >= MIN_READINGS)
-        .map(([part, list]): [string, number] => [part, Math.round(quantile(kind === "daemon" ? [...list, ...Array(readings - list.length).fill(0)] : list, 0.5))]);
+        .map(([part, list]): [string, number] => [part, Math.round(quantile(LONG_LIVED.includes(kind) ? [...list, ...Array(Math.max(0, readings - list.length - (unread.get(part) ?? 0))).fill(0)] : list, 0.5))]);
       if (readings < MIN_READINGS) continue;
-      day.kinds[kind] = { readings, alive: kind === "daemon" ? 1 : Math.round((aliveMs.get(kind) ?? 0) / DAY_MS * 10) / 10,
+      day.kinds[kind] = { readings, alive: LONG_LIVED.includes(kind) ? 1 : Math.round((aliveMs.get(kind) ?? 0) / DAY_MS * 10) / 10,
         parts: Object.fromEntries(medians.sort((a, b) => b[1] - a[1]).slice(0, PARTS_KEPT)), shas: [...shas.get(kind) ?? []] };
     }
     if (free.length >= MIN_READINGS) {
@@ -323,6 +370,9 @@ function allowed(state: Pick<MemoryState, "raised">, decisions: readonly MemoryD
   return Math.max(state.raised[keyOf(kind, part)] ?? 0, ...decisions.filter((d) => d.kind === kind && d.part === part && d.outcome === "accepted").map((d) => d.bytes), 0);
 }
 
+/** The heap profile that shows this kind's heap. The web server's child process has none. */
+const heapFrames = (day: MemoryDay, kind: string): string[] => kind === "daemon" ? day.frames : kind === SERVE ? day.serve_frames ?? [] : [];
+
 /** The part of each kind that grew the most, and has stayed above its past for two days. */
 export function memoryGrowth(state: Pick<MemoryState, "days" | "best" | "raised">, decisions: readonly MemoryDecision[]): MemoryFinding[] {
   const [before, today] = state.days.slice(-2);
@@ -343,7 +393,7 @@ export function memoryGrowth(state: Pick<MemoryState, "days" | "best" | "raised"
       const under = past.filter((r) => r.bytes <= crossed.level + margin(crossed.level, crossed.spread)).at(-1);
       const from = under?.day.kinds[kind]?.shas.at(-1), to = now.shas.at(-1);
       return [{ reason: "growth", kind, part, origin: memoryOrigin(kind, part), bytes, level: crossed.level, hostBytes, alive: now.alive, day: today.day,
-        ...(from !== undefined && to !== undefined ? { commits: `${from}..${to}` } : {}), frames: kind === "daemon" ? today.frames : [] }];
+        ...(from !== undefined && to !== undefined ? { commits: `${from}..${to}` } : {}), frames: heapFrames(today, kind) }];
     });
     // The whole is named only when no part of it explains the rise.
     const parts = found.filter((f) => f.part !== TOTAL_PART);
@@ -360,7 +410,7 @@ export function steadyMemory(state: Pick<MemoryState, "days" | "raised">, decisi
     const cost = (k: KindDay | undefined): number => (k?.parts[part] ?? 0) * (k?.alive ?? 0);
     const hostBytes = Math.min(cost(now), cost(before.kinds[kind]));
     if (part === TOTAL_PART || hostBytes < CENSUS_FILING_BYTES || allowed(state, decisions, kind, part) > 0) return [];
-    return [{ reason: "steady", kind, part, origin: memoryOrigin(kind, part), bytes, level: 0, hostBytes, alive: now.alive, day: today.day, frames: kind === "daemon" ? today.frames : [] }];
+    return [{ reason: "steady", kind, part, origin: memoryOrigin(kind, part), bytes, level: 0, hostBytes, alive: now.alive, day: today.day, frames: heapFrames(today, kind) }];
   })).sort((a, b) => b.hostBytes - a.hostBytes);
 }
 
@@ -368,6 +418,8 @@ const CENSUS_FILE = "src/lib/daemon-memory-census.ts";
 /** The code that counts one part. A memo or a kept read brings its own size, on a line of the code that fills it. What no
  *  holder names is the rest, so every holder's count is part of it. */
 function countedBy(kind: string, part: string): CountedBy {
+  if (kind === SERVE_CHILD || (kind === SERVE && part.startsWith(THREAD_PREFIX))) return { files: ["src/lib/worker-heaps.ts"] };
+  if (kind === SERVE) return { files: ["src/lib/serve-memory.ts"], ...(part === UNNAMED_PART ? { word: "memory\\.add\\(" } : {}) };
   if (kind !== "daemon") return { files: ["src/lib/agent-wait-heap.ts"] };
   if (part.startsWith(THREAD_PREFIX)) return { files: ["src/lib/daemon-memory-telemetry.ts", "src/lib/worker-heaps.ts"] };
   const sourceMaps = "src/lib/source-map-count.ts", ownSize = { files: [CENSUS_FILE, "src/lib/kept-reads.ts"], word: "approx_bytes|enterKeptRead" };
@@ -556,8 +608,19 @@ export async function runMemoryWaste(ports: MemoryWastePorts): Promise<void> {
   }
 }
 
+/** The module that starts a thread: a daemon's by its role, any other by the `<module>:<function>` in its name. */
+function threadFile(part: string): string {
+  const name = part.slice(THREAD_PREFIX.length);
+  return `src/lib/${Object.entries(DAEMON_THREAD_ROLES).find(([, role]) => role === name)?.[0] ?? name.split(":")[0]}.ts`;
+}
+
 /** Where a part's code most likely is, with the test beside it. A build that needs another file asks for it, as every build can. */
 function partFiles(kind: string, part: string): string[] {
+  if (kind === SERVE || kind === SERVE_CHILD) {
+    const own = kind === SERVE ? "src/lib/serve.ts" : "src/lib/read-model-worker.ts";
+    return [...new Set([...(part.startsWith(THREAD_PREFIX) ? [threadFile(part)] : part.startsWith("board-snapshot") ? ["src/lib/board-snapshot-cache.ts"] : []), own]),
+      ...(part === UNNAMED_PART && kind === SERVE ? ["src/lib/serve-memory.ts"] : []), "test/serve-memory-names-where-rss-lives.test.ts"];
+  }
   if (kind !== "daemon") return ["src/lib/agent-wait-heap.ts", ...(kind === "build" ? ["src/cli/commands/run-task-verb.ts"] : ["src/run-child-main.ts"]),
     "test/worker/a-waiting-child-says-what-its-memory-is-made-of.test.ts"];
   const holder = part.startsWith("board-snapshot.") ? "src/lib/board-snapshot-cache.ts" : /^(incremental-union|rotation-memo):/.test(part) ? "src/lib/ledger-union.ts" : undefined;
@@ -567,12 +630,10 @@ function partFiles(kind: string, part: string): string[] {
 
 /** The code of one part alone, where main's history can show a change of it. None for a share no holder names. */
 function ownCode(kind: string, part: string): string[] {
+  if (kind === SERVE && [UNNAMED_PART, BUFFERS_PART, EXTERNAL_PART, TOTAL_PART].includes(part)) return [];
+  if (kind === SERVE || kind === SERVE_CHILD) return partFiles(kind, part).filter((file) => file.startsWith("src/"));
   if (kind !== "daemon") return ["src/lib/agent-wait-heap.ts", "src/lib/run-child-allocator.ts", "src/lib/rebuildable-caches.ts", "src/run-child-main.ts", "src/cli/commands/run-task-verb.ts"];
-  if (part.startsWith(THREAD_PREFIX)) {
-    const name = part.slice(THREAD_PREFIX.length); // Its role, or for a thread without one the `<module>:<function>` that starts it.
-    const module = Object.entries(DAEMON_THREAD_ROLES).find(([, role]) => role === name)?.[0] ?? name.split(":")[0];
-    return [`src/lib/${module}.ts`, "src/cli/commands/daemon.ts"];
-  }
+  if (part.startsWith(THREAD_PREFIX)) return [threadFile(part), "src/cli/commands/daemon.ts"];
   return partFiles(kind, part).filter((file) => file.startsWith("src/") && file !== CENSUS_FILE);
 }
 
@@ -587,7 +648,7 @@ export function memoryShard(finding: MemoryFinding, root: string): MeasuredShard
     `OBSERVED ${found} With ${alive} alive at once on average, that is ${mib(hostBytes)} on the host.`,
     ...(finding.commits ? [`The commits between the last day under that level and ${day}: ${finding.commits}.`] : []),
     ...(finding.previous ? [`An earlier task on this part brought no measured saving: ${finding.previous}. Read it first and take another way.`] : []),
-    ...(finding.frames.length > 0 ? [`Code that allocated the most of the daemon's live heap that day (code < its callers): ${finding.frames.join("; ")}.`] : []),
+    ...(finding.frames.length > 0 ? [`Code that allocated the most of the ${kind} process's live heap that day (code < its callers): ${finding.frames.join("; ")}.`] : []),
   ].join("\n");
   return {
     slug: slug(`memory-${kind}-${part}`, 72).replace(/-+$/, ""), title: `chore(plan): file the ${kind} process's "${part}" memory`, body: rationale, proof: finding.origin,
@@ -600,7 +661,9 @@ export function memoryShard(finding: MemoryFinding, root: string): MeasuredShard
         "2. Free it, share it or read it when it is needed. Do not add a limit or a cap, and do not raise one.",
         `3. Add one row to MEMORY_DECISIONS: task "${taskId}", kind "${kind}", part "${part}". Say "cut" with the bytes expected now, or "accepted" with the bytes it needs and the reason, when every way to cut it costs more than it saves.`,
         ...(part === UNNAMED_PART && kind === "daemon" ? ["4. The census names no holder for this part. Start from the heap profile below. A holder that is found and stays is added to the census, so the next look can name it."] : []),
-        ...(part === BUFFERS_PART || part === EXTERNAL_PART ? ["4. V8 counts this memory outside its heap, so the heap census and the heap profile do not show it. Start from what the daemon keeps as a Buffer or as source text between ticks."] : []),
+        ...(part === UNNAMED_PART && kind === SERVE ? ["4. No holder in serve.memory names this part. Start from serve's own heap profile below. A holder that is found and stays is added to serve's holders, so the next look can name it."] : []),
+        ...(part === UNNAMED_PART && kind === SERVE_CHILD ? ["4. This is the main heap of the child process, not of its threads."] : []),
+        ...(part === BUFFERS_PART || part === EXTERNAL_PART ? [`4. V8 counts this memory outside its heap, so the heap census and the heap profile do not show it. Start from what the ${kind === SERVE ? "web server" : "daemon"} keeps as a Buffer or as source text between ticks.`] : []),
         "NO-INVARIANTS: The code that holds this part is not known yet. The change may alter only what is kept in memory, never an answer.",
       ].join("\n"),
       rationale,

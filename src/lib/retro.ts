@@ -1,8 +1,10 @@
 /** `rmd retro`: deterministic ledger/LEARNINGS gather for an Architect plan-only PR; publication stays human-owned. */
 
+import { findingNextActionStates } from "./review-finding-routes.js";
 import { fixDispatchCountsAttributed } from "./workflow-mining.js";
 import { filingDatesFromPlanHistory } from "./dispatch-value.js";
 import { quietOpenState } from "./plan-gardener.js";
+import { DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS, installPolicyPath, loadPolicy } from "./policy.js";
 import { acquireDrainLock, DrainLockError, type DrainLockInfo } from "./drain-lock.js";
 import { hostWorktreeGit } from "./worktree-git.js";
 import { ghExec, ghTextAsync, type GhAsyncExecutor } from "./github-transport.js";
@@ -33,7 +35,10 @@ import { lintTask, MINTED_TASK_ID_RE, type LintOpts, type LintViolation } from "
 import type { QuestionEntry } from "./worker.js";
 import { renderSkillDraft, renderSkillDrafts, type SkillDraft } from "./skill-workshop.js";
 import { notionalSpendUsd } from "./spend-rows.js";
-import { ledgerRowsForSync, openLedgerUnion, type LedgerRowsForSyncResult } from "./ledger-union.js";
+import {
+  latestRetroLedgerRead, ledgerRowsForSync, openLedgerUnion, RETRO_LEDGER_READ_STEP, RETRO_LEDGER_TRUNCATED_STEP,
+  type LedgerRowsForSyncResult, type LedgerUnionStreamIO,
+} from "./ledger-union.js";
 import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
 import { closureByClass, guardFireCounts, renderClosureByClass, renderGuardFireCounts, type ClassClosure, type GuardFireCount } from "./retro-closure.js";
 
@@ -101,7 +106,7 @@ export const RETRO_LEDGER_NO_MARKER_LOOKBACK_MS = 7 * 24 * 60 * 60 * 1_000;
 export const RETRO_LEDGER_WINDOW_LEAD_MS = 48 * 60 * 60 * 1_000;
 
 /** What {@link readRetroLedgerNdjson} kept and dropped. Always report `droppedRows`: never hide truncation. */
-export interface RetroLedgerRead {
+interface RetroLedgerRetention {
   /** The retained rows as ndjson, oldest-first — the corpus every miner reads. */
   ndjson: string;
   /** The window actually applied, or `undefined` when the whole corpus was offered. */
@@ -110,11 +115,27 @@ export interface RetroLedgerRead {
   /** Rows dropped to stay under the budget. ALWAYS the OLDEST ones — see the loop below. */
   droppedRows: number;
   droppedBytes: number;
-  /** Exact duplicate output lines suppressed while their first copy remained in the window. */
+  /** Exact duplicates suppressed against a copy still in the retained window. */
   duplicatesCollapsed: number;
   /** Largest exact-string identity-map population reached; bounded by the configured row ceiling. */
   dedupeEntriesPeak: number;
 }
+
+export interface RetroLedgerRead extends RetroLedgerRetention {
+  unreadRotations: number;
+  /** On-disk sizes, including compressed sizes. Unknown if any skipped file could not be statted. */
+  unreadRotationBytes: number | undefined;
+  oldestKeptTs: string | undefined;
+  order: "newest-first" | "oldest-first-fallback";
+  fallbackRotation: string | undefined;
+  rotationsOpened: number;
+  rowsRead: number;
+  /** Decompressed bytes, including rows outside the window and malformed lines. */
+  bytesRead: number;
+  ms: number;
+}
+
+type ReportableRetroLedgerRead = RetroLedgerRetention & Partial<RetroLedgerRead>;
 
 /** Format an injected epoch-ms as ISO-8601: this file's ONE `new Date(` site for that conversion, never a clock
  *  read (test/clock-signature-census.test.ts counts them per file, W1-T2897). */
@@ -133,63 +154,120 @@ export function retroLedgerWindowSince(markerTs: string | undefined, nowMs: numb
 export async function readRetroLedgerNdjson(
   stateDir: string,
   opts: { sinceTs?: string; maxBytes?: number; maxRows?: number } = {},
+  io?: LedgerUnionStreamIO,
 ): Promise<RetroLedgerRead> {
   const maxBytes = opts.maxBytes ?? RETRO_LEDGER_MAX_BYTES;
   const maxRows = opts.maxRows ?? RETRO_LEDGER_MAX_ROWS;
   if (!Number.isSafeInteger(maxBytes) || maxBytes < 1) throw new Error(`retro ledger maxBytes must be a positive safe integer, got ${maxBytes}`);
   if (!Number.isSafeInteger(maxRows) || maxRows < 1) throw new Error(`retro ledger maxRows must be a positive safe integer, got ${maxRows}`);
-  // Map insertion order IS retention order; the value is the line's byte cost. A duplicate is delete+set, so the
-  // newest occurrence owns the slot.
-  const retained = new Map<string, number>();
-  // ONE live cursor: restarting entries() per eviction rewalks deleted slots. Never advance an empty map, since a
-  // completed iterator would not see later insertions.
-  const oldestRows = retained.entries();
-  let bytes = 0;
-  let droppedRows = 0;
-  let droppedBytes = 0;
-  let duplicatesCollapsed = 0;
-  let dedupeEntriesPeak = 0;
+  const started = performance.now();
+  const work = { rotationsOpened: 0, rowsRead: 0, bytesRead: 0 };
+  let fallbackRotation: string | undefined;
 
-  // Dedupe the RETAINED window, not the whole union: the identity map stays bounded and newer duplicates survive.
-  const unionOpts = opts.sinceTs === undefined ? { dedupe: false } : { sinceTs: opts.sinceTs, dedupe: false };
-  for await (const row of openLedgerUnion(stateDir, unionOpts)) {
-    const line = JSON.stringify(row);
-    const priorCost = retained.get(line);
-    if (priorCost !== undefined) {
-      duplicatesCollapsed += 1;
-      retained.delete(line);
-      bytes -= priorCost;
+  for (;;) {
+    let newestFirst = false;
+    let orderLost: string | undefined;
+    let unreadRotations = 0;
+    let unreadRotationBytes: number | undefined = 0;
+    const newer = new Set<string>();
+    const batches: string[][] = [];
+    let retained = new Map<string, number>();
+    // One live iterator per source window. Restarting entries() on each eviction walks deleted slots.
+    let oldestRows = retained.entries();
+    let bytes = 0;
+    let droppedRows = 0;
+    let droppedBytes = 0;
+    let duplicatesCollapsed = 0;
+    let dedupeEntriesPeak = 0;
+
+    const union = openLedgerUnion(stateDir, {
+      sinceTs: opts.sinceTs,
+      dedupe: false,
+      suffixTraversal: {
+        forceOldestFirst: fallbackRotation !== undefined,
+        onOrder: (unorderable) => {
+          fallbackRotation ??= unorderable;
+          newestFirst = fallbackRotation === undefined;
+        },
+        onSourceEnd: ({ rotation, rows, bytes: readBytes }) => {
+          if (rotation) work.rotationsOpened++;
+          work.rowsRead += rows;
+          work.bytesRead += readBytes;
+          if (!newestFirst || retained.size === 0) return;
+          const batch = [...retained.keys()];
+          batches.push(batch);
+          for (const line of batch) newer.add(line);
+          retained = new Map();
+          oldestRows = retained.entries();
+        },
+        stopBeforeRotation: () => droppedRows > 0 || bytes >= maxBytes || newer.size >= maxRows,
+        onSkippedRotation: (size) => {
+          unreadRotations++;
+          unreadRotationBytes = size === undefined || unreadRotationBytes === undefined
+            ? undefined : unreadRotationBytes + size;
+        },
+        onOrderLost: (rotation) => { orderLost = rotation; },
+      },
+    }, io);
+    for await (const row of union) {
+      const line = JSON.stringify(row);
+      if (newer.has(line)) {
+        duplicatesCollapsed++;
+        continue;
+      }
+      const cost = Buffer.byteLength(line, "utf8") + 1;
+      if (retained.delete(line)) {
+        duplicatesCollapsed++;
+        bytes -= cost;
+      }
+      while (retained.size > 0 && (bytes + cost > maxBytes || newer.size + retained.size >= maxRows)) {
+        const [oldest, oldCost] = oldestRows.next().value!;
+        retained.delete(oldest);
+        bytes -= oldCost;
+        droppedRows++;
+        droppedBytes += oldCost;
+      }
+      // The legacy reader keeps a lone oversized row. With newer rows already fixed, this
+      // row instead marks the end of the suffix, even if a still older, smaller row could fit.
+      if (newer.size > 0 && bytes + cost > maxBytes) {
+        droppedRows++;
+        droppedBytes += cost;
+        continue;
+      }
+      retained.set(line, cost);
+      bytes += cost;
+      dedupeEntriesPeak = Math.max(dedupeEntriesPeak, newer.size + retained.size);
     }
-    // +1 for `join`'s separator: a deliberately conservative over-count under a hard ceiling.
-    const cost = Buffer.byteLength(line, "utf8") + 1;
-    // Evict oldest BEFORE retaining. One oversized row still survives alone: an empty map ends the loop.
-    while (retained.size > 0 && (bytes + cost > maxBytes || retained.size >= maxRows)) {
-      const oldest = oldestRows.next().value as [string, number];
-      retained.delete(oldest[0]);
-      bytes -= oldest[1];
-      droppedRows += 1;
-      droppedBytes += oldest[1];
+    if (orderLost !== undefined) {
+      // Compaction can put a replacement ahead of a source already read. Restart on a fresh
+      // listing in legacy order and include both attempts in the I/O measurements.
+      fallbackRotation = orderLost;
+      continue;
     }
-    retained.set(line, cost);
-    bytes += cost;
-    dedupeEntriesPeak = Math.max(dedupeEntriesPeak, retained.size);
+    const rows = newestFirst ? batches.reverse().flat() : [...retained.keys()];
+    const oldest = rows[0] === undefined ? undefined : (JSON.parse(rows[0]) as LedgerRecord).ts;
+    return {
+      ndjson: rows.join("\n"),
+      sinceTs: opts.sinceTs,
+      rowsKept: rows.length,
+      droppedRows,
+      droppedBytes,
+      duplicatesCollapsed,
+      dedupeEntriesPeak,
+      unreadRotations,
+      unreadRotationBytes,
+      oldestKeptTs: typeof oldest === "string" ? oldest : undefined,
+      order: newestFirst ? "newest-first" : "oldest-first-fallback",
+      fallbackRotation,
+      ...work,
+      ms: Math.round(performance.now() - started),
+    };
   }
-
-  const rows = [...retained.keys()];
-  return {
-    ndjson: rows.join("\n"),
-    sinceTs: opts.sinceTs,
-    rowsKept: rows.length,
-    droppedRows,
-    droppedBytes,
-    duplicatesCollapsed,
-    dedupeEntriesPeak,
-  };
 }
 
-/** Report truncation to ledger and stderr. The no-op arm lets callers run unconditionally and tests reach both. */
+/** Record the scan on every retro and surface any truncated window on the ledger and stderr. */
 export function reportRetroLedgerTruncation(
-  read: RetroLedgerRead,
+  read: ReportableRetroLedgerRead,
   ctx: {
     ledgerPath: string;
     runId: string;
@@ -197,11 +275,31 @@ export function reportRetroLedgerTruncation(
     warn?: (message: string) => void;
   },
 ): boolean {
-  if (read.droppedRows <= 0) return false;
-  (ctx.append ?? appendLedger)(ctx.ledgerPath, {
-    run_id: ctx.runId,
-    task_id: "RETRO",
-    step: "retro.ledger_read.truncated",
+  const append = ctx.append ?? appendLedger;
+  const identity = { run_id: ctx.runId, task_id: "RETRO" };
+  const scope = {
+    order: read.order,
+    fallback_rotation: read.fallbackRotation,
+    unread_rotations: read.unreadRotations,
+    unread_rotation_bytes: read.unreadRotationBytes,
+    oldest_kept_ts: read.oldestKeptTs,
+  };
+  if (read.order !== undefined) append(ctx.ledgerPath, {
+    ...identity,
+    step: RETRO_LEDGER_READ_STEP,
+    ...scope,
+    rotations_opened: read.rotationsOpened,
+    rows_read: read.rowsRead,
+    rows_kept: read.rowsKept,
+    bytes_read: read.bytesRead,
+    ms: read.ms,
+  });
+  const unread = unreadRotationNote(read);
+  if (read.droppedRows <= 0 && !unread) return false;
+  append(ctx.ledgerPath, {
+    ...identity,
+    step: RETRO_LEDGER_TRUNCATED_STEP,
+    ...scope,
     since_ts: read.sinceTs,
     rows_kept: read.rowsKept,
     dropped_rows: read.droppedRows,
@@ -215,13 +313,18 @@ export function reportRetroLedgerTruncation(
     `\n### [retro] ledger read truncated: kept ${read.rowsKept} row(s), dropped ${read.droppedRows} ` +
       `older row(s) (${read.droppedBytes} bytes) to stay under ${RETRO_LEDGER_MAX_BYTES} bytes and ` +
       `${RETRO_LEDGER_MAX_ROWS} rows ` +
-      `since ${String(read.sinceTs)}`,
+      `since ${String(read.sinceTs)}.${unread}`,
   );
   return true;
 }
 
+function unreadRotationNote(read: ReportableRetroLedgerRead): string {
+  const count = read.unreadRotations ?? 0;
+  return count > 0 ? ` ${count} older rotation(s) were not read.` : "";
+}
+
 /** Label {@link RetroLedgerRead.ndjson}'s scope: ratifyTelemetry's denominator covers this window only. */
-export function retroLedgerScopeNote(read: RetroLedgerRead): string {
+export function retroLedgerScopeNote(read: ReportableRetroLedgerRead): string {
   const window = read.sinceTs === undefined ? "the whole ledger corpus" : `the ledger since ${read.sinceTs}`;
   const truncation =
     read.droppedRows > 0
@@ -229,7 +332,7 @@ export function retroLedgerScopeNote(read: RetroLedgerRead): string {
         `${RETRO_LEDGER_MAX_BYTES}-byte and ${RETRO_LEDGER_MAX_ROWS}-row read budgets, so this window is itself ` +
         `incomplete at its old end.`
       : "";
-  return `\n_Scope: counted over ${window} — ${read.rowsKept} row(s), not over all history._${truncation}`;
+  return `\n_Scope: counted over ${window} — ${read.rowsKept} row(s), not over all history._${truncation}${unreadRotationNote(read)}`;
 }
 
 /** The reduced summary of ONE run (all lines sharing a run_id). */
@@ -1299,6 +1402,7 @@ export interface MastCategoryDistribution {
   byCategory: Record<string, number>;
   /** Every unmapped failure verdict, named and visible, never folded into a guessed category. */
   unmapped: Record<string, number>;
+  unmappedMembers: Pick<RunSummary, "runId" | "taskId" | "verdict" | "subtype">[];
   /** Standing rule 28: members whose PR merged despite a blocked verdict, never counted above. */
   reconciled: ReconciledCensusMember[];
   /** Members the census could not join to merge state — unconfirmed, never counted as failures. */
@@ -1323,6 +1427,7 @@ export function mastCategoryDistribution(
 ): MastCategoryDistribution {
   const byCategory: Record<string, number> = {};
   const unmapped: Record<string, number> = {};
+  const unmappedMembers: MastCategoryDistribution["unmappedMembers"] = [];
   const unconfirmed: Record<string, number> = {};
   const reconciled: ReconciledCensusMember[] = [];
   for (const r of runs) {
@@ -1341,12 +1446,15 @@ export function mastCategoryDistribution(
     } else {
       const key = r.subtype ? `${r.verdict}:${r.subtype}` : r.verdict;
       unmapped[key] = (unmapped[key] ?? 0) + 1;
+      unmappedMembers.push({ runId: r.runId, taskId: r.taskId, verdict: r.verdict,
+        ...(r.subtype !== undefined ? { subtype: r.subtype } : {}) });
     }
   }
   reconciled.sort((a, b) => (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
   return {
     byCategory: sortedCountRecord(byCategory),
     unmapped: sortedCountRecord(unmapped),
+    unmappedMembers,
     reconciled,
     unconfirmed: sortedCountRecord(unconfirmed),
     mergeStateSource: mergeState.source,
@@ -1405,6 +1513,8 @@ export function mastDistributionTable(
       ? "Unmapped verdict classes (named, never guessed):"
       : "Unmapped verdict classes: (none)",
     ...unmappedLines,
+    ...(dist.unmappedMembers.length ? ["", "Unmapped verdict members:",
+      ...dist.unmappedMembers.map((m) => `- ${m.taskId} (${m.runId}): verdict=${m.verdict}${m.subtype !== undefined ? `, subtype=${m.subtype}` : ""}`)] : []),
     "",
     ...mergeStateLines(dist, unavailableReason),
   ].join("\n");
@@ -1702,7 +1812,7 @@ function reconWithoutSpec(records: LedgerRecord[], runs: RunSummary[]): ReconWit
   const inScope = new Set(runs.map((r) => r.runId));
   const marks = records.filter((r) => r.step === "dispatch.task_record" && inScope.has(r.run_id ?? ""));
   if (marks.length === 0) return { kind: "unmeasured" };
-  return { kind: "measured", runIds: [...new Set(marks.filter((r) => r.state === "absent").map((r) => r.run_id!))].sort() };
+  return { kind: "measured", runIds: [...new Set(marks.filter((r) => r.state === "absent" && r.delivery !== "inline").map((r) => r.run_id!))].sort() };
 }
 
 function renderReconWithoutSpec(r: ReconWithoutSpec): string {
@@ -1757,6 +1867,7 @@ export interface RetroGather {
   taskDefectCounts: Record<string, number>;
   /** W1-T105: unharvested follow-ups over the FULL ledger, deduped against `opts.openTitles`. */
   followups: FollowupHarvest;
+  findingNextActions?: ReturnType<typeof findingNextActionStates>;
   /** Read failures in the retained window, including before publication advanced the marker. */
   followupRecordCheckErrors?: string[];
   /** Lifetime mutation kill/survive/escape record over the FULL ledger (W1-T393/D-10). */
@@ -1771,6 +1882,7 @@ export interface RetroGather {
   closureByClass: ClassClosure[];
   guardFireCounts: GuardFireCount[];
   reconWithoutSpec: ReconWithoutSpec;
+  priorLedgerRead?: string;
 }
 
 /** The deterministic gather. Pure over injected `github`; without it `shipped` is ledger-only, unasserted. */
@@ -1788,6 +1900,7 @@ export function buildGather(opts: {
   priorMastCategoryCounts?: Record<string, number>;
   /** Open titles and proposal text for follow-up dedup (W1-T105 iv); omit and every follow-up mints. */
   openTitles?: string[];
+  planOrigins?: { id: string; origin?: string }[];
   /** Loaded mounts table (W1-T250); omit and `weeklyBurnByModelClass` is omitted. */
   mounts?: Mounts;
   /** Epoch ms defining "this week", injected so buildGather stays pure. Ignored without `mounts`. */
@@ -1802,6 +1915,12 @@ export function buildGather(opts: {
 }): RetroGather {
   const records = parseLedger(opts.ledgerNdjson);
   const followupRecords = opts.followupLedgerNdjson !== undefined ? parseLedger(opts.followupLedgerNdjson) : records;
+  const priorRead = latestRetroLedgerRead(records);
+  const priorLedgerRead = priorRead && [priorRead.rotations_opened, priorRead.unread_rotations, priorRead.rows_read,
+    priorRead.rows_kept, priorRead.bytes_read, priorRead.ms].every((value) => typeof value === "number")
+    ? `Previous ledger read opened ${priorRead.rotations_opened} rotations, skipped ${priorRead.unread_rotations}, ` +
+      `and kept ${priorRead.rows_kept} of ${priorRead.rows_read} lines read (${priorRead.bytes_read} bytes, ${priorRead.ms} ms).`
+    : undefined;
   const runs = gatherRuns(records);
   const inWindow = opts.sinceTs ? runs.filter((r) => r.startTs > opts.sinceTs!) : runs;
   const runCap = opts.maxRunsPerPass ?? RETRO_MAX_RUNS_PER_PASS;
@@ -1824,6 +1943,7 @@ export function buildGather(opts: {
   const proceduralCandidates = mineProceduralCandidates(merged, records);
   const failedReviewFeedback = failedReviewFeedbackForRuns(scoped, records);
   const followups = mineFollowups(followupRecords, opts.openTitles ?? []);
+  const findingNextActions = findingNextActionStates(followupRecords.filter(row => row.step === "review.finding_routed"), opts.planOrigins ?? []);
   const followupRecordCheckErrors = records
     .filter(r => r.step === "followup.record_check_unavailable")
     .map(r => `${r.ts ?? "unknown time"}: ${String(r.error)}`);
@@ -1837,6 +1957,7 @@ export function buildGather(opts: {
   return {
     sinceTs: opts.sinceTs,
     totalRuns: scoped.length,
+    ...(priorLedgerRead === undefined ? {} : { priorLedgerRead }),
     consumedThroughTs,
     runsDeferred,
     byType: aggregateByType(scoped),
@@ -1874,6 +1995,7 @@ export function buildGather(opts: {
     // The FULL ledger, never `scoped`: a followup must survive past the marker window, and
     // W1-T1013 makes "full" the archive ∪ live union, because rotation truncates the live file.
     followups,
+    findingNextActions,
     ...(followupRecordCheckErrors.length > 0 ? { followupRecordCheckErrors } : {}),
     // FULL `records`: a LIFETIME figure truncated to one cycle is not a lifetime figure (D-10).
     mutationGateLifetime: mutationGateLifetime(records),
@@ -1964,6 +2086,7 @@ export function renderGather(g: RetroGather): string {
         ]
       : []),
     `Runs in scope: ${g.totalRuns}`,
+    ...(g.priorLedgerRead === undefined ? [] : [g.priorLedgerRead]),
     `Verdicts: ${JSON.stringify(g.verdicts)}`,
     `LEARNINGS entries: ${g.learningsNow} now (${g.learningsNow - g.learningsAtMarker} added since marker)`,
     renderReconWithoutSpec(g.reconWithoutSpec),
@@ -2021,6 +2144,7 @@ export function renderGather(g: RetroGather): string {
     renderSkillDrafts(g.skillDrafts),
     "",
     renderFollowupCandidates(g.followups),
+    ...(g.findingNextActions ?? []).map(row => `Finding ${row.finding_id}: ${row.state}${"linkedTaskId" in row ? ` ${row.linkedTaskId}` : ""}; owner ${row.task_id} ${row.pr_url}; next: ${row.next_action}`),
     ...(g.followupRecordCheckErrors?.length ? [
       "", "Origin/main record checks were unavailable; the absent-record routing arm was inactive:",
       ...g.followupRecordCheckErrors.map(error => `- ${error}`),
@@ -2070,9 +2194,6 @@ export interface PlanHealthReport {
 export type QuietOpenCensus =
   | { kind: "counted"; count: number; oldestAgeDays: number | null; undated: number }
   | { kind: "unreadable"; reason: string };
-
-/** A queued draft must be older than this many days before it can be quiet-open. */
-export const PLAN_HEALTH_QUIET_AGE_DAYS = 30;
 
 /** What quietOpenState needs beyond merge credit, which the sweep's own `isMerged` decides. */
 export type QuietFacts = Omit<Parameters<typeof quietOpenState>[1], "merged">;
@@ -2153,13 +2274,17 @@ export function readQuietFactsFromPlanHistory(tasks: readonly Task[], nowMs: num
 
 /** Re-lint open tasks into Architect proposals (Standing rule 20). `isMerged` decides shipped state,
  * yamlMergedFallback is test-only; unresolved reads stay advisory, retired tasks are excluded (W1-T3076(a)).
- * A quiet-open draft is counted instead of linted; only `readQuietFacts` does I/O. */
+ * A quiet-open draft is counted instead of linted. */
 export function planHealthSweep(
   tasks: Task[],
   optsFor: (task: Task) => LintOpts = () => ({}),
   isMerged: (task: Task) => boolean = yamlMergedFallback,
   readQuietFacts: (candidates: readonly Task[]) => QuietFactsRead = readQuietFactsFromPlanHistory,
+  policyFile: string = installPolicyPath(),
 ): PlanHealthReport {
+  const quietAgeDays = fsMarker.existsSync(policyFile)
+    ? loadPolicy(policyFile).values.retro.planHealthQuietAgeDays ?? DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS
+    : DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS;
   const flags: PlanHealthFlag[] = [];
   const correctiveTasks: CorrectiveTaskProposal[] = [];
   const open = tasks.filter(
@@ -2168,14 +2293,14 @@ export function planHealthSweep(
   // The classifier, granted every fact it could want: history is read only for a task that could be quiet.
   const candidates = open.filter(
     (task) =>
-      quietOpenState(task, { ageDays: Infinity, merged: false, rescoped: false, findingRecorded: false }, PLAN_HEALTH_QUIET_AGE_DAYS) ===
+      quietOpenState(task, { ageDays: Infinity, merged: false, rescoped: false, findingRecorded: false }, quietAgeDays) ===
       "quiet-open",
   );
   const read = readQuietFacts(candidates);
   const quietAges: number[] = [];
   for (const task of open) {
     const facts = read.kind === "read" ? read.facts.get(task.id) : undefined;
-    if (facts && quietOpenState(task, { ...facts, merged: false }, PLAN_HEALTH_QUIET_AGE_DAYS) === "quiet-open") {
+    if (facts && quietOpenState(task, { ...facts, merged: false }, quietAgeDays) === "quiet-open") {
       quietAges.push(facts.ageDays);
       continue;
     }
@@ -2760,61 +2885,6 @@ export function renderProceduralCandidates(candidates: ProceduralCandidate[]): s
 // Operator requirement: follow-up research, actions and tasks "get added to the plan". run-task.ts ledgers each
 // `## Follow-ups` entry as `report.followups`; this mines them into proposals (§12 rule 27, W1-T2456).
 
-export interface StandingRetroDebt {
-  entries: { number: number; text: string; ageCycles: number }[];
-  openCount: number;
-  dwellCycles: number;
-}
-
-const COUNT_WORDS = ["zero", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten", "eleven", "twelve", "thirteen",
-  "fourteen", "fifteen", "sixteen", "seventeen", "eighteen", "nineteen"];
-const TENS_WORDS = ["twenty", "thirty", "forty", "fifty", "sixty", "seventy", "eighty", "ninety"];
-
-/**
- * A count below a hundred, in digits or words; -1 otherwise, matching no corpus.
- * W1-T18132: the word list stopped at twenty, failing every retro past it.
- */
-function countFromWords(written: string): number {
-  if (/^\d+$/.test(written)) return Number(written);
-  const [first, second, ...more] = written.toLowerCase().split(/[- ]/);
-  const tens = TENS_WORDS.indexOf(first!);
-  if (more.length > 0) return -1;
-  if (tens < 0) return second === undefined ? COUNT_WORDS.indexOf(first!) : -1;
-  const ones = second === undefined ? 0 : COUNT_WORDS.indexOf(second);
-  return ones > 9 || ones < 0 || (second !== undefined && ones === 0) ? -1 : (tens + 2) * 10 + ones;
-}
-
-/** Read the numbered standing corpus, including tombstones, and verify its declared totals. */
-export function readStandingRetroDebt(masterPlan: string): StandingRetroDebt {
-  const header = "**(j) THE STANDING DEBT LINE — EACH ENTRY WITH ITS AGE IN CYCLES";
-  const start = masterPlan.indexOf(header);
-  if (start < 0 || masterPlan.indexOf(header, start + header.length) >= 0) {
-    throw new Error("standing-debt section missing or ambiguous");
-  }
-  const section = masterPlan.slice(start);
-  const summary = /\*\*([A-Za-z]+(?:[- ][A-Za-z]+)?|\d+) entr(?:y is|ies are) open, with a combined dwell of (\d{1,3}(?:,\d{3})+|\d+) cycles?\*\*/.exec(section);
-  if (!summary) throw new Error("standing-debt count or format changed");
-  const declaredCount = countFromWords(summary[1]!);
-  const body = section.slice(0, summary.index);
-  const markers = [...body.matchAll(/\*\*\((\d+)\)\*\*/g)];
-  if (markers.length === 0) throw new Error("standing-debt numbered corpus missing");
-  const entries: StandingRetroDebt["entries"] = [];
-  for (let i = 0; i < markers.length; i++) {
-    const marker = markers[i]!;
-    if (Number(marker[1]) !== i + 1) throw new Error("standing-debt numbered identity changed");
-    const text = body.slice(marker.index! + marker[0].length, markers[i + 1]?.index ?? body.length).trim();
-    if (/^struck by R\d+\b/.test(text)) continue;
-    const ages = [...text.matchAll(/\*\*AGE: (\d+) cycles?\b/g)];
-    if (ages.length !== 1) throw new Error(`standing-debt entry ${i + 1} age missing or ambiguous`);
-    entries.push({ number: i + 1, text, ageCycles: Number(ages[0]![1]) });
-  }
-  const dwellCycles = entries.reduce((total, entry) => total + entry.ageCycles, 0);
-  if (entries.length !== declaredCount || dwellCycles !== Number(summary[2]!.replaceAll(",", ""))) {
-    throw new Error("standing-debt entries do not match declared count and dwell");
-  }
-  return { entries, openCount: entries.length, dwellCycles };
-}
-
 /** One followup entry off a `report.followups` event, with provenance and a stable `entryId`. */
 export interface FollowupCandidate {
   entryId: string;
@@ -2911,7 +2981,10 @@ function decorativeStatusFlipReason(text: string): string | undefined {
  * Entry id run_id:ts:index (W1-T2252) prevents collisions across call sites. openTitles dedupes covered work. */
 export function mineFollowups(records: LedgerRecord[], openTitles: string[] = []): FollowupHarvest {
   const processed = new Set<string>();
+  const routeKey = (row: LedgerRecord) => JSON.stringify([row.finding_id, row.head_sha, row.review_decision_digest]);
+  const unknownRoutes = new Set<string>();
   for (const r of records) {
+    if (r.step === "review.finding_routed" && r.route === "unknown") unknownRoutes.add(routeKey(r));
     if (r.step === "followup.harvested" || r.step === "followup.deduped") {
       const id = typeof r.entry_id === "string" ? r.entry_id : undefined;
       if (id) processed.add(id);
@@ -2923,15 +2996,19 @@ export function mineFollowups(records: LedgerRecord[], openTitles: string[] = []
   const deduped: FollowupCandidate[] = [];
   const harvestLines: LedgerLine[] = [];
   for (const r of records) {
-    if (r.step !== "report.followups") continue;
-    const entries = Array.isArray(r.entries) ? (r.entries as Array<{ type?: string; text?: string }>) : [];
+    const routed = r.step === "review.finding_routed";
+    if (routed && (r.route !== "follow-up" || unknownRoutes.has(routeKey(r)))) continue;
+    if (r.step !== "report.followups" && !routed) continue;
+    const entries = routed ? [{ type: "task", text: `Review finding ${r.finding_id}: ${r.pr_url} head ${r.head_sha}, ${r.path}:${r.line}. ${String(r.mechanism ?? "").slice(0, 500)}` }] :
+      Array.isArray(r.entries) ? (r.entries as Array<{ type?: string; text?: string }>) : [];
     entries.forEach((e, i) => {
       const type = e?.type;
       const text = e?.text;
       if (type !== "research" && type !== "task" && type !== "action") return;
       if (typeof text !== "string" || !text.trim()) return;
-      const entryId = `${r.run_id ?? "?"}:${r.ts ?? "?"}:${i}`;
+      const entryId = routed ? `finding:${r.finding_id}` : `${r.run_id ?? "?"}:${r.ts ?? "?"}:${i}`;
       if (processed.has(entryId)) return;
+      processed.add(entryId);
       const candidate: FollowupCandidate = {
         entryId,
         type,

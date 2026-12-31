@@ -23,6 +23,7 @@ import {
   publishReadModelGeneration, readModelPointerPath, releaseLease,
 } from "./read-model-db.js";
 import { writeAtomic } from "./fs-race-safe.js";
+import { VIEWS_SERVED_BY_DEFAULT } from "./views.js";
 
 export const READ_MODEL_SWITCHES_FILENAME = "switches.json";
 export const READ_MODEL_SWITCH_STEP = "read_model.switch";
@@ -54,7 +55,7 @@ export function readModelSwitchesPath(stateDir: string): string {
   return join(stateDir, READ_MODEL_DIRNAME, READ_MODEL_SWITCHES_FILENAME);
 }
 
-/** The switches in force: an absent file means everything on, as shipped. A malformed one throws. */
+/** An absent file leaves the projector on and every view at its default. A malformed file throws. */
 export function readReadModelSwitches(stateDir: string): ReadModelSwitches {
   const path = readModelSwitchesPath(stateDir);
   if (!existsSync(path)) return { projector: "on", views: {} };
@@ -104,7 +105,9 @@ function switchCommand(stateDir: string, args: string[], out: (l: string) => voi
     error(`rmd read-model switch: ${readModelSwitchesPath(stateDir)} is unreadable (${(err as Error).message}); fix or delete it first`);
     return 1;
   }
-  const previous = projector ? switches.projector : processMode ? String(switches.process ?? "thread") : switches.views[target] ?? "serve";
+  const previous = projector ? switches.projector
+    : processMode ? String(switches.process ?? "thread")
+    : switches.views[target] ?? (VIEWS_SERVED_BY_DEFAULT.includes(target) ? "serve" : "off");
   if (projector) switches.projector = mode as ProjectorSwitch;
   else if (processMode) switches.process = mode;
   else switches.views[target] = mode as ViewSwitch;

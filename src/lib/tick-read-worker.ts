@@ -15,7 +15,7 @@ export { createPlanRevisionStore, type PlanRevision, type PlanRevisionStore, typ
 import { readPlaneWorkerInput, readPlaneWorkerLog, runReadPlaneWorker } from "./read-plane.worker.js";
 import { runsBundled, startWorker } from "./child-entry-argv.js";
 import { execFile, execFileSync, spawnSync } from "node:child_process";
-import { ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, githubInstallationBudget, GhPaceFloorStandDownError } from "./github-transport.js";
+import { ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, githubInstallationBudget, ghReadCadenceWindowS, GhPaceFloorStandDownError } from "./github-transport.js";
 import type { InstallationBudgetThreadInput } from "./github-installation-budget.js";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
@@ -25,7 +25,7 @@ import { createBoardSnapshotCache } from "./board-snapshot-cache.js";
 import { createChangedFilesCache } from "./changed-files-cache.js";
 import { readFileIfExists } from "./fs-race-safe.js";
 import { escalationIssueClass, escalationListingIsRouted, escalationRecommendedNoEffect, escalationTaskId, issueGatewayRepository, issueUrlRepository, pooledIssueIsCodeRepositorys, ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, type AsyncIssueGateway, type IssueGateway, type OpenIssue, prReferentFromIssueText, escalationHeadSha } from "./escalate.js";
-import { checkRunsRestArgs, rememberCheckRunPages, createGhCallPacer, fetchOpenPrsRest, fetchOpenPrsRestSteps, type OpenPrRest, hydrateMergeConflictEvidenceSteps, hydratePlanFilingFilesSteps, hydrateSupersessionVerdictsSteps, hydrateWorkflowRunsSteps, runsWithUnfinishedJobs, hydrateMergeStateObservationsSteps, hydrateScannerBlockerObservationsSteps, hydrateCodeqlHeadAlertsSteps, codeqlCheckFailed, securityMergePolicyRefusal, isHumanHoldCandidate, isScannerBlockerCandidate, isReviewQueueHoldCandidate, classifyChangesRequested, pullReviewsRestArgs, paceGhEntryAsync, hydrateReviewReuseFactsSteps, type GhApiFetcher, type GhCallPacer, createPlanFilingFileCache, loadPlanFilingFileCache, PLAN_FILING_FILE_CACHE_MAX_ENTRIES, PLAN_FILING_FILE_MISS_CAP, type PlanFilingFileCache, type PlanFilingFileObservation, combinedStatusRestArgs, openPrsRestArgs, MERGE_STATE_HYDRATION_CAP, SCANNER_BLOCKER_HYDRATION_CAP, REVIEW_QUEUE_HOLD_READ_CAP, CODEQL_HEAD_ALERT_HYDRATION_CAP, WORKFLOW_RUN_HYDRATION_CAP, type MergeStateObservation, createHeadReadGate, recordHeadReadCounts, withHeadsInView, type HeadReadGate, headRepositoryRefusal, ownHeadRows, type LeftToPerson, type RestPullRow } from "./open-prs-rest.js";
+import { checkRunsRestArgs, rememberCheckRunPages, createGhCallPacer, fetchOpenPrsRest, fetchOpenPrsRestSteps, type OpenPrRest, hydrateMergeConflictEvidenceSteps, hydratePlanFilingFilesSteps, hydrateSupersessionVerdictsSteps, hydrateWorkflowRunsSteps, runsWithUnfinishedJobs, hydrateMergeStateObservationsSteps, hydrateScannerBlockerObservationsSteps, hydrateCodeqlHeadAlertsSteps, codeqlCheckFailed, securityMergePolicyRefusal, isHumanHoldCandidate, isScannerBlockerCandidate, isReviewQueueHoldCandidate, classifyChangesRequested, pullReviewsRestArgs, paceGhEntryAsync, hydrateReviewReuseFactsSteps, type GhApiFetcher, type GhCallPacer, createPlanFilingFileCache, loadPlanFilingFileCache, PLAN_FILING_FILE_CACHE_MAX_ENTRIES, derivePlanFilingFileMissCap, planFilingFileReadCost, type PlanFilingFileCache, type PlanFilingFileObservation, combinedStatusRestArgs, openPrsRestArgs, MERGE_STATE_HYDRATION_CAP, SCANNER_BLOCKER_HYDRATION_CAP, REVIEW_QUEUE_HOLD_READ_CAP, CODEQL_HEAD_ALERT_HYDRATION_CAP, WORKFLOW_RUN_HYDRATION_CAP, type MergeStateObservation, createHeadReadGate, recordHeadReadCounts, withHeadsInView, type HeadReadGate, headRepositoryRefusal, ownHeadRows, type LeftToPerson, type RestPullRow } from "./open-prs-rest.js";
 import { leftToPersonRecorder } from "./left-to-person.js";
 import { peekChangedHeads, pruneAcknowledgedChangedHeads } from "./github-event-wake.js";
 import { readDrainLock } from "./drain-lock.js";
@@ -41,9 +41,9 @@ import { classifyLogFetchFailure, logFetchRetryAtMs, readCheckRunOutputAsync } f
 import { createSizedMemo } from "./ledger-union.js";
 import { liveLedgerRowsNow } from "./live-ledger-tail.js";
 import { type BoardItem } from "./board-review.js";
-import { loadPlan, DEFAULT_RISK, readBlobsAtRefAsync, type MergedResolver, type Plan, type Task } from "./plan.js";
+import { loadPlan, unmetDependencies, DEFAULT_RISK, readBlobsAtRefAsync, type MergedResolver, type Plan, type Task } from "./plan.js";
 import { cappedOverrideFromLedger, postedArmFactsFromLedger, lastPendingReviewStatusFromLedger, assessPendingReviewOwner, priorReviewVerdictFromLedger, reviewClaimUnseenHere, reviewLedgerKeyFor, reviewLiveStatusWriterRun, reviewRowNamesPr, reviewRunThrew, reviewStatusEndedRun, UNFILED_RUN_SENTINEL, planFilingFromChangedFiles, bodyReviewContractDigest, reviewContractDigest, reviewTaskNarrative, reviewInputDigest, isCriterionRefusal, type PendingReviewOwnerAssessment, type PendingReviewStatusRecord, type CriterionVerdict, type CriterionRefusal } from "./review.js";
-import { type ProjectPlanPhases, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, buildCommitTrailerIndex, planCreditOverridePath, type CommitTrailerIndexReader, deriveStatus, isGhRateLimitError, projectPlan, readLedgerLines, type DeriveDeps, type GitHub, isBookkeepingOnlyChangeset, type PrRef, type StatusProjection, taskIdFromRunBranch, creditsByAnchoredTrailer, readMergeCreditedTaskIds, readRequiredStatusCheckContextsAsync, isPlanTextDeliverable, type RequiredContextsRead } from "./status.js";
+import { type ProjectPlanPhases, buildBatchedGithub, defaultCreditStorePath, loadCreditStore, buildCommitTrailerIndex, planCreditOverridePath, type CommitTrailerIndexReader, deriveStatus, isGhRateLimitError, projectPlan, readLedgerLines, type DeriveDeps, type GitHub, isBookkeepingOnlyChangeset, type PrRef, type StatusProjection, taskIdFromRunBranch, creditsByAnchoredTrailer, readMergeCreditedTaskIdsAsync, readRequiredStatusCheckContextsAsync, isPlanTextDeliverable, type RequiredContextsRead } from "./status.js";
 import { RUNNER_TIMEOUT_LINE, actionableGateFailuresFromReasons, cancelledRequiredCheckNames, withoutDownstreamGateFailure, earlyRedEvidenceRollup, checksStateFromRollup, checksPendingSinceFromRollup, checksGreenSinceFromRollup, ciStartedAtFromRollup, dedupeRollupByLatestAttempt, fixLedgerRowsForHead, fixRoundTally, listRetirableEscalationIssues, listRetirableEscalationIssuesAsync, operatorVerdictEvidence, REQUIRED_CHECK_FAIL, closedPrFacts, type ClosedPrFact, redQualityGateNames, pendingQualityGateNames, dependabotCheckStates, usableInstrumentEntanglementPaths, type ActionableGateFailure, type CancelledRequiredCheck, type CiFailure, type CiLogUnavailableCause, MAX_CI_LOG_FAILURE_DETAIL, type CiTailSource, type CiAnnotationFallback, type CreditCandidate, type EscalationReconcileCandidate, type EscalationConditionEvidence, escalationNamedChecks, escalationAsksOnlyAboutTask, MAX_ESCALATION_CLOSES_PER_CYCLE, type InstrumentEntanglementPaths, type OpenPrView, type StrikeAttempt, DEFAULT_FIX_CLASSES, checkJobId, corroboratedIneligibility, creditSubjectIsImplementation, isPostReviewDiffCeilingRefusal, isRetryableReviewThrow, codeScanningHeadSettled, reviewInputLoopFacts, REVIEW_INPUT_ADMISSION_BACKSTOP, type ReviewSetupRefusal, type BaseChangedFiles } from "./sweep.js";
 import { loadedReviewerCodeSha } from "./reviewer-health.js";
 import { readCiGateRequiredNames, readPostedGates, resolveCiGateRequiredSource, type CiGateRequiredSource } from "./ci-gate-required.js";
@@ -1927,7 +1927,7 @@ function introducedTaskIdsFromPlanPaths(paths: readonly string[]): string[] {
 }
 
 /**
- * Task identity shared by direct review and the board: exact trailer wins; a positive plan-only filing is
+ * Task identity shared by direct review and the board: an applicable trailer wins; a positive plan-only filing is
  * unattributed; else the run branch.
  */
 export { resolveReviewTaskId };
@@ -1940,7 +1940,7 @@ export { PR_PENDING_PLACEHOLDER, usesUntaskedReviewMetadata };
  * Why: docs/forensics/tick-read-worker.md#resolveopenprtaskid
  */
 function resolveOpenPrTaskId(pr: RawOpenPr, planOnlyFiling: boolean): string | undefined {
-  return resolveReviewTaskId(pr.body ?? "", pr.headRefName, planOnlyFiling);
+  return resolveReviewTaskId(pr.body ?? "", pr.headRefName, planOnlyFiling, pr.number);
 }
 
 /** W1-T15880: a taskless or `unfiled` PR reads its `PR-<n>` rows, never rows keyed by the shared sentinel. */
@@ -2334,7 +2334,7 @@ export function* openPrViewSteps(
     assessPendingOwner?: (record: PendingReviewStatusRecord) => PendingReviewOwnerAssessment;
     /** Process-lifetime complete-read cache; the daemon owns one for all of its poll passes. */
     planFilingFileCache?: PlanFilingFileCache;
-    /** Primary per-pass miss bound. Production reuses the existing cheap-lane admission bound. */
+    /** Explicit per-pass read bound; absent, learn it from hydration timings and the read plane. */
     planFilingFileMissCap?: number;
     /** Bounded classification telemetry; production de-duplicates unchanged head/source pairs. */
     onPlanFilingClassification?: (event: PlanFilingClassificationEvent) => void;
@@ -2349,6 +2349,8 @@ export function* openPrViewSteps(
     /** W1-T3585: the daemon's own freshly-derived merged set, so {@link currentPlanIneligibilityReason} resolves unmet
      *  deps as `isDispatchEligible` would. Omitted: `planResequenceIneligible` stays `undefined` (fail closed). */
     isMerged?: MergedResolver;
+    readCredited?: (path: string, opts: { candidates: ReadonlySet<string> }) =>
+      { credited: ReadonlySet<string> } | Promise<{ credited: ReadonlySet<string> }>;
     stageReuse?: OpenPrStageReuse;
     /** W1-T12530: each stage's wall time is added here, for `sweep_light.pre_review_timing`. */
     stagesMs?: Record<string, number>;
@@ -2359,8 +2361,10 @@ export function* openPrViewSteps(
   let stageStart = systemClock.now();
   const lap = (stage: string) => {
     const now = systemClock.now();
-    if (deps.stagesMs) deps.stagesMs[stage] = (deps.stagesMs[stage] ?? 0) + now - stageStart;
+    const elapsedMs = now - stageStart;
+    if (deps.stagesMs) deps.stagesMs[stage] = (deps.stagesMs[stage] ?? 0) + elapsedMs;
     stageStart = now;
+    return elapsedMs;
   };
   const assessPendingOwner =
     deps.assessPendingOwner ??
@@ -2442,19 +2446,45 @@ export function* openPrViewSteps(
   // W1-T2864: the local emitter receipt is the zero-request positive; other PRs use the bounded REST hydrator.
   const emitterPlanFilings = new Map(raw.map((pr) => [pr.number, isPlanOnlyFilingPr(ledger, pr.url)]));
   const planFilingFileCache = deps.planFilingFileCache ?? createPlanFilingFileCache();
+  const filingCandidates = raw
+    .filter((pr) => emitterPlanFilings.get(pr.number) !== true)
+    .map((pr) => ({
+      number: pr.number, headRefOid: pr.headRefOid, nominated: resolveOpenPrTaskId(pr, false) === undefined,
+    }));
+  const uncachedHeads = filingCandidates.filter((pr) =>
+    !planFilingFileCache.entries.has(`${owner}/${repo}#${pr.number}@${pr.headRefOid}`)).length;
+  const installation = githubInstallationBudget();
+  const inputs = {
+    uncachedHeads,
+    readCostMs: planFilingFileReadCost(ledger, `${owner}/${repo}`),
+    cadenceMs: ghReadCadenceWindowS() * 1000,
+    readGapMs: installation.readGapMs(),
+    quotaReads: installation.admit().ok ? installation.allowance() : 0,
+  };
+  const learned = derivePlanFilingFileMissCap(inputs);
+  const missCap = deps.planFilingFileMissCap ?? learned.bound;
   const planFilingFiles = yield* hydratePlanFilingFilesSteps(
-    owner,
-    repo,
-    raw
-      .filter((pr) => emitterPlanFilings.get(pr.number) !== true)
-      .map((pr) => ({
-        number: pr.number, headRefOid: pr.headRefOid, nominated: resolveOpenPrTaskId(pr, false) === undefined,
-      })),
-    fetch,
-    planFilingFileCache,
-    { missCap: deps.planFilingFileMissCap ?? PLAN_FILING_FILE_MISS_CAP },
+    owner, repo, filingCandidates, fetch, planFilingFileCache, { missCap },
   );
-  lap("plan_filing_files");
+  const hydrationElapsedMs = lap("plan_filing_files");
+  const attemptedReads = [...planFilingFiles.values()].filter((observation) =>
+    observation.state === "complete" ? observation.cache === "miss" : observation.reason !== "per-pass-cap").length;
+  // Through the caller's log: a view built without one leaves the ledger as it found it.
+  deps.log?.("sweep.plan_filing_file_bound", {
+    repository: `${owner}/${repo}`, bound: missCap,
+    read_timing: { elapsed_ms: hydrationElapsedMs, reads: attemptedReads },
+    inputs: { ...inputs, readCostMs: inputs.readCostMs ?? null, quotaReads: inputs.quotaReads ?? null },
+    sources: {
+      uncachedHeads: "open PR heads minus emitter receipts and head-keyed planFilingFileCache.entries",
+      readCostMs: "sweep.plan_filing_file_bound ledger read_timing: plan_filing_files hydration elapsed_ms / reads",
+      cadenceMs: "ghReadCadenceWindowS()",
+      readGapMs: "githubInstallationBudget().readGapMs()",
+      quotaReads: "githubInstallationBudget().admit() and allowance()",
+    },
+    basis: deps.planFilingFileMissCap !== undefined ? "explicit" : learned.fallback.length > 0 ? "fallback" : "learned",
+    fallback_inputs: learned.fallback,
+    fallback_bound: learned.fallback.length > 0 ? learned.bound : null,
+  });
   const dependencyMainIdentities = yield* hydrateDependencyMainIdentitiesSteps(
     owner, repo, raw, planFilingFiles, io.dependencyIdentityRead ?? fetch, planFilingFileCache,
   );
@@ -2723,6 +2753,18 @@ export function* openPrViewSteps(
     });
   }
   lap("review_metadata_recovery");
+  const { isMerged, readCredited } = deps;
+  const candidates = new Set<string>();
+  if (mainPlan && isMerged && readCredited) {
+    for (const { taskId } of reviewSubjects) {
+      const task = taskId ? mainPlan.byId.get(taskId) : undefined;
+      if (!task || task.status === "blocked") continue;
+      for (const id of unmetDependencies(mainPlan, task, isMerged)) candidates.add(id);
+    }
+  }
+  const credit = readCredited && candidates.size > 0
+    ? (yield* step(() => readCredited(ledgerPath, { candidates }))).credited
+    : new Set<string>();
   const views: ClassifiedOpenPrView[] = reviewSubjects.map((subject) => {
     const { pr, planFiling, taskId, reviewLedgerKey, inputDigest, refusal } = subject;
     const taskRecord = taskId ? mainPlan?.byId.get(taskId) : undefined;
@@ -2732,7 +2774,7 @@ export function* openPrViewSteps(
     const resequence =
       mainPlan && taskRecord && deps.isMerged
         ? corroboratedIneligibility(mainPlan, taskRecord, deps.isMerged, (ids) =>
-            ids.length === 0 ? new Set<string>() : readMergeCreditedTaskIds(ledgerPath, { candidates: ids }).credited,
+            new Set(ids.filter((id) => credit.has(id))),
           )
         : undefined;
     const planResequenceIneligible = resequence?.reason;
@@ -3161,7 +3203,7 @@ export function buildOpenPrViewsAsync(
   // W1-T12530: every per-PR read goes through the pacer, because a stage's reads now start together.
   const paced: GhApiFetcher = (args, onRateLimit) => paceGhEntryAsync(deps.pacer, isGhRateLimitError, async () => transport(args, onRateLimit));
   const ciFailures = deps.fetchCiFailureEvidence ?? deps.fetchCiFailureEvidenceAsync ?? fetchCiFailuresAsync;
-  return runStepsAsync(openPrViewSteps(owner, repo, ledgerPath, deps, {
+  return runStepsAsync(openPrViewSteps(owner, repo, ledgerPath, { ...deps, readCredited: deps.readCredited ?? readMergeCreditedTaskIdsAsync }, {
     read: paced,
     concurrent: true,
     dependencyIdentityRead: paced,

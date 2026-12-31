@@ -3,7 +3,8 @@ import { mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import { loadProposalRecords, proposalParityViolations, ProposalRecordError, PROPOSAL_STATUSES, touchedProposalIds } from "#src/lib/plan-proposals.js";
+import { loadProposalRecords, proposalParityViolations, ProposalRecordError, PROPOSAL_STATUSES, retroProposalParityRefusal, touchedProposalIds } from "#src/lib/plan-proposals.js";
+import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
 import { lintPlanCommand } from "../src/run-task.js";
 
 function fixture(): { root: string; proposals: string; dispose: () => void } {
@@ -17,6 +18,49 @@ function fixture(): { root: string; proposals: string; dispose: () => void } {
 function record(id = "P1", status = "open", falsifier = "grep: test in test/proposals-are-records.test.ts"): string {
   return `id: ${id}\ntitle: Example proposal\nstatus: ${status}\nfalsifier: '${falsifier}'\nrank: 2\nsource: retro\n`;
 }
+
+function commitProposal(repo: GitRepo, bulletStatus: string, recordStatus: string): void {
+  const proposals = join(repo.dir, "plan", "proposals.d");
+  mkdirSync(proposals, { recursive: true });
+  writeFileSync(join(proposals, "P1-example.yaml"), record("P1", recordStatus));
+  writeFileSync(join(repo.dir, "MASTER-PLAN.md"), `- **P1** \`${bulletStatus}\` → plan/proposals.d/P1-example.yaml\n`);
+  repo.git("add", "MASTER-PLAN.md", "plan/proposals.d");
+  repo.git("commit", "-m", "Update proposal");
+}
+
+test("W1-T19049 criterion 1: a retro diff with a status-drifted touched proposal returns a refusal", (t) => {
+  const repo = gitRepo({ scope: t });
+  const base = repo.git("rev-parse", "HEAD");
+  commitProposal(repo, "adopted", "open");
+  // An uncommitted correction must not mask the discrepancy in the tree being published.
+  writeFileSync(join(repo.dir, "plan", "proposals.d", "P1-example.yaml"), record("P1", "adopted"));
+  assert.deepEqual(retroProposalParityRefusal(repo.dir, base), [
+    "P1: MASTER-PLAN.md status 'adopted' differs from record status 'open'",
+  ]);
+});
+
+test("W1-T19049 criterion 2: a consistent retro diff returns no refusal", (t) => {
+  const repo = gitRepo({ scope: t });
+  const base = repo.git("rev-parse", "HEAD");
+  commitProposal(repo, "adopted", "adopted");
+  assert.equal(retroProposalParityRefusal(repo.dir, base), undefined);
+});
+
+test("W1-T19049 criterion 3: a retro diff touching neither plan file is not refused", (t) => {
+  const repo = gitRepo({ scope: t });
+  commitProposal(repo, "adopted", "open");
+  const base = repo.git("rev-parse", "HEAD");
+  writeFileSync(join(repo.dir, "README.md"), "Retro note\n");
+  repo.git("add", "README.md");
+  repo.git("commit", "-m", "Update README");
+  assert.equal(retroProposalParityRefusal(repo.dir, base), undefined);
+});
+
+test("W1-T19049 criterion 4: an unreadable diff base returns a refusal reason", (t) => {
+  const repo = gitRepo({ scope: t });
+  assert.match(retroProposalParityRefusal(repo.dir, "missing-base")?.[0] ?? "",
+    /Cannot check committed proposal parity against missing-base:.*git -C/);
+});
 
 async function lint(root: string): Promise<{ code: number; errors: string }> {
   const errors: string[] = [];

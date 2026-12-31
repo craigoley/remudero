@@ -20,7 +20,7 @@ import { readOpsCheckoutAtMainSync, type OpsCheckoutFile, type OpsCheckoutQuery 
 import { planDestinationRepository, resolvePlanDestination, type PlanDestinationRepository, type PlanDestinationRepositoryRead } from "./plan-destination.js";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
-  landFeedback, landFeedbackStatusContent, planDestinationLandingOpts, queueFeedbackRecord, queuedFeedbackDir, readQueuedFeedbackRecords,
+  landFeedback, landFeedbackStatusContent, landFeedbackStatusContentAsync, planDestinationLandingOpts, queueFeedbackLanding, queueFeedbackRecord, queuedFeedbackDir, readQueuedFeedbackRecords,
   type LandFeedbackOpts,
 } from "./feedback-landing.js";
 import type { JudgeMount, Mount, Mounts } from "./mounts.js";
@@ -88,6 +88,8 @@ export type FeedbackStatus = (typeof FEEDBACK_STATUSES)[number];
 
 /** One `plan/feedback/<id>.yaml` entry — the exact §7B schema shape. */
 export interface FeedbackEntry {
+  /** Ops review follow-ups name their repository. Null marks ordinary review follow-up routing. */
+  review_follow_up_repository?: string | null;
   id: string;
   ts: string;
   raw: string;
@@ -1049,25 +1051,35 @@ export interface StagedFeedbackCapture {
   error?: string;
 }
 
+interface StagedFeedbackCaptureOptions extends Omit<CaptureFeedbackOptions, "land"> {
+  reviewFollowUpRepository?: FeedbackEntry["review_follow_up_repository"];
+}
+
 /** W1-T9615: {@link captureFeedback} for a DAEMON-LOOP caller: written and upstreamed as before, then MOVED into W1-T5460's
  *  landing queue under `stateRoot` for the per-poll async sweep, so the sync plan-PR preflight never runs on the loop. A
  *  queued id is returned untouched. Unstaged (no `stateRoot`, or a failed move), the checkout copy waits for that sweep. */
-export function stageFeedbackCapture(root: string, stateRoot: string | undefined, opts: Omit<CaptureFeedbackOptions, "land">): StagedFeedbackCapture {
+export function stageFeedbackCapture(root: string, stateRoot: string | undefined, opts: StagedFeedbackCaptureOptions): StagedFeedbackCapture {
   return runStepsSync(stageFeedbackCaptureSteps(root, stateRoot, opts, SYNC_CAPTURE_IO));
 }
 
 /** W1-T13183: {@link stageFeedbackCapture} with its git and gh awaited: the landed-entry read and any upstream
  *  filing no longer hold the daemon loop. */
-export function stageFeedbackCaptureAsync(root: string, stateRoot: string | undefined, opts: Omit<CaptureFeedbackOptions, "land">): Promise<StagedFeedbackCapture> {
+export function stageFeedbackCaptureAsync(root: string, stateRoot: string | undefined, opts: StagedFeedbackCaptureOptions): Promise<StagedFeedbackCapture> {
   return runStepsAsync(stageFeedbackCaptureSteps(root, stateRoot, opts, ASYNC_CAPTURE_IO));
 }
 
 function* stageFeedbackCaptureSteps(
-  root: string, stateRoot: string | undefined, opts: Omit<CaptureFeedbackOptions, "land">, io: CaptureIo,
+  root: string, stateRoot: string | undefined, opts: StagedFeedbackCaptureOptions, io: CaptureIo,
 ): Steps<StagedFeedbackCapture> {
   const existing = yield* existingCaptureSteps(root, opts, stateRoot, true, io);
   if (existing) return { entry: existing, queued: false };
-  const entry = yield* upstreamCaptureSteps(root, writeCapture(root, opts), opts, capturePublication(opts), io);
+  if (typeof opts.reviewFollowUpRepository === "string") {
+    if (stateRoot === undefined) throw new FeedbackError("private review follow-ups require the landing queue");
+    const entry = buildCapture(root, opts, opts.reviewFollowUpRepository);
+    const staged = queueFeedbackLanding(stateRoot, feedbackEntryRepoPath(entry.id), stringifyYaml(entry));
+    return { entry, queued: staged.queued !== undefined, ...(staged.error === undefined ? {} : { error: staged.error }) };
+  }
+  const entry = yield* upstreamCaptureSteps(root, writeCapture(root, opts, opts.reviewFollowUpRepository), opts, capturePublication(opts), io);
   if (stateRoot === undefined) return { entry, queued: false };
   const staged = queueFeedbackRecord(root, feedbackEntryRepoPath(entry.id), stateRoot);
   return staged.queued ? { entry, queued: true } : { entry, queued: false, error: staged.error ?? "the record was not queued" };
@@ -1096,7 +1108,15 @@ function* existingCaptureSteps(
   return yield* readLandedFeedbackEntrySteps(root, opts.id, opts.upstream?.git ?? io.git(root), io);
 }
 
-function writeCapture(root: string, opts: CaptureFeedbackOptions): FeedbackEntry {
+function writeCapture(root: string, opts: CaptureFeedbackOptions, publicFollowUp?: null): FeedbackEntry {
+  const entry = buildCapture(root, opts, publicFollowUp);
+  mkdirSync(feedbackDir(root), { recursive: true });
+  writeFileSync(feedbackEntryPath(root, entry.id), stringifyYaml(entry));
+  observeFeedbackAdmission(entry, opts.admission, "capture");
+  return entry;
+}
+
+function buildCapture(root: string, opts: CaptureFeedbackOptions, repository?: string | null): FeedbackEntry {
   const raw = opts.raw.trim();
   if (!raw) throw new FeedbackError("feedback text must not be empty");
   const origin = opts.origin ?? "cli";
@@ -1107,14 +1127,14 @@ function writeCapture(root: string, opts: CaptureFeedbackOptions): FeedbackEntry
     );
   }
   const id = opts.id ?? generateFeedbackId();
-  mkdirSync(feedbackDir(root), { recursive: true });
   const attachments = resolveAttachments(root, id, opts.attachments ?? []);
   const contribution = opts.derivedFrom !== undefined
     ? inheritFeedbackLineage(opts.derivedFrom.entry, opts.derivedFrom.relayedBy)
     : opts.admission?.mode === "shadow" && opts.contribution !== undefined
       ? admitFeedbackContribution(opts.contribution, opts.admission) : null;
-  const entry: FeedbackEntry = {
+  return {
     id,
+    ...(repository === undefined ? {} : { review_follow_up_repository: repository }),
     ts: new Date().toISOString(),
     raw,
     attachments,
@@ -1130,9 +1150,6 @@ function writeCapture(root: string, opts: CaptureFeedbackOptions): FeedbackEntry
     ...(contribution === null ? {} : { contribution }),
     ...(opts.consoleCorrection === undefined ? {} : { console_correction: opts.consoleCorrection }),
   };
-  writeFileSync(feedbackEntryPath(root, id), stringifyYaml(entry));
-  observeFeedbackAdmission(entry, opts.admission, "capture");
-  return entry;
 }
 
 function capturePublication(opts: CaptureFeedbackOptions): FeedbackPublicationContext | undefined {
@@ -1384,35 +1401,25 @@ export function readFeedbackSettlement(root: string, id: string, listed?: () => 
   return replies.length > 0 && ended ? { replies, settled: at } : undefined;
 }
 
-/** Move a feedback entry to a new lifecycle status (the write primitive `rmd triage`, W1-T41,
- * and the gate use). Rejects an unknown status; leaves which transition is legal to the caller.
- *
- * `opts.land`, when passed, routes the write through {@link landFeedbackStatusContent}
- * (W1-T191) instead of a normal local write, because `id`'s entry is already tracked in git —
- * a plain write here would dirty the checkout. OPT-IN: `rmd triage` writes locally and commits
- * for real; the console's `POST /v1/feedback/decision` route is the one `{ land: {} }` caller.
- * Why: the dirty-checkout defect is archived in docs/forensics/feedback.md. */
-export function setFeedbackStatus(
-  root: string,
-  id: string,
-  status: FeedbackStatus,
-  opts: {
-    proposalPr?: string;
-    land?: LandFeedbackOpts;
-    summary?: DecisionSummary | null;
-    /** W1-T2278: the id of the entry that just answered THIS one — set ONLY by
-     * `buildSubmitFeedbackRoute` in the same call that moves a `grilling` target to
-     * `status: "answered"`. `undefined` leaves whatever this entry already had. */
-    answeredBy?: string | null;
-    /** W1-T17970: recorded as {@link FeedbackEntry.settled_reason}. `undefined` leaves the entry's bytes as they were. */
-    settledReason?: string;
-    /** Internal W1-T10789 continuation only. Its caller rechecks the pending capture immediately
-     * before creating the reply; this carries the complete canonical metadata into that same writer. */
-    canonicalBase?: FeedbackEntry;
-    /** W1-T17902: the answer to a task draft, over the entry as the plan destination's main holds it. */
-    draft?: { entry: FeedbackEntry; outcome: string };
-  } = {},
-): FeedbackEntry {
+export interface FeedbackStatusOptions {
+  proposalPr?: string;
+  land?: LandFeedbackOpts;
+  summary?: DecisionSummary | null;
+  /** W1-T2278: the id of the entry that just answered THIS one — set ONLY by
+   * `buildSubmitFeedbackRoute` in the same call that moves a `grilling` target to
+   * `status: "answered"`. `undefined` leaves whatever this entry already had. */
+  answeredBy?: string | null;
+  /** W1-T17970: recorded as {@link FeedbackEntry.settled_reason}. `undefined` leaves the entry's bytes as they were. */
+  settledReason?: string;
+  /** Internal W1-T10789 continuation only. Its caller rechecks the pending capture immediately
+   * before creating the reply; this carries the complete canonical metadata into that same writer. */
+  canonicalBase?: FeedbackEntry;
+  /** W1-T17902: the answer to a task draft, over the entry as the plan destination's main holds it. */
+  draft?: { entry: FeedbackEntry; outcome: string };
+}
+
+/** The updated entry, its bytes and the checkout that holds it. Writes nothing. */
+function feedbackStatusWrite(root: string, id: string, status: FeedbackStatus, opts: FeedbackStatusOptions) {
   if (!(FEEDBACK_STATUSES as readonly string[]).includes(status)) {
     throw new FeedbackError(`invalid status "${status}" — must be one of ${FEEDBACK_STATUSES.join(", ")}`);
   }
@@ -1439,17 +1446,61 @@ export function setFeedbackStatus(
   const content = stringifyYaml(updated);
   // W1-T12203: a queued write waits for the daemon sweep, which lands it where the record is held.
   const home = opts.land?.stateRoot === undefined ? feedbackRecordHome(root, id) : { root };
-  if (opts.land) {
-    const land = home.destination === undefined ? opts.land : planDestinationLandingOpts(opts.land, home.destination);
+  const land = opts.land === undefined || home.destination === undefined ? opts.land : planDestinationLandingOpts(opts.land, home.destination);
+  return { updated, content, root: home.root, land };
+}
+
+/** Move a feedback entry to a new lifecycle status (the write primitive `rmd triage`, W1-T41,
+ * and the gate use). Rejects an unknown status; leaves which transition is legal to the caller.
+ *
+ * `opts.land`, when passed, routes the write through {@link landFeedbackStatusContent}
+ * (W1-T191) instead of a normal local write, because `id`'s entry is already tracked in git —
+ * a plain write here would dirty the checkout. OPT-IN: `rmd triage` writes locally and commits
+ * for real; the console's `POST /v1/feedback/decision` route is the one `{ land: {} }` caller.
+ * Why: the dirty-checkout defect is archived in docs/forensics/feedback.md. */
+export function setFeedbackStatus(root: string, id: string, status: FeedbackStatus, opts: FeedbackStatusOptions = {}): FeedbackEntry {
+  const write = feedbackStatusWrite(root, id, status, opts);
+  if (write.land) {
     try {
-      landFeedbackStatusContent(home.root, feedbackEntryRelPath(home.root, id), content, land);
+      landFeedbackStatusContent(write.root, feedbackEntryRelPath(write.root, id), write.content, write.land);
     } catch {
       // landFeedbackStatusContent already swallows its own failures — defensive layer only.
     }
   } else {
-    writeFileSync(feedbackEntryPath(home.root, id), content);
+    writeFileSync(feedbackEntryPath(write.root, id), write.content);
   }
-  return updated;
+  return write.updated;
+}
+
+/** W1-T9736: {@link setFeedbackStatus} for a daemon lane: the landing and its plan-PR preflight are awaited. */
+export async function setFeedbackStatusAsync(
+  root: string, id: string, status: FeedbackStatus, opts: FeedbackStatusOptions = {},
+): Promise<FeedbackEntry> {
+  const write = feedbackStatusWrite(root, id, status, opts);
+  if (write.land) {
+    const { planPrPreflight, ...land } = write.land;
+    try {
+      await landFeedbackStatusContentAsync(write.root, feedbackEntryRelPath(write.root, id), write.content,
+        { ...land, ...(planPrPreflight === undefined ? {} : { planPrPreflight: async (sha, pr) => planPrPreflight(sha, pr) }) });
+    } catch {
+      // The landing reports its own failures — the same defensive layer as the inline write.
+    }
+  } else {
+    writeFileSync(feedbackEntryPath(write.root, id), write.content);
+  }
+  return write.updated;
+}
+
+/** W1-T9736: {@link setFeedbackStatus} for a synchronous daemon-loop caller: the bytes go to the landing queue under
+ *  `land.stateRoot`, or to the checkout when there is no `land`. It lands nothing itself. */
+export function stageFeedbackStatus(
+  root: string, id: string, status: FeedbackStatus,
+  opts: Omit<FeedbackStatusOptions, "land"> & { land?: { stateRoot: string; basis?: string } } = {},
+): FeedbackEntry {
+  const write = feedbackStatusWrite(root, id, status, opts);
+  if (opts.land) queueFeedbackLanding(opts.land.stateRoot, feedbackEntryRelPath(write.root, id), write.content, opts.land.basis);
+  else writeFileSync(feedbackEntryPath(write.root, id), write.content);
+  return write.updated;
 }
 
 /** `rmd triage`'s creation-time write for a proposal (W1-T313): asks `deps.summarize` for a
@@ -1464,5 +1515,5 @@ export async function proposeFeedbackWithSummary(
 ): Promise<FeedbackEntry> {
   const entry = readFeedbackEntry(root, id);
   const summary = await summarizeFeedbackProposal(entry, deps);
-  return setFeedbackStatus(root, id, "proposed", { ...opts, summary });
+  return setFeedbackStatusAsync(root, id, "proposed", { ...opts, summary });
 }

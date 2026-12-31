@@ -577,6 +577,7 @@ export interface TypecheckReuse {
 }
 
 export interface TypecheckObservation {
+  compilerMemoryLimit?: string;
   peak?: number;
   rechecked?: number;
   reuse?: TypecheckReuse;
@@ -588,6 +589,7 @@ export interface TypecheckPeakRow {
   entry: TypecheckEntry;
   warm: boolean;
   peak_rss_bytes: number | "unknown";
+  compiler_memory_limit?: string;
   rechecked_files?: number;
   /** W1-T19055: {@link TypecheckReuse} of a warm check: `reuse_lost` only when more than its changed files was checked again. */
   reuse_lost?: string;
@@ -610,6 +612,7 @@ export function recordTypecheckPeak(
   const waited = waitedMs === undefined ? NaN : Math.round(waitedMs);
   const row: TypecheckPeakRow = {
     step: "typecheck.peak", entry, warm,
+    ...(observation?.compilerMemoryLimit ? { compiler_memory_limit: observation.compilerMemoryLimit } : {}),
     peak_rss_bytes: peak !== undefined && Number.isSafeInteger(peak) && peak > 0 ? peak : "unknown",
     ...(Number.isSafeInteger(rechecked) && rechecked >= 0 ? { rechecked_files: rechecked } : {}),
     ...(warm && observation?.reuse ? {
@@ -746,7 +749,7 @@ child.on("close", (status, signal) => {
   const rechecked = Number(${RECHECKED_FILES}.exec(tail)?.[1]);
   try {
     writeSync(mode === "sandbox" ? 2 : 3, ${JSON.stringify(TYPECHECK_PEAK_MARKER)} +
-      JSON.stringify({ peak, rechecked: Number.isSafeInteger(rechecked) ? rechecked : undefined, error, killedAfterGraceMs }) + "\n");
+      JSON.stringify({ peak, compilerMemoryLimit: process.env.GOMEMLIMIT, rechecked: Number.isSafeInteger(rechecked) ? rechecked : undefined, error, killedAfterGraceMs }) + "\n");
   } catch {
     // Losing the telemetry channel cannot change tsc's result.
   }

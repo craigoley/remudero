@@ -1,3 +1,5 @@
+import { isMergedLedgerRow } from "./ledger-carry.js";
+import { ciRemedyExecutionObserver } from "./ci-remedy-execution-observer.js";
 import { fixedClock } from "./clock.js";
 
 export const REVIEW_FLOW_STEPS = ["sweep.review_eligible", "sweep.review_admitted", "sweep.post_review.attempt", "review.posted"] as const;
@@ -8,9 +10,35 @@ const identity = (value: unknown): value is string => typeof value === "string" 
 
 /** Observed exact-input delivery, not queue truth. Readable rotations do not certify retention:
  * missing posts remain source gaps, never actionable waiting or a latency SLO over all PRs. */
-export function observeReviewFlow(rows: readonly Row[], asOf: string, windowStart: string) {
+export function observeReviewFlow(rows: readonly Row[], asOf: string, windowStart: string, scanComplete = false) {
   const now = Date.parse(asOf), start = Date.parse(windowStart);
   if (!Number.isFinite(now) || !Number.isFinite(start) || start > now) throw new Error("invalid bounded review observation");
+  const component = ciRemedyExecutionObserver(asOf, windowStart);
+  for (const row of rows) component.observe(row);
+  const starts = new Map<string, number>(), merges = new Map<string, number>();
+  for (const row of rows) {
+    const ts = Date.parse(String(row.ts));
+    if (!identity(row.task_id) || !Number.isFinite(ts) || ts > now) continue;
+    const benchmark = row.benchmark_run as { work?: { shape?: { lane?: { state?: unknown; value?: unknown } } } } | undefined;
+    const lane = benchmark?.work?.shape?.lane;
+    const target = row.step === "worker.assignment" && lane?.state === "observed" && lane.value === "run-task" ? starts
+      : isMergedLedgerRow(row) ? merges : undefined;
+    if (target) target.set(row.task_id, Math.min(target.get(row.task_id) ?? ts, ts));
+  }
+  const weeks = (population: Map<string, number>, outcomes: Map<string, number>) => {
+    const buckets = new Map<string, { week: string; denominator: number; observedOutcomes: number }>();
+    for (const [task, ts] of population) {
+      if (ts < start) continue;
+      const day = fixedClock(ts).date(), weekday = (day.getUTCDay() + 6) % 7;
+      day.setUTCDate(day.getUTCDate() - weekday);
+      const week = day.toISOString().slice(0, 10);
+      const bucket = buckets.get(week) ?? { week, denominator: 0, observedOutcomes: 0 };
+      bucket.denominator++;
+      if (outcomes.has(task)) bucket.observedOutcomes++;
+      buckets.set(week, bucket);
+    }
+    return [...buckets.values()].sort((a, b) => a.week.localeCompare(b.week));
+  };
   const diagnostics = { duplicates: 0, missingIdentity: 0, invalidTimestamp: 0, nonterminalPosts: 0, orphanInputs: 0 };
   const groups = new Map<string, { prUrl: string; headSha: string; inputDigest: string; eligible: number[];
     admitted: number[]; attempted: number[]; posted: Array<{ ts: number; state: string; reviewerOutcome: string | null }> }>();
@@ -23,7 +51,9 @@ export function observeReviewFlow(rows: readonly Row[], asOf: string, windowStar
     if (!Number.isFinite(ts) || ts > now) { diagnostics.invalidTimestamp++; continue; }
     if (stage === "posted" && row.state !== "success" && row.state !== "failure") { diagnostics.nonterminalPosts++; continue; }
     const key = JSON.stringify([row.pr_url, row.head_sha, row.review_input_digest]);
-    const event = JSON.stringify([key, stage, row.ts, row.run_id, row.state]);
+    const event = stage === "posted" && identity(row.review_attempt_id)
+      ? JSON.stringify([key, stage, row.review_attempt_id, row.state])
+      : JSON.stringify([key, stage, row.ts, row.run_id, row.state]);
     if (seen.has(event)) { diagnostics.duplicates++; continue; }
     seen.add(event);
     let group = groups.get(key);
@@ -79,6 +109,12 @@ export function observeReviewFlow(rows: readonly Row[], asOf: string, windowStar
   const quantile = (q: number) => times.length ? times[Math.ceil(q * times.length) - 1] : null;
   return { version: "review-flow-observation-v1", asOf, windowStart, sourceComplete: false,
     timingBasis: "first-observed-exact-input-eligibility", retention: "uncertified",
+    componentExecution: component.report(scanComplete),
+    lifecycle: { taskStartWeeks: weeks(starts, merges), mergeWeeks: weeks(merges, starts),
+      firstObservedGreen: { state: "unavailable", reason: "required-check-head-observations-not-in-ledger-corpus" },
+      basis: "first-observed-build-assignment-and-observed-merge", history: "unavailable-retention-uncertified",
+      sourceComplete: false, efficacyClaim: "none" },
+    denominators: { exactInputEligibility: cohorts.length, completedExactInput: delivered.length },
     diagnostics, counts: { delivered: delivered.length, superseded: cohorts.filter(row => row.status === "superseded").length,
       deliveredAfterSupersession: cohorts.filter(row => row.status === "delivered-after-supersession").length,
       unresolvedSourceGap: cohorts.filter(row => row.status === "unresolved-source-gap").length },

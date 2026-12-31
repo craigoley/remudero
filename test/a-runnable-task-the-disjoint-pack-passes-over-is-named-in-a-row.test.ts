@@ -133,20 +133,18 @@ async function tickRows(): Promise<Row[]> {
   return rows;
 }
 
-async function refillRows(observedOnTick = false): Promise<Row[]> {
+async function refillRows(passedOnTick = false): Promise<Row[]> {
   const A = task("A", ["src/a.ts"], 0);
-  const B = task("B", ["src/b.ts"], observedOnTick ? 2 : 0);
-  const X = task("X", ["src/a.ts", "src/changed.ts"], 1, observedOnTick ? [] : ["B"]);
+  const B = task("B", ["src/b.ts"], passedOnTick ? 2 : 0);
+  const X = task("X", ["src/a.ts", "src/changed.ts"], 1, passedOnTick ? [] : ["B"]);
   const fast = ["C", "D", "E", "F"].map((id) => task(id, [`src/${id}.ts`], 2, ["B"]));
   const release = new Map([A, B, ...fast].map((t) => [t.id, deferred<RunResult>()]));
   const started = new Set<string>();
   const rows: Row[] = [];
   const merged = new Set<string>();
-  const observedByTask = new Map<string, { files: string[] }>();
   let stopped = false;
   const run = runDaemon(plan([A, B, X, ...fast]), {
     refreshMerged: () => (id) => merged.has(id),
-    observedByTask,
     runOne: async (id) => {
       started.add(id);
       const result = await release.get(id)!.promise;
@@ -167,7 +165,7 @@ async function refillRows(observedOnTick = false): Promise<Row[]> {
     await drainMicrotasks();
     assert.ok(started.has("D"));
     assert.equal(passedRows(rows).length, 1, "a different passed_for set does not repeat the holder state");
-    observedByTask.set("A", { files: ["src/changed.ts"] });
+    A.files!.push("src/changed.ts");
     release.get("D")!.resolve(ok("D"));
     await drainMicrotasks();
     assert.ok(started.has("E"));

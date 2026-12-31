@@ -1,10 +1,28 @@
 import assert from "node:assert/strict";
-import { test } from "node:test";
-import { readFileSync } from "node:fs";
+import { test as nodeTest } from "node:test";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 // @ts-ignore the executable .mjs module has no declaration file.
 import * as precheck from "../scripts/census-precheck.mjs";
+
+function privateHomeFor(run: () => unknown) {
+  return async () => {
+    const priorHome = process.env.HOME;
+    const home = mkdtempSync(join(tmpdir(), "rmd-private-home-"));
+    process.env.HOME = home;
+    try {
+      await run();
+    } finally {
+      if (priorHome === undefined) delete process.env.HOME;
+      else process.env.HOME = priorHome;
+      rmSync(home, { recursive: true, force: true });
+    }
+  };
+}
+
+const test = (name: string, run: () => unknown) => nodeTest(name, privateHomeFor(run));
 
 const SKILL = "test/rules/every-applies-to-skill-is-selectable-and-bounded.test.ts";
 const CYCLE = "test/cycle-ratchet.test.ts";
@@ -58,7 +76,7 @@ test("a learning corpus edit asks its sandbox subject generator before push", ()
   assert.deepEqual(evaluate(["docs/example.md"]).runs, [], "unrelated prose starts no child");
 });
 
-test("test/census-precheck-runs-the-whole-tree-suites-a-diff-can-move.test.ts: a ring-closing import starts cycle-ratchet alone, a src/lib import of src/cli starts source-size, a diff touching neither starts no structural child", () => {
+test("W1-T19454 criterion 4: the census test keeps its census assertions — test/census-precheck-runs-the-whole-tree-suites-a-diff-can-move.test.ts: a ring-closing import starts cycle-ratchet alone, a src/lib import of src/cli starts source-size, a diff touching neither starts no structural child", () => {
   // A new import in a src file that could close a ring starts cycle-ratchet, in a child of its own.
   const ring = evaluate(
     ["src/lib/a.ts"],

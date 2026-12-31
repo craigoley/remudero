@@ -357,6 +357,8 @@ export interface CitationEvidence {
   opsPaths?: ReadonlySet<string>;
   /** W1-T17896: whether either feedback catalog this host reads holds an entry. Absent, only the worktree answers. */
   feedbackHeld?: (id: string) => boolean;
+  /** W1-T20001: the record status of each cited task that either catalog holds. */
+  taskStatus?: ReadonlyMap<string, string>;
 }
 
 export interface CitationReferents {
@@ -518,10 +520,11 @@ function unappliedDecisionGrill(citation: string, open: readonly FeedbackEntry[]
 
 /** Evidence read from a triage worktree: its merged plan's ids and its files, never outside it. */
 export function worktreeCitationEvidence(worktreeRoot: string): CitationEvidence {
-  const planIds = new Set(loadPlan(join(worktreeRoot, "plan", "tasks.yaml")).byId.keys());
+  const { byId } = loadPlan(join(worktreeRoot, "plan", "tasks.yaml"));
   const root = resolve(worktreeRoot);
   return {
-    planIds,
+    planIds: new Set(byId.keys()),
+    taskStatus: new Map([...byId].map(([id, task]) => [id, task.status])),
     pathExists: (p) => {
       const abs = resolve(root, p);
       return abs.startsWith(root + sep) && existsSync(abs);
@@ -557,16 +560,18 @@ export async function catalogCitationEvidence(worktreeRoot: string, citation: st
   const opsIds = new Set<string>();
   const opsPaths = new Set<string>();
   const uncheckableIds = new Set<string>();
+  const taskStatus = new Map(local.taskStatus);
   for (const id of missing) {
     const found = await findTaskInCatalogs(id, { byId: new Map(), stateDir: sources.stateDir, opsSnapshot, readLastGood });
     if (found.outcome === "found") {
       opsIds.add(id);
+      taskStatus.set(id, found.task.status);
       // W1-T16785: the ops catalog labels each shard record `tasks.d/<file>`; the lookup's own Task carries it.
       const source = found.task.sourcePath;
       if (source !== undefined && /^tasks\.d\/[^/]+\.ya?ml$/.test(source)) opsPaths.add(`plan/${source}`);
     } else if (found.outcome === "unreadable") uncheckableIds.add(id);
   }
-  return { ...local, opsIds, opsPaths, uncheckableIds };
+  return { ...local, opsIds, opsPaths, uncheckableIds, taskStatus };
 }
 
 /** W1-T13390: the cited ids could not be checked because the ops catalog was unreadable. The detail and cause differ

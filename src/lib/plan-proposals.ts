@@ -4,10 +4,12 @@ import { parse as parseYaml } from "yaml";
 import { PlanError, readWholeFile } from "./plan.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { isDemonstrationProof, isDialectPrefixed, parseWhitelistedProof } from "./review.js";
+import { hostWorktreeGit } from "./worktree-git.js";
 
 export const PROPOSAL_STATUSES = ["open", "adopted", "refuted", "superseded"] as const;
 export type ProposalStatus = (typeof PROPOSAL_STATUSES)[number];
 const MASTER_PLAN_FILE = resolveRepoLayout("", () => undefined).masterPlan;
+const PROPOSAL_DIRECTORY = "plan/proposals.d";
 
 /** Proposal entries changed by a unified diff, excluding unchanged context and prose references. */
 export function touchedProposalIds(diffText: string): Set<string> {
@@ -67,6 +69,29 @@ export function proposalParityViolations(
   return violations;
 }
 
+/** Check the exact tree that retro is about to publish. */
+export function retroProposalParityRefusal(worktreePath: string, baseRef: string): string[] | undefined {
+  try {
+    const git = (args: string[]) => hostWorktreeGit(worktreePath, args, { maxBuffer: 1 << 26 });
+    const head = git(["rev-parse", "--verify", "HEAD"]).trim();
+    const diff = git(["diff", "--no-ext-diff", "--no-textconv", "--no-renames", "--src-prefix=a/", "--dst-prefix=b/",
+      `${baseRef}...${head}`, "--", MASTER_PLAN_FILE, PROPOSAL_DIRECTORY]);
+    const touched = touchedProposalIds(diff);
+    if (touched.size === 0) return undefined;
+
+    const masterPlan = git(["show", `${head}:${MASTER_PLAN_FILE}`]);
+    const paths = git(["ls-tree", "-rz", "--name-only", head, "--", PROPOSAL_DIRECTORY]);
+    const recordFileNames = paths.split("\0").map((path) => path.slice(PROPOSAL_DIRECTORY.length + 1))
+      .filter((name) => name.endsWith(".yaml") && !name.includes("/")).sort();
+    const records = parseProposalRecords(recordFileNames, PROPOSAL_DIRECTORY, (file) => git(["show", `${head}:${file}`]));
+    const violations = proposalParityViolations(masterPlan, records, recordFileNames, touched);
+    return violations.length > 0 ? violations : undefined;
+  } catch (error) {
+    const reason = `Cannot check committed proposal parity against ${baseRef}: ${String(error)}`;
+    return [reason];
+  }
+}
+
 export class ProposalRecordError extends PlanError {
   constructor(message: string) {
     super(message);
@@ -91,13 +116,17 @@ export function loadProposalRecords(directory: string): ProposalRecord[] {
     throw new ProposalRecordError(`cannot list proposals (${directory}): ${String(error)}`);
   }
 
+  return parseProposalRecords(names, directory, readWholeFile);
+}
+
+function parseProposalRecords(names: string[], directory: string, read: (file: string) => string): ProposalRecord[] {
   const records: ProposalRecord[] = [];
   const seen = new Set<string>();
   for (const name of names) {
     const file = join(directory, name);
     let raw: unknown;
     try {
-      raw = parseYaml(readWholeFile(file));
+      raw = parseYaml(read(file));
     } catch (error) {
       throw new ProposalRecordError(`${file}: cannot read or parse proposal: ${String(error)}`);
     }

@@ -113,6 +113,7 @@ import {
 import { SELF_SYNC_GUARD_ENV } from "../src/lib/self-sync.js";
 import { readQueuedFeedbackRecords, type recordDecision } from "#src/lib/feedback-landing.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { runFixture, result as fixtureResult, reconText } from "#test/recon-gaps-relayed.test.js";
 import { runWorkState } from "#src/cli/commands/run-task-verb.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import type { Config } from "../src/lib/config.js";
@@ -764,11 +765,18 @@ test("renderReconPrompt: a read-time plan index renders a prompt orders of magni
   assert.doesNotMatch(prompt, /Hooks <1s\. Craig overlay/);
 });
 
-test("wiring: the recon worker's spawn prompt is built via renderReconPrompt(planIndexBlock, ...), not a hardcoded literal", () => {
-  const reconIdx = runTaskVerbSrc.indexOf('"recon worker"');
-  const promptCallIdx = runTaskVerbSrc.indexOf("prompt: renderReconPrompt(planIndexBlock,");
-  assert.ok(reconIdx >= 0, "the recon worker section must exist");
-  assert.ok(promptCallIdx > reconIdx, "the recon spawn must build its prompt via renderReconPrompt, after the recon worker say()");
+test("W1-T14356 criterion 3: the fake recon worker receives the rendered prompt", async (t) => {
+  const calls: SpawnWorkerArgs[] = [];
+  const spawn: typeof spawnWorker = async (args) => {
+    calls.push(args);
+    return calls.length === 1 ? fixtureResult({ text: reconText() })
+      : fixtureResult({ text: "", isError: true, subtype: "error_during_execution" });
+  };
+  const { expectedReconPrompt } = await runFixture(t, spawn);
+  assert.ok(calls.length >= 2, "recon and implement were spawned");
+  assert.equal(calls[0].prompt, expectedReconPrompt);
+  assert.match(String(calls[0].prompt), /TASK: T-GAPS — recon gap relay probe/);
+  assert.match(String(calls[1].prompt), /You are an IMPLEMENT worker/);
 });
 
 test("workerErrorVerdict: a non-error result maps to null (caller proceeds)", () => {
@@ -8310,16 +8318,9 @@ test("daemonCommand: builds the real daemon deps (sweep + sweepLight wiring) the
   mkdirSync(join(root, "state"), { recursive: true });
   const planPath = join(home, "tasks.yaml");
   writeFileSync(planPath, "[]\n"); // an empty plan; STOP returns before it is ever scheduled
-  // `home` starts with RMD_TMP_PREFIX ("rmd-"), the exact prefix daemonCommand's OWN real
-  // boot-time `sweepStaleTempDirs` (lib/tmp.ts) reaps anything under os.tmpdir() matching, by
-  // AGE (`now() - mtimeMs > maxAgeMs`, default 24h). Every mkdirSync/writeFileSync above this
-  // line updates `home`'s own mtime to the REAL OS clock (mtimes are not shiftable, same
-  // mechanism CLOCK_ARTIFACTS' prune-liveness/serve.glance entries cite) — under clock-sweep's
-  // future shift that real mtime reads as ancient, so the daemon's own real housekeeping sweep
-  // deletes this fixture (the STOP file requestStop is about to write, included) before
-  // daemonCommand ever consults it. Stamping `home`'s mtime from the (possibly shifted)
-  // injected clock keeps this fixture's own age reading consistent with `Date.now()` regardless
-  // of shift, the same "stamp from the injected clock" remedy #2250 established for ledger `ts`.
+  // The daemon's boot-time `sweepStaleTempDirs` can reap this `rmd-` home by mtime before
+  // `daemonCommand` checks the STOP file. The probe now shifts the file clock through
+  // Node's stat APIs (W1-T6035). Re-stamp the home after setup to pin its age to the injected clock.
   utimesSync(home, new Date(), new Date());
   process.env.HOME = home;
   try {

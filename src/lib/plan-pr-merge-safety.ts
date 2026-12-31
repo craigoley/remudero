@@ -205,6 +205,7 @@ const PACKAGE_FILES: readonly string[] = ["package.json", "package-lock.json"];
  *  passed PR is not sent through CI again for it (the operator's decision, 2026-12-26). A limits file not named here still
  *  refreshes the branch. */
 export const MERGED_TREE_SUITES: ReadonlyMap<string, readonly string[]> = new Map([
+  ["scripts/carried-step-ends-baseline.json", ["test/ledger/every-step-the-live-log-keeps-says-when-its-rows-end.test.ts"]],
   ["scripts/bound-kind-baseline.json", ["test/bound-kind-declared.test.ts"]],
   ["scripts/census-precheck-parity-baseline.json", ["test/every-ci-census-is-asked-before-the-push.test.ts", "test/every-ci-script-ratchet-has-a-pre-push-verdict.test.ts"]],
   ["scripts/clock-signature-baseline.json", ["test/ci/gates/make-the-clock-signature-check-judge-growth-not-serialized-text.test.ts"]],
@@ -212,6 +213,35 @@ export const MERGED_TREE_SUITES: ReadonlyMap<string, readonly string[]> = new Ma
   ["scripts/fixture-copy-baseline.json", ["test/fixture-copy-census.test.ts"]],
   ["scripts/knowledge-budget-baseline.json", ["test/knowledge-budget-derivation.test.ts", "test/claude-md-rules-reach-their-scope.test.ts"]],
   ["scripts/plan-reader-catalog-baseline.json", ["test/rules/every-plan-reader-names-the-catalog-it-reads.test.ts"]],
+]);
+
+/** PRIMARY CONTROL: inventories limits files that keep the branch refresh and why no suite was selected; imposes no numerical bound. */
+export const LIMITS_FILES_THAT_REFRESH: ReadonlyMap<string, string> = new Map([
+  ["scripts/affected-reach-baseline.json", "Main changed this file, but no suite has been proved for it yet."],
+  ["scripts/assertion-discrimination-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/claude-md-budget-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/clock-sweep-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/comment-load-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/coverage-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/credential-reach-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/cycle-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/deps-interface-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/error-subclass-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/gh-transport-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/learnings-budget-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/mutation-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/openapi-route-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/promotion-ceilings-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/promotion-floors-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/proof-discrimination-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/rule-checks-wall-time-baseline.json", "No suite enforces this file yet."],
+  ["scripts/self-path-proof-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/source-size-baseline.json", "Main changed this file, but no suite has been proved for it yet."],
+  ["scripts/source-text-assertion-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/state-citation-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/task-id-existence-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/workflow-guard-mutation-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/write-only-ledger-step-baseline.json", "This file has its own gate on the merged tree under W1-T15505."],
 ]);
 
 /** The suites the merged-tree check owes main's changes to the limits files. */
@@ -328,15 +358,17 @@ function stderrTail(text: string | undefined): string {
 /** One git call in the repo clone; never throws for a non-zero exit. */
 export type PlanSafetyGit = (args: readonly string[], stdin?: string, as?: "bytes") => PlanSafetyGitResult | Promise<PlanSafetyGitResult>;
 
-export function planSafetyGitSync(cwd: string): PlanSafetyGit {
+/** The most stdout one call keeps, as execFile's `maxBuffer` held it on the pipe. A caller passes its own only in a test. */
+const STDOUT_CAP_BYTES = 1 << 26;
+
+export function planSafetyGitSync(cwd: string, capBytes = STDOUT_CAP_BYTES): PlanSafetyGit {
   return (args, stdin) => {
-    const res = spawnSync("git", [...args], { cwd, encoding: "utf8", input: stdin, timeout: GIT_CALL_MS, maxBuffer: 1 << 26 });
-    return { status: res.status, stdout: res.stdout ?? "", signal: res.signal, stderr: stderrTail(res.stderr) };
+    const res = spawnSync("git", [...args], { cwd, encoding: "utf8", input: stdin, timeout: GIT_CALL_MS, maxBuffer: capBytes });
+    // git can exit 0 before node's kill reaches it, so an answer past the cap is a failure even at status 0.
+    const said = res.error === undefined ? res.stderr : `${res.stderr ?? ""}\n${res.error.message}`;
+    return { status: res.error === undefined ? res.status : null, stdout: res.stdout ?? "", signal: res.signal, stderr: stderrTail(said) };
   };
 }
-
-/** The most stdout one call keeps, as execFile's `maxBuffer` held it on the pipe. */
-const STDOUT_CAP_BYTES = 1 << 26;
 
 /** The whole of `path`, or a throw when it holds more than `cap` bytes. One descriptor, so the size is the read file's own. */
 function readWithin(path: string, cap: number, as?: "bytes"): Pick<PlanSafetyGitResult, "stdout" | "bytes"> {
@@ -364,7 +396,7 @@ function readWithin(path: string, cap: number, as?: "bytes"): Pick<PlanSafetyGit
  * git's work, not the loop's. What git wrote is read in ONE turn, where an awaited read takes a turn per 512 KB. The spawn
  * helper starts git, so the fork copies the helper's memory map and not the daemon's.
  */
-export function planSafetyGitAsync(cwd: string): PlanSafetyGit {
+export function planSafetyGitAsync(cwd: string, capBytes = STDOUT_CAP_BYTES): PlanSafetyGit {
   return async (args, stdin, as) => {
     let dir: string | undefined;
     let said = "";
@@ -376,7 +408,7 @@ export function planSafetyGitAsync(cwd: string): PlanSafetyGit {
       const ended = await runRouted({ file: "git", args, cwd, files: { in: input, out }, timeoutMs: GIT_CALL_MS });
       said = ended.stderr;
       if (ended.error !== undefined) throw new Error(`spawn git ${ended.error}`);
-      const printed = readWithin(out, STDOUT_CAP_BYTES, as);
+      const printed = readWithin(out, capBytes, as);
       // a child killed at its bound is a kill, even when it trapped the signal and exited 0.
       if (ended.timedOut) return { status: null, ...printed, signal: ended.signal ?? "SIGTERM", stderr: stderrTail(said) };
       return { status: ended.exitCode, ...printed, signal: ended.signal, stderr: stderrTail(said) };
@@ -447,13 +479,14 @@ export function* readOwnFilesSteps(
 
 /**
  * The readings for one PR, from {@link compareReadsSteps}'s reads. Git then merges the two for EVERY
- * PR: the path lists are evidence only (W1-T5780).
+ * PR: the path lists are evidence only (W1-T5780). `capBytes` is the stdout cap of the calls `git` makes.
  */
 export function* readPlanMergeSafetySteps(
   target: { owner: string; repo: string; prNumber: number },
   rest: (args: string[]) => unknown,
   git: PlanSafetyGit,
   plan: PlanRelPaths = planRelPaths("/", () => undefined),
+  capBytes = STDOUT_CAP_BYTES,
 ): Steps<PlanMergeSafetyReadings> {
   try {
     const reads = yield* compareReadsSteps(target, rest);
@@ -464,7 +497,7 @@ export function* readPlanMergeSafetySteps(
     const mainPlanPaths = comparePlanPaths(reads.mainCompare, plan.planDir);
     const readings = { ...(prPlanPaths ? { prPlanPaths } : {}), ...(mainPlanPaths ? { mainPlanPaths } : {}) };
     const ownFiles = ownFilesFrom(reads.prCompare, reads.mainCompare, plan.planDir);
-    const mergedTree = yield* mergedTreePlanSteps(git, plan, { sha: reads.mainTip, ref: reads.base }, { sha: reads.head, ref: `refs/pull/${target.prNumber}/head` });
+    const mergedTree = yield* mergedTreePlanSteps(git, plan, { sha: reads.mainTip, ref: reads.base }, { sha: reads.head, ref: `refs/pull/${target.prNumber}/head` }, capBytes);
     return { ...readings, ownFiles, mergedTree };
   } catch (e) {
     // the read failure is the reading: decidePlanPrMergeSafety refreshes on it, naming it.
@@ -477,6 +510,7 @@ function* mergedTreePlanSteps(
   plan: PlanRelPaths,
   main: { sha: string; ref: string },
   head: { sha: string; ref: string },
+  capBytes: number,
 ): Steps<MergedTreePlan> {
   try {
     for (const c of [main, head]) {
@@ -496,52 +530,125 @@ function* mergedTreePlanSteps(
     // re-resolves the path through tasks.d's tree once per shard: 4,577 shards took ~10 s that way
     // against 0.2 s by id, and the host's 60 s bound killed the read 74 times in 48 h (2026-10-28).
     const shardDir = `${join(plan.planDir, "tasks.d")}/`;
-    const listing = yield* gitStep(git, ["ls-tree", tree, "--", plan.monolith, shardDir]);
-    if (listing.status !== 0) return gitStepUnreadable("git ls-tree", listing);
-    const ids = new Map<string, string>();
-    for (const line of listing.stdout.split("\n").filter(Boolean)) {
-      const entry = /^\d{6} [a-z]+ ([0-9a-f]{40,64})\t(.+)$/.exec(line);
-      if (!entry) return withStderr({ state: "unreadable", error: `git ls-tree gave an unusable line: ${line}` }, listing);
-      ids.set(entry[2]!, entry[1]!);
-    }
-    const shards = [...ids.keys()].filter((p) => p.startsWith(shardDir) && p.endsWith(".yaml")).sort();
+    let listed = yield* listPlanBlobsSteps(git, tree, plan.monolith, shardDir);
+    if (!(listed instanceof Map)) return listed;
+    const shards = [...listed.keys()].filter((p) => p.startsWith(shardDir) && p.endsWith(".yaml")).sort();
     const paths = [plan.monolith, ...shards];
-    // a monolith the listing lacks is still requested by path, so git itself says it is missing.
-    const request = paths.map((p) => ids.get(p) ?? `${tree}:${p}`).join("\n") + "\n";
-    let batch = yield* gitStep(git, ["cat-file", "--batch"], request);
-    if (batch.status !== 0) return gitStepUnreadable("git cat-file --batch", batch);
-    let texts: string[];
+    const texts = new Map<string, string>();
+    let pending = paths;
     for (let attempt = 0; ; attempt++) {
-      try {
-        texts = parseBlobBatch(batch.stdout, tree, paths);
-        break;
-      } catch (e) {
-        const message = String((e as Error)?.message ?? e);
-        const shape = /ended before|unusable size/.test(message) ? "truncated" : "unusable";
-        const error = `the batch read was ${shape}: ${message}`;
-        const missing = missingBatchBlobIds(batch.stdout);
-        if (missing.length === 0) return withStderr({ state: "unreadable", error }, batch);
-        if (attempt > 0) {
-          const clone = yield* gitStep(git, ["rev-parse", "--show-toplevel"]);
-          const detail = `the clone ${clone.stdout.trim()} lacks object ${missing.join(", ")} after fetching from origin`;
-          return clone.status === 0 ? withStderr({ state: "unreadable", error: detail }, batch)
-            : gitStepUnreadable(`${detail}; git rev-parse --show-toplevel`, clone);
-        }
-        const fetched = yield* gitStep(git, ["fetch", "--no-tags", "--quiet", "origin", ...missing]);
-        if (fetched.status !== 0) {
-          // A corrupt loose object also prints `missing`; retain that diagnosis beside the fetch failure.
-          const verb = `${error}${batch.stderr ? `: ${batch.stderr}` : ""}; git fetch plan blobs`;
-          return gitStepUnreadable(verb, { ...fetched, stderr: stderrTail([batch.stderr, fetched.stderr].filter(Boolean).join("\n")) });
-        }
-        batch = yield* gitStep(git, ["cat-file", "--batch"], request);
+      const batches = planBlobBatches(pending, listed, tree, capBytes);
+      if ("oversize" in batches) return { state: "unreadable", error: batches.oversize };
+      const missing = new Set<string>();
+      const again: string[] = [];
+      let failed: { error: string; batch: PlanSafetyGitResult } | undefined;
+      for (const asked of batches) {
+        const batch = yield* gitStep(git, ["cat-file", "--batch"], asked.map((b) => `${b.request}\n`).join(""));
         if (batch.status !== 0) return gitStepUnreadable("git cat-file --batch", batch);
+        try {
+          parsePlanBatch(batch.stdout, tree, asked).forEach((text, i) => texts.set(asked[i]!.path, text));
+        } catch (e) {
+          const message = String((e as Error)?.message ?? e);
+          const shape = /ended before|unusable size/.test(message) ? "truncated" : "unusable";
+          const error = `the batch read was ${shape}: ${message}`;
+          const absent = missingBatchBlobIds(batch.stdout).filter((id) => asked.some((b) => b.id === id));
+          if (absent.length === 0) return withStderr({ state: "unreadable", error }, batch);
+          for (const id of absent) missing.add(id);
+          again.push(...asked.map((b) => b.path));
+          failed ??= { error, batch };
+        }
       }
+      if (failed === undefined) break;
+      const { error, batch } = failed;
+      if (attempt > 0) {
+        const clone = yield* gitStep(git, ["rev-parse", "--show-toplevel"]);
+        const detail = `the clone ${clone.stdout.trim()} lacks object ${[...missing].join(", ")} after fetching from origin`;
+        return clone.status === 0 ? withStderr({ state: "unreadable", error: detail }, batch)
+          : gitStepUnreadable(`${detail}; git rev-parse --show-toplevel`, clone);
+      }
+      const fetched = yield* gitStep(git, ["fetch", "--no-tags", "--quiet", "origin", ...missing]);
+      if (fetched.status !== 0) {
+        // A corrupt loose object also prints `missing`; retain that diagnosis beside the fetch failure.
+        const verb = `${error}${batch.stderr ? `: ${batch.stderr}` : ""}; git fetch plan blobs`;
+        return gitStepUnreadable(verb, { ...fetched, stderr: stderrTail([batch.stderr, fetched.stderr].filter(Boolean).join("\n")) });
+      }
+      // The first listing had no size for a blob the clone lacked, so the second read is cut from a new one.
+      listed = yield* listPlanBlobsSteps(git, tree, plan.monolith, shardDir);
+      if (!(listed instanceof Map)) return listed;
+      pending = again;
     }
-    return mergedPlanState(paths.map((p, i) => ({ label: `merged:${p}`, text: texts[i] })));
+    return mergedPlanState(paths.map((p) => ({ label: `merged:${p}`, text: texts.get(p)! })));
   } catch (e) {
     // a git spawn or blob read that fails is unreadable, which refreshes — never "loads".
     return { state: "unreadable", error: String((e as Error)?.message ?? e) };
   }
+}
+
+/** A listed blob. `size` is absent when git could not size it: `ls-tree -l` prints `BAD` for a blob the clone lacks. */
+interface ListedPlanBlob {
+  id: string;
+  size?: number;
+}
+
+/** The plan's entries in `tree` by path, or the reading that says why the listing was unusable. */
+function* listPlanBlobsSteps(git: PlanSafetyGit, tree: string, monolith: string, shardDir: string): Steps<Map<string, ListedPlanBlob> | MergedTreePlan> {
+  const listing = yield* gitStep(git, ["ls-tree", "-l", tree, "--", monolith, shardDir]);
+  if (listing.status !== 0) return gitStepUnreadable("git ls-tree", listing);
+  const listed = new Map<string, ListedPlanBlob>();
+  for (const line of listing.stdout.split("\n").filter(Boolean)) {
+    const entry = /^\d{6} [a-z]+ ([0-9a-f]{40,64})(?: +(?:(\d+)|-|BAD))?\t(.+)$/.exec(line);
+    if (!entry) return withStderr({ state: "unreadable", error: `git ls-tree gave an unusable line: ${line}` }, listing);
+    listed.set(entry[3]!, { id: entry[1]!, ...(entry[2] === undefined ? {} : { size: Number(entry[2]) }) });
+  }
+  return listed;
+}
+
+/** One line of a batch request, and what the listing says its answer must be. */
+interface PlanBlobAsk extends Partial<ListedPlanBlob> {
+  path: string;
+  request: string;
+}
+
+/**
+ * W1-T11504: `paths` in order, cut into batches whose whole answer, headers included, fits one call's stdout cap. A
+ * blob that cannot fit alone is named instead. A blob with no size counts as the `missing` line git answers for it; if
+ * git answers with its contents after all, the call's own cap still refuses an answer that is too long.
+ */
+function planBlobBatches(paths: readonly string[], listed: ReadonlyMap<string, ListedPlanBlob>, tree: string, capBytes: number): PlanBlobAsk[][] | { oversize: string } {
+  const batches: PlanBlobAsk[][] = [];
+  let bytes = 0;
+  for (const path of paths) {
+    const blob = listed.get(path);
+    // a monolith the listing lacks is still requested by path, so git itself says it is missing.
+    const ask: PlanBlobAsk = { path, request: blob?.id ?? `${tree}:${path}`, ...blob };
+    const answer = ask.size === undefined ? Buffer.byteLength(`${ask.request} missing\n`)
+      : Buffer.byteLength(`${ask.request} blob ${ask.size}\n`) + ask.size + 1;
+    if (answer > capBytes) return { oversize: `${path} takes ${answer} bytes to read, past the ${capBytes}-byte cap of one git call` };
+    if (batches.length === 0 || bytes + answer > capBytes) {
+      batches.push([]);
+      bytes = 0;
+    }
+    batches.at(-1)!.push(ask);
+    bytes += answer;
+  }
+  return batches;
+}
+
+/** The texts of one batch, or a throw unless the answer is exactly the asked blobs: their ids and listed sizes, in order, and nothing after. */
+function parsePlanBatch(raw: string, tree: string, asked: readonly PlanBlobAsk[]): string[] {
+  const texts = parseBlobBatch(raw, tree, asked.map((b) => b.path));
+  let off = 0;
+  for (const [i, { path, id, size }] of asked.entries()) {
+    const text = texts[i]!;
+    const header = raw.slice(off, raw.indexOf("\n", off));
+    const expected = `${id ?? header.split(" ")[0]} blob ${size ?? Buffer.byteLength(text)}`;
+    if (header !== expected) throw new Error(`git cat-file --batch answered (${header}) for ${tree}:${path}, listed as (${expected})`);
+    off += header.length + 1;
+    if (!raw.startsWith(`${text}\n`, off)) throw new Error(`git cat-file --batch did not end ${tree}:${path} where its header says`);
+    off += text.length + 1;
+  }
+  if (off !== raw.length) throw new Error(`git cat-file --batch wrote more than the ${asked.length} blobs asked for`);
+  return texts;
 }
 
 /** Only batch headers name missing objects; skip blob contents by their UTF-8 byte count. */

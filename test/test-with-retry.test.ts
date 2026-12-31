@@ -246,8 +246,8 @@ test("test-with-retry: ci's SOURCE shard reaches the wrapper with its option bef
   // summary follows retry output. Fast SOURCE and coverage remain direct callers.
   assert.equal(
     executable.match(/node scripts\/test-with-retry\.mjs/g)?.length,
-    2,
-    "only ci's SOURCE lane and the coverage lane may name the wrapper directly",
+    3,
+    "only ci's SOURCE lane, its second run past an added date (W1-T19930) and the coverage lane may name the wrapper directly",
   );
   assert.match(executable, /node scripts\/test-tier-manifest\.mjs --run slow --shard \$\{\{ matrix\.shard \}\}\/\$\{\{ needs\.test-slow-plan\.outputs\.count \}\} --base HEAD --retry(?:\r?\n|$)/,
     "the slow push lane must request the tier runner's internal retry with the derived shard count");

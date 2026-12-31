@@ -23,7 +23,7 @@
  *  4. THE GATES, before any request: a subscription-backed case runs only while `replayIdleGate` reads
  *     the fleet idle with every measured usage window below {@link IDLE_LIMIT_PCT}%; a cash-backed case
  *     reserves against the {@link EVALUATOR_CASH_CAP_USD} per {@link EVALUATOR_CAP_WINDOW_DAYS}-day
- *     evaluator cap. A refusal writes one {@link REVIEW_CALIBRATION_RESULT_STEP} row, `outcome: "refused"`, with its reason.
+ *     evaluator cap, and starts only while the day's cash allowance still holds that reservation. A refusal writes one {@link REVIEW_CALIBRATION_RESULT_STEP} row, `outcome: "refused"`, with its reason.
  *  5. THE SCORE ({@link scoreCalibrationModel}): per model, the false-FAIL rate on controls and the
  *     detection rate on escaped defects, each with a Wilson interval and its case count, the cost and
  *     duration of its cases, and the incumbent's re-run agreement as the noise floor. One
@@ -40,16 +40,17 @@ import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, 
 import { join } from "node:path";
 import { fixedClock, type Clock } from "./clock.js";
 import { isWorkerProviderId, type Config } from "./config.js";
-import { WORKER_PROVIDER_IDS, type WorkerProviderId } from "./config-schema.js";
+import { otherWorkerProviders, type WorkerProviderId } from "./config-schema.js";
 import { judgeInstanceLiveness, LIVENESS_WINDOW_MS } from "./fleet-liveness.js";
 import type { UsageSnapshot } from "./headroom.js";
+import { REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
 import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
 import { loadReviewerHealthState, REVIEWER_SHADOW_FLAG, REVIEWER_SHADOW_STEP_PREFIX, REVIEWER_SHADOW_VERDICT_STEP, reviewerHealthStatePath } from "./reviewer-health.js";
 import { buildEvalCard, protocolHash, type EvalCard, type EvalCardTrial } from "./eval-card.js";
 import { replayIdleGate, type ReplayIdleSignal } from "./golden-corpus.js";
 import { seedOf, seededRandom } from "./knowledge-value.js";
 import { wilsonInterval } from "./model-drift.js";
-import { providerEligibility, type ProviderCapacity, type ProviderHeadroomTiming } from "./worker-provider.js";
+import { isFoundryClaudeDeployment, providerEligibility, readOpenWeightAllowance, type ProviderCapacity, type ProviderHeadroomTiming } from "./worker-provider.js";
 import { MERGE_MIXING_VARIANCE, mergeDifferenceSequence } from "./sequential-test.js";
 import { settledVerdict, unsettledHeads, VERDICT_OUTCOME_STEP, verdictOutcomeOf, type VerdictOutcomeKind } from "./verdict-calibration.js";
 
@@ -238,6 +239,10 @@ export function evaluatorModel(row: Record<string, unknown>): CalibrationModel |
   return isWorkerProviderId(provider) && model !== undefined ? { provider, model } : undefined;
 }
 
+/** Whether a case can run on this model at will. A Claude model on the cash route starts only while both subscriptions are
+ *  blocked, so a case on it would spend an hour of review and end without a verdict: it is not a model under test. */
+export const canBePinned = (m: CalibrationModel): boolean => billingOf(m) === "subscription" || !isFoundryClaudeDeployment(m.model);
+
 /** What the pass reads off the ledger: the outcome rows, the passing review of each head, and the models under test. */
 export interface CalibrationInputs {
   outcomes: CalibrationOutcomeInput[];
@@ -267,7 +272,7 @@ export function calibrationInputsFromRows(rows: ReadonlyArray<Record<string, unk
     }
     if (row.step !== "review.posted") continue;
     const model = evaluatorModel(row);
-    if (model !== undefined && typeof row.ts === "string" && Date.parse(row.ts) >= since) models.set(modelKey(model), model);
+    if (model !== undefined && canBePinned(model) && typeof row.ts === "string" && Date.parse(row.ts) >= since) models.set(modelKey(model), model);
     if (row.state !== "success" || typeof row.head_sha !== "string" || typeof row.pr_url !== "string") continue;
     const risk = typeof row.run_id === "string" ? riskByRun.get(row.run_id) : undefined;
     reviewed.set(row.head_sha, { prUrl: row.pr_url, ...(risk === undefined ? {} : { risk }), ...(model === undefined ? {} : { incumbent: model }) });
@@ -278,6 +283,7 @@ export function calibrationInputsFromRows(rows: ReadonlyArray<Record<string, unk
 /** A shadow review's rows carry this prefix (W1-T10269); a case reads its own verdict and reviewer rows by it. */
 const SHADOW_VERDICT_STEP = `${REVIEWER_SHADOW_STEP_PREFIX}${REVIEWER_SHADOW_VERDICT_STEP}`;
 const SHADOW_REVIEWER_STEP = `${REVIEWER_SHADOW_STEP_PREFIX}review.reviewer`;
+const SHADOW_ABORTED_STEP = `${REVIEWER_SHADOW_STEP_PREFIX}${REVIEW_LANE_ABORTED_STEP}`;
 
 /**
  * A case's result from the rows its shadow review wrote under its attempt id. PASS or FAIL only when the review
@@ -288,15 +294,20 @@ export function calibrationCaseResult(
   c: Pick<CalibrationCase, "headSha">,
   model: CalibrationModel,
   rows: ReadonlyArray<Record<string, unknown>>,
-  exit: { code: number | undefined; failure?: string },
+  exit: { code: number | undefined; failure?: string; cause?: string },
 ): CalibrationCaseResult {
   const costs = rows.map((r) => r.total_cost_usd).filter((v): v is number => typeof v === "number" && Number.isFinite(v));
   const costUsd = costs.length === 0 ? null : costs.reduce((a, b) => a + b, 0);
   const none = (reason: string): CalibrationCaseResult => ({ verdict: null, costUsd, reason });
   const verdictRow = rows.findLast((r) => r.step === SHADOW_VERDICT_STEP);
   if (verdictRow === undefined) {
+    const exitCause = exit.cause === undefined ? {} : { exitCause: exit.cause };
+    // It ended before it asked a model, so it cost nothing.
+    if (exit.cause === NOT_MERGED_AT_HEAD_CAUSE) return { ...none("the case's pull request was not merged at the case's head"), costUsd: 0, ...exitCause };
+    if (rows.some((r) => r.step === SHADOW_ABORTED_STEP)) return { ...none("the review was stopped before its verdict"), ...exitCause, interrupted: true };
     const why = exit.failure === undefined ? "" : `: ${exit.failure}`;
-    return none(exit.code === undefined ? `the review could not run${why}` : `the review exited ${exit.code} with no shadow verdict${why}`);
+    return { ...none(exit.code === undefined ? `the review could not run${why}`
+      : `the review exited ${exit.code}${exit.cause === undefined ? "" : ` (${exit.cause})`} with no shadow verdict${why}`), ...exitCause };
   }
   if (verdictRow.head_sha !== c.headSha) return none(`the review judged ${String(verdictRow.head_sha)}, not the case's head`);
   const reviewer = rows.findLast((r) => r.step === SHADOW_REVIEWER_STEP);
@@ -405,6 +416,19 @@ export interface CalibrationRun {
   at: string;
   incumbent: boolean;
   reason?: string;
+  /** The name the review child gave its exit, when it gave no verdict and said one. */
+  exitCause?: string;
+  /** The review was stopped for a container restart, so it says nothing about the case or the model. */
+  interrupted?: boolean;
+}
+
+/** The exit of a review child whose pull request is closed and was not merged at the head it was asked for. */
+const NOT_MERGED_AT_HEAD_CAUSE = "closed-before-review";
+
+/** The cases whose head was never merged. An outcome row is found by task, so it can name the head of a pull request that
+ *  was closed when another one for the same task merged. No model can be right or wrong on such a head. */
+export function neverMergedCases(runs: readonly CalibrationRun[]): Set<string> {
+  return new Set(runs.filter((r) => r.verdict === null && r.exitCause === NOT_MERGED_AT_HEAD_CAUSE).map((r) => r.caseId));
 }
 
 /** The run as its ledger row, and back. The row is the only store of a run across passes. */
@@ -412,7 +436,8 @@ export function calibrationCaseRow(run: CalibrationRun): Record<string, unknown>
   return {
     step: REVIEW_CALIBRATION_CASE_STEP, epoch: run.epoch, case_id: run.caseId, kind: run.kind, provider: run.provider, model: run.model,
     verdict: run.verdict, cost_usd: run.costUsd, duration_ms: run.durationMs, at: run.at, incumbent: run.incumbent,
-    ...(run.reason === undefined ? {} : { reason: run.reason }),
+    ...(run.reason === undefined ? {} : { reason: run.reason }), ...(run.exitCause === undefined ? {} : { exit_cause: run.exitCause }),
+    ...(run.interrupted === true ? { interrupted: true } : {}),
   };
 }
 
@@ -424,14 +449,33 @@ export function calibrationRunFromRow(row: Record<string, unknown>): Calibration
     epoch: row.epoch, caseId: row.case_id, kind: row.kind, provider: row.provider, model: row.model, verdict,
     costUsd: typeof row.cost_usd === "number" ? row.cost_usd : null, durationMs: typeof row.duration_ms === "number" ? row.duration_ms : 0,
     at: typeof row.at === "string" ? row.at : "", incumbent: row.incumbent === true, ...(typeof row.reason === "string" ? { reason: row.reason } : {}),
+    ...(typeof row.exit_cause === "string" ? { exitCause: row.exit_cause } : {}), ...(row.interrupted === true ? { interrupted: true } : {}),
   };
 }
 
-/** Case/model pairs in one epoch that have a verdict or have used all their attempts. */
+/** What a deployment may still spend today, and the start of the next day's allowance. */
+export interface CalibrationCashRoom { remainingUsd: number; resetAt: string }
+
+/** W1-T19921: why the day's allowance can't hold one more cash case, or undefined when it can. A review started without the
+ *  room is refused before its model is asked, and that would use up one of the case's {@link MAX_CASE_ATTEMPTS} attempts. */
+function dayAllowanceRefusal(deps: Pick<ReviewerCalibrationPorts, "cashRoom" | "cashCaseReserveUsd">, model: CalibrationModel): string | undefined {
+  if (deps.cashRoom === undefined) return undefined;
+  try {
+    const { remainingUsd, resetAt } = deps.cashRoom(model.model);
+    return remainingUsd >= deps.cashCaseReserveUsd ? undefined
+      : `the day's cash allowance has $${remainingUsd.toFixed(2)} left for ${model.model}, less than the $${deps.cashCaseReserveUsd.toFixed(2)} a case reserves; it starts again at ${resetAt}`;
+  } catch (error) {
+    // The review child reads the same allowance and would refuse for the same reason, so no attempt is spent on it.
+    return `the day's cash allowance could not be read: ${String((error as Error)?.message ?? error)}`;
+  }
+}
+
+/** Case/model pairs in one epoch that have a verdict or have used all their attempts. An interrupted review uses none. */
 export function finishedCalibrationPairs(runs: readonly CalibrationRun[]): Set<string> {
   const finished = new Set<string>();
   const attempts = new Map<string, number>();
   for (const run of runs) {
+    if (run.interrupted === true) continue;
     const key = `${run.caseId}\0${modelKey(run)}`;
     const count = (attempts.get(key) ?? 0) + 1;
     attempts.set(key, count);
@@ -676,6 +720,8 @@ export interface CalibrationCaseResult {
   verdict: ReviewerVerdict | null;
   costUsd: number | null;
   reason?: string;
+  exitCause?: string;
+  interrupted?: boolean;
 }
 
 /** The pass's ports. Named Ports, not Deps: `scripts/deps-interface-baseline.json`'s census only shrinks. */
@@ -697,6 +743,8 @@ export interface ReviewerCalibrationPorts {
   log: (row: Record<string, unknown>) => void;
   /** The most one cash-backed case may spend, reserved against the evaluator cap before it starts. */
   cashCaseReserveUsd: number;
+  /** W1-T19921: what the day's cash allowance still holds for a deployment, and when the next day's starts. Absent, it is not asked. */
+  cashRoom?: (deployment: string) => CalibrationCashRoom;
   /** Pacing: the most cases one pass starts. An epoch completes over passes. */
   casesPerPass: number;
   /** W1-T16293: the open model-divergence incidents. Absent, or with no `capacity`, no model is under an incident. */
@@ -789,7 +837,8 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
   if (epoch !== undefined && incidents.length > 0 && newEscaped >= NEW_EPOCH_ESCAPED_DEFECTS) {
     const held = epoch;
     const heldRuns = allRuns.filter((r) => r.epoch === held.epoch);
-    incidentHold = incidentHoldsEpoch({ cases: held.cases.filter(answerable) }, models, incidents,
+    const heldNeverMerged = neverMergedCases(heldRuns);
+    incidentHold = incidentHoldsEpoch({ cases: held.cases.filter((c) => answerable(c) && !heldNeverMerged.has(c.caseId)) }, models, incidents,
       withRecordedDecisions(calibrationPairDecisions(held, models, heldRuns), recordedAll(held.epoch)),
       finishedCalibrationPairs(heldRuns));
   }
@@ -807,6 +856,7 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
   const current = epoch;
   const runs = allRuns.filter((r) => r.epoch === current.epoch);
   const unavailableThisPass = finishedCalibrationPairs(runs);
+  const neverMerged = neverMergedCases(runs);
   const nowMs = deps.clock.now();
   // The evaluator cap spans epochs: every cash case of the last 7 days counts, an unread cost at its reservation.
   let cashSpent = allRuns.filter((r) => billingOf(r) === "cash" && Date.parse(r.at) > nowMs - EVALUATOR_CAP_WINDOW_DAYS * DAY_MS)
@@ -819,7 +869,7 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
   const startable = frozeThisPass ? 0 : deps.casesPerPass;
   for (const c of current.cases.filter(answerable)) {
     for (const model of models) {
-      if (ran >= startable) break;
+      if (ran >= startable || neverMerged.has(c.caseId)) break;
       const billing = billingOf(model);
       const underIncident = billing === "subscription" ? incidentRoleOf(model, incidents) : undefined;
       const pairKey = `${c.caseId}\0${modelKey(model)}`;
@@ -847,6 +897,13 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
         refuse(`the evaluator cap would be exceeded: $${cashSpent.toFixed(2)} spent in ${EVALUATOR_CAP_WINDOW_DAYS} days ` +
           `+ $${deps.cashCaseReserveUsd.toFixed(2)} reserved > $${EVALUATOR_CASH_CAP_USD}`, { epoch: current.epoch, billing, provider: model.provider, model: model.model });
         continue;
+      } else {
+        const dayRefusal = dayAllowanceRefusal(deps, model);
+        if (dayRefusal !== undefined) {
+          blocked.add(billing);
+          refuse(dayRefusal, { epoch: current.epoch, billing, provider: model.provider, model: model.model });
+          continue;
+        }
       }
       if (billing === "cash") cashSpent += deps.cashCaseReserveUsd;
       const startedAt = deps.clock.now();
@@ -857,20 +914,28 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
         epoch: current.epoch, caseId: c.caseId, kind: c.kind, provider: model.provider, model: model.model, verdict: result.verdict,
         costUsd: result.costUsd, durationMs: deps.clock.now() - startedAt, at,
         incumbent: c.incumbent !== undefined && modelKey(c.incumbent) === modelKey(model),
-        ...(result.reason === undefined ? {} : { reason: result.reason }),
+        ...(result.reason === undefined ? {} : { reason: result.reason }), ...(result.exitCause === undefined ? {} : { exitCause: result.exitCause }),
+        ...(result.interrupted === true ? { interrupted: true } : {}),
       };
       deps.log(calibrationCaseRow(run));
       runs.push(run);
       // A retry can start on the next pass, which rebuilds this set from the ledger.
       unavailableThisPass.add(pairKey);
+      if (neverMergedCases([run]).size > 0) {
+        // No other model runs it, and it takes no slot: the next case starts in its place.
+        neverMerged.add(c.caseId);
+        continue;
+      }
       ran += 1;
       decisions = withRecordedDecisions(calibrationPairDecisions(current, models, runs), recorded);
     }
   }
-  const scores = models.map((m) => scoreCalibrationModel(m, runs));
+  const scores = models.map((m) => scoreCalibrationModel(m, runs.filter((r) => !neverMerged.has(r.caseId))));
   for (const score of scores) {
     const key = `${score.provider}:${score.model}`;
-    const role = incidentRoleOf(score, incidents);
+    const incident = deps.incidentId === undefined
+      ? incidentRoleOf(score, incidents)?.incident
+      : incidents.find((i) => i.id === deps.incidentId);
     deps.log({
       // W1-T15450: a pass that started no case scored nothing; a success-shaped row over it hid that calibration never ran.
       step: REVIEW_CALIBRATION_RESULT_STEP, outcome: ran === 0 ? "no-cases" : "scored", epoch: current.epoch, provider: score.provider, model: score.model,
@@ -879,7 +944,7 @@ export async function scoreReviewersAgainstKnownAnswers(deps: ReviewerCalibratio
       stopped: decisions.filter((d) => d.decided && d.pair.includes(key)).map((d) => ({
         pair: d.pair, metric: d.metric, decision: `decided: ${d.better} is right more often`, p_value: d.pValue, cases_spent: d.casesSpent,
       })),
-      ...(role === undefined ? {} : { incident_id: role.incident.id, baseline_models: role.incident.baselineModels }),
+      ...(incident === undefined ? {} : { incident_id: incident.id, baseline_models: incident.baselineModels }),
       ...runFor,
     });
   }
@@ -896,8 +961,9 @@ export interface CalibrationWiring {
   config: Config;
   /** The checkout whose `bin/rmd` reviews each case: the daemon's own. */
   checkoutDir: string;
-  /** Starts `rmd review <args>` from `checkoutDir` and resolves to its exit code; a non-zero exit names its failure first. */
-  spawnReview: (checkoutDir: string, args: string[], onFailure?: (failure: string) => void) => Promise<number>;
+  /** Starts `rmd review <args>` from `checkoutDir` and resolves to its exit code; a non-zero exit names its failure and its cause first. */
+  spawnReview: (checkoutDir: string, args: string[], onFailure?: (failure: string) => void, parentEnv?: undefined, onEntry?: undefined,
+    store?: undefined, onExit?: (exit: { cause: string }) => void) => Promise<number>;
   /** The review command's flag for a child that takes its own start reading. */
   ownStartFlag: string;
   /** The review command's option flags for one attempt (run-task's `reviewOptionFlags`). */
@@ -977,21 +1043,23 @@ export async function runCalibrationCase(
   const pull = pullOf(c.prUrl);
   if (pull === undefined) return { verdict: null, costUsd: null, reason: `the case's pull request URL ${c.prUrl} names no repository` };
   const sinceIso = w.clock.iso();
-  const excludeProviders = WORKER_PROVIDER_IDS.filter((provider) => provider !== model.provider);
+  const excludeProviders = otherWorkerProviders(model.provider);
   const args = [
     String(pull.number), "--repo", `${pull.owner}/${pull.repo}`, REVIEWER_SHADOW_FLAG, CALIBRATION_HEAD_FLAG, c.headSha,
     REVIEWER_MODEL_PIN_FLAG, modelKey(model), w.ownStartFlag,
     ...w.optionFlags({ executionMode: "semantic", reviewAttemptId: w.attemptId, excludeProviders }),
   ];
   let failure: string | undefined;
+  let cause: string | undefined;
   let code: number | undefined;
   try {
-    code = await w.spawnReview(w.checkoutDir, args, (why) => { failure = why; });
+    code = await w.spawnReview(w.checkoutDir, args, (why) => { failure = why; }, undefined, undefined, undefined, (exit) => { cause = exit.cause; });
   } catch (error) {
     // A child that could not start gave no verdict: the case row carries this reason and is unmeasured, never right or wrong.
     failure = `the review child could not start: ${String((error as Error)?.message ?? error)}`;
   }
-  return calibrationCaseResult(c, model, await w.readAttemptRows(w.attemptId, sinceIso), { code, ...(failure === undefined ? {} : { failure }) });
+  return calibrationCaseResult(c, model, await w.readAttemptRows(w.attemptId, sinceIso), { code, ...(failure === undefined ? {} : { failure }),
+    ...(cause === undefined ? {} : { cause }) });
 }
 
 /** The pass's ports over the wiring: one union read per pass, shared by every reader. */
@@ -1014,6 +1082,10 @@ export function calibrationPorts(w: CalibrationWiring): ReviewerCalibrationPorts
     }),
     log: w.log,
     cashCaseReserveUsd: w.cashCaseReserveUsd,
+    cashRoom: (deployment) => {
+      const { deployments, resetAt } = readOpenWeightAllowance(w.config, { deployments: [deployment], atIso: w.clock.iso() });
+      return { remainingUsd: deployments[0]!.remainingUsd, resetAt };
+    },
     casesPerPass: w.casesPerPass,
     divergenceIncidents: async () => readDivergenceIncidents(w.stateDir),
     ...(w.readCapacity === undefined ? {} : { capacity: (provider: WorkerProviderId) => w.readCapacity!(w.config, provider) }),

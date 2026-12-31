@@ -40,12 +40,17 @@ test("a manual escalation is approved at the high tier and any other is marked h
     { step: "escalation.issue_opened", task_id: "W1-T2", class: "BLOCKED", ts: "2026-09-30T11:00:00.000Z" },
     { step: "run.start", task_id: "W1-T2" },
   ]);
-  const [manual, other, ...rest] = escalationDecisions("core", tasks, opened);
+  const [manual, handledManual, other, ...rest] = escalationDecisions("core", tasks, opened);
   assert.deepEqual(rest, [], "no issue to act on, or no open escalation, is no decision");
   assert.deepEqual(manual, {
     id: "manual:W1-T1:https://github.com/o/r/issues/1", kind: "manual_approval", instance: "core", taskId: "W1-T1", title: "[MANUAL] W1-T1: rotate the key",
     prompt: "[MANUAL] W1-T1: rotate the key", askedAt: "2026-09-30T10:00:00.000Z",
     answer: { method: "POST", path: "/v1/manual/approve", tier: "high", fields: { taskId: "W1-T1", issueUrl: "https://github.com/o/r/issues/1" }, input: "none" },
+  });
+  assert.deepEqual(handledManual, {
+    id: "escalation:W1-T1:https://github.com/o/r/issues/1", kind: "escalation", instance: "core", taskId: "W1-T1", title: "[MANUAL] W1-T1: rotate the key",
+    prompt: "[MANUAL] W1-T1: rotate the key", askedAt: "2026-09-30T10:00:00.000Z", options: ["acted", "false_positive", "duplicate", "snoozed_until"],
+    answer: { method: "POST", path: "/v1/escalation/mark-handled", tier: "low", fields: { taskId: "W1-T1", issueUrl: "https://github.com/o/r/issues/1", class: "MANUAL" }, input: "choice" },
   });
   assert.equal(other!.kind, "escalation");
   assert.equal(other!.askedAt, "2026-09-30T11:00:00.000Z", "the opening row's time when the board carries none");

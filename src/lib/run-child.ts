@@ -54,6 +54,7 @@ import type { ReviewerCodeFreshness } from "./self-sync.js";
 import { withRunChildAllocator } from "./run-child-allocator.js";
 import { workerSpawnRetiredBy } from "./worker.js";
 import { reviewLanePr } from "./review.js";
+import { withoutTestRunnerGuard } from "./node-test-environment.js";
 
 export const RUN_CHILD_SHADOW_STEP = "run_child.shadow";
 export const RUN_CHILD_SHADOW_SKIPPED_STEP = "run_child.shadow_skipped";
@@ -447,6 +448,7 @@ export async function startRunChildProbe(input: RunChildProbeInput, seams: RunCh
   let reservation: LearnedReservation | undefined;
   let probeChild: ChildProcess | undefined;
   let probeEnded = false;
+  const nodeArgs = childHeapPolicyArgs();
   const runId = `probe-${sanitiseId(input.taskId)}-${clock()}-${randomBytes(2).toString("hex")}`;
   try {
     if (listEngines(input.stateRoot).length === 0) return skip("no engine tree has been built yet");
@@ -499,8 +501,8 @@ export async function startRunChildProbe(input: RunChildProbeInput, seams: RunCh
     }
     engine = { ...engine, sha: pinnedProbe.sha };
     inFlightRunDirs.add(dir);
-    const child = probeChild = (seams.spawn ?? ((command, args, options) => nodeSpawn(command, [...args], { cwd: options.cwd, stdio: ["ignore", "ignore", "pipe"] })))(
-      process.execPath, launch.argv, { cwd: launch.cwd },
+    const child = probeChild = (seams.spawn ?? defaultProbeSpawn)(
+      process.execPath, [...nodeArgs, ...launch.argv], { cwd: launch.cwd },
     );
     rankChildForOutOfMemory(child.pid, "worker", log);
     if (child.pid !== undefined) reservation.bindRoot(child.pid);
@@ -510,7 +512,7 @@ export async function startRunChildProbe(input: RunChildProbeInput, seams: RunCh
     const estimateMib = reservation.estimateMib;
     reservation.releaseOccupancy();
     reservation = undefined;
-    const row = settleRow({ taskId: input.taskId, runId, dir, engine, launch, ended, peakMib, estimateMib, mode, effective, work: input.work });
+    const row: Record<string, unknown> = { node_args: nodeArgs, ...settleRow({ taskId: input.taskId, runId, dir, engine, launch, ended, peakMib, estimateMib, mode, effective, work: input.work }) };
     try {
       recordParentSettlement(dir, String(row.error ?? "probe ended without a terminal status"), child.pid, launch.kind);
     } catch (error) {
@@ -531,7 +533,7 @@ export async function startRunChildProbe(input: RunChildProbeInput, seams: RunCh
     } catch (releaseError) {
       void releaseError; // Best effort: the original failure is the one to report.
     }
-    const row = { run_id: runId, task_id: input.taskId, contract: "unknown" satisfies RunChildFailureClass, error: reasonOf(error), mode, behaves_as: effective.mode };
+    const row = { node_args: nodeArgs, run_id: runId, task_id: input.taskId, contract: "unknown" satisfies RunChildFailureClass, error: reasonOf(error), mode, behaves_as: effective.mode };
     if (!probeChild || probeEnded) {
       const dir = runDir(input.stateRoot, runId);
       inFlightRunDirs.delete(dir);
@@ -961,11 +963,20 @@ async function reserveWhilePending(
   }
 }
 
-const defaultRunChildSpawn: NonNullable<SpawnRunChildPorts["spawn"]> = (command, args, options) =>
+export const defaultProbeSpawn: NonNullable<RunChildProbePorts["spawn"]> = (command, args, options) =>
   nodeSpawn(command, [...args], {
-    cwd: options.cwd, env: options.env, detached: true,
+    cwd: options.cwd, env: withoutTestRunnerGuard(process.env), stdio: ["ignore", "ignore", "pipe"],
+  });
+
+export const defaultRunChildSpawn: NonNullable<SpawnRunChildPorts["spawn"]> = (command, args, options) => {
+  const child = nodeSpawn(command, [...args], {
+    cwd: options.cwd, env: withoutTestRunnerGuard(options.env), detached: true,
     stdio: ["ignore", "ignore", options.stderrFd, options.offerPipe ? "pipe" : "ignore", ...(options.verdictPipe ? ["pipe" as const] : [])],
   });
+  // W1-T20369: a child that could not start has no pid, and spawnRunChild reports that. Its `error` event comes later.
+  child.on("error", () => {});
+  return child;
+};
 
 export const RUN_CHILD_OPS_BLOBS_UNSENT_STEP = "run_child.ops_blobs_unsent";
 
@@ -1020,6 +1031,7 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
   let dir: string;
   let launch: EngineChildLaunch;
   let engineSha = "";
+  let replacedEngineSha: string | undefined;
   let engineMs = 0;
   let entryMs = 0;
   let planMs = 0;
@@ -1031,16 +1043,24 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
   try {
     options.selectedRegistryIntent = await qualifySelectedRegistryIntent(options.selectedRegistryIntent);
     if (listEngines(input.stateRoot).length === 0) return unavailable("no engine tree has been built yet");
-    const mainSha = (await (ports.mainSha ?? mainTipSha)(input.repoDir)).trim();
-    const engine = await newestCurrentEngine(input.stateRoot, mainSha, { repoDir: input.repoDir, log, ...ports.engine });
-    askForCurrentEngine(ports.refreshEngine, input, engine, mainSha, log);
+    const chooseEngine = async (): Promise<EngineRef | undefined> => {
+      const mainSha = (await (ports.mainSha ?? mainTipSha)(input.repoDir)).trim();
+      const newest = await newestCurrentEngine(input.stateRoot, mainSha, { repoDir: input.repoDir, log, ...ports.engine });
+      askForCurrentEngine(ports.refreshEngine, input, newest, mainSha, log);
+      return newest;
+    };
+    const entryOf = async (tree: EngineRef): Promise<EngineChildLaunch> => {
+      const found = (ports.launch ?? ((ref, args) => engineChildEntryArgv(ref.root, RUN_CHILD_ENTRY.name, RUN_CHILD_ENTRY.source, args, undefined, { log })))(tree, [], log);
+      if (input.work) await requireDetachedWorkEntry(found, input.work.kind);
+      if (input.work?.recheck !== undefined) requireProofRecheckEngine(tree.root);
+      return found;
+    };
+    let engine = await chooseEngine();
     if (!engine) return unavailable("no current engine tree for main");
     engineSha = engine.sha;
     const engineResolvedAt = clock();
     engineMs = engineResolvedAt - launchStartedAt;
-    const entry = (ports.launch ?? ((tree, args) => engineChildEntryArgv(tree.root, RUN_CHILD_ENTRY.name, RUN_CHILD_ENTRY.source, args, undefined, { log })))(engine, [], log);
-    if (input.work) await requireDetachedWorkEntry(entry, input.work.kind);
-    if (input.work?.recheck !== undefined) requireProofRecheckEngine(engine.root);
+    const entry = await entryOf(engine);
     const entryResolvedAt = clock();
     entryMs = entryResolvedAt - engineResolvedAt;
     const admitted = await input.plan();
@@ -1110,21 +1130,36 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
     rmSync(admissionWaitPath(input.stateRoot, input.taskId), { force: true });
     // Only now, with the reservation held: a waiting run leaves no spec-less directory behind (W1-T10000).
     mkdirSync(dir, { recursive: true });
-    // The snapshot and the spec are written back to back, so a prune between them cannot take a snapshot a spec is about to name.
-    const snapshot = writePlanSnapshot(input.stateRoot, admitted.plan.tasks);
     inFlightRunDirs.add(dir);
     // The spec names the revision the engine's record holds under the pin, never the one resolved before the wait.
     const runReservation = reservation;
     let pinned: Awaited<ReturnType<typeof pinEngineForRun>>;
     try {
-      pinned = await pinEngineForRun(input.stateRoot, engine.sourceHash, runId, (current) => writeSpec(dir, {
-        schema: RUN_CHILD_SCHEMA, taskId: input.taskId, runId, instance: defaultInstance(input.root).name,
-        engine: current, planSnapshotPath: snapshot.path,
-        reservationId: runReservation.id ?? "", options,
-        ...(input.work ? { work: input.work } : {}),
-        ...(offer ? { opsCatalogBlobsOffered: true } : {}),
-        ...(input.work ? {} : { probeVerdictsServed: true }),
-      } as RunChildSpec), ports.enginePin);
+      // No spec names the engine while the launch waits for memory, so a newer one can be published and this one removed.
+      // The launch then moves to the newer one: a build that starts in the daemon instead holds every restart until it ends.
+      const tried = new Set<string>();
+      for (;;) {
+        tried.add(engine.sourceHash);
+        // The snapshot and the spec are written back to back, so a prune between them cannot take a snapshot a spec is about to name.
+        const snapshot = writePlanSnapshot(input.stateRoot, admitted.plan.tasks);
+        pinned = await pinEngineForRun(input.stateRoot, engine.sourceHash, runId, (current) => writeSpec(dir, {
+          schema: RUN_CHILD_SCHEMA, taskId: input.taskId, runId, instance: defaultInstance(input.root).name,
+          engine: current, planSnapshotPath: snapshot.path,
+          reservationId: runReservation.id ?? "", options,
+          ...(input.work ? { work: input.work } : {}),
+          ...(offer ? { opsCatalogBlobsOffered: true } : {}),
+          ...(input.work ? {} : { probeVerdictsServed: true }),
+        } as RunChildSpec), ports.enginePin);
+        if (!("unavailable" in pinned) || pinned.gone !== true) break;
+        const newer = await chooseEngine();
+        if (newer === undefined || tried.has(newer.sourceHash)) break;
+        const newerEntry = await entryOf(newer);
+        // The memory held was sized for this kind of entry (a bundle, or tsx from source, which needs more).
+        if (newerEntry.kind !== launch.kind) break;
+        replacedEngineSha ??= engineSha;
+        engine = newer;
+        launch = { ...newerEntry, argv: [...newerEntry.argv, "--run-dir", dir] };
+      }
     } catch (error) {
       inFlightRunDirs.delete(dir);
       removeEmptyRunDir(dir);
@@ -1195,7 +1230,7 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
   const abort = (): Promise<AbortRunChildOutcome> => abortRunChild(dir, abortPorts);
   log(RUN_CHILD_SPAWNED_STEP, {
     task_id: input.taskId, run_id: runId, child_pid: pid, entry_kind: launch.kind, entry_reason: launch.reason, engine_sha: engineSha,
-    node_args: nodeArgs,
+    ...(replacedEngineSha === undefined ? {} : { replaced_engine_sha: replacedEngineSha }), node_args: nodeArgs,
   });
   const onAbort = (): void => {
     abort().catch((error: unknown) => log(RUN_CHILD_ABORT_STEP, { task_id: input.taskId, run_id: runId, error: reasonOf(error) }));
@@ -1233,6 +1268,10 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
     detach: () => { input.signal?.removeEventListener("abort", onAbort); detach?.(); } };
 }
 
+/** The run ids this process has sent a stop to and still awaits. A child hears a stop only once its modules have loaded, so one
+ *  stopped earlier leaves no status, and only the sender can say that it was not lost. */
+const stopsSent = new Set<string>();
+
 interface AwaitRunChild {
   taskId: string;
   runId: string;
@@ -1267,11 +1306,13 @@ function awaitRunChild(a: AwaitRunChild): Promise<RunResult> {
       watcher?.close();
       a.onEnd();
       settle();
+      stopsSent.delete(basename(a.dir));
     };
     const lost = (detail: string): void => {
       if (done) return;
       let settlementError: string | undefined;
       const started = existsSync(join(a.dir, RUN_CHILD_STATUS_FILE)); // read before the parent writes that file itself
+      const stoppedBeforeStart = !started && stopsSent.has(basename(a.dir)) ? { stopped_before_start: true } : {};
       try {
         recordParentSettlement(a.dir, detail, a.child?.pid, a.entryKind, a.probe);
       } catch (error) {
@@ -1282,10 +1323,10 @@ function awaitRunChild(a: AwaitRunChild): Promise<RunResult> {
         const stderrTail = readFileTail(stderrPath);
         a.log(RUN_CHILD_LOST_STEP, {
           task_id: a.taskId, run_id: a.runId, detail, exit_code: exit?.code ?? null, exit_signal: exit?.signal ?? null,
-          stderr_tail: stderrTail,
+          stderr_tail: stderrTail, ...stoppedBeforeStart,
           ...(settlementError === undefined ? {} : { settlement_error: settlementError }),
         });
-        const loss = classifyRunChildLoss({ detail, stderr_tail: stderrTail });
+        const loss = classifyRunChildLoss({ detail, stderr_tail: stderrTail, ...stoppedBeforeStart });
         // W1-T9854: a child that could not load its modules never started. Its engine failed it, so the daemon waits and tries
         // again; the row above still counts it as lost. The message names no run: the daemon reports each cause once.
         const unloadable = started ? undefined : moduleLoadLoss(stderrTail);
@@ -1384,6 +1425,7 @@ export async function abortRunChild(dir: string, ports: AbortRunChildPorts = {})
   const live = (): boolean => (ports.knownPid ? ports.knownPid() !== undefined : classifyRunDir(dir, ports.probe).kind === "live");
   const budgetMs = ports.teardownMs?.();
   kill(pid, "SIGTERM");
+  stopsSent.add(basename(dir));
   const startedAt = clock(); // the teardown allowance runs from the signal, never from before it
   ports.log?.(RUN_CHILD_ABORT_STEP, { run_id: basename(dir), child_pid: pid, signal: "SIGTERM", teardown_ms: budgetMs ?? null });
   let killed = false;
@@ -1549,7 +1591,7 @@ export function adoptRunChildren(input: {
  * counts type-only edges). The sweep's own `DetachedActionKind` is checked against `DETACHED_WORK_KINDS` by the inventory test.
  */
 type DetachedActionKind = "fix-dispatch" | "retro" | "auto-triage" | "ci-learning" | "measurement-cadence" | "benchmark-cohort"
-  | "light-pass-action" | "plan-task-move";
+  | "light-pass-action" | "plan-task-move" | "test-probe";
 
 /** Every in-process unit a restart drains today: the detached-action kinds, and the review registry. */
 export type DetachedWorkKind = DetachedActionKind | "review";
@@ -1800,6 +1842,8 @@ export const DETACHED_WORK_INVENTORY: Readonly<Record<DetachedWorkKind, Detached
   "light-pass-action": { kind: "light-pass-action", holds: "an action bound to the pass that started it", resumableFromFiles: false },
   // W1-T13681: the mover runs in its own process; a released tick loses nothing, since the next step converges.
   "plan-task-move": { kind: "plan-task-move", holds: "the await of one move-task step's child process", resumableFromFiles: false },
+  // W1-T19785: a probe answers a question and writes nothing else, so a restart releases it and a later pass asks again.
+  "test-probe": { kind: "test-probe", holds: "the await of one test probe of main or of a trial merge", resumableFromFiles: false },
 };
 
 export const DETACHED_WORK_KINDS = Object.keys(DETACHED_WORK_INVENTORY) as DetachedWorkKind[];
@@ -2020,8 +2064,11 @@ export function detachedWorkModeNow(
       return createRunChildModeTracker(runChildModeWindow(union.rows), undefined, union.unread).evidence();
     })();
     const decision = runChildModeFor("auto", evidence);
-    // Build runs retain `on` after W1-T9089. Detached work still has an in-process path and must demote on contract loss.
-    if (decision.decision && (decision.decision.evidence.lost > 0 || decision.decision.evidence.misidentified > 0)) return "shadow";
+    // Build runs retain `on` after W1-T9089. Detached work still has an in-process path and must demote on contract loss, until
+    // a later child or probe round-trips the contract. 2026-12-29: one lost review child at 17:40Z kept every repair inside the
+    // daemon for the rest of that boot and the whole next one, and a restart waited to its limit for two of them.
+    const seen = decision.decision?.evidence;
+    if (seen && ((seen.lost > 0 && evidence.lossUnanswered !== false) || seen.misidentified > 0)) return "shadow";
     return decision.mode;
   } catch (error) {
     void error; // An evidence read that throws decides nothing: the work stays in process, as under mode off.

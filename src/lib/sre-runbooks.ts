@@ -2,16 +2,24 @@ import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, readdirSync, unlinkSync } from "node:fs";
 import { dirname, join } from "node:path";
 
+import { parse as parseYaml } from "yaml";
+import { z } from "zod";
+
+import { readActorEvidence } from "./actor-evidence.js";
 import { fixedClock, systemClock } from "./clock.js";
 import { judgeNonWorkerRelease, NON_WORKER_BREAKER_RUNBOOK_ID, readBreakerStrikes, type BreakerRunbookHost } from "./breaker-release.js";
 import { escalate, ghIssueGateway, issueUrlRepository, operatorNotifyLogins, type Escalation, type IssueGateway } from "./escalate.js";
-import { isQuietHours, pauseDetail, pendingPrActions, requestPrAction, stopDetail } from "./fleet-control.js";
+import { isPaused, isQuietHours, isStopped, pauseDetail, pauseFilePath, pendingPrActions, realSharedPauseGitDeps, requestPrAction, resumeFleet, sharedPauseRef, stopDetail, type FleetControlInfo } from "./fleet-control.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { defaultInContainer, writeAtomic } from "./fs-race-safe.js";
 import { ghExec } from "./github-transport.js";
+import { SETTER_CLASSES, setterClassOf } from "./foreign-pause-detector.js";
 import { parseInflightLockInfo } from "./inflight-lock.js";
+import { appendLedger, ledgerRowActor, type LedgerActor } from "./ledger.js";
+import { ledgerPathFor } from "./ledger-path.js";
+import { installPolicyPath } from "./policy.js";
 import { classifyRollupSupersession, readLiveLedgerRows } from "./sweep.js";
-import { isFastBurn, sreGovernorVerdict, verdictFor, governorIncidentFromLedgerRow, type IncidentEvidence, type SreGovernorControls, type SreGovernorIncident, type SreGovernorTier, type SreGovernorVerdict } from "./sre-governor.js";
+import { isFastBurn, sreGovernorVerdict, verdictFor, governorIncidentFromLedgerRow, SRE_GOVERNOR_MEMORY_MS, type IncidentEvidence, type SreGovernorControls, type SreGovernorIncident, type SreGovernorTier, type SreGovernorVerdict } from "./sre-governor.js";
 
 /**
  * lib/sre-runbooks.ts (W1-T4386) — a KNOWN failure with a KNOWN, REVERSIBLE fix no longer waits for
@@ -51,16 +59,21 @@ export interface RunbookObservation {
   ok: boolean;
   observed: string;
   subject?: string;
+  holdSetAtMs?: number;
 }
 
 export interface SreRunbook {
   id: string;
   /** The allowlist admits only reversible fixes — {@link runMatchingRunbook} never acts on `false`. */
   reversible: boolean;
+  /** An observational host can record a shadow decision while its action port is unavailable. */
+  shadowOnly?: boolean;
   blastRadius: string;
   matches(incident: IncidentEvidence): boolean;
+  /** Selects the exact local incident that may reach this runbook through a global lane hold. */
+  matchesCurrentHold?(incident: IncidentEvidence): boolean;
   precheck(incident: IncidentEvidence): Promise<RunbookObservation>;
-  act(incident: IncidentEvidence): Promise<void>;
+  act(incident: IncidentEvidence, stillAdmitted?: () => boolean): Promise<void>;
   verify(incident: IncidentEvidence): Promise<RunbookObservation>;
 }
 
@@ -81,6 +94,8 @@ export interface SreRunbookReceipt {
   seen_ms?: number;
   /** The ledger row's own instant (read back from `ts`) — the governor's clock for every receipt. */
   ts_ms?: number;
+  /** Start of a successful conditional resume, including when verification found a re-pause. */
+  resume_started_ms?: number;
 }
 
 export interface RunbookPassResult {
@@ -169,16 +184,21 @@ export async function runMatchingRunbook(
   nowMs: () => number,
 ): Promise<RunbookPassResult> {
   const fastBurn = isFastBurn(incident, nowMs());
-  const history = receipts().filter((r) => r.fingerprint === incident.fingerprint);
+  const allReceipts = receipts();
+  const history = allReceipts.filter((r) => r.fingerprint === incident.fingerprint);
   const runbook = runbooks.find((r) => r.reversible && r.matches(incident));
   const burnUrl = () => (fastBurn ? escalateOnce(incident, runbook?.id ?? FAST_BURN_RECEIPT_ID, "user-visible fast burn", escalate, log, history) : undefined);
   if (!runbook) return { outcome: "no_match", fileFeedback: true, escalatedUrl: burnUrl() };
 
   const own = history.filter((r) => r.id === runbook.id);
   const failures = own.filter((r) => r.mode === "live" && r.outcome === "failed").length;
-  const newest = own[own.length - 1];
-  if (newest && newest.outcome !== "escalated" && newest.seen_ms === incident.lastSeenMs) {
-    const stillOwned = newest.mode === "live" && (newest.outcome === "cleared" || newest.outcome === "failed");
+  const newest = runbook.id === RESUME_FORBIDDEN_HOLD
+    ? own.findLast((r) => r.outcome !== "escalated")
+    : own[own.length - 1];
+  const repeat = newest?.seen_ms === incident.lastSeenMs ? newest : undefined;
+  const retryPrecheck = runbook.id === RESUME_FORBIDDEN_HOLD && repeat?.outcome === "precheck_refused";
+  if (repeat && repeat.outcome !== "escalated" && !retryPrecheck) {
+    const stillOwned = repeat.mode === "live" && (repeat.outcome === "cleared" || repeat.outcome === "failed");
     return { runbook: runbook.id, outcome: "no_new_evidence", fileFeedback: !stillOwned || failures >= SRE_RUNBOOK_FAILURE_LIMIT, escalatedUrl: burnUrl() };
   }
   if (failures >= SRE_RUNBOOK_FAILURE_LIMIT) {
@@ -189,13 +209,20 @@ export async function runMatchingRunbook(
   const before = await observe("precheck", () => runbook.precheck(incident));
   const base = { id: runbook.id, fingerprint: incident.fingerprint, subject: before.subject, before: before.observed, seen_ms: incident.lastSeenMs };
   if (!before.ok) {
+    if (retryPrecheck && repeat.before === before.observed) {
+      return { runbook: runbook.id, outcome: "no_new_evidence", fileFeedback: true, escalatedUrl: burnUrl() };
+    }
     record(log, { ...base, mode: "live", outcome: "precheck_refused" });
     return { runbook: runbook.id, outcome: "precheck_refused", fileFeedback: true, escalatedUrl: burnUrl() };
   }
 
-  const verdict = governorVerdict(runbook.id, incident);
-  if (verdict.tier === "shadow") {
-    record(log, { ...base, mode: "shadow", outcome: "would_act", reason: verdict.reason });
+  const governed = governorVerdict(runbook.id, incident);
+  const verdict = governed.global || runbook.id !== RESUME_FORBIDDEN_HOLD
+    ? governed
+    : forbiddenHoldFlapping(before, allReceipts, incident.fingerprint, nowMs()) ?? governed;
+  if (verdict.tier === "shadow" || (verdict.tier === "live" && runbook.shadowOnly)) {
+    const reason = verdict.tier === "shadow" ? verdict.reason : "runbook action port is unavailable";
+    record(log, { ...base, mode: "shadow", outcome: "would_act", reason });
     return { runbook: runbook.id, outcome: "would_act", fileFeedback: true, escalatedUrl: burnUrl() };
   }
   if (verdict.tier !== "live") {
@@ -206,6 +233,7 @@ export async function runMatchingRunbook(
   }
 
   let actError: string | undefined;
+  const resumeStarted = runbook.id === RESUME_FORBIDDEN_HOLD ? nowMs() : undefined;
   try {
     await runbook.act(incident);
   } catch (e) {
@@ -214,7 +242,10 @@ export async function runMatchingRunbook(
   }
   const after = actError === undefined ? await observe("verify", () => runbook.verify(incident)) : { ok: false, observed: `act threw: ${actError}` };
   const outcome: SreRunbookOutcome = after.ok ? "cleared" : "failed";
-  const receipt: SreRunbookReceipt = { ...base, mode: "live", outcome, after: after.observed };
+  const receipt: SreRunbookReceipt = {
+    ...base, mode: "live", outcome, after: after.observed,
+    ...(resumeStarted !== undefined && actError === undefined ? { resume_started_ms: resumeStarted } : {}),
+  };
   record(log, receipt);
   if (outcome === "cleared") return { runbook: runbook.id, outcome, fileFeedback: false };
 
@@ -247,6 +278,7 @@ export function receiptFromLedgerRow(row: Record<string, unknown>): SreRunbookRe
     after: text("after"),
     seen_ms: typeof row.seen_ms === "number" ? row.seen_ms : undefined,
     ts_ms: typeof row.ts === "string" && Number.isFinite(Date.parse(row.ts)) ? Date.parse(row.ts) : undefined,
+    ...(typeof row.resume_started_ms === "number" ? { resume_started_ms: row.resume_started_ms } : {}),
   };
 }
 
@@ -284,6 +316,10 @@ export function ledgerGovernorVerdict(
   };
 }
 
+export type DaemonSreRunbookPass = ((incident: IncidentEvidence) => Promise<RunbookPassResult>) & {
+  whilePaused(readIncidents: () => Promise<IncidentEvidence[]>, stillAdmitted: () => boolean): Promise<void>;
+};
+
 /** The daemon's runbook gates around a catalog (src/run-task.ts builds the catalog, so a test can
  *  inject its own): receipts from this daemon's ledger, the governor over that same ledger, and the
  *  operator's assigned needs-human issue (`operatorLogins` is `config.operatorGithubLogins`). */
@@ -294,12 +330,32 @@ export function daemonSreRunbookPass(
   repo: string,
   log: (step: string, extra?: Record<string, unknown>) => void,
   operatorLogins?: readonly string[],
-): (incident: IncidentEvidence) => Promise<RunbookPassResult> {
+): DaemonSreRunbookPass {
   const receipts = () => readRunbookReceipts(ledgerPath);
   const escalate = sreOperatorEscalation({ owner, repo, ledgerPath, log, operatorLogins });
   const nowMs = () => systemClock.now();
   const governor = ledgerGovernorVerdict(ledgerPath, runbooks.map((r) => r.id), nowMs);
-  return (incident) => runMatchingRunbook(incident, runbooks, (id) => governor(id), receipts, escalate, log, nowMs);
+  const resumeGovernor = ledgerGovernorVerdict(ledgerPath, [RESUME_FORBIDDEN_HOLD], nowMs, () => {
+    const { emergencyStop, quietHours } = fleetControlsBesideLedger(ledgerPath);
+    return { emergencyStop, quietHours };
+  });
+  // The matching runbook has checked the precise local PAUSE and shared hold before this exception.
+  const pass = (incident: IncidentEvidence) => runMatchingRunbook(incident, runbooks,
+    (id) => id === RESUME_FORBIDDEN_HOLD ? resumeGovernor(id) : governor(id), receipts, escalate, log, nowMs);
+  return Object.assign(pass, {
+    async whilePaused(readIncidents: () => Promise<IncidentEvidence[]>, laneHeld: () => boolean) {
+      const resume = runbooks.find((r) => r.id === RESUME_FORBIDDEN_HOLD);
+      const stillAdmitted = () => {
+        const { pause, emergencyStop, quietHours } = fleetControlsBesideLedger(ledgerPath);
+        return pause !== undefined && emergencyStop === undefined && quietHours === undefined && laneHeld();
+      };
+      if (resume === undefined || resume.matchesCurrentHold === undefined || !stillAdmitted()) return;
+      const incident = (await readIncidents()).find(resume.matchesCurrentHold);
+      if (!incident || !stillAdmitted()) return;
+      await runMatchingRunbook(incident, [{ ...resume, act: (e) => resume.act(e, stillAdmitted) }],
+        resumeGovernor, receipts, escalate, log, nowMs);
+    },
+  });
 }
 
 /** The needs-human issue path, each issue assigned to the configured operator logins (W1-T15282: never
@@ -349,7 +405,31 @@ export const SRE_RUNBOOK_INCIDENTS = {
   "recycle-stale-container": ["stale-container"],
   "clear-stale-lock-or-nudge": ["stale-lock", "stale-review"],
   "release-non-worker-breaker": ["stranded-task"],
+  "resume-forbidden-hold": ["foreign-pause"],
 } as const satisfies Record<string, readonly string[]>;
+
+const RESUME_FORBIDDEN_HOLD = "resume-forbidden-hold";
+
+const forbiddenHoldRule = z.strictObject({
+  match: z.strictObject({
+    reasonScope: z.string().min(1).transform((source) => new RegExp(source, "i")),
+    actorClass: z.enum(SETTER_CLASSES).optional(),
+    sessionPrefix: z.string().min(1).optional(),
+  }),
+  origin: z.strictObject({ date: z.iso.date(), text: z.string().min(1) }),
+});
+const forbiddenHoldPolicy = z.object({
+  pausePolicy: z.record(z.string(), z.object({ forbiddenHolds: z.array(forbiddenHoldRule).optional() })),
+});
+
+export interface ForbiddenHoldHost {
+  pause(): FleetControlInfo | null;
+  ledger(): readonly Record<string, unknown>[];
+  controlHold(): Promise<string | undefined>;
+  /** Clears the expected revision only, even if another setter writes concurrently. */
+  resumeIfCurrent?(pause: FleetControlInfo, audit: { actor: string; reason: string }): Promise<boolean>;
+  dispatchHeld(): boolean;
+}
 
 /** `key=value` from the incident's newest sample message, or undefined. Pure. */
 export function incidentSubject(incident: IncidentEvidence, key: string): string | undefined {
@@ -375,6 +455,7 @@ export interface SreRunbookHost {
   requestReview(pr: number): Promise<void>;
   /** W1-T8241: the breaker reads and the release writer. A host without them offers no breaker runbook. */
   breakers?: BreakerRunbookHost;
+  forbiddenHold?: ForbiddenHoldHost;
 }
 
 function refused(observed: string): RunbookObservation {
@@ -389,6 +470,90 @@ function prNumber(incident: IncidentEvidence): number | undefined {
 function answers(id: keyof typeof SRE_RUNBOOK_INCIDENTS): (incident: IncidentEvidence) => boolean {
   const names: readonly string[] = SRE_RUNBOOK_INCIDENTS[id];
   return (incident) => names.includes(incident.name);
+}
+
+function forbiddenHoldFlapping(
+  before: RunbookObservation, receipts: readonly SreRunbookReceipt[], fingerprint: string, nowMs: number,
+): SreGovernorVerdict | undefined {
+  const setAt = before.holdSetAtMs;
+  if (setAt === undefined || before.subject === undefined) return undefined;
+  const prior = receipts.find((r) => r.id === RESUME_FORBIDDEN_HOLD && r.mode === "live" && r.resume_started_ms !== undefined &&
+    r.subject === before.subject && r.fingerprint !== fingerprint &&
+    r.resume_started_ms >= nowMs - SRE_GOVERNOR_MEMORY_MS && r.resume_started_ms <= setAt);
+  if (!prior) return undefined;
+  const reason = `flapping: ${before.subject} set a new PAUSE after resume of ${prior.fingerprint}`;
+  return { tier: "stopped", reason, evidence: [reason], escalate: true };
+}
+
+function judgeForbiddenHold(host: ForbiddenHoldHost, incident: IncidentEvidence) {
+  const instance = incidentSubject(incident, "instance");
+  const since = incidentSubject(incident, "since");
+  const setter = incidentSubject(incident, "setter");
+  const pause = host.pause();
+  if (!instance || !since || !setter || !pause || pause.instance !== instance) {
+    return { observed: "incident does not name the current instance PAUSE" };
+  }
+  // CLI pause writes PAUSE first, then copies its PID, actor, reason, session and expiry into
+  // fleet.pause. The detector's since is the row's timestamp, which can lag the flag's requestedAt.
+  const row = host.ledger().findLast((row) => row.step === "fleet.pause" && row.scope === "instance" &&
+    row.instance === instance && row.ts === since);
+  const actor = readActorEvidence(pause.actor_evidence);
+  const rowEvidence = readActorEvidence(row?.actor_evidence);
+  const setAt = Date.parse(pause.requestedAt);
+  if (!row || !actor || !rowEvidence || !pause.reason || !Number.isFinite(setAt) || setAt > Date.parse(since) ||
+      pause.pid !== row.requested_by_pid || pause.reason !== row.reason || pause.sessionId !== row.session_id ||
+      pause.expiresAt !== row.expires_at || actor.caller_class !== rowEvidence.caller_class ||
+      actor.os_user !== rowEvidence.os_user || actor.host !== rowEvidence.host ||
+      setter !== `${actor.os_user}@${actor.host}`) {
+    return { observed: "current PAUSE differs from the hold named by the incident" };
+  }
+  const actorClass = setterClassOf({ reason: pause.reason, evidence: actor, rowActor: ledgerRowActor(row) });
+  const policy = forbiddenHoldPolicy.parse(parseYaml(readFileSync(installPolicyPath(), "utf8")));
+  const reason = pause.reason;
+  const rule = policy.pausePolicy[instance]?.forbiddenHolds?.find(({ match }) =>
+    match.reasonScope.test(reason) && (match.actorClass === undefined || match.actorClass === actorClass) &&
+    (match.sessionPrefix === undefined || pause.sessionId?.startsWith(match.sessionPrefix)));
+  if (!rule) return { observed: `no operator ruling forbids this PAUSE on ${instance}` };
+  return {
+    pause, setAt, subject: `${setter} (${actorClass}) on ${instance}`,
+    observed: `PAUSE on ${instance} at ${pause.requestedAt} matches operator ruling ${rule.origin.date}: ${rule.origin.text}`,
+  };
+}
+
+function resumeForbiddenHold(host: ForbiddenHoldHost): SreRunbook {
+  const matches = (incident: IncidentEvidence) => answers(RESUME_FORBIDDEN_HOLD)(incident) && incidentSubject(incident, "state") === "in-force";
+  return {
+    id: RESUME_FORBIDDEN_HOLD,
+    reversible: true,
+    shadowOnly: host.resumeIfCurrent === undefined,
+    blastRadius: "one instance PAUSE matching an operator ruling",
+    matches,
+    matchesCurrentHold: (incident) => matches(incident) && judgeForbiddenHold(host, incident).pause !== undefined,
+    precheck: async (incident) => {
+      const reading = judgeForbiddenHold(host, incident);
+      if (!reading.pause) return refused(reading.observed);
+      const hold = await host.controlHold();
+      return hold === undefined
+        ? { ok: true, observed: reading.observed, subject: reading.subject, holdSetAtMs: reading.setAt }
+        : refused(hold);
+    },
+    act: async (incident, stillAdmitted) => {
+      const hold = await host.controlHold();
+      if (hold !== undefined) throw new Error(hold);
+      if (stillAdmitted && !stillAdmitted()) throw new Error("SRE lane hold changed before resume");
+      const reading = judgeForbiddenHold(host, incident);
+      if (!reading.pause) throw new Error(reading.observed);
+      // Fleet control currently only offers unconditional STOP/PAUSE removal.
+      if (!host.resumeIfCurrent) throw new Error("revision-checked instance resume is unavailable");
+      if (!await host.resumeIfCurrent(reading.pause, { actor: `sre-runbook:${RESUME_FORBIDDEN_HOLD}`, reason: reading.observed })) {
+        throw new Error("PAUSE changed before resume");
+      }
+    },
+    verify: async () => {
+      const held = host.dispatchHeld() || await host.controlHold() !== undefined;
+      return { ok: !held, observed: held ? "dispatch still held" : "PAUSE absent and dispatch released" };
+    },
+  };
 }
 
 /**
@@ -443,6 +608,7 @@ export function sreRunbookCatalog(host: SreRunbookHost, receipts: () => SreRunbo
   return [
     ...sreRunbookBaseCatalog(host, receipts),
     ...(host.breakers ? [releaseNonWorkerBreaker(host.breakers, receipts)] : []),
+    ...(host.forbiddenHold ? [resumeForbiddenHold(host.forbiddenHold)] : []),
   ];
 }
 
@@ -563,6 +729,47 @@ export function daemonSreRunbookHost(opts: {
   const gh = (args: string[]) => ghExec(args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
   const failed = (checks: RollupCheck[]) => classifyRollupSupersession(checks).latest.filter((c) => c.conclusion === "FAILURE");
   return {
+    forbiddenHold: {
+      pause: () => {
+        try {
+          return JSON.parse(readFileSync(pauseFilePath(opts.root), "utf8")) as FleetControlInfo | null;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          return null;
+        }
+      },
+      ledger: () => readLiveLedgerRows(ledgerPathFor(opts)),
+      resumeIfCurrent: async (expected, audit) => {
+        // Re-read immediately before the CLI-equivalent instance resume. A changed
+        // revision belongs to an operator and must remain untouched.
+        let current: FleetControlInfo | null;
+        try {
+          current = JSON.parse(readFileSync(pauseFilePath(opts.root), "utf8")) as FleetControlInfo;
+        } catch (error) {
+          if ((error as NodeJS.ErrnoException).code === "ENOENT") return false;
+          throw error;
+        }
+        if (current.requestedAt !== expected.requestedAt || current.pid !== expected.pid ||
+            current.host !== expected.host || current.instance !== expected.instance) return false;
+        const result = resumeFleet(opts.root);
+        if (!result.clearedPause) return false;
+        appendLedger(ledgerPathFor(opts), {
+          run_id: `SRE-${systemClock.now()}`, task_id: "FLEET", step: "fleet.resume", scope: "instance",
+          instance: current.instance, cleared_stop: result.clearedStop, cleared_pause: result.clearedPause,
+          actor: audit.actor, reason: audit.reason,
+        }, { actor: () => audit.actor as LedgerActor });
+        return true;
+      },
+      controlHold: async () => {
+        if (isStopped(opts.root)) return "instance STOP is active";
+        if (isQuietHours(opts.root)) return "quiet hours are active";
+        const git = realSharedPauseGitDeps(opts.repoDir);
+        const state = await git.runAsyncFresh?.(["ls-remote", "origin", sharedPauseRef()]);
+        if (!state || state.status !== 0) return "fleet-wide PAUSE state is unknown";
+        return state.stdout.trim() === "" ? undefined : "fleet-wide PAUSE is active";
+      },
+      dispatchHeld: () => isPaused(opts.root) || isStopped(opts.root) || isQuietHours(opts.root),
+    },
     async failedCi(pr) {
       const view = JSON.parse(gh(["pr", "view", String(pr), "--repo", repoArg, "--json", "headRefOid,statusCheckRollup"])) as { headRefOid?: string; statusCheckRollup?: RollupCheck[] };
       const red = failed(view.statusCheckRollup ?? []);
@@ -630,6 +837,10 @@ function readFileIfPresent(path: string): string {
 
 // ── the daemon's governor port (W1-T4390) ────────────────────────────────────────────────────
 
+export function readSreLaneHold(path: string): string | undefined {
+  return existsSync(path) ? readFileIfPresent(path) : undefined;
+}
+
 /** What the core daemon's governor step reads and writes, injected so daemon.ts stays free of I/O:
  *  the SRE instance's live ledger, the lane's pause switch, and the operator's escalation. */
 export interface SreGovernorEnforcer {
@@ -652,7 +863,7 @@ export function daemonSreGovernorEnforcer(opts: {
 }): SreGovernorEnforcer {
   return {
     readLedger: () => readLiveLedgerRows(opts.ledgerPath), // W1-T13367: the live file's rows, from its tail — this instance's own receipts.
-    laneOff: () => (existsSync(opts.laneOffPath) ? readFileIfPresent(opts.laneOffPath) : undefined),
+    laneOff: () => readSreLaneHold(opts.laneOffPath),
     pauseLane: (text) => writeAtomic(opts.laneOffPath, text),
     resumeLane: () => {
       try {

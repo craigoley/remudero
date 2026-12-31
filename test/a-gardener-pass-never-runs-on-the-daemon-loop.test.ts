@@ -562,7 +562,6 @@ test("knowledge garden is explicitly covered by production wiring", async (t) =>
       gardenPassSpawn: async (name) => { names.push(name); return 0; },
       runDaemon: async (_plan, d): Promise<DaemonSummary> => {
         captured = d;
-        assert.equal(d.knowledgeGardener, undefined, "production cannot also start the legacy inline lane");
         const started = (d.gardens ?? []).map((start) => start(60_000));
         try { await wait(0); }
         finally { for (const garden of started) garden.stop(); }

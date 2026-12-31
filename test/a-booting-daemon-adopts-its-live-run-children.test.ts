@@ -429,14 +429,15 @@ test("a failed restart preparation reports its reason without waiting for a chil
     let stale = false;
     const outcome = await runDaemon(loadPlan(path), {
       adoptRunChildren: f.adopt, refreshMerged: () => () => false, log: f.log,
-      checkFreshness: () => stale ? { stale: true, oldSha: "a".repeat(40), newSha: "b".repeat(40), installNeeded: true,
+      checkFreshness: () => stale ? { stale: true, oldSha: "a".repeat(40), newSha: "b".repeat(40),
         changes: [{ sha: "b".repeat(40), files: ["package-lock.json"] }] } : { stale: false },
-      runInstall: () => { throw new Error("install refused"); },
+      get loadedCodeSha(): string | undefined { if (stale) throw new Error("standby refused"); return undefined; },
+      handoff: { enabled: () => stale } as unknown as Parameters<typeof runDaemon>[1]["handoff"],
       now: () => new Date(now), sleep: async () => { stale = true; now += 3_600_000; await delay(1); },
       runOne: async () => { throw new Error("must not dispatch"); },
     }, { laneCount: 1, pollIntervalMs: 5 });
     assert.equal(outcome.stopReason, "error");
-    assert.match(outcome.stopDetail!, /freshness_drain: install refused/);
+    assert.match(outcome.stopDetail!, /freshness_drain: standby refused/);
     assert.equal(f.rows.some((r) => r.step === "run_child.settled"), false);
   } finally { f.cleanup(); }
 });

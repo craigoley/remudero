@@ -193,7 +193,7 @@ test("W1-T2388: the ARCHIVE cap is a backstop that names what it dropped", () =>
 test("W1-T2388: no step is added to DECISION_RELEVANT_LEDGER_STEPS by this task", () => {
   for (const step of [
     "board_review.ran", "inbox.polled", "issues.polled", "learnings.injected",
-    "ops.alerts_polled", "review.downgrade_suppressed", "sweep.repeat_escalated",
+    "ops.alerts_polled", "review.downgrade_suppressed",
   ]) {
     assert.equal(DECISION_RELEVANT_LEDGER_STEPS.has(step), false, `${step} must stay OUT — a step belongs in that set only while a real DECIDING reader consults it`);
   }

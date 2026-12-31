@@ -15,6 +15,7 @@ import { snapshotGithub } from "#src/lib/now-view.js";
 import type { BoardPrRest } from "#src/lib/open-prs-rest.js";
 import { indexProseNamedTaskIds, prOwningTaskIds, runBranchClaimGap, type StatusProjection } from "#src/lib/status.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { extractTaskTrailerId } from "#src/lib/untasked-review.js";
 
 const STAMP = new Date(Date.now() - 60_000).toISOString();
 const FILLER = "What this changes and why, in many words → ".repeat(60);
@@ -106,4 +107,21 @@ test("W1-T18934 criterion 3: a pull request whose text was cut says so, and one 
 test("W1-T18934: the collectors' own cache keeps the whole text", (t) => {
   const rows = createBoardSnapshotCache(board(t, ROWS), "o", "r").closedSeed()!;
   for (const pr of ROWS) assert.deepEqual([rows.get(pr.number)!.body, rows.get(pr.number)!.bodyCut], [pr.body, undefined]);
+});
+
+test("W1-T19949 criterion 1: a two-trailer PR body is owned by its last trailer line, as the review judges it", () => {
+  const body = BODIES[1];
+  const owners = prOwningTaskIds({ headRefName: "fix/2", body });
+  assert.deepEqual(owners, ["W1-T3"]);
+  assert.equal(owners[0], extractTaskTrailerId(body));
+});
+
+test("W1-T19949 criterion 2: a one-trailer PR body keeps the owner it has today", () => {
+  assert.deepEqual(prOwningTaskIds({ headRefName: "fix/1", body: BODIES[0] }), ["W1-T1"]);
+});
+
+test("W1-T19949 criterion 3: a run-shaped head lists its own task first and a matching body trailer adds nothing", () => {
+  const headRefName = "run-W1-T1-1798578428993";
+  assert.deepEqual(prOwningTaskIds({ headRefName, body: "Remudero-Task: W1-T2" }), ["W1-T1", "W1-T2"]);
+  assert.deepEqual(prOwningTaskIds({ headRefName, body: "Remudero-Task: W1-T1" }), ["W1-T1"]);
 });

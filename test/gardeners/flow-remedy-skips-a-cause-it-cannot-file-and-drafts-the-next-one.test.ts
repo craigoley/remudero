@@ -8,6 +8,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
 import { FLOW_OWN_RED_OPEN_AGE_MS, flowGardenSpec, markEligibility, type Episode, type FlowGardenSources } from "#src/lib/flow-remedy-gardener.js";
+import { quietFailureText } from "#src/lib/gardener-quiet-failures.js";
 import { gardenStatePath, runGarden, type GardenCheckout, type GardenerDeps } from "#src/lib/gardener.js";
 import type { LedgerRecord } from "#src/lib/retro.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -66,6 +67,18 @@ test("W1-T12548 criterion 1: a cause whose declared owner NONE names no module i
   assert.equal(rows.length, 1, "one skipped row per skipped cause and pass");
   assert.equal(rows[0]![1].cause, UNOWNED);
   assert.match(String(rows[0]![1].reason), /declared owner NONE/);
+});
+
+test("a skipped cause whose own words say that a check failed is not reported as a step that fails", (t) => {
+  // OBSERVED 2026-12-29: 104 passes in a row were told to a person because the reason quoted "coverage-shard failed on <sha>".
+  const reason = "plan-only PR: coverage-shard failed on the head", cause = `plan-proof-unrunnable:${reason}`;
+  const h = harness(t, [-3, -1, 0].map(hours => row(1, hours, "plan-proof-unrunnable", reason, "NONE")));
+  assert.match(h.spec.inventory().ladder.find(l => l.cause === cause)?.reason ?? "", /coverage-shard failed/, "the ladder's own reason still quotes it");
+  const [skipped]: Record<string, unknown>[] = h.logs.filter(([step]) => step === "flow-remedy.cause_skipped").map(([step, fields]) => ({ step, ...fields }));
+  assert.equal(skipped?.cause, cause);
+  assert.match(String(skipped?.reason), /no source owner found for it: declared owner NONE names no module/);
+  assert.equal(quietFailureText(skipped!), undefined);
+  assert.ok(quietFailureText({ ...skipped, reason: "the owner search failed" }), "a skip that says its own search failed is still told");
 });
 
 test("W1-T12548 criterion 2: a cause whose owner file the scope check refuses is skipped, and a cause due to escalate still escalates", (t) => {

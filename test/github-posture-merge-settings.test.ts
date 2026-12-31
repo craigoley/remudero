@@ -15,7 +15,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   checkGithubPosture,
-  classifyGithubPosture,
   ghPostureGateway,
   readGithubPosture,
   GITHUB_POSTURE_CAPABILITIES,
@@ -56,7 +55,14 @@ test("W1-T2448: squash_merge_commit_message is a declared capability sourced fro
 test("W1-T2448: at the live-measured value, the capability reads enabled — no drift", () => {
   const snapshot = readGithubPosture("craigoley", "remudero", { gateway: fakeGateway(repoPayload("COMMIT_MESSAGES")) });
   assert.equal(snapshot?.squash_merge_commit_message, "enabled", "COMMIT_MESSAGES is the asserted, matching value");
-  const findings = classifyGithubPosture(snapshot ?? {});
+  const findings = checkGithubPosture({
+    owner: "craigoley",
+    repo: "remudero",
+    configRoot: "/unused",
+    loadBaseline: () => undefined,
+    saveBaseline: () => {},
+    gateway: fakeGateway(repoPayload("COMMIT_MESSAGES")),
+  });
   assert.ok(
     !findings.some((f) => f.capability === "squash_merge_commit_message"),
     "an enabled (matching) capability never produces a finding",
@@ -104,8 +110,16 @@ test("W1-T2448: PR_BODY and COMMIT_MESSAGES_AND_PR_BODY both read as drift, not 
 
 // ── (2) a drift finding warns through the existing ledger row and never blocks a dispatch ───
 
-test("W1-T2448: the finding is a plain classifyGithubPosture entry — the SAME shape as every other capability, never a thrown/blocking value", () => {
-  const findings = classifyGithubPosture({ squash_merge_commit_message: "disabled" });
+test("W1-T2448: the finding is a plain checkGithubPosture entry — the SAME shape as every other capability, never a thrown/blocking value", () => {
+  const deps = {
+    owner: "craigoley",
+    repo: "remudero",
+    configRoot: "/unused",
+    loadBaseline: () => undefined,
+    saveBaseline: () => {},
+    gateway: fakeGateway(repoPayload("PR_BODY")),
+  };
+  const findings = checkGithubPosture(deps);
   assert.equal(findings.length, 1);
   assert.deepEqual(
     findings[0],
@@ -115,7 +129,7 @@ test("W1-T2448: the finding is a plain classifyGithubPosture entry — the SAME 
   // checkGithubPosture's own contract (module header: "IT MUST NOT BLOCK") is untouched by this
   // capability — it is folded through the exact same classify/return path as every other key,
   // never routed through escalate()/notify(), and never throws.
-  assert.doesNotThrow(() => classifyGithubPosture({ squash_merge_commit_message: "disabled" }));
+  assert.doesNotThrow(() => checkGithubPosture(deps));
 });
 
 // ── (3) no setting is ever written and the gateway stays GET-only ───────────────────────────

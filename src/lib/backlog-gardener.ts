@@ -10,7 +10,7 @@ import { openDependentFanout } from "./dispatch-value.js";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import type { TaskFileInput } from "./feedback-landing.js";
 import { gardenLedgerBucket, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
-import { readMainHistory, type MainCommit } from "./hot-file-gardener.js";
+import { readMainHistory, type MainCommit } from "./main-history.js";
 import { gardenLedgerDigests } from "./gardener-runtime.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardLandingRefusal, reparkStaleRuling } from "./machine-filing.js";
@@ -423,7 +423,7 @@ export function backlogOpsLandingInputs(ops: PlanOpsCatalog, actions: readonly B
     const source = rel === undefined ? undefined : ops.sources.get(rel);
     const content = source === undefined ? undefined : backlogEdit(source, rel!, action, now);
     if (content === undefined) continue;
-    inputs.push({ relPath: rel!, content, claim: `${action.target} carries the proposed backlog decision`, proof: backlogProof(action, rel!) });
+    inputs.push({ relPath: rel!, content, ...(ops.blobs?.has(rel!) ? { baseBlob: ops.blobs.get(rel!)! } : {}), claim: `${action.target} carries the proposed backlog decision`, proof: backlogProof(action, rel!) });
   }
   return inputs;
 }

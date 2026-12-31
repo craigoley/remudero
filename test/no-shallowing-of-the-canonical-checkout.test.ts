@@ -321,7 +321,7 @@ function unusedExemptions(hits: FlagHit[], exemptions: Exemption[]): Exemption[]
  *  failure mode this task's design (iv) refuses to allow; it must throw, not vanish. */
 function trackedFiles(root: string, dirs: string[]): string[] {
   const listing = execFileSync("git", ["-C", root, "ls-files", "-z", "--", ...dirs], {
-    encoding: "utf8",
+    encoding: "utf8", maxBuffer: 1 << 28,
   });
   return listing.split("\0").filter(Boolean);
 }

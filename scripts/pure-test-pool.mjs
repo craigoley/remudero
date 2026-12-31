@@ -277,6 +277,12 @@ export function runShardWithPool(files, { fast, root = ".", readFile, run: spawn
 /** What a passed re-run proves. Its first words are read from CI logs (`pureTestPoolLeak` and its copies in src/lib). */
 const EVERY_FILE_PASSES = "every pooled file passes isolated or passed in the pool";
 
+/** The preload that moves a test run's clock when FK_SHIFT_DAYS asks for it. Every way to start such a run needs it: a
+ *  retry without it runs at today's time, passes, and calls the failure a flake. It goes after tmp-hygiene.ts. */
+export function clockShiftArgs(env) {
+  return Number(env.FK_SHIFT_DAYS ?? 0) === 0 ? [] : ["--import", "./scripts/clock-shift.mjs"];
+}
+
 /** Where a PASSED shard writes its leak search for the job that runs it later (.github/workflows/pool-leak-search.yml). */
 export const LEAK_HANDOFF_ENV = "RMD_POOL_LEAK_HANDOFF";
 

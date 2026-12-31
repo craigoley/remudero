@@ -6,9 +6,9 @@ import { test } from "node:test";
 
 const NOW = 1_800_000_000_000;
 
-function generation(publishedAtMs: number, openPrError?: string) {
-  return { generation: 1, source: "inline" as const, publishedAtMs,
-    settledAtMs: publishedAtMs, facts: { openPrViews: ["open-pr"], openPrError } };
+function generation(readStartedAtMs: number, openPrError?: string) {
+  return { generation: 1, source: "inline" as const, readStartedAtMs,
+    settledAtMs: readStartedAtMs, facts: { openPrViews: ["open-pr"], openPrError } };
 }
 
 test("W1-T19103: auto_triage.repair_snapshot_unavailable no longer recurs", async () => {

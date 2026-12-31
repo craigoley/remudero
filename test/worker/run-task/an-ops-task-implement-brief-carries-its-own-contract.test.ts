@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { outputContractLines, renderAnchorBlock } from "#src/lib/compaction.js";
+import { anchorReinjections, outputContractLines, renderAnchorBlock } from "#src/lib/compaction.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
 import { renderImplementPromptWithParts } from "#src/lib/prompt-render.js";
 import { lintPrompt } from "#src/lib/provenance.js";
@@ -35,10 +35,8 @@ const OPS_YAML = `- id: ${OPS_ID}
     ## a heading line that would end the CONTEXT block
   falsifier: |
     Remove the fixture module and criterion 1 goes red.
+    The failing proof must name the missing module.
 `;
-
-// The plan loader does not keep `falsifier:` yet, so the renderer is handed it beside the lookup's contract.
-const FALSIFIER = "Remove the fixture module and criterion 1 goes red.\n";
 
 function opsLookup() {
   const [task] = parseTasksFromYaml(OPS_YAML, OPS_LABEL, undefined, {}, "preserve-external");
@@ -47,9 +45,8 @@ function opsLookup() {
 
 test("W1-T14795 criterion 1: an ops task's rendered context carries its whole contract inline, never a tasks.d/ pointer", () => {
   const lookup = opsLookup();
-  const lookupContract = opsTaskRecordContract(lookup);
-  assert.ok(lookupContract, "an ops-catalog lookup yields a contract");
-  const contract = { ...lookupContract, taskFalsifier: FALSIFIER };
+  const contract = opsTaskRecordContract(lookup);
+  assert.ok(contract, "an ops-catalog lookup yields a contract");
   const task = lookup.task;
   const rendered = renderTaskRecordContext({ taskId: OPS_ID, recordPath: OPS_LABEL, criteria: [], contract });
 
@@ -80,7 +77,7 @@ test("W1-T14795 criterion 1: an ops task's rendered context carries its whole co
 });
 
 test("the inline contract passes the provenance gate as one cited claim", () => {
-  const contract = { ...opsTaskRecordContract(opsLookup())!, taskFalsifier: FALSIFIER };
+  const contract = opsTaskRecordContract(opsLookup());
   const rendered = renderTaskRecordContext({ taskId: OPS_ID, recordPath: OPS_LABEL, criteria: [], contract });
   const prompt = `CONTEXT\n${rendered}\n- a later claim stays its own block [src: recon#${OPS_ID}]\n\n## TASK\nbody`;
   assert.deepEqual(lintPrompt(prompt), { ok: true, violations: [] });
@@ -192,4 +189,36 @@ test("W1-T18822 criterion 4: the other output contract lines are unchanged for e
     assert.deepEqual(rest(inline), rest(pointer));
     assert.equal(inline[0], pointer[0]);
   }
+});
+
+function compactedOpsAnchor() {
+  const lookup = opsLookup();
+  const contract = opsTaskRecordContract(lookup);
+  const delivery = taskRecordDelivery(contract);
+  const inlineContract = renderTaskRecordContext({ taskId: OPS_ID, recordPath: OPS_LABEL, contract });
+  const [anchor] = anchorReinjections([
+    { type: "system", subtype: "compact_boundary", compact_metadata: { trigger: "auto", pre_tokens: 150000 } },
+  ], renderAnchorBlock(lookup.task, "RUN-1", "", true, delivery, inlineContract));
+  assert.ok(anchor, "the recorded boundary yields an anchor");
+  return { anchor, inlineContract };
+}
+
+test("W1-T18823 criterion 1: an ops task's anchor carries its design verbatim", () => {
+  const { anchor, inlineContract } = compactedOpsAnchor();
+  const design = [
+    "    Design:",
+    "      | 1. Build the fixture module.",
+    "      | - a bullet line the provenance linter would split on",
+    "      |",
+    "      | ## a heading line that would end the CONTEXT block",
+  ].join("\n");
+  assert.ok(anchor.includes(design), "every design line survives compaction");
+  assert.ok(anchor.includes(`\n## INLINE TASK CONTRACT\n${inlineContract}\n\n# OUTPUT CONTRACT`));
+});
+
+test("W1-T18823 criterion 2: an ops task's anchor carries its falsifier verbatim", () => {
+  const { anchor } = compactedOpsAnchor();
+  const falsifier = "    Falsifier:\n      | Remove the fixture module and criterion 1 goes red.\n" +
+    "      | The failing proof must name the missing module.";
+  assert.ok(anchor.includes(falsifier), "every falsifier line survives compaction");
 });

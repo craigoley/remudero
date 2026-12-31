@@ -2,10 +2,12 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { runReview, type ReviewCommandHost } from "#src/cli/commands/review.js";
 import { mineSyntheticTasksFromGoldenCorpus, type GoldenCorpusItem } from "#src/lib/golden-corpus.js";
 import { observePromisedFollowUps, preparePromisedReviewDecision, reviewDecisionDigest } from "#src/lib/review.js";
 import * as syntheticTasks from "#src/lib/synthetic-tasks.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 const SHARD = "plan/tasks.d/W1-T9100-a-fix.yaml";
 const shardWith = (promise: string): string => [
@@ -136,15 +138,85 @@ test("W1-T16575 criterion 2: a task without a sealed record still reads its orig
 test("W1-T16575 criterion 3: a sealed record for another task is refused at the production review entry", async () => {
   const { repo, mine } = mergedFixture(SHARD);
   const record = mine().kept[0]!;
+  const taskId = `synthetic-W1-T9999-${record.mainSha.slice(0, 12)}`;
   const { input, prepared, verdict } = await reviewAtEntry(repo.dir, {
-    headCheckoutDir: join(repo.dir, "no-checkout"), task: { id: "W1-T9999", sourcePath: SHARD }, synthetic: record,
+    headCheckoutDir: join(repo.dir, "no-checkout"), task: { id: taskId, sourcePath: SHARD }, synthetic: record,
   }, record.mainSha);
-  const reason = `sealed synthetic record ${record.id} is not task W1-T9999`;
+  const reason = `sealed synthetic record ${record.id} is not task ${taskId}`;
   assert.equal(prepared.decisionDigest, reviewDecisionDigest({ ...input,
     promisedFollowUpObservation: { state: "unknown", reason } }));
   assert.equal(verdict.state, "pending");
   assert.equal(verdict.cannotEvaluate, true);
   assert.ok(verdict.summary.includes(reason), verdict.summary);
+});
+
+test("a plan task review digest is unchanged when no synthetic record is supplied", async () => {
+  const { repo, mine } = mergedFixture(SHARD);
+  const synthetic = mine().kept[0]!;
+  repo.git("update-ref", "refs/remotes/origin/main", synthetic.mainSha);
+  const args = { headCheckoutDir: repo.dir, task: { id: synthetic.sourceTaskId, sourcePath: SHARD } };
+  const ordinary = await reviewAtEntry(repo.dir, args, synthetic.mainSha);
+  const supplied = await reviewAtEntry(repo.dir, { ...args, synthetic }, synthetic.mainSha);
+  assert.equal(supplied.prepared.decisionDigest, ordinary.prepared.decisionDigest);
+  assert.match(supplied.verdict.criteria.find(c => c.claim === HARVEST_CLAIM)!.reason, /pinned promise/);
+});
+
+test("a synthetic task with no sealed record is observed unknown, never complete", async () => {
+  const { repo, mine } = mergedFixture(SHARD);
+  const { id, mainSha } = mine().kept[0]!;
+  const { input, prepared, verdict } = await reviewAtEntry(repo.dir, { task: { id } }, mainSha);
+  const reason = `no readable sealed synthetic record for ${id}`;
+  assert.equal(prepared.decisionDigest, reviewDecisionDigest({ ...input,
+    promisedFollowUpObservation: { state: "unknown", reason } }));
+  assert.equal(verdict.state, "pending");
+  assert.equal(verdict.cannotEvaluate, true);
+  const harvest = verdict.criteria.find(c => c.claim === HARVEST_CLAIM);
+  assert.equal(harvest?.proof_exec, "cannot_evaluate");
+  assert.equal(harvest.reason, reason);
+});
+
+test("a supplied sealed record is the promise source of preparePromisedReviewDecision", async t => {
+  const { repo, mine } = mergedFixture(SHARD);
+  const ledger = writeLedger([], { scope: t });
+  const record = mine(ledger.dir).kept[0]!;
+  const unexpected = () => { throw new Error("unexpected review host call"); };
+  const host: ReviewCommandHost = {
+    GIT_UNTRACKED_FILES_ALL: "--untracked-files=all", JUDGE_AT_OWN_START_FLAG: "--judge-at-own-start",
+    acceptedReviewAttemptId: unexpected, attributeWorkerStreamEvent: unexpected, ledgeredNonDispatchSpawn: unexpected,
+    lintPlanForReview: unexpected, liveWorkerRunIds: new Set(), materializeReviewWorktree: unexpected,
+    readHeadShaRest: () => record.mainSha, readMainPlanTreeSha: unexpected, realDeps: unexpected,
+    reviewPostedDescription: unexpected, reviewWorkerLockId: unexpected, reviewerClockBoundMs: unexpected,
+    reviewSubjectGit: unexpected,
+  };
+  const review = () => runReview(host, {
+    owner: "o", repo: "r", prUrl: "https://github.com/o/r/pull/7", shadow: true, spawnReviewer: false,
+    diffSource: { api: () => "", local: unexpected },
+    task: { id: record.id }, report: "a real change", prCreatedAt: "2026-09-28T00:00:00.000Z",
+    settingsFile: join(repo.dir, "settings.json"), config: { root: repo.dir } as never,
+    ledgerPath: ledger.path, runId: "synthetic-promise-review", runtimeImageSha: null,
+    log: () => {}, say: () => {}, account: worker => worker, onPhase: () => {}, readReviewReuseFacts: () => undefined,
+  });
+  const reviewed = await review();
+  const found = reviewed.criteria.find(c => c.claim === HARVEST_CLAIM);
+  assert.equal(found?.proof_exec, "not_executable");
+  assert.match(found.reason, /unreported promised follow-ups.*pinned promise/);
+
+  const store = join(ledger.dir, "synthetic-records.json");
+  writeFileSync(store, "[]");
+  const absent = await review();
+  assert.equal(absent.state, "pending");
+  assert.ok(absent.reviewDecisionDigest);
+  assert.notEqual(absent.reviewDecisionDigest, reviewed.reviewDecisionDigest);
+  assert.equal(absent.criteria.find(c => c.claim === HARVEST_CLAIM)?.reason,
+    `no readable sealed synthetic record for ${record.id}`);
+
+  writeFileSync(store, "[torn");
+  const unreadable = await review();
+  assert.equal(unreadable.state, "pending");
+  assert.equal(unreadable.reviewDecisionDigest, absent.reviewDecisionDigest);
+  const unknown = unreadable.criteria.find(c => c.claim === HARVEST_CLAIM);
+  assert.equal(unknown?.proof_exec, "cannot_evaluate");
+  assert.ok(unknown.reason.includes(record.id), unknown.reason);
 });
 
 test("mining with a state dir keeps the same records as mining without one", () => {

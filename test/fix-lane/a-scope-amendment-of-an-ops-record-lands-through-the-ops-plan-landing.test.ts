@@ -113,7 +113,7 @@ function fixture(t: TestContext, { opsText = record(), requested = [shared] } = 
   const publicWrites: string[] = [];
   const mergedReads: string[] = [];
   const observedWorkerFiles: string[] = [];
-  const state = { merged: false, catalog: snapshot(opsText), edited: requested };
+  const state = { merged: false, catalog: snapshot(opsText), edited: requested, failMerge: false };
   const landing: NonNullable<OpsDeps["landTaskFiles"]> = async (_dir, files) => {
     inputs.push(...files);
     return landed();
@@ -154,6 +154,7 @@ function fixture(t: TestContext, { opsText = record(), requested = [shared] } = 
         },
         scopeAmendmentGit: (dir, args, opts) => {
           mergeReads.push([...args]);
+          if (state.failMerge && args[0] === "merge") return Promise.reject(new Error(`fixture ${args[1]} failure`));
           return hostWorktreeGitAsync(dir, args, opts);
         },
         opsScopeAmendment: {
@@ -219,7 +220,7 @@ test("W1-T15229 criterion 1: the fix round lands the pinned ops record and recor
   assert.deepEqual(f.publicWrites, []);
 });
 
-test("an ops scope amendment built on a record ops main moved after its read lands nothing through the real plan landing", async t => {
+async function moveOpsRecordDuringAmendment(t: TestContext) {
   const f = fixture(t);
   const movedText = record().replace("title: scope fixture", "title: moved after the read");
   const ghCalls: string[][] = [];
@@ -242,12 +243,32 @@ test("an ops scope amendment built on a record ops main moved after its read lan
   });
   assert.deepEqual(reads, [f.pin]);
   const row = f.scopeRows().at(-1);
-  assert.deepEqual([row?.outcome, row?.reason, row?.detail], ["refused", "ops-landing-failed", "ops-status-source-moved"]);
+  assert.deepEqual([row?.outcome, row?.reason, row?.detail],
+    ["refused", "ops-landing-failed", `ops-status-source-moved: caused by changed since the pin: ${recordPath}`]);
+  return { f, ghCalls, moved, movedText };
+}
+
+test("W1-T19963 criterion 2: the refusal row names the moved record's path", async t => {
+  await moveOpsRecordDuringAmendment(t);
+});
+
+test("W1-T19963 criterion 3: a record moved after its read lands nothing and leaves the identity free", async t => {
+  const { f, ghCalls, moved, movedText } = await moveOpsRecordDuringAmendment(t);
   assert.ok(f.scopeRows().every((entry) => entry.identity_key === undefined));
   assert.deepEqual(ghCalls, []);
   assert.equal(f.opsOrigin.git("for-each-ref", "--format=%(refname) %(objectname)", "refs/heads"), `refs/heads/main ${moved}`);
   assert.equal(f.opsOrigin.git("show", `main:${recordPath}`), movedText.trim());
   assert.deepEqual(stagedTaskFiles(f.root), []);
+});
+
+test("W1-T19963 criterion 1: a landing error's cause reaches the ops-landing-failed detail", async t => {
+  const f = fixture(t);
+  await f.round({ landTaskFiles: async () => {
+    throw new Error("landing threw", { cause: new Error("transport failed", { cause: new Error("connection closed") }) });
+  } });
+  const row = f.scopeRows().at(-1);
+  assert.deepEqual([row?.outcome, row?.reason, row?.detail],
+    ["refused", "ops-landing-failed", "landing threw: caused by transport failed: caused by connection closed"]);
 });
 
 test("W1-T15229 criterion 2: merged ops scope waits for the catalog and restores work on the same head", async t => {
@@ -268,9 +289,9 @@ test("W1-T15229 criterion 2: merged ops scope waits for the catalog and restores
   assert.equal(resumed.task.acceptance?.[0]?.claim, "the amended criterion");
   assert.equal(f.observedWorkerFiles.at(-1), workerText);
   const row = f.scopeRows().find(entry => entry.outcome === "amendment_merged");
-  assert.deepEqual([row?.catalog, row?.merged_locally, row?.head_sha, row?.restored_paths], ["ops", false, f.head, [shared]]);
+  assert.deepEqual([row?.catalog, row?.merged_locally, row?.head_sha, row?.restored_paths], ["ops", true, f.head, [shared]]);
   assert.equal(f.inputs.length, 1);
-  assert.deepEqual(f.mergeReads, []);
+  assert.equal(f.mergeReads.filter(args => args[0] === "merge").length, 1);
   assert.deepEqual(f.updates, []);
   assert.deepEqual(f.mergedReads, [opsUrl, opsUrl, opsUrl]);
 
@@ -285,6 +306,53 @@ test("W1-T15229 criterion 2: merged ops scope waits for the catalog and restores
   assert.ok(publicResume.mergeReads.some(args => args[0] === "show" && args.at(-1)?.endsWith(":plan/tasks.yaml")));
   assert.equal(publicResume.updates.length, 1);
   assert.equal(publicResume.scopeRows().at(-1)?.outcome, "branch_update_requested");
+});
+
+/** A fixture whose amendment has merged and whose record on ops main declares the shared path. */
+async function amended(t: TestContext) {
+  const f = fixture(t);
+  await f.round();
+  f.repo.git("reset", "--hard", f.head);
+  f.state.merged = true;
+  f.state.catalog = snapshot(f.inputs[0]!.content);
+  f.state.edited = [];
+  return f;
+}
+
+test("W1-T19765: a round on an amended ops record takes main in and puts the saved work back before its one push", async t => {
+  const f = await amended(t);
+  await f.round();
+  assert.equal(f.observedWorkerFiles.at(-1), workerText);
+  assert.equal(readFileSync(join(f.repo.dir, "README.md"), "utf8"), "Public main advanced\n", "main is in the head the worker repairs");
+  const row = f.scopeRows().find(entry => entry.outcome === "amendment_merged");
+  assert.equal(row?.merged_locally, true);
+  f.repo.git("merge-base", "--is-ancestor", "origin/main", String(row?.merge_sha));
+  assert.deepEqual(f.updates, [], "no separate branch update asks for a second CI run");
+});
+
+test("W1-T19765: a main that conflicts with the head leaves the ops round on the head it had", async t => {
+  const f = await amended(t);
+  f.repo.git("checkout", "--quiet", "--detach", "origin/main");
+  put(f.repo.dir, declared, "export const value = 3;\n");
+  commit(f.repo, "change the declared path on main");
+  f.repo.git("push", "--quiet", "origin", "HEAD:main");
+  f.repo.git("checkout", "--quiet", "main");
+  await f.round();
+  assert.equal(f.observedWorkerFiles.at(-1), workerText);
+  assert.equal(readFileSync(join(f.repo.dir, declared), "utf8"), workerText);
+  const row = f.scopeRows().find(entry => entry.outcome === "amendment_merged");
+  assert.equal(row?.merged_locally, false);
+  assert.match(String(row?.main_merge_unavailable), /merge/);
+  assert.equal(row?.merge_sha, undefined);
+});
+
+test("W1-T19765: an ops merge that cannot be undone stands down without a worker", async t => {
+  const f = await amended(t);
+  const workers = f.observedWorkerFiles.length;
+  f.state.failMerge = true;
+  assert.equal((await f.round()).result.reason, "ops scope merge left the worktree unclean");
+  assert.equal(f.observedWorkerFiles.length, workers);
+  assert.equal(f.scopeRows().at(-1)?.outcome, "ops_main_merge_unclean");
 });
 
 test("W1-T15229 criterion 3: failed ops asks log their cause and leave the identity free", async t => {
@@ -324,6 +392,27 @@ test("W1-T15229 criterion 3: failed ops asks log their cause and leave the ident
       }
     });
   }
+});
+
+test("W1-T19963 criterion 4: the refused and waiting details and reason codes stay exactly as they are", async t => {
+  const f = fixture(t);
+  for (const [result, reason, detail] of [
+    [landed({ landed: [], refused: [{ path: recordPath, reason: "preflight refused", rules: ["lint-plan"] }] }),
+      "ops-landing-refused", "preflight refused; lint-plan"],
+    [landed({ landed: [], waiting: [recordPath] }), "ops-landing-waiting", recordPath],
+  ] as const) {
+    f.repo.git("reset", "--hard", f.head);
+    await f.round({ landTaskFiles: async () => result });
+    const row = f.scopeRows().at(-1);
+    assert.deepEqual([row?.outcome, row?.reason, row?.detail], ["refused", reason, detail]);
+  }
+  f.repo.git("reset", "--hard", f.head);
+  await f.round({ landTaskFiles: async () => {
+    throw new Error("landing threw", { cause: "transport failed" });
+  } });
+  const row = f.scopeRows().at(-1);
+  assert.deepEqual([row?.outcome, row?.reason, row?.detail],
+    ["refused", "ops-landing-failed", "landing threw: caused by transport failed"]);
 });
 
 test("W1-T15229 criterion 4: shared scope guards refuse invalid edits before the ops landing", async t => {

@@ -15,7 +15,7 @@ import { hostname } from "node:os";
 import { basename, dirname, extname, join, resolve as resolvePath } from "node:path";
 import type { MergedResolver, Plan, Task } from "./plan.js";
 import { isPlacedTestPath, missingDeclaredPaths, placementImports, placementSubsystemMap, loadPlan, parseTasksFromYaml, PlanError, RETIREMENT_REASONS, TASK_TYPES, unmetDependencies, loadPlanAtRefAsync, type PlanBlobCache } from "./plan.js";
-import { declaresDesignInvariant, designContractChanged, designCreatedPaths, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, planGateProofViolations, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
+import { declaresDesignInvariant, designContractChanged, designCreatedPaths, filesCoverPath, INVARIANT_DECL_RE, invariantSlugViolations, lintPlan, lintTask, MINTED_TASK_ID_RE, NO_INVARIANTS_RE, planGateProofViolations, promoteIntroducedPlanOnlyDiagnostics, type LintOpts, type LintViolation } from "./task-linter.js";
 import { DUPLICATE_SLUG_SHINGLE_K, literalTestTitlesIn, workflowPaths } from "./task-linter.js";
 import { bestNearDuplicate, type DuplicateCorpusEntry } from "./knowledge-dedup.js";
 import type { GhFailureReason } from "./status.js";
@@ -475,6 +475,28 @@ function rankDraftSelection(proposals: Proposal[], drafts: DraftCache): Proposal
   return [...proposals].sort((a, b) => draftSelectionRank(a, drafts) - draftSelectionRank(b, drafts) || a.id.localeCompare(b.id));
 }
 
+/** Every kind of finding gets its turn: the kind whose last clean draft is oldest goes first, then one finding per kind, round
+ *  after round. Ordered by id alone, 860 waiting findings kept every later kind from being drafted (2026-12-29). */
+function takeTurnsByKind(ranked: Proposal[], receipts: readonly Record<string, unknown>[]): Proposal[] {
+  if (ranked.length <= DAEMON_DRAFT_BATCH_CAP) return ranked; // Every finding has a place in this batch, so none has to wait.
+  // An id that names no kind, such as `P42`, shares one turn with the others like it.
+  const kindOf = (id: string): string => inboxKind(id) === id ? "" : inboxKind(id);
+  const lastDraft = new Map<string, string>();
+  for (const { step, proposal_id: id, ts } of receipts) {
+    if (step !== "inbox.drafted" || typeof id !== "string" || typeof ts !== "string") continue;
+    const kind = kindOf(id);
+    if (ts > (lastDraft.get(kind) ?? "")) lastDraft.set(kind, ts);
+  }
+  const waiting = new Map<string, number>();
+  const placed = ranked.map((proposal) => {
+    const kind = kindOf(proposal.id);
+    const round = waiting.get(kind) ?? 0;
+    waiting.set(kind, round + 1);
+    return { proposal, round, last: lastDraft.get(kind) ?? "" };
+  });
+  return placed.sort((a, b) => a.round - b.round || (a.last < b.last ? -1 : a.last > b.last ? 1 : 0)).map(({ proposal }) => proposal);
+}
+
 function draftableProposals(proposals: Proposal[], ctx?: DraftSelectionContext): Proposal[] {
   return proposals.filter((p) => {
     if (isAgeOnlyInboxInformation(p)) {
@@ -709,7 +731,7 @@ export function draftsDueOnDaemon(
     }
     return !hasCurrentDraft && attempts[p.id] !== draftAttemptKey(p, lane);
   });
-  const due = rankDraftSelection(candidates, drafts);
+  const due = takeTurnsByKind(rankDraftSelection(candidates, drafts), ctx?.draftLedgerRows ?? []);
   return cap > 0 ? due.slice(0, cap) : due;
 }
 
@@ -861,7 +883,7 @@ export interface InboxClassification {
 
 export function needsDraftBeforeApprove(proposal: Proposal, classification: InboxClassification): boolean { // Shared by console handoff and terminal approval; other refusals retain their gates.
   return classification.state === "not_ready" && classification.reasons.length > 0 &&
-    classification.reasons.every(reason => reason.predicate === "drafted") &&
+    classification.reasons.every(reason => reason.predicate === "drafted" && !reason.detail.startsWith("draft-failed:")) &&
     !fleetExecutionEligible(proposal) && proposal.improvement === undefined && !proposal.id.startsWith("improvement:") &&
     !proposal.lifecycleAction && !proposal.skillFile &&
     (deriveTaskReferent(proposal.id) === undefined || (proposal.reframeHistory ?? []).some(round => !round.retracted)); // task asks: only reframed
@@ -2700,6 +2722,25 @@ function draftExpectedTestPath(files: readonly string[], slug: string): { path: 
   return { path: `test/${placed.folder}/${slug}.test.ts`, confidence: placed.confidence };
 }
 
+function draftWrittenPathViolations(task: Task, facts: DraftRepoFacts): DraftLintViolation[] {
+  const creates = new Set([...draftCreatedPaths(task)].map((path) => path.replace(/^\.\//, "")));
+  const missing = new Set<string>();
+  for (const line of (task.design ?? "").split(/\r?\n/)) {
+    for (const match of line.matchAll(/\b(?:writes|creates|adds|authors)[ \t]+(\S+)/gi)) {
+      const path = match[1].replace(/^[`'"]+/, "").replace(/[`'",.;:)\]]+$/, "").replace(/^\.\//, "");
+      if (!/^[\w@+./-]+$/.test(path)) continue;
+      if (!path.includes("/") && !/\.(?:[cm]?[jt]sx?|md|txt|json|ndjson|ya?ml|toml|html|css|scss|sh|sql|csv|tsv|xml|svg)$/i.test(path)) continue;
+      if (creates.has(path) || filesCoverPath(task.files ?? [], path)) continue;
+      if (facts.moduleExists(path) || facts.pathExistsAtBase?.(path) === true) continue;
+      missing.add(path);
+    }
+  }
+  if (missing.size === 0) return [];
+  return [{ check: "written-path-undeclared", severity: "block",
+    message: `${task.id}: design writes ${[...missing].join(", ")} but no files: entry covers them; add each to files: ` +
+      "and declare each new file with CREATES:" }];
+}
+
 function draftMissingPathViolations(task: import("./plan.js").Task, facts: DraftRepoFacts): DraftLintViolation[] {
   const slug = draftShardSlug(task.title);
   const creates = draftCreatedPaths(task);
@@ -2845,6 +2886,7 @@ export function lintDraftedFragment(
   const directoryGuidance = "; name the files the task changes, never a directory";
   for (const task of tasks) {
     violations.push(...draftMissingPathViolations(task, { moduleExists: pathExists, readGrepProofFile, pathExistsAtBase }));
+    violations.push(...draftWrittenPathViolations(task, { moduleExists: pathExists, readGrepProofFile, pathExistsAtBase }));
     violations.push(...draftCallSiteAbsentViolations(task, { moduleExists: pathExists, readGrepProofFile, pathExistsAtBase }));
     violations.push(...filingBlockers(lintTask(task, draftSizingOptions(opts, task)).violations, undefined, true));
     violations.push(...planGateProofViolations(task)); // W1-T18828

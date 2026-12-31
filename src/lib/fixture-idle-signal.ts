@@ -1,3 +1,5 @@
+import { AsyncLocalStorage } from "node:async_hooks";
+
 /**
  * lib/fixture-idle-signal.ts — W1-T19082: one fixture's answer to "is any work still outstanding?".
  *
@@ -106,4 +108,30 @@ export function createFixtureIdleSignal(fixtureId: string): FixtureIdleSignal {
       });
     },
   };
+}
+
+/** Async descendants of one daemon share its books, including reads started by its producers. */
+const daemonIdle = new AsyncLocalStorage<FixtureIdleSignal>();
+export const currentFixtureIdleSignal = (): FixtureIdleSignal | undefined => daemonIdle.getStore();
+export function withFixtureIdleSignal<T>(signal: FixtureIdleSignal, run: () => T): T {
+  return daemonIdle.run(signal, run);
+}
+
+let producerSequence = 0;
+/** Preserve synchronous producers while holding asynchronous ones through either settlement. */
+export function trackFixtureRefill<T>(run: () => T): T {
+  const signal = currentFixtureIdleSignal();
+  if (!signal) return run();
+  const id = String(++producerSequence);
+  signal.refill.schedule(id);
+  signal.refill.start(id);
+  try {
+    const result = run();
+    if (result instanceof Promise) return result.finally(() => signal.refill.settle(id)) as T;
+    signal.refill.settle(id);
+    return result;
+  } catch (error) {
+    signal.refill.settle(id);
+    throw error;
+  }
 }

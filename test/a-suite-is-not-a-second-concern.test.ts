@@ -24,7 +24,7 @@ test("W1-T2543 THE MEASUREMENT: most suites here are named after their claim, no
   // The whole justification. `git ls-files` (never a bare glob — an untracked or NUL-bearing file
   // reads as absent to this harness's grep, per the repo's own investigation rules).
   const root = new URL("..", import.meta.url).pathname;
-  const list = (args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8" }).trim().split("\n").filter(Boolean);
+  const list = (args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", maxBuffer: 1 << 28 }).trim().split("\n").filter(Boolean);
   const srcStems = new Set(list(["ls-files", "src/*.ts", "src/lib/*.ts"]).map((p) => p.replace(/^.*\//, "").replace(/\.ts$/, "")));
   const suites = list(["ls-files", "test/*.test.ts"]);
   assert.ok(suites.length > 100, `sanity: expected a large suite population, got ${suites.length}`);

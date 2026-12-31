@@ -1,6 +1,6 @@
 {
   "_comment": "W1-T10820 MEASUREMENT CORRECTION, not a loosening: the graph now resolves the package.json imports aliases (#src/*, #scripts/*, #test/*), so the record is re-measured from the alias-aware graph and equals the live measurement exactly. Measured on origin/main be013e432 plus this task (first measured on 7d558c29d at importerCount 1006 and median 48.99100413323608; main then added four alias importers, named in the importers list). The previous relative-only record (W1-T5702) held importerCount 933, largestScc 250, medianReachPercent 81.47138964577657; this one holds importerCount 1010, largestScc 85, medianReachPercent 48.983050847457626. The old ceiling counted a shrinking subset of importers: every new alias test read lower while the real count rose. The resolution field may change once, from none to package-imports; all three metrics may only shrink from here. Importer paths identify additions. Tightening passes and prints the new measurement.",
-  "importerCount": 1010,
+  "importerCount": 1009,
   "largestScc": 85,
   "medianReachPercent": 48.983050847457626,
   "resolution": "package-imports",
@@ -390,7 +390,6 @@
     "test/cli-reference.test.ts",
     "test/cli-registry-dispatches.test.ts",
     "test/cli-verbs-mint-the-app-token.test.ts",
-    "test/clone-reap-wiring.test.ts",
     "test/codex-reviewer-materialized-checkout.test.ts",
     "test/codex-reviewer-production-wiring.test.ts",
     "test/commit-message.test.ts",

@@ -338,10 +338,10 @@ test("W1-T7734: served facts keep the publication time of their original generat
   t.mock.method(systemClock, "now", () => NOW);
   const facts = { headSha: LIVE_HEAD };
   let generation: ReadGeneration<typeof facts> = {
-    generation: 1, source: "worker", publishedAtMs: NOW - 90_000, facts,
+    generation: 1, source: "worker", readStartedAtMs: NOW - 90_000, facts,
   };
   const read = servedTickRead(async () => {
-    generation = { generation: 2, source: "worker", publishedAtMs: NOW, facts: { headSha: AGAIN_HEAD } };
+    generation = { generation: 2, source: "worker", readStartedAtMs: NOW, facts: { headSha: AGAIN_HEAD } };
     return facts;
   }, () => generation);
   assert.deepEqual(await read(), { headSha: LIVE_HEAD, servedPublishedAtMs: NOW - 90_000 });
@@ -356,7 +356,7 @@ test("W1-T7734: inline and replaced facts are stamped at request time and absent
   const read = servedTickRead(async () => { clock += 5_000; return facts; }, () => undefined);
   assert.deepEqual(await read(), { ...facts, servedPublishedAtMs: NOW });
   const replaced = servedTickRead(async () => { clock += 5_000; return { ...facts }; },
-    () => ({ generation: 1, source: "worker", publishedAtMs: NOW - 90_000, facts }));
+    () => ({ generation: 1, source: "worker", readStartedAtMs: NOW - 90_000, facts }));
   assert.deepEqual(await replaced(), { ...facts, servedPublishedAtMs: NOW + 5_000 });
   assert.equal(await servedTickRead(async () => undefined, () => undefined)(), undefined);
 });

@@ -5,6 +5,7 @@ import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, rea
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { requiresLinux } from "#test/helpers/host-requirement.js";
 import type { HeavyReservationHandle } from "../src/lib/heavy-build-reservation.js";
 
 type HeavyBuildAPI = typeof import("../src/lib/heavy-build-reservation.js");
@@ -425,7 +426,7 @@ test("heavy READY v2 a configured missing directory throws instead of becoming c
   assert.equal(events[0]!.fields.scope, "NEW-implement-only");
 });
 
-test("heavy READY v2 Linux unknown filesystem types never inherit ext4 or XFS admission authority", { timeout: 10000, skip: process.platform !== "linux" }, t => {
+test("heavy READY v2 Linux unknown filesystem types never inherit ext4 or XFS admission authority", { timeout: 10000, skip: requiresLinux("filesystem admission checks Linux statfs filesystem types") }, t => {
   const dir = fixture(t);reserveHeavyNewBuilds("filesystem-guard", "gate", { dir });
   nativeChild(dir, `
     const fs = (await import('node:fs')).default;

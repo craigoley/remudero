@@ -28,8 +28,9 @@ const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 
 
 type Row = { step: string } & Record<string, unknown>;
 
-/** One rung over a branch whose proof-named test holds `before`; the worker commits `edits[n]` on strike n+1. */
-async function rung(t: TestContext, edits: readonly string[], { strikeCap, priorRows = [] }: { strikeCap: number; priorRows?: Row[] }) {
+/** One rung over a branch whose proof-named test holds `original`; the worker commits `edits[n]` on strike n+1. */
+async function rung(t: TestContext, edits: readonly string[],
+  { strikeCap, priorRows = [], original = before }: { strikeCap: number; priorRows?: Row[]; original?: string }) {
   const repo = gitRepo({ scope: t });
   const remote = gitRepo({ bare: true, scope: t });
   repo.git("config", "user.name", "Fix fixture");
@@ -40,7 +41,7 @@ async function rung(t: TestContext, edits: readonly string[], { strikeCap, prior
   };
   write(".gitignore", "state/\n");
   write("README.md", "fixture\n");
-  write(path, before);
+  write(path, original);
   repo.git("add", "-A");
   repo.git("commit", "-qm", "main");
   repo.addRemote("origin", remote.dir);
@@ -196,4 +197,59 @@ test("W1-T16626 criterion 3: a refused removal is never pushed, is still compare
   assert.equal(last.remote, last.start);
   assert.equal(last.prompts.length, 1);
   assert.equal(last.rows.find((row) => row.step === "fix.commit_refused")?.reason, "assertion-removed");
+});
+
+/** The prompt's lines from the quoted list up to the instruction that follows it. */
+const quotedBlock = (prompt: string | undefined): string[] => {
+  const lines = (prompt ?? "").split("\n");
+  const start = lines.findIndex((line) => line.startsWith("The removed assertions, quoted"));
+  return start < 0 ? [] : lines.slice(start + 1, lines.findIndex((line, index) => index > start && line.startsWith("restore every assertion")));
+};
+/** The rows a later dispatch reads: the first refused round's. */
+const refusedRound = (rows: readonly Row[]): Row[] => rows.slice(0, rows.findIndex((row) => row.step === "fix.done") + 1)
+  .filter((row) => row.step === "fix.commit_refused" || row.step === "fix.done");
+
+test("W1-T19799 criterion 1: the next round is shown the text of each assertion the refused round removed", async (t) => {
+  const typed = ["assert.deepEqual(", "    rows.map((row) => row.step as string),", '    ["sweep.disposed"],', "  );"].join("\n");
+  const original = before.replace("  assert.ok(dispatched);", `  assert.ok(dispatched);\n  ${typed}`);
+  const gutted = original.replace(`  ${assertion}\n`, "").replace(`  ${typed}\n`, "");
+  assert.notEqual(gutted, original);
+  const run = await rung(t, [gutted, original], { strikeCap: 2, original });
+  const refusal = run.rows.find((row) => row.step === "fix.commit_refused")!;
+  assert.equal(refusal.count, 2);
+  assert.deepEqual(refusal.assertions, [assertion, typed].map((text) => text.replace(/;$/, "")), "each text is as the file wrote it, types included");
+  const expected = [`${path} — "${title}":`, `  - ${assertion.replace(/;$/, "")}`,
+    "  - assert.deepEqual(", "        rows.map((row) => row.step as string),", '        ["sweep.disposed"],', "      )"];
+  assert.deepEqual(quotedBlock(run.prompts[1]), expected);
+
+  // A later dispatch reads only the ledger rows, and one row is written per refused test.
+  const [first, done] = refusedRound(run.rows);
+  const other = { ...first!, test_title: "another proof-named test", count: 1, assertions: ["assert.ok(other)"] };
+  const later = await rung(t, [original], { strikeCap: 3, priorRows: [first!, other, done!], original });
+  assert.deepEqual(quotedBlock(later.prompts[0]), [...expected, `${path} — "another proof-named test":`, "  - assert.ok(other)"]);
+});
+
+test("W1-T19799 criterion 2: a long list of removed assertions is cut and says how many are left out", async (t) => {
+  const long = `assert.equal(rows[0], "${"x".repeat(900)}");`;
+  const many = Array.from({ length: 200 }, (_, index) => `assert.equal(rows[${index}], "row number ${index}");`);
+  const original = before.replace(`  ${assertion}\n`, [long, ...many].map((line) => `  ${line}\n`).join(""));
+  const run = await rung(t, [weakened, original], { strikeCap: 2, original });
+  const refusal = run.rows.find((row) => row.step === "fix.commit_refused")!;
+  const kept = refusal.assertions as string[];
+  assert.equal(refusal.count, 201, "the count stays the full number");
+  assert.ok(kept[0]!.startsWith('assert.equal(rows[0], "xxx') && /… \(\d+ more characters\)$/.test(kept[0]!) && kept[0]!.length < 500, kept[0]);
+  assert.ok(kept.length > 1 && kept.length < 201, String(kept.length));
+  assert.ok(kept.join("").length <= 4_000, "the ledger row is bounded too");
+  const block = quotedBlock(run.prompts[1]);
+  assert.equal(block.length, 1 + kept.length + 1);
+  assert.equal(block.at(-1), `  (${201 - kept.length} more removed assertion(s) of this test not shown; restore those too)`);
+});
+
+test("W1-T19799 criterion 3: a refusal row without the assertion text still names the file, the test and the count", async (t) => {
+  const run = await rung(t, [weakened, restored], { strikeCap: 2 });
+  const old = refusedRound(run.rows).map(({ assertions: _text, ...row }) => row as Row);
+  const later = await rung(t, [restored], { strikeCap: 3, priorRows: old });
+  assert.ok(later.prompts[0]?.includes(`Removed from proof-named test(s): ${path} — "${title}" (1 assertion(s) removed).`), later.prompts[0]);
+  assert.match(later.prompts[0] ?? "", /restore every assertion listed above/);
+  assert.deepEqual(quotedBlock(later.prompts[0]), []);
 });

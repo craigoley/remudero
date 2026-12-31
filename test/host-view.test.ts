@@ -28,7 +28,7 @@ import {
 import type { LatestMeasurementRowsResult } from "#src/lib/measurement-cadence.js";
 import { buildControlStatusRoute, controlStatusBody } from "#src/lib/panel-actions.js";
 import { buildSkillsRoute } from "#src/lib/panel-skills.js";
-import { writeProviderRoutingStatus } from "#src/lib/provider-routing-status.js";
+import { readProviderRoutingStatus, writeProviderRoutingStatus } from "#src/lib/provider-routing-status.js";
 import { runSlowLaneWorker, type SlowLaneMessage } from "#src/lib/read-model-slow-lane.js";
 import { ledgerSource } from "#src/lib/read-model-worker.js";
 import { buildProviderRoutingRoute, buildSelfMeasurementRoute } from "#src/lib/serve.js";
@@ -368,22 +368,37 @@ function writeRouting(root: string, observedAtMs: number, validMs: number, reser
   writeProviderRoutingStatus(root, { state: "blocked", enabledProviders: ["claude"], reservePercent, observedAtMs, cacheValidMs: validMs, capacities: [] });
 }
 
-/** The view probes at `viewAt`; then `between` runs; then serve renders legacy at `legacyAt` and the worker compares. */
-function compareHost(w: ReturnType<typeof world>, viewAt: number, legacyAt: number, between: () => void, tamper?: (data: HostViewData) => void) {
-  const readsAt = (ms: number) => {
-    const deps = pinned(w.config);
-    return { ...deps, providerRouting: { ...deps.providerRouting, now: () => ms } };
-  };
-  const view = createHostView({ config: w.config, ledgerSource, clock: clockAt({ ms: viewAt }), read: readsAt(viewAt), diskFree: () => 7, rateLimit: async () => 9, selfMeasurement: async () => ({ status: "ok", rows: [] }) });
-  const body = view.materialize(ctx(viewAt))[0]!;
-  between();
-  tamper?.(body.data as HostViewData);
+function probeHost(w: ReturnType<typeof world>, at: { ms: number }, afterRoutingRead?: () => void) {
+  const read = pinned(w.config);
+  read.providerRouting.now = () => at.ms;
+  if (afterRoutingRead) {
+    read.providerRouting.read = (root, options) => {
+      const status = readProviderRoutingStatus(root, options);
+      afterRoutingRead();
+      return status;
+    };
+  }
+  const view = createHostView({ config: w.config, ledgerSource, clock: clockAt(at), read, diskFree: () => 7, rateLimit: async () => 9, selfMeasurement: async () => ({ status: "ok", rows: [] }) });
+  return view.materialize(ctx(at.ms))[0]!;
+}
+
+function compareHostBody(w: ReturnType<typeof world>, body: ReturnType<typeof probeHost>, legacyAt: number) {
+  const reads = pinned(w.config);
+  reads.providerRouting.now = () => legacyAt;
   const posted: ShadowRequest[] = [];
-  const legacy = hostLegacyView(readsAt(legacyAt), () => body);
+  const legacy = hostLegacyView(reads, () => body);
   legacyViewSampler({ legacy: [legacy], clock: clockAt({ ms: legacyAt }), defer: (run) => run(), post: (request) => void posted.push(request) })(HOST_VIEW_NAME, "", new URLSearchParams());
   assert.ok(posted[0]?.legacy, "legacy rendered the sample");
   const shadow = createViewShadow({ clock: clockAt({ ms: legacyAt }), log: () => {}, evidence: () => NO_EVIDENCE });
   return shadow.compare({ view: HOST_VIEW_NAME, key: "", requests: 0, legacy: posted[0].legacy, body: { data: body.data, asOf: oldestAsOf(body.sources), sources: body.sources } });
+}
+
+/** The view probes at `viewAt`; then `between` runs; then serve renders legacy at `legacyAt` and the worker compares. */
+function compareHost(w: ReturnType<typeof world>, viewAt: number, legacyAt: number, between: () => void, tamper?: (data: HostViewData) => void) {
+  const body = probeHost(w, { ms: viewAt });
+  between();
+  tamper?.(body.data);
+  return compareHostBody(w, body, legacyAt);
 }
 
 const routingDiffs = (compared: { diffs: Array<{ path: string; classification: string; reason: string }> }) => compared.diffs.filter((d) => d.path.startsWith("providerRouting"));
@@ -402,6 +417,25 @@ test("a host providerRouting diff from a status rewritten between the two reads 
   }
 });
 
+test("W1-T20364 criterion 1: a routing rewrite before the host probe finishes counts as timing", () => {
+  const w = world();
+  try {
+    writeRouting(w.root, NOW - 60_000, 600_000, 10);
+    const at = { ms: NOW };
+    const body = probeHost(w, at, () => {
+      at.ms += 1;
+      writeRouting(w.root, at.ms, 600_000, 25);
+      at.ms += 1;
+    });
+    assert.equal(body.data.providerRouting.reservePercent, 10);
+    const diffs = routingDiffs(compareHostBody(w, body, NOW + 60_000));
+    assert.equal(diffs.find((d) => d.path === "providerRouting.reservePercent")?.classification, "timing");
+    assert.deepEqual(diffs.filter((d) => d.classification !== "timing"), []);
+  } finally {
+    w.cleanup();
+  }
+});
+
 test("a host provider reading judged on either side of its own deadline differs only in freshness, as timing", () => {
   const w = world();
   try {
@@ -415,13 +449,17 @@ test("a host provider reading judged on either side of its own deadline differs 
   }
 });
 
-test("a host providerRouting diff no rewrite or deadline between the two reads explains stays real", () => {
+test("W1-T20364 criterion 2: a routing value with no rewrite to explain it stays real", () => {
   const w = world();
   try {
     writeRouting(w.root, NOW - 60_000, 600_000, 10);
     // The same reading on both sides, a payload that differs anyway: nothing explains it.
-    const same = routingDiffs(compareHost(w, NOW, NOW + 60_000, () => {}, (data) => void ((data.providerRouting as { reservePercent: number }).reservePercent = 99)));
+    const at = { ms: NOW };
+    const body = probeHost(w, at, () => { at.ms += 2; });
+    body.data.providerRouting.reservePercent = 99;
+    const same = routingDiffs(compareHostBody(w, body, NOW + 60_000));
     assert.deepEqual(same.map((d) => [d.path, d.classification]), [["providerRouting.reservePercent", "real"]]);
+    assert.equal(body.sources.find((s) => s.name === "host-probe:core")?.asOf, clockAt({ ms: NOW }).iso());
     // Legacy read an OLDER reading than the view, observed before either read: not a rewrite between them.
     const older = routingDiffs(compareHost(w, NOW, NOW + 60_000, () => writeRouting(w.root, NOW - 120_000, 600_000, 25)));
     assert.ok(older.length > 0 && older.every((d) => d.classification === "real"), JSON.stringify(older));

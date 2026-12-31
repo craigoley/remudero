@@ -22,7 +22,7 @@
  * this task's own falsifier: a public commenter's text would then reach the question store.
  *
  * AN ANSWER IS AN INPUT, NEVER A COMMAND (W1-T2496's invariant, held here too). A reply whose
- * first word names one of the issue's own option labels selects that option — the accepted
+ * leading words name one of the issue's own option labels selects that option — the accepted
  * answer text is that option's LABEL, never a route or a kind, so nothing here can execute
  * anything. Any other reply is recorded verbatim as the constraint the next fix round
  * re-dispatches with. Acknowledgement is a `+1` reaction on the accepted comment (design iv) —
@@ -454,7 +454,7 @@ function parseRecommendation(issueBody: string): string {
 
 /**
  * The answer text {@link appendQuestionAnswer} records for one accepted comment — design (ii).
- * When the reply's own FIRST WORD names one of the issue's option labels (case-insensitive,
+ * When the reply's own leading words name one of the issue's option labels (case-insensitive,
  * trailing punctuation ignored), the recorded answer is that option's own label, so
  * `operatorVerdictEvidence` (lib/sweep.ts) quotes back exactly the choice the operator made.
  * Otherwise the reply's whole trimmed text is recorded verbatim as the re-dispatch constraint.
@@ -469,14 +469,20 @@ export function answerTextFor(replyText: string, issueBody: string): string {
  *  recorded text is still the bare label, so a reader that acts on the label alone (fix-progress-judge.ts
  *  `unfiledScopeGrant`, #14217) reads this, ledgered as `bare_option`, to tell the two apart. */
 function replyIsBareOption(replyText: string, issueBody: string): boolean {
-  return replyText.trim().split(/\s+/).length === 1 && optionLabelNamed(replyText, issueBody) !== undefined;
+  const label = optionLabelNamed(replyText, issueBody);
+  return label !== undefined && replyText.trim().split(/\s+/).length === label.split(/\s+/).length;
 }
 
-/** The issue's option label the reply's FIRST WORD names (case-insensitive, trailing punctuation ignored), else undefined. */
+/** The longest option label named by the reply's leading words, ignoring case and trailing punctuation. */
 function optionLabelNamed(replyText: string, issueBody: string): string | undefined {
-  const firstWord = replyText.trim().split(/\s+/)[0]?.replace(/[.,!:;]+$/, "");
-  if (!firstWord) return undefined;
-  return parseOptionLabels(issueBody).find((label) => label.toLowerCase() === firstWord.toLowerCase());
+  const words = replyText.trim().toLowerCase().split(/\s+/);
+  return parseOptionLabels(issueBody)
+    .sort((a, b) => b.length - a.length)
+    .find((label) => {
+      const labelWords = label.toLowerCase().split(/\s+/);
+      return labelWords.every((word, i) =>
+        word === (i === labelWords.length - 1 ? words[i]?.replace(/[.,!:;]+$/, "") : words[i]));
+    });
 }
 
 /**
@@ -562,7 +568,7 @@ export interface AcceptedAnswer {
   reaction?: boolean;
 }
 
-/** W1-T8511 design step 6: when an issue holds several accepted answers, one whose FIRST WORD is one of the issue's
+/** W1-T8511 design step 6: when an issue holds several accepted answers, one whose leading words name one of the issue's
  *  option labels (the match {@link answerTextFor} makes) wins over a prose reply; only when none names an option does the
  *  earliest apply. W1-T17969: of the comments that name an option the NEWEST wins, because a person corrects an answer by
  *  writing another. A reaction carries no text of its own, so it wins only when no comment names an option. */
@@ -723,7 +729,7 @@ async function raiseRefusalAlarms(
   for (const row of history.sort((a, b) => String(a.ts ?? "").localeCompare(String(b.ts ?? "")))) observeRefusal(groups, row);
   const active = [...groups.values()].filter(group => group.alarm !== undefined);
   let open: OpenIssue[] = [];
-  if (groups.size > 0 || current.some(row => row.step === "escalation_answer.ignored" && row.reason !== "bot")) {
+  if (groups.size > 0 || current.some(row => row.step === "escalation_answer.ignored" && row.reason !== "bot" && row.reason !== "reaction-not-admin")) {
     try {
       if (!issues.listOpen) throw new Error("refusal alarm gateway cannot read open issues");
       open = await issues.listOpen("needs-human");
@@ -784,7 +790,7 @@ export const ESCALATION_ANSWER_HISTORY_SLICE: EscalationTriageSlice = {
 };
 
 /** W1-T19176: refusals no decision reads, so each origin is ledgered once. */
-const LEDGERED_ONCE_REASONS = new Set<unknown>(["bot", "fleet-authored", "fleet-acknowledgement-unattributed"]);
+const LEDGERED_ONCE_REASONS = new Set<unknown>(["bot", "fleet-authored", "fleet-acknowledgement-unattributed", "reaction-not-admin"]);
 
 /**
  * A {@link LEDGERED_ONCE_REASONS} refusal is read only for its origin ({@link rememberBotIgnored}); {@link observeRefusal}
@@ -984,6 +990,7 @@ export async function readEscalationAnswers(
         }
       }
       const adminReactions = new Set<EscalationIssueReaction>();
+      const adminReadRefused = new Set<EscalationIssueReaction>();
       const legacyAnswerAt = legacyReactionAnswers.get(`${taskId}:${issue.number}`);
       // W1-T19176: the old writer posted +1 after recording a reaction answer and kept neither its id nor its author,
       // so a +1 from then on may be the fleet's own, under any human login it once ran as.
@@ -999,7 +1006,9 @@ export async function readEscalationAnswers(
               !reactionAnswerText(reaction.content, issue.body ?? "")) continue;
           if (isUnattributedAcknowledgement(reaction)) continue; // no permission read, no admin authority
           try {
-            if ((await gateway.isRepoAdmin(reaction.authorLogin, issue.url)) === true) adminReactions.add(reaction);
+            const admin = await gateway.isRepoAdmin(reaction.authorLogin, issue.url);
+            if (admin === true) adminReactions.add(reaction);
+            else if (admin === false) adminReadRefused.add(reaction);
           } catch (error) {
             unreadable++;
             reactionPermissionFailures.push({
@@ -1077,6 +1086,23 @@ export async function readEscalationAnswers(
       for (const reaction of reactions) {
         const origin = `issue#${issue.number}:reaction:${reaction.id}`;
         const authority = adminReactions.has(reaction) ? "repository-admin" : undefined;
+        if (adminReadRefused.has(reaction)) {
+          ignored++;
+          if (botIgnored.has(origin)) continue;
+          rememberBotIgnored(botIgnored, origin);
+          writeLedger(deps.ledgerPath, {
+            run_id: runId,
+            task_id: taskId,
+            step: "escalation_answer.ignored",
+            origin,
+            author_login: reaction.authorLogin,
+            author_type: reaction.authorType,
+            issue_url: issue.url,
+            pass_id: passId,
+            reason: "reaction-not-admin",
+          });
+          continue;
+        }
         if (authority === undefined && reactionRefusal(reaction) !== undefined) continue;
         const answer = reactionAnswerText(reaction.content, issue.body ?? "");
         if (!answer) continue;

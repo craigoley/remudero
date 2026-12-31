@@ -43,7 +43,7 @@ function worker(): WorkerResult {
 
 interface RungOpts {
   /** One entry per trial merge, the last repeating: every failing file's outcome, or a throw. */
-  merged: Array<Outcome | "throws">;
+  merged: Array<Outcome | "throws" | "stops at the first failure">;
   failures?: Array<{ name: string; logTail: string }>;
   baseChanged?: string[];
   behindBy?: number;
@@ -100,7 +100,8 @@ async function rung(opts: RungOpts) {
         const result = opts.merged[probes.length] ?? opts.merged.at(-1)!;
         probes.push({ headSha: pr.headSha!, files, mainSha });
         if (result === "throws") throw new Error("probe worktree unavailable");
-        return files.map((file) => ({ file, outcome: result, duration_ms: 3, cached: false }));
+        return files.map((file, index) => ({ file, duration_ms: 3, cached: false,
+          outcome: result !== "stops at the first failure" ? result : index === 0 ? "fails" : "unrunnable" }));
       },
     },
   });
@@ -164,6 +165,17 @@ test("W1-T14595: a red that reproduces with main merged still gets a fix round",
   assert.equal(refused.outcome.outcome, "fixed");
   assert.equal(refused.row("fix.base_refresh_failed")?.error, "422 head moved");
   assert.equal(refused.row("fix.main_already_fixed"), undefined);
+});
+
+test("a trial merge that stopped at its first failing file is recorded as a refusal, and the red gets its fix round", async () => {
+  const stopped = await rung({ merged: ["stops at the first failure"], failures: [{ name: CHECK, logTail: `${tap(FILE)}\n${tap(NEXT_FILE)}` }] });
+  assert.deepEqual(stopped.probes[0]?.files, [FILE, NEXT_FILE]);
+  assert.equal(stopped.outcome.outcome, "fixed");
+  assert.equal(stopped.events.includes("update-branch"), false);
+  assert.equal(stopped.row("fix.main_fix_unproven"), undefined, "a file that failed is an answer, not a missing one");
+  const refusal = stopped.row("refresh.clearance");
+  assert.deepEqual([refusal?.refresh, refusal?.evidence, refusal?.merged_verdict], [false, "partial", "partial"]);
+  assert.equal(refusal?.reason, `${FILE} still fails on a trial merge with main`);
 });
 
 const refreshedBefore: Row = { step: "fix.base_refreshed", pr_number: PR, red_checks: [CHECK], test_files: [FILE] };

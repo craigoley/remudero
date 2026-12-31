@@ -32,7 +32,6 @@ import {
 import { step } from "#src/lib/git-push.js";
 import { fileConsumerVia, runHostResourcePass, runHostResourcePassAsync, samplesPath, type ConsumerFiling, type HostResourcePorts, type HostSample } from "#src/lib/host-resource-gardener.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
-import { openOpportunityIntakePorts, productionOpportunityIntakePorts } from "#src/lib/opportunity-intake.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import {
   daemonGardenWorkspace,
@@ -234,50 +233,6 @@ test("W1-T5740: the async checkout opens the same branch and records the same ro
   assert.equal(async_.seen[0]!.branch, sync.seen[0]!.branch);
   assert.deepEqual(async_.rows, sync.rows, "the same ledger rows, in the same order");
   assert.deepEqual(async_.state, sync.state, "the same garden state");
-});
-
-test("W1-T5740: the daemon's intake awaits its knowledge checkout and disposes it when the ports cannot be built", async () => {
-  const fx = slowOrigin("intake");
-  try {
-    const rows: Row[] = [];
-    const log: Log = (s, e) => void rows.push([s, e]);
-    const worktreesRoot = join(fx.root, "kw");
-    const garden = {
-      stateDir: fx.root,
-      repoRoot: fx.clone,
-      clock: CLOCK,
-      log,
-      openWorkspace: () => knowledgeGardenWorkspaceAsync({ repoDir: fx.clone, worktreesRoot, owner: "acme", repo: "remudero", log, clock: CLOCK }),
-    };
-    fx.reset();
-    let refused: unknown;
-    const { inFlightTicks } = await ticksWhileInFlight(() => fx.inFlight("upload-pack"), () => openOpportunityIntakePorts(garden).catch((e: unknown) => void (refused = e)));
-    assert.ok(inFlightTicks > 0, "a timer must run while the intake's checkout fetch is in flight");
-    assert.match(String(refused), /GitHub repository identity/, "a local origin is not a GitHub identity");
-    assert.equal(existsSync(join(worktreesRoot, "knowledge-garden-1790000000777")), false, "the refused intake disposed its checkout");
-    assert.throws(() => productionOpportunityIntakePorts(garden), new RegExp(ASYNC_PORT_UNDER_SYNC_PASS));
-  } finally {
-    fx.cleanup();
-  }
-});
-
-test("W1-T5740: the intake's ports are built over an awaited checkout and its dispose is awaited", async () => {
-  const repo = gitRepo({ kind: "t5740-intake-ports" });
-  const root = repo.dir;
-  try {
-    mkdirSync(join(root, "plan"));
-    repo.addRemote("origin", "https://github.com/acme/app.git");
-    writeFileSync(join(root, "plan", "tasks.yaml"), "[]\n");
-    writeFileSync(join(root, "plan", "policy.yaml"), "{}\n");
-    let disposed = 0;
-    const ws: GardenCheckoutAsync = { root, land: async () => "https://github.com/acme/app/pull/1", dispose: async () => void disposed++ };
-    const ports = await openOpportunityIntakePorts({ stateDir: root, repoRoot: root, clock: CLOCK, log: () => {}, openWorkspace: async () => ws });
-    assert.equal(ports.repo, "acme/app");
-    await ports.dispose?.();
-    assert.equal(disposed, 1);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
 });
 
 test("W1-T5740: a synchronous pass refuses an async port, ledgers the refusal and disposes what the port made", async () => {

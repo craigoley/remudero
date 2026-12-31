@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import test, { type TestContext } from "node:test";
-import { BASE_PROBE_FAILED_ONCE, decideBaseReproduction, standingClearProbe } from "#src/lib/base-reproduction.js";
+import { assessRefreshClearance, BASE_PROBE_FAILED_ONCE, decideBaseReproduction, standingClearProbe } from "#src/lib/base-reproduction.js";
 import { fixedClock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
 import type { OpenPrView } from "#src/lib/sweep.js";
@@ -33,16 +33,23 @@ function probeWith(t: TestContext, answers: ReadonlyArray<"pass" | "fail" | "no-
   return { probe: () => probe(PR, [FILE], MAIN), runs: () => runs };
 }
 
-for (const merge of [false, true]) {
-  const where = merge ? "the pull request merged into main" : "main";
-  test(`a test file that fails once on ${where} and passes when it runs again counts as passing`, async (t) => {
-    const h = probeWith(t, ["fail", "pass"], merge);
-    const files = await h.probe();
-    assert.equal(h.runs(), 2);
-    assert.deepEqual([...files], [{ file: FILE, outcome: "passes", duration_ms: 0, cached: false, reason: BASE_PROBE_FAILED_ONCE }]);
-    assert.equal(decideBaseReproduction([FILE], files), "clear");
-  });
-}
+test("a test file that fails once on main and passes when it runs again counts as passing", async (t) => {
+  const h = probeWith(t, ["fail", "pass"]);
+  const files = await h.probe();
+  assert.equal(h.runs(), 2);
+  assert.deepEqual([...files], [{ file: FILE, outcome: "passes", duration_ms: 0, cached: false, reason: BASE_PROBE_FAILED_ONCE }]);
+  assert.equal(decideBaseReproduction([FILE], files), "clear");
+});
+
+// W1-T19730: a trial merge holds the pull request's own diff, so one failure there is evidence the pull request broke it.
+test("the refresh guard refuses a trial merge that fails once and would pass on retry", async (t) => {
+  const h = probeWith(t, ["fail", "pass"], true);
+  const clearance = await assessRefreshClearance({ failingTestFiles: [FILE], priorRefresh: false, ownReach: ["src/lib/example.ts"],
+    reach: { counted: ["src/lib/other.ts"], complete: true } }, h.probe);
+  assert.deepEqual([clearance.refresh, clearance.evidence, clearance.mergedVerdict], [false, "merged-probe", "reproduced"]);
+  assert.deepEqual(clearance.mergedFiles, [{ file: FILE, outcome: "fails", duration_ms: 0, cached: false }]);
+  assert.equal(h.runs(), 1, "the merged tree is not run again");
+});
 
 test("a clear answer that took two runs still stands when main moves", async (t) => {
   const files = [...await probeWith(t, ["fail", "pass"]).probe()];

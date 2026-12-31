@@ -124,7 +124,7 @@ test("W1-T10820: coverage-narrow lists a #src importer as a direct importer", as
 });
 
 test("W1-T10820: on the real tree every suite importing #src/run-task.js is an importer of src/run-task.ts", () => {
-  const tracked = execFileSync("git", ["ls-files", "--", "src", "scripts", "bin", "test"], { cwd: REPO_ROOT, encoding: "utf8" })
+  const tracked = execFileSync("git", ["ls-files", "--", "src", "scripts", "bin", "test"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\n").filter((p) => p !== "" && CODE.test(p));
   const files = new Map(tracked.map((p) => [p, readFileSync(join(REPO_ROOT, p), "utf8")]));
   const aliasImporters = tracked.filter((p) => /^test\/.*\.test\.ts$/.test(p) && /\bfrom\s*["']#src\/run-task\.js["']/.test(files.get(p)!));

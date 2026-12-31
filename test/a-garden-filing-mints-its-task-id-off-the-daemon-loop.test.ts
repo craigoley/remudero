@@ -17,7 +17,6 @@ import {
   type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter,
 } from "#src/lib/gardener.js";
 import { fileConsumerVia } from "#src/lib/host-resource-gardener.js";
-import { hotFileGardenSpec } from "#src/lib/hot-file-gardener.js";
 import { scoutGardenSpec } from "#src/lib/scout-gardener.js";
 import { LoopBoundedChildTimeout } from "#src/lib/loop-bounded-child.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -102,7 +101,7 @@ test("W1-T7742: a runGardenAsync pass reserves its task id through the async min
 
 test("W1-T7742: every minting gardener files with the async-minted id while the sync minter throws", async (t) => {
   const f = fixture(t);
-  const ids = Array.from({ length: 8 }, (_, i) => `W1-T${9001 + i}`);
+  const ids = Array.from({ length: 7 }, (_, i) => `W1-T${9001 + i}`);
   const expected = [...ids];
   const { mint, branches } = asyncOnly(ids);
   const search = { filesContaining: () => [{ file: "src/lib/owner.ts", hits: 1 }], fileExists: () => true };
@@ -118,39 +117,32 @@ test("W1-T7742: every minting gardener files with the async-minted id while the 
   assert.match(readFileSync(join(f.root, ciLanding.paths[0]!), "utf8"), /W1-T9001/);
   assert.deepEqual(await ci.prepare!(f.ws, { actions: [{ ...ciActions[0]!, decision: { kind: "escalate", why: "no remedy" } }], acting: ciPlan.acting }, true), []);
 
-  f.put("scripts/source-size-baseline.json", "{}\n");
-  const hot = hotFileGardenSpec(f.deps, { ledgerRecords: () => [], mainHistory: () => [], planOrigins: () => [], mintTaskId: mint });
-  const hotAction = { class: "split-per-entry" as const, target: "scripts/source-size-baseline.json", reason: "conflicts", origin: "hot-file:scripts/source-size-baseline.json", price: { file: "scripts/source-size-baseline.json", minutes: 30, recordedMinutes: 30, inferredMinutes: 0, rounds: 2, prs: 2 } };
-  const hotPlan = { actions: [hotAction], acting: [hotAction.class] };
-  const hotHeld = await hot.prepare!(f.ws, hotPlan, true);
-  assert.match(readFileSync(join(f.root, hot.apply(f.ws, hotPlan, {}, hotHeld)!.paths[0]!), "utf8"), /W1-T9002/);
-
   const ladder = flowGardenSpec(f.deps, { owner: "acme", repo: "remudero", mintTaskId: mint, ownerSearch: search, ledgerRecords: () => [], planState: () => ({ tasks: [] }), prOutcomes: () => new Map() });
   const ladderAction = { class: "draft" as const, target: "own-red:fixture", reason: "recurring", origin: "flow-blocker:own-red:fixture", rung: 1, price: { key: "own-red:fixture", hours: 2, prs: 2, owners: ["fix-lane"] }, charges: [], population: [2] };
   const ladderPlan = { actions: [ladderAction], acting: [ladderAction.class] };
   const ladderHeld = await ladder.prepare!(f.ws, ladderPlan, true);
-  assert.match(readFileSync(join(f.root, ladder.apply(f.ws, ladderPlan, {}, ladderHeld)!.paths[0]!), "utf8"), /W1-T9003/);
+  assert.match(readFileSync(join(f.root, ladder.apply(f.ws, ladderPlan, {}, ladderHeld)!.paths[0]!), "utf8"), /W1-T9002/);
   assert.deepEqual(await ladder.prepare!(f.ws, { actions: [{ ...ladderAction, escalation: "needs a person" }], acting: ["draft"] }, true), []);
 
   const gate = gateGardenSpec(f.deps, await loadGateProbes(process.cwd()), { mintTaskId: mint, admissionViolations: () => [] });
   const gateAction = { class: "defuse" as const, target: "expiring-fixture:test/fixture.test.ts", reason: "expires soon", file: "test/fixture.test.ts", edit: { kind: "defuse" as const, leadDays: 21, urgent: true, finding: { file: "test/fixture.test.ts", line: 1, stamp: new Date(NOW).toISOString(), field: "ts", threshold: "30 days", expiresAt: NOW + HOUR, daysLeft: 1 } } };
   const gatePlan = { actions: [gateAction], acting: [gateAction.class] };
   const gateHeld = await gate.prepare!(f.ws, gatePlan, true);
-  assert.match(readFileSync(join(f.root, gate.apply(f.ws, gatePlan, {}, gateHeld)!.paths[0]!), "utf8"), /W1-T9004/);
+  assert.match(readFileSync(join(f.root, gate.apply(f.ws, gatePlan, {}, gateHeld)!.paths[0]!), "utf8"), /W1-T9003/);
   assert.deepEqual(await gate.prepare!(f.ws, { actions: [{ class: "refresh", target: "fixture", reason: "refresh", file: "fixture", edit: { kind: "row", key: "fixture", to: 0 } }], acting: ["refresh"] }, true), []);
 
   const scout = scoutGardenSpec(f.deps, { mintTaskId: mint });
   const scoutPlan = { actions: ["widget.failed", "widget.unhealthy"].map(step => ({ class: "file-uncovered-symptom" as const, target: step, reason: "recurs", origin: `scout:${step}`, symptom: { step, older: 2, newer: 3, total: 5, files: ["src/lib/owner.ts"] } })), acting: ["file-uncovered-symptom" as const] };
   const scoutHeld = await scout.prepare!(f.ws, scoutPlan, true);
-  assert.deepEqual(scoutHeld, ["W1-T9005", "W1-T9006"]);
+  assert.deepEqual(scoutHeld, ["W1-T9004", "W1-T9005"]);
   assert.equal(scout.apply(f.ws, scoutPlan, {}, scoutHeld)!.paths.length, 2);
 
   await fileConsumerVia(async () => ({ ...f.ws, land: async (landing) => f.ws.land(landing), dispose: async () => f.ws.dispose() }), mint, f.deps.log)({ host: "azure", device: "root", consumer: "worktrees", origin: "host-resource:azure:worktrees", attribution: { consumer: "worktrees", growthKbPerHour: 800000, share: 0.8, spanHours: 72, points: 144, janitorPasses: 12 } });
-  assert.match(readFileSync(join(f.root, f.landings.at(-1)!.paths[0]!), "utf8"), /W1-T9007/);
+  assert.match(readFileSync(join(f.root, f.landings.at(-1)!.paths[0]!), "utf8"), /W1-T9006/);
 
   const flow = await runFlowGardener(f.deps, { mintTaskId: mint, readLedger: () => ({ ok: true, rows: flowRegressionRows(), unread: [] }), readCi: async () => ({ minutes: 1, doneMs: 0 }), planTasks: () => [] });
   assert.equal(flow.filed.length, 1);
-  assert.match(readFileSync(join(f.root, f.landings.at(-1)!.paths[0]!), "utf8"), /W1-T9008/);
+  assert.match(readFileSync(join(f.root, f.landings.at(-1)!.paths[0]!), "utf8"), /W1-T9007/);
   assert.equal(branches.length, expected.length);
   assert.ok(branches.every(branch => branch === f.ws.branch));
 });

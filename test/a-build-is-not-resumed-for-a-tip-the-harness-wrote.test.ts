@@ -9,11 +9,11 @@ import { execFileSync } from "node:child_process";
 import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
-import { classifyRoundTip, checkpointProgressInput } from "../src/lib/unfinished-checkpoint.js";
-import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
-import type { WorkerResult } from "../src/lib/worker.js";
-import { runTask } from "./helpers/run-task-test.js";
-import { gitRepo } from "./helpers/git-repo.js";
+import { classifyRoundTip, checkpointProgressInput } from "#src/lib/unfinished-checkpoint.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import type { WorkerResult } from "#src/lib/worker.js";
+import { runTask } from "#test/helpers/run-task-test.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 const TASK = "W1-T9930";
 const SOURCE = `run-${TASK}-1791807256528`;

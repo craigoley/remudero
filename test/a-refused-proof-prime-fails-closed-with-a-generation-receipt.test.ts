@@ -223,7 +223,6 @@ test("a refusal leaves the generation byte- and mode-unchanged and the sweep kee
   assert.deepEqual(snapshot(generation.seed), before);
 
   // Control: with the consumer's marker gone the receipt reads kept-unreferenced, and the sweep's own rules decide.
-  writable(join(consumer, "node_modules"));
   rmSync(join(consumer, "node_modules"), { recursive: true, force: true });
   const unreferenced = primeCli([inputs(join(dir, "fresh-2")), "--proof", "--root", root], env, dir);
   assert.equal(unreferenced.status, 1, unreferenced.stderr);

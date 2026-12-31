@@ -7,7 +7,7 @@ import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { parseInstanceRegistry } from "./instance-registry.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { targetProfileFor } from "./target-profiles.js";
+import { targetDeclaredEmpty, targetProfileFor } from "./target-profiles.js";
 
 /**
  * lib/fleet-standard.ts (W1-T18666): whether every registered repository still meets the fleet's one standard.
@@ -292,7 +292,7 @@ export async function readRepositoryFacts(readJson: ReadJson, fullName: string, 
     ecosystems: dependabotEcosystems(text("dependabot") ?? ""),
     hasAgentRules: present("claude") || present("agents"), hasPlan: present("plan") || present("tasks"),
     vercelJson: text("vercel"), skipBuildScript: text("skipBuild"),
-    hasTestFolders: targetProfileFor(owner, repo) !== undefined, ...readExceptions(text("exceptions")),
+    hasTestFolders: targetProfileFor(owner, repo) !== undefined || targetDeclaredEmpty(owner, repo), ...readExceptions(text("exceptions")),
   };
 }
 

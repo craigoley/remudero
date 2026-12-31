@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { mkdirSync } from "node:fs";
+import { linkSync, mkdirSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { fixedClock } from "../src/lib/clock.js";
 import { openProjectorReadModel } from "../src/lib/ledger-projector.js";
 import { closeReadModelFixture, readModelFixtureDir, type ReadModelFixtureScope } from "#test/helpers/read-model-fixture.js";
 import { createDemandBook } from "../src/lib/view-demand.js";
-import { inboxThreadId } from "../src/lib/inbox-thread.js";
+import { appendThreadMessage, inboxThreadId, inboxThreadIdentity } from "#src/lib/inbox-thread.js";
 import { createInboxThreadView, inboxThreadViewKey } from "../src/lib/inbox-thread-view.js";
 import { viewKey, type ViewSource } from "../src/lib/views.js";
 
@@ -119,3 +119,17 @@ for (const [name, key, page, source] of [
     assert.equal(f.read().sources[0]!.state, "unavailable");
   });
 }
+
+test("W1-T17667 criterion 4: inbox thread appends stay in the configured store", (t) => {
+  const root = readModelFixtureDir(t, "inbox-thread-boundary");
+  const store = join(root, "inbox-threads.jsonl");
+  const other = join(root, "other.jsonl");
+  writeFileSync(other, "");
+  linkSync(other, store);
+  const identity = inboxThreadIdentity("fixture");
+  assert.throws(() => appendThreadMessage(identity, "reply", "fixture message", { threadStorePath: store }), /private regular file/);
+  assert.equal(readFileSync(other, "utf8"), "");
+  unlinkSync(store);
+  const threadId = appendThreadMessage(identity, "reply", "fixture message", { threadStorePath: store });
+  assert.equal(JSON.parse(readFileSync(store, "utf8")).threadId, threadId);
+});

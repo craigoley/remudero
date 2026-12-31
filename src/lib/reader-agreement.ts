@@ -1,13 +1,14 @@
 import { existsSync, readFileSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { instanceBoardSnapshotSeed } from "./board-snapshot-cache.js";
+import { instanceBoardSnapshotSeed, OPEN_SNAPSHOT_RESAVE_MS } from "./board-snapshot-cache.js";
 import { appendLedger } from "./ledger.js";
+import { createGithubKeepWarm } from "./github-refresh-pacer.js";
 import { readLedgerUnionRawLinesAsync, rotationStatKey, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerUnionRawRead, type LedgerUnionRawReadOptions } from "./ledger-union.js";
 import { TASK_STATUSES, type Plan } from "./plan.js";
 import {
-  buildBatchedGithub, buildLedgerIndex, dispatchesWithoutNewOwnedPr, infrastructureRefusal,
-  orphanedRunIds, PROJECTION_STEP_READS, projectPlan, STATUS_BOARD_MIN_ROTATIONS,
+  buildBatchedGithub, buildLedgerIndex, defaultCreditStorePath, dispatchesWithoutNewOwnedPr, infrastructureRefusal,
+  loadCreditStore, orphanedRunIds, PROJECTION_STEP_READS, projectPlan, STATUS_BOARD_MIN_ROTATIONS,
   STATUS_BOARD_WINDOW_MS, type GitHub, type LedgerLines,
 } from "./status.js";
 
@@ -75,6 +76,14 @@ const TS_PREFIX = '{"ts":"';
 const token = (value: string): string => JSON.stringify(value);
 const FIGURE_STEP_TOKENS = ["dispatch.circuit_broken", "deploy.ok"].map(token);
 
+/** True for a line holding one of `texts`, found in one pass over the line. The check asks this of every line in its
+ *  window, and a search per text took most of its time. */
+export function holdsAnyOf(texts: readonly string[]): (line: string) => boolean {
+  if (texts.length === 0) return () => false; // an empty pattern would match every line
+  const pattern = new RegExp(texts.map(text => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")).join("|"));
+  return line => pattern.test(line);
+}
+
 /** Notes `line`'s `ts` without parsing a line that leads with it, as every ledger writer's line does. */
 function noteLine(scan: WindowScan, line: string): void {
   scan.scanned++;
@@ -111,17 +120,19 @@ function noteArchive(scan: WindowScan, archive: WindowScan): void {
 
 /** The first pass: every line is noted, and only the halted set's and the deploys' steps are kept. */
 function keepFigureSteps(scan: WindowScan): (line: string) => boolean {
+  const named = holdsAnyOf(FIGURE_STEP_TOKENS);
   return line => {
     noteLine(scan, line);
-    return FIGURE_STEP_TOKENS.some(step => line.includes(step));
+    return named(line);
   };
 }
 
 /** A later pass: the lines naming one of `tokens`, `names` (when given) or the window's newest-`ts` line. */
 function keepNamed(scan: WindowScan, tokens: string[], names?: (line: string) => boolean): (line: string) => boolean {
+  const named = holdsAnyOf(tokens);
   return line => {
     scan.scanned++;
-    return line === scan.newestLine || tokens.some(name => line.includes(name)) || names?.(line) === true;
+    return line === scan.newestLine || named(line) || names?.(line) === true;
   };
 }
 
@@ -159,7 +170,8 @@ class HeldArchives {
    *  a later one also keeps the newest line that the first one noted. */
   pass(scan: WindowScan, tokens: readonly string[], keep: (line: string) => boolean, first: boolean): HeldPass {
     this.expect(tokens);
-    const wanted = [...this.tokens];
+    const wanted = holdsAnyOf([...this.tokens]);
+    const asked = holdsAnyOf(tokens);
     const inWindow = new Map<string, HeldArchive>();
     let reading: HeldArchive | undefined;
     let noted = false;
@@ -176,9 +188,9 @@ class HeldArchives {
         else noteLine(reading, line);
         if (line === reading.newestLine) reading.newestAt = reading.lines.length;
         const newest = !first && line === scan.newestLine;
-        if (!wanted.some(name => line.includes(name))) return newest;
+        if (!wanted(line)) return newest;
         reading.lines.push(line);
-        return newest || tokens.some(name => line.includes(name));
+        return newest || asked(line);
       },
       heldLines: async entry => {
         settle();
@@ -227,15 +239,18 @@ function heldBy(reader: keyof typeof heldArchives, ledgerPath: string): HeldArch
 }
 
 const TASK_ID_SHAPE = /^[A-Za-z0-9]+(?:-[A-Za-z0-9]+)+$/;
-const TASK_ID_TOKEN = /"([A-Za-z0-9]+(?:-[A-Za-z0-9]+)+)"/g;
 
-/** True for a line naming a plan task as a whole JSON string, as its `task_id` or `task` does. */
-function namesPlanTask(plan: Plan): (line: string) => boolean {
+/** True for a line naming a plan task as a whole JSON string, as its `task_id` or `task` does. The pattern starts with
+ *  the plan's own first segments (`W1`), so the search stops only where an id can begin, not at every quote. */
+export function namesPlanTask(plan: Pick<Plan, "tasks">): (line: string) => boolean {
   const ids = new Set(plan.tasks.map(task => task.id).filter(id => TASK_ID_SHAPE.test(id)));
-  const others = plan.tasks.map(task => task.id).filter(id => !TASK_ID_SHAPE.test(id)).map(token);
+  const other = holdsAnyOf(plan.tasks.map(task => task.id).filter(id => !TASK_ID_SHAPE.test(id)).map(token));
+  if (ids.size === 0) return other;
+  const heads = new Set([...ids].map(id => id.slice(0, id.indexOf("-"))));
+  const taskIdToken = new RegExp(`"((?:${[...heads].join("|")})(?:-[A-Za-z0-9]+)+)"`, "g");
   return line => {
-    for (const match of line.matchAll(TASK_ID_TOKEN)) if (ids.has(match[1]!)) return true;
-    return others.some(id => line.includes(id));
+    for (const match of line.matchAll(taskIdToken)) if (ids.has(match[1]!)) return true;
+    return other(line);
   };
 }
 
@@ -365,10 +380,52 @@ export function independentQueueGateway(owner: string, repo: string): GitHub {
   const key = `${owner}/${repo}`;
   let gateway = independentQueueGateways.get(key);
   if (!gateway) {
-    gateway = buildBatchedGithub(owner, repo, { offLoop: true, snapshotCache: instanceBoardSnapshotSeed(owner, repo) });
+    gateway = buildBatchedGithub(owner, repo, {
+      offLoop: true, snapshotCache: instanceBoardSnapshotSeed(owner, repo),
+      ttlMs: OPEN_SNAPSHOT_RESAVE_MS, prewarmLeadMs: OPEN_SNAPSHOT_RESAVE_MS,
+    });
     independentQueueGateways.set(key, gateway);
+    const held = gateway;
+    // Keep this process-lifetime reader fresh between agreement passes, even with no board viewers.
+    createGithubKeepWarm({
+      refresh: () => held.warm?.(), telemetry: () => held.warmTelemetry?.(),
+      targetFreshnessMs: OPEN_SNAPSHOT_RESAVE_MS,
+    }).start();
   }
   return gateway;
+}
+
+/** What decides whether the projection calls a task merged: the steps it reads by step, and a correction, which can
+ *  refuse a credit. A merged task's status is final, so none of its other rows is read. */
+const CREDIT_STEP_TOKENS = [...PROJECTION_STEP_READS, "correction.provenance"].map(token);
+
+/** By ledger, the tasks that the saved credit names and a projection still left unmerged (an override, a revert). */
+const refusedCredits = new Map<string, Set<string>>();
+
+/** The plan's queued tasks, from the rows naming a task with no saved credit. Rows of credited tasks are most of the
+ *  window. One whose credit the projection refuses has its rows read too, now and by every later check. */
+async function projectedQueueCount(
+  plan: Plan, ledgerPath: string, github: GitHub,
+  readNaming: (names: (line: string) => boolean) => Promise<Row[]>,
+): Promise<number> {
+  const refused = refusedCredits.get(ledgerPath) ?? new Set<string>();
+  refusedCredits.set(ledgerPath, refused);
+  const saved = loadCreditStore(defaultCreditStorePath(ledgerPath));
+  const credited = new Set(plan.tasks.map(task => task.id)
+    .filter(id => !refused.has(id) && (saved[id]?.trailer ?? saved[id]?.["head-branch"]) !== undefined));
+  for (;;) {
+    const rows = await readNaming(namesPlanTask({ tasks: plan.tasks.filter(task => !credited.has(task.id)) }));
+    const projections = projectPlan(plan, { ledgerPath, readLedger: () => rows, github, writeCreditStore: () => {} });
+    if (github.readFailed?.()) throw new Error("independent queue projection is unavailable");
+    const unmerged = [...credited].filter(id => projections.get(id)?.merged !== true);
+    if (unmerged.length === 0) {
+      return [...projections.values()].reduce((count, task) => count + Number(task.status === "queued"), 0);
+    }
+    for (const id of unmerged) {
+      refused.add(id);
+      credited.delete(id);
+    }
+  }
 }
 
 async function independentFigures(options: ReaderAgreementOptions, stats: ReaderStats): Promise<ReaderFigures> {
@@ -420,14 +477,8 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
     github.warm?.();
     // W1-T6246: a cross-check never waits on GitHub. Until the off-loop walk has fresh facts the figure is absent.
     if (github.factsStale?.() !== false) return { dispatchStreaks, healthyDeploys, openPrCount, queuedTaskCount };
-    // W1-T9981: the projection reads the plan tasks' own rows and the steps it reads by step, never the whole window.
-    const projected = await readRows(keepNamed(scan, [...PROJECTION_STEP_READS].map(token), namesPlanTask(options.plan)));
-    const projections = projectPlan(options.plan, {
-      ledgerPath: options.ledgerPath, readLedger: () => projected,
-      github, writeCreditStore: () => {},
-    });
-    if (github.readFailed?.()) throw new Error("independent queue projection is unavailable");
-    queuedTaskCount = [...projections.values()].reduce((count, task) => count + Number(task.status === "queued"), 0);
+    queuedTaskCount = await projectedQueueCount(options.plan, options.ledgerPath, github,
+      names => readRows(keepNamed(scan, CREDIT_STEP_TOKENS, names)));
   }
   return { dispatchStreaks, healthyDeploys, openPrCount, queuedTaskCount };
 }
@@ -467,6 +518,8 @@ export async function checkReaderAgreement(options: ReaderAgreementOptions): Pro
     });
     (options.appendLine ?? appendLedger)(options.ledgerPath, {
       run_id: options.runId, task_id: "SWEEP", step: "reader.agreement",
+      queued_figure: board.queuedTaskCount !== undefined && independent.queuedTaskCount !== undefined ? "compared"
+        : !options.plan ? "no-plan" : board.queuedTaskCount === undefined ? "no-status-cache" : "stale-facts",
       lines_scanned: per(stats => stats.scanned), rows_kept: per(stats => stats.kept),
       heap_used_before_bytes: heapUsedBefore, heap_used_after_bytes: heapUsedAfter,
       duration_ms: Math.round(performance.now() - started), disagreements: findings.length,

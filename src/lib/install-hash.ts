@@ -81,7 +81,7 @@ export function installHashMarkerPath(repoDir: string): string {
   return join(repoDir, "node_modules", ".rmd-install-hash");
 }
 
-type LockedPackages = Record<string, { version?: string; integrity?: string; optional?: boolean; devOptional?: boolean; peer?: boolean; link?: boolean } | undefined>;
+type LockedPackages = Record<string, { version?: string; integrity?: string; optional?: boolean; devOptional?: boolean; peer?: boolean; link?: boolean; resolved?: string } | undefined>;
 const lockedPackages = (path: string): LockedPackages => (JSON.parse(readFileSync(path, "utf8")) as { packages?: LockedPackages }).packages ?? {};
 
 /**
@@ -138,7 +138,9 @@ export function lockedPackagesHash(root: string): string {
 /** W1-T7813: does the install at `modules` hold exactly the packages `root`'s lock file asks for? npm leaves an optional
  *  package for another platform out, and nothing inside the install says so. An absent optional package is therefore accepted only
  *  when the lock file this install was made from, beside it, already named it; any other absent package is missing. A side without a lock file
- *  proves nothing, so it answers no. */
+ *  proves nothing, so it answers no.
+ *  A set installed from the package files alone names no workspace, because npm found no workspace folder; worker.ts links each one
+ *  in afterwards. Such a workspace is held when its link leads somewhere. On 2026-12-30 every stored set was refused for this. */
 export function installHoldsLockedPackages(root: string, modules: string): boolean {
   const wantedPath = join(root, "package-lock.json");
   const installedPath = join(modules, ".package-lock.json");
@@ -149,8 +151,11 @@ export function installHoldsLockedPackages(root: string, modules: string): boole
   const madeFrom = existsSync(join(madeIn, "package-lock.json")) && linkedInstallInputsHash(modules) === hashInstallInputs(madeIn)
     ? lockedPackages(join(madeIn, "package-lock.json"))
     : {};
+  const linkedIn = new Set(Object.entries(wanted).flatMap(([path, asked]) =>
+    asked?.link === true && path.startsWith("node_modules/") && installed[path] === undefined && existsSync(join(madeIn, path))
+      ? [path, asked.resolved ?? path] : []));
   return Object.keys(installed).every((path) => wanted[path] !== undefined) && Object.entries(wanted).every(([path, asked]) => {
-    if (path === "" || asked === undefined) return true;
+    if (path === "" || asked === undefined || linkedIn.has(path)) return true;
     const held = installed[path] ?? (asked.optional || asked.devOptional || asked.peer ? madeFrom[path] : undefined);
     if (held === undefined) return false;
     // A workspace folder is source, not an installed package: only its presence counts.

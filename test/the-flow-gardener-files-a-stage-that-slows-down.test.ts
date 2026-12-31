@@ -399,7 +399,7 @@ test("real run: the default ledger reader keeps the flow rows and an arm-surface
     { ts: at(now - HOUR), step: "sweep.disposed", pr_number: 1, arm_surface: "light" },
     { ts: at(now - HOUR), step: "garden.pass", name: "flow" },
     { ts: at(now - HOUR), run_id: "GARDEN-plan-1", task_id: "DAEMON", step: "plan.scorecard", pr_url: URL(3) },
-    { ts: at(now - HOUR), run_id: "GARDEN-hot-file-1", task_id: "DAEMON", step: "hot-file.scorecard", pr_url: null },
+    { ts: at(now - HOUR), run_id: "GARDEN-scout-1", task_id: "DAEMON", step: "scout.scorecard", pr_url: null },
     { ts: at(now - 20 * DAY), step: "pr.opened", pr_url: URL(2) },
   ];
   await writeFile(join(root, "ledger.ndjson"), rows.map((r) => JSON.stringify(r)).join("\n") + "\n");

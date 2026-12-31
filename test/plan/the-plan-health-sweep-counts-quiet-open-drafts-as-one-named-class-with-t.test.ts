@@ -5,6 +5,7 @@ import { dirname, join } from "node:path";
 import { test } from "node:test";
 
 import { loadPlan, type Task } from "#src/lib/plan.js";
+import { loadDefaultPolicy } from "#src/lib/policy.js";
 import { planHealthSweep, renderPlanHealth } from "#src/lib/retro.js";
 import { lintTask } from "#src/lib/task-linter.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
@@ -95,13 +96,28 @@ test("the plan-health sweep reports identical findings for tasks that are not qu
   assert.deepEqual(report.correctiveTasks.map((c) => c.forTaskId), before.map((f) => f.taskId));
 });
 
-test("a quiet-open draft produces no plan-health action", () => {
+test("W1-T19854 criterion 2: the default quiet age still counts the same drafts", () => {
+  assert.equal(loadDefaultPolicy().values.retro.planHealthQuietAgeDays, 30);
+  const quiet = load(planFixture().dir).filter((t) => QUIET.includes(t.id));
+  const report = planHealthSweep(quiet, () => ({}), () => false, (candidates) => ({
+    kind: "read",
+    facts: new Map(candidates.map((t, i) => [t.id, {
+      ageDays: [29, 30, 31][i], rescoped: false, findingRecorded: false,
+    }])),
+  }));
+  assert.deepEqual(report.quietOpen, { kind: "counted", count: 1, oldestAgeDays: 31, undated: 0 });
+  assert.deepEqual(report.correctiveTasks.map((c) => c.forTaskId), quiet.slice(0, 2).map((t) => t.id));
+});
+
+test("W1-T19854 criterion 3: a quiet-open draft remains counted without action", () => {
   const tasks = load(planFixture().dir);
   const quiet = tasks.filter((t) => QUIET.includes(t.id));
+  assert.equal(loadDefaultPolicy().values.retro.planHealthQuietAgeDays, 30);
   const untouched = structuredClone(quiet);
   assert.ok(quiet.every((t) => lintTask(t, {}).violations.some((v) => v.severity === "block")));
   const linted: string[] = [];
   const report = planHealthSweep(quiet, (t) => (linted.push(t.id), {}), () => false);
+  assert.deepEqual(report.quietOpen, { kind: "counted", count: 3, oldestAgeDays: 90, undated: 0 });
   assert.deepEqual(linted, []);
   assert.deepEqual(report.flags, []);
   assert.deepEqual(report.correctiveTasks, []);

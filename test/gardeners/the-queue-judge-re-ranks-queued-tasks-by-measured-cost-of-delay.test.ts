@@ -11,7 +11,7 @@ import { gitRepo } from "#test/helpers/git-repo.js";
 import type { Escalation } from "#src/lib/escalate.js";
 import { foldGardenEffects, gardenEffectsPath, gardenStatePath, initialGardenState, readGardenEffects, runGardenAsync, type GardenerDeps } from "#src/lib/gardener.js";
 import type { IncidentLifecycleRecord } from "#src/lib/incident-lifecycle.js";
-import type { MainCommit } from "#src/lib/hot-file-gardener.js";
+import type { MainCommit } from "#src/lib/main-history.js";
 import type { PlanInventory } from "#src/lib/plan-gardener.js";
 import { parseTasksFromYaml, type Task } from "#src/lib/plan.js";
 import {

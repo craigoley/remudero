@@ -7,6 +7,7 @@ import { daemonHoldRelease } from "#src/cli/commands/daemon.js";
 import { fixedClock } from "#src/lib/clock.js";
 import type { Escalation } from "#src/lib/escalate.js";
 import type { TaskFileInput, TaskFilesLandingResult } from "#src/lib/feedback-landing.js";
+import { LOG_REQUEST_WORD_FIELDS } from "#src/lib/log-request.js";
 import { mergedTaskIds } from "#src/lib/hold-readiness.js";
 import { HOLD_RELEASE_INTERVAL_MS, holdConditions, readHoldCondition, releasedRecordText, releaseFinishedHolds, startHoldRelease, type HoldPullRequest, type HoldReleasePorts } from "#src/lib/hold-release.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -57,6 +58,7 @@ function world(records: Record<string, string>) {
   const deps: HoldReleasePorts = {
     destination: () => at, coreCheckout: core.dir, clock: fixedClock(NOW), staged: () => new Set(),
     openPullRequests: () => [], openPullRequestsReadAtMs: () => NOW, readOpenPullRequests: async () => { throw new Error("a recent list is not read again"); },
+    branchMovedAtMs: async () => NOW,
     pullRequest: async (number) => live({ state: { 200: "OPEN", 201: "CLOSED", 202: "MERGED" }[number] }),
     land: async (_at, inputs) => { landed.push(...inputs); return landing({ landed: inputs.map((input) => input.relPath), prUrl: "https://github.com/o/ops/pull/1" }); },
     report: async (escalation) => { reports.push(escalation); },
@@ -321,7 +323,7 @@ test("W1-T18356: the timer runs one pass at a time and ledgers a failed one", as
   const at = { owner: "o", repo: "ops", checkoutDir: "/absent" };
   await new Promise<void>((resolve) => {
     const timer = startHoldRelease({ destination: () => at, coreCheckout: "/absent", openPullRequests: () => undefined, pullRequest: async () => undefined,
-      openPullRequestsReadAtMs: () => undefined, readOpenPullRequests: async () => undefined, staged: () => new Set(), land: async () => landing(), report: async () => {},
+      openPullRequestsReadAtMs: () => undefined, readOpenPullRequests: async () => undefined, branchMovedAtMs: async () => undefined, staged: () => new Set(), land: async () => landing(), report: async () => {},
       git: () => { calls += 1; return new Promise((_ok, reject) => { fail = reject; }); },
       log: (step, extra) => { rows.push([step, extra]); timer.close(); resolve(); } }, 1);
     setTimeout(() => { assert.equal(calls, 1, "a pass in flight makes the next tick a no-op"); fail(new Error("no such checkout")); }, 40);
@@ -402,4 +404,55 @@ test("W1-T18564 criterion 3: a release refused for the record itself is reported
     await releaseFinishedHolds(unedited.deps, new Map());
     assert.deepEqual([unedited.landed, unedited.reports.map((report) => report.taskId)], [[], ["HOLD:W1-T10:refused"]]);
   } finally { unedited.close(); }
+});
+
+const HOUR_MS = 3_600_000;
+const quietRows = (rows: Array<Record<string, unknown>>): unknown[] => rows.filter((row) => row.outcome !== "waiting").map((row) => [row.outcome, row.pushed, row.last_sign_of_life]);
+
+test("W1-T19787: a held build that rests for a day gets one row a day, and the hold stays without a question", async () => {
+  const started = NOW - 30 * HOUR_MS, branch = `run-W1-T20-${started}`;
+  const w = world({ "W1-T20-built.yaml": record("W1-T20", until(`open:${branch}`)) });
+  try {
+    let moved = NOW - 23 * HOUR_MS, reads = 0;
+    const settled = new Map<string, string>();
+    const pass = (hours: number): Promise<unknown> => releaseFinishedHolds({ ...w.deps, clock: fixedClock(NOW + hours * HOUR_MS), openPullRequestsReadAtMs: () => NOW + hours * HOUR_MS,
+      branchMovedAtMs: async (task, asked) => { reads++; assert.deepEqual([task, asked], ["W1-T20", branch]); return moved; } }, settled);
+    await pass(0);
+    await pass(0.5);
+    assert.deepEqual([reads, quietRows(w.rows)], [1, []], "a build that moved today is not read again before its day is over");
+    await pass(1);
+    await pass(2);
+    assert.deepEqual([reads, quietRows(w.rows)], [2, [["build_quiet", true, fixedClock(moved).iso()]]], "one row a day");
+    moved = NOW + 20 * HOUR_MS;
+    await pass(25);
+    assert.equal(quietRows(w.rows).length, 1, "a build that moved again gets no row");
+    await pass(44);
+    assert.equal(quietRows(w.rows).length, 2);
+    assert.deepEqual([w.landed, w.reports], [[], []], "no clock ends a hold, and nobody is asked");
+    assert.ok(LOG_REQUEST_WORD_FIELDS.has("hold_task"), "a log request lists the rows with their task");
+  } finally { w.close(); }
+});
+
+test("W1-T19787: a branch that was never pushed counts from the time in its name, and one that cannot be read is called unread", async () => {
+  const [old, young, unread, later] = [NOW - 25 * HOUR_MS, NOW - HOUR_MS, NOW - 25 * HOUR_MS, NOW + HOUR_MS];
+  const w = world(Object.fromEntries([old, young, unread, later].map((ms, i) => [`W1-T2${i}-built.yaml`, record(`W1-T2${i}`, until(`open:run-W1-T2${i}-${ms}`))])));
+  try {
+    await releaseFinishedHolds({ ...w.deps, branchMovedAtMs: async (task) => (task === "W1-T22" ? undefined : task === "W1-T23" ? NOW - 48 * HOUR_MS : null) }, new Map());
+    assert.deepEqual(w.rows.filter((row) => row.outcome !== "waiting").map((row) => [row.hold_task, row.outcome, row.pushed]),
+      [["W1-T20", "build_quiet", false], ["W1-T22", "build_unread", undefined], ["W1-T23", "build_quiet", true]], "a name with a later time is no sign of life");
+  } finally { w.close(); }
+});
+
+test("W1-T19787: the daemon reads a branch's newest commit from origin, and an unpushed branch from an unreadable origin apart", async () => {
+  const w = world({});
+  try {
+    w.core.git("branch", "run-W1-T20-1797926004955");
+    w.core.git("remote", "add", "origin", w.core.dir);
+    const ports = daemonHoldRelease({ destination: w.deps.destination, openPullRequests: () => [], openPullRequestsReadAtMs: () => undefined, coreCheckout: w.core.dir,
+      stateRoot: join(w.core.dir, "absent-state"), owner: "o", repo: "core", ledgerPath: join(w.core.dir, "ledger.ndjson"), runId: "run", log: w.deps.log });
+    assert.equal(await ports.branchMovedAtMs("W1-T20", "run-W1-T20-1797926004955"), Number(w.core.git("log", "-1", "--format=%ct").trim()) * 1000);
+    assert.equal(await ports.branchMovedAtMs("W1-T20", "run-W1-T20-1797926004956"), null);
+    w.core.git("remote", "set-url", "origin", join(w.core.dir, "gone"));
+    assert.equal(await ports.branchMovedAtMs("W1-T20", "run-W1-T20-1797926004955"), undefined);
+  } finally { w.close(); }
 });

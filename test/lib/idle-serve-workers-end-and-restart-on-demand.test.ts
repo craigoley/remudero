@@ -11,9 +11,11 @@ import { setTimeout as sleep } from "node:timers/promises";
 import { pathToFileURL } from "node:url";
 import type { Worker } from "node:worker_threads";
 import type { Clock } from "#src/lib/clock.js";
-import { READ_MODEL_COMPARE_AWAKE_MS, READ_MODEL_COMPARE_EVERY_MS, READ_MODEL_HEAVY_IDLE_MS, READ_MODEL_SWITCH_RECHECK_MS, threadViews, type ReadModelWorkerMessage } from "#src/lib/read-model-worker.js";
+import { READ_MODEL_COMPARE_AWAKE_MS, READ_MODEL_COMPARE_EVERY_MS, READ_MODEL_HEAVY_IDLE_MS, READ_MODEL_STALL_MS, READ_MODEL_SWITCH_RECHECK_MS, threadViews, type ReadModelWorkerMessage } from "#src/lib/read-model-worker.js";
 import { trackWorkerThreads } from "#src/lib/worker-heaps.js";
 import { onReadModelClose, readModelFixtureDir } from "#test/helpers/read-model-fixture-dir.js";
+
+const BUILD_LIMIT_MS = 10 * 60_000;
 
 /**
  * Each lane's side. The fast lane hands `now` to the heavy lane on `want move`; the heavy lane says
@@ -38,8 +40,11 @@ parentPort.on("message", (msg) => {
   if (msg.type === "read") say("fixture.read", { path: msg.path });
   if (msg.type !== "want") return;
   if (msg.view === "move" && lane === "fast") parentPort.postMessage({ type: "view_lane", view: "now", heavy: true, dueAt: 0, costMs: 2000 });
-  if (msg.view === "build" && lane === "heavy") parentPort.postMessage({ type: "view_unit", view: "now", phase: "start" });
-  if (msg.view === "built" && lane === "heavy") parentPort.postMessage({ type: "view_unit", view: "now", phase: "end" });
+  if (["build", "block"].includes(msg.view) && lane === "heavy") {
+    parentPort.postMessage({ type: "view_unit", view: "now", instance: "core", phase: "start" });
+    if (msg.view === "block") { say("fixture.blocked"); Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0); }
+  }
+  if (msg.view === "built" && lane === "heavy") parentPort.postMessage({ type: "view_unit", view: "now", instance: "core", phase: "end" });
   say("fixture.want", { view: msg.view });
 });
 say("fixture.started");
@@ -147,7 +152,7 @@ test("W1-T11937 criterion 2: the first read after the lane ended restarts it, is
   assert.deepEqual(r.lanes.read("/v1/views/now"), { woke: "none" }, "a read of a running lane restarts nothing");
 });
 
-test("W1-T11937 criterion 3: a heavy lane mid-build is never ended, and the idle window is the declared ten-minute constant", async (t) => {
+test("W1-T11937 criterion 3: idleness leaves a heavy build inside its limit running", async (t) => {
   assert.equal(READ_MODEL_HEAVY_IDLE_MS, 10 * 60_000, "the idle window is ten minutes");
   const r = rig(t, "never-mid-build");
   await r.moved();
@@ -155,12 +160,12 @@ test("W1-T11937 criterion 3: a heavy lane mid-build is never ended, and the idle
   // Start a build: `want` is not a read of the lane's views, but it does count as demand, so age past it.
   r.lanes.want("build", "");
   await until(() => r.said("fixture.want").some((row) => row.lane === "heavy" && row.view === "build"), "the heavy lane started its build");
-  r.advance(READ_MODEL_HEAVY_IDLE_MS * 3);
+  r.advance(BUILD_LIMIT_MS);
   for (let i = 0; i < 3; i++) {
     r.check();
     await sleep(20);
   }
-  assert.deepEqual(r.rows("read_model.view_lane_idle_ended"), [], "a lane mid-build is left to finish, however long idle");
+  assert.deepEqual(r.rows("read_model.view_lane_idle_ended"), [], "a lane mid-build is left to finish inside its build limit");
   assert.equal(r.heavyThreads().length, 1);
   assert.ok(!r.said("fixture.stopped").some((row) => row.lane === "heavy"), "it was never even asked to stop");
 
@@ -170,6 +175,46 @@ test("W1-T11937 criterion 3: a heavy lane mid-build is never ended, and the idle
   r.check();
   assert.equal(r.rows("read_model.view_lane_idle_ended").length, 1, "once the build ends, the idle lane ends");
   await until(() => r.heavyThreads().length === 0, "the heavy thread exited after its build");
+});
+
+test("W1-T20368 criterion 1: a heavy build past ten minutes is ended once with its view, instance and elapsed time", async (t) => {
+  const r = rig(t, "build-ended");
+  await r.moved();
+  r.lanes.want("block", "");
+  await until(() => r.said("fixture.blocked").length === 1, "the thread is blocked inside its named build");
+  const [running] = r.heavyThreads();
+  r.advance(READ_MODEL_STALL_MS);
+  r.check();
+  assert.equal(r.rows("read_model.view_build_long").length, 1, "the earlier report does not hide the build from later watches");
+  r.advance(BUILD_LIMIT_MS - READ_MODEL_STALL_MS);
+  r.check();
+  assert.equal(r.heavyThreads().length, 1, "the build survives at the limit");
+  r.advance(1);
+  r.check();
+  await until(() => r.heavyThreads().length === 0, "termination ends even a thread that cannot receive stop");
+  r.check();
+  assert.equal(running!.thread.threadId, -1);
+  assert.deepEqual(r.rows("read_model.view_build_ended"), [{ lane: "heavy", view: "now", instance: "core", ms: BUILD_LIMIT_MS + 1, retryInMs: READ_MODEL_COMPARE_EVERY_MS }]);
+  assert.deepEqual(r.rows("read_model.view_lane_reclaimed"), [], "the fast lane must not retry the ended build");
+  assert.deepEqual(r.rows("read_model.views_exited"), [], "the ended build schedules no crash respawn");
+});
+
+test("W1-T20368 criterion 3: a heavy build finishing after one minute records its full time once", async (t) => {
+  const r = rig(t, "long-finished");
+  await r.moved();
+  for (const watched of [true, false]) {
+    r.lanes.want("build", "");
+    await until(() => r.said("fixture.want").filter((row) => row.lane === "heavy" && row.view === "build").length === (watched ? 1 : 2), "the build started");
+    r.advance(READ_MODEL_STALL_MS);
+    if (watched) { r.check(); r.check(); }
+    r.advance(12_345);
+    r.lanes.want("built", "");
+    await until(() => r.rows("read_model.view_build_long_finished").length === (watched ? 1 : 2), "the completion was logged even between watches");
+    r.check();
+  }
+  assert.deepEqual(r.rows("read_model.view_build_long_finished"), Array.from({ length: 2 }, () => ({ lane: "heavy", view: "now", instance: "core", ms: READ_MODEL_STALL_MS + 12_345 })));
+  assert.equal(r.rows("read_model.view_build_long").length, 1);
+  assert.deepEqual(r.rows("read_model.view_build_ended"), []);
 });
 
 test("W1-T11937 criterion 3: a lane that starts a build as it is stopped is terminated only after the build ends", async (t) => {
@@ -220,6 +265,7 @@ test("W1-T11937 criterion 4: a lane that fails to restart reports it to the call
  * 32 MiB alive, builds each unit it is handed into a body, and prepares a comparison of any body it built.
  */
 const COMPARING = `import { parentPort, workerData } from "node:worker_threads";
+import { existsSync } from "node:fs";
 const lane = workerData.lane;
 const kept = lane === "heavy" ? Array.from({ length: 4 * 1024 * 1024 }, (_, i) => i + 0.5) : [];
 const alive = setInterval(() => kept.length, 1000);
@@ -230,20 +276,29 @@ parentPort.on("message", (msg) => {
   if (msg.type === "stop") { say("fixture.stopped", { save: msg.save === true }); clearInterval(alive); return parentPort.close(); }
   if (msg.type === "lane" && lane === "heavy" && msg.heavy) {
     const key = msg.instance ? "instance=" + msg.instance : "";
-    parentPort.postMessage({ type: "view_unit", view: msg.view, phase: "start" });
+    parentPort.postMessage({ type: "view_unit", view: msg.view, instance: msg.instance, phase: "start" });
+    if (existsSync(workerData.stateDir + "/block-" + msg.view)) {
+      say("fixture.blocked", { view: msg.view, instance: msg.instance });
+      Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
+    }
     if (msg.view !== "stuck") { built.add(msg.view + key); parentPort.postMessage(body(msg.view, key, {})); }
-    parentPort.postMessage({ type: "view_unit", view: msg.view, phase: "end" });
+    parentPort.postMessage({ type: "view_unit", view: msg.view, instance: msg.instance, phase: "end" });
     say("fixture.lane", { view: msg.view, ...(msg.instance ? { instance: msg.instance } : {}) });
   }
   if (msg.type === "shadow-prepare" && built.has(msg.request.view + msg.request.key)) {
     parentPort.postMessage({ type: "shadow_prepared", request: { ...msg.request, paired: { ...body(msg.request.view, msg.request.key, {}).entry, legacy: { data: {}, asOfMs: 0 } } } });
   }
   if (msg.type === "shadow") say("fixture.compared", { view: msg.request.view, requests: msg.request.requests });
+  if (msg.type === "want" && lane === "heavy" && ["build", "built"].includes(msg.view)) {
+    parentPort.postMessage({ type: "view_unit", view: "workstreams", phase: msg.view === "build" ? "start" : "end" });
+    say("fixture.want", { view: msg.view });
+  }
   if (msg.type !== "want" || lane !== "fast") { if (msg.type === "want" && msg.view === "die") process.exit(3); return; }
   if (msg.view === "move") for (const [view, instance] of [["workstreams"], ["now", "core"], ["now", "site"], ["agent", "core"]]) {
     parentPort.postMessage({ type: "view_lane", view, ...(instance ? { instance } : {}), heavy: true, dueAt: 0, costMs: 2000 });
   }
   if (msg.view === "stick") parentPort.postMessage({ type: "view_lane", view: "stuck", heavy: true, dueAt: 0, costMs: 2000 });
+  if (msg.view === "old") { parentPort.postMessage({ type: "old_saves", units: [{ view: "now", instance: "core" }] }); say("fixture.old"); }
   if (msg.view === "ready") { parentPort.postMessage(body("read-model", "", { shadow: JSON.parse(msg.key).map(([view, ready]) => ({ view, ready, reason: "", samples: 1, lastRealMs: null })) })); say("fixture.status"); }
 });
 say("fixture.started");
@@ -268,6 +323,92 @@ async function asleep(t: Parameters<typeof readModelFixtureDir>[0], name: string
   await until(() => r.heavyThreads().length === 0, "control: with no read the lane sleeps");
   return { ...r, lanes, handed: () => handed().slice(stuck ? 5 : 4), ended: () => r.rows("read_model.view_lane_idle_ended").slice(1) };
 }
+
+test("W1-T20368 criterion 2: other comparisons proceed, unread retries wait an hour, and further ends double the wait up to a day while reads can retry", async (t) => {
+  const r = await asleep(t, "ended-comparison", { workstreams: "auto", stuck: "shadow" }, [], true);
+  writeFileSync(join(r.options.data.stateDir, "block-workstreams"), "");
+  r.advance(READ_MODEL_COMPARE_EVERY_MS);
+  r.check();
+  await until(() => r.said("fixture.blocked").length === 1, "the first comparison is blocked inside its build");
+  const end = async (count: number, hours: number): Promise<void> => {
+    r.advance(BUILD_LIMIT_MS + 1);
+    r.check();
+    await until(() => r.heavyThreads().length === 0, "the blocked thread exited");
+    assert.equal(r.rows("read_model.view_build_ended").length, count);
+    assert.equal(r.rows("read_model.view_build_ended")[count - 1]!.retryInMs, hours * READ_MODEL_COMPARE_EVERY_MS);
+  };
+  await end(1, 1);
+  await until(() => r.ended().length === 1, "the ended build closes its comparison turn");
+  assert.equal(r.ended()[0]!.reason, "build time limit");
+  r.check();
+  await until(() => r.handed().includes("stuck"), "the next view gets its comparison turn after the ended thread leaves");
+  r.advance(READ_MODEL_COMPARE_AWAKE_MS);
+  r.check();
+  await until(() => r.heavyThreads().length === 0, "the other view's turn ended normally");
+  r.advance(READ_MODEL_COMPARE_EVERY_MS - READ_MODEL_COMPARE_AWAKE_MS - 1);
+  r.check();
+  assert.equal(r.said("fixture.blocked").length, 1, "the ended view is not retried one millisecond before its hour");
+  r.advance(1);
+  r.check();
+  await until(() => r.said("fixture.blocked").length === 2, "the unread view is retried an hour after its end");
+  await end(2, 2);
+  r.lanes.state([], { workstreams: "off", stuck: "off" });
+  for (const [index, hours] of [4, 8, 16, 24, 24].entries()) {
+    assert.deepEqual(r.lanes.read("/v1/views/workstreams"), { woke: "restarted" }, "a read bypasses the unread holdoff");
+    await until(() => r.said("fixture.blocked").length === index + 3, "the read started the held view");
+    await end(index + 3, hours);
+  }
+  assert.deepEqual(r.rows("read_model.view_lane_reclaimed"), [], "none of the ended units is handed to the fast lane");
+});
+
+test("W1-T20368 criterion 2: a saved board also waits out the ended unit's holdoff", async (t) => {
+  const r = await asleep(t, "ended-saved-board", { workstreams: "off", now: "off" }, []);
+  writeFileSync(join(r.options.data.stateDir, "block-now"), "");
+  r.lanes.want("old", "");
+  await until(() => r.said("fixture.old").length === 1, "other code saved a board that needs rebuilding");
+  r.check();
+  await until(() => r.said("fixture.blocked").length === 1, "the saved board's rebuild is blocked");
+  r.advance(BUILD_LIMIT_MS + 1);
+  r.check();
+  await until(() => r.heavyThreads().length === 0, "the saved board's build was ended");
+  r.check();
+  r.advance(READ_MODEL_COMPARE_EVERY_MS - 1);
+  r.check();
+  assert.equal(r.heavyThreads().length, 0, "the queued saved board cannot bypass the holdoff");
+  assert.deepEqual(r.rows("read_model.view_build_ended"), [{ lane: "heavy", view: "now", instance: "core", ms: BUILD_LIMIT_MS + 1, retryInMs: READ_MODEL_COMPARE_EVERY_MS }]);
+  r.advance(1);
+  r.check();
+  await until(() => r.said("fixture.blocked").length === 2, "the saved board remains queued and is retried after its hour");
+  r.advance(BUILD_LIMIT_MS + 1);
+  r.check();
+  await until(() => r.heavyThreads().length === 0, "the second build was ended");
+  assert.equal(r.rows("read_model.view_build_ended")[1]!.retryInMs, 2 * READ_MODEL_COMPARE_EVERY_MS);
+  r.advance(2 * READ_MODEL_COMPARE_EVERY_MS - 1);
+  r.check();
+  assert.equal(r.heavyThreads().length, 0, "the second holdoff lasts two hours");
+  r.advance(1);
+  r.check();
+  await until(() => r.said("fixture.blocked").length === 3, "the queued board is retried at the doubled holdoff");
+});
+
+test("W1-T20368 criterion 4: a build inside its own limit goes on after its comparison turn and logs its eventual completion", async (t) => {
+  const r = await asleep(t, "build-outlives-turn", { workstreams: "auto" }, []);
+  r.advance(READ_MODEL_COMPARE_EVERY_MS);
+  r.check();
+  await until(() => r.handed().length === 1, "the comparison turn started and built once");
+  r.advance(2 * 60_000);
+  r.lanes.want("build", "");
+  await until(() => r.said("fixture.want").some((row) => row.view === "build"), "a second build began two minutes into the turn");
+  r.advance(BUILD_LIMIT_MS - 1);
+  r.check();
+  assert.equal(r.heavyThreads().length, 1, "the turn is over ten minutes old but its build is still inside the limit");
+  assert.deepEqual(r.ended(), []);
+  assert.deepEqual(r.rows("read_model.view_build_ended"), []);
+  r.lanes.want("built", "");
+  await until(() => r.heavyThreads().length === 0, "the overdue turn ends once its build finishes");
+  assert.deepEqual(r.rows("read_model.view_build_long_finished"), [{ lane: "heavy", view: "workstreams", ms: BUILD_LIMIT_MS - 1 }]);
+  assert.equal(r.ended()[0]!.reason, "comparison time limit");
+});
 
 test("W1-T18498 criterion 1: a sleeping lane wakes once an hour for an unproven view, builds only that view, and gives its memory back once it is compared", async (t) => {
   assert.equal(READ_MODEL_COMPARE_EVERY_MS, 60 * 60_000);
@@ -372,4 +513,70 @@ test("W1-T18498 criterion 2: a comparison wake is no Console read, and a read du
   r.advance(1);
   r.check();
   assert.deepEqual(r.ended(), [{ lane: "heavy", idleMs: READ_MODEL_HEAVY_IDLE_MS, units: 4 }], "and ends as a read lane does");
+});
+
+test("W1-T19830 criterion 1: a view that uses its whole turn takes no time from the next view, which gets its own turn right after", async (t) => {
+  const r = await asleep(t, "compare-turns", { stuck: "auto", workstreams: "auto", now: "auto" }, [["now", true]], true);
+  r.advance(READ_MODEL_COMPARE_EVERY_MS);
+  r.check();
+  await until(() => r.handed().length === 1, "the first turn built its view");
+  assert.deepEqual(r.handed(), ["workstreams"], "one view is handed over, not every unproven one");
+  r.advance(READ_MODEL_COMPARE_AWAKE_MS);
+  r.check();
+  await until(() => r.ended().length === 1, "the first turn reached its limit");
+  await until(() => r.heavyThreads().length === 0, "its thread is gone");
+  r.check();
+  await until(() => r.handed().length === 2, "the next view's turn starts at the next watch, not an hour later");
+  assert.deepEqual(r.handed(), ["workstreams", "stuck"]);
+  r.advance(READ_MODEL_COMPARE_AWAKE_MS);
+  r.check();
+  await until(() => r.ended().length === 2, "the second turn had its own three minutes");
+  assert.deepEqual(r.ended().map((row) => [row.reason, row.awakeMs, row.views]), [
+    ["comparison time limit", READ_MODEL_COMPARE_AWAKE_MS, ["workstreams"]], ["comparison time limit", READ_MODEL_COMPARE_AWAKE_MS, ["stuck"]]]);
+});
+
+test("W1-T19830 criterion 2: each view's turn comes once an hour, the longest-waiting view first, and never beside a thread that is still leaving", async (t) => {
+  const r = await asleep(t, "compare-turn-order", { stuck: "auto", workstreams: "auto" }, [], true);
+  const turn = async (count: number): Promise<void> => {
+    r.check();
+    await until(() => r.handed().length === count, `turn ${count} built its view`);
+    r.advance(READ_MODEL_COMPARE_AWAKE_MS);
+    r.check();
+    // The thread was asked to stop a moment ago and cannot have exited: this watch must not start the next turn beside it.
+    r.check();
+    assert.equal(r.said("fixture.started").filter((row) => row.lane === "heavy").length, count + 1, "no thread was started beside the leaving one");
+    await until(() => r.heavyThreads().length === 0, "its thread is gone");
+  };
+  r.advance(READ_MODEL_COMPARE_EVERY_MS);
+  await turn(1);
+  await turn(2);
+  r.check();
+  assert.equal(r.heavyThreads().length, 0, "both had their turn, so the lane sleeps");
+  r.advance(READ_MODEL_COMPARE_EVERY_MS - 2 * READ_MODEL_COMPARE_AWAKE_MS - 1);
+  r.check();
+  assert.equal(r.heavyThreads().length, 0, "one millisecond short of the first view's hour");
+  r.advance(1);
+  await turn(3);
+  await turn(4);
+  assert.deepEqual(r.handed(), ["workstreams", "stuck", "workstreams", "stuck"]);
+});
+
+test("W1-T19830 criterion 2: a board that other code saved is rebuilt after a turn, not beside its leaving thread", async (t) => {
+  const r = await asleep(t, "rebuild-after-turn", { workstreams: "auto" }, []);
+  const started = (): number => r.said("fixture.started").filter((row) => row.lane === "heavy").length;
+  r.advance(READ_MODEL_COMPARE_EVERY_MS);
+  r.check();
+  await until(() => r.handed().length === 1, "the turn built its view");
+  r.lanes.want("old", "");
+  await until(() => r.said("fixture.old").length === 1, "the old board is queued during the turn");
+  r.advance(READ_MODEL_COMPARE_AWAKE_MS);
+  r.check();
+  assert.equal(r.heavyThreads().length, 1, "the watch that ends the turn starts no rebuild beside its thread");
+  r.check();
+  assert.equal(r.heavyThreads().length, 1, "nor does the next watch, while that thread is still leaving");
+  await until(() => r.heavyThreads().length === 0, "its thread is gone");
+  assert.equal(started(), 2, "control: only the first start and the turn ran so far");
+  r.check();
+  await until(() => r.handed().length === 2, "the queued board is rebuilt now");
+  assert.deepEqual(r.handed(), ["workstreams", "now@core"]);
 });

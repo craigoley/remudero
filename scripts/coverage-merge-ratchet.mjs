@@ -151,11 +151,12 @@ export function stageRawCoverageFile(file, staged, { link = linkSync, copy = cop
   }
 }
 
-/** Render the same LCOV fields as Node's built-in lcov reporter (identical in 22.22.3 and 24.21.0) after raw-range merging. */
+/** Render Node-compatible LCOV after raw-range merging, omitting branches without a valid source line. */
 export function renderCoverageSummary(summary) {
   const output = ['TN:'];
   for (const file of summary.files) {
-    output.push(`SF:${relative(summary.workingDirectory, file.path)}`);
+    const source = relative(summary.workingDirectory, file.path);
+    output.push(`SF:${source}`);
     let functionHits = '';
     for (let index = 0; index < file.functions.length; index += 1) {
       const func = file.functions[index];
@@ -165,11 +166,20 @@ export function renderCoverageSummary(summary) {
     }
     if (functionHits) output.push(...functionHits.trimEnd().split('\n'));
     output.push(`FNF:${file.totalFunctionCount}`, `FNH:${file.coveredFunctionCount}`);
+    let omittedBranches = 0;
     for (let index = 0; index < file.branches.length; index += 1) {
       const branch = file.branches[index];
+      if (!Number.isInteger(branch.line) || branch.line < 1) {
+        omittedBranches += 1;
+        continue;
+      }
       output.push(`BRDA:${branch.line},${index},0,${branch.count}`);
     }
-    output.push(`BRF:${file.totalBranchCount}`, `BRH:${file.coveredBranchCount}`);
+    if (omittedBranches > 0) {
+      console.error(`coverage-merge-ratchet: ${source}: branches omitted for invalid source lines: ${omittedBranches}`);
+    }
+    // Node counts a range with no mapped lines as covered, even if its hit count is zero.
+    output.push(`BRF:${file.totalBranchCount - omittedBranches}`, `BRH:${file.coveredBranchCount - omittedBranches}`);
     for (const line of [...file.lines].sort((left, right) => left.line - right.line)) {
       output.push(`DA:${line.line},${line.count}`);
     }
@@ -344,18 +354,40 @@ export function childSuitesIn(directory) {
 }
 
 /** The identity a raw report at `file` carries: the suite that spawned it, when a record names
- *  one, else the suite its own scripts name. */
+ *  one, else the suite its own scripts name, else its process's (W1-T19927). */
 function rawReportIdentity(file, result, childSuites, cwd = process.cwd()) {
-  const spawnedBy = childSuites(dirname(file)).get(file);
+  const { recorded, mainReportOf } = childSuites(dirname(file));
+  const spawnedBy = recorded.get(file);
   if (spawnedBy !== undefined) return { test: spawnedBy, root: pathToFileURL(cwd + sep).href, child: true };
-  return reportSuiteIdentity(result, cwd);
+  const own = reportSuiteIdentity(result, cwd);
+  const main = own.test === undefined ? mainReportOf(file) : undefined;
+  if (main === undefined) return own;
+  const raw = JSON.parse(readCoverageSource(main));
+  return Array.isArray(raw?.result) ? rawReportIdentity(main, raw.result, childSuites, cwd) : own;
 }
 
-/** `childSuitesIn`, read once per directory. */
+/**
+ * W1-T19927: a thread that a suite never ends writes its report after every exit handler, so no record names it, and its
+ * scripts name no suite. Its process does: V8 names a report `coverage-<pid>-<time>-<thread>.json`, and thread 0 is the
+ * main one. A pid used twice is told apart by the time nearest. A main report has no other to ask, so it gets undefined.
+ */
+export function mainReportsIn(directory) {
+  const parts = (name) => /^coverage-(\d+)-(\d{13})-(\d+)\.json$/.exec(name)?.slice(1).map(Number);
+  const mains = readdirSync(directory).filter((name) => parts(name)?.[2] === 0);
+  return (file) => {
+    const [pid, time, thread] = parts(basename(file)) ?? [];
+    if (!thread) return undefined;
+    const distance = (name) => Math.abs(parts(name)[1] - time);
+    const nearest = mains.filter((name) => parts(name)[0] === pid).sort((a, b) => distance(a) - distance(b))[0];
+    return nearest === undefined ? undefined : join(directory, nearest);
+  };
+}
+
+/** `childSuitesIn` and `mainReportsIn`, read once per directory. */
 function childSuiteCache() {
   const cache = new Map();
   return (directory) => {
-    if (!cache.has(directory)) cache.set(directory, childSuitesIn(directory));
+    if (!cache.has(directory)) cache.set(directory, { recorded: childSuitesIn(directory), mainReportOf: mainReportsIn(directory) });
     return cache.get(directory);
   };
 }
@@ -886,7 +918,7 @@ function* coverageReports(directories, bytes, onReport = () => {}, chosen = unde
         const spawnedBy = Array.isArray(parsed?.result) ? rawReportIdentity(file, parsed.result, childSuites) : {};
         if (Array.isArray(parsed?.result)) parsed.result = retainDescribedScripts(parsed.result, parsed['source-map-cache'], bytes);
         onReport(parsed, spawnedBy);
-        yield spawnedBy.child ? { ...parsed, ...spawnedBy } : parsed;
+        yield spawnedBy.test ? { ...parsed, ...spawnedBy } : parsed;
         continue;
       }
       if (parsed?.format !== COMPACT_FORMAT || !Array.isArray(parsed.sourceMaps) || !Array.isArray(parsed.reports)) {

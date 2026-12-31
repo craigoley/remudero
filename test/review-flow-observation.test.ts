@@ -65,3 +65,23 @@ test("review observation bounds detail without losing cohort counts and rejects 
   // W1-T14836: no row bound; a large window is observed, not refused.
   assert.equal(observeReviewFlow(Array(100001).fill({}), asOf, start).counts.delivered, 0);
 });
+
+
+test("W1-T10955: duplicate review notifications count as one delivered exact review and cohort denominators remain separate", () => {
+  const rows = [eligible(), eligible(1, { pr_url: "second" }),
+    event("worker.assignment", 0, { task_id: "W1-T1", benchmark_run: { work: { shape: { lane: { state: "observed", value: "run-task" } } } } }),
+    event("worker.assignment", 0, { task_id: "W1-T2", benchmark_run: { work: { shape: { lane: { state: "observed", value: "run-task" } } } } }),
+    event("verdict.merged", 4, { task_id: "W1-T1" }),
+    event("review.posted", 2, { state: "success", reviewer_outcome: "success", review_attempt_id: "attempt-1" }),
+    event("review.posted", 3, { state: "success", reviewer_outcome: "success", review_attempt_id: "attempt-1" })];
+  const report = observeReviewFlow(rows, asOf, start);
+  assert.equal(report.diagnostics.duplicates, 1);
+  assert.equal(report.semantic.succeeded, 1);
+  assert.equal(report.counts.delivered, 1);
+  assert.deepEqual(report.denominators, { exactInputEligibility: 2, completedExactInput: 1 });
+  assert.equal(report.componentExecution.efficacyClaim, "none");
+  assert.equal(report.componentExecution.evidence.sourceScanComplete, false);
+  assert.equal(report.componentExecution.reason, "component-source-incomplete");
+  assert.deepEqual(report.lifecycle.taskStartWeeks, [{ week: "2026-10-05", denominator: 2, observedOutcomes: 1 }]);
+  assert.deepEqual(report.lifecycle.mergeWeeks, [{ week: "2026-10-05", denominator: 1, observedOutcomes: 1 }]);
+});

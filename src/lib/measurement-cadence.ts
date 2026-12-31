@@ -10,10 +10,14 @@ import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync
 import { readFile } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { getHeapStatistics } from "node:v8";
-import { basename, dirname, join, posix, relative } from "node:path";
+import { basename, dirname, join, posix, relative, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { CallExpression, Module } from "@swc/core";
+import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 import type { MeasurementCadenceCompletion } from "./bakeoff-trigger.js";
+import { childEntryArgv } from "./child-entry-argv.js";
 import { writeAtomic } from "./fs-race-safe.js";
+import { countedAdoptionValue, storeAdoptionReport, storedAdoptionValue } from "./adoption-report-file.js";
 import { defaultPreflightSpawn } from "./commit-message.js";
 import { runStepsAsync, runStepsSync, step } from "./git-push.js";
 import { daemonGitCredentialSocketPath } from "./secret-boundary.js";
@@ -92,6 +96,7 @@ import { collectCiFailureCorpus, type CiFailureCorpus, type CiFailureCorpusInput
 import { loadPlan, loadPlanFromYaml, mergePlanBlobsQuarantiningDuplicates, PlanBlobCache, type Plan, type Task, type TaskRisk } from "./plan.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
+import { isHandRepairKey } from "./hand-repairs.js";
 import { interventionFromLedgerRow, interventionKey, mostChangedFile, OPERATOR_INTERVENTION_STEP, type OperatorInterventionRow } from "./operator-interventions.js";
 import { foldKnowledgeGaps, KNOWLEDGE_MEASURED_STEP, type KnowledgeGapReport } from "./knowledge-gaps.js";
 import { foldLearningOutcomes, type LearningOutcomeReport } from "./knowledge-outcome.js";
@@ -113,7 +118,7 @@ import {
 import {
   classifyImprovementTier,
   fetchMergedCoverageArtifact,
-  injectCoverageImprovementTask,
+  stageCoverageImprovementTask,
   type FetchMergedCoverageArtifactDeps,
   type FetchMergedCoverageArtifactResult,
   type InjectCoverageImprovementDeps,
@@ -402,7 +407,8 @@ export interface AdoptionFinding {
   reach?: AdoptionSymbolReach;
 }
 
-export type AdoptionSymbolReach = "own-file" | "tests" | "none";
+/** `held`: reachable code takes the function as a value, so it is in use though nothing calls it by name. */
+export type AdoptionSymbolReach = "held" | "own-file" | "tests" | "none";
 
 /** Hand-written shape-4 predicate: no generic query proves "ever true". `ledgerLinePattern`
  * bounds the step; unparseable rows or rows lacking `field` are outside the population. */
@@ -482,6 +488,11 @@ function escapeAdoptionRegExp(s: string): string {
   return s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+/** A file that a process starts from: the CLI, the `*-main` or `*-child` module of another process, or a script. */
+function isAdoptionEntry(path: string): boolean {
+  return path === "src/run-task.ts" || /^src\/(?:.*-main|[^/]+-child)\.ts$/.test(path) || /^(?:scripts|bin)\//.test(path);
+}
+
 interface AdoptionCorpusFile {
   rel: string;
   text: string;
@@ -493,69 +504,57 @@ interface AdoptionImport {
   localNames: Map<string, string>;
 }
 
+/** Code that can call a `src/lib` export. A script counts: `rmd` is not the only way in, and CI and the host run scripts by path. */
 function isAdoptionSourcePath(path: string): boolean {
-  return /^src\/.+\.(?:[cm]?[jt]s|[jt]sx)$/.test(path);
+  return /^(?:src|scripts|bin)\/.+\.(?:[cm]?[jt]s|[jt]sx)$/.test(path) && !isAdoptionTestPath(path);
 }
 
-/** Preserve quoted comment markers; `eraseStrings` prevents data/prose from becoming callers.
- * Templates are conservatively erased as one value. */
+// A slash after an expression divides; elsewhere it can start a regular expression.
+const ADOPTION_EXPRESSION_ENDS = new Set([
+  SyntaxKind.Identifier, SyntaxKind.PrivateIdentifier, SyntaxKind.NumericLiteral, SyntaxKind.BigIntLiteral,
+  SyntaxKind.StringLiteral, SyntaxKind.RegularExpressionLiteral, SyntaxKind.NoSubstitutionTemplateLiteral,
+  SyntaxKind.TemplateTail, SyntaxKind.CloseParenToken, SyntaxKind.CloseBracketToken, SyntaxKind.CloseBraceToken,
+  SyntaxKind.PlusPlusToken, SyntaxKind.MinusMinusToken, SyntaxKind.ThisKeyword, SyntaxKind.SuperKeyword,
+  SyntaxKind.TrueKeyword, SyntaxKind.FalseKeyword, SyntaxKind.NullKeyword,
+]);
+
+/** Erase prose while preserving offsets, line breaks and code inside template interpolations. */
 function stripAdoptionText(text: string, eraseStrings: boolean): string {
+  const scanner = createScanner(false, undefined, text);
   const out: string[] = [];
-  for (let i = 0; i < text.length;) {
-    const ch = text[i];
-    const next = text[i + 1];
-    if (ch === "/" && next === "/") {
-      out.push("  ");
-      i += 2;
-      while (i < text.length && text[i] !== "\n") {
-        out.push(" ");
-        i += 1;
-      }
-      continue;
+  const braceDepths: number[] = [];
+  let previous = SyntaxKind.Unknown;
+  for (let token = scanner.scan(); token !== SyntaxKind.EndOfFile; token = scanner.scan()) {
+    if ((token === SyntaxKind.SlashToken || token === SyntaxKind.SlashEqualsToken) &&
+        !ADOPTION_EXPRESSION_ENDS.has(previous)) token = scanner.reScanSlashToken();
+    if (token === SyntaxKind.TemplateHead) braceDepths.push(0);
+    else if (token === SyntaxKind.OpenBraceToken && braceDepths.length > 0) braceDepths[braceDepths.length - 1]++;
+    else if (token === SyntaxKind.CloseBraceToken && braceDepths.length > 0) {
+      if (braceDepths[braceDepths.length - 1] === 0) {
+        token = scanner.reScanTemplateToken(false);
+        if (token === SyntaxKind.TemplateTail) braceDepths.pop();
+      } else braceDepths[braceDepths.length - 1]--;
     }
-    if (ch === "/" && next === "*") {
-      out.push("  ");
-      i += 2;
-      while (i < text.length && !(text[i] === "*" && text[i + 1] === "/")) {
-        out.push(text[i] === "\n" ? "\n" : " ");
-        i += 1;
-      }
-      if (i < text.length) {
-        out.push("  ");
-        i += 2;
-      }
-      continue;
-    }
-    if (ch === "'" || ch === '"' || ch === "`") {
-      const quote = ch;
-      out.push(eraseStrings ? " " : ch);
-      i += 1;
-      while (i < text.length) {
-        const value = text[i];
-        if (value === "\\") {
-          out.push(eraseStrings ? " " : value);
-          i += 1;
-          if (i < text.length) {
-            out.push(eraseStrings ? (text[i] === "\n" ? "\n" : " ") : text[i]);
-            i += 1;
-          }
-          continue;
-        }
-        out.push(eraseStrings ? (value === "\n" ? "\n" : " ") : value);
-        i += 1;
-        if (value === quote) break;
-      }
-      continue;
-    }
-    out.push(ch);
-    i += 1;
+    // A lone hash can leave the scanner at an empty token in incomplete source.
+    const start = scanner.getTokenStart();
+    const end = Math.max(scanner.getTokenEnd(), start + 1);
+    if (end > scanner.getTokenEnd()) scanner.resetTokenState(end);
+    const value = text.slice(start, end);
+    const erase = token === SyntaxKind.SingleLineCommentTrivia || token === SyntaxKind.MultiLineCommentTrivia ||
+      (eraseStrings && (token === SyntaxKind.StringLiteral || token === SyntaxKind.RegularExpressionLiteral ||
+        token === SyntaxKind.NoSubstitutionTemplateLiteral || token === SyntaxKind.TemplateHead ||
+        token === SyntaxKind.TemplateMiddle || token === SyntaxKind.TemplateTail));
+    out.push(erase ? value.replace(/[^\r\n]/g, " ") : value);
+    if (token < SyntaxKind.FirstTriviaToken || token > SyntaxKind.LastTriviaToken) previous = token;
   }
   return out.join("");
 }
 
 function resolveAdoptionImport(from: string, specifier: string, sourceRels: Set<string>): string | undefined {
-  if (!specifier.startsWith(".")) return undefined;
-  const raw = posix.normalize(posix.join(posix.dirname(from), specifier));
+  // `#src/x.js` is the package's own alias of `./src/x.js`.
+  const alias = /^#((?:src|scripts)\/.+)$/.exec(specifier)?.[1];
+  if (!alias && !specifier.startsWith(".")) return undefined;
+  const raw = posix.normalize(alias ?? posix.join(posix.dirname(from), specifier));
   const stem = raw.replace(/\.(?:[cm]?[jt]s|[jt]sx)$/, "");
   const candidates = [
     raw,
@@ -579,6 +578,17 @@ function importsInAdoptionSource(from: string, text: string, sourceRels: Set<str
       if (parsed && !item.trim().startsWith("type ")) localNames.set(parsed[1], parsed[2] ?? parsed[1]);
     }
     imports.push({ target, localNames });
+  }
+  // `const { a, b: c } = await import("./x.js")` binds names as a static import does. A bare `import("./x.js")` or
+  // `new URL("./x.ts", …)` only makes the module reachable; `import("./x.js").Name` is a type.
+  for (const match of withoutComments.matchAll(/\bconst\s*\{([^{}]*)\}\s*=\s*await\s+import\(\s*["']([^"']+)["']\s*\)/g)) {
+    const target = resolveAdoptionImport(from, match[2], sourceRels);
+    const bound = match[1].split(",").map((item) => /^(\w+)(?:\s*:\s*(\w+))?$/.exec(item.trim())).filter((parsed) => parsed !== null);
+    if (target) imports.push({ target, localNames: new Map(bound.map((parsed) => [parsed[1], parsed[2] ?? parsed[1]])) });
+  }
+  for (const match of withoutComments.matchAll(/\b(?:import|new URL)\(\s*["']([.#][^"']+)["']\s*[,)](?!\.\w+\b(?!\())/g)) {
+    const target = resolveAdoptionImport(from, match[1], sourceRels);
+    if (target) imports.push({ target, localNames: new Map() });
   }
   return imports;
 }
@@ -607,7 +617,7 @@ function reachableAdoptionSources(corpus: AdoptionCorpusFile[]): {
   const reachable = new Set<string>();
   // Without a CLI root, fixtures can prove cross-file calls but not negative reachability.
   // Preserve the all-source fallback only when that root is absent.
-  const pending = sourceRels.has("src/run-task.ts") ? ["src/run-task.ts"] : [...sourceRels];
+  const pending = sourceRels.has("src/run-task.ts") ? [...sourceRels].filter(isAdoptionEntry) : [...sourceRels];
   while (pending.length) {
     const current = pending.pop()!;
     if (reachable.has(current)) continue;
@@ -796,6 +806,7 @@ function* adoptionShipDateStore(
 }
 
 const ADOPTION_REACH_DETAIL: Record<AdoptionSymbolReach, string> = {
+  held: " that calls it by name; reachable code takes it as a value, so the export is in use",
   "own-file": " (its own module uses it; only the export is unneeded)",
   tests: " (only tests name it)",
   none: "",
@@ -876,7 +887,7 @@ function scanUnadoptedSymbols(
 
       const isPlainValueConst = m[2] !== undefined && !FUNCTION_VALUE_RE.test(file.text.slice(m.index! + m[0].length));
 
-      let reached = false;
+      let reached = false, held = false;
       for (const candidate of sources.reachable) {
         if (candidate === file.rel) continue;
         const executable = isPlainValueConst
@@ -896,6 +907,7 @@ function scanUnadoptedSymbols(
             reached = true;
             break;
           }
+          held ||= new RegExp(`${notMember}${local}(?![\\w$])`).test(sources.executableTextWithoutImports.get(candidate) ?? "");
           // Parse only likely fallback callers, once per file. The token sequence alone can also
           // occur in an argument to a function that returns the callee, as in `get(override ?? fn)()`.
           if (!isPlainValueConst && new RegExp(`\\?\\?\\s*${local}\\s*\\)\\s*\\(`).test(executable)) {
@@ -910,7 +922,7 @@ function scanUnadoptedSymbols(
       }
       if (!reached) {
         const reach: AdoptionSymbolReach =
-          (ownTokens.get(name) ?? 0) > 1 ? "own-file" : testTokens.has(name) ? "tests" : "none";
+          held ? "held" : (ownTokens.get(name) ?? 0) > 1 ? "own-file" : testTokens.has(name) ? "tests" : "none";
         findings.push({
           shape: "symbol-no-caller",
           mechanism: name,
@@ -1204,7 +1216,7 @@ export function runCoverageImprovementCadence(opts: CoverageImprovementCadenceOp
     };
   }
 
-  const producer = opts.producer ?? injectCoverageImprovementTask;
+  const producer = opts.producer ?? stageCoverageImprovementTask;
   const produced = producer({
     root: opts.root,
     stateDir: opts.stateDir,
@@ -1372,8 +1384,9 @@ export function renderVerbCensusDigestLine(r: VerbCensusCadenceResult): string {
 // Why: docs/forensics/measurement-cadence.md#the-adoption-reports-proposal-mint.
 const MINTABLE_ADOPTION_SHAPES: ReadonlySet<AdoptionShape> = new Set(["symbol-no-caller", "field-no-writer", "script-no-invoker"]);
 
+/** An export that running code holds is a fact for the report, not debt: a task to remove it could only be refused. */
 function isMintableAdoptionFinding(f: AdoptionFinding): boolean {
-  return MINTABLE_ADOPTION_SHAPES.has(f.shape);
+  return MINTABLE_ADOPTION_SHAPES.has(f.shape) && f.reach !== "held";
 }
 
 /** PRIMARY CONTROL, never a BACKSTOP: nothing upstream stops a mint loop when the mintable set
@@ -1394,7 +1407,7 @@ export function adoptionProposalId(finding: Pick<AdoptionFinding, "shape" | "mec
 export interface AdoptionLatest {
   /** ISO timestamp of the scan that produced this, so a stale file is visible rather than trusted. */
   generatedAt: string;
-  /** Every finding's derived proposal id, UNFILTERED by the mint ceiling — a superset of what was
+  /** The derived proposal id of every finding but a `held` export, UNFILTERED by the mint ceiling — a superset of what was
    *  ever minted, which is the only safe direction: absence here means the finding is really gone,
    *  never that this fire simply declined to mint it. */
   proposalIds: string[];
@@ -1422,7 +1435,8 @@ export function adoptionLatestRecord(
   for (const f of report.findings) shapes.add(f.shape);
   return {
     generatedAt,
-    proposalIds: report.findings.map((f) => adoptionProposalId(f)),
+    // Left out, so an open proposal about a held export retires.
+    proposalIds: report.findings.filter((f) => f.reach !== "held").map((f) => adoptionProposalId(f)),
     shapesObserved: [...shapes],
   };
 }
@@ -1649,13 +1663,8 @@ export async function runFixLineageCadence(ports: FixLineageCadencePorts): Promi
 /** W1-T19365: the replay's own row, once per measurement run. The run's row is written before the replay starts. */
 export const FIX_LINEAGE_RUN_STEP = "fix.lineage_replay.run";
 
-/** W1-T19365: OBSERVED 2026-12-27: the replay was the run's last step, core restarted 24 minutes into it, and the finished
- *  report was discarded with the run. A run therefore records its result first, and its process goes on with the replay. The
- *  daemon may start the next run meanwhile, so a lock keeps two replays from paying for the same case. Never throws: the
- *  run's exit code is its own. */
-export async function measurementThenFixLineage(runId: string, measure: () => Promise<number>, ports: () => FixLineageCadencePorts): Promise<number> {
-  const code = await measure();
-  if (code !== 0) return code;
+/** Run in the replay process. The lock keeps two fires from paying for the same case. */
+export async function recordFixLineageReplay(runId: string, ports: () => FixLineageCadencePorts): Promise<number> {
   try {
     const { stateDir, ...rest } = ports();
     const started = systemClock.now();
@@ -1678,7 +1687,7 @@ export async function measurementThenFixLineage(runId: string, measure: () => Pr
   } catch (e) {
     process.stderr.write(`fix-lineage replay not run or not recorded: ${String((e as Error)?.message ?? e)}\n`); // the run stands
   }
-  return code;
+  return 0;
 }
 
 // ── proof-queue-audit's offenders — a second producer into the same minter, never a second rung.
@@ -2226,6 +2235,8 @@ export interface MeasurementCadenceRunResult {
   /** The adoption report's mint outcome, gated on `opts.escalate` like
    *  {@link RuleEfficacyCadenceResult.escalated} — see {@link mintAdoptionProposals}. */
   adoptionMint?: AdoptionMintCadenceResult;
+  /** Both adoption lists are in the state file, so the log row carries their counts (W1-T20148). */
+  adoptionListsStored?: boolean;
   /** The board-review rung, set only when `opts.boardReview` is supplied. */
   boardReview?: BoardReviewReport;
   /** W1-T3226's drift report, set only when `opts.planReconcile` is supplied. */
@@ -3142,6 +3153,9 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     }
   }
 
+  const adoptionListsStored =
+    adoptionLatest !== undefined && storeAdoptionReport(opts.stateDir, adoptionLatest.generatedAt, adoptionReport, adoptionMint);
+
   // ── the board-review rung (W1-T2304): reads the whole open board, never one PR ───────────────
   noteMeasurementCadencePhase("board_review");
   const boardReview = opts.boardReview
@@ -3221,6 +3235,7 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     revertRecall,
     adoptionReport,
     adoptionMint,
+    ...(adoptionListsStored ? { adoptionListsStored } : {}),
     boardReview,
     proofDebtReport,
     proofDebtMint,
@@ -3295,7 +3310,7 @@ export async function runMeasurementCadenceReportAsync(opts: MeasurementCadenceR
  *  {@link buildMeasurementCadenceRow} builds — `boardReview` already has its own log family
  *  (`board_review.*` in `daemon.ts`), so naming it here would duplicate an existing row. A member
  *  that gains its own row family joins this set at the same time. */
-const CADENCE_ROW_OWN_FAMILY_KEYS: ReadonlySet<string> = new Set(["boardReview", "knowledge"]);
+const CADENCE_ROW_OWN_FAMILY_KEYS: ReadonlySet<string> = new Set(["boardReview", "knowledge", "adoptionListsStored"]);
 
 /** camelCase -> snake_case, ASCII-only — every key here is plain camelCase, so this never
  *  handles acronyms or unicode, needing no hand-maintained name map. */
@@ -3316,7 +3331,8 @@ export function buildMeasurementCadenceRow(result: MeasurementCadenceRunResult):
     const row: Record<string, unknown> = {};
     for (const key of Object.keys(result)) {
       if (CADENCE_ROW_OWN_FAMILY_KEYS.has(key)) continue;
-      row[cadenceRowKeyName(key)] = (result as unknown as Record<string, unknown>)[key];
+      const value = (result as unknown as Record<string, unknown>)[key];
+      row[cadenceRowKeyName(key)] = result.adoptionListsStored ? countedAdoptionValue(key, value) : value;
     }
     return row;
   } catch (e) {
@@ -3635,7 +3651,7 @@ export function latestMeasurementDetail(stateDir: string, verb: string): { ts: s
     },
     satisfied: () => found !== undefined,
   });
-  return found;
+  return found && (storedAdoptionValue(stateDir, verb, found.value) ?? found);
 }
 
 // ── W1-T2959: the daily CI-failure learning rung — its own policy row, its own marker, the SHARED
@@ -3931,7 +3947,7 @@ function gateRedHeads(corpus: CiFailureCorpus, window: Pick<CiFailureCorpusInput
   watermarkPr: number): { pr: number; sha: string }[] {
   const heads = new Map<string, { pr: number; sha: string }>();
   const add = (pr: number, sha: string) => { heads.set(JSON.stringify([pr, sha]), { pr, sha }); };
-  for (const p of corpus.pairs) if (p.gate === gate && p.pr > watermarkPr) add(p.pr, p.redSha);
+  for (const p of corpus.pairs) if (p.gate === gate && p.pr > watermarkPr && !p.collected) add(p.pr, p.redSha);
   const recurred = new Set([...heads.values()].map((h) => h.pr));
   for (const pr of window?.prs ?? []) {
     if (!recurred.has(pr.number)) continue;
@@ -4081,6 +4097,7 @@ export function qualifyingHandFixClasses(input: HandFixInput, alreadyFiledFindin
     if (key !== undefined) retiredCount.set(key, Math.max(retiredCount.get(key) ?? 0, handFixCountOfOrigin(origin)));
   }
   return collectHandFixClasses(input).filter((c) => {
+    if (isHandRepairKey(c.cause)) return false; // W1-T19795: the fix-lane gardener files one remedy for this whole class
     if (c.count < HAND_FIX_MIN_COUNT || held.has(c.key)) return false;
     const was = retiredCount.get(c.key);
     return was === undefined || c.count >= was * HAND_FIX_RETIRED_REDRAFT_FACTOR;
@@ -4201,6 +4218,7 @@ export function mintCiLearningShards(
     .sort((a, b) => a.gate.localeCompare(b.gate));
 
   const ordered = corpus.pairs
+    .filter((p) => !p.collected)
     .filter((p) => heldGates.has(p.gate)
       ? p.pr > (reopened.get(p.gate)?.prior.watermarkPr ?? Infinity)
       : p.state === "repaired" && !already.has(ciLearningShardId(p)))
@@ -4664,6 +4682,8 @@ interface CadenceChildState<Result, Input = undefined> {
   firstDeath?: CadenceChildDeath;
   /** W1-T19261: the measurement run's complete report, kept for the attempt after this one. */
   kept?: KeptReport;
+  /** W1-T19847: set by a measurement run with its result, until a daemon has taken that result to log it. */
+  unlogged?: true;
 }
 
 /** W1-T19261: OBSERVED 2026-12-27: a restart 2 h 46 min into a run came when only the last closing step was left, and the
@@ -4739,7 +4759,9 @@ type CadenceChildOutcome<Result> =
   | { kind: "none" }
   | {
       /** W1-T19261, `kept_report`: the last attempt died after its report was complete, and that report is the run's result. */
-      kind: "started" | "adopted" | "restarted" | "discarded" | "kept_report";
+      kind: "started" | "adopted" | "restarted" | "discarded" | "kept_report"
+        /** W1-T19847: the run ended while no daemon watched it, and its result is taken now. */
+        | "finished";
       runId: string;
       pid: number;
       attempt: number;
@@ -4752,7 +4774,7 @@ type CadenceChildOutcome<Result> =
 export type MeasurementCadenceChildOutcome = CadenceChildOutcome<MeasurementCadenceRunResult>;
 
 interface CadenceChildRunner<Result, Input = undefined> {
-  /** Whether the state file holds a run the daemon has not settled (alive or dead). */
+  /** Whether the state file holds a run the daemon has not settled (alive, dead, or finished with an unlogged result). */
   pending(): boolean;
   start(opts: { fire: boolean; input?: Input }): CadenceChildOutcome<Result>;
 }
@@ -4903,7 +4925,16 @@ function cadenceChildRunner<Result, Input = undefined>(
       const look = () => {
         const read = readChildState<Result, Input>(opts.statePath);
         const state = read.kind === "ok" && read.state.runId === runId ? read.state : undefined;
-        if (state?.status === "done" && state.result !== undefined) return resolve(state.result);
+        if (state?.status === "done" && state.result !== undefined) {
+          if (state.unlogged) {
+            try {
+              writeChildState(opts.statePath, { ...state, unlogged: undefined });
+            } catch (e) {
+              process.stderr.write(`${label} result not marked as taken: ${String(e)}\n`); // costs a second row, never the result
+            }
+          }
+          return resolve(state.result);
+        }
         if (state?.status === "failed") return reject(new Error(`${label} child ${runId} failed: ${state.error ?? "no error recorded"}`));
         if (state?.status === "running" && isAlive(pid)) return void setTimeout(look, pollMs).unref?.();
         reject(new Error(`${label} child ${runId} (pid ${pid}) exited without a result; stderr: ${measurementCadenceChildDeathDetail(opts.statePath)}${label === "measurement cadence" ? `; ${phaseAccount(state?.phase)}` : ""}`));
@@ -4928,13 +4959,18 @@ function cadenceChildRunner<Result, Input = undefined>(
   return {
     pending: () => {
       const read = readChildState<Result, Input>(opts.statePath);
-      return read.kind === "ok" && read.state.status === "running";
+      return read.kind === "ok" && (read.state.status === "running" || read.state.unlogged === true);
     },
     start: ({ fire, input }) => {
       const read = readChildState<Result, Input>(opts.statePath);
       if (read.kind === "unreadable") {
         const previous = { runId: "unknown", pid: -1, rule: "unreadable" as const, detail: read.error };
         return fire ? startFresh(input, previous) : { kind: "discarded", runId: "unknown", pid: -1, attempt: 0, previous };
+      }
+      if (read.kind === "ok" && read.state.unlogged) {
+        // OBSERVED 2026-12-28 and 12-29: a run ended between two daemon processes, and its result never reached the log.
+        const { runId, pid, attempt } = read.state;
+        return { kind: "finished", runId, pid, attempt, settled: settle(runId, pid) };
       }
       const state = read.kind === "ok" && read.state.status === "running" ? read.state : undefined;
       if (!state) {
@@ -5041,7 +5077,7 @@ export async function measurementCadenceChildMain(
   try {
     return await cadenceChildMain(statePath, runId, measured, () => {
       sampleCommitted();
-      return { peakHeapCommittedMb };
+      return { peakHeapCommittedMb, unlogged: true };
     });
   } finally {
     clearInterval(sampler);
@@ -5063,7 +5099,7 @@ export async function cadenceChildMain<Result>(
   statePath: string,
   runId: string,
   run: () => Promise<Result>,
-  settledFields?: () => Pick<MeasurementCadenceChildState, "peakHeapCommittedMb">,
+  settledFields?: () => Pick<MeasurementCadenceChildState, "peakHeapCommittedMb" | "unlogged">,
 ): Promise<number> {
   try {
     const result = await run();
@@ -5172,6 +5208,8 @@ export function childWipeTestCadenceSpawn(opts: CadenceChildSpawnOptions): Caden
   return cadenceChildSpawn(opts, WIPE_TEST_CADENCE_CHILD_FLAG);
 }
 
+const CADENCE_HARNESS_ROOT = fileURLToPath(new URL("../../", import.meta.url));
+
 function cadenceChildSpawn<Input>(opts: CadenceChildSpawnOptions, flag: string): CadenceChildSpawn<Input> {
   return (runId, statePath, input, attempt) => {
     const baseEnv = opts.env ?? process.env;
@@ -5182,7 +5220,13 @@ function cadenceChildSpawn<Input>(opts: CadenceChildSpawnOptions, flag: string):
     const heapLimitMb = opts.heapLimitMb ?? (measurement
       ? nextMeasurementCadenceChildHeapLimitMb(statePath, opts.parentHeapLimitBytes?.())
       : measurementCadenceChildHeapLimitMb(opts.parentHeapLimitBytes?.()));
-    const argv = [...(opts.execArgv ?? process.execArgv), `--max-old-space-size=${heapLimitMb}`, opts.entry, flag, statePath, runId];
+    const cap = `--max-old-space-size=${heapLimitMb}`;
+    const args = [flag, statePath, runId];
+    const entryName = measurement ? "measurement-cadence-child" : "wipe-test-cadence-child";
+    const argv = opts.execArgv === undefined
+      ? [cap, ...childEntryArgv(CADENCE_HARNESS_ROOT, entryName,
+        resolve(opts.cwd ?? process.cwd(), opts.entry), args, undefined, { root: false }).argv]
+      : [...opts.execArgv, cap, opts.entry, ...args];
     if (input !== undefined) argv.push(JSON.stringify(input), String(attempt));
     const logPath = measurementCadenceChildLogPath(statePath);
     let stderrFd: number | undefined;
@@ -5204,6 +5248,14 @@ function cadenceChildSpawn<Input>(opts: CadenceChildSpawnOptions, flag: string):
     } finally {
       if (stderrFd !== undefined) closeSync(stderrFd);
     }
+    // W1-T20369: a child that could not start says so in an `error` event, after the throw below.
+    child.once?.("error", (error) => {
+      try {
+        appendFileSync(logPath, `\n[${label} child: ${error.message}]\n`);
+      } catch {
+        // Best-effort, like the log itself.
+      }
+    });
     if (child.pid === undefined) throw new Error(`${label} child did not start`);
     const pid = child.pid;
     child.once?.("exit", (code, signal) => {

@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { posix, relative, sep } from "node:path";
 import { maskLiterals, stripComments } from "./test-impact-map.js";
 import type { AcceptanceCriterion, MachineFilingAdmissionContext, Plan, Task, TaskStatus } from "./plan.js";
-import { PlanError, RETIREMENT_REASONS, machineFilingAdmissionViolations, mergePlanBlobs, unmetDependencies, withoutOneMovedFromLine } from "./plan.js";
+import { PlanError, RETIREMENT_REASONS, computedTestFolder, machineFilingAdmissionViolations, mergePlanBlobs, unmetDependencies, withoutOneMovedFromLine } from "./plan.js";
 import { isInPlanScope } from "./plan-architect.js";
 import {
   isDemonstrationProof,
@@ -13,6 +13,7 @@ import {
   grepProofCanOnlyCertifyComments,
   isDialectPrefixed,
   parseWhitelistedProof,
+  PROOF_DIALECT,
   registeredSuiteTarget,
   wrappedGrepPattern,
   type GrepProofTargetReader,
@@ -63,6 +64,7 @@ export type LintCheck =
   | "proof-engine-divergence"
   | "proof-scope"
   | "proof-self-path"
+  | "criterion-conflict"
   | "record-task"
   | "proof-name-resolution"
   | "proof-unit-test-unresolvable"
@@ -88,6 +90,7 @@ export type LintCheck =
   | "ruling-verify"
   | "rule15-filing"
   | "created-path-undeclared"
+  | "placement-divergence"
   | "duplicate-title"
   | "duplicate-surface"
   | "pinning-tests"
@@ -111,11 +114,13 @@ export type LintCheck =
   | "design-invariant-proof"
   | "invariant-unguarded"
   | "guards-only"
+  | "guard-review-rests-on-body"
   | "needs-input"
   | "after-check-missing"
   | "production-caller"
   | "operator-build"
-  | "verb-registry-files";
+  | "verb-registry-files"
+  | "task-title";
 export type LintSeverity = "block" | "warn";
 
 export interface LintViolation {
@@ -1032,6 +1037,56 @@ function proofGrepPatternAndPath(w: WhitelistedProof): { pattern: string; path: 
   return { pattern: w.args[2], path: w.args[3] };
 }
 
+const CRITERION_REMOVAL_PHRASE = /\b(?:removes|no\s+longer|replaces|instead\s+of|drops)\b/i;
+
+/** Find removal claims that name the text of a merged task's positive grep proof. */
+export function criterionConflict(task: Task, mergedTasks: readonly Task[]): {
+  mergedTask: Task;
+  criterion: number;
+  token: string;
+  path: string;
+}[] {
+  const files = new Set(task.files);
+  if (files.size === 0) return [];
+  const claims = (task.acceptance ?? []).flatMap(({ claim }, i) =>
+    CRITERION_REMOVAL_PHRASE.test(claim) ? [{ claim, criterion: i + 1 }] : []);
+  if (claims.length === 0) return [];
+
+  return mergedTasks.flatMap((mergedTask) => {
+    if (mergedTask.id === task.id || mergedTask.repo !== task.repo) return [];
+    return (mergedTask.acceptance ?? []).flatMap((pinned) => {
+      if (pinned.satisfied_by) return [];
+      const body = pinned.proof.trimStart().replace(/^`+\s*/, "");
+      if (!PROOF_DIALECT.grep.prefixRe.test(body)) return [];
+      const proof = parseWhitelistedProof(pinned.proof);
+      const target = proof && proofGrepPatternAndPath(proof);
+      if (!target || !files.has(target.path)) return [];
+      const { pattern: token, path } = target;
+      return claims.flatMap(({ claim, criterion }) =>
+        claim.includes(token) ? [{ mergedTask, criterion, token, path }] : []);
+    });
+  });
+}
+
+function criterionConflictViolations(task: Task, opts: LintOpts): LintViolation[] {
+  const admission = opts.machineFilingAdmission;
+  if (!admission || (!admission.dependencyEvidence && !opts.mergedTaskIds) ||
+      NON_OPEN_FILING_STATUSES.has(task.status) || opts.mergedTaskIds?.has(task.id)) return [];
+
+  // Changed-task lint carries the filing plan and its merge-evidence reader. Resolve credit only
+  // for text matches, since the offline reader loads durable credit lazily.
+  return criterionConflict(task, admission.plan.tasks).flatMap<LintViolation>(({ mergedTask, criterion, token, path }) => {
+    if (opts.mergedTaskIds?.has(mergedTask.id) !== true &&
+        admission.dependencyEvidence?.(mergedTask).state !== "merged") return [];
+    return [{
+      check: "criterion-conflict",
+      severity: "warn",
+      message: `task ${task.id} criterion ${criterion} may remove ${JSON.stringify(token)}, ` +
+        `which merged task ${mergedTask.id} still pins in ${path} with a grep proof. Reconcile the criteria before filing.`,
+    }];
+  });
+}
+
 /** The 0-based line of a case-only match, by literal search; undefined omits the quote. */
 function firstLineIndexCaseInsensitive(lines: readonly string[], pattern: string): number | undefined {
   const needle = pattern.toLowerCase();
@@ -1189,21 +1244,28 @@ export function proofGrepAlreadyTrueViolations(task: Task, opts: LintOpts = {}):
   current.forEach((c, i) => {
     if (!judged.has(c) || c.satisfied_by || (c as { kind?: unknown }).kind === "guard") return;
     const whitelisted = parseWhitelistedProof(c.proof ?? "");
-    const target = whitelisted && proofGrepPatternAndPath(whitelisted);
+    if (!whitelisted) return;
+    const target = proofGrepPatternAndPath(whitelisted);
     if (!target) return;
     const rawFileText = readGrepProofFile(target.path);
     if (rawFileText === undefined) return;
     const fileText = ownPlanRecordOutsideAcceptance(task.id, target.path, rawFileText) ?? rawFileText;
-    if (grepZeroHitIn(grepSlot(target.path, task.id, rawFileText, fileText), target.pattern, fileText) !== "matched") return;
+    const matched = grepZeroHitIn(grepSlot(target.path, task.id, rawFileText, fileText), target.pattern, fileText) === "matched";
+    const absenceProof = whitelisted.absent === true;
+    if (matched === absenceProof) return;
+    const criterion = `criterion ${i + 1} ("${(c.claim ?? "").slice(0, 60)}")`;
+    const pattern = target.pattern.slice(0, 70);
     violations.push({
       check: "proof-grep-already-true",
       severity: "warn",
-      message:
-        `criterion ${i + 1} ("${(c.claim ?? "").slice(0, 60)}") \`grep:\` pattern "${target.pattern.slice(0, 70)}" ` +
-        `ALREADY MATCHES in ${target.path} on this tree, so proof-discrimination (a proof must fail at ` +
-        "the merge base and pass at head) grades it executed_stale and the build can never go green. " +
-        "Re-anchor the pattern on text the build ADDS, or declare `kind: guard` on the criterion when " +
-        "preservation of existing text is the point.",
+      message: absenceProof
+        ? `${criterion} \`grep-absent:\` pattern "${pattern}": the text is already gone from ${target.path}, ` +
+          "so the proof passes before the build. Re-anchor the pattern on text the build removes."
+        : `${criterion} \`grep:\` pattern "${pattern}" ` +
+          `ALREADY MATCHES in ${target.path} on this tree, so proof-discrimination (a proof must fail at ` +
+          "the merge base and pass at head) grades it executed_stale and the build can never go green. " +
+          "Re-anchor the pattern on text the build ADDS, or declare `kind: guard` on the criterion when " +
+          "preservation of existing text is the point.",
     });
   });
   return violations;
@@ -1667,6 +1729,36 @@ function operatorBuildViolations(task: Task, opts: LintOpts): LintViolation[] {
     severity: "warn",
     message: `${paths.join(", ")} ${one ? "is a workflow file" : "are workflow files"}: the fleet cannot push ${one ? "it" : "them"} (W1-T5351), ` +
       "so this task waits for an operator build. Split the workflow edit into its own task, or declare `operator_build: true`.",
+  }];
+}
+
+// ── TASK-TITLE (W1-T12039: docs/plain-language.md, "Task title") ──
+
+const TITLE_MAX_WORDS = 15;
+
+/** Words of four or more letters in capitals. Inline code, a file name and a constant keep their exact form. */
+function titleCapitalWords(title: string): string[] {
+  return title.replace(/`[^`]*`/g, " ").split(/\s+/)
+    .filter((token) => !/_|\.\p{Ll}/u.test(token))
+    .flatMap((token) => token.match(/(?<![\p{L}\p{N}])\p{Lu}(?:['’]?\p{Lu}){3,}(?![\p{L}\p{N}])/gu) ?? []);
+}
+
+/** WARN only, on added or changed records (`blockedDisposition` set), so no existing title is reported. */
+function taskTitleViolations(task: Task, opts: LintOpts): LintViolation[] {
+  if (opts.blockedDisposition === undefined) return [];
+  const title = task.title ?? "";
+  const words = title.split(/\s+/).filter((token) => /[\p{L}\p{N}]/u.test(token)).length;
+  const capitals = titleCapitalWords(title);
+  const defects = [
+    ...(words > TITLE_MAX_WORDS ? [`has ${words} words, more than ${TITLE_MAX_WORDS}`] : []),
+    ...(capitals.length > 0 ? [`has words in capitals (${capitals.join(", ")})`] : []),
+  ];
+  if (defects.length === 0) return [];
+  return [{
+    check: "task-title",
+    severity: "warn",
+    message: `task ${task.id}: the title ${defects.join(" and ")}. Write one sentence of ${TITLE_MAX_WORDS} words or fewer that states ` +
+      "what will be true when the task is done, and put the evidence in rationale (docs/plain-language.md)",
   }];
 }
 
@@ -2683,7 +2775,11 @@ export function machineAuthorVerifyViolation(task: Task): LintViolation | undefi
       message:
         `task ${task.id} carries a risk ruling that does NOT match the record it rides on — ` +
         "the pin is stale, so this shard was edited after it was judged. A ruling clears the " +
-        "record it judged and no other; re-judge the record as it now stands (Law 5, W1-T2977).",
+        "record it judged and no other. To repark it, in the same change set set verify: human " +
+        "and delete the risk_ruling block; the machine-filing judge rules again after merge. " +
+        "Never recompute the pin. machine-filing-admission can still refuse the repark: it lands " +
+        "only where that check admits a parked record. If isParkedMachineProposal does not " +
+        "recognise its origin, take it to the operator (Law 5, W1-T2977).",
     };
   }
 
@@ -3619,7 +3715,8 @@ export interface LintOpts {
   planOnlyFiling?: boolean;
   creditedBuild?: boolean;
   /** W1-T2835 — did the path exist at base? Absent silences
-   *  {@link proofBaseDiscriminationViolations} and {@link proofUnitTestBaseWrapperViolations}. */
+   *  {@link proofBaseDiscriminationViolations}, {@link proofUnitTestBaseWrapperViolations}
+   *  and {@link testPlacementViolations}. */
   pathExistsAtBase?: (repoRelPath: string) => boolean;
   /** W1-T3748 — changed files for {@link creditedFileCoverageViolations}; absent is silent. */
   creditedDiffFiles?: readonly string[];
@@ -3832,9 +3929,10 @@ function unguardedInvariantViolations(task: Task, opts: LintOpts = {}): LintViol
 }
 
 /** W1-T14817 — guards skip head-vs-base, so a source change judged only by guards could merge with
- *  nothing failing on main; test-only tasks are exempt (#13796). WARN, promoted as above. */
+ *  nothing failing on main; test-only tasks are exempt (#13796). WARN, promoted as above. W1-T19879: a diagnose
+ *  record's `files:` name the source it reads, and the review holds its pass the same way (#25343). */
 function guardsOnlyViolations(task: Task): LintViolation[] {
-  if (task.type !== "implement") return [];
+  if (task.type !== "implement" && task.type !== "diagnose") return [];
   if (!(task.files ?? []).some((f) => !f.startsWith("plan/") && !isTestPath(f))) return [];
   const judged = (task.acceptance ?? []).filter((c) => !c.satisfied_by);
   if (judged.length === 0 || judged.some((c) => (c as { kind?: unknown }).kind !== "guard")) return [];
@@ -3877,6 +3975,44 @@ function statusDoneWithoutRetirementViolations(task: Task, opts: LintOpts): Lint
   }];
 }
 
+/** The folder map a computed placement comes from. A tree without it (another repo, a fixture) has no folders to judge. */
+const TEST_PLACEMENT_MAP = "scripts/test-placement/subsystem-map.json";
+
+/** W1-T20222: judged at filing only. A task the diff adds, unlanded, with a test known to be new; an edit to a record
+ *  that already waits is never refused for a folder it chose earlier. */
+function testPlacementViolations(task: Task, opts: LintOpts): LintViolation[] {
+  if (!opts.pathExistsAtBase || (task.status !== "queued" && task.status !== "blocked")) return [];
+  if (opts.addedTaskIds?.has(task.id) !== true || !opts.pathExistsAtBase(TEST_PLACEMENT_MAP)) return [];
+  if (opts.mergedTaskIds?.has(task.id) === true) return [];
+  if (opts.postMergeAmendment?.statusResolvable === true && opts.postMergeAmendment.merged) return [];
+  const files = task.files ?? [];
+  const out: LintViolation[] = [];
+  for (const path of files) {
+    if (!/^test\/[\w./-]+\.test\.ts$/.test(path) || opts.pathExistsAtBase(path)) continue;
+    const slug = posix.basename(path, ".test.ts");
+    const folder = computedTestFolder(slug, files, slug);
+    if (posix.dirname(path) === `test/${folder}`) continue;
+    out.push({
+      check: "placement-divergence",
+      severity: "block",
+      message: `task ${task.id}: new test ${JSON.stringify(path)} is outside its computed folder; ` +
+        `use ${JSON.stringify(`test/${folder}/${slug}.test.ts`)} (\`rmd test-place\` prints placement for an existing test)`,
+    });
+  }
+  return out;
+}
+
+function guardReviewRestsOnBodyWarnings(task: Task): LintViolation[] {
+  return (task.acceptance ?? []).flatMap((c, i) =>
+    (c as { kind?: unknown }).kind === "guard" ? [{
+      check: "guard-review-rests-on-body" as const,
+      severity: "warn" as const,
+      message: `criterion ${i + 1} ("${c.claim}") is a guard: the reviewer re-runs its proof at the merge base, ` +
+        "where it passes by design, so the criterion is judged on the PR body's keyword floor; " +
+        `state the claim and name its proof (${c.proof ?? "no proof supplied"}) in the PR body before the first review.`,
+    }] : []);
+}
+
 export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   const violations: LintViolation[] = [];
   const sizing = sizingViolation(task, opts);
@@ -3888,6 +4024,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...proofGrepSafetyViolations(task, opts));
   violations.push(...proofScopeViolations(task, opts));
   violations.push(...proofSelfPathViolations(task, opts));
+  violations.push(...criterionConflictViolations(task, opts));
   violations.push(...recordTaskViolations(task));
   violations.push(...proofNameResolutionViolations(task, opts));
   violations.push(...proofUnitTestUnresolvableViolations(task, opts));
@@ -3895,6 +4032,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...creditedFileCoverageViolations(task, opts));
   violations.push(...verbRegistryFilesViolations(task));
   violations.push(...operatorBuildViolations(task, opts));
+  violations.push(...taskTitleViolations(task, opts));
   violations.push(...sharedProofViolations(task));
   violations.push(...unboundCriterionViolations(task, opts));
   violations.push(...proofBaseDiscriminationViolations(task, opts));
@@ -3915,6 +4053,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...invariantSlugViolations(task, opts));
   violations.push(...unguardedInvariantViolations(task, opts));
   violations.push(...guardsOnlyViolations(task));
+  violations.push(...guardReviewRestsOnBodyWarnings(task));
   violations.push(...blockedRecordUnruledViolations(task));
   violations.push(...callSiteViolations(task, opts));
   violations.push(...monolithFilingViolations(task, opts));
@@ -3943,6 +4082,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   const rule15 = rule15FilingViolation(task);
   if (rule15) violations.push(rule15);
   violations.push(...createdPathUndeclaredViolations(task, opts));
+  violations.push(...testPlacementViolations(task, opts));
   const declaredScope = declaredScopeViolation(task);
   if (declaredScope) violations.push(declaredScope);
   violations.push(...dispatchPriorityViolations(task));

@@ -267,12 +267,12 @@ test("W1-T16873 criterion 3: invariant rewrite-semantics-unchanged, outputs are 
   assert.equal(body(dir, expected.name), expected.body, "rows and their order are exactly compactRotations' output");
   assert.equal(report.digestHolders, 1);
 
-  // A legacy merged archive over the ceiling, digested by every holder, is taken alone for repair and declined as
-  // no-reduction exactly as a corpus with no digests declines it; this pricing never decides it.
+  // A legacy merged archive over the ceiling, digested by every holder, is deferred (W1-T13385). With one small archive
+  // beside it nothing pairs, so the pass is declined as no-reduction, as with no digests; this pricing never decides it.
   const repairCase = (target: string) => {
     const legacy = Array.from({ length: 3 }, (_, i) =>
       ({ ts: `2026-11-30T0${i}:00:00.000Z`, step: "run.start", run_id: `legacy-${i}`, pad: randomBytes(800).toString("hex") }));
-    const small = ["01", "02", "03", "04", "05"].map((hour) =>
+    const small = ["01"].map((hour) =>
       ({ at: `2026-12-09T${hour}:00:00.000Z`, rows: rowsFrom(`2026-12-09T${hour}:00:00.000Z`, 1, Number(hour)), gz: true }));
     return seed(target, [{ at: "2026-11-30T23:59:59.000Z", rows: legacy, gz: true }, ...small])[0]!;
   };

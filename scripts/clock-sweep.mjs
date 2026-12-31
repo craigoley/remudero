@@ -118,12 +118,13 @@ export function isExcluded(exclusions, suite) {
 }
 
 /** Every `*.test.ts` under `testDir` as a suite id (path under testDir, no suffix), skipping fixtures. */
-export function listSuites(testDir = TEST_DIR) {
+export function listSuites(testDir = TEST_DIR, readDirectory = readdirSync) {
   const out = [];
   const walk = (dir) => {
-    for (const e of readdirSync(dir, { withFileTypes: true })) {
+    for (const e of readDirectory(dir, { withFileTypes: true })) {
       if (e.isDirectory()) {
-        if (e.name !== "fixtures" && e.name !== "node_modules") walk(join(dir, e.name));
+        if (e.name !== "fixtures" && e.name !== "node_modules"
+          && !e.name.startsWith(".tmp-") && !e.name.startsWith("mutants-")) walk(join(dir, e.name));
       } else if (e.isFile() && e.name.endsWith(".test.ts")) {
         out.push(suiteName(relative(testDir, join(dir, e.name)).split(sep).join("/")));
       }

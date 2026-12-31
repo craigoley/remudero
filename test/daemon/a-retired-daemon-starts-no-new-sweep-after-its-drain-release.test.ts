@@ -25,7 +25,7 @@ import { readLedgerLines } from "#src/lib/status.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { answerThread, realThreadDecider, type InboxThreadItem } from "#src/lib/inbox-responder.js";
 import { appendThreadMessage, inboxThreadId, inboxThreadIdentity, readAllThreads } from "#src/lib/inbox-thread.js";
-import { runAlertLane, type AlertLaneAlert, type AlertPolicy } from "#src/lib/alert-lane.js";
+import { runAlertLane as runRepoAlertLane, type AlertLaneAlert, type AlertLaneDeps, type AlertPolicy } from "#src/lib/alert-lane.js";
 import { productionFixProgressJudge, trackRepairLadder } from "#src/lib/sweep.js";
 import { buildFixProgressInput, judgeFixProgress } from "#src/lib/fix-progress-judge.js";
 import { claudeCapacityFromUsage, ProviderCapacityBlockedError, readRepairLadderState } from "#src/lib/worker-provider.js";
@@ -688,6 +688,10 @@ function notStartedResult(): WorkerResult {
     effort: "medium", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 }, modelUsage: {}, compactionEvents: [],
     qualitySuspect: false } as unknown as WorkerResult;
 }
+
+/** W1-T16434: the lane now requires its repository; every call here runs in the fixture's own acme/fixture-repo. */
+const runAlertLane = (alerts: AlertLaneAlert[], policy: AlertPolicy, deps: Omit<AlertLaneDeps, "repository">) =>
+  runRepoAlertLane(alerts, policy, { repository: { owner: "acme", repo: "fixture-repo" }, ...deps });
 
 const isNotStarted = (error: unknown) => error instanceof WorkerNotStartedError && error.notStarted === "admission-abandoned";
 

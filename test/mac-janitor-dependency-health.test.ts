@@ -6,6 +6,8 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { age } from "#test/helpers/host-cleanup-fixture.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const repository = dirname(dirname(fileURLToPath(import.meta.url)));
 const source = join(repository, "deploy/mac/remudero-janitor.sh");
@@ -409,5 +411,107 @@ test("Janitor cache scope: delegation preserves helper refusals, original receip
     if (options.reporterStatus) assert.equal(result.decisions, "info\tcache_report_unknown\n");
     else assert.equal(result.decisions, undefined);
     if (options.pythonStatus) assert.match(result.stdout, /WARN generated-cache helper refused/);
+  }
+});
+
+/** An applied pass over one idle and one fresh account cache, whose journal can break mid-pass. */
+function journalFixture(t: TestContext) {
+  const root = realpathSync(mkdtempSync(join(tmpdir(), "rmd-janitor-journal-")));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const home = join(root, "home"), bin = join(root, "bin"), scratch = join(root, "scratch");
+  const journal = join(root, "decisions.tsv"), log = join(root, "janitor.log");
+  for (const directory of [bin, scratch, join(home, ".cache")]) mkdirSync(directory, { recursive: true });
+  const native = (name: string) => spawnSync("/bin/bash", ["-c", `command -v ${name}`], { encoding: "utf8" }).stdout.trim();
+  const command = (name: string, text: string) => writeFileSync(join(bin, name), `#!/bin/bash\n${text}\n`, { mode: 0o755 });
+  // Fixtures cannot backdate ctime; report the aged mtime in its place.
+  command("stat", `case "$2" in '%m %c') shift 2; exec '${native("stat")}' -f '%m %m' "$@" ;; '%Y %Z') shift 2; exec '${native("stat")}' -c '%Y %Y' "$@" ;; esac\nexec '${native("stat")}' "$@"`);
+  command("ps", 'printf "1 /bin/sh\\n"');
+  command("lsof", 'case " $* " in *" -d cwd "*) exit 0 ;; esac\nexit 1');
+  command("npm", "exit 0");
+  // The janitor sizes a cache after its last eligibility check but before its decision: break the journal there.
+  command("du", `[ ! -e '${root}/break' ] || { mv '${root}/break' '${root}/broken'; bash '${root}/broken'; }\nexec '${native("du")}' "$@"`);
+  // Only the journal writer is touched: a real file-size limit tears its write, or its fsync fails.
+  command("python3", `if [ "\${3:-}" = '${journal}' ]; then
+  [ ! -e '${root}/short' ] || ulimit -f 8
+  if [ -e '${root}/no-flush' ]; then
+    { printf 'import os\\ndef refuse(fd): raise OSError(5, "fixture flush refused")\\nos.fsync = refuse\\n'; cat; } | '${native("python3")}' "$@"
+    exit
+  fi
+fi
+exec '${native("python3")}' "$@"`);
+  const cache = (name: string, hours: number) => {
+    const path = join(home, ".cache", name);
+    mkdirSync(path); writeFileSync(join(path, "payload"), "regenerable\n"); age(path, hours);
+    return path;
+  };
+  const run = (extra: Record<string, string> = {}) => spawnSync("/bin/bash", [join(REPO_ROOT, "deploy/mac/remudero-janitor.sh"), "--apply"], { encoding: "utf8", timeout: 120_000, env: {
+    ...process.env, HOME: home, TMPDIR: scratch, PATH: `${bin}:${process.env.PATH}`,
+    REMUDERO_JANITOR_ACCOUNT_HOME: home, REMUDERO_JANITOR_SCAN_ROOTS: scratch, REMUDERO_JANITOR_DIRECTORY_ROOTS: scratch,
+    REMUDERO_JANITOR_LOG: log, REMUDERO_JANITOR_DECISION_LOG: journal, REMUDERO_JANITOR_LOCK_DIR: join(root, "janitor.lock"), ...extra,
+  } });
+  const rows = (path: string) => readFileSync(journal, "utf8").split("\n").map(line => line.split("\t")).filter(row => row[4]?.endsWith(path));
+  return { root, home, journal, log, idle: cache("remudero-idle", 7), fresh: cache("remudero-fresh", 5), run, rows };
+}
+
+test("W1-T10958: a real journal write or flush failure prevents the matching destructive phase and remains visible as failure", t => {
+  // Root ignores permission bits, so an unwritable file cannot be produced there; every other mode still runs.
+  const unwritable = process.getuid?.() === 0 ? [] : [{ name: "unwritable", breaks: 'chmod 400 "$J"', repairs: 'chmod 600 "$J"', reason: /Permission denied/ }];
+  for (const mode of [
+    ...unwritable,
+    { name: "not a file", breaks: 'rm "$J"; mkdir "$J"', repairs: 'rmdir "$J"', reason: /Is a directory/ },
+    { name: "a symlink", breaks: 'mv "$J" "$J.moved"; ln -s "$J.moved" "$J"', repairs: 'rm "$J"', reason: /symbolic link/ },
+    { name: "replaced mid-pass", breaks: 'mv "$J" "$J.moved"; : > "$J"', repairs: ":", reason: /replaced during the pass/ },
+    // 40 bytes below the writer's 8 KiB file-size limit, so the kernel accepts only part of the row.
+    { name: "torn write", breaks: 'printf "%*s\\n" $((8192 - 41 - $(wc -c < "$J"))) x >> "$J"; touch "$R/short"', repairs: 'rm "$R/short"', reason: /partial write/ },
+    { name: "failed flush", breaks: 'touch "$R/no-flush"', repairs: 'rm "$R/no-flush"', reason: /fixture flush refused/ },
+  ]) {
+    const fx = journalFixture(t);
+    const script = (text: string) => `J='${fx.journal}'; R='${fx.root}'\n${text}\n`;
+    writeFileSync(join(fx.root, "break"), script(mode.breaks));
+    const failed = fx.run();
+    assert.ok(existsSync(join(fx.root, "broken")), `${mode.name}: the journal must break after the pass started\n${failed.stderr}${failed.stdout}`);
+    assert.equal(existsSync(join(fx.idle, "payload")), true, `${mode.name}: removed without a durable decision\n${failed.stdout}`);
+    assert.equal(failed.status, 2, `${mode.name}: ${failed.stderr}${failed.stdout}`);
+    assert.match(failed.stderr, mode.reason, mode.name);
+    assert.match(failed.stderr, /REFUSE: decision log unwritable/, mode.name);
+    assert.match(readFileSync(fx.log, "utf8"), /REFUSE: decision log unwritable/, `${mode.name}: the human log keeps the reason`);
+    assert.doesNotMatch(failed.stdout, /=== done:|REMOVED/, `${mode.name}: no success-shaped result`);
+
+    // Restored, the same cache goes, and its complete decision row precedes the outcome row.
+    assert.equal(spawnSync("/bin/bash", ["-c", script(mode.repairs)]).status, 0, mode.name);
+    const repaired = fx.run();
+    assert.equal(repaired.status, 0, `${mode.name}: ${repaired.stderr}${repaired.stdout}`);
+    assert.equal(existsSync(fx.idle), false, `${mode.name}: ${repaired.stdout}`);
+    assert.equal(existsSync(join(fx.fresh, "payload")), true, `${mode.name}: a journaled pass still keeps a cache used 5 h ago`);
+    const pass = fx.rows(fx.idle).at(-1)![0];
+    assert.deepEqual(fx.rows(fx.idle).filter(row => row[0] === pass).map(row => row[2]), ["decided", "remove", "removed"], mode.name);
+    assert.equal(fx.rows(fx.fresh).some(row => row[2] === "decided"), false, `${mode.name}: a kept cache has no removal decision`);
+  }
+});
+
+test("W1-T10958: npm content, loose scratch folders and loose scratch files stay when their decision is not durable", t => {
+  for (const kind of ["npm", "scratch folder", "scratch file"]) {
+    const fx = journalFixture(t);
+    // The janitor holds loose scratch inside any repository, so a host whose temp folder has a .git keeps both kinds.
+    let above = dirname(fx.root);
+    while (above !== "/" && !existsSync(join(above, ".git"))) above = dirname(above);
+    if (kind !== "npm" && existsSync(join(above, ".git"))) { t.diagnostic(`${kind}: not exercised, ${above} has a .git`); continue; }
+    rmSync(fx.idle, { recursive: true });
+    const target = { npm: join(fx.home, ".npm/_cacache/content-v2/old"), "scratch folder": join(fx.home, "rmd-work/idle-data"),
+      "scratch file": join(fx.home, "rmd-work/idle.bin") }[kind]!;
+    mkdirSync(kind === "scratch folder" ? target : dirname(target), { recursive: true });
+    writeFileSync(kind === "scratch folder" ? join(target, "payload.bin") : target, "disposable\n");
+    age(kind === "npm" ? join(fx.home, ".npm") : join(fx.home, "rmd-work"), 7);
+    const roots = { REMUDERO_JANITOR_DIRECTORY_ROOTS: join(fx.home, "rmd-work") };
+    writeFileSync(join(fx.root, "break"), `rm '${fx.journal}'; mkdir '${fx.journal}'\n`);
+    const failed = fx.run(roots);
+    assert.ok(existsSync(join(fx.root, "broken")), `${kind}: ${failed.stderr}${failed.stdout}`);
+    assert.equal(failed.status, 2, `${kind}: ${failed.stderr}${failed.stdout}`);
+    assert.equal(existsSync(target), true, `${kind}: ${failed.stdout}`);
+    rmSync(fx.journal, { recursive: true });
+    const repaired = fx.run(roots);
+    assert.equal(repaired.status, 0, `${kind}: ${repaired.stderr}${repaired.stdout}`);
+    assert.equal(existsSync(target), false, `${kind}: ${repaired.stdout}`);
+    assert.equal(fx.rows(target)[0]![2], "decided", kind);
   }
 });

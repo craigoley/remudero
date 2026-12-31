@@ -47,7 +47,9 @@ process.stdout.write(r.stdout || ''); process.stderr.write(r.stderr || ''); proc
   put(join(harness, "src/lib/git-push.ts"), `import * as p from ${url("src/lib/git-push.ts")};
 export const createPrePushSandboxRunner = (cwd) => p.createPrePushSandboxRunner(cwd, {
   probe: () => (${mode === "unavailable" ? "{ mode: 'unsandboxed', reason: 'fixture: user namespaces unavailable' }" : `{ mode: 'bwrap', binary: ${JSON.stringify(runner)} }`})
-});\n`);
+});
+// W1-T11763: a gate root without this lint holds a plan change, and these commits change plan/. Its own suite tests it.
+export const prePushPlanLint = async () => 0;\n`);
   // W1-T12510: the hook runs no census precheck or plan lint; the control-plane check is the one branch check left.
   put(join(harness, "scripts/ci-control-plane-precheck.mjs"), `export * from ${url("scripts/ci-control-plane-precheck.mjs")};\n`);
   put(join(harness, "scripts/lib/git.mjs"), `export * from ${url("scripts/lib/git.mjs")};\n`);

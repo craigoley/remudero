@@ -201,6 +201,34 @@ test("W1-T15284: full test-tree population matches the comment-aware baseline", 
 });
 
 
+test("W1-T19164 criterion 1: the real test tree's measured fixture population clears the recorded census ledger", () => {
+  const measured = censusExpiringFixtures({
+    files: [...realTestFiles(), ...listJsonFixtureFiles()],
+    readFile: (file: string) => readFileSync(joinPath(PROJECT_ROOT, file), "utf8"),
+    now: Date.now(),
+    thresholdDays: THRESHOLD,
+  });
+  assert.ok(measured.population > 50, "positive control: the census sees the real test tree");
+  assert.ok(Object.keys(RECORDED_POPULATION_BY_FILE).length > 300, "the recorded ledger covers the corpus");
+  assert.deepEqual(refusePopulationDrop(measured.populationByFile), [], "every recorded file retains its fixture population");
+});
+
+test("W1-T19164 criterion 2: a dropped recorded fixture file is still refused by the population ratchet", () => {
+  const measured = censusExpiringFixtures(tree({}));
+  assert.deepEqual(refusePopulationDrop(measured.populationByFile, { "test/deleted.test.ts": 1 }), [
+    { file: "test/deleted.test.ts", current: 0, recorded: 1, missing: 1 },
+  ]);
+  const recordedEntry = Object.entries(RECORDED_POPULATION_BY_FILE).find(([, count]) => count > 0);
+  assert.ok(recordedEntry, "positive control: the real ledger records a nonempty fixture file");
+  const [file, recorded] = recordedEntry;
+  const current = { ...RECORDED_POPULATION_BY_FILE };
+  assert.deepEqual(refusePopulationDrop(current), [], "the recorded population clears its own ratchet");
+  delete current[file];
+  assert.deepEqual(refusePopulationDrop(current), [
+    { file, current: 0, recorded, missing: recorded },
+  ], "dropping a real recorded file is refused by the default ledger");
+});
+
 test("Code health scope clocks are registered without weakening the fixture census", () => {
   const row = AGED_FIELDS.find(value => value.field === "asOf" && value.source === "src/lib/code-health-view.ts");
   assert.ok(row, "the existing scope clock must have its own source-pinned registration");
@@ -597,7 +625,7 @@ test("W1-T3272: main returns a blocking exit code when its census reports an exp
 
 /** The real test corpus, read the way the CLI reads it. */
 function realTestFiles(): string[] {
-  return execFileSync("git", ["ls-files", "test/*.test.ts"], { encoding: "utf8" }).split("\n").filter(Boolean);
+  return execFileSync("git", ["ls-files", "test/*.test.ts"], { encoding: "utf8", maxBuffer: 1 << 28 }).split("\n").filter(Boolean);
 }
 
 test("W1-T3272: a report NAMES the already-expired population, which is state rather than a transition", () => {

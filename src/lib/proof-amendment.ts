@@ -43,7 +43,7 @@ import { maskLiterals, stripComments } from "./test-impact-map.js";
 import { taskIdFromRunBranch } from "./status.js";
 import { isTaskShardName } from "./task-shard-name.js";
 import { mergeTargetFromPrUrl } from "./arm-auto-merge.js";
-import type { TaskFilesLandingResult, TaskFileInput } from "./feedback-landing.js";
+import { causeChain, type TaskFilesLandingResult, type TaskFileInput } from "./feedback-landing.js";
 import type { PlanDestinationRepository, PlanDestinationRepositoryRead } from "./plan-destination.js";
 import { judgeStaleWriteOnlyRemoval, type InstrumentRound } from "./instrument-grant.js";
 import { WRITE_ONLY_LEDGER_BASELINE } from "./baseline-self-serve.js";
@@ -596,10 +596,10 @@ export function newAmendedBlockers(baseText: string, amendedText: string, label:
 }
 
 /** Rule 19's own remedy for a sizing block, applied as a line edit: `risk:` becomes `high` (its
- *  trailing comment replaced to name the subsystems and the amendment PR), and `band_meaning: span`
+ *  trailing comment replaced to name the subsystems and `by`, the edit that widened them), and `band_meaning: span`
  *  is added only when the task declares none. Returns `undefined` when the task's mapping is not in
  *  an editable block shape. */
-function raiseRiskToHigh(source: string, taskId: string, subsystems: string, prNumber: number, build = false): string | undefined {
+export function raiseRiskToHigh(source: string, taskId: string, subsystems: string, by: string): string | undefined {
   let text = source;
   const find = () => {
     const doc = parseDocument(text);
@@ -609,7 +609,7 @@ function raiseRiskToHigh(source: string, taskId: string, subsystems: string, prN
   };
   const lineEnd = (at: number) => { const i = text.indexOf("\n", at); return i < 0 ? text.length : i; };
   const lineStart = (at: number) => text.lastIndexOf("\n", at - 1) + 1;
-  const comment = `# Rule 19 span: widened to ${subsystems} by a scope amendment for ${build ? "its build" : `#${prNumber}`}`;
+  const comment = `# Rule 19 span: widened to ${subsystems} by ${by}`;
   let task = find();
   if (!task) return undefined;
   const risk = task.get("risk", true);
@@ -657,6 +657,7 @@ export interface ScopeAmendmentRequest {
   readonly refusedTests?: readonly string[];
   /** The older assertions the filing judge let a repair replace (fix-pin-request.ts); the amendment adds them to `replaces_pinned`. */
   readonly replacesPinned?: readonly ReplacedPin[];
+  readonly lostAmendmentNumber?: number;
   /** W1-T18795: a build has no pull request to read, so it names its own work: the repository, a checkout of it, and a
    *  commit that holds the requested files too ({@link buildScopeSourceCommit}). */
   readonly buildSource?: { readonly repo: string; readonly dir: string; readonly sha: string };
@@ -839,7 +840,8 @@ function prepareScopeRequest(request: ScopeAmendmentRequest, deps: Pick<ProofAme
   const pins = request.replacesPinned ?? [];
   const digest = createHash("sha256").update([...paths, ...(pins.length > 0 ? ["", JSON.stringify(pins)] : [])].join("\0")).digest("hex").slice(0, 20);
   const key = build ? `scope:${request.taskId}:build:${request.headRef}:${digest}` : `scope:${request.taskId}:${request.prNumber}:${digest}`;
-  const existing = deps.lookupIdentity(key);
+  const recorded = deps.lookupIdentity(key);
+  const existing = recorded?.amendmentNumber === request.lostAmendmentNumber ? undefined : recorded;
   if (existing?.merged && !build) {
     return { kind: "amendment_merged", amendmentNumber: existing.amendmentNumber };
   }
@@ -982,7 +984,8 @@ function amendScopeShard(shard: ScopeShard, request: ScopeAmendmentRequest, path
     const sizing = verdict.blockers.filter((v) => v.check === "sizing" && verdict!.task !== undefined && verdict!.task.risk !== "high");
     if (sizing.length === verdict.blockers.length) {
       const subsystems = /\((.*?)\) at risk:/.exec(sizing[0]!.message)?.[1] ?? "more than one subsystem";
-      const raised = raiseRiskToHigh(text, request.taskId, subsystems, request.prNumber, request.kind === "build");
+      const raised = raiseRiskToHigh(text, request.taskId, subsystems,
+        `a scope amendment for ${request.kind === "build" ? "its build" : `#${request.prNumber}`}`);
       if (raised !== undefined && parseDocument(raised).errors.length === 0) {
         text = raised;
         riskRaise = { subsystems };
@@ -1216,6 +1219,25 @@ export interface OpsScopeAmendmentIo {
   amended?: (before: Task, after: Task, amendmentUrl: string) => void;
 }
 
+export async function opsScopeRequestMissing(taskId: string, paths: readonly string[], pins: readonly ReplacedPin[],
+  sourcePath: string | undefined, ports: OpsScopeAmendmentIo,
+): Promise<{ missing: boolean; reason?: string }> {
+  try {
+    const at = ports.destination();
+    if (at.outcome !== "named") return { missing: false, reason: "reason" in at ? at.reason : "no plan destination" };
+    const shard = await ports.readRecord(at, sourcePath);
+    const task = shard && parseTasksFromYaml(shard.text, shard.path).find(task => task.id === taskId);
+    if (!task) return { missing: false, reason: "record absent at ops main" };
+    const files = task.files;
+    if (!Array.isArray(files)) return { missing: false, reason: "files unreadable at ops main" };
+    const heldPins = task.replaces_pinned ?? [];
+    return { missing: !paths.every(path => files.includes(path)) ||
+      !pins.every(pin => heldPins.some(held => held.path === pin.path && held.value === pin.value)) };
+  } catch (error) {
+    return { missing: false, reason: String(error) };
+  }
+}
+
 export async function requestOpsScopeAmendment(request: ScopeAmendmentRequest, sourcePath: string | undefined,
   ports: ScopeIdentityPorts & OpsScopeAmendmentIo,
 ): Promise<ScopeAmendmentOutcome> {
@@ -1255,7 +1277,7 @@ export async function requestOpsScopeAmendment(request: ScopeAmendmentRequest, s
   try {
     result = await ports.land(at, { relPath: shard.path, content: amended.text, claim: first!.claim, proof }, shard.pin);
   } catch (error) {
-    return { kind: "refused", reason: "ops-landing-failed", detail: String(error) };
+    return { kind: "refused", reason: "ops-landing-failed", detail: error == null ? String(error) : causeChain(error) };
   }
   const refusal = [...result.refused, ...result.setAside].find((entry) => entry.path === shard.path);
   if (refusal) {

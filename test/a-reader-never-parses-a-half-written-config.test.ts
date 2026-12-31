@@ -12,9 +12,9 @@ import { chmodSync, closeSync, mkdirSync, mkdtempSync, readdirSync, readFileSync
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test } from "node:test";
-import { configPath, loadConfig } from "../src/lib/config.js";
-import { createOrReadPublished, StillBeingWrittenError, writeAtomic } from "../src/lib/fs-race-safe.js";
-import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
+import { configPath, loadConfig } from "#src/lib/config.js";
+import { createOrReadPublished, StillBeingWrittenError, writeAtomic } from "#src/lib/fs-race-safe.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const FULL = JSON.stringify({ claudeBin: "/opt/claude", root: "/SENTINEL/root" }, null, 2) + "\n";
 

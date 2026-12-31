@@ -34,7 +34,7 @@
 
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, realpathSync, statSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, relative, resolve, isAbsolute } from "node:path";
 import { parseArgs } from "node:util";
 import { parse as parseYaml } from "yaml";
@@ -406,9 +406,13 @@ function interpretResponse(status, raw, shape) {
 }
 
 /** Evidence goes to disk only through here: redacted, exclusive-create, owner-only. */
-function writeEvidence(path, value, secrets) {
+function writeEvidence(session, name, value, secrets) {
+  const current = lstatSync(session.dir);
+  if (!current.isDirectory() || current.dev !== session.dev || current.ino !== session.ino || realpathSync(session.dir) !== session.real) {
+    throw new Error("openweight-probe: evidence session directory changed");
+  }
   const text = typeof value === "string" ? value : `${JSON.stringify(value, null, 2)}\n`;
-  writeFileSync(path, redactSecrets(text, secrets), { flag: "wx", mode: 0o600 });
+  writeFileSync(join(session.dir, name), redactSecrets(text, secrets), { flag: "wx", mode: 0o600 });
 }
 
 function compactStamp(date) {
@@ -470,22 +474,24 @@ export async function runProbe(argv, overrides = {}) {
       const reason = "session-exists";
       throw new ProbeRefusal(reason, `session ${sessionName} already exists under --out-dir; evidence is never overwritten`);
     }
-    return await runSession({ shape, prompt, sessionDir, sessionName, source, createdAt, apiKey, deps });
+    const { dev, ino } = lstatSync(sessionDir);
+    const session = { dir: sessionDir, real: realpathSync(sessionDir), dev, ino };
+    return await runSession({ shape, prompt, session, sessionDir, sessionName, source, createdAt, apiKey, deps });
   } catch (error) {
     if (!(error instanceof ProbeRefusal)) throw new Error(redactSecrets(error?.message ?? String(error), secrets));
     return { exitCode: 2, refusal: { code: error.code, message: error.message } };
   }
 }
 
-async function runSession({ shape, prompt, sessionDir, sessionName, source, createdAt, apiKey, deps }) {
+async function runSession({ shape, prompt, session, sessionDir, sessionName, source, createdAt, apiKey, deps }) {
   const secrets = [apiKey];
   const url = new URL(`openai/deployments/${encodeURIComponent(shape.model)}/chat/completions?api-version=${PROBE_API_VERSION}`, shape.endpoint).toString();
   const endpoint = { host: shape.endpoint.host, url, deployment: shape.model, apiVersion: PROBE_API_VERSION };
   const messages = [{ role: "system", content: OPENWEIGHT_OUTPUT_CONTRACT }, { role: "user", content: prompt }];
   const body = { model: shape.model, messages, temperature: PROBE_TEMPERATURE, max_completion_tokens: probeCompletionTokens() };
   const promptRecord = { system: OPENWEIGHT_OUTPUT_CONTRACT, user: prompt, sha256: sha256(prompt) };
-  writeEvidence(join(sessionDir, ".gitignore"), "*\n", secrets);
-  writeEvidence(join(sessionDir, "session.json"), {
+  writeEvidence(session, ".gitignore", "*\n", secrets);
+  writeEvidence(session, "session.json", {
     schema: SESSION_SCHEMA, session: sessionName, mode: shape.mode, model: shape.model, endpoint, runs: shape.runs,
     labels: shape.labels, keySource: source, prompt: promptRecord, createdAt: createdAt.toISOString(),
   }, secrets);
@@ -513,8 +519,9 @@ async function runSession({ shape, prompt, sessionDir, sessionName, source, crea
     };
     const problems = validateRunRecord(record);
     if (problems.length > 0) throw new Error(`openweight-probe: run record failed its own schema: ${problems.join(", ")}`);
-    const recordPath = join(sessionDir, `run-${String(index).padStart(3, "0")}.json`);
-    writeEvidence(recordPath, record, secrets);
+    const recordName = `run-${String(index).padStart(3, "0")}.json`;
+    writeEvidence(session, recordName, record, secrets);
+    const recordPath = join(sessionDir, recordName);
     counts[judged.verdict] += 1;
     deps.log(redactSecrets(`openweight-probe: run ${index}/${shape.runs} ${judged.verdict} -> ${recordPath}`, secrets));
     if (judged.stop) {
@@ -523,7 +530,7 @@ async function runSession({ shape, prompt, sessionDir, sessionName, source, crea
     }
   }
   const summary = { schema: SUMMARY_SCHEMA, session: sessionName, requested: shape.runs, ...counts, completedAt: deps.now().toISOString() };
-  writeEvidence(join(sessionDir, "summary.json"), summary, secrets);
+  writeEvidence(session, "summary.json", summary, secrets);
   deps.log(`openweight-probe: session ${sessionDir}: pass ${counts.pass}, fail ${counts.fail}, error ${counts.error}`);
   return { exitCode, sessionDir, summary };
 }

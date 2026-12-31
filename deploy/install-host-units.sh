@@ -25,6 +25,7 @@
 #   rmd-fleet-watchdog.*       crash recovery. `on-failure:5` is a COUNT, NOT A RATE. On 2026-09-05
 #                              six heap aborts exhausted it, docker stopped trying, and the fleet sat
 #                              dead for three hours while PRs piled up green and unreviewed.
+#   rmd-fleet-exit-watch.*    immediate crash recovery; the watchdog timer covers stream gaps.
 #   rmd-reap-stray.*           a leaked ad-hoc container spawned 158 nested daemons and held ~90% of
 #                              a core; load hit 9.5 and sshd could not complete a handshake.
 #   rmd-session-reaper.*       logind stopped finalising sessions on 2026-10-20 (3,000+ orphans
@@ -357,6 +358,7 @@ case "$CONTAINER_NAME" in *[!a-zA-Z0-9_.-]*|"") echo "install-host-units: FATAL 
 case "$SERVICE_UNIT_NAME" in *.service) : ;; *) echo "install-host-units: FATAL -- service_name must end in .service, got '${SERVICE_UNIT_NAME}'." >&2; exit 2 ;; esac
 case "$WATCHDOG_SERVICE_NAME" in *.service) : ;; *) echo "install-host-units: FATAL -- watchdog_service_name must end in .service, got '${WATCHDOG_SERVICE_NAME}'." >&2; exit 2 ;; esac
 case "$WATCHDOG_TIMER_NAME" in *.timer) : ;; *) echo "install-host-units: FATAL -- watchdog_timer_name must end in .timer, got '${WATCHDOG_TIMER_NAME}'." >&2; exit 2 ;; esac
+EXIT_WATCH_SERVICE_NAME="${SERVICE_UNIT_NAME%.service}-exit-watch.service"
 require_abs_path "launcher_path" "$LAUNCHER"
 require_abs_path "revival_log" "$REVIVAL_LOG"
 require_abs_path "claude_dir" "$CLAUDE_DIR"
@@ -582,6 +584,7 @@ DEPLOY_LOGIC_PATHS=(deploy/ bin/ src/lib/deployer.ts src/lib/action-reconciliati
   src/lib/fs-race-safe.ts src/lib/host-identity.ts src/lib/ledger-carry.ts src/lib/ledger-cold-index.ts src/lib/ledger-key-manifest.ts src/lib/ledger-line-search.ts src/lib/ledger-path.ts src/lib/ledger-union.ts
   src/lib/instance-registry-selection.ts src/lib/instance-registry.ts src/lib/selected-registry-consumers.ts
   src/lib/ledger.ts src/lib/live-write-guard.ts src/lib/log-rotation.ts src/lib/loop-bounded-child.ts
+  src/lib/mkdir-named.ts
   src/lib/plan-scope.ts src/lib/producer-identity.ts src/lib/repo-layout.ts src/lib/spawn-helper.ts
   src/lib/state-backup-engine-links.ts src/lib/worker-containment.ts)
 
@@ -878,7 +881,7 @@ verdict_field() {
 # RMD_SELF_SYNC_DONE=1 skips checkCliFreshness, which would fetch and fast-forward the tree the
 # workers run on -- the very mutation refresh_deploy_code's idle gate exists to withhold.
 read_progress_verdict() {
-  local code rmd out rc err errfile tmo=()
+  local code rmd out rc err errfile tmo=() cred=()
   daemon_code_resolve 2>/dev/null || :
   code="${DAEMON_CODE:-$STATE_DIR/remudero}"
   rmd="$code/bin/rmd"
@@ -886,12 +889,13 @@ read_progress_verdict() {
   [ -x "$rmd" ] || return 0
   if declare -F build_host_entries >/dev/null; then build_host_entries; fi
   command -v timeout >/dev/null 2>&1 && tmo=(timeout 120)
+  [ -z "${HOST_ALERT_GH_APP_ID+x}" ] || host_github_cred_args
   # W1-T14732: the verb's stderr is kept so an unreadable verdict can name why (exit code, last line).
   errfile="$(mktemp 2>/dev/null)" || errfile=/dev/null
   # W1-T9627: the revival log is the verdict's evidence of a container that died before node wrote
   # any ledger row, so the verb reads it by name (src/lib/progress-watchdog.ts preNodeDeathRun).
   rc=0
-  out="$(cd "$code" && RMD_SELF_SYNC_DONE=1 RMD_REVIVAL_LOG="$REVIVAL_LOG" ${tmo[@]+"${tmo[@]}"} "$rmd" progress-watchdog --json --state-root "$STATE_DIR/state" 2>"$errfile")" || rc=$?
+  out="$(cd "$code" && env RMD_SELF_SYNC_DONE=1 RMD_REVIVAL_LOG="$REVIVAL_LOG" ${cred[@]+"${cred[@]}"} ${tmo[@]+"${tmo[@]}"} "$rmd" progress-watchdog --json --state-root "$STATE_DIR/state" 2>"$errfile")" || rc=$?
   if [ "$rc" -ne 0 ]; then
     err="$(grep -v '^[[:space:]]*$' "$errfile" 2>/dev/null | tail -n 1 || true)"
     [ "$errfile" = /dev/null ] || rm -f -- "$errfile"
@@ -1529,6 +1533,13 @@ render_host_alerts() {
   printf 'HOST_ALERT_GH_APP_ID=%q\nHOST_ALERT_GH_APP_INSTALLATION_ID=%q\nHOST_ALERT_GH_APP_PRIVATE_KEY_PATH=%q\n' \
     "$GH_APP_ID_V" "$GH_APP_INST_V" "$(host_alert_key_path)"
   cat <<'HOST_ALERTS'
+host_github_cred_args() {
+  # Append to the caller's local cred array using Bash's dynamic scope.
+  if [ -n "${HOST_ALERT_GH_APP_ID:-}" ]; then cred+=("GH_APP_ID=$HOST_ALERT_GH_APP_ID"); fi
+  if [ -n "${HOST_ALERT_GH_APP_INSTALLATION_ID:-}" ]; then cred+=("GH_APP_INSTALLATION_ID=$HOST_ALERT_GH_APP_INSTALLATION_ID"); fi
+  if [ -n "${HOST_ALERT_GH_APP_PRIVATE_KEY_PATH:-}" ]; then cred+=("GH_APP_PRIVATE_KEY_PATH=$HOST_ALERT_GH_APP_PRIVATE_KEY_PATH"); fi
+}
+
 host_alert() {
   local condition="$1" code rmd out tmo=() cred=()
   daemon_code_resolve 2>/dev/null || :
@@ -1537,9 +1548,7 @@ host_alert() {
   shift
   [ -x "$rmd" ] || return 0
   command -v timeout >/dev/null 2>&1 && tmo=(timeout 120)
-  if [ -n "${HOST_ALERT_GH_APP_ID:-}" ]; then cred+=("GH_APP_ID=$HOST_ALERT_GH_APP_ID"); fi
-  if [ -n "${HOST_ALERT_GH_APP_INSTALLATION_ID:-}" ]; then cred+=("GH_APP_INSTALLATION_ID=$HOST_ALERT_GH_APP_INSTALLATION_ID"); fi
-  if [ -n "${HOST_ALERT_GH_APP_PRIVATE_KEY_PATH:-}" ]; then cred+=("GH_APP_PRIVATE_KEY_PATH=$HOST_ALERT_GH_APP_PRIVATE_KEY_PATH"); fi
+  [ -z "${HOST_ALERT_GH_APP_ID+x}" ] || host_github_cred_args
   if out="$(cd "$code" && env RMD_SELF_SYNC_DONE=1 ${cred[@]+"${cred[@]}"} ${tmo[@]+"${tmo[@]}"} "$rmd" host-alert --state-root "$STATE_DIR/state" \
       --instance "${HOST_ALERT_INSTANCE:-}" --condition "$condition" "$@" --json 2>/dev/null)"; then
     echo "rmd-relaunch: host alert -- $(printf '%s\n' "$out" | grep -E '^\{' | tail -n 1)"
@@ -1585,6 +1594,22 @@ render_registry_shadow_boundary() {
   printf 'registry_shadow_observe launcher "$INSTANCE_NAME" %q host "$STATE_DIR|%s"; ' "${github_repo:-}" "$CONTAINER_NAME"
 }
 
+render_exit_watch() {
+  printf 'FLEET_CONTAINER=%q\n' "$CONTAINER_NAME"
+  cat <<'EXIT_WATCH'
+# The stream holds no launcher lock; each event enters the same launcher as the timer.
+if [ "${1:-}" = --watch-exits ]; then
+  docker events --filter type=container --filter event=die --filter "container=$FLEET_CONTAINER" \
+    --format '{{.ID}} {{.Actor.Attributes.name}}' |
+    while read -r id name; do
+      [ "$name" = "$FLEET_CONTAINER" ] || continue
+      "$0" --exit-event "$id" || echo "rmd-relaunch: exit revival failed for $id; watchdog will retry." >&2
+    done
+  exit 0
+fi
+EXIT_WATCH
+}
+
 render_launcher() {
   cat <<EOF
 #!/usr/bin/env bash
@@ -1618,6 +1643,8 @@ if [ -n "\$INSTANCE_REGISTRY" ]; then POLICY_ENV=(RMD_RESOURCE_POLICY_REGISTRY="
 HOST_ALERT_INSTANCE=${CONTAINER_NAME}
 BOOT=0
 [ "\${1:-}" = "--boot" ] && BOOT=1
+
+$(render_exit_watch)
 
 $(render_host_tmpdir)
 
@@ -1893,6 +1920,22 @@ $(render_parked_tick)
 
 $(render_watchdog_deploy_deadline)
 
+# Serialize the timer, boot and exit-trigger paths before observing or replacing the daemon.
+exec 9>"${LAUNCHER}.lock"
+flock 9
+if [ "\${1:-}" = --exit-event ]; then
+  # Docker increments RestartCount before emitting die, even for its pending last retry.
+  # Only an exited container qualifies. Use the event ID so an old event cannot revive a replacement.
+  [ -n "\${2:-}" ] || exit 0
+  stopped="\$(docker ps --no-trunc -aq --filter "id=\$2" --filter status=exited \\
+    --filter "name=^\$FLEET_CONTAINER\$" 2>/dev/null)" || exit 0
+  [ "\$stopped" = "\$2" ] || exit 0
+  snapshot="\$(docker inspect "\$2" --format '{{.State.ExitCode}} {{.RestartCount}}' 2>/dev/null)" || exit 0
+  read -r exit_code restart_count extra <<< "\$snapshot"
+  [[ "\$exit_code" =~ ^[0-9]+\$ && "\$restart_count" =~ ^[0-9]+\$ ]] && [ -z "\$extra" ] || exit 0
+  [ "\$exit_code" -ne 0 ] && [ "\$restart_count" -ge 5 ] || exit 0
+fi
+
 # THE STOP LEVER OUTRANKS THIS SCRIPT, INCLUDING AT BOOT AND FROM THE WATCHDOG.
 $(render_registry_shadow_boundary)if [ -e "\$STATE_DIR/state/STOP" ]; then
   echo "rmd-relaunch: state/STOP present -- refusing to start. rm it to resume."
@@ -2151,7 +2194,7 @@ $(render_credential_mount)
 $(render_instance_name_env)
 
 # --restart=on-failure:5 IS DELIBERATE: exit 0 is a STOP and must not be undone. Reboot survival is
-# rmd-fleet.service; crash recovery past the budget is rmd-fleet-watchdog.timer.
+# rmd-fleet.service; the exit watcher revives past the budget, with the watchdog timer as backstop.
 # NODE_OPTIONS: without it V8 caps at ~2GB and the retro rung aborts at ~2046 MB on a 7.9GB host.
 # Its memory flags and GLIBC_TUNABLES (in the build args) are operator ruling 2026-10-19.
 $(render_registry_shadow_boundary)docker run -d --name ${CONTAINER_NAME} \\
@@ -2248,6 +2291,26 @@ Unit=${WATCHDOG_SERVICE_NAME}
 
 [Install]
 WantedBy=timers.target
+EOF
+}
+
+render_exit_watch_service() {
+  cat <<EOF
+[Unit]
+Description=Revive the Remudero daemon when docker exhausts its restarts
+Wants=docker.service
+After=docker.service
+RequiresMountsFor=/mnt/rmd /var/lib/containerd ${STATE_DIR}
+
+[Service]
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+ExecStart=${LAUNCHER} --watch-exits
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
 EOF
 }
 
@@ -2413,6 +2476,7 @@ ${BIN_DIR}/rmd-resource-policy:render_resource_policy_lib:0755
 ${UNIT_DIR}/${SERVICE_UNIT_NAME}:render_fleet_service:0644
 ${UNIT_DIR}/${WATCHDOG_SERVICE_NAME}:render_watchdog_service:0644
 ${UNIT_DIR}/${WATCHDOG_TIMER_NAME}:render_watchdog_timer:0644
+${UNIT_DIR}/${EXIT_WATCH_SERVICE_NAME}:render_exit_watch_service:0644
 "
 if [ -z "$INSTANCE_NAME" ] || [ "$INSTANCE_NAME" = "core" ]; then
   UNITS="${UNITS}
@@ -2702,6 +2766,28 @@ if [ -z "$CLEANUP_PATH" ] && [ "$UNIT_DIR" = "/etc/systemd/system" ] && { [ -z "
 fi
 if [ -n "$CLEANUP_PATH" ]; then
   require_abs_path "RMD_CLEANUP_PATH" "$CLEANUP_PATH"
+  DEPENDENCY_TOOL_HOME="${RMD_DEPENDENCY_TOOL_HOME-}"
+  if [ -z "${RMD_DEPENDENCY_TOOL_HOME+x}" ] && [ "$UNIT_DIR" = "/etc/systemd/system" ] && { [ -z "$INSTANCE_NAME" ] || [ "$INSTANCE_NAME" = "core" ]; }; then
+    DEPENDENCY_TOOL_HOME="$(getent passwd "$SERVICE_USER" | cut -d: -f6)"
+  fi
+  if [ -n "$DEPENDENCY_TOOL_HOME" ]; then
+    require_abs_path "RMD_DEPENDENCY_TOOL_HOME" "$DEPENDENCY_TOOL_HOME"
+    seed_node="${RMD_HOST_NODE_PATH:-/usr/bin/node}"
+    if [ "$MODE" = check ]; then
+      tool_versions=$(HOME="$DEPENDENCY_TOOL_HOME" RMD_SEED_NODE="$seed_node" bash "$SCRIPT_DIR/install-dependency-seeds.sh" --check)
+      read -r tool_state repo_version installed_version <<< "$tool_versions"
+      case "$tool_state" in
+        MISSING) echo "install-host-units: MISSING $DEPENDENCY_TOOL_HOME/.local/bin/remudero-dependencies"; drift=$(( drift + 1 )) ;;
+        DRIFTED) echo "install-host-units: DRIFTED dependency seed tool (installed $installed_version != repo $repo_version)"; drift=$(( drift + 1 )) ;;
+        ok) echo "install-host-units: ok      dependency seed tool $repo_version" ;;
+        *) echo "install-host-units: FATAL -- dependency seed tool check returned $tool_versions" >&2; exit 2 ;;
+      esac
+    else
+      # A refused tool install must not stop the units below; the next check still prints DRIFTED or MISSING for it.
+      as_service_user env HOME="$DEPENDENCY_TOOL_HOME" RMD_SEED_NODE="$seed_node" bash "$SCRIPT_DIR/install-dependency-seeds.sh" --install \
+        || echo "install-host-units: WARN dependency seed tool not installed (see the error above)" >&2
+    fi
+  fi
   TMP_SWEEP_SRC="${SCRIPT_DIR}/rmd-tmp-sweep.sh"
   TMP_SWEEP_PATH="${RMD_TMP_SWEEP_PATH-$(dirname "$CLEANUP_PATH")/rmd-tmp-sweep.sh}"
   TMP_SWEEP_CRON_PATH="${RMD_TMP_SWEEP_CRON_PATH-}"
@@ -3171,6 +3257,8 @@ if [ "$SYSTEMD_LIVE" = 1 ]; then
   fi
   ensure_enabled "${SERVICE_UNIT_NAME}"
   ensure_enabled "${WATCHDOG_TIMER_NAME}" now
+  ensure_enabled "${EXIT_WATCH_SERVICE_NAME}" now
+  echo "install-host-units: ${EXIT_WATCH_SERVICE_NAME} is enabled"
   if [ -z "$INSTANCE_NAME" ] || [ "$INSTANCE_NAME" = "core" ]; then
     ensure_enabled rmd-acr-login.timer now
     ensure_enabled rmd-reap-stray.timer now

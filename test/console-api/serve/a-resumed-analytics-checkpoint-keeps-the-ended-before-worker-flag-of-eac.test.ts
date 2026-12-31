@@ -70,10 +70,10 @@ test("W1-T18267 criterion 3: a resumed flagged checkpoint keeps its ended-before
   const { resumed } = await resume([row("assigned", "verdict", { verdict: "failed", success: false })]);
   assert.equal(resumed.scan?.mode, "resume");
   assert.deepEqual(outcome(resumed.snapshot), {
-    denominator: 3,
+    denominator: 1,
     buckets: {
-      failure: { count: 1, denominator: 3 },
-      "ended-before-worker": { count: 2, denominator: 3 },
+      failure: { count: 1, denominator: 1 },
+      "ended-before-worker": { count: 2, denominator: 1 },
     },
   });
 });

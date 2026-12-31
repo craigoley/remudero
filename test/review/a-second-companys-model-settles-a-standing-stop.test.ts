@@ -20,6 +20,7 @@ import { newRiskStopCheckLane, RISK_STOP_RETRY_MS } from "#src/lib/risk-stop-che
 import { modelCompany, secondOpinionCalls } from "#src/lib/risk-stop-second-opinion.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
+import { runDaemonSweep } from "#test/helpers/daemon-sweeps.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { standingRiskStopSettler } from "#test/helpers/run-task-test.js";
@@ -308,4 +309,117 @@ test("W1-T19179: a ruling says how long its head waited for a judge that could b
   await judge(view(1), undefined, { handoff: "pr_open_yield", waitedMs: 90_000 });
   await judge(view(1), undefined, { handoff: "pr_open_yield" });
   assert.deepEqual(seen.filter((r) => r.step === "risk_judge.decision").map((r) => r.judge_waited_ms), [90_000, undefined]);
+});
+
+/** A stop that no fix round has seen yet. */
+const fresh = (n: number, over: Row = {}): Row[] => stopped(n, over).slice(0, 3);
+const UNSURE = { verdict: "low", confidence: 0.6, reasons: ["it could not see the caller"] };
+/** The passes of one stopped head, and what each fix round was told. */
+function rounds(h: ReturnType<typeof harness>) {
+  const told: string[][] = [];
+  const dispatchFix = ((_pr: unknown, evidence: { unmetCriteria?: Array<{ reason?: string }> }) => {
+    told.push((evidence.unmetCriteria ?? []).map((c) => String(c.reason)));
+  }) as unknown as SweepDeps["dispatchFix"];
+  let at = AT;
+  return { told, pass: () => h.pass(1, (at += 60_000), view(1), { dispatchFix }) };
+}
+
+test("W1-T19952: a low-risk stop is asked about before any fix round, and a false alarm is lifted without one", async (t) => {
+  const h = harness(t, fresh(1, UNSURE), [WRONG]);
+  const r = rounds(h);
+  assert.match(await r.pass(), /asked whether the fault is real, before a fix round/);
+  assert.deepEqual([labels(h).map(([label]) => label), h.armed], [["false_alarm"], []], "the pass that asks never merges");
+  await r.pass();
+  assert.deepEqual([r.told, h.armed, h.asked.length, h.closed], [[], [1], 1, []]);
+});
+
+test("W1-T19952: a fault that the second model confirms goes to the fix round with its place, and nothing is closed", async (t) => {
+  const h = harness(t, fresh(1, UNSURE), [REAL]);
+  const r = rounds(h);
+  await r.pass();
+  assert.deepEqual([labels(h).map(([label]) => label), h.closed, h.notes], [["confirmed"], [], []]);
+  await r.pass();
+  assert.equal(r.told.length, 1);
+  assert.match(r.told[0]![0]!, /src\/a\.ts:2: it retries for good/);
+  assert.match(r.told[0]![1]!, /it could not see the caller/);
+  assert.deepEqual([h.armed, h.asked.length], [[], 1]);
+});
+
+test("W1-T19952: with no usable answer the fix round starts on the next pass", async (t) => {
+  for (const replies of [[new Error("no room"), new Error("no room"), new Error("no room")], Array.from({ length: 5 }, () => "I can't tell")] as Reply[][]) {
+    const h = harness(t, fresh(1, UNSURE), replies);
+    const r = rounds(h);
+    await r.pass();
+    assert.deepEqual([labels(h).map(([label]) => label), r.told], [["unproven"], []]);
+    await r.pass();
+    assert.deepEqual([r.told.length, h.armed, h.closed], [1, [], []]);
+    assert.match(r.told[0]![0]!, /it could not see the caller/);
+  }
+});
+
+test("W1-T19952: a high-risk stop, and a pass with no second model, still go to the fix round first", async (t) => {
+  const high = harness(t, fresh(1), []);
+  const r = rounds(high);
+  await r.pass();
+  assert.deepEqual([r.told.length, high.asked.length, high.armed], [1, 0, []]);
+  const alone = harness(t, fresh(1, UNSURE), []);
+  const told: unknown[] = [];
+  await alone.pass(1, AT + 60_000, view(1), { settleStandingStop: undefined, dispatchFix: ((pr: unknown) => { told.push(pr); }) as unknown as SweepDeps["dispatchFix"] });
+  assert.deepEqual([told.length, alone.armed], [1, []]);
+});
+
+/** One pass of an unsure stop on whose head another fix round runs, and ends while the pass reads the live head (#25560). */
+async function passBesideRound(t: TestContext, seed: Row[], replies: Reply[], ends: boolean) {
+  const h = harness(t, seed, replies);
+  const told: unknown[] = [];
+  const runId = `work-fix-dispatch-${TASK}-${ends}-${replies.length}-${seed.length}`;
+  sweep.registerChildWork({ runId, kind: "fix-dispatch", taskId: TASK, prNumber: 1, headSha: headOf(1), fixKey: `${TASK}@${headOf(1)}` });
+  t.after(() => { sweep.settleChildWork(runId); });
+  const extra: Partial<SweepDeps> = {
+    dispatchFix: ((pr: unknown) => { told.push(pr); }) as unknown as SweepDeps["dispatchFix"],
+    readLiveHeadSha: async () => { if (ends) sweep.settleChildWork(runId); return headOf(1); },
+  };
+  await h.pass(1, AT + 60_000, view(1), extra);
+  return { h, told, end: () => sweep.settleChildWork(runId), next: () => h.pass(1, AT + 120_000, view(1), extra) };
+}
+
+test("W1-T20006: an unsure stop gets no fix round when another round on its head ends during the pass", async (t) => {
+  const { h, told } = await passBesideRound(t, fresh(1, UNSURE), [WRONG], true);
+  assert.deepEqual([told.length, h.rows("parked_pr.remedy").length, h.armed], [0, 0, []]);
+});
+
+test("W1-T20006: the second model is asked on the pass after the other round ended", async (t) => {
+  const { h, told, end, next } = await passBesideRound(t, fresh(1, UNSURE), [WRONG], false);
+  assert.deepEqual([h.asked.length, told.length], [0, 0], "the model is not asked while the other round runs");
+  end();
+  await next();
+  assert.deepEqual([h.asked.length, labels(h).map(([label]) => label), told.length], [1, ["false_alarm"], 0]);
+});
+
+test("W1-T20006: a high-risk stop still gets its fix round when another round ends during the pass", async (t) => {
+  const { h, told } = await passBesideRound(t, fresh(1), [], true);
+  assert.deepEqual([told.length, h.asked.length, h.armed], [1, 0, []]);
+});
+
+/** One stopped head through a pass built by the daemon's own hook: what the second model was asked, and the fix rounds started. */
+async function daemonPass(t: TestContext, name: "full" | "light", seed: Row[]) {
+  const rows = [...seed];
+  const asked: Array<[number, boolean | undefined]> = [];
+  const fixed: number[] = [];
+  await runDaemonSweep(name, { root: ownedFixtureDir(t, `stop-${name}-`).dir, rows, prs: [view(1)], judge: async () => assert.fail("judged again"),
+    settleStop: (stop) => { asked.push([stop.prNumber, stop.beforeFix]); },
+    dispatchFix: ((pr: OpenPrView) => { fixed.push(pr.prNumber); }) as unknown as SweepDeps["dispatchFix"] });
+  return { asked, fixed, taken: rows.filter((row) => row.step === "parked_pr.remedy").length };
+}
+
+test("W1-T20022: the light pass asks the second model about an unsure stop before a fix round, as the full pass does", async (t) => {
+  for (const name of ["full", "light"] as const) {
+    assert.deepEqual(await daemonPass(t, name, fresh(1, UNSURE)), { asked: [[1, true]], fixed: [], taken: 0 }, name);
+  }
+});
+
+test("W1-T20022: a high-risk stop still gets its fix round first on the light pass and on the full pass", async (t) => {
+  for (const name of ["full", "light"] as const) {
+    assert.deepEqual(await daemonPass(t, name, fresh(1)), { asked: [], fixed: [1], taken: 1 }, name);
+  }
 });

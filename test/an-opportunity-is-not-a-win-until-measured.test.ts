@@ -1,21 +1,15 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fixedClock } from "../src/lib/clock.js";
-import { runDaemon } from "../src/lib/daemon.js";
-import { loadPlanFromYaml } from "../src/lib/plan.js";
 import { loadProposalRegistry } from "../src/lib/inbox.js";
 import { reconcileCodeqlQualityProposals } from "../src/lib/codeql-quality-intake.js";
-import { reconcileOpportunityOutcomes, productionOpportunityOutcomePorts, type OpportunityOutcomePorts, type OpportunityEvidence, type OpportunitySource } from "../src/lib/opportunity-outcomes.js";
+import { productionOpportunityOutcomePorts, reconcileOpportunityOutcomes, type OpportunityOutcomePorts, type OpportunityEvidence, type OpportunitySource } from "../src/lib/opportunity-outcomes.js";
 import * as outcomeModule from "../src/lib/opportunity-outcomes.js";
 import type { RawAlert } from "../src/lib/ops.js";
-import type { GardenerDeps } from "../src/lib/gardener.js";
-import type { OpportunityIntakePorts, OpportunityWork } from "../src/lib/opportunity-intake.js";
 import { runGardenerOverseer } from "../src/lib/gardener-overseer.js";
-import { ghStubPath, pathWith } from "./helpers/gh-stub.js";
-import { gitRepo } from "./helpers/git-repo.js";
 
 const repo = "acme/app";
 const clock = fixedClock(Date.parse("2026-10-04T12:00:00Z"));
@@ -185,8 +179,7 @@ test("deployment receipts do not expire as the injected clock advances", () => {
 
 test("production rejects malformed persisted source identities", () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-opportunity-malformed-"));
-  const work: OpportunityWork = { proposals: [], tasks: [], prs: [], mergedKeys: [], feedback: [] };
-  const intake = { repo, readWork: () => work } as OpportunityIntakePorts;
+  const intake = { repo, readWork: () => ({ proposals: [], tasks: [] }) };
   try {
     for (const row of [null, {}, { candidate: null }, { candidate: {} },
       { candidate: { repo, key: "" }, sourceIds: [] },
@@ -196,91 +189,39 @@ test("production rejects malformed persisted source identities", () => {
       { candidate: source.candidate, sourceIds: null }]) {
       writeFileSync(join(root, "opportunity-outcomes.json"), JSON.stringify([row]));
       assert.throws(() => reconcileOpportunityOutcomes(productionOpportunityOutcomePorts(
-        { stateDir: root, clock } as GardenerDeps, { intake, readRows: () => [] },
+        { stateDir: root, clock, log: () => {} }, { intake },
       )), /malformed outcomes/);
     }
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("production distinguishes absent and invalidated merge credit from a valid alternate source", () => {
-  const root = mkdtempSync(join(tmpdir(), "rmd-opportunity-credit-"));
-  const work: OpportunityWork = { proposals: [{ id: source.proposalId, summary: JSON.stringify(source.candidate), evidenceAnchors: [] }],
-    tasks: [{ id: "W1-T42", repo: "app", origin: source.candidate.key } as never], prs: [], mergedKeys: [], feedback: [] };
-  const intake = { repo, readWork: () => work } as OpportunityIntakePorts;
-  const reading = evidence();
-  const trailer = { source: "trailer", prUrl: reading.pr!.url, prNumber: 42, prState: "MERGED" };
-  const invalidated = { trailer: { prUrl: trailer.prUrl, prNumber: 42, reason: "durable-credit-plan-only" } };
-  let fetched = 0;
-  const fetch = (args: string[]): unknown => {
-    fetched++;
-    if (args[1]!.includes("/deployments?")) return [[]];
-    assert.match(args[1]!, /\/pulls\/43$/);
-    return { merged: true, html_url: `https://github.com/${repo}/pull/43`, merged_at: reading.pr!.mergedAt,
-      merge_commit_sha: "merge", head: { sha: "head" }, base: { repo: { full_name: repo } } };
-  };
-  const reconcile = () => reconcileOpportunityOutcomes(productionOpportunityOutcomePorts(
-    { stateDir: root, clock } as GardenerDeps, { intake, fetch, readRows: () => [] },
-  ))[0]!;
+test("saved improvement follow-up does not fetch evidence for a historical ranking candidate", () => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-opportunity-historical-"));
   try {
-    assert.equal(reconcile().state, "filed");
-    for (const credit of [{}, { trailer: { ...trailer, prState: "OPEN" } }, { trailer, invalidated }]) {
-      writeFileSync(join(root, "merge-credit.json"), JSON.stringify({ "W1-T42": credit }));
-      const result = reconcile();
-      assert.equal(result.state, "filed");
-      assert.equal(result.pr, undefined);
-    }
-    assert.equal(fetched, 0, "missing or quarantined credit cannot trigger a PR fetch");
-    writeFileSync(join(root, "merge-credit.json"), JSON.stringify({ "W1-T42": { trailer, invalidated,
-      "head-branch": { source: "head-branch", prUrl: `https://github.com/${repo}/pull/43`, prNumber: 43, prState: "MERGED" },
-    } }));
-    const result = reconcile();
-    assert.equal(result.state, "merged");
-    assert.equal(result.pr?.url, `https://github.com/${repo}/pull/43`);
-    assert.equal(fetched, 2);
+    writeFileSync(join(root, "opportunity-outcomes.json"), JSON.stringify(reconcileOpportunityOutcomes(ports({}))));
+    const results = reconcileOpportunityOutcomes(productionOpportunityOutcomePorts({ stateDir: root, clock, log: () => {} }, {
+      intake: { repo, readWork: () => ({ proposals: [], tasks: [] }) },
+      fetch: () => assert.fail("a ranking candidate is outside saved improvement follow-up"),
+    }));
+    assert.equal(results[0]?.state, "unavailable");
+    assert.match(results[0]?.reason ?? "", /accepts saved improvements only/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
-test("the daemon reconciles settled outcomes on its existing intake cadence", async () => {
-  let ticks = 0, saved = 0;
-  const p = ports(); p.save = (outcomes) => { saved++; assert.equal(outcomes[0]!.state, "measured-helped"); };
-  await runDaemon(loadPlanFromYaml("[]", "fixture.yaml"), {
-    refreshMerged: () => () => false, runOne: async () => { throw new Error("no tasks"); }, sleep: async () => {},
-    checkStop: () => ++ticks > 1 ? "done" : undefined,
-    checkIntakeRungs: () => [{ rung: "codeqlQuality", fire: true, reason: "due" }],
-    opportunityOutcomes: p,
-  });
-  assert.equal(saved, 1);
-});
-
-test("production reconciles persisted source task credit deployment and overseer evidence", () => {
-  const root = mkdtempSync(join(tmpdir(), "rmd-opportunity-production-"));
-  const work: OpportunityWork = { proposals: [{ id: source.proposalId, summary: JSON.stringify(source.candidate), evidenceAnchors: [] }], tasks: [{ id: "W1-T42", repo: "app", origin: source.candidate.key } as never], prs: [], mergedKeys: [], feedback: [] };
-  let disposed = 0;
-  const intake = { repo, readWork: () => work, dispose: () => { disposed++; } } as OpportunityIntakePorts;
-  const garden = { stateDir: root, clock } as GardenerDeps;
-  const reading = evidence();
-  const fetch = (args: string[]): unknown => {
-    if (args[1]!.includes("/statuses")) return [{ state: "success", created_at: reading.deployment!.at }];
-    if (args[1]!.includes("/deployments?")) return [[{ id: 7, sha: "merge" }]];
-    return { merged: true, html_url: reading.pr!.url, merged_at: reading.pr!.mergedAt, merge_commit_sha: "merge", head: { sha: "head" }, base: { repo: { full_name: repo } } };
-  };
-  const rows = [{ step: "ratify.approved", task_id: source.proposalId, ts: reading.task!.filedAt }, { step: "gardener_overseer.effect_verdict", pr_url: reading.pr!.url, verdict: "credit", opportunity_measurement: reading.measurement }];
+test("ordinary alert intake respects saved filing receipts", () => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-opportunity-codeql-"));
+  const registry = join(root, "inbox-proposals.json");
+  const receipts = join(root, "opportunity-outcomes.json");
   try {
-    writeFileSync(join(root, "merge-credit.json"), JSON.stringify({ "W1-T42": { trailer: { source: "trailer", prUrl: reading.pr!.url, prNumber: 42, prState: "MERGED" } } }));
-    const result = reconcileOpportunityOutcomes(productionOpportunityOutcomePorts(garden, { intake, fetch, readRows: () => rows }));
-    assert.equal(result[0]!.state, "measured-helped");
-    assert.equal(result[0]!.deployment?.receipt, `https://github.com/${repo}/deployments/7`);
-    assert.equal(disposed, 1);
-    const persisted = JSON.parse(readFileSync(join(root, "opportunity-outcomes.json"), "utf8"));
-    assert.deepEqual(persisted, result);
-    work.proposals = [];
-    assert.equal(reconcileOpportunityOutcomes(productionOpportunityOutcomePorts(garden, { intake, fetch, readRows: () => rows }))[0]!.state, "measured-helped", "a retired registry entry cannot lose the source join");
-    const failed = reconcileOpportunityOutcomes(productionOpportunityOutcomePorts(garden, { intake, fetch: () => { throw new Error("GitHub unavailable"); }, readRows: () => rows }));
-    assert.equal(failed[0]!.state, "unavailable");
-    assert.match(failed[0]!.reason, /GitHub unavailable/);
-    writeFileSync(join(root, "opportunity-outcomes.json"), "corrupt");
-    assert.throws(() => reconcileOpportunityOutcomes(productionOpportunityOutcomePorts(garden, { intake, fetch, readRows: () => rows })), /JSON/);
-    assert.equal(disposed, 4);
+    reconcileCodeqlQualityProposals(registry, [alert("17")], [], { scannerSha: "filing-scan" });
+    const accepted = loadProposalRegistry(registry)[0]!;
+    const codeql = { proposalId: accepted.id, ruleId: "js/unused-local-variable", alertNumbers: ["17"], scannerSha: "filing-scan" };
+    writeFileSync(receipts, JSON.stringify([{ codeql, task: { id: "W1-T42" } }]));
+    const result = reconcileCodeqlQualityProposals(registry, [alert("17"), alert("23")], []);
+    assert.deepEqual(loadProposalRegistry(registry).find((p) => p.id === accepted.id), accepted);
+    assert.deepEqual(result.deltas[0]?.alertNumbers, ["23"]);
+    writeFileSync(receipts, "{}");
+    assert.throws(() => reconcileCodeqlQualityProposals(registry, [], []), /malformed/);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -298,145 +239,6 @@ test("overseer carries scoped measurement alongside its original verdict", () =>
     assert.equal(verdict?.extra?.verdict, "credit");
     assert.deepEqual(verdict?.extra?.opportunity_measurement, evidence().measurement);
   } finally { rmSync(root, { recursive: true, force: true }); }
-});
-
-test("daemon records an unavailable outcome read and continues", async () => {
-  let ticks = 0;
-  const logged: Array<{ step: string; extra?: Record<string, unknown> }> = [];
-  const p = ports(); p.readSources = () => { throw new Error("source unreadable"); };
-  await runDaemon(loadPlanFromYaml("[]", "fixture.yaml"), {
-    refreshMerged: () => () => false, runOne: async () => { throw new Error("no tasks"); }, sleep: async () => {},
-    checkStop: () => ++ticks > 1 ? "done" : undefined,
-    checkIntakeRungs: () => [{ rung: "codeqlQuality", fire: true, reason: "due" }], opportunityOutcomes: p,
-    log: (step, extra) => logged.push({ step, extra }),
-  });
-  assert.match(String(logged.find((r) => r.step === "opportunity_outcomes.failed")?.extra?.reason), /source unreadable/);
-});
-
-test("production pins the scanner before filing and ordinary intake respects the receipt", () => {
-  const root = mkdtempSync(join(tmpdir(), "rmd-opportunity-codeql-"));
-  const registry = join(root, "inbox-proposals.json");
-  const garden = { stateDir: root, clock } as GardenerDeps;
-  let alerts = [alert("17")], sha = "filing-scan";
-  const work: OpportunityWork = { proposals: [], tasks: [], prs: [], mergedKeys: [], feedback: [] };
-  const intake = { repo, readWork: () => { work.proposals = loadProposalRegistry(registry); return work; }, readCodeql: () => ({ ok: true, alerts }) } as OpportunityIntakePorts;
-  const fetch = () => [{ tool: { name: "CodeQL" }, ref: "refs/heads/main", commit_sha: sha }];
-  try {
-    reconcileCodeqlQualityProposals(registry, alerts, []);
-    const first = reconcileOpportunityOutcomes(productionOpportunityOutcomePorts(garden, { intake, fetch, readRows: () => [] }));
-    assert.equal(first[0]!.codeql?.scannerSha, "filing-scan");
-    assert.equal(first[0]!.state, "pending");
-    const accepted = loadProposalRegistry(registry)[0]!;
-    work.tasks.push({ id: "W1-T42", repo: "app", origin: accepted.id } as never);
-    alerts = [alert("17"), alert("23")]; sha = "next-scan";
-    const result = reconcileOpportunityOutcomes(productionOpportunityOutcomePorts(garden, { intake, fetch, readRows: () => [] }));
-    assert.equal(result[0]!.state, "filed");
-    assert.equal(result[0]!.codeql?.scannerSha, "filing-scan");
-    assert.deepEqual(result[0]!.codeql?.alertNumbers, ["17"]);
-    assert.equal(result[1]!.state, "pending");
-    assert.equal(result[1]!.codeql?.scannerSha, "next-scan");
-    reconcileCodeqlQualityProposals(registry, [alert("17"), alert("23"), alert("31")], []);
-    assert.deepEqual(loadProposalRegistry(registry).find((p) => p.id === accepted.id), accepted, "the normal three-argument caller cannot rewrite ratified evidence");
-    assert.equal(loadProposalRegistry(registry).length, 3);
-    work.tasks.push({ id: "W1-T43", repo: "app", origin: result[1]!.candidate.key } as never);
-    alerts = [alert("17"), alert("23"), alert("31"), alert("47")];
-    reconcileOpportunityOutcomes(productionOpportunityOutcomePorts(garden, { intake, fetch, readRows: () => [] }));
-    assert.equal(loadProposalRegistry(registry).length, 4, "ratifying a delta cannot repackage its parent's alerts or duplicate the next delta");
-    writeFileSync(join(root, "opportunity-outcomes.json"), "{}");
-    assert.throws(() => reconcileCodeqlQualityProposals(registry, [], []), /malformed/);
-  } finally { rmSync(root, { recursive: true, force: true }); }
-});
-
-test("the default outcome adapter reads a real checkout and ledger", () => {
-  const root = mkdtempSync(join(tmpdir(), "rmd-opportunity-default-"));
-  const stateDir = join(root, "state");
-  const oldPath = process.env.PATH;
-  let disposed = 0;
-  try {
-    mkdirSync(stateDir);
-    mkdirSync(join(root, "plan"));
-    mkdirSync(join(root, ".git", "objects"), { recursive: true });
-    mkdirSync(join(root, ".git", "refs", "heads"), { recursive: true });
-    writeFileSync(join(root, ".git", "HEAD"), "ref: refs/heads/main\n");
-    writeFileSync(join(root, ".git", "config"), '[remote "origin"]\nurl = https://github.com/acme/app.git\n');
-    writeFileSync(join(root, "plan", "tasks.yaml"), "- id: W1-T42\n  title: repair reader\n  repo: app\n  origin: standing-debt:1\n  depends_on: []\n  type: implement\n  verify: auto\n  status: queued\n  attempts: 0\n");
-    writeFileSync(join(root, "plan", "policy.yaml"), "{}\n");
-    writeFileSync(join(stateDir, "inbox-proposals.json"), JSON.stringify({ version: 1, proposals: [{ id: source.proposalId, summary: JSON.stringify(source.candidate), evidenceAnchors: [] }] }));
-    const reading = evidence();
-    writeFileSync(join(stateDir, "merge-credit.json"), JSON.stringify({ "W1-T42": { trailer: { source: "trailer", prUrl: reading.pr!.url, prNumber: 42, prState: "MERGED" } } }));
-    writeFileSync(join(stateDir, "ledger.ndjson"), [
-      { step: "ratify.approved", task_id: source.proposalId, ts: reading.task!.filedAt },
-      { step: "gardener_overseer.effect_verdict", ts: clock.iso(), pr_url: reading.pr!.url, verdict: "credit", opportunity_measurement: reading.measurement },
-    ].map((r) => JSON.stringify(r)).join("\n") + "\n");
-    process.env.PATH = pathWith(ghStubPath([
-      "#!/bin/sh", 'case "$2" in',
-      "*/pulls\\?*) printf '%s\\n' '[[]]' ;;",
-      `*/pulls/42) printf '%s\\n' '${JSON.stringify({ merged: true, html_url: reading.pr!.url, merged_at: reading.pr!.mergedAt, merge_commit_sha: "merge", head: { sha: "head" }, base: { repo: { full_name: repo } } })}' ;;`,
-      "*/deployments\\?*) printf '%s\\n' '[[{\"id\":7,\"sha\":\"merge\"}]]' ;;",
-      `*/statuses*) printf '%s\\n' '${JSON.stringify([{ state: "success", created_at: reading.deployment!.at }])}' ;;`,
-      "*) exit 1 ;;", "esac",
-    ].join("\n")));
-    const garden = { repoRoot: root, stateDir, clock, log: () => {}, openWorkspace: () => ({ root, dispose: () => { disposed++; }, land: () => { throw new Error("reconciliation cannot file work"); } }) };
-    const result = reconcileOpportunityOutcomes(productionOpportunityOutcomePorts(garden));
-    assert.equal(result[0]!.state, "measured-helped");
-    assert.deepEqual(result[0]!.sourceIds, source.sourceIds);
-    assert.equal(disposed, 1);
-  } finally {
-    if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("daemon outcome cadence opens its asynchronous production workspace and saves source evidence", async () => {
-  const checkout = gitRepo({ kind: "outcome-async" });
-  checkout.addRemote("origin", `https://github.com/${repo}.git`);
-  const root = checkout.dir, stateDir = join(root, "state");
-  mkdirSync(stateDir);
-  mkdirSync(join(root, "plan"));
-  writeFileSync(join(root, "plan", "tasks.yaml"), "[]\n");
-  writeFileSync(join(root, "plan", "policy.yaml"), "{}\n");
-  writeFileSync(join(root, "MASTER-PLAN.md"), "");
-  writeFileSync(join(stateDir, "inbox-proposals.json"), JSON.stringify({ version: 1, proposals: [
-    { id: source.proposalId, summary: JSON.stringify(source.candidate), evidenceAnchors: [] },
-  ] }));
-  const oldPath = process.env.PATH;
-  process.env.PATH = pathWith(ghStubPath("#!/bin/sh\ncase \"$2\" in\n*/pulls\\?*) printf '%s\\n' '[[]]' ;;\n*) exit 1 ;;\nesac\n"));
-  let opened = 0, ticks = 0;
-  const disposed: number[] = [];
-  const logs: Array<{ step: string; extra?: Record<string, unknown> }> = [];
-  const garden = { repoRoot: root, stateDir, clock, log: () => {}, openWorkspace: async () => {
-    const id = ++opened;
-    return { root,
-      dispose: async () => { await new Promise<void>((resolve) => setImmediate(resolve)); disposed.push(id); },
-      land: async () => { throw new Error("outcome reconciliation cannot land work"); },
-    };
-  } };
-  const emptyIntake = { repo, clock, standingDebtAnchor: "MASTER-PLAN.md", readWork: () => ({ proposals: [], tasks: [], prs: [], mergedKeys: [], feedback: [] }),
-    readStandingDebt: () => "", readCodeql: () => ({ ok: true, alerts: [] }), readFriction: () => ({ records: [] }),
-    riskJudge: async () => { throw new Error("empty intake cannot call a model"); }, fileCandidate: async () => { throw new Error("empty intake cannot file"); }, stageProposal: () => { throw new Error("empty intake cannot propose"); },
-  } as OpportunityIntakePorts;
-  try {
-    await runDaemon(loadPlanFromYaml("[]", "fixture.yaml"), {
-      refreshMerged: () => () => false, runOne: async () => { throw new Error("no tasks"); }, sleep: async () => {},
-      checkStop: () => ++ticks > 1 ? "done" : undefined,
-      checkIntakeRungs: () => [{ rung: "codeqlQuality", fire: true, reason: "due" }],
-      knowledgeGardener: garden as never, opportunityIntake: emptyIntake,
-      log: (step, extra) => logs.push({ step, extra }),
-    });
-    assert.deepEqual(logs.filter((row) => row.step === "opportunity_outcomes.failed"), []);
-    const saved = JSON.parse(readFileSync(join(stateDir, "opportunity-outcomes.json"), "utf8"));
-    assert.equal(saved.length, 1);
-    assert.equal(saved[0].state, "pending");
-    assert.deepEqual(saved[0].sourceIds, source.sourceIds);
-    assert.ok(opened > 0);
-    assert.deepEqual(disposed.sort(), Array.from({ length: opened }, (_, index) => index + 1),
-      "outcome and background knowledge workspaces each have exactly one completed disposal");
-    assert.equal(logs.filter((row) => row.step === "opportunity_outcomes.reconciled").length, 1);
-  } finally {
-    if (oldPath === undefined) delete process.env.PATH; else process.env.PATH = oldPath;
-    await new Promise<void>((resolve) => setImmediate(resolve));
-    checkout.cleanup();
-  }
 });
 
 test("asynchronous outcome reconciliation awaits one cleanup on success and read save or evidence failure", async () => {
@@ -457,26 +259,4 @@ test("asynchronous outcome reconciliation awaits one cleanup on success and read
   }
   const p = ports(); p.dispose = async () => { throw new Error("workspace cleanup unavailable"); };
   await assert.rejects(outcomeModule.reconcileOpportunityOutcomesAsync(p), /workspace cleanup unavailable/);
-});
-
-test("asynchronous outcome acquisition preserves supplied ports and names a refused checkout", async () => {
-  const stateDir = mkdtempSync(join(tmpdir(), "rmd-outcome-open-"));
-  let disposed = 0, opened = 0;
-  const garden = { stateDir, clock, openWorkspace: async () => { opened++; throw new Error("checkout unavailable"); } } as unknown as GardenerDeps;
-  try {
-    const intake: OpportunityIntakePorts = { repo, clock, standingDebtAnchor: "MASTER-PLAN.md",
-      readWork: () => ({ proposals: [], tasks: [], prs: [], mergedKeys: [], feedback: [] }),
-      readStandingDebt: () => "", readCodeql: () => ({ ok: true, alerts: [] }), readFriction: () => ({ records: [] }),
-      riskJudge: async () => { throw new Error("outcome acquisition cannot call a model"); },
-      fileCandidate: async () => { throw new Error("outcome acquisition cannot file"); },
-      stageProposal: () => { throw new Error("outcome acquisition cannot propose"); },
-      dispose: async () => { await new Promise<void>((resolve) => setImmediate(resolve)); disposed++; },
-    };
-    const supplied = await outcomeModule.openOpportunityOutcomePorts(garden, { intake, readRows: () => [] });
-    assert.deepEqual(await outcomeModule.reconcileOpportunityOutcomesAsync(supplied), []);
-    assert.equal(opened, 0);
-    assert.equal(disposed, 1);
-    await assert.rejects(outcomeModule.openOpportunityOutcomePorts(garden), /checkout unavailable/);
-    assert.equal(opened, 1);
-  } finally { rmSync(stateDir, { recursive: true, force: true }); }
 });

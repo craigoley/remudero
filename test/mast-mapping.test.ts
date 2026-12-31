@@ -12,8 +12,9 @@ import {
   MastMappingError,
   parseLedger,
   parseMastMapping,
+  renderGather,
   type MastMapping,
-} from "../src/lib/retro.js";
+} from "#src/lib/retro.js";
 
 // The REAL, committed table (plan/mast-mapping.yaml) — every test below that asserts an
 // exact category distribution reads THIS, not a hand-copied stand-in, so a future edit to
@@ -85,6 +86,46 @@ test("W1-T89 ACCEPTANCE: unmapped classes surface as unmapped, named, never sile
   // The rendered table names the class too, not just the returned data structure.
   const rendered = mastDistributionTable(novelDist);
   assert.match(rendered, /blocked_solar_flare: 1/);
+});
+
+test("W1-T19989 criterion 1: unmapped MAST output names each member and preserves class counts", () => {
+  const ledgerNdjson = [
+    ...line("bare-1", "W1-T1", "failed"),
+    ...line("bare-2", "W1-T1", "failed"),
+    ...line("subtyped", "W1-T2", "failed", { subtype: "error_codex" }),
+    ...line("incomplete", "W1-T3", "incomplete"),
+    ...line("mapped", "W1-T4", "failed", { subtype: "error_max_turns" }),
+    ...line("success", "W1-T5", "merged"),
+  ].join("\n");
+  const gather = buildGather({ ledgerNdjson, learningsMd: "# L\n", mastMapping: REAL_MAPPING });
+  assert.deepEqual(gather.mast.unmapped, { failed: 2, "failed:error_codex": 1, incomplete: 1 });
+  assert.deepEqual(gather.mast.byCategory, { specification: 1 });
+  assert.deepEqual(gather.mast.unmappedMembers, [
+    { taskId: "W1-T1", runId: "bare-1", verdict: "failed" },
+    { taskId: "W1-T1", runId: "bare-2", verdict: "failed" },
+    { taskId: "W1-T3", runId: "incomplete", verdict: "incomplete" },
+    { taskId: "W1-T2", runId: "subtyped", verdict: "failed", subtype: "error_codex" },
+  ]);
+  const rendered = renderGather(gather);
+  const mast = rendered.slice(rendered.indexOf("Unmapped verdict classes"), rendered.indexOf("Merge-state join:"));
+  assert.deepEqual(mast.trim().split("\n").filter(Boolean), [
+    "Unmapped verdict classes (named, never guessed):",
+    "- failed: 2",
+    "- failed:error_codex: 1",
+    "- incomplete: 1",
+    "Unmapped verdict members:",
+    "- W1-T1 (bare-1): verdict=failed",
+    "- W1-T1 (bare-2): verdict=failed",
+    "- W1-T3 (incomplete): verdict=incomplete",
+    "- W1-T2 (subtyped): verdict=failed, subtype=error_codex",
+  ]);
+  const runs = gatherRuns(parseLedger(ledgerNdjson));
+  const joined = mastCategoryDistribution(runs, REAL_MAPPING, { source: "github", creditedRunIds: new Set(["bare-1"]) });
+  assert.deepEqual(joined.unmapped, { failed: 1, "failed:error_codex": 1, incomplete: 1 });
+  assert.deepEqual(joined.unmappedMembers, gather.mast.unmappedMembers.slice(1));
+  const unavailable = mastCategoryDistribution(runs, REAL_MAPPING, { source: "unavailable", creditedRunIds: new Set() });
+  assert.deepEqual(unavailable.unmapped, {});
+  assert.deepEqual(unavailable.unmappedMembers, []);
 });
 
 test("W1-T89 ACCEPTANCE: the mapping is DATA — adding a row to a temp mapping codes a previously-unmapped verdict with ZERO code changes", () => {
@@ -182,7 +223,7 @@ test("plan/mast-mapping.yaml (the real committed file) parses cleanly and every 
 });
 
 test("mastDistributionTable: renders a trend column against a prior cycle's counts, and '(none)' when nothing is unmapped", () => {
-  const dist = { byCategory: { specification: 2, verification: 1 }, unmapped: {}, reconciled: [], unconfirmed: {}, mergeStateSource: "ledger-only" as const };
+  const dist = { byCategory: { specification: 2, verification: 1 }, unmapped: {}, unmappedMembers: [], reconciled: [], unconfirmed: {}, mergeStateSource: "ledger-only" as const };
   const rendered = mastDistributionTable(dist, { specification: 1, verification: 1, "inter-agent": 3 });
   assert.match(rendered, /\| specification \| 2 \| \+1 \|/);
   assert.match(rendered, /\| verification \| 1 \| ±0 \|/);

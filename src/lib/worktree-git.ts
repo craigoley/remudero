@@ -6,6 +6,7 @@ import { promisify } from "node:util";
 import { boundChildByLoopTime, execFileLoopBounded } from "./loop-bounded-child.js";
 import { performance } from "node:perf_hooks";
 import { execFileRouted, spawnRoute } from "./spawn-helper.js";
+import { refuseIfLeftBehind, trackEffect } from "./left-behind-work.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { DANGLING_REF_MAX_BUFFER, retryAfterDanglingRefRepair, retryAfterDanglingRefRepairAsync, type RepairGit } from "./git-fetch-retry.js";
 
@@ -489,6 +490,7 @@ function argv(pin: PinnedWorktreeGit, args: readonly string[]): string[] {
 
 /** THE LEAF: run `git <args>` against the pinned worktree; returns stdout (empty unless piped). */
 export function hostWorktreeGit(worktreePath: string, args: readonly string[], opts: HostWorktreeGitOptions = {}): string {
+  if (args[0] === "push") refuseIfLeftBehind("git push");
   const pin = pinWorktreeGit(worktreePath, opts.log);
   const overrides = vetPinnedConfig(pin, opts.log);
   const gitSync = (a: readonly string[], options: ReturnType<typeof spawnOptions>): string =>
@@ -595,6 +597,7 @@ function groupedGit(pin: PinnedWorktreeGit, args: readonly string[], opts: HostW
 
 /** {@link hostWorktreeGit} off the event loop. `inherit-stdout` writes stdout through on completion. */
 export async function hostWorktreeGitAsync(worktreePath: string, args: readonly string[], opts: HostWorktreeGitOptions = {}): Promise<string> {
+  if (args[0] === "push") refuseIfLeftBehind("git push");
   opts.signal?.throwIfAborted();
   if (opts.processGroup && opts.input !== undefined) throw new Error("a processGroup call takes no input");
   const pin = pinWorktreeGit(worktreePath, opts.log);
@@ -617,7 +620,7 @@ export async function hostWorktreeGitAsync(worktreePath: string, args: readonly 
   };
   opts.beforeSpawn?.();
   try {
-    return await run();
+    return await (args[0] === "push" ? trackEffect(run()) : run());
   } catch (error) {
     opts.signal?.throwIfAborted();
     // The same repair as the sync leaf, off the loop; anything else rethrows.

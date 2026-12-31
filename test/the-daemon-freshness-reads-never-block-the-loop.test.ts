@@ -288,7 +288,6 @@ const ADVANCE: Extract<DaemonFreshness, { stale: true }> = {
   stale: true,
   oldSha: HEAD,
   newSha: MAIN,
-  installNeeded: true,
   changes: Array.from({ length: 18 }, (_, n) => ({ sha: n === 0 ? MAIN : n.toString(16).padStart(40, "c"), files: ["src/lib/daemon.ts"] })),
 };
 

@@ -5,7 +5,6 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
   checkGithubPosture,
-  classifyGithubPosture,
   decideGithubPostureCheck,
   ghPostureGateway,
   githubPosturePath,
@@ -60,6 +59,26 @@ function securityAndAnalysis(statuses: Record<string, "enabled" | "disabled">): 
     security_and_analysis: Object.fromEntries(Object.entries(statuses).map(([k, v]) => [k, { status: v }])),
   };
 }
+
+function findingsForSnapshot(snapshot: GithubPostureSnapshot) {
+  return checkGithubPosture({
+    owner: "craigoley",
+    repo: "remudero",
+    configRoot: "/unused",
+    loadBaseline: () => undefined,
+    saveBaseline: () => {},
+    read: () => snapshot,
+  });
+}
+
+test("W1-T18216 criterion 1: classifyGithubPosture is not exported from the module", async () => {
+  const posture = await import("#src/lib/github-posture.js");
+  assert.equal(typeof posture.checkGithubPosture, "function");
+  assert.equal(Object.hasOwn(posture, "classifyGithubPosture"), false);
+  assert.deepEqual(findingsForSnapshot({ dependabot_security_updates: "disabled" }), [
+    { capability: "dependabot_security_updates", kind: "free" },
+  ]);
+});
 
 // ── W1-T1040 design (v): "THE FIRST TEST WRITTEN MUST BE THE UNCHANGED-POSTURE PATH." ──────
 
@@ -153,7 +172,7 @@ test("W1-T1040: the posture read never calls a write endpoint", () => {
 
 test("W1-T1040: an allowlisted capability produces no finding", () => {
   for (const key of Object.keys(GITHUB_POSTURE_ALLOWLIST).filter((k) => GITHUB_POSTURE_ALLOWLIST[k].kind === "unavailable")) {
-    const findings = classifyGithubPosture({ [key]: "disabled" });
+    const findings = findingsForSnapshot({ [key]: "disabled" });
     assert.deepEqual(findings, [], `${key} is UNAVAILABLE-ON-THIS-TIER (0 of 14 org repos ever on) — never flagged`);
   }
 });
@@ -161,21 +180,21 @@ test("W1-T1040: an allowlisted capability produces no finding", () => {
 test("W1-T1040: an available-and-off capability is named", () => {
   // The task rationale's own worked example: dependabot_security_updates reads disabled here
   // while 8 sibling repos in the org read it enabled — genuinely available, genuinely off.
-  const findings = classifyGithubPosture({ dependabot_security_updates: "disabled" });
+  const findings = findingsForSnapshot({ dependabot_security_updates: "disabled" });
   assert.equal(findings.length, 1);
   assert.equal(findings[0].capability, "dependabot_security_updates");
   assert.equal(findings[0].kind, "free");
 });
 
 test("W1-T1040: a paid capability carries its cost", () => {
-  const findings = classifyGithubPosture({ code_quality: "disabled" });
+  const findings = findingsForSnapshot({ code_quality: "disabled" });
   assert.equal(findings.length, 1);
   assert.equal(findings[0].capability, "code_quality");
   assert.equal(findings[0].kind, "paid", "flagged as PAID, never as a plain free toggle");
   assert.ok(findings[0].cost && findings[0].cost.length > 0, "the finding itself carries the cost text");
 
   // Contrast: a free-off finding carries no cost at all — the two kinds are not the same shape.
-  const free = classifyGithubPosture({ dependabot_security_updates: "disabled" });
+  const free = findingsForSnapshot({ dependabot_security_updates: "disabled" });
   assert.equal(free[0].cost, undefined, "a free-off finding never carries a cost field");
 });
 

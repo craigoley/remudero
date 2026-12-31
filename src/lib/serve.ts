@@ -77,7 +77,7 @@ import {
 import { escalationDestinationAt, escalationIssueRepositories, loadEscalationLinkSecret, readEscalationLinkSecret, type EscalationOption, type EscalationOptionRoute } from "./escalate.js";
 import { projectClassifiedHumanGates } from "./ask-classification.js";
 import { CODE_HEALTH_VIEW_NAME, validateCodeHealthRequest } from "./code-health-view.js";
-import { buildReadModelViewRoutes, oldestAsOf, viewKey, viewMode, type ViewAnswerSource, type ViewBodySource, type ViewProbeReader } from "./views.js";
+import { buildReadModelViewRoutes, oldestAsOf, viewKey, viewMode, VIEWS_SERVED_BY_DEFAULT, type ViewAnswerSource, type ViewBodySource, type ViewProbeReader } from "./views.js";
 import { heldViewKeys, runSwapProbe } from "./serve-swap-probe.js";
 import { createThreadProfileResponder } from "./serve-thread-profile.js";
 import { createViewEvents, VIEW_EVENTS_PATH, type ViewEvents } from "./view-events.js";
@@ -106,7 +106,7 @@ import { BOARD_PROJECTION_IDLE_INTERVAL_MS } from "./board-worker.js";
 import { buildBatchedGithub, type GhFailureReason, type GitHub } from "./status.js";
 import { fleetRuntimeHealthTelemetry, readFleetRuntimeHealth, type FleetRuntimeHealth } from "./fleet-runtime-health.js";
 import { buildInstanceGatewayRoutes, CORE_INSTANCE, DEFAULT_INSTANCE_STATE_BASE, instanceStateRoot, livenessInstances, watchInstanceLiveness, type InstanceGatewayOptions } from "./instance-gateway.js";
-import { createReadModelWorker, READ_MODEL_VIEWS, readModelStatusView, versionsReadViews, type ReadModelInstance, type ReadModelWorkerHandle, type ReadModelWorkerOptions } from "./read-model-worker.js";
+import { createReadModelWorker, READ_MODEL_VIEWS, versionsReadViews, type ReadModelInstance, type ReadModelWorkerHandle, type ReadModelWorkerOptions } from "./read-model-worker.js";
 import { createRetirementReadTracker, CONSOLE_CACHED_READ_PATHS, ROUTE_READS_STEP, buildRouteReadsRoute, createRouteReadRollup, type RouteReadRollup } from "./route-read-rollup.js";
 import { startViewRetirementGate, VIEW_RETIREMENT_GATE_STEP } from "./view-retirement-gate.js";
 import { buildOperatorAgentAnswer, buildOperatorAgentAnswerRoute, readInboxAnswerEvidence } from "./operator-agent-answer.js";
@@ -176,7 +176,7 @@ import { startLoopStallProfiler, type LoopStallProfiler, type LoopStallProfilerO
 import { monitorEventLoopDelay } from "node:perf_hooks";
 import { asyncGit, checkServiceFreshness } from "./self-sync.js";
 import { boundGitCall, GATEWAY_FETCH_TIMEOUT_MS } from "./git-fetch-retry.js";
-import { serveBoardCatalogs, reloadServePlan, touchesReloadablePlan, type PlanSourceHolder } from "./serve-plan-reload.js";
+import { adoptBoardCatalogs, readBoardCatalogs, serveBoardCatalogs, reloadServePlan, touchesReloadablePlan, type PlanSourceHolder } from "./serve-plan-reload.js";
 import { publishThreadPlan } from "./thread-plan.js";
 import { serveOnlyAdvanceIn, serveOnlyVerdict, type ServeOnlyAdvanceReader } from "./serve-own-code.js";
 import { changedPathsSince, serveRestartRelevant, touchesPerRequestPath, type ChangedPathsRead, type ChangedPathsReader } from "./serve-restart-relevance.js";
@@ -261,7 +261,7 @@ import {
 import { operatorIdentityFromFile, type OperatorIdentityFileIo } from "./operator-identity-file.js";
 import { DEFAULT_HOST_INSTANCE_REGISTRY_PATH, InstanceRegistryError, parseInstanceRegistry, requirePrimaryInstance } from "./instance-registry.js";
 import { daemonInstallationRegistry, startProcessInstallationBudget } from "./installation-budget-start.js";
-import { GoLiveError, readShadowEvidence, requestGoLive, type GoLiveWiring } from "./onboarding-golive.js";
+import { GoLiveError, overlayGoLiveTarget, readShadowEvidence, requestGoLive, type GoLiveWiring } from "./onboarding-golive.js";
 import {
   INSTANCES_VIEW_NAME,
   legacyRegistryBody,
@@ -2132,10 +2132,12 @@ export function buildOnboardingGoLiveRoutes(deps: ServeDeps,
           const actor = verifiedActor(req);
           if (!actor) return sendJson(res, 403, { error: "verified_operator_required" });
           try {
-            const registryRepository = onboardingGoLive ? onboardingGoLive.registryRepository
+            const registryTarget = onboardingGoLive ? onboardingGoLive.registryTarget
+              : (deps.questionsRoot ? overlayGoLiveTarget(deps.questionsRoot) : undefined);
+            const registryRepository = registryTarget !== undefined ? onboardingGoLive?.registryRepository
               : deps.onboardingGoLive?.registryRepository ?? deps.assistantRepository ?? requirePrimaryInstance(registry).repo;
             const receipt = await requestGoLive({ instance: instance.name, actor }, {
-              ...(onboardingGoLive ?? deps.onboardingGoLive), registryRepository, stateDir, ledgerPath: deps.ledgerPath,
+              ...(onboardingGoLive ?? deps.onboardingGoLive), registryTarget, registryRepository, stateDir, ledgerPath: deps.ledgerPath,
             });
             sendJson(res, 202, receipt);
           } catch (cause) {
@@ -2946,7 +2948,7 @@ function assembleServeRoutes(
   const routeReads = deps.routeReadRollup ?? createRouteReadRollup();
   const retirementReads = createRetirementReadTracker(routeReads);
   const viewEvents = createViewEvents({ names: [...READ_MODEL_VIEWS.map((view) => view.name), NOW_VIEW_NAME, INSTANCES_VIEW_NAME, INBOX_VIEW_NAME, FEEDBACK_VIEW_NAME, NEEDS_YOU_VIEW_NAME, WORKSTREAMS_VIEW_NAME, ACTIONS_VIEW_NAME, HOST_VIEW_NAME, AGENT_VIEW_NAME, INCIDENTS_VIEW_NAME, TASK_VIEW_NAME, CODE_HEALTH_VIEW_NAME, INBOX_THREAD_VIEW_NAME, INBOX_THREADS_VIEW_NAME, CHANGES_VIEW_NAME],
-    servedByDefault: [readModelStatusView.name, AGENT_VIEW_NAME, INBOX_THREAD_VIEW_NAME, INBOX_THREADS_VIEW_NAME, CHANGES_VIEW_NAME],
+    servedByDefault: VIEWS_SERVED_BY_DEFAULT,
     ...(readModel ? { readModel } : {}), every: deps.readModel?.every, log: deps.log, onSubscribers: (change, n, reason) => routeReads.stream("views", change, n, reason) });
   // Captured ONCE (this function runs once per process); the shell and GET /v1/version close over it.
   // See resolveConsoleSha for why not per request.
@@ -3113,7 +3115,7 @@ function assembleServeRoutes(
   // The shadow compares the worker's badge with the undecorated legacy one; only the served badge carries decisions.
   // W1-T13455: the inbox-thread view (built on demand by the worker since P4-T10) is mounted and served with no switch entry.
   let viewProbeReader: ViewProbeReader | undefined;
-  const shadowed = withViewShadow(readModel, { readModel, servedByDefault: [readModelStatusView.name, AGENT_VIEW_NAME, INBOX_THREAD_VIEW_NAME, INBOX_THREADS_VIEW_NAME, CHANGES_VIEW_NAME], onServed: routeReads.served,
+  const shadowed = withViewShadow(readModel, { readModel, servedByDefault: VIEWS_SERVED_BY_DEFAULT, onServed: routeReads.served,
     onAnswer: (view, ...answer) => { retirementReads.onAnswer(view); deps.onViewAnswer?.(view, ...answer); },
     onProbeReader: (reader) => { viewProbeReader = reader; },
     readModelViews: [...READ_MODEL_VIEWS.map((view) => view.name), NOW_VIEW_NAME, INSTANCES_VIEW_NAME, INBOX_VIEW_NAME, FEEDBACK_VIEW_NAME, NEEDS_YOU_VIEW_NAME, WORKSTREAMS_VIEW_NAME, ACTIONS_VIEW_NAME, HOST_VIEW_NAME, AGENT_VIEW_NAME, INCIDENTS_VIEW_NAME, TASK_VIEW_NAME, CODE_HEALTH_VIEW_NAME, INBOX_THREAD_VIEW_NAME, INBOX_THREADS_VIEW_NAME, CHANGES_VIEW_NAME],
@@ -3401,9 +3403,10 @@ export function startIncidentInvariantsMonitor(
   deps: NonNullable<ServeDeps["incidentInvariants"]> & { log?: ServiceOptions["log"] } = {},
 ): (() => void) & { stallProfiler: LoopStallProfiler } {
   const readLedger = deps.readLedger;
-  // W1-T13828: the tail parses and holds only the lines some rule reads.
+  // W1-T13828: the tail parses and holds only the lines some rule reads. It keeps its window across a rotation, which
+  // archives most of those rows: the rules look back minutes to hours, and a busy file rotates every few minutes.
   const liveRows = readLedger ? () => readLedger(ledgerPath)
-    : createLiveLedgerTail(ledgerPath, INCIDENT_INVARIANTS_TAIL_RETAIN_MS, { keepLine: INCIDENT_INPUT_LINE });
+    : createLiveLedgerTail(ledgerPath, INCIDENT_INVARIANTS_TAIL_RETAIN_MS, { keepLine: INCIDENT_INPUT_LINE, keepAcrossRotation: true });
   const writeLedger = deps.writeLedger ?? appendLedger;
   const eventLoopLag = deps.eventLoopLag
     ?? createEventLoopLagMonitor(systemClock, () => monitorEventLoopDelay({ resolution: SERVE_LOOP_LAG_RESOLUTION_MS }));
@@ -3789,9 +3792,9 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
       holders: memory.holders,
       sample: async (holders) => {
         // W1-T13684: each holder in its own turn, a large one in slices, so the sample never holds the request loop.
-        const sample = await sampleServeMemorySliced(holders, {
+        const sample = { ...await sampleServeMemorySliced(holders, {
           usage: deps.serveMemory?.usage, headroom: deps.serveMemory?.headroom, workerHeaps: await readWorkerHeaps(liveThreads()),
-        });
+        }), uptime_s: Math.round(process.uptime()), ...(consoleSha === CONSOLE_SHA_UNKNOWN ? {} : { boot_head_sha: consoleSha }) };
         publishServe("serve-steady");
         const child = await readModel?.processMemory?.();
         return child ? { ...sample, child_processes: [child] } : sample;
@@ -3844,6 +3847,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     return outcome;
   };
   const swapProbesRun = new Set<string>();
+  const swapProbeSettle = {};
   // W1-T17589: the supervisor's over-budget ask; the read-model child answers the same ask for its own threads.
   const profileGenerationThreads = createThreadProfileResponder("generation", (step, extra) => deps.log?.(step, extra));
   // W1-T14986: the supervisor's hook listener answers webhooks off this thread; this generation gives it its config
@@ -3861,7 +3865,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
       if (hookChannel && !stopHookConfigPush) stopHookConfigPush = startGithubHookConfigPush(hookChannel, () => githubHookConfigOf(deps), (step, extra) => deps.log?.(step, extra));
     },
     swapProbe: (request) => void runSwapProbe(request, { reader: routeAssembly.viewProbeReader(), heldKeys: (view) => heldViewKeys(readModel?.bodies, view),
-      ledgerPath: deps.ledgerPath, seen: swapProbesRun, log: deps.log }),
+      ledgerPath: deps.ledgerPath, seen: swapProbesRun, settle: swapProbeSettle, log: deps.log }),
     shed: () => analyticsCache.shed(),
     restore: (reason) => void analyticsCache.restore(reason),
     shedWorkers,
@@ -3936,11 +3940,14 @@ export function buildServeServer(deps: ServeDeps): Server {
   return assembleServeServer(deps).server;
 }
 
-/** Production boot boundary: await the first GitHub App mint before binding. `ready` never rejects and is absent
- *  without App refresh, so Serve stays fail-open without the empty-token startup race. */
+/** Production boot boundary: await the first GitHub App mint and adopt the catalog before binding.
+ *  App readiness never rejects; an unreadable catalog retains its qualified public-plan fallback. */
 export async function buildReadyServeServer(deps: ServeDeps): Promise<Server> {
   const assembly = assembleServeServer(deps);
   if (assembly.githubAppReady) await assembly.githubAppReady;
+  const catalogs = await readBoardCatalogs(() => deps.board.planSource?.state === "unavailable" ? undefined : deps.board.plan,
+    dirname(deps.board.ledgerPath));
+  adoptBoardCatalogs(deps.board, catalogs);
   return assembly.server;
 }
 // ── CLI glue: port + token resolution (kept here, not run-task.ts, so both are unit-testable

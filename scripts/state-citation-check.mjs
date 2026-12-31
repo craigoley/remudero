@@ -3,7 +3,7 @@
 //
 // A durable record — a census, a governing document, a numbered constraint set — belongs in a
 // tracked file, never in gitignored state/: that tree is swept by design (sweepStaleTempDirs,
-// scratchReap, reapStaleWorktrees, container recreation), so a tracked file citing a state/*.md
+// reapStaleWorktrees, container recreation), so a tracked file citing a state/*.md
 // path by reference eventually points at nothing. This scans every git-tracked file for a
 // state/*.md-shaped citation and refuses one that is neither pre-existing (recorded with a reason
 // in scripts/state-citation-baseline.json) nor marked, in its own citing block, as recording that
@@ -236,7 +236,7 @@ function main(argv) {
     }
     console.error(
       "\nA durable record belongs in a TRACKED file, not gitignored state/ -- state/ is swept by " +
-        `design (sweepStaleTempDirs, scratchReap, reapStaleWorktrees, container recreation) and a ` +
+        `design (sweepStaleTempDirs, reapStaleWorktrees, container recreation) and a ` +
         "citation into it will eventually point at nothing. Move the content into a tracked file " +
         `and cite that instead. If this citation is itself recording that the path is unrecoverable, ` +
         `say so in the citing line or the lines around it (the word "unrecoverable"). Otherwise, if ` +

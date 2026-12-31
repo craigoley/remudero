@@ -14,7 +14,7 @@ const ENV_LITERAL = /(["'`])(RMD_[A-Z0-9_]+|REMUDERO_[A-Z0-9_]+)\1/g;
 const ENV_DOT_ACCESS = /(?<![\w$])(?:[$A-Z_a-z][$\w]*)?[eE][nN][vV]\s*(?:\?\.|\.)\s*(RMD_[A-Z0-9_]+|REMUDERO_[A-Z0-9_]+)(?![\w$])/g;
 
 export function srcFiles(): string[] {
-  return execFileSync("git", ["ls-files", "src/*.ts", "src/**/*.ts"], { cwd: REPO_ROOT, encoding: "utf8" })
+  return execFileSync("git", ["ls-files", "src/*.ts", "src/**/*.ts"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\n")
     .filter(Boolean);
 }

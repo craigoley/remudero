@@ -56,8 +56,8 @@ function plane<T>(clockMs?: () => number) {
   return { read: (input: T) => started.read(input), stop: () => started.stop(), requests: () => requests };
 }
 
-function oldGeneration<T>(facts: T, publishedAtMs: number, generation = 100): ReadGeneration<T> {
-  return freezeReadGeneration({ generation, source: "worker", publishedAtMs, settledAtMs: publishedAtMs, facts });
+function oldGeneration<T>(facts: T, readStartedAtMs: number, generation = 100): ReadGeneration<T> {
+  return freezeReadGeneration({ generation, source: "worker", readStartedAtMs, settledAtMs: readStartedAtMs, facts });
 }
 
 function facts(views: OpenPrView[] = [], tag = "tick"): TickReadFacts & { tag: string } {
@@ -144,7 +144,7 @@ test("W1-T12754 criterion 2: a pass that misses the generation is served the rea
     assert.equal(p.requests(), 1, "the worker receives one request, not two");
     assert.equal(pass.prelude?.tick_read_source, "joined");
     assert.equal(pass.prelude?.tick_read_miss, "stale");
-    assert.equal(pass.prelude?.snapshot_published_at_ms, tick.publishedAtMs);
+    assert.equal(pass.prelude?.snapshot_published_at_ms, tick.readStartedAtMs);
     const stages = pass.prelude?.stages as Record<string, number>;
     assert.ok(stages.tick_read >= READ_DELAY_MS - 20, `the tick_read stage ends when that read settles (${stages.tick_read})`);
     assert.equal(tickRead.lastServe()?.source, "joined");
@@ -178,7 +178,7 @@ test("W1-T12754 criterion 4: a joined read requested longer than the age bound b
   const read = (input: { tag: string }): Promise<ReadGeneration<{ tag: string }>> => {
     reads++;
     if (input.tag === "in-flight") return new Promise((resolve) => { settle = resolve; });
-    return Promise.resolve(freezeReadGeneration({ generation: 50 + reads, source: "worker", publishedAtMs: nowMs,
+    return Promise.resolve(freezeReadGeneration({ generation: 50 + reads, source: "worker", readStartedAtMs: nowMs,
       settledAtMs: nowMs, facts: input }));
   };
   const clock = clockFromMillisFn(() => nowMs);
@@ -188,7 +188,7 @@ test("W1-T12754 criterion 4: a joined read requested longer than the age bound b
   void readTick({ tag: "in-flight" });
   const pass = serve();
   nowMs += TICK_READ_MAX_AGE_MS + 1;
-  settle(freezeReadGeneration({ generation: 9, source: "worker", publishedAtMs: 1_000_000, settledAtMs: nowMs,
+  settle(freezeReadGeneration({ generation: 9, source: "worker", readStartedAtMs: 1_000_000, settledAtMs: nowMs,
     facts: { tag: "in-flight" } }));
   assert.deepEqual(await pass, { tag: "own" }, "the pass reads its own");
   assert.equal(serve.lastServe()?.source, "own_read");
@@ -202,7 +202,7 @@ test("W1-T12754 criterion 4: a joined read requested longer than the age bound b
   void readTick({ tag: "in-flight" });
   const served = atBound();
   nowMs += TICK_READ_MAX_AGE_MS;
-  settle(freezeReadGeneration({ generation: 10, source: "worker", publishedAtMs: 2_000_000, settledAtMs: nowMs,
+  settle(freezeReadGeneration({ generation: 10, source: "worker", readStartedAtMs: 2_000_000, settledAtMs: nowMs,
     facts: { tag: "in-flight" } }));
   assert.deepEqual(await served, { tag: "in-flight" });
   assert.equal(atBound.lastServe()?.source, "joined");
@@ -229,8 +229,8 @@ test("W1-T12754 criterion 5: through the daemon's wiring a full pass sends no se
     assert.ok(disposed.length > 0, JSON.stringify(pass.ledger.map((row) => row.step)));
     for (const row of disposed) {
       assert.ok(Number(row.snapshot_age_ms) >= AGO_MS - 1_000,
-        `snapshot_age_ms ${String(row.snapshot_age_ms)} is measured from the read's publishedAtMs ${tick.publishedAtMs}`);
+        `snapshot_age_ms ${String(row.snapshot_age_ms)} is measured from readStartedAtMs ${tick.readStartedAtMs}`);
     }
-    assert.equal(pass.prelude?.snapshot_published_at_ms, tick.publishedAtMs);
+    assert.equal(pass.prelude?.snapshot_published_at_ms, tick.readStartedAtMs);
   } finally { await p.stop(); }
 });

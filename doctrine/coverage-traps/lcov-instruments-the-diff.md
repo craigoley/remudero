@@ -1,4 +1,4 @@
-- **Before trusting `diff-coverage: OK`, prove the lcov INSTRUMENTS the changed files —
+- **Before you trust `diff-coverage: OK`, prove the lcov instruments the changed files:
   `grep -c '^SF:<path>$' <lcov>` must be non-zero for every source file in the diff.** A scoped run
   whose suites never import a changed file emits no records for it, so "every added source line lcov
   instruments is covered" is trivially true over an EMPTY SET. This is the vacuous-pass family, not

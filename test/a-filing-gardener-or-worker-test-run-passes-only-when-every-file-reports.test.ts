@@ -107,9 +107,8 @@ async function unitTestCheck(repo: GitRepo, sandboxDir: string): Promise<{ resul
     runId: "w1-t8380-run",
     taskId: "W1-T8380",
     env: { RMD_OPENWEIGHT_API_KEY: "fixture", PATH: `${sandboxDir}:${process.env.PATH ?? "/usr/bin:/bin"}` },
-    // The fixture already replaces bwrap. Off Linux, explicitly simulate that same Linux boundary;
-    // native Linux still takes the production default, which never receives a platform override.
-    runCheck: process.platform === "linux" ? undefined : input => runOpenWeightCheck({ ...input, platform: "linux" }),
+    // The pass-through bwrap fixture drives the real runner and judge on every host.
+    runCheck: input => runOpenWeightCheck({ ...input, platform: "linux" }),
     fetchImpl: async (_input, init) => {
       if (++turn === 1) {
         return Response.json({ choices: [{ message: { tool_calls: [{

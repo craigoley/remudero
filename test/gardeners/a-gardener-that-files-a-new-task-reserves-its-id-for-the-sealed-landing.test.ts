@@ -203,14 +203,14 @@ test("W1-T12222 criterion 3: such a checkout refuses a land with a path outside 
 
 test("W1-T12222 criterion 4: while a new file waits behind an open landing pull request, `reservationHolderDrift` reads its reservation as held", async (t) => {
   const w = world(t);
-  const first = await gardenCheckoutAsync(w.checkoutOpts("hot-file", true));
+  const first = await gardenCheckoutAsync(w.checkoutOpts("scout", true));
   try {
     const opened = (await fileOne(first, w.ids.mint)).result;
     assert.deepEqual([typeof opened, opened, w.gh.creates.length], ["string", w.gh.creates[0], 1], "the first new file opens the landing PR");
   } finally {
     await first.dispose();
   }
-  const second = await gardenCheckoutAsync(w.checkoutOpts("hot-file", true));
+  const second = await gardenCheckoutAsync(w.checkoutOpts("scout", true));
   try {
     const { id, result } = await fileOne(second, w.ids.mint);
     assert.ok(isGardenLandWaiting(result), "the second new file waits behind the open landing PR");
@@ -364,10 +364,10 @@ test("W1-T12222 criterion 8: `daemonGardenWorkspace` declares the route for the 
     log: (step: string, extra: Record<string, unknown> = {}) => void w.rows.push({ ...extra, step }) };
   const landingBranch = await taskFilesLandingBranchAsync({ owner: "acme", repo: "remudero" });
   // Listed from the code: every gardener that reserves a task id and whose every land is a new file under plan/tasks.d.
-  // ci-friction, hot-file, flow-remedy, scout and papercuts hold a wait in their state; flow, selector-shadow and
+  // ci-friction, flow-remedy, scout and papercuts hold a wait in their state; flow, selector-shadow and
   // host-resource read a land through `landedPrUrl`, which returns the reference of a waiting filing. The flake-incident
   // gardener files through the selector-shadow checkout.
-  const declared: GardenName[] = ["ci-friction", "hot-file", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource", "papercuts"];
+  const declared: GardenName[] = ["ci-friction", "flow-remedy", "scout", "flow", "selector-shadow", "host-resource", "papercuts"];
   // Every other gardener keeps its own branch: gate also lands .github/workflows/ci-gate.yml, and the rest edit task files
   // they do not file, reserve no id, or land other files (knowledge, test, config, export, plan, machine-judge ...).
   const own = GARDEN_NAMES.filter((name) => !declared.includes(name));

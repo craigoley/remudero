@@ -1,0 +1,26 @@
+# P108 — minted by R167 (RETRO-1798736967519). Highest prior id was P107 across the records and the MASTER-PLAN index.
+# `readRetroLedgerNdjson` (src/lib/retro.ts) reads the live ledger first and then archives from the newest back, and stops when it has kept
+# RETRO_LEDGER_MAX_BYTES (96 MiB). `buildGather` then takes the OLDEST 40 runs after the marker (RETRO_MAX_RUNS_PER_PASS). When the retro falls
+# far enough behind, the read stops before it reaches the marker, and the runs that pass should settle first are the ones it did not read.
+# `gatherRuns` skips a run with no `run.start` row, so nothing marks the gap, and `consumedThroughTs` moves the marker past it.
+# R167 evidence, one gather, marker 2026-12-30T12:04:07Z:
+#   - the earliest run printed started at 14:36Z. W1-T20054's run of 14:30Z, which R164 and R166 listed as a refused trailer, is absent;
+#   - R166 expected 77 of its ships again, and 54 came back;
+#   - R166 read a $2.83 `retro.synthesized` row stamped 23:55Z on 12-30, and R167 has no `retro` row, though that run's start is still seen;
+#   - the read dropped 9,712 rows and left 72 archives unopened (R166: 1,859 and 57).
+# Why the gap is hard to see: rotation carries some steps forward in the live ledger, `run.start` among them (newest 200 rows) and
+# `retro.synthesized` not. So old rows of carried steps are always present, and `oldest_kept_ts` and G-17's "Window covered" name those rows, not how
+# far back the read is complete. The scope note says old rows were dropped but not whether they fall after the marker.
+# The cause is inferred from the code and these readings. The ledger row that would confirm it (`retro.ledger_read.truncated`) is not in the gather.
+# It gets worse by itself: 40 runs is about four hours of work here, and the lag read 14.7, 20.4 and 27.6 hours at R165, R166 and R167.
+# Remedy: read forward from the marker, since the pass needs only the oldest 40 runs (`openLedgerUnion` already takes `windows`). Otherwise compute
+# the time from which every archive was read, and when it is later than the marker print the unread span and record it with the marker.
+# Distinct from P72 (a column does not state its coverage): here runs are lost for good. Distinct from P104 (no Architect commit): here one is
+# written from a partial read. Distinct from P54 (two windows differ): here one window has a hole at its start. P70 is the opposite, a repeat.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
+# identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P108
+title: 'The retro''s bounded ledger read can end inside its own window, and the marker then moves past runs it never saw'
+status: open
+falsifier: 'grep: windowHeadUnread in src/lib/retro.ts'
+source: 'R167 mint'

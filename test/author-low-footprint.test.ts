@@ -7,7 +7,8 @@ import {test} from 'node:test';
 import {fileURLToPath} from 'node:url';
 
 const subject = '#scripts/lib/author-low-footprint.mjs';
-type AuthorModule = {authorPublicationIdentity: Function; authorCommitTrailers: Function; authorEnvironment: Function; completeTestResult: Function};
+type AuthorModule = {authorPublicationIdentity: Function; authorCommitTrailers: Function; authorEnvironment: Function; completeTestResult: Function;
+  main: (argv: string[], deps: object) => number};
 type CaptureStep = (file: string, args: string[], opts: object) => object;
 async function loadAuthor() {
   const authorPath = '#scripts/preflight-author.mjs';
@@ -200,7 +201,8 @@ test('low-footprint author never uses an unslotted fallback after capacity refus
 });
 
 type Verdict = {state: string; message: string};
-async function driveTrailerGate(t: {after: (fn: () => void) => void}, deps: {publication?: Verdict; trailers?: unknown}, withJudge = true) {
+async function driveTrailerGate(t: {after: (fn: () => void) => void},
+  deps: {publication?: Verdict & {headSha?: string; baseSha?: string}; trailers?: unknown}, withJudge = true) {
   const {makeRuntimeFixture} = await import('#test/helpers/native-runtime-fixture.js');
   const f = makeRuntimeFixture(); t.after(() => f.cleanup());
   const author = await loadAuthor();
@@ -212,7 +214,10 @@ async function driveTrailerGate(t: {after: (fn: () => void) => void}, deps: {pub
   let status: number;
   try {
     status = await runLowFootprintAuthor(args, {root: f.dir, platform: 'darwin', ...author,
-      publicationIdentity: () => {calls.push('publication'); return deps.publication ?? {state: 'passed', message: 'ok'};},
+      publicationIdentity: (input: object, git: unknown) => {
+        calls.push('publication');
+        return deps.publication ?? author.authorPublicationIdentity(input, git);
+      },
       ...(withJudge ? {commitTrailers: (input: object, git: unknown) => {
         calls.push('trailers'); seen.push(input, {git: typeof git});
         if (deps.trailers instanceof Error) throw deps.trailers;
@@ -305,4 +310,48 @@ test('W1-T16439 criterion 6: low-footprint refuses to run without a commit-trail
   assert.equal(run.status, 3);
   assert.deepEqual(run.calls, ['publication']);
   assert.match(run.receipt.error, /no commit-trailer judge/);
+});
+
+test('W1-T19959 criterion 1: low-footprint refuses an unjudged or refused commit-trailer result before test work starts', async t => {
+  for (const trailers of [undefined, {state: 'refused', message: 'trailer refused'}]) {
+    const run = await driveTrailerGate(t, {trailers});
+    assert.equal(run.status, 3);
+    assert.equal(run.receipt.publicationIdentity.state, 'passed');
+    assert.equal(run.receipt.verdict, 'refused');
+    assert.match(run.receipt.error, /commit trailers (unjudged|refused)/);
+    assert.deepEqual(run.calls, ['publication', 'trailers']);
+    assert.equal(existsSync(join(run.root, 'coverage')), false);
+  }
+});
+
+test('W1-T19959 criterion 2: low-footprint judge receives the admitted publication identity and its verdict controls the run', async t => {
+  // Distinct sentinel SHAs show which object supplies the range. The real admission
+  // function returns the same SHAs it receives from Git.
+  const headSha = '1'.repeat(40), baseSha = '2'.repeat(40);
+  const publication = {state: 'passed', message: 'admitted range', headSha, baseSha};
+  for (const state of ['passed', 'refused']) {
+    const trailers = {state, message: `trailer judgment: ${state}`};
+    const run = await driveTrailerGate(t, {publication, trailers});
+    assert.deepEqual(run.seen, [{root: run.root, headSha, baseSha}, {git: 'function'}]);
+    assert.deepEqual(run.receipt.commitTrailers, trailers);
+    assert.deepEqual(run.calls, state === 'passed' ? ['publication', 'trailers', 'admit', 'slot'] : ['publication', 'trailers']);
+  }
+});
+
+test('W1-T19959 criterion 3: full-author path retains its existing validation flow', async t => {
+  const {makeRuntimeFixture} = await import('#test/helpers/native-runtime-fixture.js');
+  const f = makeRuntimeFixture(); t.after(() => f.cleanup());
+  const author = await loadAuthor();
+  let selections = 0;
+  const status = author.main(['--dry-run'], {root: f.dir, select: () => {
+    selections++;
+    return {fullRun: false, suites: ['test/a.test.ts'], reasons: ['ordinary author fixture']};
+  }});
+  const receipt = JSON.parse(readFileSync(join(f.dir, 'coverage/preflight-author.json'), 'utf8'));
+  assert.equal(status, 0);
+  assert.equal(selections, 1);
+  assert.equal(receipt.publicationIdentity.state, 'unknown-target');
+  assert.equal(receipt.commitTrailers.state, 'passed');
+  assert.equal(receipt.verdict, 'not-run');
+  assert.deepEqual(receipt.steps, []);
 });

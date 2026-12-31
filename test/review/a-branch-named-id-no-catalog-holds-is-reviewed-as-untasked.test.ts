@@ -31,7 +31,8 @@ async function review(id: string, options: {
   catalog?: "absent" | "found" | "unreadable";
 } = {}) {
   const root = mkdtempSync(join(tmpdir(), "rmd-branch-id-review-"));
-  const exitCausePath = join(root, "exit-cause");
+  const exitDir = mkdtempSync(join(tmpdir(), "rmd-review-exit-"));
+  const exitCausePath = join(exitDir, "cause");
   let captured: Parameters<NonNullable<ReviewCommandDeps["runReview"]>>[0] | undefined;
   const holds: Parameters<NonNullable<ReviewCommandDeps["publishUnreadHold"]>>[0][] = [];
   let pending = 0;
@@ -72,6 +73,7 @@ async function review(id: string, options: {
     return { code, captured, holds, pending, rows, exitCause };
   } finally {
     rmSync(root, { recursive: true, force: true });
+    rmSync(exitDir, { recursive: true, force: true });
   }
 }
 
@@ -177,4 +179,16 @@ test("W1-T16664 criterion 3: held branch ids retain their record and an unreadab
   ] as const satisfies ReadonlyArray<readonly [Partial<TaskDispatchHoldSources>, string]>) {
     assert.equal((await postedHold("ad-hoc-repair", sources)).outcome, expected);
   }
+});
+
+test("W1-T10345: rmd review keys a pull request by its own number or branch, never by another one's PR trailer", async () => {
+  const foreign = `PR-${PR - 1}`;
+  const untasked = await review("ad-hoc-repair", { trailer: foreign });
+  assert.equal(untasked.code, 0);
+  assert.equal(untasked.captured?.task.id, `PR-${PR}`);
+  const tasked = await review("W1-T999999", { trailer: foreign, catalog: "found" });
+  assert.equal(tasked.code, 0);
+  assert.equal(tasked.captured?.task.id, "W1-T999999");
+  assert.equal(tasked.captured?.criteriaFromTaskRecord, true, "the branch's task supplies the criteria");
+  for (const result of [untasked, tasked]) assert.deepEqual(result.rows.filter(row => row.task_id === foreign), []);
 });

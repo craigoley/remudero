@@ -40,7 +40,7 @@
 // the defect and message (from `acceptanceAuthorTimeCheck`/`acceptanceBlockDiagnostics`, verbatim
 // — design item (ii), W1-T1060) printed to stderr.
 
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { parseArgs } from "node:util";
 import { pathToFileURL } from "node:url";
@@ -942,7 +942,6 @@ function gateBodyGuardRefusal({ body, headRefName, taskAcceptanceForId }) {
  * closed: no match, two matches, a non-test path or a fixture is refused as before.
  * @param {readonly { claim: string, proof: string }[]} criteria
  * @param {string} root
- * @returns {{ ok: false, defect: "grep-proof-target-missing", message: string } | undefined}
  */
 export function bodyProofTargetMissing(criteria, root = REPO_ROOT) {
   return bodyProofTargets(criteria, root).refusal;
@@ -953,10 +952,10 @@ export function bodyProofTargetMissing(criteria, root = REPO_ROOT) {
  * message names the move.
  * @param {readonly { claim: string, proof: string }[]} criteria
  * @param {string} root
- * @returns {{ refusal?: { ok: false, defect: "grep-proof-target-missing", message: string }, notes: string[] }}
  */
 function bodyProofTargets(criteria, root) {
   const notes = [];
+  const defects = [];
   for (let index = 0; index < criteria.length; index++) {
     const proof = (criteria[index]?.proof ?? "").trim();
     const whitelisted = parseWhitelistedProof(proof);
@@ -974,19 +973,26 @@ function bodyProofTargets(criteria, root) {
       resolution !== undefined && "unresolved" in resolution && resolution.unresolved === "ambiguous"
         ? ` Its basename names ${resolution.candidates.length} tests (${resolution.candidates.join(", ")}), so it cannot be resolved by basename.`
         : "";
-    return {
-      notes,
-      refusal: {
-        ok: false,
-        defect: "grep-proof-target-missing",
-        message:
+    defects.push({
+      criterion: index + 1,
+      proof,
+      defect: "grep-proof-target-missing",
+      why:
           `criterion ${index + 1}'s grep proof names \`${target}\`, which does not exist at this head. ` +
           "The path is absent, not the criterion failed — it is likely stale (renamed or removed since " +
           `this body was written).${ambiguous} Point the proof at the file's current path.`,
-      },
-    };
+    });
   }
-  return { notes };
+  return {
+    notes,
+    defects,
+    refusal: defects.length === 0 ? undefined : {
+      ok: false,
+      defect: defects[0].defect,
+      defects,
+      message: defects.map(({ why }) => why).join(" "),
+    },
+  };
 }
 
 /**
@@ -1010,28 +1016,34 @@ function authorTimeProofShapeRefusal(body, result, criteriaFromHeadPlan = false,
   if (criteriaFromHeadPlan) return result;
   const criteria = parseAcceptanceBlock(body);
   const targets = bodyProofTargets(criteria, root);
-  if (targets.refusal !== undefined) return targets.refusal;
   if (targets.notes.length > 0) result = { ...result, message: `${result.message} (${targets.notes.join("; ")})` };
-  const defects = [];
+  const defects = [...targets.defects];
   criteria.forEach((criterion, index) => {
     const proof = criterion.proof ?? "";
     const criterionNumber = index + 1;
     const wrapped = wrappedGrepPattern(proof);
     if (wrapped !== undefined) {
-      defects.push(
-        `criterion ${criterionNumber} wraps its grep pattern in ${wrapped.delimiter}; ` +
+      defects.push({
+        criterion: criterionNumber, proof, defect: "proof-shape",
+        why: `criterion ${criterionNumber} wraps its grep pattern in ${wrapped.delimiter}; ` +
           `use: grep: ${wrapped.bare} in <path>`,
-      );
+      });
     }
     if (parseWhitelistedProof(proof) === null) {
-      defects.push(`criterion ${criterionNumber} cannot execute: ${proofShapeReason(proof)}`);
+      defects.push({
+        criterion: criterionNumber, proof, defect: "proof-shape",
+        why: `criterion ${criterionNumber} cannot execute: ${proofShapeReason(proof)}`,
+      });
     }
   });
   if (defects.length === 0) return result;
   return {
     ok: false,
-    defect: "proof-shape",
-    message: `${result.message}. ${defects.join("; ")}.`,
+    defect: defects[0].defect,
+    defects,
+    message: targets.defects.length === defects.length
+      ? defects.map(({ why }) => why).join(" ")
+      : `${result.message}. ${defects.map(({ why }) => why).join("; ")}.`,
   };
 }
 
@@ -1065,6 +1077,25 @@ export function resolveEventPath(flagValue, env = process.env) {
       };
 }
 
+function reportRefusal(defect, message, defects) {
+  if (!process.env.GITHUB_ACTIONS) return;
+  const escapeCommand = (value) => String(value).replaceAll("%", "%25").replaceAll("\r", "%0D").replaceAll("\n", "%0A");
+  const annotation = defects === undefined ? message : defects.map(({ criterion, proof, defect: name, why }) =>
+    `criterion ${criterion}: ${proof} (${name}) — ${why}`).join("\n");
+  process.stdout.write(`::error title=acceptance-author-gate (${escapeCommand(defect)})::${escapeCommand(annotation)}\n`);
+  if (!process.env.GITHUB_STEP_SUMMARY) return;
+  const cell = (value) => String(value).replaceAll("&", "&amp;").replaceAll("<", "&lt;")
+    .replaceAll(">", "&gt;").replaceAll("|", "&#124;").replaceAll("`", "&#96;").replace(/\r\n|\r|\n/g, "<br>");
+  const rows = (defects ?? [{ criterion: "—", proof: "—", why: message }])
+    .map(({ criterion, proof, why }) => `| ${cell(criterion)} | ${cell(proof)} | ${cell(why)} |`);
+  try {
+    appendFileSync(process.env.GITHUB_STEP_SUMMARY,
+      `\n## acceptance-author-gate (${cell(defect)})\n\n| Criterion | Proof | Why |\n| --- | --- | --- |\n${rows.join("\n")}\n\n${cell(message)}\n`);
+  } catch (error) {
+    console.error(`acceptance-author-gate: could not write step summary: ${error.message}`);
+  }
+}
+
 /** @param {string[]} argv @param {{ root?: string, readOpsScope?: OpsScopeReader }} [options] */
 export function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMergeBase } = {}) {
   const { values } = parseArgs({
@@ -1075,14 +1106,17 @@ export function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMerg
   if (!resolved.ok) {
     console.error(resolved.message);
     process.exitCode = 1;
+    reportRefusal("event-path-missing", resolved.message);
     return;
   }
   const eventPath = resolved.eventPath;
 
   const payload = readEventPayload(eventPath);
   if (!payload.readable) {
-    console.error(`acceptance-author-gate: REFUSED — unreadable event payload: ${payload.reason}`);
+    const message = `acceptance-author-gate: REFUSED — unreadable event payload: ${payload.reason}`;
+    console.error(message);
     process.exitCode = 1;
+    reportRefusal("event-payload-unreadable", message);
     return;
   }
 
@@ -1143,6 +1177,7 @@ export function main(argv, { root = REPO_ROOT, readOpsScope = readOpsScopeAtMerg
     if (!result.ok) {
       console.error(`acceptance-author-gate: REFUSED (${result.defect}) — ${result.message}`);
       process.exitCode = 1;
+      reportRefusal(result.defect, result.message, result.defects);
       return;
     }
 

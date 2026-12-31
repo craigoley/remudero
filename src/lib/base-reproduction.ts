@@ -8,6 +8,8 @@ export interface BaseProbeFile {
   duration_ms: number;
   cached: boolean;
   reason?: string;
+  /** The failing tests the probe ran by name. Absent: it ran the whole file. A pass answers only for these tests. */
+  tests?: string[];
 }
 export type BaseProbeResult = readonly BaseProbeFile[] & { setup_error?: string; reason?: string };
 export const BASE_REPRODUCTION_MAX_FILES = 64; // PRIMARY CONTROL: bound probe work and row size.
@@ -71,6 +73,25 @@ export function topLevelTapFailures(output: string): TapFailure[] {
   return failures;
 }
 
+export function testsReproducedAcrossJobs(failures: readonly (Failure & { jobId?: string })[]): {
+  test: string; file: string; checks: string[];
+}[] {
+  const observations = new Map<string, { test: string; file: string; jobs: Map<string, string> }>();
+  for (const { name, logTail, jobId } of failures) {
+    if (!jobId) continue;
+    for (const { test, location } of topLevelTapFailures(logTail)) {
+      if (!test || !location) continue;
+      const file = posix.normalize(location.replace(/^file:\/\//, "").replaceAll("\\", "/"));
+      const key = JSON.stringify([test, file]);
+      const observation = observations.get(key) ?? { test, file, jobs: new Map<string, string>() };
+      observation.jobs.set(jobId, name);
+      observations.set(key, observation);
+    }
+  }
+  return [...observations.values()].filter(({ jobs }) => jobs.size >= 2)
+    .map(({ test, file, jobs }) => ({ test, file, checks: [...jobs.values()] }));
+}
+
 /** The text a log tail names its failing files in: each column-0 block's own location, else (an annotation tail
  *  carries no key) that block's own lines; and FLAKE-RETRY-FILES lines. A tail with no `not ok` is read whole. */
 function failingFileEvidence(logTail: string): string[] {
@@ -107,17 +128,42 @@ export function failingRuleSuitesFromCiFailures(failures: readonly Failure[]): s
   return [...new Set(suites.map((suite) => posix.normalize(suite)).filter((suite) => /^test\/.+\.test\.ts$/.test(suite)))];
 }
 
+/** A checkout-relative `.test.ts` path out of any path that holds one. */
+function probedTestFile(path: string): string | undefined {
+  const start = path.search(/(?:^|\/)test\//);
+  if (start < 0) return undefined;
+  const file = posix.normalize(path.slice(start).replace(/^\//, ""));
+  // W1-T7848: the probe runs only `.test.ts` suites, so any other path would grade the whole set unrunnable.
+  return file.startsWith("test/") && file.endsWith(".test.ts") ? file : undefined;
+}
+
+/** The failing tests CI's own log names in each file, so main can be asked about those tests alone. A file is left out when a
+ *  failure that names it carries no location, or is the file itself failing to load: its failing tests are then not all known. */
+export function failingTestTitles(failures: readonly Failure[]): Map<string, string[]> {
+  const titles = new Map<string, Set<string>>();
+  const unnamed: string[] = [];
+  for (const { logTail } of failures) for (const failure of topLevelTapFailures(logTail)) {
+    const file = failure.location === undefined ? undefined
+      : probedTestFile(failure.location.replace(/^file:\/\//, "").replaceAll("\\", "/"));
+    if (file === undefined || failure.test === "" || failure.test.endsWith(".test.ts")) unnamed.push(failure.lines.join("\n"));
+    else titles.set(file, (titles.get(file) ?? new Set()).add(failure.test.replace(/\\([\\#])/g, "$1")));
+  }
+  return new Map([...titles].filter(([file]) => !unnamed.some((text) => text.includes(file)))
+    .map(([file, names]) => [file, [...names].sort()]));
+}
+
+/** Whether a recorded probe answers for these failures: a whole-file run and any failure do, and a pass of named tests does
+ *  only while every failing test of the file is among them. */
+export function probeAnswers(probe: BaseProbeFile, titles: ReadonlyMap<string, readonly string[]>): boolean {
+  if (probe.tests === undefined || probe.outcome !== "passes") return true;
+  return titles.get(probe.file)?.every((title) => probe.tests!.includes(title)) === true;
+}
+
 export function baseReproductionFiles(failures: readonly Failure[]): string[] {
   const named = failingRuleSuitesFromCiFailures(failures);
   // A rule-checks red whose log names its failed suites probes only those; one without the line keeps today's read.
   const read = named.length === 0 ? failures : failures.filter((failure) => failure.name !== RULE_CHECKS_CHECK);
-  const files = failingTestFilesFromCiFailures(read).flatMap((path) => {
-    const start = path.search(/(?:^|\/)test\//);
-    if (start < 0) return [];
-    const file = posix.normalize(path.slice(start).replace(/^\//, ""));
-    // W1-T7848: the probe runs only `.test.ts` suites, so any other path would grade the whole set unrunnable.
-    return file.startsWith("test/") && file.endsWith(".test.ts") ? [file] : [];
-  });
+  const files = failingTestFilesFromCiFailures(read).flatMap((path) => probedTestFile(path) ?? []);
   return [...new Set([...named, ...files])];
 }
 
@@ -137,6 +183,22 @@ export function probeCacheKey(mainSha: string, file: string): string {
   return `${mainSha}:${file}`;
 }
 
+/** Keeps a probe for later readers. A pass of named tests never replaces a whole-file answer, which says more, and adds its
+ *  tests to an earlier pass of others at the same main. */
+export function rememberProbe(cache: Map<string, BaseProbeFile>, mainSha: string, probe: BaseProbeFile): void {
+  const key = probeCacheKey(mainSha, probe.file);
+  const held = cache.get(key);
+  if (probe.tests === undefined || probe.outcome !== "passes" || held === undefined || held.outcome === "unrunnable") cache.set(key, probe);
+  else if (held.tests !== undefined && held.outcome === "passes") cache.set(key, { ...probe, tests: [...new Set([...held.tests, ...probe.tests])].sort() });
+}
+
+/** The recorded probes that answer for one pull request's failures. */
+export function probesFor(cache: ReadonlyMap<string, BaseProbeFile>, failures: readonly Failure[]): ReadonlyMap<string, BaseProbeFile> {
+  if (![...cache.values()].some((probe) => probe.tests !== undefined)) return cache;
+  const titles = failingTestTitles(failures);
+  return new Map([...cache].filter(([, probe]) => probeAnswers(probe, titles)));
+}
+
 export function probeCacheFromLedger(lines: readonly Row[]): Map<string, BaseProbeFile> {
   const cache = new Map<string, BaseProbeFile>();
   for (const line of lines) {
@@ -144,9 +206,10 @@ export function probeCacheFromLedger(lines: readonly Row[]): Map<string, BasePro
         typeof line.setup_error === "string") continue;
     for (const probe of line.files) {
       if (!probe || typeof probe.file !== "string" || !["fails", "passes", "absent", "unrunnable"].includes(probe.outcome)) continue;
-      cache.set(probeCacheKey(line.main_sha, probe.file), {
+      rememberProbe(cache, line.main_sha, {
         file: probe.file, outcome: probe.outcome, duration_ms: typeof probe.duration_ms === "number" ? probe.duration_ms : 0,
         cached: true, ...(typeof probe.reason === "string" ? { reason: boundedBaseProbeReason(probe.reason) } : {}),
+        ...(Array.isArray(probe.tests) ? { tests: probe.tests.map(String) } : {}),
       });
     }
   }
@@ -171,9 +234,27 @@ export function mainFailingTestFiles(lines: readonly Row[]): Set<string> {
   return files;
 }
 
+/** The newest main commit whose own required checks all finished green, from the newest health row alone: the live log keeps
+ *  one, and it names that commit even while main's head is still being judged. Main's push run runs every test. */
+export function mainCiGreenSha(lines: readonly Row[]): string | undefined {
+  const newest = lines.findLast((line) => line.step === "main.health.observed");
+  return newest?.ci_state === "green" && typeof newest.ci_sha === "string" ? newest.ci_sha : undefined;
+}
+
 /** The probe ran this file and stopped it at its time limit. Any other unrunnable outcome says nothing about the file. */
 const PROBE_TIMED_OUT = /^LoopBoundedChildTimeout\b/;
 const probeTimedOut = (probe: BaseProbeFile) => probe.outcome === "unrunnable" && typeof probe.reason === "string" && PROBE_TIMED_OUT.test(probe.reason);
+
+/** This head's newest probe row that covers every file, narrowed to those files; none when its setup failed. */
+function newestProbeOf(
+  lines: readonly Row[], pr: { prNumber: number; headSha: string }, files: readonly string[],
+): { main_sha: string; files: BaseProbeFile[] } | undefined {
+  const covers = (line: Row) => line.step === "sweep.base_reproduction" && line.pr_number === pr.prNumber && line.head_sha === pr.headSha &&
+    Array.isArray(line.files) && files.every((file) => (line.files as BaseProbeFile[]).some((probe) => probe?.file === file));
+  const newest = lines.findLast(covers);
+  if (files.length === 0 || newest === undefined || typeof newest.main_sha !== "string" || newest.setup_error !== undefined) return undefined;
+  return { main_sha: newest.main_sha, files: (newest.files as BaseProbeFile[]).filter((probe) => files.includes(probe?.file)) };
+}
 
 /** The probe row that already answered this head's red: its newest one that covers every file, when each of them passed on
  *  main or ran into the probe's time limit. A main that moved since cannot have caused a red the head already had, so the
@@ -183,11 +264,9 @@ const probeTimedOut = (probe: BaseProbeFile) => probe.outcome === "unrunnable" &
 export function standingClearProbe(
   lines: readonly Row[], pr: { prNumber: number; headSha: string }, files: readonly string[],
 ): { main_sha: string; files: BaseProbeFile[]; verdict: "clear" | "unrunnable" } | undefined {
-  const covers = (line: Row) => line.step === "sweep.base_reproduction" && line.pr_number === pr.prNumber && line.head_sha === pr.headSha &&
-    Array.isArray(line.files) && files.every((file) => (line.files as BaseProbeFile[]).some((probe) => probe?.file === file));
-  const newest = lines.findLast(covers);
-  if (files.length === 0 || newest === undefined || typeof newest.main_sha !== "string" || newest.setup_error !== undefined) return undefined;
-  const probes = (newest.files as BaseProbeFile[]).filter((probe) => files.includes(probe?.file));
+  const newest = newestProbeOf(lines, pr, files);
+  if (newest === undefined) return undefined;
+  const probes = newest.files;
   const verdict = decideBaseReproduction(files, probes);
   if (verdict !== "clear" && verdict !== "unrunnable") return undefined;
   const unanswered = probes.filter((probe) => probe.outcome === "unrunnable");
@@ -196,6 +275,21 @@ export function standingClearProbe(
   if (!unanswered.every((probe) => probeTimedOut(probe) && !failedForHead(probe.file))) return undefined;
   const failing = mainFailingTestFiles(lines);
   return files.some((file) => failing.has(file)) ? undefined : { main_sha: newest.main_sha, files: probes, verdict };
+}
+
+/** The answer that stands for this head although main has moved: a clear one (`standingClearProbe`), or else this head's newest
+ *  probe when it is partial and a file of it passed on main that main is not known to fail now. That file's red is the
+ *  pull request's own, whatever main does with the others, so the fix round starts as it does while main stands still. */
+export function standingProbe(
+  lines: readonly Row[], pr: { prNumber: number; headSha: string }, files: readonly string[],
+): { main_sha: string; files: BaseProbeFile[]; verdict: "clear" | "unrunnable" | "partial" } | undefined {
+  const clear = standingClearProbe(lines, pr, files);
+  if (clear !== undefined) return clear;
+  const newest = newestProbeOf(lines, pr, files);
+  if (newest === undefined) return undefined;
+  const failing = mainFailingTestFiles(lines);
+  if (decideBaseReproduction(files, newest.files) !== "partial") return undefined;
+  return newest.files.some((probe) => probe.outcome === "passes" && !failing.has(probe.file)) ? { ...newest, verdict: "partial" } : undefined;
 }
 
 /** Test files a probe found failing at a main sha whose own CI main health then judged green: the probe's

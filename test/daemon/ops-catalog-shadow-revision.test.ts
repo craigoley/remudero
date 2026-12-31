@@ -188,7 +188,7 @@ test("W1-T11769 criterion 4: compositeCatalogRevisionKey( in src/lib/daemon.ts n
   assert.equal(text.includes(compositeCatalogRevisionKey(PUBLIC_1, OPS_1)), false, "the key is never logged");
 });
 
-test("W1-T11769 criterion 1: the per-tick source replaces the fixed snapshot without a snapshot read", async () => {
+test("W1-T11769 criterion 1: the per-tick source is compared without a read of its own", async () => {
   const plan = planOf([opsTask("OPS-1")]);
   const shim = ghShim([{ when: "api repos/acme/ops", stdout: "{}" }]);
   const priorPath = process.env.PATH;
@@ -199,7 +199,6 @@ test("W1-T11769 criterion 1: the per-tick source replaces the fixed snapshot wit
     const run = await drive({
       secondaryCatalogShadowSource: () => okSource(plan),
       primaryPlanCommit: () => PUBLIC_1,
-      secondaryPlanForShadow: null,
     });
     assert.deepEqual(run.rows.map((row) => row.outcome), ["compared"]);
     assert.equal(shim.calls().length, 1, "a tick with a per-tick source never awaits a snapshot read");
@@ -208,11 +207,4 @@ test("W1-T11769 criterion 1: the per-tick source replaces the fixed snapshot wit
     else process.env.PATH = priorPath;
     fs.rmSync(shim.dir, { recursive: true, force: true });
   }
-});
-
-test("W1-T11769 criterion 1: a fixed snapshot with no per-tick source keeps its W1-T11600 row shape", async () => {
-  const run = await drive({ secondaryPlanForShadow: planOf([opsTask("OPS-1")]), primaryPlanCommit: () => PUBLIC_1 });
-  assert.equal(run.rows.length, 1);
-  assert.deepEqual(Object.keys(run.rows[0]).sort(), ["basis", "combined_candidate_count", "displaced_primary_count",
-    "outcome", "primary_candidate_count", "secondary_candidate_count"]);
 });

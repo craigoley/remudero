@@ -56,7 +56,7 @@ test("W1-T18572 criterion 2: the three suites the short run left out of #23595 a
     "test/baked-supervisor-inputs.test.ts",
     "test/github/the-mac-read-broker-says-when-its-installed-copy-is-old.test.ts",
   ];
-  const paths = execFileSync("git", ["-C", REPO_ROOT, "ls-files", "src/"], { encoding: "utf8" }).split("\n").filter((path) => path.endsWith(".ts"));
+  const paths = execFileSync("git", ["-C", REPO_ROOT, "ls-files", "src/"], { encoding: "utf8", maxBuffer: 1 << 28 }).split("\n").filter((path) => path.endsWith(".ts"));
   const files = Object.fromEntries([...paths, ...left].map((path) => [path, readFileSync(join(REPO_ROOT, path), "utf8")]));
   assert.deepEqual(narrow("src/lib/spawn-helper.ts", files).narrow, left);
 });
@@ -71,7 +71,7 @@ test("W1-T18572 criterion 3: a suite that follows imports without saying where i
   assert.equal(followsImportsUndeclared(`readFileSync(join(${"dirname(file)"}, "x.ts"), "utf8");`), false, "a fixed path follows nothing");
   assert.deepEqual(narrow("test/plain.test.ts", { "test/plain.test.ts": "", [CENSUS]: "" }).narrow, ["test/plain.test.ts"]);
 
-  const suites = execFileSync("git", ["-C", REPO_ROOT, "ls-files", "test/"], { encoding: "utf8" }).split("\n").filter((path) => path.endsWith(".test.ts"));
+  const suites = execFileSync("git", ["-C", REPO_ROOT, "ls-files", "test/"], { encoding: "utf8", maxBuffer: 1 << 28 }).split("\n").filter((path) => path.endsWith(".test.ts"));
   assert.ok(suites.length > 1000, "positive control: the listing saw this repository's suites");
   assert.deepEqual(suites.filter((path) => followsImportsUndeclared(readFileSync(join(REPO_ROOT, path), "utf8"))), [],
     `each of these follows imports by reading files: name its starting files in a "// ${CLOSURE} src/lib/x.ts" line, or "none — why"`);

@@ -40,7 +40,8 @@ test("a newer duplicate survives after its older copy leaves the retained window
 
     assert.equal(read.ndjson, JSON.stringify(duplicate), "the live copy must replace the evicted archive copy");
     assert.equal(read.rowsKept, 1);
-    assert.equal(read.droppedRows, 2);
+    assert.equal(read.droppedRows, 0);
+    assert.equal(read.unreadRotations, 1);
     assert.equal(read.duplicatesCollapsed, 0, "an evicted identity cannot suppress a newer copy");
     assert.equal(read.dedupeEntriesPeak, 1);
   } finally {
@@ -149,10 +150,11 @@ test("retro eviction opens one live cursor rather than restarting it for every d
 test("771 rotations complete under a 128 MiB old-space ceiling and a bounded young generation", () => {
   const { root, state } = stateDir("retro-771-rotations-");
   try {
+    const rowsPerRotation = 200;
     let index = 0;
     for (let rotation = 0; rotation < 771; rotation += 1) {
       const lines: string[] = [];
-      for (let row = 0; row < 200; row += 1, index += 1) {
+      for (let row = 0; row < rowsPerRotation; row += 1, index += 1) {
         lines.push(JSON.stringify({
           ts: "2026-09-01T00:00:00.000Z",
           run_id: `R${index}`,
@@ -182,7 +184,7 @@ test("771 rotations complete under a 128 MiB old-space ceiling and a bounded you
       'const heapLimit = getHeapStatistics().heap_size_limit;',
       'assert.ok(heapLimit <= (128 + 3 * 8) * 1024 * 1024, `total heap ceiling was ${heapLimit} bytes`);',
       `const read = await readRetroLedgerNdjson(${JSON.stringify(state)}, { maxBytes: 2 * 1024 * 1024 });`,
-      "process.stdout.write(JSON.stringify({ rowsKept: read.rowsKept, droppedRows: read.droppedRows, dedupeEntriesPeak: read.dedupeEntriesPeak, heapUsed: process.memoryUsage().heapUsed, heapLimit }));",
+      "process.stdout.write(JSON.stringify({ rowsKept: read.rowsKept, droppedRows: read.droppedRows, unreadRotations: read.unreadRotations, dedupeEntriesPeak: read.dedupeEntriesPeak, heapUsed: process.memoryUsage().heapUsed, heapLimit }));",
     ].join("\n");
     const env = { ...process.env, NODE_V8_COVERAGE: undefined };
     const child = spawnSync(
@@ -194,7 +196,7 @@ test("771 rotations complete under a 128 MiB old-space ceiling and a bounded you
     assert.equal(child.signal, null, child.stderr);
     assert.equal(child.status, 0, child.stderr);
     const result = JSON.parse(child.stdout) as Record<string, number>;
-    assert.equal(result.rowsKept! + result.droppedRows!, index);
+    assert.equal(result.rowsKept! + result.droppedRows! + result.unreadRotations! * rowsPerRotation, index);
     assert.ok(result.dedupeEntriesPeak! < index / 40, `peak Set entries were ${result.dedupeEntriesPeak}`);
     assert.ok(result.heapUsed! < 128 * 1024 * 1024, `child used ${result.heapUsed} heap bytes`);
     assert.ok(result.heapLimit! <= (128 + 3 * 8) * 1024 * 1024, `total heap ceiling was ${result.heapLimit} bytes`);

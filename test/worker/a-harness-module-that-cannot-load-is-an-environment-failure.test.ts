@@ -127,7 +127,6 @@ async function daemonWith(failure: (start: number) => Error | undefined, waits =
   const calls: string[] = [];
   const sleeps: number[] = [];
   const merged = new Set<string>();
-  const escalations: string[] = [];
   const summary = await runDaemon(loadPlanFromYaml(planYaml(["W9-T1", "W9-T2"]), "module-load.fixture.yaml"), {
     ...hostIndependentDaemonDeps(),
     refreshMerged: () => (id) => merged.has(id),
@@ -139,13 +138,12 @@ async function daemonWith(failure: (start: number) => Error | undefined, waits =
       merged.add(id);
       return { taskId: id, runId: `${id}-run`, merged: true, costUsd: 0, verdict: "merged" };
     },
-    onSpawnInfraBlocked: ({ reason }) => { escalations.push(reason); },
     sleep: async (ms) => { sleeps.push(ms); },
     checkStop: () => (sleeps.length >= waits ? "the test is over" : undefined),
     now: () => new Date(NOW),
     log: (step, extra = {}) => { rows.push({ step, ...extra }); },
   }, { laneCount: 1, max: 100, pollIntervalMs: 1_000 });
-  return { summary, rows, calls, sleeps, merged, escalations };
+  return { summary, rows, calls, sleeps, merged };
 }
 
 /** The verdict row a real run writes when the harness throws `error` at it. */
@@ -237,14 +235,14 @@ test("W1-T9854: a run child that cannot load its modules defers instead of stopp
   assert.notEqual(summary.stopReason, "error", summary.stopDetail);
 });
 
-test("W1-T9854: a child that never loads is tried ever less often, and its cause is reported once", async () => {
+test("W1-T9854: a child that never loads is tried ever less often, and each try names its cause", async () => {
   const errors = [await childThatRuns(PROGRAMS.cjsGone), await childThatRuns(PROGRAMS.cjsGone)].map(({ error }) => error);
   assert.equal(errors[0]!.message, errors[1]!.message, "two runs lost to one cause say the same");
-  const { summary, calls, sleeps, escalations } = await daemonWith((start) => errors[start % 2], 6);
+  const { summary, calls, sleeps, rows } = await daemonWith((start) => errors[start % 2], 6);
   assert.notEqual(summary.stopReason, "error", summary.stopDetail);
   assert.deepEqual(sleeps, [1_000, 2_000, 4_000, 8_000, 16_000, 32_000]);
   assert.equal(calls.length, sleeps.length, "one start for each wait");
-  assert.equal(escalations.length, 1, escalations.join("\n"));
+  assert.deepEqual(rows.filter((row) => row.step === "daemon.spawn_infra_blocked").map((row) => row.reason), calls.map(() => errors[0]!.message));
 });
 
 test("W1-T9854: invariant:other-failures-unchanged — a failure with no module-load code is charged as before", async () => {
@@ -269,8 +267,8 @@ test("W1-T9854: invariant:other-failures-unchanged — a failure with no module-
     assert.match(error.message, /^run child run-W9-T1-\S+ lost: the child exited \(1\) in state /);
     assert.equal(runChildModeEvidence(rows).current.lost, 1);
     assert.equal((error as { reasonClass?: unknown }).reasonClass, undefined);
-    const { rows: daemonRows, escalations, calls } = await daemonWith(() => error);
+    const { rows: daemonRows, calls } = await daemonWith(() => error);
     assert.ok(calls.length >= 1, "the daemon started the task");
-    assert.deepEqual([daemonRows.filter((row) => row.step === "daemon.spawn_infra_blocked"), escalations], [[], []]);
+    assert.deepEqual(daemonRows.filter((row) => row.step === "daemon.spawn_infra_blocked"), []);
   }
 });

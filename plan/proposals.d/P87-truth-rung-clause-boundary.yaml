@@ -2,6 +2,7 @@
 # Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Remedy (moved from DEBT (17) by R161): end a clause at a sentence boundary in the truth rung's extractor.
 # R123 is UNEXAMINED on 32 lines a tenth time.
 id: P87
 title: 'The plan-state truth rung''s extractor ends a clause only at an em dash or semicolon, never at a sentence'

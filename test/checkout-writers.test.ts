@@ -24,7 +24,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AddressInfo } from "node:net";
-import { test } from "node:test";
+import { test as nodeTest } from "node:test";
 import { buildPanelGraphRoutes, reconcileFeedbackEntries } from "../src/lib/panel-graph.js";
 import { createService } from "../src/lib/service.js";
 import { buildDeployLogger } from "../src/lib/deployer.js";
@@ -33,6 +33,23 @@ import { listFeedback, setFeedbackStatus } from "../src/lib/feedback.js";
 import { LANDING_BRANCH } from "../src/lib/feedback-landing.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import type { GitHub } from "../src/lib/status.js";
+
+function privateHomeFor(run: () => unknown) {
+  return async () => {
+    const priorHome = process.env.HOME;
+    const home = mkdtempSync(join(tmpdir(), "rmd-private-home-"));
+    process.env.HOME = home;
+    try {
+      await run();
+    } finally {
+      if (priorHome === undefined) delete process.env.HOME;
+      else process.env.HOME = priorHome;
+      rmSync(home, { recursive: true, force: true });
+    }
+  };
+}
+
+const test = (name: string, run: () => unknown) => nodeTest(name, privateHomeFor(run));
 
 /** A `gh` stand-in so PR-open/list/merge never reaches real GitHub, while the `git` half runs for
  *  real against the fixture's local bare origin — the injection shape test/feedback-landing.test.ts
@@ -56,7 +73,7 @@ const GIT_ENV = {
 };
 
 function git(dir: string, ...args: string[]): string {
-  return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: GIT_ENV });
+  return execFileSync("git", ["-C", dir, ...args], { encoding: "utf8", env: { ...GIT_ENV, HOME: process.env.HOME } });
 }
 
 /** A throwaway repo with a local bare origin and one feedback entry, committed. Defaults to
@@ -70,9 +87,9 @@ function fixtureRepo(
   status = "proposed",
 ): { root: string; bare: string; id: string; cleanup: () => void } {
   const bare = mkdtempSync(join(tmpdir(), "rmd-ep-origin-"));
-  execFileSync("git", ["init", "--quiet", "--bare", "-b", "main", bare], { encoding: "utf8", env: GIT_ENV });
+  execFileSync("git", ["init", "--quiet", "--bare", "-b", "main", bare], { encoding: "utf8", env: { ...GIT_ENV, HOME: process.env.HOME } });
   const root = mkdtempSync(join(tmpdir(), "rmd-ep-root-"));
-  execFileSync("git", ["init", "--quiet", "-b", "main", root], { encoding: "utf8", env: GIT_ENV });
+  execFileSync("git", ["init", "--quiet", "-b", "main", root], { encoding: "utf8", env: { ...GIT_ENV, HOME: process.env.HOME } });
   mkdirSync(join(root, "plan", "feedback"), { recursive: true });
   writeFileSync(
     join(root, "plan", "feedback", `${id}.yaml`),
@@ -106,7 +123,7 @@ function mergedGithub(): GitHub {
 
 // ── WRITER 1: the reconcile path ─────────────────────────────────────────────────────
 
-test("WRITER 1: a merged-proposal reconcile leaves the working tree CLEAN", () => {
+test("W1-T19454 criterion 3: the writer tests keep their clean-tree and landing assertions — WRITER 1: a merged-proposal reconcile leaves the working tree CLEAN", () => {
   const f = fixtureRepo();
   try {
     assert.equal(porcelain(f.root), "", "precondition: the fixture starts clean");

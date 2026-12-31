@@ -77,7 +77,7 @@ test("CENSUS: every existing test/ fixture that seeds a config for loadConfig wr
   // code" — that is why this file is the one self-referential exception, not a loophole in what
   // the real census covers.
   const SELF = "test/config-fixture-path-parity.test.ts";
-  const tracked = execFileSync("git", ["-C", REPO_ROOT, "ls-files", "test"], { encoding: "utf8" })
+  const tracked = execFileSync("git", ["-C", REPO_ROOT, "ls-files", "test"], { encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\n")
     .filter((f) => f.endsWith(".test.ts") && f !== SELF);
   assert.ok(tracked.length > 100, "the sweep must actually see the real test/ population, not an empty glob");

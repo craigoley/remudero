@@ -106,7 +106,8 @@ test("W1-T12836 criterion 1: the default commit-file reader really asks GitHub f
     { when: `repos/acme/remudero/commits/${SHA("b")}`, stdout: JSON.stringify({ sha: SHA("b") }) },
   ], () => withHandCommitFiles({ owner: "acme", repo: "remudero" }, read, []));
   assert.ok(out.ok);
-  assert.deepEqual(out.interventions[0]!.evidence!.files, ["src/lib/sweep.ts", "README.md"]);
+  assert.deepEqual(out.interventions[0]!.evidence, { commit: SHA("a"), files: ["src/lib/sweep.ts", "README.md"], files_total: 2, insertions: 10, deletions: 4 },
+    "the line counts come with the files, so the large question need not ask for them");
   assert.equal(out.interventions[1]!.evidence!.files_unread, `commit ${SHA("b")} answered no file list`);
   assert.ok(out.interventions[2]!.evidence!.files_unread, "a failed gh read is named, never an empty file list");
   assert.equal(out.interventions[2]!.evidence!.files, undefined);
@@ -160,7 +161,7 @@ test("W1-T12836 criterion 2: a merged session PR on a run branch of a task the f
     { when: "api graphql", stdout: JSON.stringify({ data: { repository: { p7: { ...FLEET_NODE, commits: { nodes: [] } } } } }) },
   ], async (calls) => {
     const r = await readOperatorInterventions({ owner: "acme", repo: "remudero" }, [7], 0, [FLEET_FAILED]);
-    assert.match(calls().find((c) => c.includes("api graphql"))!, /additions deletions parents\(first:1\) \{ totalCount nodes \{ oid \} \}/);
+    assert.match(calls().find((c) => c.includes("api graphql"))!, /committedDate parents\(first:1\) \{ totalCount nodes \{ oid \} \}/);
     assert.deepEqual(calls().filter((c) => c.includes("files(first:100)")).map((c) => c.match(/number:\d+/g)), [["number:18001"]]);
     return r;
   });
@@ -192,7 +193,7 @@ test("the hand-work count reads every pull request opened in its window, not onl
   assert.deepEqual(refused, { ok: false, reason: "fix-lane pull request page 2 is unreadable" });
 });
 
-test("W1-T12836 criterion 2: the daemon's async inventory hands the ledger to the reader and fills new hand pushes' files", async () => {
+test("W1-T12836 criterion 2: the daemon's async inventory hands the ledger to the reader and fills new hand pushes' files", async (t) => {
   const records: LedgerRecord[] = [FLEET_FAILED];
   const [push] = interventionsFromPullRequest(18000, FLEET_NODE, 0);
   let seen: readonly LedgerRecord[] | undefined;
@@ -200,9 +201,9 @@ test("W1-T12836 criterion 2: the daemon's async inventory hands the ledger to th
     owner: "acme", repo: "remudero", mintTaskId: () => "W1-T1", ledgerRecords: () => records, planState: () => ({ tasks: [] }),
     prOutcomes: () => new Map(),
     interventions: (_prs, sinceMs, ledger) => { seen = ledger; return { ok: true, interventions: [push!, ...handBuildsFromPullRequests([SESSION_PR], ledger, sinceMs)] }; },
-    commitFiles: async () => [{ path: "src/lib/sweep.ts", additions: 2, deletions: 1 }],
+    commitFiles: async () => [{ path: "src/lib/sweep.ts", additions: 2, deletions: 1 }], changeFiles: async () => ["src/lib/sweep.ts"],
   };
-  const spec = fixLaneGardenSpec({ repoRoot: ".", stateDir: ".", clock: fixedClock(NOW), log: () => {},
+  const spec = fixLaneGardenSpec({ repoRoot: ".", stateDir: tmp(t, "hand-evidence"), clock: fixedClock(NOW), log: () => {},
     openWorkspace: () => { throw new Error("unexpected workspace"); } }, sources);
   const inv = await spec.inventoryAsync!() as ReturnType<typeof fixLaneInventoryOf>;
   assert.equal(seen, records);

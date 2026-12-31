@@ -17,6 +17,19 @@ export type ScopeReroute = { paths: string[]; attribution: RedAttribution };
  *  contract lacked. That row keeps the round's contract revision, so a moved record never holds the head. */
 export const SCOPE_CONTRACT_MOVED_SUBTYPE = "scope_contract_moved";
 
+/** BACKSTOP: bound path lists in fix ledger rows. Git's staging decisions use the full list. */
+export const FIX_LEDGER_PATH_CAP = 20;
+
+/** Both `fix.commit_refused` and `fix.done` record the first 20 undeclared paths and count any remaining paths. */
+export function undeclaredPathsLedgerFields(undeclared: readonly string[]): Record<string, unknown> {
+  if (undeclared.length === 0) return {};
+  const omitted = undeclared.length - FIX_LEDGER_PATH_CAP;
+  return {
+    undeclared: undeclared.slice(0, FIX_LEDGER_PATH_CAP),
+    ...(omitted > 0 ? { undeclared_omitted: omitted } : {}),
+  };
+}
+
 export type ScopeAtCatalogMain =
   | { declared: string[]; undeclared: string[]; commit: string }
   | { unreadable: string };

@@ -723,12 +723,6 @@ test("W1-T12114 unknown cwd evidence holds", async () => {
     ["cwd becomes unknown", (w) => (w.ports.beforeSecondRead = () => void (w.state.cwd = { state: "unknown" })), "cwd_unknown"],
     ["descendants unknown", (w) => (w.ports.beforeSecondRead = () => void (w.state.descendants = { state: "unknown" })), "descendants_unknown"],
     ["process unknown", (w) => (w.ports.beforeSecondRead = () => void w.proc.set(PRIOR_PID, "unknown")), "process_unknown"],
-    ["worktree list unreadable", (w) => {
-      const g = w.ports.git;
-      w.ports.beforeSecondRead = () => {
-        w.ports.git = async (args, opts) => (args[0] === "worktree" ? { status: 128, stdout: "", stderr: "locked" } : g(args, opts));
-      };
-    }, "cwd_unknown"],
   ];
   for (const [name, arrange, reason] of cases) {
     const v = makeWorld();
@@ -770,6 +764,29 @@ test("W1-T12114 unknown cwd evidence holds", async () => {
   assert.equal(defaultProbeProcess(holder, { hostname: () => HOST, isPidAlive: () => true, startTime: () => Date.now() }), "reused");
   assert.equal(defaultProbeProcess(holder, { hostname: () => HOST, isPidAlive: () => true, startTime: () => null }), "alive");
   assert.equal(defaultProbeProcess({ ...holder, startedAt: iso(Date.now() + 60_000) }, { hostname: () => HOST }), "alive", "this process is alive and not reused");
+});
+
+test("an unreadable worktree registration names registration_unknown", async (t) => {
+  const w = makeWorld();
+  t.after(w.cleanup);
+  w.writePriorLock();
+  const id = await authorized(w);
+  const git = w.ports.git;
+  w.ports.beforeSecondRead = () => {
+    w.ports.git = async (args, opts) => args[0] === "worktree"
+      ? { status: 128, stdout: "", stderr: "locked" }
+      : git(args, opts);
+  };
+
+  const result = await apply(w, id);
+  assert.equal(result.outcome, "held");
+  assert.equal(result.reason, "cwd_unknown");
+  assert.equal(result.durable, true);
+  const written = receipts(w, "held");
+  assert.equal(written.length, 1);
+  assert.deepEqual((written[0]!.liveness as Row).cwd_census, { state: "unknown", reason: "registration_unknown" });
+  assert.equal(receipts(w, "released").length, 0);
+  assert.deepEqual(receiptFiles(w), []);
 });
 
 test("W1-T12114 concurrent apply releases once", async () => {

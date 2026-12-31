@@ -48,7 +48,7 @@
       "id": "sonnet-5-6-low-vs-5-5",
       "capability": "balanced",
       "after": "sonnet-5-6-vs-5-5",
-      "afterSettled": 340,
+      "afterSettled": 200,
       "pairedBuilds": true,
       "startedOn": "2026-12-27",
       "arms": {

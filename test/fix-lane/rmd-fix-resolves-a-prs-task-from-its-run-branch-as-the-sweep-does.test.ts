@@ -164,3 +164,11 @@ test("W1-T12702 criterion 4: no trailer and a branch that names no task is still
   assert.ok(String(refusal(o)).includes(UNRECOVERABLE), `refused as ${String(refusal(o))}`);
   assert.equal(o.dispatched, false);
 });
+
+test("W1-T10345: rmd fix reads the run branch when the body trailer names another pull request", async (t) => {
+  const o = await observe(t, { body: `Remudero-Task: PR-${PR - 1}\n`, head: "run-W1-T12544-1794625576000",
+    files: ["src/lib/a.ts"], reviewed: ["W1-T12544"] });
+  assert.equal(o.view.taskId, "W1-T12544");
+  assert.deepEqual(o.view.unmetCriteria.map((c) => c.claim), ["W1-T12544 claim"]);
+  assert.ok(o.dispatched, "the router reached the dispatch");
+});

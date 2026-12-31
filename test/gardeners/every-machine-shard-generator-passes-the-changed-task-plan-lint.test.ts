@@ -30,7 +30,6 @@ import {
   renderCommentCompressionShard, renderDefuseShard, renderFalsePositiveShard, renderHeadroomShard, type GateGardenAction,
 } from "#src/lib/gate-gardener.js";
 import { consumerShardYaml, type ConsumerFiling } from "#src/lib/host-resource-gardener.js";
-import { hotFileRemedy, hotFileShardYaml, type HotFilePrice } from "#src/lib/hot-file-gardener.js";
 import {
   MACHINE_SHARD_LINT_OPTIONS, machineShardLintRefusal, renderMachineShard, type MachineShardSpec,
 } from "#src/lib/machine-filing.js";
@@ -39,6 +38,7 @@ import {
 } from "#src/lib/measurement-cadence.js";
 import { papercutGardenSpec } from "#src/lib/papercuts.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
+import { renderRewriteTask } from "#src/lib/plain-language-gardener.js";
 import type { LedgerRecord } from "#src/lib/retro.js";
 import { scoutShard } from "#src/lib/scout-gardener.js";
 import { sessionDraftRecord } from "#src/lib/triage-session-drafts.js";
@@ -237,12 +237,6 @@ function hostResourceShards(): string[] {
   return [consumerShardYaml(filing, "W1-T998341")];
 }
 
-function hotFileShards(): string[] {
-  const files = ["scripts/test-tier-manifest.json", "scripts/comment-load-baseline.json", "docs/ci-friction-garden-log.md", ".gitignore"];
-  assert.deepEqual(files.map((f) => hotFileRemedy(f)), ["generate-in-ci", "split-per-entry", "append-only", "merge-driver"]);
-  return files.map((file) => hotFileShardYaml({ file, minutes: 40, rounds: 3, prs: 5, inferredMinutes: 0, recordedMinutes: 40 } as HotFilePrice, "W1-T998342"));
-}
-
 function papercutShards(t: TestContext): string[] {
   const root = tempRoot(t, "census-papercuts");
   const workspace = {
@@ -296,8 +290,8 @@ export interface CensusMember {
 /** One member per call site of the shared writer. A new call site needs a member here, and a declaration there. */
 export const CENSUS: readonly CensusMember[] = [
   { name: "ci-friction", module: "src/lib/ci-friction-gardener.ts", writer: "renderMachineShard", render: () =>
-    [["check", "ci-log:coverage-ratchet"], ["fix_refusal", "census-precheck"]].map(([kind, name]) => ciFrictionShardYaml({
-      price: { cause: { kind, name }, minutes: 1441, rounds: 457, prs: 291 }, rung: 1, owner: { files: ["src/lib/ci-parity.ts"], why: ["a"] }, rounds: [],
+    [["check", "ci-log:coverage-ratchet"], ["fix_refusal", "census-precheck"], ["conflict", "src/lib/shared-list.json"]].map(([kind, name]) => ciFrictionShardYaml({
+      price: { cause: { kind, name }, minutes: 1441, rounds: 457, prs: 291 }, rung: 1, owner: { files: kind === "conflict" ? [name, "src/lib/ci-parity.ts"] : ["src/lib/ci-parity.ts"], why: ["a"] }, rounds: [],
     } as unknown as CiFrictionDraft, "W1-T998331")) },
   { name: "flake-incident", module: "src/lib/flake-incident-gardener.ts", writer: "renderMachineShard", render: flakeIncidentShard },
   { name: "flow stage", module: "src/lib/flow-gardener.ts", writer: "renderMachineShard", render: flowStageShards },
@@ -309,7 +303,6 @@ export const CENSUS: readonly CensusMember[] = [
     [checked("gate comment-compression", renderCommentCompressionShard({ file: "src/lib/sweep.ts", comments: 900 }, "W1-T998339"))] },
   { name: "gate defuse", module: "src/lib/gate-gardener.ts", writer: "renderMachineShard", render: gateDefuseShards },
   { name: "host-resource", module: "src/lib/host-resource-gardener.ts", writer: "renderMachineShard", render: hostResourceShards },
-  { name: "hot-file", module: "src/lib/hot-file-gardener.ts", writer: "renderMachineShard", render: hotFileShards },
   { name: "papercuts", module: "src/lib/papercuts.ts", writer: "renderMachineShard", render: papercutShards },
   { name: "scout", module: "src/lib/scout-gardener.ts", writer: "renderMachineShard", render: scoutShards },
   { name: "selector-shadow miss", module: "src/lib/selector-shadow-gardener.ts", writer: "machineShardHeaderLines", render: () =>
@@ -338,6 +331,9 @@ export const CENSUS: readonly CensusMember[] = [
       design: "NO-INVARIANTS: the reader is new.", acceptance: SPEC.acceptance, rationale: "OBSERVED 2026-12-24: the reader refused the row.",
     }]) }, "W1-T998348"),
   ] },
+  { name: "plain-language rewrite", module: "src/lib/plain-language-gardener.ts", writer: "renderMachineShard", render: () => [
+    renderRewriteTask({ kind: "documents", file: "docs/plain.md", measured: { longSentences: 2, capitalWords: 1, avoidedWords: 3 }, reads: 1, rank: 6 }, "W1-T998349"),
+  ] },
 ];
 
 function sourceFiles(dir: string): string[] {
@@ -365,8 +361,8 @@ export function writerCallSites(): Record<string, number> {
 test("W1-T12833 criterion 3: one record from every machine generator passes the changed-task lint, and every writer call site is a named member", async (t) => {
   assert.deepEqual(CENSUS.map((m) => m.name), [
     "ci-friction", "flake-incident", "flow stage", "flow follow-up", "flow-remedy", "gate false-positive", "gate headroom",
-    "gate comment-compression", "gate defuse", "host-resource", "hot-file", "papercuts", "scout", "selector-shadow miss",
-    "selector-shadow structural", "CI-learning draft", "session draft",
+    "gate comment-compression", "gate defuse", "host-resource", "papercuts", "scout", "selector-shadow miss",
+    "selector-shadow structural", "CI-learning draft", "session draft", "plain-language rewrite",
   ]);
   const refused: string[] = [];
   for (const member of CENSUS) {

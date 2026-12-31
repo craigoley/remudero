@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { readDiskFreeBytes, readDiskTotalBytes, deriveLastPoll } from "./daemon-health.js";
 import { pauseFilePath } from "./fleet-control.js";
 import { hostPieces, type HostPiece, type HostPieceContext } from "./host-pieces.js";
+import { judgeTestSlotHoldAge, type TestSlotHoldAge, type TestSlotHolder, type TestSlotWaiterFacts } from "./test-slot.js";
 import { stuckTickStep, type StuckTickStep } from "./tick-steps.js";
 import { execFileSync } from "node:child_process";
 
@@ -27,6 +28,7 @@ export interface Check {
   measured: string;
   threshold: string;
   detail?: string;
+  testSlotHold?: TestSlotHoldAge;
 }
 
 const ORDER: Record<Verdict, number> = { OK: 0, WARN: 1, FAIL: 2 };
@@ -176,8 +178,14 @@ export function judgeMemory(availableBytes: number | undefined, totalBytes: numb
  *  passes this host's own observed dispatch cadence plus a derivation string, so the printed
  *  threshold explains itself. A non-empty pool sitting past that bound renders identically to a
  *  healthy queue in `rmd status`, which is the defect this catches. */
-export function judgeDispatchStall(candidateCount: number, sinceMs: number | undefined, boundMs: number | undefined, boundDerivation?: string): Check {
+export function judgeDispatchStall(candidateCount: number, sinceMs: number | undefined, boundMs: number | undefined, boundDerivation?: string, unknownReason?: string): Check {
   const threshold = boundMs === undefined ? "no observed cadence yet" : `<= ${humanMs(boundMs)}${boundDerivation ? ` (${boundDerivation})` : ""}`;
+  if (unknownReason !== undefined) {
+    return {
+      name: "dispatch-stall", verdict: "WARN", measured: `eligible pool UNKNOWN — ${unknownReason}`, threshold,
+      detail: "Eligibility could not be measured; do not read this as an empty queue.",
+    };
+  }
   if (candidateCount === 0) {
     return { name: "dispatch-stall", verdict: "OK", measured: "0 eligible candidate(s)", threshold };
   }
@@ -391,6 +399,35 @@ export function classifyReadFailure(e: unknown): { absent: boolean; reason: stri
   const code = typeof (e as { code?: unknown })?.code === "string" ? (e as { code: string }).code : "";
   if (code === "ENOENT") return { absent: true, reason: "ENOENT" };
   return { absent: false, reason: code || String((e as Error)?.message ?? e) };
+}
+
+export interface TestSlotHoldReading {
+  records: readonly { slot: number; slotDir: string; holder: TestSlotHolder }[];
+  unreadableReason?: string;
+}
+
+export function judgeTestSlotHolds(reading: TestSlotHoldReading,
+  facts: Pick<TestSlotWaiterFacts, "hostname" | "bootId" | "pidNs" | "cgroupNs">, now: number): Check[] {
+  const name = "test-slot-holds";
+  const threshold = "no foreign holds silent past their recorded cadence or lease";
+  const detail = "doctor reports only; the owner lane releases via scripts/test-slot-owner-release.mjs";
+  const checks: Check[] = [];
+  for (const { slot, slotDir, holder } of reading.records) {
+    const hold = judgeTestSlotHoldAge(holder, { ...facts, slot, slotDir }, now);
+    if (hold === undefined || !hold.aged) continue;
+    checks.push({
+      name, verdict: "WARN", threshold: `silence <= ${hold.boundMs}ms`, testSlotHold: hold,
+      measured: `slot ${slot} label=${JSON.stringify(hold.holder)} host=${JSON.stringify(hold.host)} ownerUid=${hold.ownerUid ?? "unknown"}` +
+        ` pidNs=${JSON.stringify(hold.pidNs)} cgroupNs=${JSON.stringify(hold.cgroupNs)}` +
+        ` age=${hold.ageMs}ms silence=${hold.silentMs}ms missingEvidence=${JSON.stringify(hold.missingEvidence)}`,
+      detail: `${detail}\n${hold.recoveryCommand}`,
+    });
+  }
+  if (reading.unreadableReason !== undefined) {
+    checks.push({ name, verdict: "WARN", measured: `slot holds UNKNOWN — ${reading.unreadableReason}`, threshold, detail });
+  }
+  if (checks.length === 0) checks.push({ name, verdict: "OK", measured: "0 aged holds", threshold, detail });
+  return checks;
 }
 
 /** Lane-less workers, against #2251's `HUNG_WORKER_AGE_S` reused rather than re-derived — that
@@ -878,6 +915,7 @@ export interface DoctorInputs {
   ledgerLines: ReadonlyArray<Record<string, unknown>>;
   captureSurfaceFires?: ReadonlyArray<Record<string, unknown>>;
   candidateCount: number;
+  candidatesUnknownReason?: string;
   dispatchSinceMs?: number;
   dispatchBoundMs?: number;
   dispatchBoundDerivation?: string;
@@ -902,6 +940,7 @@ export interface DoctorInputs {
   /** W1-T2332 — the checkout's history horizon, measured by the caller. `undefined` means the
    *  read failed; `judgeCheckoutDepth` reports that as unreadable, never a healthy full checkout. */
   checkoutDepth?: { shallow: boolean; commitCount: number };
+  checkoutFindings?: readonly import("./checkout-health.js").CheckoutFinding[];
   /** W1-T2627 — one entry per live in-flight run, already classified by the caller. Defaults to
    *  `[]`, which {@link judgeWorktreeBases} reads as "0 live worktree(s)" — never a finding. */
   worktreeBases?: readonly WorktreeBaseRow[];
@@ -922,6 +961,7 @@ export interface DoctorInputs {
   /** True only when the caller looked and found no rotated ledger. See {@link isNewMachine}. */
   noRotatedLedger?: boolean;
   launchdServices?: readonly LaunchdServiceReading[];
+  testSlotHolds?: readonly Check[];
 }
 
 export type LaunchdServiceReading = { label: string } & (
@@ -1280,7 +1320,7 @@ export function buildDoctorReport(inputs: DoctorInputs): DoctorReport {
   const fresh = inputs.hostPieces !== undefined && isNewMachine(inputs) ? judgeNewMachine(ledgerFreshness, inputs.hostPieces) : undefined;
   const checks: Check[] = [
     fresh?.ledger ?? ledgerFreshness,
-    judgeDispatchStall(inputs.candidateCount, inputs.dispatchSinceMs, inputs.dispatchBoundMs, inputs.dispatchBoundDerivation),
+    judgeDispatchStall(inputs.candidateCount, inputs.dispatchSinceMs, inputs.dispatchBoundMs, inputs.dispatchBoundDerivation, inputs.candidatesUnknownReason),
     judgeRepairStall(inputs.repairDisposedCount ?? 0, inputs.repairDispatchSinceMs, inputs.repairDispatchBoundMs, inputs.repairDispatchBoundDerivation),
     judgeDispatchStarvation(readCurrentRunAlivePhases(inputs.ledgerLines)),
     judgeTickStep(stuckTickStep(inputs.ledgerLines, inputs.nowMs, ledger.boundMs)),
@@ -1290,6 +1330,7 @@ export function buildDoctorReport(inputs: DoctorInputs): DoctorReport {
     judgeLaneLessWorkers(inputs.oldestWorkerEtimeS, inputs.workerCount, inputs.workersUnreadableReason),
     judgeStaleGitLocks(inputs.gitLocks),
     judgeCheckoutDepth(inputs.checkoutDepth),
+    ...(inputs.checkoutFindings ?? []).map((finding): Check => ({ ...finding, verdict: "WARN" })),
     judgeWorktreeBases(inputs.worktreeBases ?? []),
     judgeDiskHeadroom(inputs.diskFreeBytes, inputs.diskTotalBytes),
     judgeMemory(inputs.mem.availableBytes, inputs.mem.totalBytes, inputs.mem.swapTotalBytes),
@@ -1297,6 +1338,7 @@ export function buildDoctorReport(inputs: DoctorInputs): DoctorReport {
     judgeCaptureSurfaceLiveness(inputs.captureSurfaceFires ?? inputs.ledgerLines),
     judgeProviderCapacityReadable(inputs.providerCapacity ?? []),
     judgeCashSpendability(inputs.cashSpendability),
+    ...(inputs.testSlotHolds ?? []),
     ...judgeLaunchdServices(inputs.launchdServices ?? []),
     ...(inputs.hostPieces === undefined ? [] : [fresh?.hostPieces ?? judgeHostPieces(inputs.hostPieces)]),
   ];

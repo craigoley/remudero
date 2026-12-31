@@ -89,7 +89,7 @@ function scan(file: string, src: string): RealPreflightHit[] {
 const allowed = (h: RealPreflightHit) => ALLOWED.some((a) => a.file === h.file && a.call === h.call);
 
 function trackedTestFiles(): string[] {
-  return execFileSync("git", ["-C", REPO_ROOT, "ls-files", "test/*.ts"], { encoding: "utf8" })
+  return execFileSync("git", ["-C", REPO_ROOT, "ls-files", "test/*.ts"], { encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\n")
     .filter((p) => p && p !== SELF);
 }

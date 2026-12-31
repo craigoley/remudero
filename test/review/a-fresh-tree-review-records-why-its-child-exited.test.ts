@@ -106,7 +106,7 @@ function commandRun(scenario: Scenario): Promise<{ code: number; row: Row }> {
   let run = commandRuns.get(scenario);
   if (run === undefined) {
     const tree = reviewerTree(
-      (root) => `exec ${JSON.stringify(join(REPO_ROOT, "node_modules", ".bin", "tsx"))} "$(dirname "$0")/../child.mjs" ${scenario} ${JSON.stringify(join(root, "config-root"))} "$@"`,
+      (root) => `exec ${JSON.stringify(process.execPath)} --import ${JSON.stringify(join(REPO_ROOT, "node_modules", "tsx", "dist", "loader.mjs"))} "$(dirname "$0")/../child.mjs" ${scenario} ${JSON.stringify(join(root, "config-root"))} "$@"`,
       { "child.mjs": COMMAND_CHILD },
     );
     run = reviewThroughGate(tree.root).finally(tree.cleanup);
@@ -261,4 +261,20 @@ test("W1-T14916 criterion 1: after the drain lock is released the retired daemon
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
+});
+
+test("W1-T17667 criterion 2: review exit cause cannot write outside its caller-owned directory", async (t) => {
+  const root = makeTempDir("review-exit-boundary");
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const outside = join(root, "cause");
+  writeFileSync(outside, "untouched");
+  const tree = reviewerTree(() => [
+    'file=""; prev=""',
+    'for arg in "$@"; do if [ "$prev" = "--exit-cause-file" ]; then file="$arg"; fi; prev="$arg"; done',
+    `ln -s ${JSON.stringify(outside)} "$file"`,
+    `exec ${JSON.stringify(process.execPath)} --import ${JSON.stringify(join(REPO_ROOT, "node_modules", "tsx", "dist", "loader.mjs"))} "$(dirname "$0")/../child.mjs" closed ${JSON.stringify(root)} "$@"`,
+  ].join("\n"), { "child.mjs": COMMAND_CHILD });
+  t.after(tree.cleanup);
+  assert.equal((await reviewThroughGate(tree.root)).code, 2);
+  assert.equal(readFileSync(outside, "utf8"), "untouched");
 });

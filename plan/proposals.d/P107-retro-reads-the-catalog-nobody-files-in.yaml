@@ -1,0 +1,24 @@
+# P107 — minted by R166 (RETRO-1798691056453). Highest prior id was P106 across the records and the MASTER-PLAN index.
+# The retro loads its plan from `plan/tasks.yaml` and `plan/tasks.d/` in the public checkout: `readGatherPlan` and `readPlanCoherenceInputs` in
+# src/run-task.ts. New tasks are filed in the private ops catalog (craigoley/remudero-ops), and the newest shard added to the public one is
+# dated 2026-11-22 (dc3ab78e66).
+# Evidence: none of the 112 tasks in R166's ship list has a record in the public catalog. W1-T13752 is found there by the same search, so the
+# search works.
+# Effect: five readings describe the old public plan while the retro prints them as the live queue. They are the plan-health sweep and its
+# quiet-open count, the coherence census (190 disagreements over 5,349 shards), closure's open stock (src 857 in R164, R165 and R166, while
+# those cycles logged 140 new ships), the plan-state truth rung, and the open task titles the follow-up harvest is compared with. The last one
+# means a follow-up already filed in the ops catalog is offered again.
+# Remedy: read the composed plan (`composeSecondaryPlan` in src/lib/task-lookup.ts, which the daemon and the sweep already use). When the ops
+# snapshot cannot be read, print that the reading covers the public catalog only, and give no clean result.
+# Not known: whether the retro subprocess can read the ops snapshot on this host. The gather does not say, and this worker cannot check.
+# Distinct from P72 (a column does not state its coverage): here the wrong plan is read, and a stamp alone would not repair it.
+# Distinct from P54 (a window moves between readings): here the reading cannot move, because nothing is filed where it looks.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
+# identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R167: none of the 105 ships has a record in the public catalog, and the open src stock reads 857 for a fourth cycle. W1-T68, which failed this
+# cycle, does have a public record, so a few public tasks are still dispatched.
+id: P107
+title: 'The retro''s plan rungs read the public catalog, which holds none of the tasks being shipped'
+status: open
+falsifier: 'grep: retroComposedPlan in src/run-task.ts'
+source: 'R166 mint'

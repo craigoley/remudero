@@ -99,7 +99,7 @@ const BOUNDED_DRAIN: readonly EntryPoint[] = [
     what: "the daemon tick selects its batch through the same drain admission chain",
     role: "consumer",
     file: "src/lib/daemon.ts",
-    from: "export async function runDaemon(",
+    from: "export function runDaemon(",
     calls: ["const candidates = runnableCandidates(planForBatch, isMerged, budget, selection.opts);"],
     bounds: "laneDispatchBudget and wipLimit, through the same isDispatchEligible chain as rmd drain",
   },
@@ -190,7 +190,7 @@ const KICK: readonly EntryPoint[] = [
     what: "the runDaemon tick admits each kick, and clears it at refusal or at an accepted start",
     role: "consumer",
     file: "src/lib/daemon.ts",
-    from: "export async function runDaemon(",
+    from: "export function runDaemon(",
     calls: [
       "for (const kick of deps.pendingKicks()) {",
       'refuse("unknown task id")',

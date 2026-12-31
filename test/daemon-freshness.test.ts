@@ -274,61 +274,6 @@ test("a hard STOP still wins outright over a pending freshness restart", async (
   assert.equal(s.stopReason, "stopped", "a deliberately halted fleet never self-restarts for freshness");
 });
 
-// ── W1-T151: INSTALL FRESHNESS on the self-restart path ─────────────────────────
-// "the daemon self-restart (W1-T126) reinstalls on a lock change before re-exec,
-// not just re-pulls" — given a package-lock.json change between the boot sha and
-// the new sha, runs npm install BEFORE re-exec; with no lock change it re-execs
-// WITHOUT installing.
-
-test("stale + installNeeded: runInstall runs BEFORE the loop stops for restart", async () => {
-  const plan = fixturePlan();
-  const clock = fakeClock();
-  const calls: string[] = [];
-
-  const s = await runDaemon(plan, {
-    refreshMerged: () => () => false,
-    runOne: async (id) => okResult(id),
-    sleep: clock.sleep,
-    checkFreshness: (): DaemonFreshness => ({ stale: true, oldSha: OLD_SHA, newSha: NEW_SHA, installNeeded: true }),
-    runInstall: () => calls.push("install"),
-  });
-
-  assert.deepEqual(calls, ["install"], "runInstall was called exactly once");
-  assert.equal(s.stopReason, "stale");
-});
-
-test("stale WITHOUT installNeeded: re-execs (stops as stale) WITHOUT ever calling runInstall", async () => {
-  const plan = fixturePlan();
-  const clock = fakeClock();
-  const calls: string[] = [];
-
-  const s = await runDaemon(plan, {
-    refreshMerged: () => () => false,
-    runOne: async (id) => okResult(id),
-    sleep: clock.sleep,
-    checkFreshness: (): DaemonFreshness => ({ stale: true, oldSha: OLD_SHA, newSha: NEW_SHA }), // installNeeded omitted
-    runInstall: () => calls.push("install"),
-  });
-
-  assert.deepEqual(calls, [], "no lock change -> runInstall is never consulted");
-  assert.equal(s.stopReason, "stale");
-});
-
-test("stale + installNeeded but NO runInstall dep injected: still restarts (optional dep, behavior unchanged)", async () => {
-  const plan = fixturePlan();
-  const clock = fakeClock();
-
-  const s = await runDaemon(plan, {
-    refreshMerged: () => () => false,
-    runOne: async (id) => okResult(id),
-    sleep: clock.sleep,
-    checkFreshness: (): DaemonFreshness => ({ stale: true, oldSha: OLD_SHA, newSha: NEW_SHA, installNeeded: true }),
-    // runInstall omitted entirely
-  });
-
-  assert.equal(s.stopReason, "stale", "installNeeded with no runInstall wired never throws or hangs");
-});
-
 // ── W1-T936: PAUSE must be read before SELF-FRESHNESS ──────────────────────────
 // Before this fix, `checkFreshness` was consulted (and could exit "stale") strictly
 // above `checkPause` in `runDaemon`'s tick loop, so a paused daemon on a checkout
@@ -461,7 +406,6 @@ test("W1-T2845/W1-T2960: main advancing during the awaited sweep admits the sele
   const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
   let sweeps = 0;
   let runOneCalls = 0;
-  let installs = 0;
 
   const s = await runDaemon(plan, {
     refreshMerged: () => () => false,
@@ -474,10 +418,7 @@ test("W1-T2845/W1-T2960: main advancing during the awaited sweep admits the sele
     checkFreshness: (): DaemonFreshness =>
       sweeps === 0
         ? { stale: false }
-        : { stale: true, oldSha: OLD_SHA, newSha: NEW_SHA, installNeeded: true },
-    runInstall: () => {
-      installs++;
-    },
+        : { stale: true, oldSha: OLD_SHA, newSha: NEW_SHA },
     sweep: async () => {
       // This awaited rung stands in for the production sweep during which origin/main advanced.
       sweeps++;
@@ -496,7 +437,6 @@ test("W1-T2845/W1-T2960: main advancing during the awaited sweep admits the sele
   // `worktreeAdd` cuts it from origin/main HEAD.
   assert.deepEqual(s.attempted, ["A"], "the already-selected batch is admitted rather than abandoned");
   assert.equal(runOneCalls, 1, "and it actually runs — the tick's own merge must not starve its dispatch");
-  assert.equal(installs, 1, "the shared stale-exit path performs the required install exactly once");
   assert.equal(sweeps, 1, "W1-T12237: the ordinary sweep ran, and the stale exit started none");
   assert.equal(
     lines.filter((l) => l.step === "daemon_selfrestart_for_freshness").length,

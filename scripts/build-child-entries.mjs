@@ -76,7 +76,12 @@ export const MANIFEST_NAME = "manifest.json";
  * worker bundles. 4: keepNames, so a bundled function's stack frame carries its source name, not esbuild's renaming.
  * 6: {@link STACK_MAP} runs first in every bundle.
  */
-export const RECIPE_VERSION = 6;
+export const RECIPE_VERSION = 8;
+/**
+ * The packages a bundle loads from node_modules, because they start native code or find files beside themselves. OBSERVED
+ * 2026-12-30: tsx was packed in, and esbuild through it, so every gate gardener pass ended with "__filename is not defined".
+ */
+export const INSTALLED_PACKAGES = Object.freeze(["@anthropic-ai/claude-agent-sdk", "@swc/core", "playwright", "tsx"]);
 /** The manifest layout this file writes and the only one {@link childEntryIsCurrent} accepts (2: per-entry `sha256`). W1-T8777's
  *  `workers` list is additive: a manifest without one holds no worker bundle, and recipe 3 already retires older builds. */
 export const MANIFEST_SCHEMA = 2;
@@ -286,7 +291,12 @@ const ENTRY_MARK = "@@rmd-entry@@";
 
 function bundleBanner({ worker = false } = {}) {
   // W1-T8777: every bundle marks its isolate, so a module it holds can tell it has no tsx loader (bundledWorkerUrl).
-  const marked = ["const __rmd_bundle_url = import.meta.url;", "globalThis.__rmd_bundled = true;"];
+  const marked = [
+    'import { createRequire as __rmd_createRequire } from "node:module";',
+    "const require = __rmd_createRequire(import.meta.url);",
+    "const __rmd_bundle_url = import.meta.url;",
+    "globalThis.__rmd_bundled = true;",
+  ];
   // A worker keeps its parent's `process.argv`: a worker module's main-module guard must not see itself as the entry.
   if (worker) return marked.join("\n");
   // `process.argv[1]` is set to the SOURCE entry, so a main-module guard such as run-task.ts's
@@ -336,7 +346,7 @@ function writeAtomic(path, text) {
  * is computed against it; `outDir` is only where the bytes land. The shared store builds into a private
  * directory laid out as `<root>/dist/child-entries`, so a copy materialized there resolves inside its tree.
  */
-export async function buildChildEntries({ root = SELF_ROOT, entries = childEntriesOf(root), workers = WORKER_ENTRIES, outDir = OUT_DIR, layoutDir = outDir } = {}) {
+export async function buildChildEntries({ root = SELF_ROOT, entries = childEntriesOf(root), workers = WORKER_ENTRIES, outDir = OUT_DIR, layoutDir = outDir, packages } = {}) {
   root = resolve(root);
   const esbuild = loadEsbuild(root);
   const bundleDir = resolve(root, outDir);
@@ -366,7 +376,8 @@ export async function buildChildEntries({ root = SELF_ROOT, entries = childEntri
       bundle: true,
       platform: "node",
       format: "esm",
-      packages: "external",
+      external: [...INSTALLED_PACKAGES],
+      ...(packages === undefined ? {} : { packages }),
       logLevel: "silent",
       banner: { js: bundleBanner({ worker }) },
       define: { "import.meta.url": "__rmd_module_url" },

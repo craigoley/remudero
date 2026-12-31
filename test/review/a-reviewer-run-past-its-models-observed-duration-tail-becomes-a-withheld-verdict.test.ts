@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { appendLedger, DECISION_RELEVANT_LEDGER_STEPS, rotateLedger, type LedgerLine } from "#src/lib/ledger.js";
 import { reviewDecisionDigest } from "#src/lib/review.js";
 import { reviewerShadowStep } from "#src/lib/reviewer-health.js";
-import { escalatedReviewerTailBound, onlyDurationTailStops, REVIEWER_TAIL_RECENT_CALLS, REVIEWER_TAIL_STOPPED_STEP, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldReviewRows } from "#src/lib/reviewer-duration-tail.js";
+import { escalatedReviewerTailBound, REVIEWER_TAIL_RECENT_CALLS, REVIEWER_TAIL_STOPPED_STEP, reviewerDurationTail, reviewerTailHistory, reviewerTailHistorySteps, withheldBesideTailStops, withheldReviewRows } from "#src/lib/reviewer-duration-tail.js";
 import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
 import { REVIEW_RECORDED_STEP } from "#src/lib/review-record.js";
 import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
@@ -285,15 +285,15 @@ test("an input withheld only by duration-tail stops on every eligible provider r
       reason, provider, routed_model: ROUTED, reviewer_outcome: "error_codex" },
   ];
   const tailOnly = [...withheld("r1", "codex", REASON), ...withheld("r2", "claude", REASON)];
-  assert.ok(onlyDurationTailStops(withheldEvaluatorsForInput(view, tailOnly).attempts));
+  assert.equal(withheldBesideTailStops(withheldEvaluatorsForInput(view, tailOnly).attempts), 0);
   assert.equal(reviewWithheldLadder(view, tailOnly), undefined);
-  // One non-tail withhold among them keeps the hold: a longer bound would not change that attempt.
+  // W1-T19818: one other withhold beside a tail stop does not hold either; a second one does.
   const mixed = [...withheld("r1", "codex", "required-semantic-error_codex"), ...withheld("r2", "claude", REASON)];
-  assert.equal(onlyDurationTailStops(withheldEvaluatorsForInput(view, mixed).attempts), false);
-  assert.equal(reviewWithheldLadder(view, mixed)?.rung, 4);
+  assert.equal(withheldBesideTailStops(withheldEvaluatorsForInput(view, mixed).attempts), 1);
+  assert.equal(reviewWithheldLadder(view, mixed), undefined);
+  assert.equal(reviewWithheldLadder(view, [...mixed, ...withheld("r3", "claude", "required-semantic-error_codex")])?.rung, 4);
   // Before every eligible provider has tried, a tail-only input still reroutes as before.
   assert.equal(reviewWithheldLadder(view, [...withheld("r1", "codex", REASON), ...withheld("r2", "codex", REASON)])?.rung, 2);
-  assert.equal(onlyDurationTailStops([]), false);
 });
 
 test("a record-only judge's withheld duration-tail stop survives ledger rotation", () => {

@@ -12,6 +12,7 @@ import { dirname, join } from "node:path";
 import { defaultChildEntryStoreRoot, runBuildScriptInChild, type RunBuildScript, type StoreBuildResult, type StoreLog } from "./child-entry-store.js";
 import { engineTreesRoot } from "./engine-paths.js";
 import { acquireInflightLock, InflightLockError } from "./inflight-lock.js";
+import { fillLedgerStepFacts } from "./ledger-step-facts.js";
 
 /** The store beside the child-entry store: no worker's sandbox can write in either. */
 export const compiledSourceStoreRoot = (configRoot: string): string => join(configRoot, "compiled-sources");
@@ -74,6 +75,7 @@ export async function fillFromStoredEngine(configRoot: string, stored: StoreBuil
   }
   try {
     await fillCompiledSourceStore(engine, compiledSourceStoreRoot(configRoot), log, run);
+    await fillLedgerStepFacts(engine, log, run ?? runBuildScriptInChild);
   } finally {
     pin.release();
   }

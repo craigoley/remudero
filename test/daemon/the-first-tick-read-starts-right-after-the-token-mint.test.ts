@@ -18,7 +18,7 @@ const stopped: DaemonSummary = { attempted: [], merged: [], stopReason: "stopped
 
 function generationFor(n: number, plan: unknown, task: string) {
   const now = Date.now();
-  return { generation: n, source: "inline", publishedAtMs: now, settledAtMs: now, facts: {
+  return { generation: n, source: "inline", readStartedAtMs: now, settledAtMs: now, facts: {
     plan, projection: [[task, { taskId: task, merged: true, status: "merged", source: "credit" }]], openBranches: [], creditUpdates: [],
     openPrViews: [{ prNumber: n, headRefName: `run-${task}-${n}` }] } };
 }

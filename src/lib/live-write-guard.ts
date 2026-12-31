@@ -333,6 +333,14 @@ export function withLiveWritesAllowed<T>(fn: () => T): T {
   return result;
 }
 
+let refuseLeftWork: ((effect: string) => void) | undefined;
+
+/** W1-T19778: ./left-behind-work.ts hands in its refusal when it loads. This file does not import that one: the image's
+ *  supervisor and the read broker load this guard from fixed file lists, and neither ever leaves work behind. */
+export function refuseLiveWritesOfLeftWork(refuse: (effect: string) => void): void {
+  refuseLeftWork = refuse;
+}
+
 /**
  * A build or review session runs repository code from plain scripts, outside the test runner and with a real token.
  * OBSERVED 2026-12-26: while a review of the liveness watch ran, a page said that a healthy instance was down, and it
@@ -348,6 +356,7 @@ export function assertLiveWriteAllowed(
   detail: string,
   env: NodeJS.ProcessEnv = process.env,
 ): void {
+  refuseLeftWork?.(`${boundary} (${detail})`); // W1-T19778: outside the test runner too
   if (!isTestRunner(env) && !refusedInWorker(boundary, env)) return;
   if (env[LIVE_WRITE_OVERRIDE_ENV] === "1") return;
   if (liveWriteExemptDepth > 0) return; // inside withLiveWritesAllowed

@@ -42,7 +42,7 @@ usage:
   rmd ledger-grep <pattern>   # Grep the deduplicated union of every ledger archive and the live ledger file.
   rmd gh [--class interactive|agent|background] [--client claude|codex|agent] [--fresh] -- <gh args>   # Run a gh READ through this Mac account's GitHub read broker; prints exactly what gh would.
   rmd gh-broker serve | status [--since <dur>] | stop   # Serve, inspect or stop the per-account GitHub read broker (Mac only; installed by deploy/mac).
-  rmd inspect --state-dir <absolute-dir> ledger-grep <pattern> | skill effectiveness <name>   # Read an explicit state directory without CLI housekeeping, audit writes, credentials or self-sync.
+  rmd inspect --state-dir <absolute-dir> ledger-grep <pattern> | skill effectiveness <name> | --repo-root <absolute-dir> task-record <task-id>   # Inspect ledger history, skill effectiveness or task identity without writing state.
   rmd progress-watchdog [--json] [--state-root <dir>]   # Name a stalled sweep by its progress (sweep.pass, review, merge), not its daemon pulse.
   rmd live-edits --tree <daemon-checkout|install-checkout> --checkout <dir> --state-root <dir> [--json]   # Preserve, escalate, then restore tracked edits holding a live checkout behind origin/main.
   rmd host-alert --state-root <dir> --instance <name> --condition <condition> (--raise <message> | --clear) [--json]   # Count, spool or clear one of the host watchdog's own alarms (crash loop, launcher refusals).
@@ -430,13 +430,13 @@ W1-T10279: serve listens on <cache>/remudero/gh-broker/broker.sock (directory 07
 
 ### `rmd inspect`
 
-Read an explicit state directory without CLI housekeeping, audit writes, credentials or self-sync.
+Inspect ledger history, skill effectiveness or task identity without writing state.
 
 ```
-rmd inspect --state-dir <absolute-dir> ledger-grep <pattern> | skill effectiveness <name>
+rmd inspect --state-dir <absolute-dir> ledger-grep <pattern> | skill effectiveness <name> | --repo-root <absolute-dir> task-record <task-id>
 ```
 
-Explicit read-only entry point for ledger-grep and skill effectiveness only. Requires an existing absolute --state-dir; never provisions HOME config or state. Runs before CLI invocation logging, temp cleanup, credential refresh and source freshness. Unknown verbs, lifecycle writes and unsupported flags are refused before dispatch. Reads the complete archive-plus-live union and refuses incomplete history. Ordinary command behavior is unchanged.
+Explicit read-only entry point for ledger-grep, skill effectiveness and task-record. Task-record reads the public plan from an existing absolute --repo-root and reports only catalog identity. Requires an existing absolute --state-dir; never provisions HOME config or state. Runs before CLI invocation logging, temp cleanup, credential refresh and source freshness. Unknown verbs, lifecycle writes and unsupported flags are refused before dispatch. Ledger diagnostics read the complete archive-plus-live union and refuse incomplete history. Ordinary command behavior is unchanged.
 
 ### `rmd progress-watchdog`
 

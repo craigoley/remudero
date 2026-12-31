@@ -51,6 +51,7 @@ test("W1-T19515: the symptom is still recorded when its failure occurs", async (
     });
     const nativeState = join(inboxRoot, "state"), ledger = join(root, "follow-up.ndjson");
     const projection = join(improvementOutcomeStateDir(deps.stateDir, request.repository, request.instance), "opportunity-outcomes.json");
+    mkdirSync(inboxRoot, { recursive: true }); // the instance is mounted here; only its state is missing
     for (const broken of ["missing-state", "malformed", "empty", "wrong-shape", "shards-without-blob"] as const) {
       if (broken !== "missing-state") {
         mkdirSync(nativeState, { recursive: true });

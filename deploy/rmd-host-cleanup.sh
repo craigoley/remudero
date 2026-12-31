@@ -99,8 +99,8 @@
 #   RMD_CLEANUP_CLAUDE_FLEET_STORE  the fleet's shared Claude store (default ~/.claude/fleet-auth/claude)
 #   RMD_CLEANUP_CLAUDE_FLEET_TRANSCRIPT_DAYS  files under that store's projects/ idle this many days
 #                               (mtime and ctime) and not open are deleted (default 7, 0 = off; W1-T16297).
-#                               The same window removes leftover .claude.json.tmp.<pid>.<hex> files directly
-#                               under the store root (W1-T16391).
+#                               The same window removes leftover .claude.json.tmp.* files directly
+#                               under either fleet store root (W1-T16391, W1-T19914).
 #   RMD_CLEANUP_CLAUDE_FLEET_ARCHIVE_ROOT  W1-T15017: when set, the fleet's Claude transcripts are ARCHIVED
 #                               there instead of deleted (unset = the deletion above). Refused, with nothing moved,
 #                               when its disk is the state disk, the scratch disk, or a store's own disk. Each
@@ -467,7 +467,7 @@ retention_window() {
 }
 fmt_minutes() { if [ $(( $1 % 60 )) = 0 ]; then printf '%s h' "$(( $1 / 60 ))"; else printf '%s min' "$1"; fi; }
 
-TALLY_RECORDS=()    # report-only flag, bytes, key; print_tallies groups them once
+TALLY_RECORDS=()    # dry-run flag, report-only flag, bytes, kind, escaped key and path
 du_bytes() { du -sk -- "$1" 2>/dev/null | awk 'NR == 1 && $1 ~ /^[0-9]+$/ { printf "%.0f", $1 * 1024 }'; }
 summary_reclaim() {
   local class="$1" bytes="$2" path="$3" kind="$4"
@@ -479,24 +479,49 @@ summary_reclaim() {
   RECLAIM_RECORDS+=("$SUMMARY_INDEX"$'\t'"$kind"$'\t'"$bytes"$'\t'"$path")
 }
 tally() {
-  local key="$1" bytes="${2:-0}"
+  local key="$1" bytes="${2:-0}" path="${3:-${summary_path:-}}" kind="${4:-whole}" record field
   case "$bytes" in ""|*[!0-9]*) bytes=0 ;; esac
-  [ "$DERIVED_REPORT" = 1 ] || summary_reclaim "${key%% *}" "$bytes" "${3:-${summary_path:-}}" "${4:-whole}"
-  TALLY_RECORDS+=("$DERIVED_REPORT $bytes $key")
+  [ "$DERIVED_REPORT" = 1 ] || summary_reclaim "${key%% *}" "$bytes" "$path" "$kind"
+  record="$DRY_RUN $DERIVED_REPORT $bytes $kind"
+  for field in "$key" "$path"; do
+    field="${field//%/%25}"; field="${field//$'\t'/%09}"; field="${field//$'\n'/%0A}"
+    record="$record"$'\t'"$field"
+  done
+  TALLY_RECORDS+=("$record")
 }
-# Sum bytes and entries per key and report-only flag, keeping first-seen order. Bash 3.2 has no
-# associative arrays, so awk groups; % and newlines are escaped to hold one record per line.
+# Keep phase and report-only accounting separate. A dry run can encounter a removed unit again,
+# including its children: index whole removals first, then count each surviving unit once.
+# Walking path components avoids rescanning earlier records, and supports Bash 3.2 without files.
 tally_groups() {
-  local record
-  for record in "${TALLY_RECORDS[@]}"; do
-    record="${record//%/%25}"
-    printf '%s\n' "${record//$'\n'/%0A}"
-  done | LC_ALL=C awk '{
-    group = $1 " " substr($0, length($1) + length($2) + 3)
-    if (!(group in count)) order[++n] = group
-    count[group]++; total[group] += $2
+  printf '%s\n' "${TALLY_RECORDS[@]}" | LC_ALL=C awk -F '\t' '{
+    split($1, meta, " ")
+    dry[NR] = meta[1]; report[NR] = meta[2]; bytes[NR] = meta[3]; kind[NR] = meta[4]
+    key[NR] = $2; path[NR] = $3
+    gsub(/\/+/, "/", path[NR])  # A configured root ending in / produces // when globbed.
+    if (path[NR] != "/") sub(/\/$/, "", path[NR])
+    phase = $2; sub(/ .*/, "", phase)
+    domain[NR] = report[NR] SUBSEP phase SUBSEP
+    if (dry[NR] == 1 && path[NR] != "" && kind[NR] == "whole") whole[domain[NR] path[NR]] = 1
   }
-  END { for (i = 1; i <= n; i++) printf "%.0f %d %s\n", total[order[i]], count[order[i]], order[i] }'
+  END {
+    for (i = 1; i <= NR; i++) {
+      if (dry[i] == 1 && path[i] != "") {
+        duplicate = 0; cursor = path[i]
+        while (1) {
+          if ((domain[i] cursor) in whole && (cursor != path[i] || kind[i] != "whole")) { duplicate = 1; break }
+          if (cursor == "/" || !sub(/\/[^/]*$/, "", cursor)) break
+          if (cursor == "") cursor = "/"
+        }
+        unit = domain[i] kind[i] SUBSEP path[i]
+        if (duplicate || unit in seen) continue
+        seen[unit] = 1
+      }
+      group = report[i] " " key[i]
+      if (!(group in count)) order[++n] = group
+      count[group]++; total[group] += bytes[i]
+    }
+    for (i = 1; i <= n; i++) printf "%.0f %d %s\n", total[order[i]], count[order[i]], order[i]
+  }'
 }
 print_tallies() {
   local verb="reclaimed" bytes count would key said
@@ -506,7 +531,7 @@ print_tallies() {
     bytes="${key%% *}"; key="${key#* }"; count="${key%% *}"; key="${key#* }"
     would="${key%% *}"; key="${key#* }"; said="$verb"
     [ "$would" = 0 ] || said="would reclaim"
-    key="${key//%0A/$'\n'}"; key="${key//%25/%}"
+    key="${key//%0A/$'\n'}"; key="${key//%09/$'\t'}"; key="${key//%25/%}"
     log "rmd-host-cleanup: reclaim-total $key: $said $(( bytes / 1048576 )) MB ($bytes bytes) in $count entries"
   done < <(tally_groups)
 }
@@ -2694,9 +2719,17 @@ retire_held_scratch_unit() {
   log "REMOVE $p: $why expired after $HOLD_EXPIRE_DAYS idle days; preserved then retired (${bytes:-unknown} bytes; copy: $final)"
   act rm -rf -- "$p" && tally "hold-expired ${p%/*}" "$bytes"
 }
+tally_scratch_partial_reclaim() {
+  local p="$1" before="$2" after
+  [ -n "$before" ] || return 0
+  after="$(du_bytes "$p")" || return 0
+  [ -n "$after" ] && [ "$before" -gt "$after" ] || return 0
+  tally "sweep ${p%/*}" "$(( before - after ))" "$p" partial
+}
 sweep_scratch_unit() {
   local summary_class=sweep summary_path="$1"
   local p="$1" mount_policy="${2:-all}" status entries entry repo head bundles bytes seed_reason gitdir hosted wt_root
+  local measured_bytes=""
   local IDLE_MINUTES="$SCRATCH_IDLE_MINUTES" SCRATCH_REASON=""
   # Empty when the unit holds no repository: healthy, and it still passes every check below.
   # ${a[@]+...} because Bash before 4.4 calls an empty array unbound under `set -u` (W1-T6594).
@@ -2764,7 +2797,7 @@ sweep_scratch_unit() {
     [ -n "$entry" ] || continue
     if ! archive_scratch_bundle "$entry"; then keep_scratch_for_repo "$p" "bundle could not be archived safely" "$entries"; return; fi
   done <<< "$bundles"
-  bytes="$(du_bytes "$p")"
+  if bytes="$(du_bytes "$p")"; then measured_bytes="$bytes"; fi
   if [ "$DRY_RUN" != 1 ]; then
     snapshot_open; snapshot_docker
     if [ "$mount_policy" = regenerable-entry ]; then
@@ -2790,13 +2823,21 @@ sweep_scratch_unit() {
       # A container-form serve generation: its caller removes the record after the tree (sweep_serve_git_entry).
       if [ -n "${REGEN_CONTAINER_GITDIR:-}" ] && [ "$repo" = "${p%/}" ]; then continue; fi
       if ! act rgit "$repo" worktree remove -- "$repo"; then
-        log "KEEP $p: git worktree remove failed; no recursive filesystem fallback"; return
+        log "KEEP $p: git worktree remove failed; no recursive filesystem fallback"
+        tally_scratch_partial_reclaim "$p" "$measured_bytes"
+        return
       fi
     fi
   done
   log "REMOVE $p"
   [ "$DRY_RUN" = 1 ] && log "DRYRUN would reclaim ${bytes:-unknown} bytes from $p"
-  act rm -rf -- "$p" && tally "sweep ${p%/*}" "$bytes"
+  if act rm -rf -- "$p"; then
+    tally "sweep ${p%/*}" "$bytes"
+  else
+    status=$?
+    tally_scratch_partial_reclaim "$p" "$measured_bytes"
+    return "$status"
+  fi
 }
 sweep_scratch_root() {
   local summary_class=sweep summary_path="$1"
@@ -4029,15 +4070,20 @@ sweep_claude_fleet_transcripts() {
 }
 
 # W1-T16391: the Claude CLI writes .claude.json through .claude.json.tmp.<pid>.<hex> (or <milliseconds>) and
-# renames it; an interrupted write leaves the temp in the store root for good. Only that shape, directly under
-# the root, is removed. The window and the open, mount and fail-closed rules are the transcript sweep's.
+# renames it; an interrupted write leaves the temp in the store root for good. Every .claude.json.tmp.* file
+# directly under the root is eligible. The window and the open, mount and fail-closed rules are the transcript sweep's.
 CLAUDE_FLEET_CONTAINER_STORE=/home/node/.claude/fleet-auth/claude
 sweep_claude_fleet_store_temps() {
   local summary_class=claude-fleet-store-temps summary_path=""
-  local store="${CLAUDE_FLEET_STORE%/}" real f name identity idle bytes window temps=()
-  local shape='^\.claude\.json\.tmp\.[0-9]+\.[0-9a-f]{12,}$'
+  local store="${1%/}" label="$2" real f name identity idle bytes window temps=()
   [ "$CLAUDE_FLEET_TRANSCRIPT_DAYS" -gt 0 ] || return 0
   [ -d "$store" ] && [ ! -L "$store" ] || return 0
+  if [ "$label" = older ]; then
+    local active older
+    active="$(container_path_identity "$CLAUDE_FLEET_STORE" 2>/dev/null)" || active=""
+    older="$(container_path_identity "$store" 2>/dev/null)" || older=""
+    if [ -n "$older" ] && [ "$older" = "$active" ]; then return 0; fi
+  fi
   while IFS= read -r -d '' f; do temps+=("$f"); done \
     < <($FIND_CMD -P "$store" -xdev -maxdepth 1 -type f -name '.claude.json.tmp.*' -print0 2>/dev/null)
   [ "${#temps[@]}" -gt 0 ] || return 0
@@ -4050,10 +4096,9 @@ sweep_claude_fleet_store_temps() {
   window=$(( CLAUDE_FLEET_TRANSCRIPT_DAYS * 1440 ))
   for f in "${temps[@]}"; do
     summary_path="$f"; name="${f##*/}"
-    [[ "$name" =~ $shape ]] || { log "KEEP $f: not the CLI's temp name shape"; continue; }
     identity="$(container_path_identity "$f")" || { log "KEEP $f: temp file identity unreadable: read=$identity (unknown)"; continue; }
     case "$DOCKER_IDENTITIES" in *"|$identity|"*) log "KEEP $f: running container mount"; continue ;; esac
-    if is_open "$f" || is_open "$real/$name" || is_open "$CLAUDE_FLEET_CONTAINER_STORE/$name"; then
+    if is_open "$f" || is_open "$real/$name" || { [ "$label" = active ] && is_open "$CLAUDE_FLEET_CONTAINER_STORE/$name"; }; then
       log "KEEP $f: held open by a process"; continue
     fi
     idle="$($FIND_CMD -P "$f" -maxdepth 0 -mmin "+$window" -cmin "+$window" -print 2>/dev/null)" ||
@@ -4062,6 +4107,39 @@ sweep_claude_fleet_store_temps() {
     bytes="$(du_bytes "$f")"
     log "REMOVE $f: leftover claude.json temp idle ${CLAUDE_FLEET_TRANSCRIPT_DAYS} days"
     act rm -f -- "$f" && tally "claude-fleet-store-temps $store" "$bytes"
+  done
+}
+
+# entrypoint.sh seeds the account through a home-level temp; an interrupted seed can leave it behind.
+sweep_claude_account_seed_temps() {
+  local summary_class=claude-account-seed-temps summary_path="$CLEAN_HOME"
+  local home="${CLEAN_HOME%/}" real f identity idle_status bytes temps=()
+  [ -d "$home" ] && [ ! -L "$home" ] || return 0
+  for f in "$home"/.claude.json.rmd-seed.*; do
+    [ -f "$f" ] && [ ! -L "$f" ] && temps+=("$f")
+  done
+  [ "${#temps[@]}" -gt 0 ] || return 0
+  real="$(cd -P -- "$home" 2>&1 && pwd -P)" || { log "KEEP $home: home path unreadable: read=$real (fail closed)"; return; }
+  snapshot_docker
+  snapshot_open
+  for f in "${temps[@]}"; do
+    [ -f "$f" ] && [ ! -L "$f" ] || continue
+    summary_path="$f"
+    keep_container_path "$f" && continue
+    if [ "$OPEN_OK" != 1 ]; then log "KEEP $f: $OPEN_FAILURE (fail closed)"; continue; fi
+    identity="$(container_path_identity "$f")" || { log "KEEP $f: temp file identity unreadable: read=$identity (unknown)"; continue; }
+    if is_open "$f" || is_open "$real/${f##*/}" || is_open "/home/node/${f##*/}"; then
+      log "KEEP $f: held open by a process"; continue
+    fi
+    is_idle "$f"; idle_status=$?
+    case "$idle_status" in
+      0) ;;
+      1) log "KEEP $f: written within ${IDLE_MINUTES} min"; continue ;;
+      *) log "KEEP $f: activity probe failed (unknown)"; continue ;;
+    esac
+    bytes="$(du_bytes "$f")"
+    log "REMOVE $f: leftover Claude account seed idle ${IDLE_MINUTES} min"
+    act rm -f -- "$f" && tally "claude-account-seed-temps $home" "$bytes" "$f"
   done
 }
 
@@ -4534,7 +4612,11 @@ if [ "$ONLY_TMP" != 1 ]; then
   sweep_codex_sessions
   # Its own class and reclaim-total line, timed inside this window: the phase list is pinned elsewhere.
   sweep_claude_fleet_transcripts
-  sweep_claude_fleet_store_temps
+  sweep_claude_fleet_store_temps "$CLAUDE_FLEET_STORE" active
+  if [ -n "$CLAUDE_FLEET_OLDER_STORE" ]; then
+    sweep_claude_fleet_store_temps "$CLAUDE_FLEET_OLDER_STORE" older
+  fi
+  sweep_claude_account_seed_temps
   phase agent-scratch
   while IFS= read -r root; do
     [ -n "$root" ] && sweep_agent_scratch "$root"

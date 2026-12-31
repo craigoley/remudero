@@ -369,7 +369,7 @@ test("W1-T13773 criterion 3: the closed gate vocabulary adds host-switch, whose 
   const moduleSpecs = [...new Set([...modules, directory])]
     .filter((path) => path.startsWith("src/") && !path.split("/").includes(".."))
     .map((path) => `:(literal)${path}`);
-  const trackedSrc = new Set(execFileSync("git", ["-C", REPO_ROOT, "ls-files", "-z", "--", ...moduleSpecs], { encoding: "utf8" })
+  const trackedSrc = new Set(execFileSync("git", ["-C", REPO_ROOT, "ls-files", "-z", "--", ...moduleSpecs], { encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\0").filter(Boolean));
   assert.deepEqual([...AUTHORITY_GATE_KINDS], ["policy", "ledger-verdict", "operator-verb", "sweep-rung", "always", "host-switch"]);
   assert.deepEqual(callerViolations(AUTHORITY_TABLE, trackedSrc), []);

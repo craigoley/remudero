@@ -1,0 +1,126 @@
+{
+  "schema": "model-guidance-v1",
+  "releaseId": "model-guidance-golden-fixture",
+  "status": "published",
+  "publicationScope": "public-opt-in",
+  "evidence": "operating-judgment",
+  "windowStart": "2026-09-27T00:00:00.000Z",
+  "windowEnd": "2026-10-27T00:00:00.000Z",
+  "asOf": "2026-10-27T00:00:00.000Z",
+  "stagedBy": "field-trials-collector",
+  "stagedAt": "2026-10-27T06:00:00.000Z",
+  "publishedAt": "2026-10-27T06:00:00.000Z",
+  "consentRegistryRevision": "owner-2026-09-25-v1",
+  "sourceRepos": [
+    "remudero",
+    "remudero-console",
+    "remudero-site"
+  ],
+  "routerRevision": "e85c8a624b519fc28b926eb179e3a958b493f0a994356842f83f902a7197b941",
+  "sourceDigest": "8e20ed67e29a75cd3c8a94400436074df43a4a5e2a991126070e1d14e7b635b1",
+  "license": "CC-BY-4.0",
+  "models": [
+    {
+      "modelId": "gpt-6.1-sol",
+      "displayName": "GPT-6.1 Sol",
+      "vendor": "OpenAI",
+      "status": "routed",
+      "role": "Takes multi-step repository changes and review-heavy work.",
+      "suitedCategories": [
+        "repository-change",
+        "code-review"
+      ],
+      "guardrails": [
+        "independent-model-review",
+        "executable-acceptance-checks",
+        "output-cap-truncation-check",
+        "served-model-verification"
+      ],
+      "cautions": [
+        "Long runs need an output cap and a check that the expected model served the request."
+      ],
+      "cells": [
+        {
+          "category": "repository-change",
+          "nBucket": "200-999",
+          "attributableSuccessPct": 95,
+          "ciLowerPct": 92,
+          "ciUpperPct": 97,
+          "interval": "wilson-95",
+          "latencyP50Bucket": "1-5m",
+          "costPerAcceptedBucket": "$0.10-1"
+        },
+        {
+          "category": "code-review",
+          "nBucket": "1000+",
+          "attributableSuccessPct": 96,
+          "ciLowerPct": 95,
+          "ciUpperPct": 97,
+          "interval": "wilson-95",
+          "latencyP50Bucket": "1-5m",
+          "costPerAcceptedBucket": null
+        }
+      ],
+      "suppressedCells": 1,
+      "guardrailFires": [
+        {
+          "guardrailClass": "output-cap-truncation-check",
+          "rateBucket": "rare"
+        },
+        {
+          "guardrailClass": "served-model-verification",
+          "rateBucket": "occasional"
+        }
+      ],
+      "evidenceRef": null
+    },
+    {
+      "modelId": "claude-sonnet-5.5",
+      "displayName": "Claude Sonnet 5.5",
+      "vendor": "Anthropic",
+      "status": "routed",
+      "role": "General-purpose implementer and reviewer for everyday repository work.",
+      "suitedCategories": [
+        "repository-change",
+        "code-review",
+        "diagnosis-triage"
+      ],
+      "guardrails": [
+        "independent-model-review",
+        "executable-acceptance-checks",
+        "output-cap-truncation-check"
+      ],
+      "cautions": [
+        "Confirm a reply was not cut off before treating it as complete."
+      ],
+      "cells": [
+        {
+          "category": "repository-change",
+          "nBucket": "200-999",
+          "attributableSuccessPct": 92,
+          "ciLowerPct": 89,
+          "ciUpperPct": 95,
+          "interval": "wilson-95",
+          "latencyP50Bucket": "10-60s",
+          "costPerAcceptedBucket": "$0.10-1"
+        }
+      ],
+      "suppressedCells": 0,
+      "guardrailFires": [
+        {
+          "guardrailClass": "output-cap-truncation-check",
+          "rateBucket": "rare"
+        }
+      ],
+      "evidenceRef": null
+    }
+  ],
+  "changes": [
+    {
+      "date": "2026-10-27",
+      "modelId": "gpt-6.1-sol",
+      "category": "code-review",
+      "change": "now-leads"
+    }
+  ]
+}

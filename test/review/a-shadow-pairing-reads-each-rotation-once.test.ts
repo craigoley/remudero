@@ -72,7 +72,7 @@ test("provenance matches checkpoint after update", async () => {
     const [archive] = readdirSync(fx.dir).filter((name) => name.endsWith(".gz"));
     const stat = statSync(join(fx.dir, archive!));
     const checkpoint = await readValidatedRotationDigest(join(fx.dir, "cache", "rotation-digests", "review-shadow-pairs", `${archive}.json`),
-      { holder: "review-shadow-pairs", archive: archive!, key: `${stat.size}:${stat.mtimeMs}`, reducerVersion: "3" });
+      { holder: "review-shadow-pairs", archive: archive!, key: `${stat.size}:${stat.mtimeMs}`, reducerVersion: "4" });
     assert.ok(checkpoint.kind === "hit", `the rotation's checkpoint is readable, got ${checkpoint.kind}`);
     assert.deepEqual(checkpoint.read.rows.map((r) => (r as Record<string, unknown>).evaluator_provenance), [expected]);
   } finally {

@@ -247,6 +247,13 @@ modules:
     evidence:
       - 'if (row.step === "verdict" && typeof row.run_id === "string" && typeof row.cost_usd === "number" && Number.isFinite(row.cost_usd) && row.cost_usd >= 0) {'
     reason: 'A verdict only supplies the cost of a run that a shadow.verdict row already put in the population.'
+  - module: src/lib/orientation-cost.ts
+    source: per-module-read
+    class: unaffected
+    use: join
+    evidence:
+      - 'return row.step === "verdict" && row.stage === "pr_open.refused" ? "refused" : undefined;'
+    reason: 'A refused pull request counts only for a build that a trial already drew, in that build''s own run, so a run with no worker never enters.'
   - module: src/lib/queue-judge-gardener.ts
     source: per-module-read
     class: needs-change

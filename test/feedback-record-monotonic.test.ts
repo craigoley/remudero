@@ -74,6 +74,50 @@ test("mergeFeedbackRecord: over all 36 (upstream, local) status pairs, a local r
   }
 });
 
+test("W1-T19950 criterion 1: a recapture after retirement #n over upstream's retirement #n is take-local", () => {
+  const upstream = entryYaml({ status: "rejected", settled_reason: "below the capture floor (retirement #12)", thread_id: "thread-1" });
+  const local = entryYaml({ status: "new", settled_reason: "alert rose into the capture floor (after retirement #12)" });
+  const decision = mergeFeedbackRecord(upstream, local);
+  assert.ok(decision.kind === "take-local", JSON.stringify(decision));
+  assert.ok(decision.content);
+  assert.deepEqual(parseYaml(decision.content), { ...parseYaml(local), thread_id: "thread-1" });
+});
+
+test("W1-T19950 criterion 2: a recapture after retirement #n over a different retirement number is refused", () => {
+  const upstream = entryYaml({ status: "rejected", settled_reason: "below the capture floor (retirement #13)" });
+  const local = entryYaml({ status: "new", settled_reason: "alert rose into the capture floor (after retirement #12)" });
+  assert.equal(mergeFeedbackRecord(upstream, local).kind, "refuse");
+});
+
+test("W1-T19950 criterion 3: a backward pair without retirement numbers is refused for every status pair", () => {
+  for (const [upstreamRank, upstreamStatus] of FEEDBACK_STATUSES.entries()) {
+    for (const [localRank, localStatus] of FEEDBACK_STATUSES.entries()) {
+      const upstream = entryYaml({ status: upstreamStatus });
+      const local = entryYaml({ status: localStatus, raw: "local text" });
+      assert.equal(mergeFeedbackRecord(upstream, local).kind === "refuse", localRank < upstreamRank,
+        `upstream=${upstreamStatus} local=${localStatus}`);
+    }
+  }
+});
+
+test("W1-T19950 criterion 4: a human rejection with no below-floor reason is refused against a new copy", () => {
+  const upstream = entryYaml({ status: "rejected" });
+  const local = entryYaml({ status: "new", settled_reason: "alert rose into the capture floor (after retirement #12)" });
+  assert.equal(mergeFeedbackRecord(upstream, local).kind, "refuse");
+});
+
+test("W1-T19950 criterion 5: an unnumbered legacy below-floor rejection is refused against a numbered recapture", () => {
+  const upstream = entryYaml({ status: "rejected", settled_reason: "below the capture floor" });
+  const local = entryYaml({ status: "new", settled_reason: "alert rose into the capture floor (after retirement #12)" });
+  assert.equal(mergeFeedbackRecord(upstream, local).kind, "refuse");
+});
+
+test("W1-T19950 criterion 6: the numbered reason helpers render the strings the carve-out matches", async () => {
+  const { belowFloorRetirementReason, recaptureReason } = await import("../src/lib/feedback-record-merge.js");
+  assert.equal(belowFloorRetirementReason(12), "below the capture floor (retirement #12)");
+  assert.equal(recaptureReason(12), "alert rose into the capture floor (after retirement #12)");
+});
+
 test("mergeFeedbackRecord: a strictly later local status (new -> grilling) is take-local, exactly as before this task", () => {
   const decision = mergeFeedbackRecord(entryYaml({ status: "new" }), entryYaml({ status: "grilling" }));
   assert.deepEqual(decision, { kind: "take-local" });

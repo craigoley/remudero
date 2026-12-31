@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { test } from "node:test";
+import { requiresLinux } from "#test/helpers/host-requirement.js";
 import { fileURLToPath } from "node:url";
 import { gitRepo } from "./helpers/git-repo.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
@@ -177,7 +178,9 @@ test("W1-T3676: the reclaim reports bytes it could not reach and the reason", ()
 
 // ── ACCEPTANCE 2: a refusal reads as a refusal ──────────────────────────────────────────────────
 
-test("W1-T3676: a refused reclaim is not reported as a clean nothing-to-do run", () => {
+test("W1-T3676: a refused reclaim is not reported as a clean nothing-to-do run", {
+  skip: requiresLinux("host-update reclaim expects Linux lsof and sqlite3 command-line answers"),
+}, () => {
   const codex = tree("codex-live");
   const db = liveDatabase(codex);
   const before = statSync(db).size;

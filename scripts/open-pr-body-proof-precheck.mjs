@@ -28,6 +28,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { spawnSync } from "node:child_process";
 import { certainHeadRefusals, extractTaskTrailerId, parseAcceptanceBlock, parseWhitelistedProof, resolvePlanCriteriaAtHead } from "../src/lib/review.js";
+import { ghCredentialChildEnv } from "../src/lib/gh-read-broker.js";
 import { DEFAULT_GH_READ_CADENCE_S, ghReadCadenceDecision, ghReadCadenceStampPath, readGhReadCadenceStampMs, stampGhRead } from "../src/lib/github-transport.js";
 import { isMainModule } from "./lib/argv.mjs";
 import { withClosestTitle } from "./lib/closest-test-title.mjs";
@@ -114,9 +115,13 @@ function readOpenPrBody(remoteUrl, branch, stampPath) {
   const m = /github\.com[:/]+([^/\s]+)\/([^/\s]+?)(?:\.git)?\/?$/.exec(remoteUrl ?? "");
   if (!m) throw new Error(`origin is not a github.com remote (${remoteUrl})`);
   const [, owner, repo] = m;
+  const args = ["api", `repos/${owner}/${repo}/pulls?head=${encodeURIComponent(`${owner}:${branch}`)}&state=open`];
+  // Resolved before the stamp: with no credential this throws the sources tried, and no read is made or counted.
+  const env = ghCredentialChildEnv(args, undefined);
   stampGhRead(stampPath);
-  const r = spawnSync("gh", ["api", `repos/${owner}/${repo}/pulls?head=${encodeURIComponent(`${owner}:${branch}`)}&state=open`], {
+  const r = spawnSync("gh", args, {
     encoding: "utf8",
+    env,
     timeout: 20_000,
   });
   if (r.error) throw r.error;

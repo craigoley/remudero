@@ -36,9 +36,6 @@ test("adapter, STALE direction: assessed + clean + behind is the ONLY input that
   assert.equal(f.stale, true);
   assert.equal(f.stale && f.oldSha, "a".repeat(40));
   assert.equal(f.stale && f.newSha, "b".repeat(40));
-  // runInstall stays unwired: the restart re-enters serviceFreshnessGate, which already runs
-  // ensureInstallFresh on every daemon boot. Setting this would double-install, not fix anything.
-  assert.equal(f.stale && f.installNeeded, undefined, "installNeeded is never set by this adapter");
 });
 
 // THE TRAP THE BRIEF NAMES: a test asserting only that a stale daemon exits passes just as

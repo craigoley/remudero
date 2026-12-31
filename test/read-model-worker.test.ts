@@ -845,7 +845,7 @@ test("rmd serve starts the read-model worker for every registry instance and sto
   const stateBase = join(root, "instances");
   mkdirSync(stateDir, { recursive: true });
   const coreCorpus = corpus(stateDir, 0, 0, 3);
-  corpus(join(stateBase, "site", "state"), 0, 0, 2);
+  const siteCorpus = corpus(join(stateBase, "site", "state"), 0, 0, 2);
   mkdirSync(join(root, ".remudero"), { recursive: true });
   const row = (name: string, repo: string) => [`  ${name}:`, `    repo: ${repo}`, "    project: remudero", `    github_repo: craigoley/${repo}`, `    state_dir: /host/${name}-state`].join("\n");
   writeFileSync(daemonInstanceRegistryPath(root), ["instances:", row("core", "remudero"), row("site", "remudero-site"), ""].join("\n"));
@@ -887,11 +887,14 @@ test("rmd serve starts the read-model worker for every registry instance and sto
   while (!existsSync(siteDb) && Date.now() < deadline) await sleep(20);
   await sleep(200);
   assert.equal(stopServeReadModel(server), true, "the SIGTERM path releases the worker's leases");
-  assert.equal(tableCount(stateDir, "site", "seen"), 2, "the site instance was projected into its own DB under core's state");
-  // Core's DB also projects the oracle's metric rows, which the worker appends to core's own ledger.
-  const core = openProjectorReadModel(stateDir, "core");
-  onReadModelClose(t, () => core.close());
-  assert.equal(Number(core.prepare("SELECT count(*) AS n FROM seen WHERE ts_ms <= ?").get(Date.parse(coreCorpus.newestTs))?.n), 3);
+  // Serve appends rows of its own to each instance's ledger while it runs, so count only the rows the corpus wrote.
+  const seenUpTo = (instance: string, newestTs: string): number => {
+    const db = openProjectorReadModel(stateDir, instance);
+    onReadModelClose(t, () => db.close());
+    return Number(db.prepare("SELECT count(*) AS n FROM seen WHERE ts_ms <= ?").get(Date.parse(newestTs))?.n);
+  };
+  assert.equal(seenUpTo("site", siteCorpus.newestTs), 2, "the site instance was projected into its own DB under core's state");
+  assert.equal(seenUpTo("core", coreCorpus.newestTs), 3);
   assert.equal(stopServeReadModel(buildServeServer({ ...deps, readModel: undefined })), false, "no worker runs unless serve asks for one");
 });
 

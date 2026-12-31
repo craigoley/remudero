@@ -10,8 +10,22 @@
 # R141: W1-T17715 and W1-T15570 each ask a later reader to correct wording in their own PR body (W1-T17715's
 # model.successor.refused naming; W1-T15570's 'still grows with plan size' line).
 # R142: both W1-T17715 fix rounds ask a later reader to correct that PR's own body wording (overseer classification; successor pricing).
+# R159: W1-T10385 (#25152) asks whether risk-judge remarks that name no defect should become unmet criteria, 'because no
+# commit can remove them': a remedy no worker commit can reach (rule 23).
+# R161: W1-T18187 (#25372) asks for a ruling on whether the machine filing judge may act on ops-held records;
+# W1-T18235 (#25367) and W1-T8266 (#25389) each ask someone else to correct a sentence in their own PR body.
+# R162: W1-T19937 can finish only in an authorized host session that can read the newest Azure export. W1-T19826, W1-T19653,
+# W1-T18881, W1-T19831 and W1-T19655 each ask someone else to correct their own PR body.
+# R163: W1-T19937 was dispatched again (W1-T19937-1798598824320, 02:47Z) after R162 recorded that only an authorized session can read the
+# Azure export, and it ends by asking for the same export.
+# R164: W1-T10264 (#25646) cannot change a default until an operator records a template policy choice, and W1-T12044 (#25628) says the operator
+# must release every rewrite by hand until the admission rules list its tasks.
+# R166: W1-T13399's fix round (#25730) could finish only after an operator withdrew one constraint and added a `replaces_pinned` entry to the task
+# record; no worker may do either.
+# R167: W1-T13424 (#25806) must put a ledger mismatch count in the PR body; its worker can read neither the live ledger nor edit that body.
 id: P77
 title: 'A gate whose remedy needs an authority no worker holds is a deadlock re-dispatch cannot clear'
 status: open
-falsifier: 'grep: authorityRequired in src/lib/compaction.ts'
+falsifier: 'grep: pinsThatAdmit in src/lib/fix-pin-request.ts'
+note: 'The replaces_pinned remedy landed as pinsThatAdmit (src/lib/fix-pin-request.ts, wired from src/cli/commands/fix.ts); it is a trial ending 2027-01-16, after which a repair asks for no replaced value again. The operator-only remedies (Azure export, template policy choice, operator-withdrawn constraint) are unbuilt, so status stays open.'
 source: 'R54 mint; DEBT (7)'

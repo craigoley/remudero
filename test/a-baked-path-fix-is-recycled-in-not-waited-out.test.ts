@@ -4,9 +4,9 @@ import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, wr
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { BUILD_ROLE_IMAGE_BAKED_PATHS } from "../src/lib/deploy-judge.js";
-import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
-import { ghShim } from "./helpers/gh-shim.js";
+import { BUILD_ROLE_IMAGE_BAKED_PATHS } from "#src/lib/deploy-judge.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { ghShim } from "#test/helpers/gh-shim.js";
 
 // W1-T9645 — 2026-10-15: W1-T9623's deploy/entrypoint.sh fix (f3f591c, image built 11:57Z) did not
 // deploy. Every 5-minute tick said the busy daemon tree da9af5ecc "lacks install head …'s deploy logic",

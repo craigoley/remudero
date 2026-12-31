@@ -245,6 +245,8 @@ export interface ShadowEntryInput {
   /** The tree's current rss+swap, or why it could not be read (then the full estimate counts). `basis: "orphans"`
    *  (W1-T13658): the read covered a finished, held entry's recorded orphans, not its gone tree. */
   resident: { mib: number; rssMib?: number; complete: boolean; reason?: string; basis?: "orphans" } | { unread: string };
+  /** Possible escaped processes, measured once across held entries; absent or partial keeps the full margin. */
+  orphanResident?: { mib: number; complete: boolean };
   /** Since the reservation opened. W1-T7095 reads it to tell a review started since its demand row was published. */
   ageMs?: number;
   /** Its work has ended: what its tree still holds is resident, and it can claim nothing more. */
@@ -563,6 +565,8 @@ export function evaluateShadowMemory(inputs: ShadowInputs, policy: HostMemoryBud
   let validatingUndecayed = 0;
   let typicalUndecayed = 0;
   let tailUndecayed = 0;
+  let orphanMib = 0;
+  let orphanMargins = 0;
   const claims: ShadowClaim[] = [];
   /** One tree's claim: its remaining growth to the p90 (`share`), how much of that is typical, and both scaled by its
    *  class's survival at its age (`factor`). */
@@ -581,7 +585,7 @@ export function evaluateShadowMemory(inputs: ShadowInputs, policy: HostMemoryBud
     }
     // A released occupancy's tree can only shrink: its resident memory is already measured, so it claims nothing more.
     const released = entry.occupancyReleased === true;
-    // W1-T13658: a finished entry held only for its orphans is charged what they measure, never more than the margin.
+    // Preserve the previous charge as a ceiling, including the finished-entry measured exception.
     const orphanCharge = released && "mib" in entry.resident && entry.resident.basis === "orphans" && entry.resident.complete
       ? Math.min(margin, entry.resident.mib) : undefined;
     const decay = decayOf(entry.survival, released, entry.ageMs);
@@ -615,9 +619,19 @@ export function evaluateShadowMemory(inputs: ShadowInputs, policy: HostMemoryBud
     }
     if (entry.estimateSource.kind === "default-unmeasured" && !released) widen("unmeasured-estimate", margin, entry.id);
     // The detail names WHY it is uncertain (a sweep hold, or a foreign owner gone unverified), so a row explains its margin.
-    if (entry.status === "uncertain") widen("uncertain-entry", orphanCharge ?? margin, `${entry.id} ${entry.holdReason ?? "unverified"}`);
+    if (entry.status === "uncertain") {
+      const known = entry.walkComplete === true && entry.orphanResident?.complete === true &&
+        "mib" in entry.resident && entry.resident.complete;
+      if (known) {
+        orphanMib += entry.orphanResident!.mib;
+        orphanMargins += orphanCharge ?? margin;
+      }
+      widen("uncertain-entry", known ? 0 : margin, `${entry.id} ${entry.holdReason ?? "unverified"}`);
+    }
     if (entry.walkComplete === false) widen("incomplete-walk", margin, entry.id);
   }
+  const uncertain = named.get("uncertain-entry");
+  if (uncertain) uncertain.marginMib += Math.min(orphanMib, orphanMargins);
   const startSeen = inputs.start.reservationId !== undefined &&
     inputs.entries.some((entry) => entry.id === inputs.start.reservationId);
   if (!startSeen) {
@@ -1373,6 +1387,12 @@ export function readPsi(read: ShadowMemoryPorts["readFile"], path = "/proc/press
   };
 }
 
+/** The share of the last ten seconds in which every task on the host waited for memory; `undefined` where it can't be read. */
+export function hostMemoryStallPct(read: ShadowMemoryPorts["readFile"] = (path) => readFileSync(path, "utf8")): number | undefined {
+  const psi = readPsi(read);
+  return "unread" in psi ? undefined : psi.fullAvg10;
+}
+
 /** The instance's pressure store beside its ledger: the prior verdict's counters and the histories. A legacy
  *  `sightings` field is unread and dropped on the next write. */
 export const CONTAINER_PRESSURE_FILE = "container-pressure.json";
@@ -1948,6 +1968,30 @@ export function residentsOf(
   return out;
 }
 
+function orphanResidentsOf(read: ShadowMemoryPorts["readFile"], entries: readonly { possibleOrphans?: ProcessIdentity[] }[],
+  residents: readonly ShadowEntryInput["resident"][]):
+  Array<ShadowEntryInput["orphanResident"]> {
+  const measured = new Map<string, ReturnType<typeof treeResident>>();
+  const counted = new Set<string>();
+  const budget = { left: MAX_TREE_PROCESSES };
+  return entries.map((entry, i) => {
+    const tree = residents[i]!;
+    if (entry.possibleOrphans === undefined || "unread" in tree || !tree.complete) return undefined;
+    const processes = entry.possibleOrphans.map((identity) => {
+      const key = identityKey(identity);
+      if (!measured.has(key)) measured.set(key, treeResident(read, [identity], budget, false, true));
+      return { key, resident: measured.get(key)! };
+    });
+    if (processes.some(({ resident }) => !resident.complete)) return { mib: 0, complete: false };
+    let mib = 0;
+    for (const { key, resident } of processes) {
+      if (!counted.has(key)) mib += resident.mib;
+      counted.add(key);
+    }
+    return { mib, complete: true };
+  });
+}
+
 /** rss+swap of one recorded tree, verifying each (pid, start) so a reused pid is never counted. `strict` (an orphan
  *  read, W1-T13658): a process that is there but cannot be read makes the reading partial instead of counting nothing. */
 function treeResident(
@@ -1965,10 +2009,11 @@ function treeResident(
     budget.left -= 1;
     try {
       const stat = parseProcStat(read(`/proc/${identity.pid}/stat`));
-      if (!stat || stat.zombie || (identity.start !== "unknown" && stat.start !== identity.start)) continue;
+      if (!stat) { if (strict) rssComplete = false; continue; }
+      if (stat.zombie || (identity.start !== "unknown" && stat.start !== identity.start)) continue;
       const status = read(`/proc/${identity.pid}/status`);
       const rss = /^VmRSS:\s+(\d+)/m.exec(status)?.[1];
-      if (rss === undefined) rssComplete = false;
+      if (rss === undefined || (strict && !/^VmSwap:\s+\d+/m.test(status))) rssComplete = false;
       else rssKb += Number(rss);
       kb += Number(/^VmRSS:\s+(\d+)/m.exec(status)?.[1] ?? 0) + Number(/^VmSwap:\s+(\d+)/m.exec(status)?.[1] ?? 0);
     } catch (error) {
@@ -2286,7 +2331,21 @@ export function gatherShadowInputs(start: ShadowStart, ports: ShadowMemoryPorts,
   }
   const ledger = readLedgerState(ports, start.root);
   const recorded = ledger.reading?.entries ?? [];
-  const residents = residentsOf(ports.readFile, recorded.map((entry) => entry.path), undefined, { includeRss: true });
+  const residentReads = new Map<string, { text: string } | { error: unknown }>();
+  const readResident: ShadowMemoryPorts["readFile"] = (path) => {
+    if (!residentReads.has(path)) {
+      try { residentReads.set(path, { text: ports.readFile(path) }); }
+      catch (error) {
+        residentReads.set(path, { error });
+        throw error;
+      }
+    }
+    const result = residentReads.get(path)!;
+    if ("error" in result) throw result.error;
+    return result.text;
+  };
+  const residents = residentsOf(readResident, recorded.map((entry) => entry.path), undefined, { includeRss: true });
+  const orphans = orphanResidentsOf(readResident, recorded, residents);
   const validating = validatingTreesOf(ports.readFile, recorded);
   // A measured estimate's class also has a learned median; an unmeasured one claims its whole estimate as typical.
   const typical = (workerClass: WorkerClass, estimateMib: number): { typicalMib?: number } => {
@@ -2302,6 +2361,7 @@ export function gatherShadowInputs(start: ShadowStart, ports: ShadowMemoryPorts,
     status: entry.status,
     walkComplete: entry.walkComplete,
     resident: residents[i]!,
+    ...(orphans[i] ? { orphanResident: orphans[i] } : {}),
     ageMs: entry.ageMs,
     ...(entry.occupancyReleased ? { occupancyReleased: true } : {}),
     ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),

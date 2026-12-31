@@ -330,6 +330,17 @@ test("an error step that a parked daemon saw last is not filed once another daem
   assert.deepEqual(judged([parked, errors("ops", 0, 0, { through_hour: 18 })]), [["repeat.escalation-not-filed"], [undefined]], "a daemon that never had it says nothing about it");
 });
 
+test("W1-T19772: a later incomplete answer cannot hide another daemon's recurring error", () => {
+  const recurring = errors("wild", 135, 11);
+  const without = (over: Row = {}) => ({ ...errors("ops", 0, 0, { day: "2026-12-24", through_hour: 6, ...over }), endings: [] });
+  const cutShort = without({ incomplete: true });
+  const filed = [["repeat.escalation-not-filed"], [undefined]];
+  assert.deepEqual(judged([recurring, errors("ops", 953, 11), cutShort]), filed, "the answer that was cut short says nothing");
+  assert.deepEqual(judged([recurring, errors("ops", 953, 17, { through_hour: 18 }), cutShort]), filed, "its last whole answer still saw it");
+  assert.deepEqual(judged([recurring, errors("ops", 953, 11), without()]), [[], ["no-newer-ends"]], "a whole answer without it still counts");
+  assert.deepEqual(judged([recurring, errors("ops", 953, 11, { through_hour: 18 }), cutShort]), [[], ["no-newer-ends"]], "an earlier whole answer saw it end");
+});
+
 test("a merged task that only mentions an error step covers it for a day, not for a week", () => {
   const rows = [errors("site", 80, 11)];
   const covered = (fields: Partial<Task>, ageMs: number, open = false) => {

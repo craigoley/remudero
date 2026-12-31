@@ -285,7 +285,7 @@ test("GUARDED SITE sweep check re-queue: buildSweepEffects().requeueCheck calls 
   assert.doesNotMatch(argv, /actions\/runs\/[^/]+\/rerun(?!-)/, `must never re-run the whole workflow run — argv was ${argv}`);
 });
 
-test("GUARDED SITE sweep check re-queue: buildSweepEffects().escalateCancelledCheck opens a real needs-human issue naming the check, via tryEscalate", async () => {
+test("W1-T19644 criterion 1: the cancelled-check issue body retains the caller-supplied escalation reason", async () => {
   const created: Array<{ title: string; body: string; labels: string[] }> = [];
   const fakeIssues: IssueGateway = {
     create: (title, body, labels) => {
@@ -313,16 +313,17 @@ test("GUARDED SITE sweep check re-queue: buildSweepEffects().escalateCancelledCh
     captureRepairFeedbackImpl: undefined,
   });
 
+  const reason = "already re-queued once on this head sha";
   await effects.escalateCancelledCheck?.(
     { prNumber: 2434, prUrl: "https://github.com/craigoley/remudero/pull/2434", headSha: "202d302" } as never,
     { name: "coverage-ratchet", jobId: "123456" },
-    "already re-queued once on this head sha",
+    reason,
   );
 
   assert.equal(created.length, 1, "escalateCancelledCheck must reach the real issue gateway via tryEscalate");
   assert.match(created[0].title, /coverage-ratchet/, "the check name is named in the escalation");
   assert.match(created[0].body, /coverage-ratchet/);
-  assert.match(created[0].body, /already re-queued once/, "the caller-supplied reason rides along");
+  assert.ok(created[0].body.includes(reason), "the complete caller-supplied reason rides along");
   assert.equal(created[0].body.includes("undefined"), false, "every interpolated field resolved — nothing stringified as undefined");
 });
 

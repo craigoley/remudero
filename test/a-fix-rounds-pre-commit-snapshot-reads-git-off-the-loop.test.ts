@@ -69,12 +69,13 @@ test("W1-T9550: a failed census snapshot read is unavailable", async (t) => {
       if (args[0] === "rev-parse") return "head";
       if (args[0] === "merge-base") return "base";
       if (args[0] === "cat-file") return output;
+      if (args[0] === "ls-tree") return `100644 blob ${"0".repeat(40)}       1\tsrc/input.ts\n`;
       return "src/input.ts\n";
     };
     assert.equal(await harness.writeFixCensusSnapshotAsync(repo.dir, log, fake), undefined);
   }
   assert.equal(rows.filter((r) => r.extra.outcome === "unavailable").length, 3);
-  assert.ok(rows.some((r) => String(r.extra.reason).includes("unreadable")));
+  assert.ok(rows.some((r) => String(r.extra.reason).includes("blob unreadable")));
   assert.ok(rows.some((r) => String(r.extra.reason).includes("truncated")));
 });
 

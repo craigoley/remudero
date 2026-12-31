@@ -16,7 +16,7 @@ const planModule = "src/lib/plan.ts";
  *  gardener inventory, and the wrappers other modules export so their callers never name a plan.ts loader. */
 const planLoaders = new Set([
   // src/lib/plan.ts: each exported loadPlan* except loadPlanFromYaml, which parses text its caller already holds.
-  "loadPlan", "loadPlanAtRef", "loadPlanAtRefAsync", "loadPlanForLayout", "loadPlanKeepingUnseenDependencies",
+  "loadPlan", "loadPlanAtRef", "loadPlanAtRefAsync", "loadPlanAtRefQuarantiningAsync", "loadPlanForLayout", "loadPlanKeepingUnseenDependencies",
   "loadPlanQuarantiningDuplicates", "loadPlanReusingParses",
   "planInventory",
   "loadTargetPlanForReload", "loadTargetPlanOrEmptyWhenAbsent", "loadTargetPlanQuarantiningDuplicates",

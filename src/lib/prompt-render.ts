@@ -143,7 +143,7 @@ export type FixMode = "reviewer-unmet" | "body-coverage" | "ci-log" | "merge-con
  * criteria are empty; dropping it at dispatch produced empty reviewer-unmet prompts (63%).
  * Producers populate it only for empty unmetCriteria; it does not widen that criterion set.
  */
-export type FixReviewFinding = { criterionIndex: number; path: string; line: number; mechanism: string; remedy: string | null;
+export type FixReviewFinding = { findingId?: string; lineageKey?: string; prUrl?: string; headSha?: string; criterionIndex: number; path: string; line: number; mechanism: string; remedy: string | null;
   changedProducer?: { path: string; line: number } };
 
 export interface FixEvidence {
@@ -267,6 +267,11 @@ function verbRowsSentence(): string {
     `A row for any other verb, an edited or removed row, or any other edit in those files is refused as an instrument path. `;
 }
 
+/** What the newRowsOnly surfaces take. */
+function newRowsSentence(): string {
+  return ADDITIVE_REGISTRATION_SURFACES.flatMap((row) => "newRowsOnly" in row ? [`${row.path} takes only ${row.newRowsOnly}. `] : []).join("");
+}
+
 function renderUnmetCriteria(review: NonNullable<FixEvidence["review"]>): string {
   return review.unmetCriteria
     .map((c, i) => {
@@ -288,6 +293,7 @@ function renderFixReviewFinding(finding: FixReviewFinding): string {
   const { path, line, mechanism, remedy, changedProducer } = finding;
   return envelope(neutralizeFenceMarkers([
     `Verified review finding (advisory evidence): ${path}:${line}`,
+    `Identity: PR ${finding.prUrl ?? "unknown"}; head ${finding.headSha ?? "unknown"}; finding ${finding.findingId ?? "unknown"}; lineage ${finding.lineageKey ?? "unknown"}`,
     `Mechanism: ${mechanism}`,
     ...(changedProducer ? [`Changed producer: ${changedProducer.path}:${changedProducer.line}`] : []),
     `Remedy: ${remedy ?? "(none supplied)"}`,
@@ -635,7 +641,7 @@ export function renderFixPrompt(opts: {
                 ADDITIVE_REGISTRATION_SURFACES.map((row) => `${row.path} (${row.literal}${"shrinkOnly" in row ? "; removed rows only" : ""}${"prVerbsOnly" in row ? `; ${verbRowClause(row)}` : ""})`).join(", ") +
                 `. You MAY save these bounded registrations outside files:. An edited or deleted existing row ` +
                 `in a registry, changes outside its literal, or baseline growth remain out of scope. ` +
-                verbRowsSentence() +
+                verbRowsSentence() + newRowsSentence() +
                 `The harness validates the diff and records admitted registrations on its commit row.`]
             : []),
           ...(inheritedOutOfScope.length > 0

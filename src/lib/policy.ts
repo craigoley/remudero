@@ -6,6 +6,8 @@ import { parse as parseYaml } from "yaml";
 import type { OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
 import type { ProductBuildSharePolicy } from "./product-build-share.js";
 
+export const DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS = 30;
+
 /**
  * The fleet's operating-constants policy, loaded as data rather than scattered source literals
  * (P34/P37; W1-T252). Parses `plan/policy.yaml` and validates it into a typed {@link Policy},
@@ -152,6 +154,7 @@ export interface PolicyValues {
   retro: {
     mergesThreshold: number;
     daysThreshold: number;
+    planHealthQuietAgeDays?: number;
   };
   /** The daemon's auto-triage rung (recon-DC #2). Default off — spends unsupervised. Why:
    *  docs/forensics/policy.md#autotriage. */
@@ -217,13 +220,8 @@ export interface PolicyValues {
   launchd: {
     throttleIntervalS: number;
   };
-  /** The boot-time abandoned-review-clone reap (impl-EK). Default off — it deletes. */
-  scratchReap: {
-    enabled: boolean;
-    maxAgeHours: number;
-  };
-  /** W1-T406: the one-shot boot rung for {@link reapStaleWorktrees} — same ship-off posture as
-   *  {@link PolicyValues.scratchReap} (it deletes). Reuses `worktreeReapGraceMs` above rather
+  /** W1-T406: the one-shot boot rung for {@link reapStaleWorktrees}, initially survey-only.
+   *  Reuses `worktreeReapGraceMs` above rather
    *  than its own age field. Why: docs/forensics/policy.md#worktreereapboot. */
   worktreeReapBoot: {
     enabled: boolean;
@@ -405,12 +403,11 @@ const EXPECTED_ORIGIN_KIND: Record<string, PolicyOriginKind> = {
   "wipeTestCadence.settledHalfWidthTurns": "net-new",
   "retro.mergesThreshold": "lifted",
   "retro.daysThreshold": "lifted",
+  "retro.planHealthQuietAgeDays": "lifted",
   "headroom.curve": "lifted",
   "headroom.reservePct": "lifted",
   "headroom.enabled": "lifted",
   "launchd.throttleIntervalS": "net-new",
-  "scratchReap.enabled": "net-new",
-  "scratchReap.maxAgeHours": "lifted",
   "worktreeReapBoot.enabled": "net-new",
   "objectReap.enabled": "net-new",
   "objectReap.intervalMs": "net-new",
@@ -1019,6 +1016,9 @@ export function validatePolicy(raw: unknown): Policy {
     : { enabled: true, minIntervalMinutes: 120, maxPerDay: 12, baseShare: 0.05, settledHalfWidthTurns: 2 };
   const retroMergesThreshold = numberField("retro.mergesThreshold", retroRaw.mergesThreshold, origin);
   const retroDaysThreshold = numberField("retro.daysThreshold", retroRaw.daysThreshold, origin);
+  const planHealthQuietAgeDays = retroRaw.planHealthQuietAgeDays === undefined
+    ? DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS
+    : numberField("retro.planHealthQuietAgeDays", retroRaw.planHealthQuietAgeDays, origin, bounds);
 
   const headroomRaw = raw.headroom;
   if (!isPlainObject(headroomRaw)) throw new PolicyError("policy.yaml: 'headroom' must be a mapping.");
@@ -1029,11 +1029,6 @@ export function validatePolicy(raw: unknown): Policy {
   const launchdRaw = raw.launchd;
   if (!isPlainObject(launchdRaw)) throw new PolicyError("policy.yaml: 'launchd' must be a mapping.");
   const throttleIntervalS = numberField("launchd.throttleIntervalS", launchdRaw.throttleIntervalS, origin);
-
-  const scratchReapRaw = raw.scratchReap;
-  if (!isPlainObject(scratchReapRaw)) throw new PolicyError("policy.yaml: 'scratchReap' must be a mapping.");
-  const scratchReapEnabled = booleanField("scratchReap.enabled", scratchReapRaw.enabled, origin);
-  const scratchReapMaxAgeHours = numberField("scratchReap.maxAgeHours", scratchReapRaw.maxAgeHours, origin);
 
   const worktreeReapBootRaw = raw.worktreeReapBoot;
   if (!isPlainObject(worktreeReapBootRaw)) {
@@ -1164,7 +1159,7 @@ export function validatePolicy(raw: unknown): Policy {
       },
       fix: fixPolicy,
       drain: { max: drainMax },
-      retro: { mergesThreshold: retroMergesThreshold, daysThreshold: retroDaysThreshold },
+      retro: { mergesThreshold: retroMergesThreshold, daysThreshold: retroDaysThreshold, planHealthQuietAgeDays },
       autoTriage,
       measurementCadence,
       digestCadence,
@@ -1174,7 +1169,6 @@ export function validatePolicy(raw: unknown): Policy {
       wipeTestCadence,
       headroom: { curve, reservePct, enabled: headroomEnabled },
       launchd: { throttleIntervalS },
-      scratchReap: { enabled: scratchReapEnabled, maxAgeHours: scratchReapMaxAgeHours },
       worktreeReapBoot: { enabled: worktreeReapBootEnabled },
       objectReap: { enabled: objectReapEnabled, ...maintenancePolicy },
       githubEventWake: {

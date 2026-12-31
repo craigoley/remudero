@@ -15,6 +15,7 @@ import { ledgerLineDigests, readLedgerUnionRawLinesAsync, type LedgerUnionRawRea
 
 export const OPS_PR_RED_STALLED_STEP = "ops_pr.red_stalled";
 export const OPS_PR_WATCH_UNREADABLE_STEP = "ops_pr.watch_unreadable";
+export const OPS_PR_WATCH_LEDGER_STEPS = [OPS_PR_RED_STALLED_STEP, OPS_PR_WATCH_UNREADABLE_STEP] as const;
 
 // PRIMARY CONTROL: how long a required check may stay red on an unchanged head before the operator hears of it; the
 // operator asked for a notice within an hour (W1-T14865).
@@ -25,9 +26,13 @@ export const OPS_PR_WATCH_EVERY_MS = 15 * 60_000;
 /** The watch's own rows, from the live ledger and every archive. W1-T18008: each archive's are kept beside the ledger,
  *  so a restarted daemon unpacks only an archive it has not seen. */
 export function readOpsPullRequestWatchLines(stateDir: string): Promise<LedgerUnionRawRead> {
-  const step = [OPS_PR_RED_STALLED_STEP, OPS_PR_WATCH_UNREADABLE_STEP];
+  const step = OPS_PR_WATCH_LEDGER_STEPS;
   return readLedgerUnionRawLinesAsync(stateDir, { step, refuseIncomplete: true,
     rotationLines: ledgerLineDigests(stateDir, { holder: "ops-pr-watch", version: "1", steps: step }) });
+}
+
+export function opsPullRequestHistoryRefusal(read: Pick<LedgerUnionRawRead, "unread">, steps: readonly string[]): string {
+  return `ops pull request ledger history unreadable: ${read.unread.join(", ") || "incomplete"} (steps ${steps.join(", ")}; no window)`;
 }
 
 /** The production job-log adapter: Actions log endpoints return plain text, not JSON. */

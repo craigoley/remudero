@@ -7,12 +7,16 @@ import type { Config } from "#src/lib/config.js";
 import { withTempDir } from "#src/lib/tmp.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 import { runFixRung } from "#test/helpers/run-task-test.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 type Run = Parameters<typeof runFixRung>[0];
 type Row = { step: string } & Record<string, unknown>;
 const TASK = "W1-T12541X";
 const MOUNT = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 } as const;
-const HEAD = "branch-head";
+const FIXTURE_REPO = gitRepo({ kind: "merge-conflict" });
+const HEAD = FIXTURE_REPO.git("rev-parse", "HEAD");
+FIXTURE_REPO.git("commit", "--allow-empty", "-qm", "fix(merge): resolve the conflict");
+const NEW_HEAD = FIXTURE_REPO.git("rev-parse", "HEAD");
 
 function review(state: "success" | "failure"): Run["initialReview"] {
   return {
@@ -45,7 +49,7 @@ function fixture(root: string, judge: (input: FixProgressInput) => Promise<unkno
     taskId: TASK, runId: `${TASK}-run`,
     task: { id: TASK, title: "resolve the merge", files: ["conflict.txt"] },
     prUrl: "https://github.com/acme/remudero/pull/12541", branch: `run-${TASK}-1`,
-    worktreePath: root, initialSessionId: "initial", mount: MOUNT,
+    worktreePath: FIXTURE_REPO.dir, initialSessionId: "initial", mount: MOUNT,
     settingsFile: join(root, "settings.json"),
     config: { root, workerProviders: { harnessCommitsFix: true } } as Config,
     budgetUsd: 10, strikeCap: 5, initialReview: review("failure"), baseSha: "base-1",
@@ -67,7 +71,7 @@ function fixture(root: string, judge: (input: FixProgressInput) => Promise<unkno
         } satisfies WorkerResult;
       },
       startShellLessMergeConflictMerge: () => ({ started: true }),
-      harnessCommitForShellLessWorker: (input) => { input.onCommit?.("merged-head"); return 1; },
+      harnessCommitForShellLessWorker: (input) => { input.onCommit?.(NEW_HEAD); return 1; },
       worktreeHasUncommittedChanges: () => false,
       waitForCiGreen: async () => "green",
       runReview: async () => review("success"), fetchPrBody: async () => "REPORT",
@@ -186,28 +190,28 @@ describe("test/fix-lane/a-merge-conflict-round-never-asks-the-ci-progress-judge.
   test("W1-T12541 criterion 3: two merge refusals after a landed push and CI timeout escalate at the new head", () =>
     withTempDir("w1-t12541-landed-timeout", async (root) => {
       const f = fixture(root, async () => ({ verdict: "escalate", loop: "ci", reason: "should not be asked" }));
-      f.run.deps.harnessCommitForShellLessWorker = (input) => { input.onCommit?.("new-head"); return 1; };
+      f.run.deps.harnessCommitForShellLessWorker = (input) => { input.onCommit?.(NEW_HEAD); return 1; };
       let mergeStarts = 0;
       f.run.deps.startShellLessMergeConflictMerge = () => [2, 3].includes(++mergeStarts)
         ? { started: false, reason: "fetch of origin main failed" } : { started: true };
       let ciReads = 0;
       f.run.deps.waitForCiGreen = async () => ++ciReads === 1
-        ? { state: "timeout", sha: "new-head" } : "green";
+        ? { state: "timeout", sha: NEW_HEAD } : "green";
 
       const outcome = await runFixRung(f.run);
       assert.equal(outcome.outcome, "escalated", outcome.reason);
       assert.match(outcome.reason, /fix progress loop: conflict/);
       assert.equal(mergeStarts, 3, "the landed push is followed by exactly two refused merge starts");
-      assert.equal(f.rows.find((row) => row.step === "fix.done" && row.pushed_head_sha === "new-head")?.head_sha, HEAD);
+      assert.equal(f.rows.find((row) => row.step === "fix.done" && row.pushed_head_sha === NEW_HEAD)?.head_sha, HEAD);
       assert.equal(f.judged.length, 0);
       const refusals = f.rows.filter((row) => row.step === "fix.dispatch" && row.reason === "fetch of origin main failed");
       assert.equal(refusals.length, 2);
-      assert.deepEqual(refusals.map((row) => row.head_sha), ["new-head", "new-head"]);
+      assert.deepEqual(refusals.map((row) => row.head_sha), [NEW_HEAD, NEW_HEAD]);
       assert.deepEqual(refusals.map((row) => row.base_sha), ["base-1", "base-1"]);
       assert.deepEqual(f.rows.filter((row) => row.step === "fix.done" && row.subtype === "commit_refused")
-        .map((row) => row.head_sha), ["new-head", "new-head"]);
+        .map((row) => row.head_sha), [NEW_HEAD, NEW_HEAD]);
       const escalated = progressRows(f.rows).find((row) => row.verdict === "escalate");
-      assert.equal(escalated?.head_sha, "new-head");
+      assert.equal(escalated?.head_sha, NEW_HEAD);
       assert.equal(escalated?.loop, "conflict");
       assert.equal(escalated?.judge_skipped, "conflict-round");
       assert.ok(refusals.every((row) => String(escalated?.reason).includes(String(row.round_id))));

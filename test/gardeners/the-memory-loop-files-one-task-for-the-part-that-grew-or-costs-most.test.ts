@@ -70,9 +70,15 @@ function fleet(t: TestContext, decisions: MemoryDecision[] = []) {
     rows.sort((a, b) => String(a.ts) < String(b.ts) ? -1 : 1);
     days += 1;
   };
+  /** The rows a web server writes on the coming day: `starts` processes of two hours, one row every three minutes. */
+  const addServe = (row: (age: number, start: number) => Row, starts = 3): void => {
+    for (let start = 0; start < starts; start++) for (let age = 3; age <= 120; age += 3) {
+      rows.push({ ts: new Date(FIRST + days * DAY + (start * 180 + age) * 60_000).toISOString(), step: "serve.memory", uptime_s: age * 60, boot_head_sha: `web${days}`, ...row(age, start) });
+    }
+  };
   const next = async (day?: Day): Promise<void> => { addDay(day); await runMemoryWaste(ports); };
   const steps = (step: string): Row[] => events.filter((e) => e.step === step).map((e) => e.fields);
-  return { stateDir, ports, addDay, next, steps, filed, raised, tasks, decisions, events, history, setUnread: (value: boolean) => { unread = value; } };
+  return { stateDir, ports, rows, addDay, addServe, next, steps, filed, raised, tasks, decisions, events, history, setUnread: (value: boolean) => { unread = value; } };
 }
 const finding = (over: Partial<MemoryFinding> = {}): MemoryFinding => ({ reason: "steady", kind: "daemon", part: "unnamed", origin: "memory:daemon:unnamed", bytes: 1400 * MIB,
   level: 0, hostBytes: 1400 * MIB, alive: 1, day: "2026-12-24", frames: ["90 MiB parse file:///app/x.js:1:2 < readRows file:///app/y.js:3:4"], ...over });
@@ -466,4 +472,84 @@ test("W1-T19699: what core's loaded plans hold is one task for the loop, and the
   assert.equal(g.filed.length, 0);
   for (const other of [360, 370]) await g.next({ other });
   assert.deepEqual(g.filed.map((x) => [x.reason, x.part]), [["growth", "plan-copies"]]);
+});
+
+/** One `serve.memory` row, in MiB: a holder, a thread, and what serve's main heap and its child process hold. */
+const web = ({ heap = 100, board = 10, thread = 40, child = 60, childThread = 30 }: { heap?: number; board?: number; thread?: number; child?: number; childThread?: number } = {}): Row => ({
+  rss_bytes: 300 * MIB, swap_bytes: 20 * MIB, heap_used_bytes: heap * MIB, external_bytes: 12 * MIB, array_buffers_bytes: 8 * MIB,
+  holders: [{ name: "board-snapshot", kind: "measured", bytes: board * MIB }, { name: "worker-heap:board-worker:Object.start", kind: "worker-heap", bytes: 2 * thread * MIB, used_bytes: thread * MIB }],
+  child_processes: [{ name: "read-model", pid: 7, rss_bytes: 200 * MIB, swap_bytes: 5 * MIB,
+    heaps: [{ name: "worker-heap:main", bytes: 90 * MIB, used_bytes: child * MIB }, { name: "worker-heap:read-model-worker:spawnViews", bytes: 50 * MIB, used_bytes: childThread * MIB }] }],
+});
+const kindsOf = (day: Row): Record<string, { readings: number; alive: number; parts: Record<string, number>; shas: string[] }> => day.kinds as never;
+
+test("W1-T19768: the web server and its child process are measured at one age, and a part that grew is filed", async (t) => {
+  const f = fleet(t);
+  // Young, then settled, then old: only the middle hour is measured, so more old readings make no growth.
+  const byAge = (age: number): Row => web({ heap: age < 30 ? 900 : age > 90 ? 700 : 100 });
+  f.addServe(byAge);
+  f.rows.push({ ts: new Date(FIRST + 1).toISOString(), step: "serve.memory", ...web({ heap: 5000 }) });
+  await f.next();
+  const kinds = kindsOf(f.steps("memory_waste.day")[0]!);
+  assert.deepEqual(kinds.serve, { readings: 63, alive: 1, shas: ["web0"], parts: { total: 320 * MIB, unnamed: 90 * MIB, "thread: board-worker:Object.start": 40 * MIB,
+    "board-snapshot": 10 * MIB, "buffers outside the heap": 8 * MIB, "other memory outside the heap": 4 * MIB } });
+  assert.deepEqual(kinds["read-model"], { readings: 63, alive: 1, shas: ["web0"], parts: { total: 205 * MIB, unnamed: 60 * MIB, "thread: read-model-worker:spawnViews": 30 * MIB } });
+
+  const quiet = (kind: string, part: string): MemoryDecision => ({ task: "W1-T1", kind, part, outcome: "accepted", bytes: 95 * MIB, reason: "needed" });
+  const g = fleet(t, [quiet("serve", "unnamed"), quiet("read-model", "unnamed")]);
+  for (let day = 0; day < 6; day++) { g.addServe(byAge, day % 2 === 0 ? 7 : 2); await g.next(); }
+  assert.equal(g.filed.length, 0, "the size at one age is the same whether a day had many starts or few");
+  for (let day = 0; day < 2; day++) { g.addServe((age) => ({ ...byAge(age), ...(age >= 30 && age <= 90 ? web({ board: 160, heap: 250, childThread: 230 }) : {}) })); await g.next(); }
+  assert.deepEqual(g.filed.map((x) => [x.reason, x.kind, x.part, x.commits]).sort(), [["growth", "read-model", "thread: read-model-worker:spawnViews", "web5..web7"], ["growth", "serve", "board-snapshot", "web5..web7"]]);
+});
+
+test("W1-T19768: a web server thread that could not be read is unknown, and one that is not running holds nothing", async (t) => {
+  const f = fleet(t);
+  const holders = (age: number, start: number): Row[] => [
+    { name: "worker-heap:busy:start", kind: "worker-heap", bytes: 0, ...(age % 2 === 0 ? { error: "no answer within 1000ms" } : { used_bytes: 70 * MIB }) },
+    ...(start === 0 ? [{ name: "worker-heap:short:start", kind: "worker-heap", bytes: 90 * MIB, used_bytes: 85 * MIB }] : []),
+    { name: "analytics", kind: "refreshable", bytes: 0, ...(start === 0 ? { error: "gone" } : {}) },
+  ];
+  f.addServe((age, start) => ({ ...web(), holders: holders(age, start), child_processes: [{ name: "read-model", pid: 7, rss_bytes: 200 * MIB, error: "no thread heaps within 1000ms" }] }));
+  await f.next();
+  const kinds = kindsOf(f.steps("memory_waste.day")[0]!);
+  assert.equal(kinds.serve!.parts["thread: busy:start"], 70 * MIB, "half its readings failed, and none of them reads as zero");
+  assert.equal(kinds.serve!.parts["thread: short:start"], 0, "it ran in one process of three");
+  assert.equal(kinds.serve!.parts.unnamed, 100 * MIB, "a row with an unsized holder does not call that holder unnamed");
+  assert.equal(kinds["read-model"], undefined, "a child that names no heap is not measured");
+});
+
+test("W1-T19768: a task about the web server names its own code, files and heap profile", async (t) => {
+  const f = fleet(t);
+  const profile = { ts: "", step: "serve.heap_profile", top: [{ function: "parseRow", module: "src/lib/x.ts", url: "file:///app/dist/serve.js", live_bytes: 300 * MIB, callers: [{ function: "readAll", url: "file:///app/y.js" }] }] };
+  for (let day = 0; day < 2; day++) {
+    f.addServe(() => web({ heap: 1000 }));
+    f.rows.push({ ...profile, ts: new Date(FIRST + day * DAY + 1000).toISOString() });
+    await f.next();
+  }
+  assert.deepEqual(f.filed.map((x) => [x.kind, x.part, x.frames]), [["serve", "unnamed", ["300 MiB parseRow src/lib/x.ts < readAll file:///app/y.js"]]]);
+  const task = (over: Partial<MemoryFinding>): Row => memoryShard(finding({ kind: "serve", frames: [], ...over }), REPO_ROOT).record("W1-T1", "x");
+  assert.match(String(task({ frames: f.filed[0]!.frames }).rationale), /most of the serve process's live heap that day .*parseRow/);
+  assert.match(String(task({}).design), /serve's own heap profile/);
+  assert.match(String(task({ part: "buffers outside the heap" }).design), /what the web server keeps/);
+  assert.match(String(task({ kind: "read-model" }).design), /main heap of the child process/);
+  const rows = "test/serve-memory-names-where-rss-lives.test.ts", decisions = "src/lib/memory-decisions.ts";
+  assert.deepEqual([task({}), task({ part: "board-snapshot" }), task({ part: "thread: analytics-route:spawn" }), task({ kind: "read-model" })].map((x) => x.files), [
+    [decisions, "src/lib/serve.ts", "src/lib/serve-memory.ts", rows], [decisions, "src/lib/board-snapshot-cache.ts", "src/lib/serve.ts", rows],
+    [decisions, "src/lib/analytics-route.ts", "src/lib/serve.ts", rows], [decisions, "src/lib/read-model-worker.ts", rows]]);
+
+  // Main's history: serve's cuts and counts are its own, and a task holds a part only when it names this process too.
+  const cuts: string[][] = [], counts: Array<{ files: readonly string[]; word?: string }> = [];
+  const g = fleet(t);
+  g.history.cut = async (_since, files) => { cuts.push([...files]); return "perf(serve): less (#1)"; };
+  g.history.changed = async (_from, _to, by) => { counts.push(by); return false; };
+  for (let day = 0; day < 2; day++) { g.addServe(() => web({ heap: 1000, board: 300, thread: 200, child: 100 })); await g.next({ closed: 1, unnamed: 1 }); }
+  assert.deepEqual(cuts, [["src"], ["src/lib/board-snapshot-cache.ts", "src/lib/serve.ts"], ["src/lib/board-worker.ts", "src/lib/serve.ts"], ["src/lib/read-model-worker.ts"]]);
+  assert.ok(["src/lib/serve-memory.ts", "src/lib/worker-heaps.ts"].every((file) => counts.some((by) => by.files.length === 1 && by.files[0] === file)));
+  assert.ok(counts.some((by) => by.word !== undefined && new RegExp(by.word).test("  memory.add(snapshotHolder(")));
+  const { root, commit } = mainline("memory-serve-task");
+  commit("a.ts", "feat: a");
+  const open: OpenTaskText[] = [{ id: "W1-T1", title: "less unnamed heap in the daemon" }, { id: "W1-T2", title: "less unnamed memory in the web server" }, { id: "W1-T3", title: "the read model's unnamed heap" }];
+  const history = gitMemoryHistory(root, async () => open);
+  assert.deepEqual([await history.task("serve", "unnamed"), await history.task("read-model", "unnamed")], ["W1-T2", "W1-T3"]);
 });

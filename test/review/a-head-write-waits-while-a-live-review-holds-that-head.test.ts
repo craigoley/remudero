@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import {
-  HEAD_WRITE_IN_FLIGHT, headWriteInFlight, operatorReviewArgs, reviewCommand, type ReviewCommandDeps, type ReviewCommandHost,
+  HEAD_WRITE_IN_FLIGHT, headWriteInFlight, operatorReviewArgs, reviewCommand, reviewOptionFlags, reviewOptionsFromFlags, type ReviewCommandDeps, type ReviewCommandHost,
 } from "#src/cli/commands/review.js";
 import { ghUpdateBranch as armUpdateBranch } from "#src/lib/arm-auto-merge.js";
 import {
@@ -123,7 +123,7 @@ const BODY = "## Acceptance\n- the review command module defines the review comm
  * posted. A moved head runs the REAL postReviewPending, which must refuse before any GitHub write; the same head
  * stands in for the post, so the fixture reaches no network.
  */
-async function reviewWhile(root: string, ledgerPath: string, liveHead: string) {
+async function reviewWhile(root: string, ledgerPath: string, liveHead: string, extra: Partial<ReviewCommandDeps> = {}) {
   let flagged = 0;
   let posted = 0;
   const restRow = (sha: string) => ({ number: PR, html_url: PR_URL, updated_at: "t", body: BODY, state: "open", merged: false,
@@ -142,6 +142,7 @@ async function reviewWhile(root: string, ledgerPath: string, liveHead: string) {
     },
     materialize: () => { throw new Error("the review must stand down before materializing"); },
     reviewerCodeFreshness: () => ({ status: "fresh", codeSha: HEAD, originMainSha: HEAD, advance: "none" }),
+    ...extra,
   } satisfies ReviewCommandDeps;
   let code: number | undefined;
   try {
@@ -203,4 +204,30 @@ test("W1-T15389 criterion 4: a head no live review holds is written exactly as t
   const same = await reviewWhile(root, ledgerPath, HEAD);
   assert.equal(same.posted, 1, "the claim is posted");
   assert.ok(!same.rows.some((row) => row.reason === HEAD_WRITE_IN_FLIGHT));
+});
+
+test("a review that a fix round asked for starts while that round holds the branch", async (t) => {
+  const { root, ledgerPath } = instance(t);
+  const claim = acquireInflightLock(join(root, "state", "inflight"), fixBranchClaimKey(OWNER, REPO, BRANCH), { run_id: "fix-run-1" });
+  t.after(() => claim.release());
+
+  // The round's own review child is told the round's process, the way the fresh-tree launcher tells it.
+  const flags = reviewOptionFlags(reviewHost, { askedByFixPid: process.pid });
+  const asked = await reviewWhile(root, ledgerPath, HEAD, reviewOptionsFromFlags(reviewHost, flags));
+  assert.equal(asked.posted, 1, "the review posts its claim");
+  assert.ok(!asked.rows.some((row) => row.reason === HEAD_WRITE_IN_FLIGHT));
+});
+
+test("a review that a fix round asked for still stands down for another process's claim", async (t) => {
+  const { root, ledgerPath } = instance(t);
+  const claim = acquireInflightLock(join(root, "state", "inflight"), fixBranchClaimKey(OWNER, REPO, BRANCH), { run_id: "fix-run-2" });
+  t.after(() => claim.release());
+  const other = await reviewWhile(root, ledgerPath, HEAD, { askedByFixPid: process.pid + 1 });
+  assert.equal(other.posted, 0);
+  assert.ok(other.rows.some((row) => row.step === "review.stood_down" && /fix round fix-run-2/.test(String(row.detail))));
+
+  // Only a process id is read from the flag, so nothing else can lift the hold.
+  for (const value of ["0", "-1", "any", "1 2"]) {
+    assert.equal(reviewOptionsFromFlags(reviewHost, ["--asked-by-fix-pid", value]).askedByFixPid, undefined, value);
+  }
 });

@@ -19,6 +19,7 @@ import { Worker, type WorkerOptions } from "node:worker_threads";
 import {
   defaultChildEntryStoreRoot, FILLABLE_MISSES, fillStoreForOwnTree, materializeFromStore, type OwnTreeFill, type OwnTreeFillOptions, type StoreLog, type StoreLookup,
 } from "./child-entry-store.js";
+import type { SpawnHelper, SpawnVia } from "./spawn-helper.js";
 import { daemonOwnedProcess } from "./host-memory-learning.js";
 
 interface ChildEntryCurrency { current: boolean; reason: string; bundle?: string; now?: string }
@@ -219,6 +220,8 @@ export interface WorkerEntryFork {
   kind: "bundle" | "tsx" | "override";
   /** The synchronous part of the spawn: the parent's page tables are copied on the calling thread (W1-T9754's bench). */
   spawnSyncMs: number;
+  via?: SpawnVia;
+  reason?: string;
 }
 
 /**
@@ -232,13 +235,23 @@ export function forkWorkerEntry(
   selfUrl: string | URL,
   args: readonly string[],
   options: ForkOptions & { execArgv: string[] },
-  opts: Omit<StartWorkerOpts, "construct"> & { spawn?: typeof fork } = {},
+  opts: Omit<StartWorkerOpts, "construct"> & { spawn?: typeof fork; helper?: SpawnHelper } = {},
 ): WorkerEntryFork {
   const spawn = opts.spawn ?? fork;
   const launch = (url: string | URL, execArgv: string[], kind: WorkerEntryFork["kind"]): WorkerEntryFork => {
     const started = performance.now();
+    let reason = opts.helper ? "helper_fork_unsupported" : undefined;
+    try {
+      const routed = opts.helper?.fork?.(fileURLToPath(url), args, { ...options, execArgv });
+      if (routed) return { child: routed.child, kind, get spawnSyncMs() { return routed.spawnSyncMs; },
+        get via() { return routed.via; }, get reason() { return routed.reason; } };
+    } catch (error) {
+      // Reason: even a synchronous failure to submit the helper verb keeps this slice on the direct path.
+      reason = `helper_fork_failed: ${String((error as Error)?.message ?? error)}`;
+    }
     const child = spawn(fileURLToPath(url), [...args], { ...options, execArgv });
-    return { child, kind, spawnSyncMs: performance.now() - started };
+    return { child, kind, spawnSyncMs: performance.now() - started, via: "direct",
+      ...(reason ? { reason } : {}) };
   };
   const bare = execArgvWithoutTsx(options.execArgv);
   if (opts.override) return launch(opts.override, options.execArgv, "override");

@@ -4,10 +4,12 @@ import { execFile, execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, readlinkSync, realpathSync, renameSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
-import { configuredDependencySeedRoot, defaultDependencySeedRoot, dependencySeedConfigPath, dependencySeedIdentity, DEPENDENCY_SEED_MIN_IDLE_MS, legacyHostNamespace, materializeDependencySeed, sweepDependencySeeds } from "#src/lib/dependency-seeds.js";
+import { configuredDependencySeedRoot, defaultDependencySeedRoot, dependencySeedConfigPath, dependencySeedIdentity, DEPENDENCY_SEED_MIN_IDLE_MS, legacyHostNamespace, materializeDependencySeed, seedMethod, sweepDependencySeeds } from "#src/lib/dependency-seeds.js";
+// @ts-expect-error -- the author preflight library has no declaration file.
+import { authorDependencyProvenance } from "#scripts/lib/author-dependency-provenance.mjs";
 
 function writable(path: string): void {
   const s = lstatSync(path);
@@ -158,16 +160,120 @@ test("dependency seed Linux materialization keeps package storage shared and cac
   if (reused.status === "materialized") assert.equal(reused.seed, result.seed);
 }));
 
-test("dependency seed proof copies cannot mutate another checkout or its seed", () => fixture((root, donor, checkout) => {
+/** W1-T11820: a donor holding the three tools the author dependency precheck resolves, with npm's relative .bin links. */
+function toolDonor(root: string, donor: string, checkout: string): void {
+  const tools = ["tsx", "typescript", "commitlint"];
+  const pkg = { name: "fixture", version: "1.0.0", dependencies: { dep: "1.0.0" }, devDependencies: Object.fromEntries(tools.map(n => [n, "1.0.0"])) };
+  const lock = { name: "fixture", lockfileVersion: 3, packages: { "": { name: "fixture" }, "node_modules/dep": { version: "1.0.0" },
+    ...Object.fromEntries(tools.map(n => [`node_modules/${n}`, { version: "1.0.0" }])) } };
+  for (const dir of [donor, checkout]) {
+    writeFileSync(join(dir, "package.json"), JSON.stringify(pkg));
+    writeFileSync(join(dir, "package-lock.json"), JSON.stringify(lock));
+  }
+  for (const name of tools) {
+    mkdirSync(join(donor, "node_modules", name, "lib"), { recursive: true });
+    writeFileSync(join(donor, "node_modules", name, "package.json"), JSON.stringify({ name, version: "1.0.0" }));
+    writeFileSync(join(donor, "node_modules", name, "lib", "cli.mjs"), `// ${name}\n`);
+  }
+  for (const [bin, name] of [["tsx", "tsx"], ["tsc", "typescript"], ["commitlint", "commitlint"]]) symlinkSync(`../${name}/lib/cli.mjs`, join(donor, "node_modules", ".bin", bin));
+}
+
+/** Every regular file under `dir`, relative to it. */
+function regularFiles(dir: string, prefix = ""): string[] {
+  return readdirSync(join(dir, prefix), { withFileTypes: true }).flatMap(entry => {
+    const rel = join(prefix, entry.name);
+    return entry.isDirectory() ? regularFiles(dir, rel) : entry.isFile() ? [rel] : [];
+  });
+}
+
+test("W1-T11820 criterion 1: a Linux proof install hard-links every regular file to the seed's inode in real directories, the precheck admits tsx, and the method is hardlink-copy", () => fixture((root, donor, checkout) => {
+  toolDonor(root, donor, checkout);
   const result = materializeDependencySeed(checkout, { ...identityOptions, root: join(root, "seeds"), sourceDir: donor, proof: true });
   assert.equal(result.status, "materialized");
   if (result.status !== "materialized") return;
-  assert.equal(result.method, "private-copy");
-  writeFileSync(join(checkout, "node_modules", "dep", "index.js"), "changed");
-  assert.equal(readFileSync(join(result.seed, "node_modules", "dep", "index.js"), "utf8"), "module.exports = 1;\n");
-  assert.equal(readFileSync(join(donor, "node_modules", "dep", "index.js"), "utf8"), "module.exports = 1;\n");
+  assert.equal(result.method, "hardlink-copy");
+  const modules = join(checkout, "node_modules"), seedModules = join(result.seed, "node_modules");
+  const marker = JSON.parse(readFileSync(join(modules, ".rmd-dependency-seed.json"), "utf8"));
+  assert.equal(marker.method, "hardlink-copy");
+  const consumer = createHash("sha256").update(checkout).digest("hex");
+  assert.equal(JSON.parse(readFileSync(join(result.seed, "consumers", `${consumer}.json`), "utf8")).provisioning.method, "hardlink-copy");
+  const files = regularFiles(seedModules);
+  assert.ok(files.includes(join("tsx", "lib", "cli.mjs")), "positive control: the walk saw the seed's files");
+  for (const rel of files) {
+    const local = statSync(join(modules, rel)), seeded = statSync(join(seedModules, rel));
+    assert.equal(local.ino, seeded.ino, `${rel} shares the seed's inode`);
+    assert.equal(local.dev, seeded.dev);
+  }
+  for (const dir of ["", "tsx", join("tsx", "lib"), ".bin", "dep"]) {
+    const st = lstatSync(join(modules, dir));
+    assert.ok(st.isDirectory() && !st.isSymbolicLink(), `${dir || "node_modules"} is a real directory`);
+    assert.notEqual(st.mode & 0o200, 0, `${dir || "node_modules"} is writable`);
+  }
+  assert.equal(readlinkSync(join(modules, ".bin", "tsx")), "../tsx/lib/cli.mjs");
+  const provenance = authorDependencyProvenance(checkout);
+  assert.equal(provenance.state, "present", provenance.reason);
+  assert.deepEqual(materializeDependencySeed(checkout, { ...identityOptions, root: join(root, "seeds"), proof: true }), { status: "present" });
+}));
+
+test("W1-T11820 criterion 2: a hard-linked file is read-only, so an in-place write fails and leaves the seed unchanged, while a new file can still be created", () => fixture((root, donor, checkout) => {
+  const result = materializeDependencySeed(checkout, { ...identityOptions, root: join(root, "seeds"), sourceDir: donor, proof: true });
+  assert.equal(result.status, "materialized");
+  if (result.status !== "materialized") return;
+  const local = join(checkout, "node_modules", "dep", "index.js"), seeded = join(result.seed, "node_modules", "dep", "index.js");
+  const modeBefore = statSync(seeded).mode;
+  assert.equal(statSync(local).ino, statSync(seeded).ino);
+  assert.equal(statSync(local).mode & 0o222, 0);
+  assert.throws(() => writeFileSync(local, "changed"), /EACCES/);
+  assert.equal(readFileSync(seeded, "utf8"), "module.exports = 1;\n");
+  assert.equal(statSync(seeded).mode, modeBefore);
+  writeFileSync(join(checkout, "node_modules", "dep", "new.js"), "mine");
+  assert.ok(!existsSync(join(result.seed, "node_modules", "dep", "new.js")));
   rmSync(join(checkout, "node_modules"), { recursive: true });
-  assert.ok(existsSync(join(result.seed, "node_modules", "dep", "index.js")));
+  assert.ok(existsSync(seeded));
+  assert.equal(statSync(seeded).mode, modeBefore);
+}));
+
+test("W1-T11820 criterion 3: a link the filesystem refuses falls back to a private copy for that install and records private-copy", () => fixture((root, donor, checkout) => {
+  const store = join(root, "seeds");
+  for (const code of ["EXDEV", "EMLINK", "EPERM"]) {
+    const target = join(root, `checkout-${code}`); mkdirSync(target);
+    for (const name of ["package.json", "package-lock.json"]) writeFileSync(join(target, name), readFileSync(join(checkout, name)));
+    let links = 0;
+    // The second link fails, so a partial farm exists when the error arrives.
+    const link = (existing: string, path: string): void => {
+      if (++links === 2) throw Object.assign(new Error(`${code}: link refused`), { code });
+      linkSync(existing, path);
+    };
+    const result = materializeDependencySeed(target, { ...identityOptions, root: store, sourceDir: donor, proof: true, link });
+    assert.equal(result.status, "materialized");
+    if (result.status !== "materialized") return;
+    assert.ok(links >= 2, "the link seam was reached");
+    assert.equal(result.method, "private-copy", code);
+    assert.equal(JSON.parse(readFileSync(join(target, "node_modules", ".rmd-dependency-seed.json"), "utf8")).method, "private-copy");
+    const local = join(target, "node_modules", "dep", "index.js"), seeded = join(result.seed, "node_modules", "dep", "index.js");
+    assert.notEqual(statSync(local).ino, statSync(seeded).ino);
+    assert.equal(statSync(seeded).mode & 0o222, 0, "removing the partial farm left the seed read-only");
+    assert.deepEqual(readdirSync(target).filter(name => name.startsWith(".rmd-dependency-stage-")), []);
+  }
+  const other = join(root, "checkout-eio"); mkdirSync(other);
+  for (const name of ["package.json", "package-lock.json"]) writeFileSync(join(other, name), readFileSync(join(checkout, name)));
+  const failing = () => { throw Object.assign(new Error("EIO: i/o error"), { code: "EIO" }); };
+  assert.throws(() => materializeDependencySeed(other, { ...identityOptions, root: store, proof: true, link: failing }), /EIO/);
+  assert.ok(!existsSync(join(other, "node_modules")));
+}));
+
+test("W1-T11820 criterion 4: macOS still clones, a non-proof Linux install still links packages, and only the Linux proof install changes", () => fixture((root, donor, checkout) => {
+  assert.equal(seedMethod("darwin", true), "apfs-clone");
+  assert.equal(seedMethod("darwin", false), "apfs-clone");
+  assert.equal(seedMethod("linux", false), "readonly-links");
+  assert.equal(seedMethod("linux", undefined), "readonly-links");
+  assert.equal(seedMethod("linux", true), "hardlink-copy");
+  const result = materializeDependencySeed(checkout, { ...identityOptions, root: join(root, "seeds"), sourceDir: donor });
+  assert.equal(result.status, "materialized");
+  if (result.status !== "materialized") return;
+  assert.equal(result.method, "readonly-links");
+  assert.ok(lstatSync(join(checkout, "node_modules", "dep")).isSymbolicLink());
+  assert.equal(JSON.parse(readFileSync(join(checkout, "node_modules", ".rmd-dependency-seed.json"), "utf8")).method, "readonly-links");
 }));
 
 test("dependency seed APFS clones have independent inodes and survive checkout reinstall", { skip: process.platform !== "darwin" }, () => fixture((root, donor, checkout) => {

@@ -97,7 +97,7 @@ export async function runLowFootprintAuthor(argv, {root, publicationIdentity, co
     const options = lowFootprintOptions(argv);
     if (options.help) return 0;
     if (platform !== 'darwin') throw new Error('low-footprint containment is Mac-only; use ordinary author validation on this platform');
-    const git = args => command('git', args, {cwd: root});
+    const git = args => command('git', args, {cwd: root, maxBuffer: 1 << 28});
     if (process.versions.node !== readFileSync(join(root, '.nvmrc'), 'utf8').trim().replace(/^v/, ''))
       throw new Error('pinned Node version required');
     if (git(['status', '--porcelain']).trim()) throw new Error('commit the author tree first');
@@ -111,7 +111,8 @@ export async function runLowFootprintAuthor(argv, {root, publicationIdentity, co
       headSha: receipt.headSha, baseSha: receipt.baseSha}, git);
     if (receipt.publicationIdentity.state !== 'passed') throw new Error('publication identity refused');
     if (typeof commitTrailers !== 'function') throw new Error('commit trailers NOT judged: no commit-trailer judge supplied');
-    receipt.commitTrailers = commitTrailers({root, headSha: receipt.headSha, baseSha: receipt.baseSha}, git);
+    const {headSha, baseSha} = receipt.publicationIdentity;
+    receipt.commitTrailers = commitTrailers({root, headSha, baseSha}, git);
     if (receipt.commitTrailers?.state !== 'passed')
       throw new Error(`commit trailers ${receipt.commitTrailers?.state ?? 'unjudged'}: ${receipt.commitTrailers?.message ?? 'no verdict'}`);
     const tracked = new Set(git(['ls-files', '-z']).split('\0'));

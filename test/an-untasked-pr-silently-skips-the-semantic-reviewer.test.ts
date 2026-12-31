@@ -96,7 +96,7 @@ test("a hand-fix PR's synthetic PR-<n> trailer gets bounded untasked review defa
   const { args, ledger, code } = await review(
     "## Acceptance\n- x | grep: review in src/lib/review.ts\n\nRemudero-Task: PR-13121", "fix-merge-round-1792544312770");
   assert.equal(code, 0, "a synthetic PR id must be reviewed, not refused");
-  assert.equal(args.task.id, "PR-13121");
+  assert.equal(args.task.id, "PR-5106", "W1-T10345: another pull request's id never names this one");
   assert.equal(args.spawnReviewer, true);
   assert.equal(args.requireSemanticReview, true);
   assert.equal(args.task.risk, "medium");

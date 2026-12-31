@@ -34,14 +34,19 @@ Invariants (JANITOR.md "Preserve-then-retire"):
   clone or bare store has registered, even inside a `.git` folder. A repository without a managed
   remote outside the roots is never a candidate. Removal accepts only a path under a root or one
   found by those two rules inside the home. Loose-folder housekeeping and repacking stay in the roots.
-Usage: preserve-retire.py --home DIR [--apply] [--config PATH]
+- Every removal, repack, prune and discard first has its own row in the janitor's decision journal,
+  written, read back and flushed. If that fails the pass stops there with exit 3 and no summary.
+Usage: preserve-retire.py --home DIR [--apply] [--config PATH] [--journal PATH] [--journal-pass ID]
 """
 import argparse, glob, gzip, json, os, pwd, re, shlex, shutil, stat, subprocess, sys, tarfile, tempfile, time
 
 CONFIG_REL = ".local/state/remudero/preserve-retire.json"
+JOURNAL_REL = ".local/state/remudero/janitor-decisions.tsv"
+# The janitor passes its own journal and pass ID; alone, the phase uses the account's default journal.
+JOURNAL = {"path": "", "pass": f"preserve-retire-{int(time.time())}-{os.getpid()}", "identity": None}
 STAMP_REL = ".local/state/remudero/preserve-retire.last"
 MIN_IDLE_HOURS = 6
-DEFAULTS = {"enabled": False, "idle_hours": 24, "retain_days": 7, "interval_hours": 6,
+DEFAULTS = {"enabled": False, "idle_hours": 24, "retain_days": 30, "interval_hours": 6,
             "preserve_root": "Remudero-preserved", "max_untracked_mb": 50, "census_seconds": 180,
             "repack_min_packs": 50, "repack_seconds": 1800, "dump_min_mb": 5, "dump_retain_days": 7,
             "codex_session_days": 0, "codex_archived_days": 1,
@@ -191,6 +196,59 @@ def require_action_authorized():
             raise Hold("responsible-account-hold (default config not enabled)")
     except (OSError, ValueError, KeyError) as error:
         raise Hold(f"responsible-account-hold (default config unreadable: {error.__class__.__name__})") from error
+
+
+class JournalFailure(Exception):
+    """A decision that is not durable. Neither a Hold nor an OSError, so no per-path handler can turn
+    it into one held path and let the pass go on to a success summary."""
+
+
+def journal_decision(message):
+    """Append one decision row durably: complete, read back, flushed, and in the file the path still
+    names. remudero-janitor.sh journal_decision() is the same boundary for the shell's removals."""
+    for char in "%\t\n\r":
+        message = message.replace(char, f"%{ord(char):02X}")
+    stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+    row = (JOURNAL["pass"], stamp, "decided", "removal_decided", message, "unknown", "unknown")
+    data = os.fsencode("\t".join(row) + "\n")
+    path = JOURNAL_REL
+    try:
+        path = os.path.abspath(JOURNAL["path"] or os.path.join(account_home(), JOURNAL_REL))
+        fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_uid != os.getuid():
+                raise OSError("not a regular file of this account")
+            if JOURNAL["identity"] not in (None, (st.st_dev, st.st_ino)):
+                raise OSError("replaced during the pass")
+            if st.st_size and os.pread(fd, 1, st.st_size - 1) != b"\n":
+                data = b"\n" + data  # an earlier row was torn: never join onto it
+            if os.write(fd, data) != len(data):
+                raise OSError("partial write")
+            if os.pread(fd, len(data), os.lseek(fd, 0, os.SEEK_CUR) - len(data)) != data:
+                raise OSError("read-back mismatch")
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        parent = os.open(os.path.dirname(path), os.O_RDONLY)
+        try:
+            os.fsync(parent)
+        finally:
+            os.close(parent)
+        now = os.lstat(path)
+        if (now.st_dev, now.st_ino) != (st.st_dev, st.st_ino):
+            raise OSError("replaced while recording")
+        JOURNAL["identity"] = (st.st_dev, st.st_ino)
+    except (OSError, KeyError) as error:
+        raise JournalFailure(f"{path}: {error}") from error
+
+
+def decide(action, path):
+    """The last step before a removal: the account allows it, its decision is durable, and the
+    account still allows it."""
+    require_action_authorized()
+    journal_decision(f"preserve-retire: DECIDED {action} {path}")
+    require_action_authorized()
 
 
 def expand_roots(home, roots):
@@ -501,7 +559,8 @@ def home_private(home):
 
 def borrower_census(home, seconds, extra=()):
     """Map lender git dir -> borrower git dirs for every alternates file in this home and in
-    `extra` folders. Returns None when the walk did not finish within its budget."""
+    `extra` folders. Returns None when the walk did not finish within its budget, or when an
+    alternates file could not be read (iCloud can evict one): its lender is then unknown."""
     deadline = time.monotonic() + seconds
     borrowers = {}
     for dirpath, dirs, files in (w for top in (home, *extra) for w in os.walk(top)):
@@ -512,8 +571,14 @@ def borrower_census(home, seconds, extra=()):
             dirs[:] = [d for d in dirs if d == "info"]
         if dirpath.endswith("/objects/info") and "alternates" in files:
             store = os.path.realpath(os.path.dirname(os.path.dirname(dirpath)))
-            with open(os.path.join(dirpath, "alternates"), errors="replace") as alternates:
-                lines = alternates.readlines()
+            try:
+                with open(os.path.join(dirpath, "alternates"), errors="replace") as alternates:
+                    lines = alternates.readlines()
+            except OSError as error:
+                if not os.path.lexists(os.path.join(dirpath, "alternates")):
+                    continue  # deleted since it was listed: it no longer borrows anything
+                say("CENSUS-INCOMPLETE", f"alternates-unreadable ({error.strerror})", dirpath)
+                return None
             for line in lines:
                 line = line.strip()
                 if line and not line.startswith("#"):
@@ -618,6 +683,18 @@ def git_reason(out):
     return lines[-1][:120] or f"exit {out.returncode}"
 
 
+def with_nested_files(path, members):
+    """Git lists a checkout nested in this one as a single `folder/`; name what is inside it instead."""
+    out = []
+    for rel in members:
+        out.append(rel)
+        if rel.endswith("/"):
+            for dirpath, dirs, files in os.walk(os.path.join(path, rel), onerror=_raise):
+                dirs[:] = [d for d in dirs if d not in SKIP_DIRS]
+                out += [os.path.relpath(os.path.join(dirpath, name), path) for name in dirs + files]
+    return out
+
+
 def save_tar(path, members, dest):
     require_action_authorized()
     with tarfile.open(dest, "w:gz") as t:
@@ -655,6 +732,14 @@ def git_snapshot(repo):
             raise Hold("refs-unreadable")
         if repo.kind != "worktree" or parts[1].startswith(PER_WORKTREE_REFS):
             entries.append(parts)
+    # refs/stash names only the newest stash. Older ones live in its reflog, which no bundle carries.
+    if any(ref == "refs/stash" for _, ref in entries):
+        stashes = copy_git(repo, "log", "-g", "--format=%H", "refs/stash")
+        if stashes.returncode:
+            raise Hold("stashes-unreadable")
+        older = stashes.stdout.decode().split()[1:]
+        entries += [[oid, f"refs/preserved-stash/{n}"] for n, oid in enumerate(older, 1)]
+        entries.sort(key=lambda entry: entry[1].encode(errors="surrogateescape"))
     head = copy_git(repo, "rev-parse", "--verify", "HEAD")
     symbolic = copy_git(repo, "symbolic-ref", "-q", "HEAD")
     if head.returncode or not re.fullmatch(b"[0-9a-f]{40}\n?", head.stdout):
@@ -806,7 +891,8 @@ def preserve(repo, published, cfg, home, now):
             listing = repo.git("ls-files", "-z", "--others", *excl_args)
             if listing.returncode != 0:
                 raise Hold("untracked-listing-failed")
-            members = [m for m in listing.stdout.decode(errors="surrogateescape").split("\0") if m]
+            members = with_nested_files(
+                repo.path, [m for m in listing.stdout.decode(errors="surrogateescape").split("\0") if m])
             limit = cfg["max_untracked_mb"] << 20
             for rel in members:
                 full = os.path.join(repo.path, rel)
@@ -902,7 +988,7 @@ def remove(repo, roots, protected, repos, home=None):
     why = keep_scope(p) or (repo.store and store_keep_scope(repo.store, repos))
     if why:
         raise Hold(f"{why} (declared before remove)")
-    require_action_authorized()
+    decide(f"retire {repo.kind}", p)
     if repo.kind == "worktree":
         out = run(["git", "--git-dir", repo.store, "worktree", "remove", "--force", p])
         if out.returncode != 0:
@@ -918,7 +1004,7 @@ def prune_worktrees(stores, repos):
     for store in stores:
         if store_keep_scope(store, repos):
             continue
-        require_action_authorized()
+        decide("worktree-prune", store)
         run(["git", "--git-dir", store, "worktree", "prune"])
         pruned.append(store)
     return pruned
@@ -933,7 +1019,7 @@ def expire(cfg, now):
         if os.path.islink(path) or not os.path.isdir(path) or keep_scope(path):
             continue
         if name.startswith(".incoming-") and os.lstat(path).st_mtime < now - 86400:
-            require_action_authorized()
+            decide("remove interrupted copy", path)
             shutil.rmtree(path)  # an interrupted preservation; it never counted as a copy
             continue
         if not re.search(r"@\d{8}T\d{6}Z$", name):
@@ -944,7 +1030,7 @@ def expire(cfg, now):
         except (OSError, ValueError, KeyError):
             continue  # unknown age: keep
         if when < cutoff and os.lstat(path).st_uid == os.getuid():
-            require_action_authorized()
+            decide("expire copy", path)
             shutil.rmtree(path)
             say("EXPIRED", f"preserved {cfg['retain_days']}d+ ago", path)
 
@@ -982,7 +1068,7 @@ def rmtree_writable(path):
             os.chmod(p, 0o700)
         require_action_authorized()
         func(p)
-    require_action_authorized()
+    decide("remove", path)
     shutil.rmtree(path, onerror=retry)
 
 
@@ -1015,7 +1101,7 @@ def compress(path):
         now = os.stat(path)
         if size != st.st_size or (now.st_mtime, now.st_size) != (st.st_mtime, st.st_size):
             raise Hold("changed-while-compressing")
-        require_action_authorized()
+        decide("compress", path)  # before the rename, so a refusal leaves only the original
         os.utime(tmp, (st.st_atime, st.st_mtime))
         os.rename(tmp, path + ".gz")
         require_action_authorized()
@@ -1049,7 +1135,7 @@ def housekeeping(cfg, protected, repos, snap, now, apply):
             continue
         if apply:
             # -l leaves borrowed objects with their lender; --keep-unreachable drops nothing.
-            require_action_authorized()
+            decide("repack", store)
             out = run(["git", "--git-dir", store, "repack", "-a", "-d", "-l", "--keep-unreachable", "-q"],
                       timeout=cfg["repack_seconds"])
             if out.returncode != 0:
@@ -1099,7 +1185,7 @@ def housekeeping(cfg, protected, repos, snap, now, apply):
             # Compression keeps the original modification time, so the age survives it.
             if st.st_mtime < expiry and last < cutoff:
                 if apply:
-                    require_action_authorized()
+                    decide("expire dump", p)
                     os.remove(p)
                 counts["dumps-expired"] += 1
                 say(verb("EXPIRED"), f"dump unchanged {cfg['dump_retain_days']}d+", p)
@@ -1128,7 +1214,7 @@ def housekeeping(cfg, protected, repos, snap, now, apply):
         if max(st.st_mtime, st.st_ctime) >= now - days * 86400 or in_use(p, snap) or keep_scope(p, below=False):
             continue
         if apply:
-            require_action_authorized()
+            decide("remove codex session", p)
             os.remove(p)
         counts["codex-sessions-removed"] += 1
         say(verb("REMOVED"), f"codex session idle {days}d+", p)
@@ -1191,7 +1277,7 @@ def purge_archived_threads(cfg, now, apply, verb):
             say("HOLD", f"codex-threads {why}", codex_home)
             break
         if apply:
-            require_action_authorized()
+            decide("delete codex thread", tid)
             try:
                 ok = subprocess.run([cli, "delete", "--force", tid], env=env, stdin=subprocess.DEVNULL,
                                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60).returncode == 0
@@ -1229,9 +1315,12 @@ def main_authorized():
     ap.add_argument("--home", required=True)
     ap.add_argument("--apply", action="store_true")
     ap.add_argument("--config")
+    ap.add_argument("--journal", default="")
+    ap.add_argument("--journal-pass", default=JOURNAL["pass"])
     ap.add_argument("--now", type=int, help=argparse.SUPPRESS)  # fixtures only: shifts the clock forward
     ap.add_argument("--temp-base", default=TEMP_BASE, help=argparse.SUPPRESS)  # fixtures only
     a = ap.parse_args()
+    JOURNAL.update({"path": a.journal, "pass": a.journal_pass})
     home = os.path.realpath(a.home)
     cfg, why = load_config(home, a.config or os.path.join(home, CONFIG_REL), a.temp_base)
     if cfg is None:
@@ -1243,6 +1332,8 @@ def main_authorized():
     if a.apply and os.path.exists(stamp_file) and now - os.path.getmtime(stamp_file) < cfg["interval_hours"] * 3600:
         say("skip", f"ran within {cfg['interval_hours']}h")
         return 0
+    if a.apply:  # a broken journal refuses here, before copies nothing could retire use up the disk
+        decide("pass", home)
     require_action_authorized()
     os.makedirs(cfg["preserve_root"], mode=0o700, exist_ok=True)
     protected = protected_paths(home, cfg)
@@ -1277,6 +1368,15 @@ def main_authorized():
                 why = "worktree-locked"
             if why:
                 keep[r.path] = why
+    # Removal asks this too, but only after the copy is made: a store it always refuses would then
+    # gain one more full copy on every pass.
+    store_holds = {}
+    for r in repos:
+        if r.path not in keep and r.store:
+            if r.store not in store_holds:
+                store_holds[r.store] = store_keep_scope(r.store, repos)
+            if store_holds[r.store]:
+                keep[r.path] = store_holds[r.store]
     lenders_ok = home_private(home)
     # A clone in a temp folder may borrow from a home checkout whether or not temp roots are scanned.
     census_extra = sorted({cfg["temp_base"], os.path.realpath(tempfile.gettempdir())})
@@ -1351,7 +1451,7 @@ def main_authorized():
     # A copy of a source that stays protects nothing; a removal that started keeps its copy.
     for path, (final, _) in sorted(saved.items()):
         if path in keep and path not in removing and not keep_scope(final):
-            require_action_authorized()
+            decide("discard copy", final)
             shutil.rmtree(final)
             say("DISCARDED", "source kept", final)
     if a.apply:  # a dry run plans only: pruning stale worktree records is a write
@@ -1375,6 +1475,9 @@ def main():
     except Hold as error:
         say("HOLD", str(error))
         return 2
+    except JournalFailure as error:
+        say("FAILED", "decision journal not durable; nothing further was removed:", str(error))
+        return 3
 
 
 if __name__ == "__main__":

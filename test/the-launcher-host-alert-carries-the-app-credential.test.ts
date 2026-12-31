@@ -29,7 +29,7 @@ function cleanEnv(): NodeJS.ProcessEnv {
 }
 
 /** Render the launcher with `extra` installer env, then run its host_alert and return the stub's GH_* env. */
-function hostAlertEnv(t: TestContext, extra: (root: string) => Record<string, string>): { seen: Record<string, string>; launcher: string } {
+function hostAlertEnv(t: TestContext, extra: (root: string) => Record<string, string>): { seen: Record<string, string>; raw: string; launcher: string } {
   const root = scratch(t);
   const env: NodeJS.ProcessEnv = {
     ...cleanEnv(),
@@ -50,20 +50,22 @@ function hostAlertEnv(t: TestContext, extra: (root: string) => Record<string, st
   assert.equal(assigns.length, 3, "the launcher renders the three host_alert credential values");
   const fn = /^host_alert\(\) \{\n[\s\S]*?\n\}$/m.exec(launcher);
   assert.ok(fn, "the rendered launcher defines host_alert");
+  const helper = /^host_github_cred_args\(\) \{\n[\s\S]*?\n\}$/m.exec(launcher);
 
   const state = join(root, "host-state");
   mkdirSync(join(state, "remudero", "bin"), { recursive: true });
   const seenFile = join(root, "seen-env");
-  writeFileSync(join(state, "remudero", "bin", "rmd"), `#!/usr/bin/env bash\nenv | grep '^GH_' > "$RMD_STUB_SEEN" || :\necho '{"tier":"escalated"}'\n`);
+  writeFileSync(join(state, "remudero", "bin", "rmd"), `#!/usr/bin/env bash\nenv | grep '^GH_' | LC_ALL=C sort > "$RMD_STUB_SEEN"\necho '{"tier":"escalated"}'\n`);
   chmodSync(join(state, "remudero", "bin", "rmd"), 0o755);
-  const run = spawnSync("bash", ["-c", `set -euo pipefail\n${assigns.join("\n")}\n${fn[0]}\nhost_alert crash-loop --raise "5 revivals"`], {
+  const run = spawnSync("bash", ["-c", `set -euo pipefail\n${assigns.join("\n")}\n${helper?.[0] ?? ""}\n${fn[0]}\nhost_alert crash-loop --raise "5 revivals"`], {
     encoding: "utf8",
     env: { ...cleanEnv(), STATE_DIR: state, HOST_ALERT_INSTANCE: "remudero-daemon", RMD_STUB_SEEN: seenFile },
   });
   assert.equal(run.status, 0, run.stderr);
   assert.match(run.stdout, /host alert -- \{"tier":"escalated"\}/, "host_alert ran the stub rmd");
-  const seen = Object.fromEntries(readFileSync(seenFile, "utf8").trim().split("\n").filter(Boolean).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
-  return { seen, launcher };
+  const raw = readFileSync(seenFile, "utf8");
+  const seen = Object.fromEntries(raw.trim().split("\n").filter(Boolean).map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+  return { seen, raw, launcher };
 }
 
 const containerKeyArg = (launcher: string): string | undefined => /-e GH_APP_PRIVATE_KEY_PATH=(\S+)/.exec(launcher)?.[1];
@@ -95,4 +97,14 @@ test("W1-T9669: a container key path outside /home/node/.claude, with no host pa
   const { seen, launcher } = hostAlertEnv(t, () => ({ RMD_GH_APP_PRIVATE_KEY_PATH: "/run/app-key/rmd-app.pem" }));
   assert.deepEqual(seen, { GH_APP_ID: "4648213", GH_APP_INSTALLATION_ID: "155256285" }, "hostGithubToken names the gap");
   assert.equal(containerKeyArg(launcher), "/run/app-key/rmd-app.pem");
+});
+
+test("W1-T11774 criterion 2 preserves host_alert's W1-T9669 environment", (t) => {
+  let claude = "";
+  const { raw } = hostAlertEnv(t, (root) => ({
+    RMD_CLAUDE_DIR: (claude = join(root, "claude dir")),
+    RMD_GH_APP_ID: "77",
+    RMD_GH_APP_INSTALLATION_ID: "88",
+  }));
+  assert.equal(raw, `GH_APP_ID=77\nGH_APP_INSTALLATION_ID=88\nGH_APP_PRIVATE_KEY_PATH=${join(claude, "rmd-app.pem")}\n`);
 });

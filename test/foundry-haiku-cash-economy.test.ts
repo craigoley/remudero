@@ -106,19 +106,19 @@ test("Foundry Haiku bills an empty thinking-only turn as failure and retains mea
   } finally { f.close(); }
 });
 
-test("Foundry Haiku stops a real failed local Read before a fabricated follow-up turn", async () => {
+test("Foundry Haiku stops a real failed local Edit before a fabricated follow-up turn", async () => {
   const f = fixture();
   try {
     let sent = 0;
-    const result = await spawnOpenWeightWorker({ cwd: f.root, workerHome: join(f.root, "home"), prompt: "Read the file",
-      tools: ["Read"], maxTurns: 2, env, clock: fixedClock(NOW), fetchImpl: async () => {
+    const result = await spawnOpenWeightWorker({ cwd: f.root, workerHome: join(f.root, "home"), prompt: "Change the file",
+      tools: ["Read", "Edit"], maxTurns: 2, env, clock: fixedClock(NOW), fetchImpl: async () => {
         sent++;
-        return response({ stop_reason: "tool_use", content: [{ type: "tool_use", id: "read-1", name: "read_file",
-          input: { path: "missing-file.txt" } }] });
+        return response({ stop_reason: "tool_use", content: [{ type: "tool_use", id: "edit-1", name: "edit_file",
+          input: { path: "missing-file.txt", old_string: "a", new_string: "b" } }] });
       },
     }, f.config, { model: MODEL, effort: "medium" });
     assert.equal(result.isError, true);
-    assert.match(result.stderr, /tool read_file failed/);
+    assert.match(result.stderr, /tool edit_file failed/);
     assert.equal(sent, 1, "the model never receives an invented successful tool result");
   } finally { f.close(); }
 });

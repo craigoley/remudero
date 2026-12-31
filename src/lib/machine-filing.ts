@@ -96,12 +96,13 @@ export function costPriority(cost: number, population: readonly number[] = [cost
 }
 
 /** The header lines every machine filer renders, in the order the shard files already use. */
-export function machineShardHeaderLines(files: readonly string[], cost?: number, population?: readonly number[]): string[] {
-  const risk = machineShardRisk(files);
+export function machineShardHeaderLines(files: readonly string[], cost?: number, population?: readonly number[], spans = false): string[] {
+  const privileged = machineShardRisk(files) === "high";
+  const risk = spans ? "high" : machineShardRisk(files);
   return [
     "  verify: human",
     `  risk: ${risk}`,
-    ...(risk === "high" ? ["  band_meaning: blast-radius"] : []),
+    ...(risk === "high" ? [`  band_meaning: ${privileged ? "blast-radius" : "span"}`] : []),
     ...(cost === undefined ? [] : [`  priority: ${costPriority(cost, population)}`]),
     "  status: queued",
     "  attempts: 0",
@@ -178,6 +179,8 @@ export interface MachineShardSpec {
   /** `<family>:<key>` — the family is what the judge's track record is kept by. */
   origin: string;
   files: readonly string[];
+  /** One change that several modules must make together. It takes the high band, which Rule 19 asks of a wide task. */
+  spans?: boolean;
   acceptance: readonly { claim: string; proof: string }[];
   /** Rendered into the design and, for each declared slug, one acceptance entry after `acceptance`. */
   invariants: MachineShardInvariants;
@@ -219,7 +222,7 @@ export function renderMachineShard(spec: MachineShardSpec): { text: string; refu
     "  depends_on: []",
     "  type: implement",
     ...(spec.ledgerEvidence === undefined ? [] : [ledgerEvidenceLine(spec.ledgerEvidence)]),
-    ...machineShardHeaderLines(spec.files, spec.cost, spec.costPopulation),
+    ...machineShardHeaderLines(spec.files, spec.cost, spec.costPopulation, spec.spans),
     `  origin: ${q(spec.origin)}`,
     "  files:",
     ...spec.files.map((f) => `    - ${f}`),

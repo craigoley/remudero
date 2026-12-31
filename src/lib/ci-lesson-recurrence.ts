@@ -76,16 +76,18 @@ export function judgeCiLessonEfficacy(
     const recurredPrs = [
       ...new Set(
         corpus.pairs
-          .filter((p) => p.gate === lesson.gate && p.pr > lesson.watermarkPr)
+          .filter((p) => p.gate === lesson.gate && p.pr > lesson.watermarkPr && !p.collected)
           .map((p) => p.pr),
       ),
     ].sort((a, b) => a - b);
+    // A check that was red only for a check it collects says nothing about its own lesson, for or against.
+    const collected = new Set(corpus.pairs.filter((p) => p.gate === lesson.gate && p.collected).map((p) => p.pr));
     // Count this gate's own terminal exposures, never the mere existence of an unrelated later PR.
     // A definite recurrence remains evidence even when another sha on that PR was unreadable, so
     // recurrence PRs join the fully-readable denominator instead of being erased by partial data.
     const laterPrs = new Set([
       ...corpus.fullyObservedGatePrs
-        .filter((seen) => seen.gate === lesson.gate && seen.pr > lesson.watermarkPr)
+        .filter((seen) => seen.gate === lesson.gate && seen.pr > lesson.watermarkPr && !collected.has(seen.pr))
         .map((seen) => seen.pr),
       ...recurredPrs,
     ]);

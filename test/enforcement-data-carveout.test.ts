@@ -212,7 +212,7 @@ function deriveEnforcementDataCandidates(): string[] {
   const tracked = snapshot.trackedFiles;
   const isReader = (file: string) => /^(src|scripts)\//.test(file) && /\.(ts|mjs|cjs|js|sh)$/.test(file);
   const readers = tracked.filter(isReader);
-  const liveReaders = execFileSync("git", ["ls-files", "-z"], { cwd: REPO_ROOT, encoding: "utf8" }).split("\0").filter(isReader);
+  const liveReaders = execFileSync("git", ["ls-files", "-z"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 }).split("\0").filter(isReader);
   assert.deepEqual(readers, liveReaders, "the cached reader population matches the live index");
   const corpus = readers.map((f) => snapshot.read(f)).join("\n");
   return planFilesNamedIn(corpus, tracked.filter((f) => f.startsWith("plan/") && /\.(ya?ml|json)$/.test(f))).sort();

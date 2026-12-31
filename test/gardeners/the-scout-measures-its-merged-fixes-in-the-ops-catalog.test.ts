@@ -51,7 +51,8 @@ test("the scout credits or debits its merged fixes recorded in the ops catalog",
     { step: "stopped.sync_failed", task: "W1-T99201", verdict: "credit", before: 3, after: 0 },
     { step: "held.sync_failed", task: "W1-T99202", verdict: "debit", before: 1, after: 1 },
   ]);
-  assert.deepEqual(f.spec.metric!(inventory, "file-uncovered-symptom"), { trials: 2, successes: 1 });
+  // W1-T19759: the overseer's measured verdicts credit the class, so the scout hands it no count of its own.
+  assert.equal(f.spec.metric, undefined);
   // The survival read reaches one window before the oldest merge it judges, and no further.
   assert.equal(f.reads.at(-1)!.since, new Date(MERGED - SCOUT_WINDOW_MS).toISOString());
 });

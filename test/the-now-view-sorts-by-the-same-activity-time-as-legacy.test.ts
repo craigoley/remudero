@@ -100,3 +100,18 @@ test("W1-T14398 criterion 3: on the fixture the view and legacy name the same la
   assert.deepEqual(activityOf(view), activityOf(legacy));
   assert.deepEqual(activityOf(view), { "W1-T1": at(10), "W1-T2": at(250), "W1-T3": at(100) });
 });
+
+test("W1-T19961 criterion 1: needs-you groups follow changes rather than the order of repeated sweeps", (t) => {
+  const { view, legacy } = bodies(t, [
+    { ...sweep(300, "W1-T1", "blocked"), pr_number: 1 },
+    { ...sweep(290, "W1-T2", "blocked"), pr_number: 2 },
+    { ts: at(200), step: "escalation.issue_opened", task_id: "W1-T1", issue_url: "https://github.com/o/r/issues/1", class: "MANUAL", host: "h1" },
+    { ts: at(100), step: "escalation.issue_opened", task_id: "W1-T2", issue_url: "https://github.com/o/r/issues/2", class: "MANUAL", host: "h1" },
+    { ...sweep(20, "W1-T2", "blocked"), pr_number: 2 },
+    { ...sweep(10, "W1-T1", "blocked"), pr_number: 1 },
+  ]);
+  assert.deepEqual(view.board.groups.needsYou, ["W1-T2", "W1-T1"]);
+  assert.deepEqual(legacy.board.groups.needsYou, view.board.groups.needsYou);
+  assert.equal(activityOf(legacy)["W1-T1"], at(200));
+  assert.equal(activityOf(legacy)["W1-T2"], at(100));
+});

@@ -35,8 +35,8 @@ function fixture() {
   const reads: unknown[] = [];
   const purposes: Array<string | undefined> = [];
   const answers: Array<(plan: unknown, n: number) => Promise<unknown>> = [];
-  const generation = (plan: unknown, n: number, publishedAtMs = clock.ms) => ({
-    generation: n, source: "inline", publishedAtMs, settledAtMs: clock.ms,
+  const generation = (plan: unknown, n: number, readStartedAtMs = clock.ms) => ({
+    generation: n, source: "inline", readStartedAtMs, settledAtMs: clock.ms,
     facts: { plan, projection: [], openBranches: [], creditUpdates: [], openPrViews: [] },
   });
   const rows = (): Row[] => readFileSync(ledgerPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));

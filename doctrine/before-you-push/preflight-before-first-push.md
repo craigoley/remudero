@@ -1,5 +1,5 @@
-- **Before your FIRST push (not every commit), run `node --import tsx scripts/preflight-author.mjs` on the
-  committed tree; required hosted checks still gate merge.**
+- **Before your first push (not every commit), run `node --import tsx scripts/preflight-author.mjs`
+  on the committed tree; required hosted checks still gate merge.**
 
 The hand route previously paid for a full instrumented suite locally and again in GitHub. Its
 20-GiB scratch admission requirement made a source change depend on Mac disk capacity, even when
@@ -22,12 +22,18 @@ Commit first, then run `node --import tsx scripts/preflight-author.mjs` before t
 pins `origin/main`, verifies the committed tree and each selected test path, checks the shipped
 census counts before expensive validation, runs default static preflight (less the steps left to CI) and the module-level affected floor, and refuses missing/zero test
 summaries. A test helper, a `.remudero/` file or a `hooks/` file selects the suites that import, name or read it
-(W1-T12506), and every suite when none does. A `deploy/` file, or a json file that is neither at the root nor under a
+(W1-T12506). A `deploy/` file, or a json file that is neither at the root nor under a
 dot-directory, selects its readers from main's newest nightly read map: the suites recorded reading it, plus the suites
 whose reads are not all recorded and that name it, its file name or a directory above it (W1-T12505). The receipt's
-`readMapSha` names the map used. When no map can speak, `readMapFallback` names why and every suite is selected. Other
-configuration, dependency, fixture, unknown and empty-floor changes, and a `.github/` file no suite names, fall back to
-every suite, without full-suite coverage instrumentation. A failing test is not
+`readMapSha` names the map used, or `readMapFallback` names why no map could speak. The author run never runs or lists
+every suite (W1-T12507): where the shared selector answers a full run (an unmodelled configuration, dependency, fixture
+or unknown path, a path no suite reads, or an input it cannot read) or an empty floor, the selection is
+`bounded-fallback`. It sets the paths it could not model aside and runs, within the author budget and in reach order,
+the changed tests, the suites that import, name or (with a usable read map) read each set-aside path, the selector's
+answer for the modelled rest, and the suites that failed on main's last 10 completed ci.yml runs (read within 30 s).
+`bounded.unreadable` names each part that could not be read; a bounded set empty after every arm refuses a zero-test
+green. The receipt's `ciOwns` (`paths`, `suitesLeft`) and one `ci owns:` console line name what is left to CI's full
+run, which the shared selector still answers for ci.yml and the build lane. No coverage instrumentation runs. A failing test is not
 retried into a green verdict. An unsuccessful static gate stops before affected tests: the receipt cannot
 pass, retains the selected floor and native static outcome, and explicitly records why tests were not run.
 Use the full-parity commands below when deliberately collecting further diagnostic evidence.
@@ -126,6 +132,24 @@ its concurrency equals the grant it recorded. Unmeasured memory before a slot is
 ONE worker; a refused, missing or unproven slot is never execution capacity, and the
 `plan-author-runtime` width is an estimate only. The separate 2026-10-23 low-footprint
 warning-admission ceiling below (at most four explicit files, one worker) is unchanged.
+
+### The affected tests come from main's impact map when it can speak
+
+Since W1-T12508 the author run no longer always runs the module-level affected floor named above. When main's nightly
+per-test impact map is fresh and can place the change, the run takes, in this order: the changed tests, the suites main's
+coverage saw execute a changed function body, the suites that read a changed path, and the suites that name the changed
+code and only load its module. The floor is then left to CI.
+
+A suite runs while its expected catch value is above its cost. The value is its red rate over the recorded pull request
+runs times the minutes one red costs when CI finds it; a suite never seen red takes the upper Wilson bound of the fleet's
+mean rate. The cost is its runtime plus its share of the wait for the test slot. The whole run costs no more than one such
+red, and the changed tests run whatever they are worth.
+
+The receipt's `selection` is then `affected-impact`. `impactSha` and `impactDistance` name the map, `impactBudget` names each
+input and its source, `floorLeftToCi` says the floor is CI's, and `suitesLeftToCi` lists every suite of the arm that did not
+run, with its reason. When the map is missing, stale or cannot place the change, or this host has no measured cost of a red,
+`impactFallback` names why and the selection is the one described above: the narrow set, else the floor. In CI the arm
+remains shadow evidence and selects nothing.
 
 ### Explicit low-footprint local checks
 

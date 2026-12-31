@@ -164,7 +164,7 @@ test("W1-T18328 criterion 2: invariant:only-a-trusted-pass-on-the-current-head-s
 
   // A passed gardener head that main now conflicts with: resolving it pushes a new head, which is the sweep's work.
   const written: string[] = [];
-  const conflicted = pull(1, HEAD, { headRefName: "hot-file-garden-12", mergeState: "dirty",
+  const conflicted = pull(1, HEAD, { headRefName: "scout-garden-12", mergeState: "dirty",
     mergeConflict: { files: [{ path: "plan/tasks.yaml", oursDeleted: 0, theirsDeleted: 1 }] } as OpenPrView["mergeConflict"] });
   const dirty = await lightPass(t, [conflicted], { effects: {
     readPlanRepairFacts: async () => ({ authorLogin: "remudero-fleet[bot]" }),

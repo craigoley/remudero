@@ -26,10 +26,61 @@ import {
   takeGithubHttpReadConditionalTally,
 } from "./github-http-read.js";
 import { sameHost } from "./host-identity.js";
+import { leftBehindReason, refuseIfLeftBehind, trackEffect } from "./left-behind-work.js";
 import { assertLiveWriteAllowed, LIVE_WRITE_SENTINEL_TOKEN, LiveWriteBlockedError } from "./live-write-guard.js";
 
 /** PRIMARY CONTROL: every GitHub CLI invocation gets a wall-clock ceiling unless a caller narrows it. */
 export const DEFAULT_GH_CALL_TIMEOUT_MS = 60_000;
+
+// gh api --slurp first shipped in https://github.com/cli/cli/releases/tag/v2.48.0.
+export const GH_MINIMUM_VERSION = { version: "2.48.0", flag: "--slurp" } as const;
+
+/** What `gh --version` said: `unknown` with its reason, or the version. */
+export interface GhVersionReading { version: string; reason: string; }
+let ghVersionReading: Promise<GhVersionReading> | undefined;
+let ghVersionUnknownReported = false;
+
+class GhVersionRefusal extends RmdError {
+  constructor(found: string) {
+    super("github", 1,
+      `gh ${found} is too old: minimum ${GH_MINIMUM_VERSION.version} required for ${GH_MINIMUM_VERSION.flag}`);
+    this.name = "GhVersionRefusal";
+  }
+}
+
+/** Unknown is recorded once and never treated as old; a known old version always refuses. */
+function checkGhVersionReading(reading: GhVersionReading): void {
+  if (reading.version === "unknown" && !ghVersionUnknownReported) {
+    ghVersionUnknownReported = true;
+    process.stderr.write(`gh version unknown: ${reading.reason}; continuing without a version refusal\n`);
+  }
+  const versionParts = reading.version.split(".").map(Number);
+  const minimumParts = GH_MINIMUM_VERSION.version.split(".").map(Number);
+  const difference = versionParts.findIndex((part, index) => part !== minimumParts[index]);
+  const ghVersionOld = reading.version !== "unknown" && difference >= 0 &&
+    versionParts[difference] < minimumParts[difference];
+  if (ghVersionOld) throw new GhVersionRefusal(reading.version);
+}
+
+async function readGhVersion(): Promise<GhVersionReading> {
+  if (process.env.GH_TOKEN === LIVE_WRITE_SENTINEL_TOKEN || process.env.GITHUB_TOKEN === LIVE_WRITE_SENTINEL_TOKEN) {
+    return { version: "unknown", reason: "offline test sentinel" };
+  }
+  try {
+    const { stdout } = await execFileRouted("gh", ["--version"], { encoding: "utf8", timeout: DEFAULT_GH_CALL_TIMEOUT_MS, maxBuffer: 4096 });
+    return { version: /^gh version (\d+\.\d+\.\d+)(?:\s|$)/.exec(stdout)?.[1] ?? "unknown", reason: "unreadable version string" };
+  } catch (error) {
+    return { version: "unknown", reason: `version read failed (${String((error as NodeJS.ErrnoException).code ?? "no exit code")})` };
+  }
+}
+
+/** A runner (daemon, serve, sweep, fix) awaits this before its first gh call; the transport itself never asks, so a
+ *  command that is no runner works without it. The version is read once per process. */
+export async function requireGhVersion(): Promise<GhVersionReading> {
+  const reading = await (ghVersionReading ??= readGhVersion());
+  checkGhVersionReading(reading);
+  return reading;
+}
 
 const DEFAULT_GH_MAX_BUFFER = 1 << 24;
 
@@ -455,6 +506,23 @@ export function withGhKillEscalation<T extends { stdout: string; stderr: string 
   return execPromise;
 }
 
+const actTimeHeadReads = new AsyncLocalStorage<true>();
+
+export function withActTimeHeadReads<T>(fn: () => T): T {
+  return actTimeHeadReads.run(true, fn);
+}
+
+function isActTimeHeadRead(args: readonly string[]): boolean {
+  // A merged head can trigger issue reconciliation in the same scope.
+  return actTimeHeadReads.getStore() === true && args[0] === "api" &&
+    /^repos\/[^/]+\/[^/]+\/pulls\/\d+$/.test(parseGhApiArgv(args).endpoint ?? "");
+}
+
+// Ordinary reads must go through their own admission even if the same head read is in flight.
+function installationReadClassKey(args: readonly string[]): string {
+  return isActTimeHeadRead(args) ? "act-time-head:" : "";
+}
+
 /** Coalesce exact async reads across daemon, review and console before cadence admission.
  * Remove rejected reads in `finally` so outages cannot poison later attempts. */
 const asyncReadInFlight = new Map<string, Promise<unknown>>();
@@ -568,7 +636,7 @@ async function ghStdoutAsync(args: string[], execArgs: string[], execAsync: type
     await presentUnexpiredTokenAsync(args);
     try { return await run(); } catch (err) { noteInstallationRefusal(err); throw err; }
   }
-  const key = ghArgsAreCoalescibleRead(args) && readOpts.alone !== true ? `${readOpts.fresh === true ? "fresh:" : ""}${JSON.stringify(execArgs)}` : undefined;
+  const key = ghArgsAreCoalescibleRead(args) && readOpts.alone !== true ? `${installationReadClassKey(args)}${readOpts.fresh === true ? "fresh:" : ""}${JSON.stringify(execArgs)}` : undefined;
   const existing = key === undefined ? undefined : asyncReadInFlight.get(key) as Promise<string> | undefined;
   if (existing) return existing;
   const request = (async (): Promise<string> => {
@@ -582,6 +650,7 @@ async function ghStdoutAsync(args: string[], execArgs: string[], execAsync: type
     const inProcess = ghHttpReadFor(execArgs);
     return inProcess === undefined ? run() : inProcess.send();
   })().catch((err: unknown) => { noteInstallationRefusal(err); throw err; });
+  if (ghArgvIsWrite(args)) trackEffect(request); // W1-T19778: the work running here owns its pull request until this ends
   if (key === undefined) return request;
   asyncReadInFlight.set(key, request);
   try {
@@ -661,7 +730,7 @@ export async function ghTextAsync(
     await presentUnexpiredTokenAsync(args, env);
     try { return rememberHeaders(await read()); } catch (err) { noteInstallationRefusal(err); throw err; }
   }
-  const key = opts.signal === undefined && env === undefined && ghArgsAreCoalescibleRead(args) ? `text:${encoding}:${opts.fresh === true ? "fresh:" : ""}${JSON.stringify(args)}:${maxBuffer}:${timeout}` : undefined;
+  const key = opts.signal === undefined && env === undefined && ghArgsAreCoalescibleRead(args) ? `${installationReadClassKey(args)}text:${encoding}:${opts.fresh === true ? "fresh:" : ""}${JSON.stringify(args)}:${maxBuffer}:${timeout}` : undefined;
   const existing = key === undefined ? undefined : asyncReadInFlight.get(key) as Promise<string> | undefined;
   if (existing) return existing;
   const request = (async (): Promise<string> => {
@@ -679,6 +748,7 @@ export async function ghTextAsync(
     }
     return inProcess.paged ? stdout : rememberHeaders(stdout);
   })().catch((err: unknown) => { noteInstallationRefusal(err); throw err; });
+  if (ghArgvIsWrite(args)) trackEffect(request); // W1-T19778: the work running here owns its pull request until this ends
   if (key === undefined) return request;
   asyncReadInFlight.set(key, request);
   try {
@@ -818,10 +888,22 @@ function installationCoreRead(args: readonly string[]): boolean {
     (args[0] !== "api" || parseGhApiArgv(args).endpoint !== "graphql");
 }
 
+/** W1-T19778: every `gh` call passes here first, so a write asked for by work that was left behind never starts. */
+function refuseLeftBehindGhWrite(args: readonly string[]): void {
+  if (leftBehindReason() !== undefined && ghArgvIsWrite(args)) refuseIfLeftBehind(`gh ${args.slice(0, 2).join(" ")}`);
+}
+
+function claimInstallationRead(budget: InstallationBudget, args: readonly string[]) {
+  return isActTimeHeadRead(args)
+    ? budget.claimReserveRead(DEFAULT_GH_PACE_FLOOR_FRACTION)
+    : budget.claimRead();
+}
+
 function admitInstallationReadSync(args: readonly string[]): void {
+  refuseLeftBehindGhWrite(args);
   if (!installationCoreRead(args)) return;
   const budget = githubInstallationBudget();
-  const admitted = budget.claimRead();
+  const admitted = claimInstallationRead(budget, args);
   if (!admitted.ok) {
     budget.noteThrottle(admitted.reason);
     throw new GhPaceFloorStandDownError(admitted.reading);
@@ -835,10 +917,11 @@ function refundInstallationRead(args: readonly string[]): void {
 const standDownFor = (reading: GhBudgetReading): never => { throw new GhPaceFloorStandDownError(reading); };
 
 async function admitInstallationReadAsync(args: readonly string[]): Promise<void> {
+  refuseLeftBehindGhWrite(args);
   if (!installationCoreRead(args)) return;
   const budget = githubInstallationBudget();
   for (;;) {
-    const admitted = budget.claimRead();
+    const admitted = claimInstallationRead(budget, args);
     if (admitted.ok) return;
     budget.noteThrottle(admitted.reason);
     // W1-T12820: a reset past the bound stands down, so the tick's pass goes on without this read.
@@ -1161,6 +1244,12 @@ export async function paceGhEntryAsync<T>(
 
 /** SHARED with `hooks/deny-floor.sh` rule 9's default. The two must agree or the windows diverge. */
 export const DEFAULT_GH_READ_CADENCE_S = 180;
+
+/** The hook and bounded CLI waiter use the same integer-second override as the transport. */
+export function ghReadCadenceWindowS(env: NodeJS.ProcessEnv = process.env): number {
+  const raw = env.RMD_GH_COOLDOWN_S;
+  return raw !== undefined && /^[0-9]+$/.test(raw) ? Number(raw) : DEFAULT_GH_READ_CADENCE_S;
+}
 
 /** A short, cross-process transport gap protects the secondary limiter without making a normal
  * daemon sweep self-refuse after its first read. This is not another 180-second budget window.
@@ -2010,7 +2099,7 @@ function planGhReadCadence(args: readonly string[], deps: GhReadCadenceDeps): Gh
   const isExempt = ghArgvIsCadenceExempt(args);
   const cooldown = env.RMD_GH_COOLDOWN_S;
   const explicitWindowS = cooldown !== undefined && /^[0-9]+$/.test(cooldown) ? Number(cooldown) : undefined;
-  const fullWindowS = explicitWindowS ?? DEFAULT_GH_READ_CADENCE_S;
+  const fullWindowS = ghReadCadenceWindowS(env);
   let windowS = fullWindowS;
   let windowMs = windowS * 1000;
   const { gapMs: sharedReadGapMs, loopBoundMs: sharedReadGapLoopBoundMs } = resolveGhSharedReadGapMs(env);

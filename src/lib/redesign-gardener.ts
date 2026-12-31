@@ -7,23 +7,27 @@ import { isMap, isScalar, isSeq, parseDocument, stringify } from "yaml";
 import { backlogEvidence, backlogLandingGuard, judgeBacklog, ownProofsHoldOnMain, satisfiedByMainFromRows, type BacklogDisposition } from "./backlog-gardener.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import type { Escalation } from "./escalate.js";
+import { buildThatChangedOnlyItsTest, expectedSymptomAsk, expectedSymptomPrompt, parseExpectedSymptom, readSymptomRows, scoutSymptomStep, symptomRowKinds, symptomWriters,
+  type ExpectedSymptomEvidence } from "./expected-symptom.js";
 import { landTaskFilesAsync, PLAN_PREFLIGHT_REFUSED, type LandTaskFilesOpts, type TaskFileInput, type TaskFilesLandingResult } from "./feedback-landing.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { gardenLedgerBucket, gardenStatePath, readGardenState, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter } from "./gardener.js";
 import { gardenLedgerDigests } from "./gardener-runtime.js";
-import { readMainHistory } from "./hot-file-gardener.js";
+import { readMainHistory, standingPullRequestCommit } from "./main-history.js";
 import { readOriginMainSha } from "./inbox.js";
 import { recordedLedgerSteps } from "./ledger-evidence.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { machineShardFilingRefusal, reparkStaleRuling } from "./machine-filing.js";
+import { preDispatchContractRevision, readPriorRefusal } from "./dispatch-repair.js";
 import { readOperatorReleaseRecords, renderFilingRulingBlock, type MachineJudgement } from "./machine-filing-judge.js";
 import { releasePinMatches } from "./operator-release.js";
-import { parseTasksFromYaml, type LedgerEvidenceSpec, type Plan, type Task } from "./plan.js";
+import { isScoutDraftShape, parseTasksFromYaml, type LedgerEvidenceSpec, type Plan, type Task } from "./plan.js";
 import { grepProofHeldAt, grepProofHolds, planCheapFingerprint, planInventory, type PlanGardenOps, type PlanInventory, type PlanOpsCatalog, type PlanOpsRead } from "./plan-gardener.js";
 import { escapeGrepLiteral, planPrPreflightAtCommitAsync } from "./plan-pr-emitter.js";
 import { PR_OPEN_SATISFIED_BY_MAIN_STEP } from "./pr-open.js";
+import { raiseRiskToHigh } from "./proof-amendment.js";
 import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
-import { liveRefusalClasses, refusalHoldRecordChanged, refusalPointerAsRefused } from "./refusal-amendment.js";
+import { liveRefusalClasses, liveRefusals, refusalHoldRecordChanged, refusalPointerAsRefused } from "./refusal-amendment.js";
 import { materialiseBaseGrepTree } from "./proof-base-stale.js";
 import { INSTRUMENT_SURFACE, certainHeadRefusals, commentOnlyGrepProofRefusal, isDialectPrefixed, parseWhitelistedProof, resolveNameFilteredCandidates, resolveProofTestPath } from "./review.js";
 import { declaresDesignInvariant, designContractChanged, lintTask, promoteIntroducedPlanOnlyDiagnostics, sharedProofViolations, taskRulingPin } from "./task-linter.js";
@@ -158,6 +162,8 @@ export interface RedesignSources {
   readShard: (rel: string, taskId?: string) => string;
   /** Rows of exactly the named steps since `sinceIso`. */
   ledger: (steps: readonly string[], sinceIso: string) => readonly Row[];
+  /** W1-T20150: rows of one step since `since`, or of one task, read off the event loop. Rejects when an archive can't be read. */
+  symptomRows: (query: Parameters<typeof readSymptomRows>[1]) => Promise<readonly Row[]>;
   /** What the repo path is: a directory would grant every file under it, so only a file or a new test is declared. */
   pathKind: (rel: string) => PathKind;
   /** One tool-less Architect spawn. */
@@ -172,6 +178,9 @@ export interface RedesignSources {
   readTarget?: (rel: string) => string | undefined;
   /** W1-T18767: when the operator released this task's present contract, or undefined. Throws when the releases cannot be read. */
   operatorReleasedAt?: (task: Task) => number | undefined;
+  /** Whether the hold a refusal recorded still covers this task's present contract, as the daemon decides it. Undefined
+   *  when no hold is on record: the comment is then the only evidence, as it was. */
+  refusalHoldStands?: (task: Task) => boolean | undefined;
   /** Undefined means the head could not be read; it is not evidence that a proof is absent. */
   proofResolvesAt?: (proof: string, head: string) => boolean | undefined | Promise<boolean | undefined>;
   /** W1-T17184: every step the ledger's archives hold. Throws when none can be read. */
@@ -354,6 +363,10 @@ const trailerlessText = (id: string, prUrl: string | undefined) =>
  *  ends only when the record changes, so its task stays the Architect's. */
 function releasedSinceRefusal(sources: RedesignSources, task: Task, shardText: string, refusedAt: number): boolean {
   if (liveRefusalClasses(shardText).size > 0) return false;
+  // A record corrected by hand has no live hold line and a contract the recorded hold no longer covers, so the daemon
+  // offers it again. Its comment is history: read as evidence, the edited line signed as a new refusal and was asked
+  // about a second time (W1-T19612, 2026-12-29).
+  if (sources.refusalHoldStands?.(task) === false) return true;
   const releasedAt = sources.operatorReleasedAt?.(task);
   return releasedAt !== undefined && releasedAt > refusedAt;
 }
@@ -511,7 +524,7 @@ async function ledgerStepMenu(sources: RedesignSources): Promise<string> {
   }
 }
 
-export function redesignPrompt(candidate: RedesignCandidate, stepMenu = ""): string {
+export function redesignPrompt(candidate: RedesignCandidate, stepMenu = "", symptom?: ExpectedSymptomEvidence): string {
   return [
     "You are the plan Architect (MASTER-PLAN §5B). A fix worker could not build this task and stood down, so its PR waits on",
     "a person. Propose the SMALLEST amendment to the task record that lets the next build satisfy the SAME claims.",
@@ -523,8 +536,9 @@ export function redesignPrompt(candidate: RedesignCandidate, stepMenu = ""): str
     "Never add a path under .github/, deploy/, plan/, state/ or hooks/, nor a CI instrument (a ratchet, baseline or gate",
     "script, src/lib/review.ts): those grants are the operator's alone. If the fix needs one of them, a credential, a policy",
     "or security decision, answer GRILL.",
-    "The amended record must pass the plan linter as it lands: every added path stays inside the task's one concern",
-    "(Rule 19 sizing at its risk), and a record with `author_class: machine` may declare only paths that already exist.",
+    "The amended record must pass the plan linter as it lands, and a record with `author_class: machine` may add only paths",
+    "that already exist. Add only the paths the claims need: when they span a second subsystem, code raises the record to",
+    "risk: high (Rule 19 sizing) and sends a machine record back to its judge.",
     "Answer SPLIT when the claims are right but too much for one build: name two or more child tasks, give each a",
     "non-empty set of the task's criterion numbers (every criterion in exactly one child; code copies each claim and proof",
     "verbatim), a non-empty subset of the task's `files:` (never a new path) and an amendment telling its builder the approach.",
@@ -558,6 +572,7 @@ export function redesignPrompt(candidate: RedesignCandidate, stepMenu = ""): str
     ...(candidate.evidence.some((e) => e.includes(NEW_FINDINGS_MARKER)) ? THREAT_MODEL_ASK : []),
     ...(premiseGone(candidate.text) ? PREMISE_GONE_ASK : []),
     ...(awaitsOperatorInput(candidate.text) ? [...OPERATOR_INPUT_ASK, "", stepMenu] : []),
+    ...(symptom === undefined ? [] : expectedSymptomAsk(symptom)),
   ].join("\n");
 }
 
@@ -703,17 +718,36 @@ export function gonePremiseRefusal(shardText: string, task: Task, edit: Redesign
     "new test does not bring the premise back, so the next build would be refused again. Answer RETIRE or GRILL";
 }
 
-/** The edited shard text, or why the edit cannot be applied to this shard's text safely. */
-export function applyRedesignEdit(text: string, rel: string, edit: RedesignEdit, signature: string, date: string): { text: string } | { refused: string } {
+/** The subsystems an edit newly spans below risk: high, as the plan linter's sizing block names them. */
+function sizingSpan(before: Task, after: Task): string | undefined {
+  const block = (task: Task) => lintTask(task).violations.find((v) => v.check === "sizing" && v.severity === "block");
+  const added = after.risk === "high" || block(before) !== undefined ? undefined : block(after);
+  return added === undefined ? undefined : /\((.*?)\) at risk:/.exec(added.message)?.[1];
+}
+
+/** The edited shard text, or why the edit cannot be applied to this shard's text safely. `raisedFor` names the
+ *  subsystems when an added file raised the record to risk: high. */
+export function applyRedesignEdit(text: string, rel: string, edit: RedesignEdit, signature: string, date: string): { text: string; raisedFor?: string } | { refused: string } {
   const before = parseTasksFromYaml(text, rel);
   if (before.length !== 1) return { refused: `the shard holds ${before.length} records` };
   let next = text;
   const files = /^ {2}files:[ \t]*\n((?: {4}- .*\n)+)/m.exec(next);
+  // A record may also write its files on one line, `files: [a, b]`. A path YAML could misread there is quoted.
+  const inline = /^( {2}files:[ \t]*\[.*?)[ \t]*,?[ \t]*(\][ \t]*(?:#[^\]\n]*)?)$/m.exec(next);
   const fresh = [...new Set(edit.filesAdd)].filter((p) => !(before[0]!.files ?? []).includes(p));
+  // A scout record is recognised by its new test being the LAST declared file, so an added file goes in front of it.
+  const testLast = isScoutDraftShape(before[0]!);
   if (fresh.length > 0) {
-    if (files === null) return { refused: "the shard has no block-list files:" };
-    const at = files.index + files[0].length;
-    next = next.slice(0, at) + fresh.map((p) => `    - ${p}\n`).join("") + next.slice(at);
+    if (files !== null) {
+      const at = files.index + (testLast ? files[0].lastIndexOf("    - ") : files[0].length);
+      next = next.slice(0, at) + fresh.map((p) => `    - ${p}\n`).join("") + next.slice(at);
+    } else if (inline !== null) {
+      const added = fresh.map((p) => (/^\w[\w@./-]*$/.test(p) ? p : JSON.stringify(p))).join(", ");
+      const lastAt = testLast ? inline[1]!.search(/["']?[^\s"',[]+["']?$/) : -1;
+      const line = lastAt < 0 ? `${inline[1]}${(before[0]!.files ?? []).length > 0 ? ", " : ""}${added}${inline[2]}`
+        : `${inline[1]!.slice(0, lastAt)}${added}, ${inline[1]!.slice(lastAt)}${inline[2]}`;
+      next = next.slice(0, inline.index) + line + next.slice(inline.index + inline[0].length);
+    } else return { refused: "the shard has no files: list, on one line or one path to a line, to add a path to" };
   }
   const evidence = grownEvidence(before[0]!, edit);
   if (evidence !== undefined && evidenceGrows(before[0]!, edit)) {
@@ -749,22 +783,33 @@ export function applyRedesignEdit(text: string, rel: string, edit: RedesignEdit,
   // W1-T13398: the pointer's hold line says when and under which signature the record changed, in this same edit.
   next = refusalHoldRecordChanged(next, signature, date);
   let after: Task[];
-  try { after = parseTasksFromYaml(next, rel); } catch (error) { return { refused: `the edited shard does not parse: ${String(error)}` }; }
+  let raisedFor: string | undefined;
+  try {
+    after = parseTasksFromYaml(next, rel);
+    // Adding a file is the edit that adds a subsystem, so Rule 19 sizing refuses it by construction, and no draft could
+    // answer that: the Architect may not write risk. The rule's own remedy is applied, as amendScopeShard does (W1-T7959).
+    raisedFor = fresh.length > 0 && after.length === 1 ? sizingSpan(before[0]!, after[0]!) : undefined;
+    const raised = raisedFor === undefined ? undefined : raiseRiskToHigh(next, before[0]!.id, raisedFor, "the redesign Architect");
+    if (raised === undefined) raisedFor = undefined;
+    else after = parseTasksFromYaml(next = raised, rel);
+  } catch (error) { return { refused: `the edited shard does not parse: ${String(error)}` }; }
   const [a, b] = [before[0]!, after[0]];
   if (after.length !== 1 || b === undefined || b.id !== a.id) return { refused: "the edited shard is not the same one record" };
   const claims = (t: Task) => JSON.stringify((t.acceptance ?? []).map((c) => c.claim));
   if (claims(a) !== claims(b)) return { refused: "a claim changed" };
   if (!(a.files ?? []).every((p) => (b.files ?? []).includes(p))) return { refused: "a declared file was removed" };
+  if (!fresh.every((p) => (b.files ?? []).includes(p))) return { refused: "an added file does not read back from the edited shard" };
   if (a.status !== b.status || a.priority !== b.priority || a.verify !== b.verify ||
       JSON.stringify(a.depends_on ?? []) !== JSON.stringify(b.depends_on ?? [])) return { refused: "status, priority, verify or depends_on changed" };
-  // Every other field is the record's own: only files, proofs, the amendment and the grown ledger rows may differ.
+  // Every other field is the record's own: only files, proofs, the amendment, the grown ledger rows and a raised risk may differ.
   const rest = (t: Task) => JSON.stringify(Object.entries({ ...t, files: undefined, amendment: undefined, acceptance: undefined })
     .filter(([, v]) => v !== undefined).sort(([x], [y]) => x.localeCompare(y)));
-  if (rest({ ...a, ledger_evidence: evidence }) !== rest(b)) return { refused: "a field other than files, a proof or the amendment changed" };
+  const span = raisedFor === undefined ? {} : { risk: "high" as const, band_meaning: a.band_meaning ?? "span" as const };
+  if (rest({ ...a, ledger_evidence: evidence, ...span }) !== rest(b)) return { refused: "a field other than files, a proof or the amendment changed" };
   // A machine record edited after it was judged goes back to its judge (reparkStaleRuling): the stale ruling is
   // dropped and the record parks at verify: human, as every machine filing arrives, so the landing never carries a pin
   // machine-author-verify refuses.
-  return { text: reparkStaleRuling(next, rel) };
+  return { text: reparkStaleRuling(next, rel), ...(raisedFor === undefined ? {} : { raisedFor }) };
 }
 
 export function applyRedesignRetirement(text: string, rel: string, edit: RedesignRetirement, signature: string, date: string): { text: string; task: Task } | { refused: string } {
@@ -943,16 +988,69 @@ export function applyRedesignSplit(
   return { parent: parent.text, children };
 }
 
-function retirementConfirmation(task: Task, shard: string, sources: RedesignSources, repoRoot: string): string | undefined {
+/** The pull requests of the task's own repository that a text cites. A link to another repository's drops its number: the two count apart. PURE. */
+export function citedPullRequests(text: string, repo: string): number[] {
+  const links = [...text.matchAll(/https:\/\/[^\s()<>[\]"'`]+/g)].flatMap(([address]) => {
+    const url = URL.parse(address);
+    const [, name, n] = (url?.host === "github.com" && /^\/[^/]+\/([^/]+)\/pull\/(\d+)(?:\/|$)/.exec(url.pathname)) || [];
+    return n === undefined ? [] : [{ own: name === repo, n: Number(n) }];
+  });
+  const foreign = new Set(links.filter((link) => !link.own).map((link) => link.n));
+  const bare = [...text.matchAll(/(?<![\w/-])#(\d+)\b/g)].map(([, n]) => Number(n)).filter((n) => !foreign.has(n));
+  return [...new Set([...links.filter((link) => link.own).map((link) => link.n), ...bare])];
+}
+
+/**
+ * W1-T20052: a task whose proofs name tests of its own can't show on main that another pull request did its work. The
+ * worker's refusal can: it found every criterion gone, and it cites the pull request that did it. That confirms an
+ * Architect's retirement when that pull request stands on main and changed a source file the task declares.
+ */
+async function overtakenByCitedPullRequest(task: Task, shardText: string, repoRoot: string, main: string): Promise<string | undefined> {
+  const refusals = liveRefusals(shardText);
+  const criteria = task.acceptance ?? [];
+  if (criteria.length === 0 || refusals.some((r) => r.class !== "premise-rotted") ||
+      !criteria.every((_, i) => refusals.some((r) => r.criterion === i + 1))) return undefined;
+  const sources = new Set((task.files ?? []).filter((file) => !file.startsWith("test/")));
+  for (const pr of citedPullRequests(refusals.map((r) => r.evidence).join("\n"), task.repo)) {
+    const commit = await standingPullRequestCommit(repoRoot, main, pr);
+    const changed = commit?.files.filter((file) => sources.has(file)) ?? [];
+    if (changed.length > 0) return `The worker refused every criterion as premise-rotted and cites #${pr}, which is on origin/main ` +
+      `(${commit!.sha.slice(0, 12)}) and changed ${changed.join(", ")}.`;
+  }
+  return undefined;
+}
+
+async function retirementConfirmation(
+  task: Task, shard: string, shardText: string, sources: RedesignSources, repoRoot: string,
+): Promise<string | undefined> {
   const satisfied = satisfiedByMainFromRows(sources.ledger([PR_OPEN_SATISFIED_BY_MAIN_STEP], fixedClock(0).iso())).get(task.id);
   if (satisfied) return `Build ${satisfied.branch} (${satisfied.headSha.slice(0, 12)}) was recorded satisfied by main.`;
   const main = readOriginMainSha(repoRoot);
   const acceptance = task.acceptance;
-  if (main === undefined || acceptance === undefined || !ownProofsHoldOnMain(repoRoot, task, shard) ||
-      !acceptance.every(({ proof }) => grepProofHeldAt(repoRoot, main, proof) === true)) return undefined;
+  if (main === undefined || acceptance === undefined) return undefined;
+  if (!ownProofsHoldOnMain(repoRoot, task, shard) || !acceptance.every(({ proof }) => grepProofHeldAt(repoRoot, main, proof) === true)) {
+    return overtakenByCitedPullRequest(task, shardText, repoRoot, main);
+  }
   const history = readMainHistory(repoRoot, fixedClock(sources.clock.now() - EVIDENCE_WINDOW_MS).iso());
   const evidence = backlogEvidence(task, repoRoot, new Map(), [], history, sources.clock.date(), () => false, false, undefined, () => true);
   return evidence.overtaken ? judgeBacklog(evidence).reason : `Every acceptance proof holds on origin/main (${main.slice(0, 12)}).`;
+}
+
+/**
+ * W1-T20150: what shows whether a held scout task's step is a fault at all, or undefined when the step can't end the task
+ * that way: a live pull request, a build that changed more than its own test, or no code on main that names the step.
+ */
+async function expectedSymptomEvidence(
+  candidate: RedesignCandidate, task: Task | undefined, sources: RedesignSources, repoRoot: string,
+): Promise<ExpectedSymptomEvidence | undefined> {
+  const step = task === undefined || candidate.heldHeads !== undefined ? undefined : scoutSymptomStep(task);
+  if (task === undefined || step === undefined) return undefined;
+  const build = buildThatChangedOnlyItsTest(task, await sources.symptomRows({ steps: ["pr.open_refused"], taskIds: [task.id] }));
+  const main = build === undefined ? undefined : readOriginMainSha(repoRoot);
+  if (build === undefined || main === undefined) return undefined;
+  const writers = await symptomWriters(repoRoot, main, step, task.files ?? []);
+  const rows = writers === "" ? [] : await sources.symptomRows({ steps: [step], since: fixedClock(sources.clock.now() - EVIDENCE_WINDOW_MS).iso() });
+  return rows.length === 0 ? undefined : { step, ...build, writers, rows: symptomRowKinds(rows) };
 }
 
 /**
@@ -1003,7 +1101,8 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
   const outcomes: RedesignInventory["outcomes"] = [];
   let repairUsed = false;
   for (const candidate of candidates.slice(0, REDESIGN_MAX_PER_PASS)) {
-    const prompt = redesignPrompt(candidate, awaitsOperatorInput(candidate.text) ? await ledgerStepMenu(sources) : undefined);
+    const symptom = await expectedSymptomEvidence(candidate, plan.open.find((t) => t.id === candidate.id), sources, deps.repoRoot);
+    const prompt = redesignPrompt(candidate, awaitsOperatorInput(candidate.text) ? await ledgerStepMenu(sources) : undefined, symptom);
     const answer = await sources.judgeText(prompt);
     const parsed = parseRedesignAnswer(answer);
     const action = { target: candidate.id, shard: candidate.shard, signature: candidate.signature, keys: candidate.keys,
@@ -1099,9 +1198,18 @@ export async function redesignInventory(sources: RedesignSources, deps: Gardener
         : { task_id: candidate.id, outcome: "refused", reason: refused };
     } else if (parsed.verdict === "retire") {
       const draft = applyRedesignRetirement(candidate.text, candidate.shard, parsed.edit, candidate.signature, "0000-00-00");
-      const confirmation = "refused" in draft ? undefined : retirementConfirmation(draft.task, candidate.shard, sources, deps.repoRoot);
+      let confirmation = "refused" in draft ? undefined : await retirementConfirmation(draft.task, candidate.shard, candidate.text, sources, deps.repoRoot);
+      let unconfirmed = "origin/main does not confirm the task is done or overtaken";
+      // W1-T20150: a scout task about a step that is no fault. A separate model, told nothing of this answer, must agree.
+      if (!("refused" in draft) && confirmation === undefined && symptom !== undefined && parsed.edit.retirement === "withdrawn") {
+        const second = parseExpectedSymptom(await sources.judgeText(expectedSymptomPrompt(symptom)), symptom);
+        if ("agreed" in second) {
+          confirmation = `Build ${symptom.branch} (${symptom.headSha.slice(0, 12)}) changed only its own test, and a second check agrees: ${second.agreed}`;
+          parsed.edit.reason += ` A second check agrees: ${second.agreed}`;
+        } else unconfirmed = `${unconfirmed}, and ${second.refused}`;
+      }
       const refused = "refused" in draft ? draft.refused : confirmation === undefined
-        ? "origin/main does not confirm the task is done or overtaken" : sources.landingRefusal(candidate.shard, draft.text, pinnedBase);
+        ? unconfirmed : sources.landingRefusal(candidate.shard, draft.text, pinnedBase);
       if (refused === undefined && confirmation !== undefined) {
         actions.push({ ...action, class: "retire", reason: parsed.edit.reason, edit: parsed.edit, confirmation, original: candidate.text });
       }
@@ -1215,6 +1323,7 @@ export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<Rede
         throw error;
       }
     },
+    symptomRows: (query) => readSymptomRows(deps.stateDir, query),
     proofResolvesAt: (proof, head) => proofResolvesAt(deps.repoRoot, proof, head),
     ledgerSteps: () => recordedSteps ??= recordedLedgerSteps(deps.stateDir),
     operatorReleasedAt: (task) => {
@@ -1222,6 +1331,11 @@ export function buildRedesignSources(deps: GardenerDeps, overrides: Partial<Rede
       const { at, pin } = (releases.get(task.id) ?? {}) as { at?: unknown; pin?: unknown };
       const ms = Date.parse(String(at));
       return Number.isFinite(ms) && releasePinMatches(task, pin) ? ms : undefined;
+    },
+    refusalHoldStands: (task) => {
+      const held = readPriorRefusal(deps.stateDir, task.id);
+      if (held?.escalated !== true || held.preDispatchContractRevision === undefined) return undefined;
+      return held.preDispatchContractRevision === preDispatchContractRevision(task);
     },
     judgeText: () => Promise.reject(new Error("the redesign Architect's spawn is not wired")),
     // backlogLandingGuard's two arms over the drafted text: a machine record is linted whole with admission, any
@@ -1391,6 +1505,7 @@ export function redesignGardenSpec(
     apply: (ws, plan) => {
       const date = sources.clock.date().toISOString().slice(0, 10);
       const landed: RedesignAction[] = [];
+      const raised = new Map<string, string>();
       const opsInputs: Array<{ input: TaskFileInput; action: RedesignAction }> = [];
       for (const action of plan.actions) {
         const opsPath = readOps?.shards.get(action.target);
@@ -1416,6 +1531,7 @@ export function redesignGardenSpec(
         if (opsPath === undefined) {
           writeAtomic(abs, edited.text);
           landed.push(action);
+          if ("raisedFor" in edited && edited.raisedFor !== undefined) raised.set(action.signature, edited.raisedFor);
         } else {
           const proof = opsRedesignLandingProof(action, original, edited.text);
           if (proof === undefined) {
@@ -1466,6 +1582,7 @@ export function redesignGardenSpec(
             `- **${a.target}** (\`${a.shard}\`): ${a.reason}`,
             ...(a.class === "retire" ? [`  - ${a.edit.retirement}: ${a.confirmation}`] : a.class === "split" ? [] : [
               ...(a.edit.filesAdd.length ? [`  - files added: ${a.edit.filesAdd.map((p) => `\`${p}\``).join(", ")}`] : []),
+              ...(raised.has(a.signature) ? [`  - risk raised to high: the files now span ${raised.get(a.signature)} (Rule 19 sizing)`] : []),
               ...a.edit.proofs.map((p) => `  - criterion ${p.criterion}'s proof is now \`${p.proof}\``),
             ]),
           ].join("\n")),

@@ -48,15 +48,15 @@ test("the convergence shed no longer evicts a correction.provenance row, even wh
   try {
     const ledgerPath = join(dir, "ledger.ndjson");
     const base = Date.now() - 3_600_000;
-    // The 2026-09-26T23:34 shape: an old correction, then a core of newer retained rows past the ceiling.
+    // The 2026-09-26T23:34 shape: an old correction, then newer rows a rotation may drop by age, past the ceiling.
     const lines = [correctionLine("W1-CORRECTED", base - 1_000)];
-    for (let i = 0; i < 400; i++) lines.push(rawLine("run.start", `W1-BLOAT-${i}`, base + i));
+    for (let i = 0; i < 400; i++) lines.push(rawLine("inbox.draft_account", `W1-BLOAT-${i}`, base + i));
     writeFileSync(ledgerPath, lines.join("\n") + "\n");
 
     const result = rotateLedger(ledgerPath, { ceilingBytes: 6000, smoothingWindowMs: 0 });
 
     const live = readFileSync(ledgerPath, "utf8");
-    // POSITIVE CONTROL: the shed really fired, and took the oldest run.start — the path under test ran.
+    // POSITIVE CONTROL: the shed really fired, and took the oldest filler row — the path under test ran.
     assert.equal(result.rotated, true);
     assert.match(live, /"step":"ledger\.rotation_shed"/);
     assert.doesNotMatch(live, /"task_id":"W1-BLOAT-0"/);

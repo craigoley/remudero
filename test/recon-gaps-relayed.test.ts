@@ -12,6 +12,13 @@ import type { GitHub } from "../src/lib/status.js";
 import type { SpawnWorkerArgs, WorkerResult, spawnWorker } from "../src/lib/worker.js";
 import type { ProbeExecResult } from "../src/lib/containment.js";
 import type { ProbeExecResult as IsolationProbeExecResult } from "../src/lib/isolation.js";
+import { loadPlan } from "#src/lib/plan.js";
+import { drawTrialArm, RECON_BRIEF_TRIAL } from "#src/lib/orientation-cost.js";
+import { renderPrerequisiteOutcomeBlock, withPrerequisiteOutcomes } from "#src/lib/prompt-render.js";
+import { renderTaskRecordContext } from "#src/lib/task-record-context.js";
+import { resolveOwnerRepo } from "#src/lib/repo-location.js";
+import { dispatchTaskRecord } from "#src/cli/commands/run-task-verb.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 /**
  * THE RECON'S OWN WARNING NEVER REACHED THE WORKER WHO COULD ACT ON IT.
@@ -41,7 +48,7 @@ import type { ProbeExecResult as IsolationProbeExecResult } from "../src/lib/iso
 const SRC = readFileSync(fileURLToPath(new URL("../src/cli/commands/run-task-verb.ts", import.meta.url)), "utf8");
 const ENTRYPOINT_SRC = readFileSync(fileURLToPath(new URL("../src/run-task.ts", import.meta.url)), "utf8");
 
-function result(over: Partial<WorkerResult>): WorkerResult {
+export function result(over: Partial<WorkerResult>): WorkerResult {
   return {
     sessionId: "s",
     costUsd: 0,
@@ -103,9 +110,9 @@ const cleanIsolationExec = (): Promise<IsolationProbeExecResult> =>
 
 /** A real bare origin plus a real clone, so `worktreeAdd` and the run's own git work offline. */
 function gitFixture(root: string): void {
-  const originGit = mkdtempSync(join(tmpdir(), "gaps-origin-"));
+  const originGit = mkdtempSync(join(root, "gaps-origin-"));
   execFileSync("git", ["init", "-q", "--bare", "--initial-branch=main", originGit]);
-  const seed = mkdtempSync(join(tmpdir(), "gaps-seed-"));
+  const seed = mkdtempSync(join(root, "gaps-seed-"));
   execFileSync("git", ["clone", "-q", originGit, seed]);
   execFileSync("git", ["-C", seed, "config", "user.email", "gaps-test@example.invalid"]);
   execFileSync("git", ["-C", seed, "config", "user.name", "gaps-test"]);
@@ -153,7 +160,7 @@ function fakeGh(branch: string): string {
   return dir;
 }
 
-async function runFixture(
+export async function runFixture(
   t: import("node:test").TestContext,
   spawn: typeof spawnWorker,
   fixture: { plan?: string; github?: GitHub } = {},
@@ -161,7 +168,7 @@ async function runFixture(
   const root = mkdtempSync(join(tmpdir(), "gaps-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, fixture.plan ?? FIXTURE_PLAN);
-  const config: Config = { claudeBin: "/bin/true", root, installRoot: process.cwd() };
+  const config: Config = { claudeBin: "/bin/true", root, installRoot: REPO_ROOT };
   gitFixture(root);
   const FIXED_TS = 1785100000000;
   const fakeBinDir = fakeGh(`run-T-GAPS-${FIXED_TS}`);
@@ -181,16 +188,24 @@ async function runFixture(
         isolationExec: cleanIsolationExec,
       }),
     );
-    return { res };
+    const task = loadPlan(planPath).byId.get("T-GAPS")!;
+    const brief = drawTrialArm(join(root, "state"), RECON_BRIEF_TRIAL, task.id);
+    const { recordPath, workerContract } = dispatchTaskRecord(task, planPath, join(root, "repos", "remudero"), undefined, () => false);
+    const expectedReconPrompt = withPrerequisiteOutcomes(
+      renderReconPrompt("", "", task, recordPath, workerContract, brief.withheld ? undefined : { codeMap: false }),
+      workerContract?.pointerUnopenable ? renderTaskRecordContext({ taskId: task.id, recordPath, contract: workerContract }) : "");
+    const childBaseSha = execFileSync("git", ["-C", join(root, "repos", "remudero"), "rev-parse", "HEAD"], { encoding: "utf8" }).trim();
+    return { res, expectedReconPrompt, childBaseSha };
   } finally {
     dateNowSpy.mock.restore();
     process.env.PATH = savedPath;
+    rmSync(fakeBinDir, { recursive: true, force: true });
     rmSync(root, { recursive: true, force: true });
   }
 }
 
 /** Recon output with a COULDN'T-VERIFY section carrying `gap`, or none when `gap` is undefined. */
-function reconText(gap?: string): string {
+export function reconText(gap?: string): string {
   return [
     "RECON REPORT",
     "OBSERVED: the repo has a README.md",
@@ -368,7 +383,7 @@ test("MUTANT: the relay reads couldntVerify, and the label is applied only to th
 
 // ── W1-T11396: the declared prerequisites reach BOTH real prompt producers ───────────────────
 
-test("prerequisite outcome context reaches real recon and implementation prompt preparation", async (t) => {
+test("W1-T14356 criterion 1: prerequisites only append their block to the received recon prompt", async (t) => {
   const plan = [
     "- id: T-DEP",
     "  title: the prerequisite",
@@ -398,8 +413,24 @@ test("prerequisite outcome context reaches real recon and implementation prompt 
     return result({ sessionId: "s-impl", text: "", subtype: "error_during_execution", isError: true });
   };
 
-  await runFixture(t, spawn, { plan, github });
+  const baseline = await runFixture(t, spawn);
+  assert.ok(spawnCalls.length >= 2, "baseline reaches both workers");
+  const baselinePrompt = String(spawnCalls[0].prompt);
+  assert.equal(baselinePrompt, baseline.expectedReconPrompt, "no dependencies preserves every rendered byte");
+  assert.match(String(spawnCalls[1].prompt), /You are an IMPLEMENT worker/);
+  spawnCalls.length = 0;
+  const dependent = await runFixture(t, spawn, { plan, github });
   assert.ok(spawnCalls.length >= 2, "recon then implement (the failed implement may be retried)");
+  assert.match(String(spawnCalls[0].prompt), /You are a RECON worker/);
+  assert.match(String(spawnCalls[1].prompt), /You are an IMPLEMENT worker/);
+  assert.equal(dependent.expectedReconPrompt, baselinePrompt, "depends_on changes no other recon input");
+  const owner = resolveOwnerRepo().owner;
+  const block = renderPrerequisiteOutcomeBlock({
+    taskId: "T-GAPS", repo: `${owner}/remudero`, dependsOn: ["T-DEP"], childBaseSha: dependent.childBaseSha,
+    evidenceFor: () => ({ merged: true, prNumber: depPr.number, prUrl: depPr.url, prState: depPr.state, source: "trailer" }),
+    snapshotFor: () => ({ repo: `${owner}/remudero` }),
+  });
+  assert.equal(String(spawnCalls[0].prompt), withPrerequisiteOutcomes(baselinePrompt, block), "only the appended block differs");
   for (const [lane, call] of [["recon", spawnCalls[0]], ["implement", spawnCalls[1]]] as const) {
     const prompt = String(call.prompt);
     assert.match(prompt, /Declared prerequisites of T-GAPS: 1 total, 1 shown, 0 omitted/, `${lane} carries the header`);

@@ -34,11 +34,14 @@ import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import {
   briefCause, episodesOf, ladderGardenSpec, ladderOf, ladderOpsReader, markEligibility, readLadderPlan, readLadderRecords, readOutcomes, reasonClass,
-  type Charge, type Episode, type FlowAction, type Inventory, type LadderKind, type PrOutcome,
+  type Charge, type Episode, type FlowAction, type Inventory, type LadderKind, type LadderRefusedAt, type PrOutcome, LADDER_RESULTS_REACH_MS,
 } from "./flow-remedy-gardener.js";
+import { countHandRepairs, handChangeOf, handRepairKey, handRepairResults, handRepairRules, judgeHandRepairRemedy, laneBefore,
+  readHandRepairBook, touchedClasses, writeHandRepairBook, type HandChange, type HandFile, type HandRepairBook, type HandRepairRemedy } from "./hand-repairs.js";
 import type { LedgerRecord } from "./retro.js";
 import { loadPlanForLayout } from "./plan.js";
 import { resolveRepoLayout } from "./repo-layout.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { fixPromptCandidateLesson, fixRefusalLesson, fixTranscriptsFromLedger, reflectOnTranscripts, scoreFixRefusalLesson,
   splitHeldOut, type FixTranscript } from "./prompt-evolution.js";
 import {
@@ -89,6 +92,8 @@ export const FIX_LANE_LADDER: LadderKind = {
   rowFields: { "sweep.disposed": ["ts", "run_id", "round_id", "pr_number", "pr_url", "head_sha", "blocker", "blocker_owner", "disposition", "acted",
     "arm_armed", "arm_outcome", "reason", "red_checks", "elapsed_ms", FAILED_RULE_SUITES_FIELD] },
   classKey: fixLaneClassKey,
+  causeRules: handRepairRules,
+  refusalStillApplies: true,
 };
 
 export type InterventionKind = "push" | "close" | "unfiled-pr" | "update-branch" | "merge" | typeof HAND_BUILD_ACTION;
@@ -100,9 +105,13 @@ export type InterventionKind = "push" | "close" | "unfiled-pr" | "update-branch"
 export interface OperatorIntervention {
   pr: number; at: string; kind: InterventionKind; actor: string; detail: string; ref?: string;
   evidence?: InterventionEvidence; cause_class?: string;
+  /** W1-T19795: what a hand push changed, seen from its pull request; unset, the push is charged as before. */
+  change?: HandChange;
 }
 /** An unreadable source is UNKNOWN, never zero. */
-export type InterventionRead = { ok: true; interventions: readonly OperatorIntervention[] } | { ok: false; reason: string };
+export type InterventionRead = { ok: true; interventions: readonly OperatorIntervention[];
+  /** W1-T19795: the fleet's pull requests that merged in the window: what a count of hand repairs is a share of. */
+  mergedFleet?: ReadonlyArray<{ pr: number; at: string }> } | { ok: false; reason: string };
 
 export interface FixLaneEvidence {
   readHeadSource?: (head: string, file: string) => string | undefined;
@@ -120,14 +129,20 @@ export interface FixLaneSources extends FixLaneEvidence {
   /** Pushes to / closes of fleet PRs by a non-fleet actor, and operator run-unfiled PRs touching fix-lane code. */
   interventions?: (prs: readonly number[], sinceMs: number, records: readonly LedgerRecord[]) => InterventionRead | Promise<InterventionRead>;
   /** W1-T12836 seam: one hand commit's changed files. Absent, the commit's REST read through the GitHub transport. */
-  commitFiles?: (oid: string) => Promise<ReadonlyArray<{ path: string; additions?: number; deletions?: number }>>;
+  commitFiles?: (oid: string) => Promise<ReadonlyArray<HandFile & { additions?: number; deletions?: number }>>;
+  /** W1-T19795 seam: the files a pull request's change held at `head`. Absent, GitHub's comparison with main. */
+  changeFiles?: (head: string, pr: number) => Promise<readonly string[]>;
+  repoRoot?: string;
   ownerSearch?: OwnerSearch;
   draftShard?: (action: FlowAction, taskId: string) => string;
   escalate?: (escalation: Escalation) => string | null;
 }
 
-/** How far back a pass looks: a remedy's effect window. */
-export const FIX_LANE_WINDOW_MS = 14 * 24 * 3_600_000;
+/** How far back a pass prices and reports hand actions: a remedy's effect window. */
+const FIX_LANE_PRICED_MS = 14 * 24 * 3_600_000;
+/** How far back a pass reads hand actions from GitHub: every day a merged remedy's result is measured over (W1-T19791).
+ *  With the priced days alone, the first days before a merge had lost theirs by the time the week after it was over. */
+export const FIX_LANE_WINDOW_MS = LADDER_RESULTS_REACH_MS;
 const HOUR = 3_600_000;
 const DAY = 24 * HOUR;
 const FLEET_ACTOR = /remudero-fleet/i;
@@ -164,6 +179,35 @@ const prOfRow = (r: LedgerRecord, byHead: ReadonlyMap<string, number>, byRound: 
     (typeof r.head_sha === "string" ? byHead.get(r.head_sha) : undefined) ?? 0;
 };
 const tsOf = (r: LedgerRecord) => Date.parse(String(r.ts));
+/** The pull request behind a head and behind a round, for the rows that name only one of those. */
+function prIndexOf(rows: readonly LedgerRecord[]): { byHead: Map<string, number>; byRound: Map<string, number> } {
+  const byHead = new Map<string, number>(), byRound = new Map<string, number>();
+  for (const r of rows) {
+    if (r.step === "sweep.disposed" && typeof r.head_sha === "string" && Number(r.pr_number) > 0) byHead.set(r.head_sha, Number(r.pr_number));
+  }
+  for (const r of rows) {
+    if (r.step === "fix.dispatch" && typeof r.round_id === "string") {
+      const pr = prOfRow(r, byHead, byRound);
+      if (pr > 0) byRound.set(r.round_id, pr);
+    }
+  }
+  return { byHead, byRound };
+}
+const LANE_STEPS: ReadonlySet<unknown> = new Set(["fix.dispatch", "fix.done", "fix.commit_refused", "fix.stood_down"]);
+function groupByPr<T>(items: readonly T[], prOf: (item: T) => number): Map<number, T[]> {
+  const byPr = new Map<number, T[]>();
+  for (const item of items) {
+    const own = byPr.get(prOf(item));
+    if (own) own.push(item); else byPr.set(prOf(item), [item]);
+  }
+  return byPr;
+}
+/** What the fix lane did on one pull request. */
+function laneRowsOf(records: readonly LedgerRecord[]): (pr: number) => readonly LedgerRecord[] {
+  const { byHead, byRound } = prIndexOf(records);
+  const rows = groupByPr(records.filter(r => LANE_STEPS.has(r.step)), r => prOfRow(r, byHead, byRound));
+  return pr => rows.get(pr) ?? [];
+}
 const checkSet = (r: LedgerRecord): string => failuresOf(r)
   .map(f => `${String(f.check)}=${String(f.signature ?? "")}`).sort().join("|");
 /** #10362 (2026-10-09T17:28:01Z) made the parser read a glossed FIX_OUTCOME keyword. An "unstated" row stamped
@@ -546,16 +590,7 @@ export const SUPERSEDED_RED_STAND_DOWN = "now show a later attempt already in fl
 /** Clusters the fix lane's ledger rows into defect events, each with a normalised class key. */
 export function defectEventsOf(records: readonly LedgerRecord[], now: number, sources: FixLaneEvidence = {}): DefectEvent[] {
   const rows = records.filter(r => Number.isFinite(tsOf(r)) && tsOf(r) <= now).sort((a, b) => tsOf(a) - tsOf(b));
-  const byHead = new Map<string, number>(), byRound = new Map<string, number>();
-  for (const r of rows) {
-    if (r.step === "sweep.disposed" && typeof r.head_sha === "string" && Number(r.pr_number) > 0) byHead.set(r.head_sha, Number(r.pr_number));
-  }
-  for (const r of rows) {
-    if (r.step === "fix.dispatch" && typeof r.round_id === "string") {
-      const pr = prOfRow(r, byHead, byRound);
-      if (pr > 0) byRound.set(r.round_id, pr);
-    }
-  }
+  const { byHead, byRound } = prIndexOf(rows);
   const doneByRound = new Map<string, LedgerRecord>();
   for (const r of rows) if (r.step === "fix.done" && typeof r.round_id === "string") doneByRound.set(r.round_id, r);
   const sweepsByPr = sweepRowsByPr(rows);
@@ -663,12 +698,16 @@ export function defectEventsOf(records: readonly LedgerRecord[], now: number, so
 }
 
 /** The blocked span of one event: until the PR left the fix lane's hands, ended, or (still open) now. An event recorded
- *  after its PR ended blocked nothing. A reopened PR is open, or the sweep read it again after the event. */
+ *  after its PR ended blocked nothing. GitHub's word that a PR ended is the last one. With only the ledger's, a PR the sweep
+ *  read again after the event was reopened. OBSERVED 2026-12-28: a sweep pass still held a PR six minutes after its close, and
+ *  the row it wrote then charged a stand-down on the closed PR up to the time of reading. */
 function endOfEvent(e: DefectEvent, sweeps: ReadonlyMap<number, readonly LedgerRecord[]>, terminal: ReadonlyMap<number, number>, outcomes: ReadonlyMap<number, PrOutcome>, now: number): number {
   if (e.pr <= 0) return e.at + (e.elapsedMs ?? 0);
   const released = sweeps.get(e.pr)?.find(r => tsOf(r) > e.at && r.blocker_owner !== "fix-lane");
-  const ended = terminal.get(e.pr) ?? (() => { const o = outcomes.get(e.pr); const at = Date.parse(o?.at ?? ""); return o && o.state !== "open" && Number.isFinite(at) ? at : undefined; })();
-  const reopened = outcomes.get(e.pr)?.state === "open" || (sweeps.get(e.pr) ?? []).some(r => tsOf(r) > e.at);
+  const outcome = outcomes.get(e.pr), outcomeAt = Date.parse(outcome?.at ?? "");
+  const endedOnGitHub = outcome !== undefined && outcome.state !== "open" && Number.isFinite(outcomeAt) ? outcomeAt : undefined;
+  const ended = endedOnGitHub ?? terminal.get(e.pr);
+  const reopened = outcome?.state === "open" || (endedOnGitHub === undefined && (sweeps.get(e.pr) ?? []).some(r => tsOf(r) > e.at));
   if (ended !== undefined && ended < e.at && !reopened) return e.at;
   const candidates = [released ? tsOf(released) : undefined, ended].filter((n): n is number => n !== undefined && n >= e.at);
   return candidates.length ? Math.min(...candidates) : now;
@@ -676,10 +715,21 @@ function endOfEvent(e: DefectEvent, sweeps: ReadonlyMap<number, readonly LedgerR
 
 export interface FixLaneInventory extends Inventory {
   interventions: { read: InterventionRead; byClass: Map<string, number>; total: number; fresh: OperatorInterventionRow[] };
+  /** W1-T19795: hand repairs per day, by class. */
+  handRepairs?: HandRepairBook;
 }
 
-function interventionCauseOf(events: readonly DefectEvent[], sweeps: ReadonlyMap<number, readonly LedgerRecord[]>, i: OperatorIntervention): { cause?: DefectEvent; key: string } {
+/** W1-T19795: a hand push whose change is known is a cause of its own. Charged to the last defect before it, as it was until
+ *  then, it raised the price of a class that may have nothing to do with what the hand had to do. */
+function interventionCauseOf(events: readonly DefectEvent[], sweeps: ReadonlyMap<number, readonly LedgerRecord[]>, i: OperatorIntervention,
+  laneOf: (pr: number) => readonly LedgerRecord[]): { cause?: DefectEvent; key: string; repair?: string } {
   const at = Date.parse(i.at);
+  if (i.kind === "push" && i.change !== undefined) {
+    const lane = laneBefore(laneOf(i.pr), at), files = i.evidence?.files ?? [];
+    const red = (sweeps.get(i.pr) ?? []).findLast(r => tsOf(r) <= at);
+    return { key: handRepairKey(i.change, lane), repair: `${i.detail} by hand, changing ${i.change} (${files.slice(0, 5).join(", ")}${files.length > 5 ? ", …" : ""}); ` +
+      `before it, ${lane}; the pull request was held by ${String(red?.blocker ?? "nothing on record")}${red?.reason ? `: ${String(red.reason).split("\n", 1)[0]!.slice(0, 200)}` : ""}` };
+  }
   const handBuild = i.kind === HAND_BUILD_ACTION;
   const cause = handBuild ? undefined : events.findLast(e => e.pr === i.pr && i.pr > 0 && e.at <= at);
   const key = cause?.key ?? (handBuild ? i.cause_class : undefined) ?? prCauseClass(sweeps.get(i.pr) ?? [], i.pr, at);
@@ -688,7 +738,7 @@ function interventionCauseOf(events: readonly DefectEvent[], sweeps: ReadonlyMap
 
 /** Builds the fix-lane episodes (one per defect event, plus the fix-lane-owned sweep blockers) and runs the shared ladder. */
 export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Parameters<typeof ladderOf>[3], outcomes: ReadonlyMap<number, PrOutcome>,
-  interventions: InterventionRead, now: number, sources: FixLaneEvidence = {}): FixLaneInventory {
+  interventions: InterventionRead, now: number, sources: FixLaneEvidence = {}, book?: HandRepairBook, refusedAt?: LadderRefusedAt): FixLaneInventory {
   const events = defectEventsOf(records, now, sources);
   const terminal = new Map<number, number>();
   for (const r of records) {
@@ -698,34 +748,49 @@ export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Para
   const sweeps = sweepRowsByPr(records.filter(r => r.step === "sweep.disposed" && Number(r.pr_number) > 0 && Number.isFinite(tsOf(r))).sort((a, b) => tsOf(a) - tsOf(b)));
   const byClass = new Map<string, number>();
   const read = interventions.ok ? [...interventions.interventions].filter(i => Number.isFinite(Date.parse(i.at))).sort((a, b) => Date.parse(a.at) - Date.parse(b.at)) : [];
-  const classified = read.map(i => ({ i, ...interventionCauseOf(events, sweeps, i) }));
+  const laneOf = laneRowsOf(records);
+  const everyAction = read.filter(i => !mergeScannedForRepairs.has(i)).map(i => ({ i, at: Date.parse(i.at), ...interventionCauseOf(events, sweeps, i, laneOf) }));
+  const pricedFrom = now - FIX_LANE_PRICED_MS;
+  const classified = everyAction.filter(({ at }) => at >= pricedFrom);
+  // The older ones count where a recent one would, at their charge's start, but only in the results of merged remedies.
+  const earlierCharges = everyAction.filter(({ i, at }) => at < pricedFrom && i.kind !== HAND_BUILD_ACTION).map(({ i, at, cause, key }) => {
+    const start = cause?.at ?? at, end = cause ? start : Math.min(Math.max(start, terminal.get(i.pr) ?? start), now);
+    return { key, start, end, hours: (end - start) / HOUR + OPERATOR_INTERVENTION_HOURS };
+  });
   // W1-T12836: a hand build answers a BUILD run the fleet ended, not a fix-lane defect, so it is recorded and never priced here.
   const list = classified.filter(({ i }) => i.kind !== HAND_BUILD_ACTION);
   const episodes: Episode[] = [];
   const weight = new Map<DefectEvent, number>();
-  const standalone: Array<{ i: OperatorIntervention; key: string }> = [];
-  for (const { i, cause, key } of list) {
+  const standalone: Array<{ i: OperatorIntervention; key: string; repair?: string }> = [];
+  for (const { i, cause, key, repair } of list) {
     if (cause) weight.set(cause, (weight.get(cause) ?? 0) + 1);
-    else standalone.push({ i, key });
+    else standalone.push({ i, key, repair });
     byClass.set(key, (byClass.get(key) ?? 0) + 1);
   }
-  const recorded = new Set(records.flatMap(r => { const row = interventionFromLedgerRow(r); return row ? [interventionKey(row)] : []; }));
-  const fresh = classified.map<OperatorInterventionRow>(({ i, key }) => ({
+  const recorded = new Map(records.flatMap(r => { const row = interventionFromLedgerRow(r); return row ? [[interventionKey(row), row] as const] : []; }));
+  const resolutionRows = read.filter(i => mergeScannedForRepairs.has(i) && i.change !== undefined && Date.parse(i.at) >= pricedFrom)
+    .map(i => ({ i, key: interventionCauseOf(events, sweeps, i, laneOf).key }));
+  const fresh = [...classified, ...resolutionRows].map<OperatorInterventionRow>(({ i, key }) => ({
     at: i.at, surface: "pr", action: i.kind, target: prInterventionTarget(i), actor: i.actor,
     cause_class: key, source: "github",
     ...(i.evidence !== undefined ? { evidence: i.evidence } : {}),
-  })).filter(row => !recorded.has(interventionKey(row)));
+  })).filter(row => {
+    const previous = recorded.get(interventionKey(row));
+    return previous === undefined || (row.action === "update-branch" && row.evidence?.files !== undefined && previous.evidence?.files === undefined);
+  });
   for (const e of events) {
     const end = Math.min(Math.max(e.at, endOfEvent(e, sweeps, terminal, outcomes, now)), now);
     const hours = (end - e.at) / HOUR + (weight.get(e) ?? 0) * OPERATOR_INTERVENTION_HOURS;
     const charge: Charge = { pr: e.pr, key: e.key, start: e.at, end, hours, reason: e.evidence, owner: "fix-lane" };
     episodes.push({ pr: e.pr, key: e.key, owner: "fix-lane", start: e.at, end, outcome: "cleared", eligible: true, charges: [charge] });
   }
-  for (const { i, key } of standalone) {
+  for (const { i, key, repair } of standalone) {
     // expiring-fixture: exempt -- `now` only caps the span; intervention fixtures pass a fixed now, so no outcome ages with the calendar.
     const at = Date.parse(i.at);
-    const end = Math.min(Math.max(at, terminal.get(i.pr) ?? at), now);
-    const charge: Charge = { pr: i.pr, key, start: at, end, hours: (end - at) / HOUR + OPERATOR_INTERVENTION_HOURS, reason: `${i.actor}: ${i.detail}`, owner: "fix-lane" };
+    // The wait after a hand repair is not its cost: the repair ended it.
+    const end = repair !== undefined ? at : Math.min(Math.max(at, terminal.get(i.pr) ?? at), now);
+    const charge: Charge = { pr: i.pr, key, start: at, end, hours: (end - at) / HOUR + OPERATOR_INTERVENTION_HOURS, reason: repair ?? `${i.actor}: ${i.detail}`, owner: "fix-lane",
+      ...(repair !== undefined ? { files: i.evidence?.files ?? [] } : {}) };
     episodes.push({ pr: i.pr, key, owner: "fix-lane", start: at, end, outcome: "cleared", eligible: true, charges: [charge] });
   }
   // PRs the fix lane held past the fleet's own p90 for the same blocker: priced by the flow gardener's episodes, owned here.
@@ -735,19 +800,38 @@ export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Para
   });
   const thresholds = markEligibility(blocked, now);
   episodes.push(...blocked.filter(e => e.eligible));
-  const inventory = ladderOf(FIX_LANE_LADDER, episodes, records, tasks, now, thresholds);
-  return { ...inventory, interventions: { read: interventions, byClass, total: list.length, fresh } };
+  // Hand actions that could not be read are unknown, not zero, so no remedy is judged on this pass.
+  const seen = { earlierCharges, ...(interventions.ok ? {} : { remedies: [] }), interventions: { read: interventions, byClass, total: list.length, fresh } };
+  if (book === undefined) return { ...ladderOf(FIX_LANE_LADDER, episodes, records, tasks, now, thresholds, undefined, refusedAt), ...seen };
+  const repairRemedies = tasks.flatMap<HandRepairRemedy>(t => {
+    const key = /^fix-lane:(hand-repair:.+?)(?:#r\d+)?$/.exec(t.origin)?.[1], mergedMs = Date.parse(t.mergedAt ?? "");
+    return key !== undefined && Number.isFinite(mergedMs) ? [{ taskId: t.id, key, mergedMs }] : [];
+  });
+  // A person's task can name a class in its origin and is measured like any other, but its verdict is not this gardener's.
+  const filed = new Set(records.filter(r => r.step === FIX_LANE_LADDER.receiptStep && typeof r.pr_url === "string").map(r => (r.next as { origin?: string } | null | undefined)?.origin));
+  const own = new Set(tasks.filter(t => filed.has(t.origin)).map(t => t.id));
+  const inventory = ladderOf({ ...FIX_LANE_LADDER, effectOf: (key, mergedMs, nowMs) =>
+    judgeHandRepairRemedy(book, key, touchedClasses(repairRemedies, mergedMs, nowMs), mergedMs, nowMs) }, episodes, records, tasks, now, thresholds, undefined, refusedAt);
+  return { ...inventory, ...seen, ruledResults: handRepairResults(book, repairRemedies, now).filter(result => own.has(result.task_id)), handRepairs: book };
 }
 
 /** The `target` a PR-surface intervention row carries: the PR, and the commit or event it was read from. */
 const prInterventionTarget = (i: Pick<OperatorIntervention, "pr" | "ref">) => (i.ref ? `pr#${i.pr}@${i.ref}` : `pr#${i.pr}`);
+
+interface CommitAuthor { name?: string; user?: { login?: string } | null }
+const isFleetCommit = (author: CommitAuthor | null | undefined) => isFleetActor(author?.user?.login) || isFleetActor(author?.name);
+
+// Keep the raw intervention shape while retaining the full commit identity for the collector.
+const mergeCommits = new WeakMap<OperatorIntervention, { oid: string; parents: number; prior?: string }>();
+// The wider scan contributes verified evidence and daily counts outside the pricing population.
+const mergeScannedForRepairs = new WeakSet<OperatorIntervention>();
 
 /** One PR's operator interventions from a GraphQL node: a non-fleet push to, or close of, a fleet-authored PR. */
 export function interventionsFromPullRequest(pr: number, node: unknown, sinceMs: number): OperatorIntervention[] {
   const n = node as {
     author?: { login?: string } | null; state?: string; mergedAt?: string | null; mergedBy?: { login?: string } | null;
     commits?: { nodes?: Array<{ commit?: {
-      oid?: string; committedDate?: string; message?: string; additions?: number; deletions?: number;
+      oid?: string; committedDate?: string; additions?: number; deletions?: number;
       parents?: { totalCount?: number; nodes?: Array<{ oid?: string } | null> }; author?: { name?: string; user?: { login?: string } | null } | null;
     } }> };
     timelineItems?: { nodes?: Array<{ createdAt?: string; actor?: { login?: string } | null }> };
@@ -765,10 +849,11 @@ export function interventionsFromPullRequest(pr: number, node: unknown, sinceMs:
     const name = commit.author?.name;
     const who = login ?? name;
     if (who === undefined) throw new Error(`fix-lane PR #${pr} commit ${String(commit.oid)} author unreadable`);
-    if (isFleetActor(login) || isFleetActor(name)) continue;
+    if (isFleetCommit(commit.author)) continue;
     const ref = String(commit.oid).slice(0, 9);
-    // A hand update-branch (or conflict merge) is a non-fleet merge commit of main into the head.
-    const merge = (commit.parents?.totalCount ?? 0) >= 2 && HAND_MAIN_MERGE.test(commit.message ?? "");
+    // A merge commit takes in a branch, and its own diff is that branch's. Its message can't tell: MEASURED 2026-12-30, "chore:
+    // merge main into …" passed for a repair in 7 of the 10 commits that two filed remedies cited.
+    const merge = (commit.parents?.totalCount ?? 0) >= 2;
     // W1-T12836: a hand push carries what it changed; its file list is read once, off the loop (withHandCommitFiles).
     const prior = commit.parents?.nodes?.[0]?.oid;
     const evidence: InterventionEvidence = {
@@ -777,8 +862,10 @@ export function interventionsFromPullRequest(pr: number, node: unknown, sinceMs:
       ...(typeof commit.additions === "number" ? { insertions: commit.additions } : {}),
       ...(typeof commit.deletions === "number" ? { deletions: commit.deletions } : {}),
     };
-    out.push({ pr, at: commit.committedDate!, kind: merge ? "update-branch" : "push", actor: who, ref,
-      detail: merge ? `commit ${ref} merged main into a fleet PR head` : `commit ${ref} pushed to a fleet PR`, ...(merge ? {} : { evidence }) });
+    const intervention: OperatorIntervention = { pr, at: commit.committedDate!, kind: merge ? "update-branch" : "push", actor: who, ref,
+      detail: merge ? `commit ${ref} merged a branch into a fleet PR head` : `commit ${ref} pushed to a fleet PR`, ...(merge ? {} : { evidence }) };
+    if (merge) mergeCommits.set(intervention, { oid: evidence.commit!, parents: commit.parents!.totalCount!, prior });
+    out.push(intervention);
   }
   const mergedAt = Date.parse(n.mergedAt ?? "");
   if (n.state === "MERGED" && n.mergedBy?.login && !isFleetActor(n.mergedBy.login) && Number.isFinite(mergedAt) && mergedAt >= sinceMs) {
@@ -790,8 +877,6 @@ export function interventionsFromPullRequest(pr: number, node: unknown, sinceMs:
   }
   return out;
 }
-
-const HAND_MAIN_MERGE = /^Merge (?:remote-tracking )?branch '(?:origin\/)?main'/;
 
 const FIX_LANE_PATHS = /^src\/(lib\/(sweep|fix-outcome|fix-progress-judge)\.ts|run-task\.ts)$|^src\/lib\/review.*accept/;
 
@@ -805,6 +890,7 @@ const FLEET_RUN_COMPLETED: ReadonlySet<string> = new Set(["merged", "already_sat
 /** One PR-list row as the intervention reader asks for it. */
 export interface ListedPullRequest {
   number: number; headRefName: string; author?: { login?: string }; createdAt: string; state?: string; mergedAt?: string | null;
+  commits?: { totalCount?: number; nodes?: Array<{ commit: { committedDate: string; author?: CommitAuthor | null } }> };
   mergeCommit?: { oid?: string } | null; files?: Array<{ path: string; additions?: number; deletions?: number }>;
 }
 
@@ -836,10 +922,11 @@ export function handBuildsFromPullRequests(listed: readonly ListedPullRequest[],
 
 /**
  * W1-T12836: fills each NEW hand push's changed files from its own commit, awaited off the daemon loop. A push the
- * ledger already holds is never re-read. An unreadable commit keeps its row and says why in `files_unread`.
+ * ledger already holds is never re-read. An unreadable commit keeps its row and says why in `files_unread`; so does each
+ * new one, without a request, when GitHub already stopped answering this pass (`unanswered`).
  */
 export async function withHandCommitFiles(sources: Pick<FixLaneSources, "owner" | "repo" | "commitFiles">, read: InterventionRead,
-  records: readonly LedgerRecord[]): Promise<InterventionRead> {
+  records: readonly LedgerRecord[], unanswered?: string): Promise<InterventionRead> {
   if (!read.ok) return read;
   const recorded = new Set(records.flatMap(r => { const row = interventionFromLedgerRow(r); return row ? [interventionKey(row)] : []; }));
   const filesOf = sources.commitFiles ?? (async (oid: string) => {
@@ -853,14 +940,182 @@ export async function withHandCommitFiles(sources: Pick<FixLaneSources, "owner" 
     const known = recorded.has(interventionKey({ surface: "pr", action: i.kind, target: prInterventionTarget(i), at: i.at }));
     if (i.kind !== "push" || commit === undefined || i.evidence?.files !== undefined || known) { out.push(i); continue; }
     try {
-      const { files, files_total } = fileEvidence(await filesOf(commit));
-      out.push({ ...i, evidence: { ...i.evidence, files, files_total } });
+      if (unanswered !== undefined) throw new Error(unanswered);
+      out.push({ ...i, evidence: { ...fileEvidence(await filesOf(commit)), ...i.evidence } });
     } catch (error) {
       // The push is still an intervention: its row is kept, and `files_unread` says why it names no files.
       out.push({ ...i, evidence: { ...i.evidence, files_unread: String((error as Error)?.message ?? error).slice(0, 200) } });
     }
   }
-  return { ok: true, interventions: out };
+  return { ...read, interventions: out };
+}
+
+/** Compare the recorded merge with Git's replay of its two parents. */
+async function mergeResolutionFiles(root: string, oid: string, prior: string | undefined, parents: number) {
+  const fullOid = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
+  if (parents !== 2 || !fullOid.test(oid) || prior === undefined || !fullOid.test(prior)) {
+    throw new Error(`unsupported parent information for merge ${oid}`);
+  }
+  const git = (args: string[]) => hostWorktreeGitAsync(root, args, { timeout: 15_000, processGroup: true, maxBuffer: 4 * 1024 * 1024 });
+  try {
+    await git(["cat-file", "-e", `${oid}^{commit}`]);
+  } catch (error) {
+    // Squash merges can leave the original PR commit outside the local main history.
+    if ((error as { code?: unknown }).code !== 128) throw error;
+    await git(["fetch", "--no-tags", "--no-write-fetch-head", "origin", oid]);
+  }
+  const [header, ...fields] = (await git(["--no-replace-objects", "show", "--remerge-diff", "--format=%P", "--raw", "--numstat",
+    "--no-renames", "--no-ext-diff", "--no-textconv", "-z", oid, "--"])).split("\0");
+  const actualParents = header?.split(" ") ?? [];
+  if (actualParents.length !== 2 || actualParents[0] !== prior || !fullOid.test(actualParents[1]!)) {
+    throw new Error(`unexpected parents for merge ${oid}`);
+  }
+  const statuses = new Map<string, string>();
+  const files: Array<HandFile & { additions: number; deletions: number }> = [];
+  for (let index = 0; index < fields.length - 1; index += 1) {
+    const field = fields[index]!.replace(/^\n+/, "");
+    const status = /^:[^\n]+ ([AMDT])$/.exec(field)?.[1];
+    if (status !== undefined && fields[index + 1]) {
+      statuses.set(fields[++index]!, status === "A" ? "added" : "modified");
+      continue;
+    }
+    const stat = /^(\d+|-)\t(\d+|-)\t([\s\S]+)$/.exec(field);
+    if (!stat || !statuses.has(stat[3]!)) throw new Error(`unreadable resolution stats for merge ${oid}`);
+    files.push({ path: stat[3]!, status: statuses.get(stat[3]!), additions: Number(stat[1]) || 0, deletions: Number(stat[2]) || 0 });
+  }
+  if (statuses.size !== files.length) throw new Error(`incomplete resolution stats for merge ${oid}`);
+  return files;
+}
+
+/**
+ * W1-T19795: names what each hand push changed, against the files the pull request's change held before its first one, and
+ * counts the merged pull requests of each day that needed one. A commit is asked for once: the book keeps the answer. A
+ * push GitHub did not answer for stays unnamed, is asked again by the next pass, and until then the day counts stand.
+ * `unanswered` says why this pass stopped asking.
+ */
+export async function withHandChanges(sources: Pick<FixLaneSources, "owner" | "repo" | "commitFiles" | "changeFiles" | "repoRoot">, read: InterventionRead,
+  book: HandRepairBook, records: readonly LedgerRecord[], sinceMs: number, now: number,
+  log?: (step: string, extra?: Record<string, unknown>) => void, save: (book: HandRepairBook) => void = () => {}): Promise<{ read: InterventionRead; book: HandRepairBook; unanswered?: string }> {
+  if (!read.ok) return { read, book };
+  const repo = `repos/${sources.owner}/${sources.repo}`;
+  const filesOf = sources.commitFiles ?? (async (oid: string) => {
+    const body = await ghJsonAsync(["api", `${repo}/commits/${oid}`]) as { files?: Array<{ filename: string; status?: string; additions?: number; deletions?: number }> };
+    if (!Array.isArray(body.files)) throw new Error(`commit ${oid} answered no file list`);
+    return body.files.map(({ filename, ...rest }) => ({ path: filename, ...rest }));
+  });
+  const comparedWith = async (base: string, head: string) => {
+    const body = await ghJsonAsync(["api", `${repo}/compare/${base}...${head}`]) as { files?: Array<{ filename: string }> };
+    if (!Array.isArray(body.files)) throw new Error(`the comparison of ${head} with ${base} answered no file list`);
+    return body.files.map(f => f.filename);
+  };
+  // After a merge commit main holds the head, and the comparison is empty. The base the pull request kept does not hold it.
+  const ownOf = sources.changeFiles ?? (async (head: string, pr: number) => {
+    const files = await comparedWith("main", head);
+    if (files.length > 0) return files;
+    const base = (await ghJsonAsync(["api", `${repo}/pulls/${pr}`]) as { base?: { sha?: string } }).base?.sha;
+    if (!base) throw new Error(`pull request ${pr} answered no base commit`);
+    return comparedWith(base, head);
+  });
+  const commits = { ...book.commits }, named = new Map<OperatorIntervention, OperatorIntervention>();
+  const pushes = groupByPr(read.interventions.filter(i => mergeCommits.has(i) ||
+    (i.kind === "push" && i.evidence?.commit !== undefined && i.evidence.prior_head !== undefined)), i => i.pr);
+  const unread: Array<{ pr: number; reason: string }> = [];
+  let unansweredInARow = 0;
+  for (const [pr, own] of pushes) {
+    own.sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+    try {
+      let before: ReadonlySet<string> | undefined;
+      const firstPush = own.find(i => i.kind === "push");
+      for (const i of own) {
+        const merge = mergeCommits.get(i);
+        const oid = merge?.oid ?? i.evidence!.commit!;
+        if (commits[oid] === undefined && unansweredInARow >= 2) throw new Error(unread.at(-1)!.reason);
+        if (commits[oid] === undefined) {
+          try {
+            let files, ownFiles;
+            if (merge === undefined) {
+              before ??= new Set(await askTwice(() => ownOf(firstPush!.evidence!.prior_head!, pr)));
+              ownFiles = before;
+              files = await askTwice(() => filesOf(oid));
+            } else {
+              files = await askTwice(() => mergeResolutionFiles(sources.repoRoot ?? process.cwd(), oid, merge.prior, merge.parents));
+              ownFiles = new Set(files.length === 0 ? [] : await askTwice(() => ownOf(merge.prior!, pr)));
+            }
+            const evidence = fileEvidence(files);
+            commits[oid] = { at: i.at, change: handChangeOf(files, ownFiles) ?? null, ...evidence, files: evidence.files! };
+          } catch (error) {
+            if (merge !== undefined || !(error instanceof HeadUnreadError && error.gone)) throw error;
+            commits[oid] = { at: i.at, change: null, files: [] };
+          }
+          unansweredInARow = 0;
+          save({ ...book, commits }); // a pass cut off by a restart asks for the rest alone
+        }
+        const { change, at: _at, ...changed } = commits[oid]!;
+        if (change !== null) {
+          const intervention = { ...i, change, evidence: { files_total: changed.files.length, ...changed, ...i.evidence,
+            ...(merge === undefined ? {} : { commit: oid, prior_head: merge.prior }) } };
+          if (mergeScannedForRepairs.has(i)) mergeScannedForRepairs.add(intervention);
+          named.set(i, intervention);
+        }
+      }
+    } catch (error) {
+      unansweredInARow += 1;
+      unread.push({ pr, reason: String((error as Error)?.message ?? error).slice(0, 200) });
+    }
+  }
+  const out: InterventionRead = { ...read, interventions: read.interventions.map(i => named.get(i) ?? i) };
+  if (unread.length > 0) log?.("fix-lane.hand_repairs_unread", { prs: unread.map(u => u.pr), reason: unread[0]!.reason });
+  const asked = Object.keys(commits).length > Object.keys(book.commits).length;
+  const unanswered = unansweredInARow >= 2 ? { unanswered: unread.at(-1)!.reason } : {};
+  if (unread.length > 0 || read.mergedFleet === undefined) return { read: out, book: asked ? { ...book, commits } : book, ...unanswered };
+  const laneOf = laneRowsOf(records);
+  const keysOf = (pr: number) => (pushes.get(pr) ?? []).flatMap(i => {
+    const change = named.get(i)?.change;
+    return change === undefined ? [] : [handRepairKey(change, laneBefore(laneOf(pr), Date.parse(i.at)))];
+  });
+  const merged = read.mergedFleet.map(({ pr, at }) => ({ pr, mergedMs: Date.parse(at), keys: keysOf(pr) }));
+  return { read: out, book: countHandRepairs({ ...book, commits }, merged, sinceMs, now) };
+}
+
+/** The newest commits of each listed pull request: enough to see whether a person pushed to it. One with more is read whole. */
+const LISTED_COMMITS = 20;
+
+/** W1-T19795: a fleet pull request a person may have pushed to after it opened. Until then hand pushes were looked for only on
+ *  pull requests with a fix-lane defect, and most hand repairs come where the lane had not started. */
+function mayHoldHandPush(p: ListedPullRequest): boolean {
+  const nodes = p.commits?.nodes ?? [];
+  return isFleetActor(p.author?.login) && ((p.commits?.totalCount ?? 0) > nodes.length ||
+    nodes.some(({ commit }) => Date.parse(commit.committedDate) >= Date.parse(p.createdAt) && !isFleetCommit(commit.author)));
+}
+
+/** What GitHub said, without the command that failed: an `execFile` error quotes the whole query first, some 9 KB of it. */
+function saidByGh(error: unknown): string {
+  const message = String((error as Error)?.message ?? error);
+  return message.startsWith("Command failed:") ? message.trim().split("\n").slice(1).join(" ").trim() || message.split(" -f ")[0]! : message;
+}
+
+/**
+ * `read(size)`, and again with half the size while GitHub gives up on the question; the size that worked comes back for the
+ * next one. MEASURED 2026-12-30: the question about 25 pull requests failed on all 29 passes since 2026-12-28 12:00Z, and
+ * hand work was unknown for two days. A refusal that a smaller question can't change (a 4xx, a spent budget) is thrown at once.
+ */
+async function inSmallerParts<T>(size: number, read: (size: number) => Promise<T>): Promise<{ answer: T; size: number }> {
+  for (;;) {
+    try { return { answer: await read(size), size }; } catch (error) {
+      const said = saidByGh(error);
+      if (size <= 1 || /HTTP 4\d\d\b|rate limit/i.test(said)) throw new Error(said, { cause: error });
+      size = Math.floor(size / 2);
+    }
+  }
+}
+
+/** `items` read in batches of 25 at most, each as large as GitHub answers for. */
+async function inBatches<I>(items: readonly I[], read: (batch: readonly I[]) => Promise<void>): Promise<void> {
+  for (let offset = 0, size = 25; offset < items.length;) {
+    const { size: worked } = await inSmallerParts(Math.min(size, items.length - offset), n => read(items.slice(offset, offset + n)));
+    offset += worked;
+    size = Math.min(25, worked * 2); // one heavy pull request must not make every later question small
+  }
 }
 
 /**
@@ -870,14 +1125,20 @@ export async function withHandCommitFiles(sources: Pick<FixLaneSources, "owner" 
  */
 async function pullRequestsSince(sources: Pick<FixLaneSources, "owner" | "repo">, sinceMs: number): Promise<ListedPullRequest[]> {
   const found: ListedPullRequest[] = [];
-  for (let after = "", page = 1; ; page += 1) {
+  const readPage = async (after: string, page: number, size: number) => {
     const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ` +
-      `pullRequests(first:100${after}, orderBy:{field:CREATED_AT,direction:DESC}) { pageInfo { hasNextPage endCursor } ` +
-      "nodes { number headRefName author { login } createdAt state mergedAt mergeCommit { oid } } } } }";
+      `pullRequests(first:${size}${after}, orderBy:{field:CREATED_AT,direction:DESC}) { pageInfo { hasNextPage endCursor } ` +
+      "nodes { number headRefName author { login } createdAt state mergedAt mergeCommit { oid } " +
+      `commits(last:${LISTED_COMMITS}) { totalCount nodes { commit { committedDate author { name user { login } } } } } } } } }`;
     const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as { errors?: unknown; data?: { repository?: { pullRequests?:
       { pageInfo: { hasNextPage: boolean; endCursor: string }; nodes: ListedPullRequest[] } } | null } | null };
     const list = body.data?.repository?.pullRequests;
     if (body.errors || !list || !list.nodes) throw new Error(`fix-lane pull request page ${page} is unreadable`);
+    return { pageInfo: list.pageInfo, nodes: list.nodes };
+  };
+  for (let after = "", page = 1, size = 100; ; page += 1) {
+    const { answer: list, size: worked } = await inSmallerParts(size, n => readPage(after, page, n));
+    size = worked;
     found.push(...list.nodes);
     const oldest = list.nodes.at(-1);
     if (!list.pageInfo.hasNextPage || !oldest || Date.parse(oldest.createdAt) < sinceMs) return found;
@@ -888,8 +1149,7 @@ async function pullRequestsSince(sources: Pick<FixLaneSources, "owner" | "repo">
 /** The first 100 changed files of each of `prs`; one the answer leaves out throws, so a missing list is never an empty one. */
 async function changedFilesOf(sources: Pick<FixLaneSources, "owner" | "repo">, prs: readonly number[]): Promise<Map<number, NonNullable<ListedPullRequest["files"]>>> {
   const files = new Map<number, NonNullable<ListedPullRequest["files"]>>();
-  for (let offset = 0; offset < prs.length; offset += 25) {
-    const batch = prs.slice(offset, offset + 25);
+  await inBatches(prs, async batch => {
     const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ${batch.map(pr =>
       `p${pr}:pullRequest(number:${pr}) { files(first:100) { nodes { path additions deletions } } }`).join(" ")} } }`;
     const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as
@@ -899,7 +1159,7 @@ async function changedFilesOf(sources: Pick<FixLaneSources, "owner" | "repo">, p
       if (body.errors || !nodes) throw new Error(`fix-lane PR #${pr}: its changed files are unreadable`);
       files.set(pr, nodes);
     }
-  }
+  });
   return files;
 }
 
@@ -909,20 +1169,29 @@ export async function readOperatorInterventions(sources: Pick<FixLaneSources, "o
   records: readonly LedgerRecord[] = []): Promise<InterventionRead> {
   try {
     const found: OperatorIntervention[] = [];
-    for (let offset = 0; offset < prs.length; offset += 25) {
-      const batch = prs.slice(offset, offset + 25);
+    const readEach = (asked: readonly number[], wanted: (i: OperatorIntervention) => boolean) => inBatches(asked, async batch => {
       const query = `query { repository(owner:${JSON.stringify(sources.owner)}, name:${JSON.stringify(sources.repo)}) { ${batch.map(pr =>
-        `p${pr}:pullRequest(number:${pr}) { author { login } state mergedAt mergedBy { login } commits(last:100) { nodes { commit { oid committedDate message additions deletions parents(first:1) { totalCount nodes { oid } } author { name user { login } } } } } timelineItems(itemTypes:[CLOSED_EVENT], last:5) { nodes { ... on ClosedEvent { createdAt actor { login } } } } }`).join(" ")} } }`;
+        `p${pr}:pullRequest(number:${pr}) { author { login } state mergedAt mergedBy { login } commits(last:100) { nodes { commit { oid committedDate parents(first:1) { totalCount nodes { oid } } author { name user { login } } } } } timelineItems(itemTypes:[CLOSED_EVENT], last:5) { nodes { ... on ClosedEvent { createdAt actor { login } } } } }`).join(" ")} } }`;
       const body = await ghJsonAsync(["api", "graphql", "-f", `query=${query}`]) as { errors?: unknown; data?: { repository?: Record<string, unknown> | null } | null };
       const repository = body.data === undefined || body.data === null ? undefined : body.data.repository;
       if (body.errors || repository === undefined || repository === null) throw new Error("fix-lane PR interventions unreadable: GraphQL errors or no repository");
+      const read: OperatorIntervention[] = [];
       for (const pr of batch) {
         const node = repository[`p${pr}`];
         if (node === undefined || node === null) throw new Error(`fix-lane PR #${pr} missing from the GraphQL answer`);
-        found.push(...interventionsFromPullRequest(pr, node, sinceMs));
+        read.push(...interventionsFromPullRequest(pr, node, sinceMs).filter(wanted));
       }
-    }
+      found.push(...read);
+    });
+    await readEach(prs, () => true);
     const listed = await pullRequestsSince(sources, sinceMs);
+    const asked = new Set(prs);
+    await readEach(listed.filter(p => !asked.has(p.number) && mayHoldHandPush(p)).map(p => p.number), i => {
+      if (i.kind === "push") return true;
+      if (!mergeCommits.has(i)) return false;
+      mergeScannedForRepairs.add(i);
+      return true;
+    });
     const byHand: ListedPullRequest[] = [];
     for (const p of listed) {
       // An author GitHub no longer knows is not the fleet's bot, so that pull request counts as made by hand.
@@ -936,17 +1205,28 @@ export async function readOperatorInterventions(sources: Pick<FixLaneSources, "o
       if (touched.length) found.push({ pr: p.number, at: p.createdAt, kind: "unfiled-pr", actor: p.author?.login ?? "unknown", detail: `an operator run-unfiled PR touches fix-lane code (${touched.join(", ")})` });
     }
     found.push(...handBuildsFromPullRequests(listed.filter(p => builds.has(p.number)).map(p => ({ ...p, files: files.get(p.number)! })), records, sinceMs));
-    return { ok: true, interventions: found };
+    const mergedFleet = listed.filter(p => isFleetActor(p.author?.login) && Date.parse(p.mergedAt ?? "") >= sinceMs).map(p => ({ pr: p.number, at: p.mergedAt! }));
+    return { ok: true, interventions: found, ...(mergedFleet.length ? { mergedFleet } : {}) };
   } catch (error) {
-    return { ok: false, reason: String((error as Error)?.message ?? error) };
+    return { ok: false, reason: saidByGh(error) };
   }
+}
+
+/** The rate of hand repairs, per day and by class: what every remedy of a hand-repair class is judged by. */
+function handRepairLines(book: HandRepairBook | undefined): string[] {
+  const days = Object.entries(book?.days ?? {}).filter(([, day]) => day.merged > 0).sort(([a], [b]) => (a < b ? 1 : -1));
+  if (days.length === 0) return [];
+  return ["Fleet pull requests that a person repaired by hand before they merged (one can count in two classes):", "",
+    "| day (UTC) | merged | repaired, by class |", "|---|---|---|",
+    ...days.map(([day, { merged, repaired }]) => `| ${day} | ${merged} | ${Object.entries(repaired).sort((a, b) => b[1] - a[1])
+      .map(([key, n]) => `${key.replace("hand-repair:", "")} ${n}`).join("; ") || "none"} |`), ""];
 }
 
 function summaryOf(inv: FixLaneInventory, now: number): string {
   const read = inv.interventions.read;
   const lines = [`# Fix-lane report — ${fixedClock(now).iso()}`, "",
     read.ok ? `Operator interventions in the window: ${inv.interventions.total} (target 0).` : `Operator interventions: UNKNOWN — ${read.reason}`, "",
-    "| class | PR-hours | PRs | interventions | remedy |", "|---|---|---|---|---|"];
+    ...handRepairLines(inv.handRepairs), "| class | PR-hours | PRs | interventions | remedy |", "|---|---|---|---|---|"];
   for (const p of inv.priced) {
     const rung = inv.ladder.find(l => l.cause === p.key);
     lines.push(`| ${p.key} | ${p.hours.toFixed(2)} | ${p.prs} | ${inv.interventions.byClass.get(p.key) ?? 0} | ${rung ? `${rung.state} (rung ${rung.rung})` : "—"} |`);
@@ -960,7 +1240,7 @@ const PROMPT_SCORING_INTERVAL = 7 * DAY;
 function promptLessonTranscripts(deps: GardenerDeps, records: readonly LedgerRecord[], now: number) {
   const window = records.filter(row => {
     const ts = Date.parse(row.ts ?? "");
-    return ts >= now - FIX_LANE_WINDOW_MS && ts <= now;
+    return ts >= now - FIX_LANE_PRICED_MS && ts <= now;
   });
   let taskTypes: Map<string, string> | undefined;
   return fixTranscriptsFromLedger(window, id => {
@@ -992,7 +1272,7 @@ function tendFixPromptLessons(deps: GardenerDeps, repo: string, records: readonl
   let lastScoredAt = state.lastScoredAt;
   const due = lastScoredAt === null || now - Date.parse(lastScoredAt) >= PROMPT_SCORING_INTERVAL;
   const hasReplay = due && records.some(row => row.step === "fix.commit_refused" && typeof row.reason === "string" &&
-    fixRefusalLesson(row.reason) !== undefined && tsOf(row) >= now - FIX_LANE_WINDOW_MS && tsOf(row) <= now);
+    fixRefusalLesson(row.reason) !== undefined && tsOf(row) >= now - FIX_LANE_PRICED_MS && tsOf(row) <= now);
   let replay: FixTranscript[] = [];
   if (hasReplay) {
     try {
@@ -1007,7 +1287,7 @@ function tendFixPromptLessons(deps: GardenerDeps, repo: string, records: readonl
   }
   if (replay.some(t => t.commitRefusedReason !== "unclassified")) {
     lastScoredAt = at;
-    const expiresAt = fixedClock(now + FIX_LANE_WINDOW_MS).iso();
+    const expiresAt = fixedClock(now + FIX_LANE_PRICED_MS).iso();
     for (const model of new Set(replay.map(t => t.model))) {
       const prior = lessons.filter(entry => entry.promotion.scope.repo === repo && entry.promotion.scope.model === model);
       if (prior.some(({ promotion }) => ["canary", "observing", "promoted"].includes(promotion.state))) continue;
@@ -1106,14 +1386,14 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
     return { outcomes, read };
   };
   const inventoryOf = (now: number, records: readonly LedgerRecord[], plan: CiFrictionPlanState, evidence: FixLaneEvidence,
-    reads: { outcomes: ReadonlyMap<number, PrOutcome>; read: InterventionRead }, readTranscripts: PromptLessonRead) => {
-    const inventory = fixLaneInventoryOf(records, plan.tasks, reads.outcomes, reads.read, now, evidence);
+    reads: { outcomes: ReadonlyMap<number, PrOutcome>; read: InterventionRead }, readTranscripts: PromptLessonRead, refusedAt: LadderRefusedAt, book?: HandRepairBook) => {
+    const inventory = fixLaneInventoryOf(records, plan.tasks, reads.outcomes, reads.read, now, evidence, book, refusedAt);
     shadowInputs.set(inventory, readTranscripts);
     return inventory;
   };
   return ladderGardenSpec(deps, {
     kind: FIX_LANE_LADDER, sources, bucket: c => Math.floor(c.now() / DAY),
-    inventory: () => {
+    inventory: (_fileable, refusedAt) => {
       if (ops.needed()) return ops.unavailable("ops-async-read-required");
       const { now, records, plan, readTranscripts } = readInputs();
       const coverageRows = records.filter(row => row.step === "fix.dispatch" && failuresOf(row).some(isCoverage));
@@ -1133,13 +1413,16 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
           return logCache.get(head);
         },
       };
-      return inventoryOf(now, records, plan, evidence, injectedReadsOf(now, records, evidence), readTranscripts);
+      return inventoryOf(now, records, plan, evidence, injectedReadsOf(now, records, evidence), readTranscripts, refusedAt);
     },
-    inventoryAsync: async () => {
+    inventoryAsync: async (_fileable, refusedAt) => {
       const { now, records, plan, readTranscripts } = readInputs((await ops.read())?.plan);
       const evidence = await readFixLaneEvidence(sources, records, deps.log, deps.stateDir);
       const reads = await readsOf(now, records, evidence);
-      return inventoryOf(now, records, plan, evidence, { ...reads, read: await withHandCommitFiles(sources, reads.read, records) }, readTranscripts);
+      const kept = readHandRepairBook(deps.stateDir);
+      const { read, book, unanswered } = await withHandChanges({ ...sources, repoRoot: deps.repoRoot }, reads.read, kept, records, now - FIX_LANE_WINDOW_MS, now, deps.log, part => writeHandRepairBook(deps.stateDir, part));
+      if (book !== kept) writeHandRepairBook(deps.stateDir, book);
+      return inventoryOf(now, records, plan, evidence, { ...reads, read: await withHandCommitFiles(sources, read, records, unanswered) }, readTranscripts, refusedAt, book);
     },
     onScorecard: (inv, scorecard) => {
       const full = inv as FixLaneInventory;
@@ -1154,6 +1437,9 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
           open_remedy: rung && (rung.state === "in_progress" || rung.state === "measuring") ? rung.state : null, remedy_state: rung?.state ?? null });
       }
       for (const row of full.interventions.fresh) deps.log(OPERATOR_INTERVENTION_STEP, interventionLedgerFields(row));
+      const today = fixedClock(now).iso().slice(0, 10);
+      const lastDay = Object.keys(full.handRepairs?.days ?? {}).filter(day => day < today).sort().at(-1);
+      if (lastDay !== undefined) deps.log("fixlane.hand_repairs", { day: lastDay, ...full.handRepairs!.days[lastDay] });
       deps.log(FIXLANE_REPORT_STEP, { class: null, classes: inv.priced.length, hours: scorecard.total_pr_hours, interventions: read.ok ? full.interventions.total : null,
         ...(read.ok ? {} : { interventions_unknown: read.reason }), next: scorecard.next });
       mkdirSync(deps.stateDir, { recursive: true });

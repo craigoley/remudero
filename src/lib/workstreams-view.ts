@@ -86,6 +86,8 @@ interface Built {
   ringNewestMs: number;
   /** The live file's bytes the projector had applied when the ring was read ({@link readLiveApplied}). */
   liveApplied?: LiveApplied;
+  /** W1-T19698: the ring's activity rows, kept only when the live file was half read: `legacy` checks that its files hold them. */
+  halfReadRows?: Row[];
 }
 
 /**
@@ -96,12 +98,14 @@ interface Built {
 interface LiveApplied {
   ino: string;
   off: number;
+  /** W1-T19698: whether the projector had read the file to the end it saw. */
+  finished: boolean;
 }
 
 function readLiveApplied(db: ReadModelDb): LiveApplied | undefined {
   if (db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = 'source_file'").get() === undefined) return undefined;
-  const row = db.prepare("SELECT ino, off FROM source_file WHERE name = ?").get(LEDGER_FILENAME);
-  return row ? { ino: String(row.ino), off: Number(row.off) } : undefined;
+  const row = db.prepare("SELECT ino, off, size FROM source_file WHERE name = ?").get(LEDGER_FILENAME);
+  return row ? { ino: String(row.ino), off: Number(row.off), finished: Number(row.off) >= Number(row.size) } : undefined;
 }
 
 /** The ring and the live offset it was applied to, read in one snapshot so a commit between them cannot split them. */
@@ -198,12 +202,13 @@ export function readActivityRing(db: ReadModelDb): Row[] {
   return db.prepare("SELECT body FROM activity_ring ORDER BY ts_ms, seq").all().map((r) => JSON.parse(String(r.body)) as Row);
 }
 
-/** Moves on any insert into the ring or trim of it, and (W1-T19031) when the projector has moved to another live file: a
- *  rotation may write no row, and without a build after it an idle project would skip every later comparison. */
+/** Moves on any insert into the ring or trim of it, and when the projector has moved to another live file (W1-T19031) or
+ *  has read it to its end (W1-T19698): neither need add a row, and without a build an idle project would skip every later comparison. */
 function ringFingerprint(db: ReadModelDb): string {
   if (!ringBuilt(db)) return "none";
   const r = db.prepare("SELECT count(*) AS n, max(ts_ms) AS t, total(h) AS s FROM activity_ring").get();
-  return `${String(r?.n)}:${String(r?.t)}:${String(r?.s)}:${readLiveApplied(db)?.ino ?? "-"}`;
+  const applied = readLiveApplied(db);
+  return `${String(r?.n)}:${String(r?.t)}:${String(r?.s)}:${applied?.ino ?? "-"}:${applied?.finished === false ? "part" : "all"}`;
 }
 
 function withMeta(rows: Row[], present: boolean): LedgerLines {
@@ -432,7 +437,7 @@ export function createWorkstreamsView<S extends WorkstreamsSlotState>(opts: Work
       const liveApplied = w.applied;
       const ringNewestMs = Math.max(Number.NEGATIVE_INFINITY, ...ring.map((row) => Date.parse(String(row.ts))).filter(Number.isFinite));
       b.entries.set(instance.name, { instance, plan, projection, live, githubReadFailed, ...(githubFailureReason ? { githubFailureReason } : {}), ringNewestMs,
-        ...(liveApplied ? { liveApplied } : {}) });
+        ...(liveApplied ? { liveApplied } : {}), ...(liveApplied?.finished === false ? { halfReadRows: operatorActivityCandidates(ring) } : {}) });
       b.activities.push(buildOperatorActivityProjection({
         plan, projection, ledgerLines: withMeta(ring, live.present !== false), frontierLedgerLines: live,
         githubReadFailed, ...(githubFailureReason ? { githubFailureReason } : {}), now: () => b.now,
@@ -597,6 +602,7 @@ export function createWorkstreamsView<S extends WorkstreamsSlotState>(opts: Work
      * W1-T19031: `unready` when a rotation came between the body and this read, or when an archive could not be read.
      * OBSERVED 2026-12-25 22:30:15Z: seven seconds after a rotation this read lacked the new archive's rows, and the 335
      * differences reset a correct view's count. {@link ringFingerprint} builds the next body from the new files.
+     * W1-T19698: also when the projector had read only part of the live file and the ring holds a row that this read lacks.
      */
     legacy: (_key, _now, data) => {
       const view = data as WorkstreamsData;
@@ -638,6 +644,12 @@ export function createWorkstreamsView<S extends WorkstreamsSlotState>(opts: Work
         holds.known(`workstreams:legacy-rows@${instance}`, memo.retention().rows, memo.approxBytes());
         holds.known(`workstreams:legacy-cutoff-rows@${instance}`, qualified.retention().rows, qualified.approxBytes());
         const rows = operatorActivityCandidates(union.filter((row) => !(Date.parse(String(row.ts)) > b.ringNewestMs)));
+        if (b.halfReadRows) {
+          const held = new Set(rows.map((row) => JSON.stringify(row)));
+          // An older row is only ranked out of the rows shown, not missing: the view may lack a row, which must stay a difference.
+          const oldest = rows.reduce((least, row) => Math.min(least, Date.parse(String(row.ts))), rows.length > 0 ? Number.POSITIVE_INFINITY : Number.NEGATIVE_INFINITY);
+          if (b.halfReadRows.some((row) => Date.parse(String(row.ts)) >= oldest && !held.has(JSON.stringify(row)))) unready.push(`the ${instance} ledger was only partly read when this body was built`);
+        }
         return { instance, activity: buildOperatorActivityProjection({
           plan: b.plan, projection: b.projection, ledgerLines: withMeta(rows, union.present !== false), frontierLedgerLines: b.live,
           githubReadFailed: b.githubReadFailed, ...(b.githubFailureReason ? { githubFailureReason: b.githubFailureReason } : {}), now: () => built.builtMs,

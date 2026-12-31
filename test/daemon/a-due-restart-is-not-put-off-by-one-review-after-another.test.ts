@@ -247,7 +247,6 @@ async function daemon(standby: () => boolean, idle = false) {
     now: () => new Date(nowMs),
     sleep: () => (stop ? Promise.resolve() : new Promise<void>((wake) => sleeps.push(wake))),
     handoff: { enabled: standby, headroom: () => ({ ok: false, reason: "no standby here" }) } as unknown as DaemonDeps["handoff"],
-    runInstall: () => {},
     readLedgerLines: () => lines,
     readReviewHeartbeats: async () => reviewClaimHeartbeats(lines.map((line) => JSON.parse(line) as Record<string, unknown>), nowMs),
     sweep: async (gate) => { if (gate) gates.push(gate); },

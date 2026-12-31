@@ -10,8 +10,15 @@
 # Distinct from P46 (a premise rots between filing and dispatch): no input changed; two callers ask one question differently.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R159: W1-T10053 (#25131) reports its declared test/codex-home-reads-are-attributed-per-run.test.ts lives under test/worker/,
+# and W1-T10276 (#25145) asks to reconcile an explicit CI gate path with `rmd test-place`, which computes test/worker/.
+# R164: W1-T11751's review (#25579) finds the proof file under test/github/ while its declared path and test titles name test/sweep/; the
+# proof resolved only by basename.
+# R167: settled by W1-T20222 (#25738). `testPlacementViolations` in src/lib/task-linter.ts refuses, at filing, a new test path outside the folder
+# that `computedTestFolder` gives, which is the function `newTestPath` uses for the papercut filer. The remedy shipped under another name than the
+# falsifier below. A task filed before the rule keeps its old path: W1-T12119 (#25818) put its test under test/memory/ and declared test/.
 id: P102
 title: 'A filed test path and the placement tool disagree, so a fix round adds a duplicate test'
-status: open
+status: adopted
 falsifier: 'grep: placementAgreesWithDeclared in src/lib/papercuts.ts'
 source: 'R152 mint; DEBT (32)'

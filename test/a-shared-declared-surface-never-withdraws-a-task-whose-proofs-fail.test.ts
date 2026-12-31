@@ -11,7 +11,7 @@ import { test } from "node:test";
 
 import { backlogInventory, type BacklogSources } from "#src/lib/backlog-gardener.js";
 import { fixedClock } from "#src/lib/clock.js";
-import type { MainCommit } from "#src/lib/hot-file-gardener.js";
+import type { MainCommit } from "#src/lib/main-history.js";
 import type { PlanInventory } from "#src/lib/plan-gardener.js";
 import type { Task } from "#src/lib/plan.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";

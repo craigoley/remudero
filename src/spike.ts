@@ -8,6 +8,9 @@ import { loadConfig } from "./lib/config.js";
 import { realArmDeps } from "./lib/arm-auto-merge.js";
 import { assertLiveWriteAllowed } from "./lib/live-write-guard.js";
 import { gitPushRunBranch } from "./lib/git-push.js";
+import { installGithubCredentialMissingSink } from "./lib/github-credential.js";
+import { appendLedger } from "./lib/ledger.js";
+import { ledgerPathFor } from "./lib/ledger-path.js";
 import { hostWorktreeGit } from "./lib/worktree-git.js";
 import { benchmarkNonDispatchSpawn } from "./lib/benchmark-run.js";
 import {
@@ -58,6 +61,7 @@ function billingProof(r: WorkerResult, label: string): void {
 }
 
 async function main(): Promise<void> {
+  installGithubCredentialMissingSink((row) => appendLedger(ledgerPathFor(config), row));
   log("SPIKE START", `ts=${ts}`);
   kv("claudeBin", config.claudeBin);
   kv("root", config.root);

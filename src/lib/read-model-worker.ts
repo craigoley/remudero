@@ -89,6 +89,7 @@ import { createViewShadow, fileShadowStore, readShadowEvidence, storedShadowRead
 import { INBOX_VIEW_NAME, INBOX_QUALIFICATION_ERROR_META, INBOX_QUALIFICATION_PENDING, INBOX_QUALIFICATION_POPULATION_META, inboxQualificationPolicy, inboxShadowPopulation, inboxShadowSampleKey, parseInboxShadowPopulation, restoreInboxShadowPopulation, type InboxQualificationScope } from "./inbox-view.js";
 import { effectiveViewMode, oldestAsOf, READ_MODEL_STATUS_VIEW, shadowSampled, shownReadiness, viewEtag, type EffectiveViewMode, type ViewBody, type ViewBodyEntry, type ViewSource, type ViewSwitchMode } from "./views.js";
 import { describeSource, judgeLedgerReads, judgeSource, type SourcePhase } from "./view-freshness.js";
+import { startSpawnHelper, type SpawnHelper } from "./spawn-helper.js";
 import { forkWorkerEntry, startWorker, type WorkerEntryFork } from "./child-entry-argv.js";
 import { createThreadProfileResponder, READ_MODEL_THREAD_PROFILE_MESSAGE } from "./serve-thread-profile.js";
 const READ_MODEL_WORKER_KIND = "remudero-read-model" as const;
@@ -260,6 +261,8 @@ export const READ_MODEL_READ_NOTE_MS = 5_000;
  * CPU-bound host. The first read after an idle stretch answers from the last body while the lane rebuilds.
  */
 export const READ_MODEL_HEAVY_IDLE_MS = 10 * 60_000;
+/** BACKSTOP: a single heavy-lane build past ten minutes is ended so the other views can run. */
+export const READ_MODEL_HEAVY_BUILD_LIMIT_MS = 10 * 60_000;
 /**
  * PRIMARY CONTROL (W1-T18498, operator ruling 2026-12-24 08:25Z): an ended heavy lane that holds a view switched `auto` or
  * `shadow` whose readiness is not proven starts again this often, for that comparison only. OBSERVED 2026-12-23: with no
@@ -1006,6 +1009,8 @@ export function childOracle(opts: {
   log: (step: string, extra: Record<string, unknown>) => void;
   clock?: Clock;
   fork?: typeof forkWorkerEntry;
+  spawnHelper?: SpawnHelper;
+  helperReason?: string;
   /** W1-T10290: the node flags each child starts with beside its heap ceiling; absent, V8's default growth factor. */
   heapArgs?: readonly string[];
 }): ReadModelOracle {
@@ -1022,7 +1027,7 @@ export function childOracle(opts: {
       try {
         launched = (opts.fork ?? forkWorkerEntry)(import.meta.url, [READ_MODEL_ORACLE_CHILD_ARG, opts.escalationRepository ?? ""],
           { execArgv, serialization: "advanced", stdio: ["ignore", "inherit", "inherit", "ipc"] },
-          { override: opts.workerUrl });
+          { override: opts.workerUrl, helper: opts.spawnHelper });
       } catch (error) {
         const message = String((error as Error)?.message ?? error);
         opts.log("read_model.oracle_failed", { error: message });
@@ -1044,6 +1049,7 @@ export function childOracle(opts: {
           instance: request.instance, outcome: !answer ? "died" : answer.result?.ok ? "ok" : "failed", code, signal, entry: launched.kind,
           spawn_sync_ms: Math.round(launched.spawnSyncMs * 10) / 10, ready_ms: readyMs ?? null, wall_ms: clock.now() - started,
           child_max_rss_bytes: answer?.maxRssBytes ?? null, node_args: execArgv,
+          via: launched.via ?? "direct", ...(launched.reason || opts.helperReason ? { reason: launched.reason ?? opts.helperReason } : {}),
         });
       };
       child.on("message", (msg: OracleChildMessage) => {
@@ -1300,6 +1306,24 @@ function fileIno(path: string): string | undefined {
   }
 }
 
+function registeredProjectPages(keys: readonly string[], registered: ReadonlySet<string>): Map<string, string> {
+  const pages = new Map<string, string>();
+  for (const key of keys) {
+    const instances = new URLSearchParams(key).getAll("instance");
+    if (instances.length !== 1 || !instances[0]) throw new Error(`committed page ${key} has no unique project`);
+    if (registered.has(instances[0])) pages.set(key, instances[0]);
+  }
+  return pages;
+}
+
+/** The status body as serve publishes it: the page lists behind per-project verdicts are the worker's own evidence. The ETag still covers them. */
+function withoutProjectPages(entry: ReadModelBodyEntry): ReadModelBodyEntry {
+  if (entry.view !== READ_MODEL_STATUS_VIEW) return entry;
+  const data = entry.body.data as { shadow?: ShadowReadiness[] } | null | undefined;
+  if (data?.shadow === undefined || data.shadow.every(row => row.projectPages === undefined)) return entry;
+  return { ...entry, body: { ...entry.body, data: { ...data, shadow: data.shadow.map(({ projectPages: _pages, ...row }) => row) } } };
+}
+
 /** The worker's per-tick work, runnable in any thread. Every instance fails and backs off alone. */
 export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTicker {
   const clock = opts.clock ?? systemClock;
@@ -1352,6 +1376,13 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     checkAfter: 0,
     checkPending: false,
   }));
+  const registered = new Set(opts.instances.map(instance => instance.name));
+  const projectPages = Object.fromEntries(views.filter(view => view.perInstance).map(({ name }) => [name, () => {
+    const db = slots[0]?.db;
+    if (!db) throw new Error("home view store is unavailable");
+    const keys = db.prepare("SELECT key FROM view_body WHERE view = ?").all(name).map(row => String(row.key));
+    return registeredProjectPages(keys, registered);
+  }]));
   const units = views.flatMap((view): ViewUnit[] => (view.perInstance ? slots.map((slot) => ({ view, slot, dueAt: 0 })) : [{ view, dueAt: 0 }]));
   let lastSolo = false;
   const lastEtag = new Map<string, string>();
@@ -1759,6 +1790,8 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       reader?.close();
     }
   }
+  /** The lanes' owner reads readiness from the status body while the heavy lane sleeps, so one slow build never sends it there. */
+  const staysFast = (unit: ViewUnit): boolean => unit.view.name === READ_MODEL_STATUS_VIEW;
   let costReadError: string | undefined;
   function seedUnitCostsFrom(home: ReadModelDb): void {
     for (const unit of units) {
@@ -1777,7 +1810,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
         if (isRunCount(saved.healthyRun)) unit.healthyRun = saved.healthyRun;
         if (saved.raisedRun === true) unit.raisedRun = true;
         unit.restoredColdCost = true;
-        unit.heavy = Math.max(saved.costMs, saved.coldCostMs ?? 0) > soloMs;
+        unit.heavy = !staysFast(unit) && Math.max(saved.costMs, saved.coldCostMs ?? 0) > soloMs;
         unit.storedCost = raw;
         unit.storedCostIno = slots[0]?.ino;
         if (opts.lane === "fast" && unit.heavy) opts.post({ type: "view_lane", view: unit.view.name,
@@ -1812,10 +1845,17 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
     const home = slots[0];
     if (home?.db === undefined || home.lease === undefined) return undefined;
     if (comparator?.db !== home.db) {
+      const store = fileShadowStore(viewShadowPath(opts.stateDir), home.db, home.lease, qualifications);
       comparator = { db: home.db, shadow: createViewShadow({
-        clock, log, qualifications, store: fileShadowStore(viewShadowPath(opts.stateDir), home.db, home.lease, qualifications),
+        clock, log, qualifications, projectPages,
+        // Retry only persistence: comparing again would count the same sample and requests twice.
+        store: { ...store, save: (...args) => retryBusy(() => store.save(...args)) },
         ...(inboxPopulations ? { populations: inboxPopulations, populationViews: [INBOX_VIEW_NAME] } : {}),
-        evidence: (input) => readShadowEvidence(slots.flatMap((slot) => (slot.db ? [slot.db] : [])), input),
+        evidence: (input) => {
+          const instance = new URLSearchParams(input.key).get("instance");
+          const evidenceSlots = instance === null ? slots : slots.filter(slot => slot.instance.name === instance);
+          return readShadowEvidence(evidenceSlots.flatMap(slot => slot.db ? [slot.db] : []), input);
+        },
       }) };
     }
     return comparator.shadow;
@@ -2289,7 +2329,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       unit.startedAt = undefined;
       unit.peakMs = undefined;
     }
-    if (opts.lane && ready && yielded > 0 && laneCostMs > soloMs !== (opts.lane === "heavy")) {
+    if (opts.lane && !staysFast(unit) && ready && yielded > 0 && laneCostMs > soloMs !== (opts.lane === "heavy")) {
       unit.heavy = opts.lane === "fast";
       opts.post({ type: "view_lane", ...named, heavy: unit.heavy, dueAt: unit.dueAt, costMs: peakMs,
         ...(unit.coldCostMs === undefined ? {} : { coldCostMs: unit.coldCostMs }), ...(unit.stopped ? { stopped: true as const } : {}) });
@@ -2399,7 +2439,7 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
   function readViewReadiness(home: ReadModelDb, now: number): ShadowReadiness[] | undefined {
     if (comparator?.db === home && slots[0]?.lease !== undefined) return comparator.shadow.readiness();
     try {
-      const readiness = storedReadiness(viewShadowPath(opts.stateDir), home, now, qualifications, inboxPopulations, inboxPopulations ? [INBOX_VIEW_NAME] : undefined);
+      const readiness = storedReadiness(viewShadowPath(opts.stateDir), home, now, qualifications, inboxPopulations, inboxPopulations ? [INBOX_VIEW_NAME] : undefined, projectPages);
       shadowReadError = undefined;
       return readiness;
     } catch (error) {
@@ -2887,7 +2927,7 @@ export function readModelLaneViews(
   const selectedRegistryObserver = selectedRegistryObserverFromIntent(data.selectedRegistryIntent, log);
   const views: Array<ReadModelView | ReadModelViewFactory> = [
     { name: NAV_BADGE_VIEW_NAME, create: () => createNavBadgeReadModelView(ledgerSource) },
-    { name: "repositories", create: () => createRepositoriesReadModelView(ledgerSource, selectedRegistryObserver) },
+    { name: "repositories", create: () => createRepositoriesReadModelView(ledgerSource, selectedRegistryObserver, catalogs) },
     { name: CODE_HEALTH_VIEW_NAME, demand: true, create: () => createCodeHealthView({
       ...(data.stateDir ? { stateDir: data.stateDir } : {}), keys: () => demand.keys(CODE_HEALTH_VIEW_NAME),
     }) },
@@ -2965,8 +3005,8 @@ interface ComparisonWake {
 
 /**
  * Relay fast/heavy view threads (solo budget: W1-T5885). Watch each lane's heartbeat; report builds
- * past {@link READ_MODEL_STALL_MS}, since killing restarts them cold. Respawn dead lanes with doubling
- * delay; the surviving lane reclaims their units.
+ * past {@link READ_MODEL_STALL_MS} and end heavy builds past {@link READ_MODEL_HEAVY_BUILD_LIMIT_MS}.
+ * Respawn dead lanes with doubling delay; the surviving lane reclaims their units.
  */
 export function threadViews(opts: {
   data: Omit<ReadModelViewsData, "kind">;
@@ -3010,6 +3050,10 @@ export function threadViews(opts: {
   // The requests of samples that were not compared, by key: the next sample brings them, so the traffic bound still counts them.
   const uncompared = new Map<string, number>();
   let compareDueAt = lastReadAt + READ_MODEL_COMPARE_EVERY_MS;
+  // When each view's last comparison turn began, and the threads of ended turns that have not exited yet. A read never waits for them.
+  const turnAt = new Map<string, number>(), leaving = new Set<Worker>();
+  const endedBuilds = new Map<string, { delayMs: number; until: number }>();
+  const mayBuildUnread = (id: string): boolean => clock.now() >= (endedBuilds.get(id)?.until ?? -Infinity);
   let viewModes: Record<string, ViewSwitchMode> = {};
   let status: ReadModelBodyEntry | undefined;
   const unitOf = (id: string): { view: string; instance?: string } => {
@@ -3128,12 +3172,17 @@ export function threadViews(opts: {
       else busy.delete(spawned);
       if (lane.worker !== spawned) return;
       lane.deaths = 0;
+      if (lane === heavy && msg.phase === "end" && lane.building) {
+        const { view, instance, since } = lane.building, ms = clock.now() - since;
+        if (ms > READ_MODEL_STALL_MS) opts.log("read_model.view_build_long_finished", { lane: lane.name, view, ...(instance !== undefined ? { instance } : {}), ms });
+      }
       // A comparison wake past its time ends as its build does, not at the next watch.
       if (comparison && msg.phase === "end") endIdle();
       lane.building = msg.phase === "start" ? { view: msg.view, ...(msg.instance ? { instance: msg.instance } : {}), since: clock.now(), reported: false } : undefined;
     });
     spawned.on("error", (error) => opts.log("read_model.views_failed", { lane: lane.name, error: String(error?.message ?? error) }));
     spawned.on("exit", (code) => {
+      leaving.delete(spawned);
       if (lane.worker !== spawned || closed) return;
       lane.worker = undefined;
       if (lane === heavy) handed.clear();
@@ -3196,35 +3245,39 @@ export function threadViews(opts: {
       wake.reading = undefined;
     }
   })();
-  const endComparison = async (running: Worker, wake: ComparisonWake, row: Record<string, unknown>): Promise<void> => {
+  const endComparison = async (running: Worker, wake: ComparisonWake, row: Record<string, unknown>, buildEnded: boolean): Promise<void> => {
     let timer: NodeJS.Timeout | undefined;
     const late = new Promise<void>((resolve) => { timer = setTimeout(resolve, READ_MODEL_COMPARE_READING_MS); });
     await Promise.race([measure(running, wake), late]);
     clearTimeout(timer);
     if (wake.reading) wake.unmeasured = `no reading within ${READ_MODEL_COMPARE_READING_MS} ms`;
-    stopThread(running);
+    if (!buildEnded) stopThread(running);
     opts.log("read_model.view_lane_idle_ended", { ...row, views: [...wake.views].sort(), keys: wake.keys.size, compared: [...wake.keys.values()].filter(Boolean).length,
       ...(wake.cpuMs === undefined ? {} : { cpuMs: wake.cpuMs }), ...(wake.peakHeapBytes === undefined ? {} : { peakHeapBytes: wake.peakHeapBytes }),
       ...(wake.unmeasured === undefined ? {} : { unmeasured: wake.unmeasured }) });
   };
-  const endIdle = (): void => {
+  const endIdle = (buildEnded = false): void => {
     const running = heavy.worker, now = clock.now(), idleMs = now - lastReadAt, wake = comparison;
-    if (closed || !running || busy.has(running)) return;
+    if (closed || !running || (!buildEnded && busy.has(running))) return;
     const awakeMs = wake ? now - wake.startedAt : 0;
     const compared = wake !== undefined && wake.unbuilt.size === 0 && [...wake.keys.values()].every(Boolean);
     // The watch runs every READ_MODEL_SWITCH_RECHECK_MS, so the last check inside the limit ends the wake.
     const limitMs = wake?.rebuild ? READ_MODEL_HEAVY_IDLE_MS : READ_MODEL_COMPARE_AWAKE_MS;
-    if (wake && !compared && awakeMs + READ_MODEL_SWITCH_RECHECK_MS <= limitMs) return void measure(running, wake);
-    if (!wake && idleMs < READ_MODEL_HEAVY_IDLE_MS) return;
+    if (!buildEnded && wake && !compared && awakeMs + READ_MODEL_SWITCH_RECHECK_MS <= limitMs) return void measure(running, wake);
+    if (!buildEnded && !wake && idleMs < READ_MODEL_HEAVY_IDLE_MS) return;
+    if (comparison || buildEnded) leaving.add(running);
     Object.assign(heavy, { worker: undefined, idle: true, building: undefined, holds: undefined, wokeAt: undefined, wokeFor: undefined });
     const row = { lane: heavy.name, idleMs, units: heavyUnits.size };
     handed.clear();
     askedPaths.clear();
+    if (buildEnded) void running.terminate();
     if (wake) {
       comparison = undefined;
-      return void endComparison(running, wake, { ...row, reason: wake.rebuild ? (compared ? "rebuilt" : "rebuild time limit") : compared ? "compared" : "comparison time limit", awakeMs,
-        ...(wake.legacySince === undefined ? wake.legacyMs === undefined ? {} : { legacyMs: wake.legacyMs } : { legacyMs: (wake.legacyMs ?? 0) + now - wake.legacySince, legacyUnfinished: true }) });
+      if (buildEnded && wake.rebuild) oldSaves.push(...wake.unbuilt);
+      return void endComparison(running, wake, { ...row, reason: buildEnded ? "build time limit" : wake.rebuild ? (compared ? "rebuilt" : "rebuild time limit") : compared ? "compared" : "comparison time limit", awakeMs,
+        ...(wake.legacySince === undefined ? wake.legacyMs === undefined ? {} : { legacyMs: wake.legacyMs } : { legacyMs: (wake.legacyMs ?? 0) + now - wake.legacySince, legacyUnfinished: true }) }, buildEnded);
     }
+    if (buildEnded) return;
     compareDueAt = now + READ_MODEL_COMPARE_EVERY_MS;
     stopThread(running);
     opts.log("read_model.view_lane_idle_ended", row);
@@ -3283,7 +3336,9 @@ export function threadViews(opts: {
       askOldSavesAt = undefined;
       fast.worker?.postMessage({ type: "old_saves" } satisfies ReadModelViewsInput);
     }
-    const ids = oldSaves.splice(0).filter((id) => !handed.has(id));
+    if (!heavy.worker && leaving.size > 0) return; // the boards stay queued until the thread of the last turn is gone
+    const ids = oldSaves.filter((id) => !handed.has(id) && mayBuildUnread(id));
+    oldSaves = oldSaves.filter((id) => !handed.has(id) && !mayBuildUnread(id));
     if (ids.length > 0 && heavy.worker) return handHeavy(ids);
     if (ids.length === 0 || restartHeavy(ids, "board saved by other code") !== undefined) return;
     comparison = { startedAt: now, rebuild: true, units: new Set(ids), views: new Set(ids.map((id) => unitOf(id).view)), unbuilt: new Set(ids), keys: new Map(), held: new Map(), legacyOpen: 0 };
@@ -3291,16 +3346,21 @@ export function threadViews(opts: {
   /**
    * W1-T18498: once an hour, starts an ended lane on the units of its sampled views that are not proven ready. W1-T19222: a lane
    * that runs for other views is handed them too. It is no read: `lastReadAt` stays.
+   * W1-T19830: an ended lane takes one view per turn, the longest-waiting first, each with its own time limit. In a shared turn a
+   * slow view used the time up, and the view after it was never compared. A turn waits until the thread before it is gone.
    */
   const compareUnproven = (): void => {
     const now = clock.now();
     if (closed || comparison || (!heavy.idle && !heavy.worker) || now < compareDueAt) return;
-    const ids = [...heavyUnits].filter((id) => {
+    const due = [...heavyUnits].filter((id) => {
       const { view } = unitOf(id);
-      return !handed.has(id) && shadowSampled(viewModes[view]) && shownReadiness({ body: () => status }, view)?.ready !== true;
+      return !handed.has(id) && mayBuildUnread(id) && now - (turnAt.get(view) ?? -Infinity) >= READ_MODEL_COMPARE_EVERY_MS
+        && shadowSampled(viewModes[view]) && shownReadiness({ body: () => status }, view)?.ready !== true;
     });
-    if (ids.length === 0) return;
-    compareDueAt = now + READ_MODEL_COMPARE_EVERY_MS;
+    if (due.length === 0 || (!heavy.worker && leaving.size > 0)) return;
+    const views = [...new Set(due.map((id) => unitOf(id).view))].sort((a, b) => (turnAt.get(a) ?? 0) - (turnAt.get(b) ?? 0));
+    const turn = new Set(heavy.worker ? views : views.slice(0, 1)), ids = due.filter((id) => turn.has(unitOf(id).view));
+    for (const view of turn) turnAt.set(view, now);
     if (heavy.worker) return handHeavy(ids);
     if (restartHeavy(ids, "comparison") !== undefined) return;
     comparison = { startedAt: now, units: new Set(ids), views: new Set(ids.map((id) => unitOf(id).view)), unbuilt: new Set(ids), keys: new Map(), held: new Map(), legacyOpen: 0 };
@@ -3332,15 +3392,27 @@ export function threadViews(opts: {
     if (held) send({ type: "shadow-prepare", request: held }, [heavy]);
   };
   const stopWatch = (opts.every ?? everyUnref)(() => {
+    for (const lane of [fast, heavy]) {
+      const building = lane.building;
+      if (!building) continue;
+      const ms = clock.now() - building.since;
+      const named = { lane: lane.name, view: building.view, ...(building.instance !== undefined ? { instance: building.instance } : {}), ms };
+      if (!building.reported && ms >= READ_MODEL_STALL_MS) {
+        building.reported = true;
+        opts.log("read_model.view_build_long", named);
+      }
+      if (lane === heavy && lane.worker && ms > READ_MODEL_HEAVY_BUILD_LIMIT_MS) {
+        const id = JSON.stringify([building.view, building.instance]);
+        // PRIMARY CONTROL: unread retries start an hour after an end, doubling up to one day.
+        const delayMs = Math.min((endedBuilds.get(id)?.delayMs ?? READ_MODEL_COMPARE_EVERY_MS / 2) * 2, 24 * READ_MODEL_COMPARE_EVERY_MS);
+        endedBuilds.set(id, { delayMs, until: clock.now() + delayMs });
+        opts.log("read_model.view_build_ended", { ...named, retryInMs: delayMs });
+        endIdle(true);
+      }
+    }
     endIdle();
     rebuildOldSaves();
     compareUnproven();
-    for (const lane of [fast, heavy]) {
-      const building = lane.building;
-      if (!building || building.reported || clock.now() - building.since < READ_MODEL_STALL_MS) continue;
-      building.reported = true;
-      opts.log("read_model.view_build_long", { lane: lane.name, view: building.view, ...(building.instance ? { instance: building.instance } : {}), ms: clock.now() - building.since });
-    }
   }, READ_MODEL_SWITCH_RECHECK_MS);
   const send = (msg: ReadModelViewsInput, lanes = [fast, heavy]): void => {
     for (const lane of lanes) lane.worker?.postMessage(msg);
@@ -3496,6 +3568,13 @@ export function runReadModelWorker(
   let dailyOwnershipIdentity: string | undefined;
   let readHomeLeaseIdentity: (() => string | undefined) | undefined;
   const log = readModelWorkerLog((message) => port.postMessage(message), false);
+  // Oracle routing is opt-in pending the operator's measurements; this helper belongs to this worker generation.
+  let spawnHelper: SpawnHelper | undefined;
+  let helperReason = "helper_not_enabled";
+  if (process.env.RMD_SPAWN_HELPER === "on") {
+    try { spawnHelper = startSpawnHelper({ log: (step, extra) => log(step, extra ?? {}) }); }
+    catch (error) { /* Reason: startup failure keeps oracle slices direct and names the failure on their rows. */ helperReason = `helper_start_failed: ${String((error as Error)?.message ?? error)}`; }
+  }
   setLedgerMemoRetentionContext({ thread: "projector", log, instances: data.instances });
   const holder = randomUUID();
   const views = threadViews({
@@ -3549,7 +3628,7 @@ export function runReadModelWorker(
     catch (error) { log("read_model.daily_publication_refused", { reason: String((error as Error).message).slice(0, 2048) }); }
   } });
   // C5: one short-lived child per slice, so a slice's memory leaves serve when it is done.
-  const oracleRunner = childOracle({ ...(data.escalationRepository ? { escalationRepository: data.escalationRepository } : {}), ...(data.childHeapArgs ? { heapArgs: data.childHeapArgs } : {}), log });
+  const oracleRunner = childOracle({ spawnHelper, ...(spawnHelper ? {} : { helperReason }), ...(data.escalationRepository ? { escalationRepository: data.escalationRepository } : {}), ...(data.childHeapArgs ? { heapArgs: data.childHeapArgs } : {}), log });
   const ticker = createReadModelTicker({
     stateDir: data.stateDir, instances: data.instances, tickMs: data.tickMs, clock, holder, stopRequested, post, views: [], oracleRunner,
     integrityCheck: threadIntegrityCheck(), ...(escalation ? { escalation } : {}),
@@ -3565,6 +3644,7 @@ export function runReadModelWorker(
     slowLane?.close();
     views.close();
     const released = ticker.release();
+    spawnHelper?.stop();
     port.postMessage({ type: "log", step: "read_model.stopped", extra: { released } } satisfies ReadModelWorkerMessage);
     Atomics.store(signal, 1, 1);
     Atomics.notify(signal, 1);
@@ -3768,6 +3848,8 @@ export interface ReadModelWorkerOptions {
   stopWaitMs?: number;
   /** W1-T13205: forks the child entry; defaults to {@link forkWorkerEntry}. */
   fork?: typeof forkWorkerEntry;
+  spawnHelper?: SpawnHelper;
+  helperReason?: string;
   workerUrl?: URL;
   log?: (step: string, extra?: Record<string, unknown>) => void;
   escalationRepository?: string;
@@ -3819,7 +3901,35 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
   let switches = DEFAULT_READ_MODEL_SWITCHES;
   let at: number | undefined;
   const home = opts.instances[0]?.name ?? "core";
-  const warm = loadCommittedViewBodies(opts.stateDir, home, clock.now());
+  const registered = new Set(opts.instances.map(instance => instance.name));
+  const loadWarmBodies = (): ReturnType<typeof loadCommittedViewBodies> => {
+    const loaded = loadCommittedViewBodies(opts.stateDir, home, clock.now());
+    const status = loaded.bodies.find(entry => entry.view === READ_MODEL_STATUS_VIEW);
+    if (!status) return loaded;
+    const data = status.body.data as { shadow?: ShadowReadiness[] } | undefined;
+    let changed = false;
+    for (const readiness of data?.shadow ?? []) {
+      // A ready row with no page list predates per-project counts. An agent row of another generation is refused by shownReadiness.
+      const perProject = readiness.projectPages !== undefined || readiness.view === NOW_VIEW_NAME
+        || (readiness.view === AGENT_VIEW_NAME && readiness.qualificationGeneration === AGENT_QUALIFICATION_GENERATION);
+      if (!readiness.ready || !perProject) continue;
+      try {
+        const keys = loaded.bodies.filter(entry => entry.view === readiness.view).map(entry => entry.key);
+        const counted = new Set(readiness.projectPages ?? []);
+        const current = [...registeredProjectPages(keys, registered).keys()];
+        if (current.length > 0 && current.every(key => counted.has(key))) continue;
+        readiness.reason = "committed project pages need current per-project shadow counts";
+      } catch (error) {
+        const reason = `cannot read committed project pages: ${error instanceof Error ? error.message : String(error)}`;
+        readiness.reason = reason;
+      }
+      readiness.ready = false;
+      changed = true;
+    }
+    if (changed) status.etag = viewEtag(status.view, status.version, status.body.stale, data);
+    return { ...loaded, bodies: loaded.bodies.map(withoutProjectPages) };
+  };
+  const warm = loadWarmBodies();
   const inboxOwner = opts.instances[0];
   const inboxScope = inboxOwner?.name && inboxOwner.repo && /^[^/\s]+\/[^/\s]+$/.test(inboxOwner.repo) ? { instance: inboxOwner.name, repository: inboxOwner.repo } : undefined;
   const inboxIdentityFrom = (snapshot: typeof warm): string => inboxScope && snapshot.inboxPopulation?.scope.instance === inboxScope.instance && snapshot.inboxPopulation.scope.repository === inboxScope.repository
@@ -4070,9 +4180,10 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
         opts.log?.("read_model.qualification_unknown", { view: INBOX_VIEW_NAME, reason: matches ? "population message arrived without its complete page batch" : "population message does not match configured scope or generation" });
       }
     } else if (msg.type === "body") {
-      bodies.set(readModelBodyKey(msg.entry.view, msg.entry.key), msg.entry);
-      posted.add(readModelBodyKey(msg.entry.view, msg.entry.key));
-      for (const listener of bodyListeners) listener(msg.entry);
+      const entry = withoutProjectPages(msg.entry);
+      bodies.set(readModelBodyKey(entry.view, entry.key), entry);
+      posted.add(readModelBodyKey(entry.view, entry.key));
+      for (const listener of bodyListeners) listener(entry);
     } else if (msg.type === "log") opts.log?.(msg.step, msg.extra);
     else if (msg.type === "drop") forget(readModelBodyKey(msg.view, msg.key)); else if (msg.type === "sources") {
       for (const source of msg.sources) sourceClocks.set(source.name, source);
@@ -4219,7 +4330,7 @@ export function createReadModelWorker(opts: ReadModelWorkerOptions): ReadModelWo
       return carried.length > 0 ? carried : [{ name: CARRIED_BODY_SOURCE, asOf: null, state: "stale", phase: "warming", reason: CARRIED_BODY_REASON }];
     },
     reload: () => {
-      const again = loadCommittedViewBodies(opts.stateDir, home, clock.now());
+      const again = loadWarmBodies();
       inboxQualification = inboxIdentityFrom(again);
       inboxQualificationSnapshot = inboxQualification === INBOX_QUALIFICATION_PENDING ? undefined : again.inboxPopulation?.snapshotKey;
       committedAt = committedTickTimes(opts.stateDir, opts.instances);

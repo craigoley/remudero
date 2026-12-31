@@ -23,7 +23,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { writeHeapSnapshot } from "node:v8";
+import { setFlagsFromString, writeHeapSnapshot } from "node:v8";
 import { gzipSync } from "node:zlib";
 import type { DaemonMemoryGrowthRow } from "../src/lib/daemon-memory-census.js";
 import { buildChildEntries } from "./build-child-entries.mjs";
@@ -40,6 +40,9 @@ if (!gc) {
   console.error("daemon-heap-census: run with node --expose-gc --import tsx (it measures retained heap by collecting)");
   process.exit(2);
 }
+// V8 drops the bytecode of functions that have not run for a few collections. With run-task.ts loaded that can fall
+// between the held and the dropped reading, and would be charged to the holder.
+setFlagsFromString("--no-flush-bytecode");
 const out = flag("--out");
 const synthetic = flag("--synthetic");
 const stateCopy = flag("--state");
@@ -62,6 +65,90 @@ const { projectDispatchLedgerRow } = await import("../src/run-task.ts");
 
 const DISPATCH_STEPS = [...DISPATCH_VALUE_LEDGER_STEPS, "dispatch.cost_of_delay.fallback", "dispatch.cost_of_delay.ready", "dispatch.refused_already_merged"];
 const log = (line: string): void => console.error(`[census] ${line}`);
+
+type SnapshotNode = { id: number; type: string; name: string; self_size: number };
+type SnapshotEdge = { type: string; name_or_index: string | number };
+type ObservedRetainerPath = { nodes: SnapshotNode[]; edges: SnapshotEdge[] };
+
+function observedRetainerPaths(path: string) {
+  const { snapshot, nodes, edges, strings } = JSON.parse(readFileSync(path, "utf8")) as {
+    snapshot: { meta: { node_fields: string[]; node_types: (string | string[])[]; edge_fields: string[]; edge_types: (string | string[])[] } };
+    nodes: number[]; edges: number[]; strings: string[];
+  };
+  const meta = snapshot.meta, nw = meta.node_fields.length, ew = meta.edge_fields.length;
+  const field = (fields: string[], name: string): number => {
+    const at = fields.indexOf(name);
+    if (at < 0) throw new Error(`heap snapshot is missing field ${name}`);
+    return at;
+  };
+  const nt = field(meta.node_fields, "type"), nn = field(meta.node_fields, "name"), ni = field(meta.node_fields, "id");
+  const ns = field(meta.node_fields, "self_size"), nc = field(meta.node_fields, "edge_count");
+  const et = field(meta.edge_fields, "type"), en = field(meta.edge_fields, "name_or_index"), to = field(meta.edge_fields, "to_node");
+  const nodeTypes = meta.node_types[nt], edgeTypes = meta.edge_types[et];
+  if (!Array.isArray(nodeTypes) || !Array.isArray(edgeTypes) || !nodes.length || nodes.length % nw || edges.length % ew) {
+    throw new Error("unsupported heap snapshot layout");
+  }
+  const limits = { paths: 20, edges_per_path: 16, label_chars: 120 };
+  const count = nodes.length / nw;
+  const starts = new Uint32Array(count + 1);
+  for (let n = 0; n < count; n++) starts[n + 1] = starts[n]! + nodes[n * nw + nc]! * ew;
+  if (starts[count] !== edges.length) throw new Error("heap snapshot edge counts do not match");
+  const parent = new Int32Array(count).fill(-1), via = new Int32Array(count), depth = new Uint32Array(count);
+  const queue = new Uint32Array(count);
+  parent[0] = 0;
+  queue[0] = 0;
+  let tail = 1;
+  // Breadth first from V8's synthetic root: keep one shortest observed path per node, never a weak/shortcut link.
+  for (let head = 0; head < tail; head++) {
+    const from = queue[head]!;
+    for (let e = starts[from]!; e < starts[from + 1]!; e += ew) {
+      const type = edgeTypes[edges[e + et]!];
+      if (type === "weak" || type === "shortcut") continue;
+      const target = edges[e + to]! / nw;
+      if (!Number.isInteger(target) || target < 0 || target >= count) throw new Error("invalid heap snapshot edge target");
+      if (parent[target] !== -1) continue;
+      parent[target] = from;
+      via[target] = e;
+      depth[target] = depth[from]! + 1;
+      queue[tail++] = target;
+    }
+  }
+  let candidates = 0, omittedByDepth = 0;
+  const selected: number[] = [];
+  for (let n = 1; n < count; n++) {
+    if (parent[n] === -1 || nodes[n * nw + ns]! <= 0 || nodeTypes[nodes[n * nw + nt]!] === "synthetic") continue;
+    candidates++;
+    if (depth[n]! > limits.edges_per_path) { omittedByDepth++; continue; }
+    selected.push(n);
+    selected.sort((a, b) => nodes[b * nw + ns]! - nodes[a * nw + ns]! || a - b);
+    if (selected.length > limits.paths) selected.pop();
+  }
+  const label = (text: string): string => text.length > limits.label_chars ? `${text.slice(0, limits.label_chars - 1)}…` : text;
+  const node = (n: number): SnapshotNode => ({ id: nodes[n * nw + ni]!, type: nodeTypes[nodes[n * nw + nt]!]!,
+    name: label(strings[nodes[n * nw + nn]!]!), self_size: nodes[n * nw + ns]! });
+  const paths: ObservedRetainerPath[] = selected.map((target) => {
+    const chain = [target];
+    while (chain[chain.length - 1] !== 0) chain.push(parent[chain[chain.length - 1]!]!);
+    chain.reverse();
+    return { nodes: chain.map(node), edges: chain.slice(1).map((n) => {
+      const e = via[n]!, type = edgeTypes[edges[e + et]!]!, name = edges[e + en]!;
+      return { type, name_or_index: type === "element" || type === "hidden" ? name : label(strings[name]!) };
+    }) };
+  });
+  return { snapshot_file: path,
+    scope: "Observed in the offline census process after measurements; measuring children are excluded.",
+    selection: "One shortest root path per reachable non-synthetic node with positive shallow size; largest shallow sizes first. Weak and shortcut edges excluded. These paths do not establish retained sizes or daemon causes. Labels may be truncated.",
+    limits, candidate_paths: candidates, omitted_paths: candidates - paths.length, omitted_by_depth: omittedByDepth, paths };
+}
+
+function renderRetainerPaths(report: ReturnType<typeof observedRetainerPaths>): string {
+  const lines = ["", "## Observed retainer paths", "", report.scope, report.selection,
+    `Paths shown: ${report.paths.length}; paths omitted: ${report.omitted_paths} (${report.omitted_by_depth} exceed ${report.limits.edges_per_path} edges).`,
+    `Limits: ${report.limits.paths} paths, ${report.limits.edges_per_path} edges per path, ${report.limits.label_chars} characters per label.`,
+    `Snapshot: ${report.snapshot_file}`, ""];
+  for (const path of report.paths) lines.push("```json", JSON.stringify(path).replace(/`/g, "\\u0060"), "```", "");
+  return `${lines.join("\n")}\n`;
+}
 
 // ── the corpus ───────────────────────────────────────────────────────────────────────────────────────────────────
 
@@ -255,6 +342,47 @@ function mapByteCalibration(samples: readonly MapHeapReading[], sha: string, dat
   return { per_entry_bytes: ratio, entries, spread, census_sha: sha.slice(0, 12), census_date: date };
 }
 
+const pause = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+
+/** Collect until the heap stops moving, so work still finishing in the background is in no holder's reading. */
+async function collectUntilSteady(): Promise<void> {
+  let last = Number.POSITIVE_INFINITY;
+  for (let round = 0, steady = 0; round < 20 && steady < 2; round++) {
+    await pause(25);
+    gc!();
+    const used = process.memoryUsage().heapUsed;
+    steady = Math.abs(used - last) < 64 * 1024 ? steady + 1 : 0;
+    last = used;
+  }
+}
+
+type BoardChannel = "closed" | "issues";
+
+/** One channel's rows from a one-shot loader, and weak references to the other channel's map and first row. Its own
+ *  synchronous frame, so that no async frame keeps a stale reference to the rows that are not measured. */
+function loadBoardChannel(channel: BoardChannel): { value: unknown; entries: number; others: WeakRef<object>[] } {
+  const cache = createBoardSnapshotCache(corpusRoot, owner, repo);
+  const { closed, issues } = cache.rows!();
+  if (!cache.release!()) throw new Error("census cache still owns pending writes");
+  const [value, other] = channel === "closed" ? [closed, issues] : [issues, closed];
+  const first = other?.values().next().value;
+  return { value, entries: value?.size ?? 0, others: [other, first].filter((held) => held !== undefined).map((held) => new WeakRef<object>(held)) };
+}
+const collected = (refs: readonly WeakRef<object>[]): boolean => refs.every((ref) => ref.deref() === undefined);
+
+/** Hold one channel's rows and wait until the other channel's are collected. The wait is bounded and changes nothing
+ *  that is reachable: rows the held channel really pins outlive it, and are then counted in its reading. */
+async function holdBoardChannel(channel: BoardChannel): Promise<{ value: unknown; entries: number }> {
+  const loaded = loadBoardChannel(channel);
+  let rounds = 0;
+  for (; rounds < 60 && !collected(loaded.others); rounds++) {
+    await pause(50);
+    gc!();
+  }
+  log(`${channel} rows held: the other channel's rows ${collected(loaded.others) ? "were collected" : "are STILL REACHABLE"} after ${rounds} collections`);
+  return { value: loaded.value, entries: loaded.entries };
+}
+
 let creditMemoKeep: unknown;
 const specs: import("../src/lib/daemon-memory-census.ts").CensusHolderSpec[] = [
   {
@@ -309,20 +437,12 @@ const specs: import("../src/lib/daemon-memory-census.ts").CensusHolderSpec[] = [
   {
     name: "board snapshot cache, closed PR rows with bodies (rows().closed)", holder: "board-snapshot.closed", calibrationKey: "board.closed-pr",
     files: ["src/lib/board-snapshot-cache.ts", "src/lib/open-prs-rest.ts", "src/lib/status.ts"],
-    build: () => {
-      const closed = createBoardSnapshotCache(corpusRoot, owner, repo).rows!().closed;
-      return { value: closed, entries: closed?.size ?? 0 };
-    },
+    build: () => holdBoardChannel("closed"),
   },
   {
-    // NOT calibrated: with the daemon's module graph loaded, this reading swings between ~1 and ~37 MiB from run to run
-    // (a deferred release of the snapshot just loaded, mechanism not traced), so the live row walks the ~600 rows.
     name: "board snapshot cache, issue rows (rows().issues)", holder: "board-snapshot.issues",
     files: ["src/lib/board-snapshot-cache.ts", "src/lib/open-prs-rest.ts"],
-    build: () => {
-      const issues = createBoardSnapshotCache(corpusRoot, owner, repo).rows!().issues;
-      return { value: issues, entries: issues?.size ?? 0 };
-    },
+    build: () => holdBoardChannel("issues"),
   },
   {
     name: "gateway closed-PR seed (closedSeed() copy held by buildBatchedGithub's knownBoardPrs)", holder: "gateway.known-board-prs (not on the row)",
@@ -356,11 +476,13 @@ const only = flag("--only");
 if (only !== undefined) {
   const spec = specs.find((candidate) => candidate.name === only);
   if (!spec) throw new Error(`no census holder named ${only}`);
-  const [reading] = await census.measureHeapHolders([spec], { collect: () => gc(), heapUsed: () => process.memoryUsage().heapUsed, log });
+  const [reading] = await census.measureHeapHolders([spec], { collect: collectUntilSteady, heapUsed: () => process.memoryUsage().heapUsed, log });
   process.stdout.write(`CENSUS-READING ${JSON.stringify(reading)}\n`);
   process.exit(0);
 }
-const childArgs = (name: string): string[] => [...process.execArgv, fileURLToPath(import.meta.url), ...args.filter((arg) => arg !== "--write-calibration" && arg !== "--snapshot"), "--only", name];
+// A compile job still running on another thread keeps the objects it was given alive, and can hang process.exit
+// (NODE_EXIT_DEADLOCK_WORKAROUND_ARGS in scripts/test-tier-manifest.mjs), so a measuring child compiles on its own thread.
+const childArgs = (name: string): string[] => [...process.execArgv, "--no-concurrent-sparkplug", "--no-concurrent-recompilation", fileURLToPath(import.meta.url), ...args.filter((arg) => arg !== "--write-calibration" && arg !== "--snapshot"), "--only", name];
 for (const spec of specs) {
   if (spec.measure) continue;
   const name = spec.name;
@@ -397,16 +519,18 @@ if (bundleReading) {
   }
   calibration["source-maps.mapping-byte"] = mapByteCalibration([modules, bundleReading], sha, date);
 }
+mkdirSync(resolve(out), { recursive: true });
+let snapshotRetainers: ReturnType<typeof observedRetainerPaths> | undefined;
 if (args.includes("--snapshot")) {
-  // Optional, in THIS process only: what the holders left behind, by constructor.
   const path = writeHeapSnapshot(join(resolve(out), "census.heapsnapshot"));
   log(`heap snapshot written: ${path}`);
+  snapshotRetainers = observedRetainerPaths(path);
 }
-mkdirSync(resolve(out), { recursive: true });
 writeFileSync(join(resolve(out), "census.json"), `${JSON.stringify({ ...ranking, calibration, shape: synthetic ? shape : undefined, plan: planPath,
-  elapsed_ms: Date.now() - started, module_child: moduleReading, bundle_child: bundleReading }, null, 2)}\n`);
-writeFileSync(join(resolve(out), "census.md"), census.renderHeapCensus(ranking));
-process.stdout.write(census.renderHeapCensus(ranking));
+  elapsed_ms: Date.now() - started, module_child: moduleReading, bundle_child: bundleReading, snapshot_retainer_paths: snapshotRetainers }, null, 2)}\n`);
+const rendered = census.renderHeapCensus(ranking) + (snapshotRetainers ? renderRetainerPaths(snapshotRetainers) : "");
+writeFileSync(join(resolve(out), "census.md"), rendered);
+process.stdout.write(rendered);
 if (writeCalibration) {
   const file = join(ROOT, "src", "lib", "daemon-memory-census.ts");
   const text = readFileSync(file, "utf8");

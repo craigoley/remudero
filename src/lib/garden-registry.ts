@@ -18,7 +18,7 @@ import { redactProofOutput } from "./proofExecutor.js";
 import { RmdError } from "./errors.js";
 import { inboxGardenerMode } from "./inbox-retirement.js";
 import { execFileRouted } from "./spawn-helper.js";
-import { readFileSync, readdirSync } from "node:fs";
+import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { homedir, setPriority as osSetPriority } from "node:os";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -26,7 +26,7 @@ import { CHILD_ENTRY_SPAWNED_STEP, childEntryArgv, childEntrySpawnedRow } from "
 import { checkoutHeadStamp } from "./checkout-head.js";
 import { CI_FRICTION_LEDGER_STEPS, ciFrictionRoundsFromLedger, ciFrictionShadowJournalName, gitCiFrictionOwnerSearch, journaledAddedByPr, priceCiFrictionCauses, readCiFrictionLedgerRecords, readGateFireRateReport, withoutBirthRounds, type CiFrictionGit } from "./ci-friction-gardener.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
-import { GARDEN_LEDGER_BUCKET_MS, gardenLedgerBucket, type GardenerDeps } from "./gardener.js";
+import { GARDEN_LEDGER_BUCKET_MS, gardenLedgerBucket, gardenPassDue, type GardenerDeps } from "./gardener.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { runFlakeIncidentGardener } from "./flake-incident-gardener.js";
 import { FLOW_GARDENER_FAILED_STEP, FLOW_WOULD_FILE_STEP, flowCiGateReader, flowCiReader, flowOpenQueueReader, flowPassDue, runFlowGardener, type AdmissionFlowInput } from "./flow-gardener.js";
@@ -35,6 +35,7 @@ import { FLEET_STANDARD_FAILED_STEP, fleetStandardDue, runFleetStandardPass, typ
 import { HOST_RESOURCE_MIN_INTERVAL_MS } from "./host-resource-gardener.js";
 import { OVERSEER_MIN_INTERVAL_MS } from "./gardener-overseer.js";
 import { readOriginMainSha } from "./inbox.js";
+import { plainLanguageGardenSpec, PROSE_LOAD_SCRIPT, runPlainLanguageGarden } from "./plain-language-gardener.js";
 import {
   ISSUE_REVALIDATION_FAILED_STEP, ISSUE_REVALIDATION_MIN_INTERVAL_MS, runIssueRevalidationGarden, type IssueRevalidationPolicy, type IssueRevalidationPorts,
 } from "./issue-revalidation-garden.js";
@@ -47,7 +48,7 @@ import {
 } from "./selector-shadow-gardener.js";
 import { escalateAsync, ghIssueGatewayAsync, type AsyncIssueGateway } from "./escalate.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
-import { runRefreshShortRunMisses } from "./refresh-short-run-misses.js";
+import { countMainMerges, runRefreshShortRunMisses } from "./refresh-short-run-misses.js";
 import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
 import { awaitMemoryAdmission, endDeferralStreak, type AdmissionPorts } from "./host-memory-admission.js";
 import { readHostLoad, TEST_RUN_HEADROOM_CORES, type HostLoad } from "./test-slot.js";
@@ -73,7 +74,6 @@ export const REGISTERED_GARDEN_NAMES = [
   "overseer",
   // W1-T5361: the machine-filing judge, in the slot its in-process starter held (its git work froze the loop).
   "machine-judge",
-  "hot-file",
   "host-resource",
   "backlog",
   // W1-T5454: the scout files the recurring failure-shaped ledger step no task or scorecard covers.
@@ -100,6 +100,7 @@ export const REGISTERED_GARDEN_NAMES = [
   "papercuts",
   // A Claude release the watch cleared is tried, adopted, rolled back and pruned from committed evidence.
   "model-adoption",
+  "docs",
 ] as const;
 
 export type RegisteredGardenName = (typeof REGISTERED_GARDEN_NAMES)[number];
@@ -264,14 +265,21 @@ export function gardenCpuBudget(load: HostLoad, runningShare: number): number {
   return Math.max(1, cores - TEST_RUN_HEADROOM_CORES - Math.max(0, busy - runningShare));
 }
 
+/** The minute over which the host's load is averaged. A pass's CPU share is averaged over at least as long, so the two compare,
+ *  and a line that waits for room reads the load again this often. */
+const GARDEN_LOAD_WINDOW_MS = 60_000;
+
 /**
  * W1-T15725: share the host across all garden starters by MEASURED CPU, not a count of passes. #2026-12-02 05:38-06:36Z:
  * export (47 s of CPU in 2,580 s) and gate (148 s in 2,338 s) held both slots of the fixed width of two while test
  * waited 46 min for a 7.7 s pass. Each pass is charged its garden's CPU share from its last pass (CPU over the time from
- * its process start to its settle), and passes start in queue order while the running shares fit
- * {@link gardenCpuBudget}. The first pass that does not fit waits for running passes to settle, and no later pass
- * starts ahead of it, so none starves; with nothing running, the first pass always starts. A busy garden keeps its own
- * pending pass. With a `stateDir`, the shares outlive the daemon ({@link GARDEN_CPU_SHARES_FILE}).
+ * its process start to its settle, or over {@link GARDEN_LOAD_WINDOW_MS} when it was shorter), and passes start in queue order while the running shares fit
+ * {@link gardenCpuBudget}. The first pass that does not fit waits until a running pass settles or the host has more room,
+ * and no later pass starts ahead of it, so none starves; with nothing running, the first pass always starts. A busy garden
+ * keeps its own pending pass, so its timer never asks again: the line looks by itself. With a `stateDir`, the shares outlive the
+ * daemon ({@link GARDEN_CPU_SHARES_FILE}). 2026-12-31: passes that used about 0.1 of a core stood up to 46 minutes behind four or
+ * five others like them. A pass that finds nothing to do spends two seconds starting, so it was charged most of a core, and so
+ * was that garden's next pass however long it ran.
  */
 export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: {
   load?: () => HostLoad; nowMs?: () => number; stateDir?: string; log?: (step: string, extra?: Record<string, unknown>) => void;
@@ -319,13 +327,15 @@ export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: {
         running.delete(slot);
         const elapsedMs = startedMs === undefined ? 0 : nowMs() - startedMs;
         if (cpuMs !== undefined && elapsedMs > 0) {
-          shares.set(next.name, cpuMs / elapsedMs);
+          shares.set(next.name, cpuMs / Math.max(elapsedMs, GARDEN_LOAD_WINDOW_MS));
           if (sharesPath !== undefined) save(sharesPath);
         }
         admit();
       });
   };
+  let recheck: ReturnType<typeof setTimeout> | undefined;
   const admit = (): void => {
+    clearTimeout(recheck);
     if (pending.length === 0) return;
     const room = gardenCpuBudget(load(), runningShare());
     while (pending.length > 0) {
@@ -336,7 +346,11 @@ export function cpuShareGardenPassSpawn(spawnPass: GardenPassSpawn, opts: {
         continue;
       }
       const share = shares.get(next.name) ?? UNMEASURED_GARDEN_CPU_SHARE;
-      if (running.size > 0 && runningShare() + share > room) return;
+      if (running.size > 0 && runningShare() + share > room) {
+        recheck = setTimeout(admit, GARDEN_LOAD_WINDOW_MS);
+        recheck.unref?.();
+        return;
+      }
       pending.shift();
       start(next, share);
     }
@@ -390,7 +404,7 @@ export function gardenSchedule(name: RegisteredGardenName): GardenSchedule {
   if (name === "flow-remedy") return { intervalFor: sameInterval, minIntervalMs: HOST_RESOURCE_MIN_INTERVAL_MS, hourly: false };
   if (name === "overseer") return { intervalFor: (i) => Math.max(i, OVERSEER_MIN_INTERVAL_MS), minIntervalMs: 0, hourly: false };
   if (name === "scout") return { intervalFor: (i) => Math.max(i, SCOUT_MIN_INTERVAL_MS), minIntervalMs: 0, hourly: false };
-  if (name === "flow" || name === "fix-lane" || name === "papercuts") return { intervalFor: (i) => Math.max(i, FLOW_DUE_PROBE_INTERVAL_MS), minIntervalMs: 0, hourly: false };
+  if (name === "flow" || name === "fix-lane" || name === "papercuts" || name === "docs") return { intervalFor: (i) => Math.max(i, FLOW_DUE_PROBE_INTERVAL_MS), minIntervalMs: 0, hourly: false };
   if (name === "issue-revalidation") {
     return { intervalFor: (i) => Math.max(i, ISSUE_REVALIDATION_MIN_INTERVAL_MS), minIntervalMs: ISSUE_REVALIDATION_MIN_INTERVAL_MS, hourly: false };
   }
@@ -401,12 +415,14 @@ export function gardenSchedule(name: RegisteredGardenName): GardenSchedule {
  * ADAPTIVE PACING for a garden whose result depends on something no cheap local probe can see (GitHub's CI
  * runs, a model's verdicts). Each pass records whether it found anything new. While passes keep finding
  * nothing, the garden waits half its quiet span before the next one, so the wait grows with the
- * quiet and has no fixed ceiling, and a pass that finds something snaps it back to every poll. A cheap
+ * quiet, up to {@link GARDEN_LONGEST_WAIT_MS}, and a pass that finds something snaps it back to every poll. A cheap
  * `inputs` stamp (a commit, a file's mtime) snaps it back without waiting for a pass at all.
  * OBSERVED 2026-10-09 on the fleet host: selector-shadow passed 42 times an hour (about 35 s each), and 5
  * of them saw a new CI run; machine-judge passed 43 times an hour and ledgered nothing at all.
  */
 export const GARDEN_QUIET_BACKOFF_DIVISOR = 2;
+/** Operator ruling 2026-12-28: gardeners set their own pace, and none of them waits longer than this. */
+export const GARDEN_LONGEST_WAIT_MS = 6 * 60 * 60_000;
 
 export interface GardenPacing {
   lastPassAt: string;
@@ -436,11 +452,16 @@ export function readGardenPacing(stateDir: string, name: PacedGardenName, reposi
   }
 }
 
+/** How long a paced garden waits after its last pass: half its quiet span, and never more than the operator allows. */
+export function gardenQuietWaitMs(pacing: GardenPacing): number {
+  const quiet = Math.max(0, Date.parse(pacing.lastPassAt) - Date.parse(pacing.lastNewAt));
+  return Math.min(quiet / GARDEN_QUIET_BACKOFF_DIVISOR, GARDEN_LONGEST_WAIT_MS);
+}
+
 /** Whether the paced garden is due: no record, changed inputs, or half its quiet span has passed. */
 function gardenQuietSpanDue(pacing: GardenPacing, clock: Clock): boolean {
   const last = Date.parse(pacing.lastPassAt); // expiring-fixture: exempt -- written by recordGardenPacing from the injected clock; tests derive it from that clock.
-  const quiet = Math.max(0, last - Date.parse(pacing.lastNewAt));
-  return clock.now() - last >= quiet / GARDEN_QUIET_BACKOFF_DIVISOR;
+  return clock.now() - last >= gardenQuietWaitMs(pacing);
 }
 
 export function gardenPacingDue(stateDir: string, name: RegisteredGardenName, opts: { clock?: Clock; inputs?: () => string; repository?: string } = {}): boolean {
@@ -476,6 +497,54 @@ export function recordGardenPacing(stateDir: string, name: PacedGardenName, foun
   const pacing: GardenPacing = { lastPassAt: at, lastNewAt: found || prior === undefined ? at : prior.lastNewAt,
     ...(opts.inputs === undefined ? {} : { inputs: opts.inputs }) };
   writeAtomic(gardenPacingPath(stateDir, name, opts.repository), JSON.stringify(pacing) + "\n");
+}
+
+/** W1-T19794: the gardens that keep their own pace: a pass that finds nothing new makes the next one wait longer, also when
+ *  main moved. Operator ruling 2026-12-28; stuck-state, host-resource and gate stay out of it by the same ruling. These
+ *  were chosen by replaying their recorded passes; plan, backlog, redesign and machine-judge stay out, since tasks wait on them. */
+export const OWN_PACE_GARDENS: ReadonlySet<RegisteredGardenName> = new Set<RegisteredGardenName>(["ci-friction", "config", "scout"]);
+
+/** Rows a pass writes whether or not it learned anything. A row that is not listed counts as a finding, so a new one never
+ *  slows its garden down unseen. */
+const ROUTINE_GARDEN_ROWS: ReadonlySet<string> = new Set([
+  "github_app.token_refreshed", "run_child.main_thread_cpu", "private_records.off",
+  "ci-friction.stage", "ci-friction.own_red_dropped", "ci-friction.own_red_unread", "ci-friction.pass", "ci-friction.plan_destination",
+  "config.randomised_recommendations_unread",
+  "scout.repeats_read",
+]);
+
+/** Whether a row says its pass found something new. A scorecard is written by every pass, so it counts only with a filing,
+ *  or with one that was refused or failed and has to be tried again. */
+export function gardenRowIsFinding(step: string, row: Record<string, unknown> = {}): boolean {
+  if (!step.endsWith(".scorecard")) return !ROUTINE_GARDEN_ROWS.has(step);
+  return typeof row.pr_url === "string" || [row.waiting, row.filing_failed, row.landing_refused, row.mint_timed_out].some((told) => told !== undefined);
+}
+
+/** W1-T19794: the switch that gives every garden, or with `-<name>` one garden, the pace its inputs alone set. */
+export const GARDEN_OWN_PACE_OFF = "GARDEN_OWN_PACE_OFF";
+
+/** Whether `name` keeps its own pace: it is one of {@link OWN_PACE_GARDENS} and no switch file turns that off. */
+export function gardenKeepsOwnPace(stateDir: string, name: RegisteredGardenName): boolean {
+  return OWN_PACE_GARDENS.has(name) && ![GARDEN_OWN_PACE_OFF, `${GARDEN_OWN_PACE_OFF}-${name}`].some((off) => existsSync(join(stateDir, off)));
+}
+
+/** Whether the garden's own pace holds a pass whose inputs changed: its last passes found nothing and half that quiet
+ *  span has not passed yet. */
+export function gardenOwnPaceHolds(stateDir: string, name: RegisteredGardenName, clock: Clock = systemClock): boolean {
+  if (!gardenKeepsOwnPace(stateDir, name)) return false;
+  const pacing = readGardenPacing(stateDir, name);
+  return pacing !== undefined && !gardenQuietSpanDue(pacing, clock);
+}
+
+/** What a `garden.pass` row says about the pace: whether the pass found something, and how long the garden waits after it. */
+export interface GardenPaceFields { found: boolean; wait_ms?: number }
+
+/** W1-T19794: the pace a garden's newest pass recorded, or undefined when that pass, begun at `startedMs`, recorded none.
+ *  `wait_ms` is there only for a garden that keeps its own pace, since no other one waits. */
+export function gardenPaceFields(stateDir: string, name: RegisteredGardenName, startedMs: number): GardenPaceFields | undefined {
+  const pacing = readGardenPacing(stateDir, name);
+  if (pacing === undefined || Date.parse(pacing.lastPassAt) < startedMs) return undefined;
+  return { found: pacing.lastNewAt === pacing.lastPassAt, ...(gardenKeepsOwnPace(stateDir, name) ? { wait_ms: Math.round(gardenQuietWaitMs(pacing)) } : {}) };
 }
 
 /** Persistent low-yield pacing at the same production pass/probe boundary. Capture inputs BEFORE
@@ -541,6 +610,8 @@ export interface GardenOffLoopWiring {
    *  new work, and a garden pass that starts under it is new work the recycle then waits for. Absent, or a read that
    *  throws, schedules passes as before; an operator PAUSE is never a recycle PAUSE. */
   recyclePaused?: () => boolean;
+  /** W1-T19794: what the pass that just ended left in its pacing record ({@link gardenPaceFields}), for its `garden.pass` row. */
+  pace?: (startedMs: number) => GardenPaceFields | undefined;
 }
 
 export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: number, wiring: GardenOffLoopWiring): { stop: () => void } {
@@ -648,6 +719,7 @@ export function startGardenOffLoop(name: RegisteredGardenName, intervalMs: numbe
       const executionMs = deferred || admittedMs === undefined ? null : Math.max(0, finishedMs - admittedMs);
       const cpuFields = cpu === undefined ? {} : { cpuMs: cpu.cpuMs, descendantCpuMs: cpu.descendantCpuMs };
       wiring.log(GARDEN_PASS_STEP, { name, passId, ms: finishedMs - startedMs, queueMs, executionMs, exit, ...cpuFields,
+        ...(exit === 0 ? wiring.pace?.(startedMs) : {}),
         ...(deferred ? { reason: outcome.reason } : {}), ...(error === undefined ? {} : { error }),
         ...(report ? { signal: report.signal, output_retention: report.retained.evidence,
           stderr: report.retained.chunks.join("") } : failedExit) });
@@ -823,26 +895,26 @@ function withoutTsxLoader(execArgv: readonly string[]): string[] {
 }
 
 /**
- * W1-T8778: the node argv for one garden child. With no caller-given execArgv/entry (`implicit`) and a current
- * precompiled run-task bundle (childEntryArgv), the child runs it under plain node: the inherited tsx loader flags
- * are dropped, the heap cap follows every other flag, and no tsx cache is opened. Any other answer, and any
- * explicit execArgv/entry, runs exactly as before. Either way `child_entry.spawned` records the kind and why.
+ * Resolve the garden's run-task entry and loader together. Explicit callers can supply an invocation
+ * or a source fallback for a missing bundle. The daemon lets the resolver supply both.
  */
 export function gardenChildNodeArgv(
   name: string,
   args: readonly string[],
   heapLimitMb: number,
-  inherited: { execArgv: readonly string[]; entry: string },
+  fallback: { execArgv: readonly string[]; entry?: string } | undefined,
   implicit: boolean,
   log: (step: string, extra?: Record<string, unknown>) => void,
   root: string = HARNESS_ROOT,
 ): string[] {
   const cap = `--max-old-space-size=${heapLimitMb}`;
-  const legacy = [...inherited.execArgv, cap, inherited.entry, "garden", "run", name, ...args];
-  if (!implicit) return legacy;
-  const launch = childEntryArgv(root, "run-task", "src/run-task.ts", ["garden", "run", name, ...args], undefined, { log });
+  const childArgs = ["garden", "run", name, ...args];
+  const explicit = fallback?.entry === undefined ? undefined : [...fallback.execArgv, cap, fallback.entry, ...childArgs];
+  if (!implicit && explicit) return explicit;
+  const launch = childEntryArgv(root, "run-task", "src/run-task.ts", childArgs, undefined, { log });
   log(CHILD_ENTRY_SPAWNED_STEP, childEntrySpawnedRow("run-task", `garden run ${name}`, launch));
-  return launch.kind === "bundle" ? [...withoutTsxLoader(inherited.execArgv), cap, ...launch.argv] : legacy;
+  if (launch.kind === "tsx" && explicit) return explicit;
+  return [...(fallback ? withoutTsxLoader(fallback.execArgv) : []), cap, ...launch.argv];
 }
 
 /** W1-T16903: the garden children this process started and has not reaped. A pass runs its git reads synchronously, so
@@ -864,8 +936,8 @@ function endGardenChildrenOnExit(child: ChildProcess): void {
 }
 
 /**
- * The production pass: `rmd garden run <name>` as a child of THIS process's own node and loader, so the
- * child runs the same source tree and inherits the same config root, state and ledger actor. Self-sync is
+ * The production pass: `rmd garden run <name>` in a child with its own entry and loader. It uses
+ * this source tree and inherits the config root, state and ledger actor. Self-sync is
  * skipped in the child: the parent already decided which code it runs. The child runs under
  * {@link GARDEN_CHILD_HEAP_LIMIT_MB}, niced, and in the idle IO class where an `ionice` binary exists. In a
  * daemon-owned process each child also holds a "garden" host-memory reservation for its lifetime (about 1 GB each,
@@ -893,8 +965,9 @@ export function childGardenPassSpawn(
   } = {},
 ): GardenPassSpawn {
   const execPath = opts.execPath ?? process.execPath;
-  const execArgv = opts.execArgv ?? process.execArgv;
-  const entry = opts.entry ?? process.argv[1] ?? "";
+  const explicit = opts.execArgv !== undefined || opts.entry !== undefined
+    ? { execArgv: opts.execArgv ?? [], entry: opts.entry }
+    : undefined;
   const heapLimitMb = opts.heapLimitMb ?? GARDEN_CHILD_HEAP_LIMIT_MB;
   const setPriority = opts.setPriority ?? osSetPriority;
   const log = opts.log ?? ((step, extra) => void process.stderr.write(`${JSON.stringify({ step, ...extra })}\n`));
@@ -933,8 +1006,7 @@ export function childGardenPassSpawn(
       return null;
     }
     return new Promise<number | null>((resolve, reject) => {
-      // The cap follows the inherited flags: V8 takes the last `--max-old-space-size` it is given.
-      const nodeArgv = gardenChildNodeArgv(name, args, heapLimitMb, { execArgv, entry }, opts.execArgv === undefined && opts.entry === undefined, log);
+      const nodeArgv = gardenChildNodeArgv(name, args, heapLimitMb, explicit, explicit === undefined, log);
       const child = spawn(execPath, nodeArgv, {
         cwd: opts.cwd,
         env: { ...(opts.env ?? process.env), [SELF_SYNC_GUARD_ENV]: "1",
@@ -1156,6 +1228,7 @@ export function selectorShadowGardenPass(
     // W1-T18396: when they break main too often it switches every run back to the whole suite and says so once.
     try {
       await runRefreshShortRunMisses({ owner, repo, stateDir: d.stateDir, log: d.log, mainFailures, readJson: io.readJson, readZip: io.readZip, clock: d.clock,
+        mainMerges: (since, until) => countMainMerges(d.repoRoot, since, until),
         escalate: (notice) => escalateAsync(notice, { issues: io.issues ?? ghIssueGatewayAsync(owner, repo),
           ledgerPath: join(d.stateDir, LEDGER_FILENAME), runId: notice.taskId }) });
     } catch (e) {
@@ -1170,13 +1243,18 @@ export function selectorShadowGardenPass(
   return Object.assign(pass, { due: () => gardenPacingDue(d.stateDir, "selector-shadow", { clock: d.clock }) });
 }
 
-/** An established ledger uses the shared rotation digests. A fresh instance may only have live rows. */
+/** An established ledger uses the shared rotation digests. A fresh instance may only have live rows.
+ *  An archive rotated away mid-read is read once more; one still on disk and unreadable is the failure. */
 async function readShadowCiFrictionLedger(stateDir: string) {
   if (ledgerRotationEntries(readdirSync(stateDir), stateDir).length > 0) return readCiFrictionLedgerRecords(stateDir);
   const stepNames = CI_FRICTION_LEDGER_STEPS.map((step) => JSON.stringify(step));
-  const read = await readLedgerUnionRawLinesAsync(stateDir, { refuseIncomplete: true,
-    keep: (line) => line.includes('"head_sha"') || stepNames.some((step) => line.includes(step)) });
-  if (!read.ok) throw new Error(`ci-friction ledger union unreadable: unread ledger file(s): ${read.unread.join(", ")}`);
+  const keep = (line: string): boolean => line.includes('"head_sha"') || stepNames.some((step) => line.includes(step));
+  let read = await readLedgerUnionRawLinesAsync(stateDir, { refuseIncomplete: true, keep });
+  if (!read.ok && read.unread.every((path) => !existsSync(path))) {
+    read = await readLedgerUnionRawLinesAsync(stateDir, { refuseIncomplete: true, keep });
+  }
+  const unreadable = read.ok ? [] : read.unread.filter((path) => existsSync(path));
+  if (unreadable.length > 0) throw new Error(`ci-friction ledger union unreadable: unread ledger file(s): ${unreadable.join(", ")}`);
   return parseLedger(read.rawLines.join("\n"));
 }
 
@@ -1222,6 +1300,8 @@ export function flowGardenPass(
   const minutes = io.shadow ? undefined : io.minutes;
   const standard = io.shadow || io.standard === undefined ? undefined
     : { ...io.standard, stateDir: d.stateDir, clock: d.clock, log: d.log, readJson: io.readJson ?? ((args: string[]) => ghJsonAsync(args)) };
+  // W1-T12044: the self pass also hosts the daily plain-language garden, on the flow checkout, whose every land is a new task file.
+  const plain = io.shadow || !existsSync(join(d.repoRoot, PROSE_LOAD_SCRIPT)) ? undefined : plainLanguageGardenSpec(d, { mintTaskId });
   const pass = async (): Promise<void> => {
     const deps: GardenerDeps = shadowRepository === undefined ? d
       : { ...d, log: (step, extra = {}) => d.log(step, { ...extra, repository: shadowRepository }) };
@@ -1237,6 +1317,13 @@ export function flowGardenPass(
     } catch (e) {
       deps.log(FLOW_GARDENER_FAILED_STEP, { error: String((e as Error)?.message ?? e) });
     }
+    if (plain !== undefined) {
+      try {
+        await runPlainLanguageGarden(plain, d);
+      } catch (e) {
+        d.log(`${plain.name}.gardener_failed`, { error: String((e as Error)?.message ?? e) });
+      }
+    }
     if (standard !== undefined && fleetStandardDue(standard, d.clock)) {
       try {
         await runFleetStandardPass(standard);
@@ -1251,7 +1338,7 @@ export function flowGardenPass(
       d.log(ACTIONS_MINUTES_FAILED_STEP, { stage: "pass", error: String((e as Error)?.message ?? e) });
     }
   };
-  return Object.assign(pass, { due: () => flowPassDue(d.stateDir, d.clock, shadowRepository) ||
+  return Object.assign(pass, { due: () => flowPassDue(d.stateDir, d.clock, shadowRepository) || (plain !== undefined && gardenPassDue(plain, d)) ||
     (minutes !== undefined && actionsMinutesDue(d.stateDir, d.clock)) || (standard !== undefined && fleetStandardDue(standard, d.clock)) });
 }
 

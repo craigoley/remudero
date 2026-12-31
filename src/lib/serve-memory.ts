@@ -357,6 +357,8 @@ export {
 /** The `serve.memory` row's fields. A null limit/free/headroom means the cgroup was unreadable. */
 export interface ServeMemorySample {
   rss_bytes: number;
+  swap_bytes?: number;
+  swap_reason?: string;
   heap_used_bytes: number;
   heap_total_bytes: number;
   external_bytes: number;
@@ -365,10 +367,36 @@ export interface ServeMemorySample {
   free_bytes: number | null;
   headroom: number | null;
   holders: HolderReading[];
-  /** rss less the main heap, its external memory and every sized worker heap: what no reading names. */
-  unattributed_bytes: number;
+  /** RSS plus swap less committed heap and external bytes, when every term was read. */
+  unattributed_bytes?: number;
+  unattributed_basis?: "rss-plus-swap-less-committed-heaps-and-external";
+  unattributed_omitted?: string;
   /** W1-T18664: serve's child processes. They share the container's limit but are outside `rss_bytes`, so no holder names them. */
   child_processes?: ChildProcessMemory[];
+  /** W1-T19768: how old this process is and the commit it runs, so readings of one age compare and a change of size has a commit. */
+  uptime_s?: number;
+  boot_head_sha?: string;
+}
+
+interface ServeMemorySamplingOptions {
+  usage?: () => NodeJS.MemoryUsage;
+  headroom?: () => CgroupHeadroom | undefined;
+  readStatus?: () => string;
+  workerHeaps?: readonly HolderReading[];
+}
+
+function readServeSwap(readStatus = () => readFileSync("/proc/self/status", "utf8")) {
+  let status: string;
+  try {
+    status = readStatus();
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException)?.code;
+    const reason = code ?? String((error as Error)?.message ?? error).slice(0, 80);
+    return { swap_reason: `unreadable:${reason}` };
+  }
+  const kib = /^VmSwap:[ \t]+(\d+)[ \t]+kB[ \t]*$/m.exec(status)?.[1];
+  const bytes = Number(kib) * 1024;
+  return Number.isSafeInteger(bytes) ? { swap_bytes: bytes } : { swap_reason: "missing-or-invalid:VmSwap" };
 }
 
 /**
@@ -377,11 +405,12 @@ export interface ServeMemorySample {
  */
 export function sampleServeMemory(
   holders: readonly MemoryHolder[],
-  opts: { usage?: () => NodeJS.MemoryUsage; headroom?: () => CgroupHeadroom | undefined; workerHeaps?: readonly HolderReading[] } = {},
+  opts: ServeMemorySamplingOptions = {},
 ): ServeMemorySample {
   const usage = (opts.usage ?? process.memoryUsage)();
+  const swap = readServeSwap(opts.readStatus);
   const headroom = (opts.headroom ?? readCgroupHeadroom)();
-  return memorySample(usage, headroom, holders.map((holder) => holderReading(holder, () => holder.size())), opts.workerHeaps ?? []);
+  return memorySample(usage, swap, headroom, holders.map((holder) => holderReading(holder, () => holder.size())), opts.workerHeaps ?? []);
 }
 
 /**
@@ -390,11 +419,11 @@ export function sampleServeMemory(
  */
 export async function sampleServeMemorySliced(
   holders: readonly MemoryHolder[],
-  opts: { usage?: () => NodeJS.MemoryUsage; headroom?: () => CgroupHeadroom | undefined; workerHeaps?: readonly HolderReading[];
-    turn?: YieldTurn } = {},
+  opts: ServeMemorySamplingOptions & { turn?: YieldTurn } = {},
 ): Promise<ServeMemorySample> {
   const turn = opts.turn ?? nextTurn;
   const usage = (opts.usage ?? process.memoryUsage)();
+  const swap = readServeSwap(opts.readStatus);
   const headroom = (opts.headroom ?? readCgroupHeadroom)();
   const readings: HolderReading[] = [];
   for (const holder of holders) {
@@ -402,7 +431,7 @@ export async function sampleServeMemorySliced(
     const sliced = holder.sizeSliced;
     readings.push(sliced ? await holderReadingAsync(holder, () => sliced.call(holder, turn)) : holderReading(holder, () => holder.size()));
   }
-  return memorySample(usage, headroom, readings, opts.workerHeaps ?? []);
+  return memorySample(usage, swap, headroom, readings, opts.workerHeaps ?? []);
 }
 
 function holderName(holder: MemoryHolder): Pick<HolderReading, "name" | "kind" | "view"> {
@@ -425,11 +454,11 @@ async function holderReadingAsync(holder: MemoryHolder, size: () => Promise<Memo
   }
 }
 
-function memorySample(usage: NodeJS.MemoryUsage, headroom: CgroupHeadroom | undefined, readings: HolderReading[],
+function memorySample(usage: NodeJS.MemoryUsage, swap: ReturnType<typeof readServeSwap>, headroom: CgroupHeadroom | undefined, readings: HolderReading[],
   workerHeaps: readonly HolderReading[]): ServeMemorySample {
-  const workerBytes = workerHeaps.reduce((sum, reading) => sum + reading.bytes, 0);
-  return {
+  const sample: ServeMemorySample = {
     rss_bytes: usage.rss,
+    ...swap,
     heap_used_bytes: usage.heapUsed,
     heap_total_bytes: usage.heapTotal,
     external_bytes: usage.external,
@@ -438,8 +467,20 @@ function memorySample(usage: NodeJS.MemoryUsage, headroom: CgroupHeadroom | unde
     free_bytes: headroom?.freeBytes ?? null,
     headroom: headroom?.fraction ?? null,
     holders: readings.concat(workerHeaps),
-    unattributed_bytes: usage.rss - usage.heapTotal - usage.external - workerBytes,
+    unattributed_basis: "rss-plus-swap-less-committed-heaps-and-external",
   };
+  if (swap.swap_bytes === undefined) {
+    sample.unattributed_omitted = `swap-unread:${swap.swap_reason}`;
+    return sample;
+  }
+  const unread = workerHeaps.find((reading) => reading.error !== undefined || !Number.isFinite(reading.bytes));
+  if (unread) {
+    sample.unattributed_omitted = `worker-heap-unread:${unread.name}:${unread.error ?? "non-finite byte count"}`;
+    return sample;
+  }
+  const workerBytes = workerHeaps.reduce((sum, reading) => sum + reading.bytes, 0);
+  sample.unattributed_bytes = usage.rss + swap.swap_bytes - usage.heapTotal - usage.external - workerBytes;
+  return sample;
 }
 
 /** One `serve.memory_relieved` row: which holder, why (tier and headroom), and what it held. */

@@ -73,6 +73,13 @@ export function extractTaskTrailerId(body: string): string | undefined {
   return matches.length ? matches[matches.length - 1][1] : undefined;
 }
 
+/** Read the last body trailer for PR attribution. Callers with a PR number reject foreign synthetic ids. */
+export function reviewTaskTrailerId(body: string, prNumber: number | undefined): string | undefined {
+  const taskId = extractTaskTrailerId(body);
+  const synthetic = /^PR-(\d+)$/.exec(taskId ?? "");
+  return prNumber !== undefined && synthetic && Number(synthetic[1]) !== prNumber ? undefined : taskId;
+}
+
 /** A positive record from the plan-only filing flows (`pr.opened` with `plan_only: true`). W1-T14902 moved it, with
  *  {@link resolveReviewTaskId}, from tick-read-worker.ts (which re-exports both) so the one PR task resolver reuses them. */
 export function isPlanOnlyFilingPr(ledger: ReadonlyArray<Record<string, unknown>>, prUrl: string): boolean {
@@ -81,15 +88,16 @@ export function isPlanOnlyFilingPr(ledger: ReadonlyArray<Record<string, unknown>
 
 /**
  * Resolve the task identity shared by the direct review path and the open-PR board path.
- * An exact trailer wins; a positively identified plan-only filing is intentionally
+ * An applicable trailer wins; a positively identified plan-only filing is intentionally
  * unattributed; otherwise the fleet's task-bearing run branch is the safe fallback.
  */
 export function resolveReviewTaskId(
   body: string,
   headRefName: string,
   planOnlyFiling: boolean,
+  prNumber?: number,
 ): string | undefined {
-  const fromTrailer = extractTaskTrailerId(body);
+  const fromTrailer = reviewTaskTrailerId(body, prNumber);
   if (fromTrailer) return fromTrailer;
   if (planOnlyFiling) return undefined;
   return taskIdFromRunBranch(headRefName);

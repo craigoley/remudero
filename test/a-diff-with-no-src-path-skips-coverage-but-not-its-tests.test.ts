@@ -104,7 +104,7 @@ function evalIf(expr: string | undefined, outputs: Record<string, Record<string,
 
 /** One runner workspace shared by every step of one job, as Actions shares its checkout. `scripts`,
  *  `src` and `node_modules` are the repo's own; `git`, `npm` and `npx` are stubs (`git diff`
- *  answers `files`). A step run with `stubNode` sees a `node` that only records its arguments. */
+ *  answers `files`). A step run with `stubNode` sees a `node` that logs calls and can simulate selection output and status. */
 function workspace(files: string[]) {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1t5699-`));
   for (const d of ["bin", "node-bin"]) mkdirSync(join(dir, d));
@@ -118,7 +118,11 @@ function workspace(files: string[]) {
   stub(join(dir, "bin", "git"), `case "$1" in fetch) exit 0 ;; diff) cat "${join(dir, "diff.txt")}" ;; *) exit 1 ;; esac`);
   stub(join(dir, "bin", "npm"), `echo "npm $*" >> "${log}"`);
   stub(join(dir, "bin", "npx"), `echo "npx $*" >> "${log}"`);
-  stub(join(dir, "node-bin", "node"), `echo "node $*" >> "${log}"`);
+  stub(join(dir, "node-bin", "node"), `echo "node $*" >> "${log}"
+if [[ " $* " == *" --select-all "* && -n "\${STUB_NODE_STDOUT:-}" ]]; then
+  printf '%s\\n' "$STUB_NODE_STDOUT"
+fi
+exit "\${STUB_NODE_STATUS:-0}"`);
   const run = (body: string, subs: Record<string, string> = {}, opts: { stubNode?: boolean; env?: Record<string, string> } = {}) => {
     let text = body;
     for (const [from, to] of Object.entries(subs)) text = text.replaceAll(from, to);
@@ -155,14 +159,14 @@ function workspace(files: string[]) {
 }
 
 /** coverage-shard N/CI_COVERAGE_SHARD_COUNT on a pull request: the real classify step, then the real "Test with coverage". */
-function coverageShard(files: string[], shard: number) {
+function coverageShard(files: string[], shard: number, env?: Record<string, string>) {
   const ws = workspace(files);
   const classify = ws.run(step("coverage-ratchet", (s) => s.id === "classify").run!);
   assert.equal(classify.status, 0, classify.all);
   const tested = ws.run(
     step("coverage-ratchet", (s) => (s.name ?? "").startsWith("Test with coverage")).run!,
     { "${{ steps.classify.outputs.class }}": classify.outputs.class ?? "", "${{ matrix.shard }}": String(shard) },
-    { stubNode: true },
+    { stubNode: true, env },
   );
   return { cls: classify.outputs.class, tested, dir: ws.dir };
 }
@@ -333,4 +337,26 @@ test("W1-T16467 criterion 3: the SOURCE arm is refused at its empty-selection ch
   assert.notEqual(tested.status, 0, tested.all);
   assert.match(tested.all, /duration-balanced test selection returned no files; refusing an empty coverage shard/);
   assert.equal(existsSync(join(dir, "coverage", "raw")), false, "the step stopped before the mapfile line and the mkdir after it");
+});
+
+test("W1-T19972 criterion 1: a SOURCE shard whose selection exits non-zero is refused before the coverage run", () => {
+  const { cls, tested, dir } = coverageShard(["src/lib/leaf.ts"], 1, {
+    STUB_NODE_STATUS: "2",
+    STUB_NODE_STDOUT: "test/partial.test.ts",
+  });
+  assert.equal(cls, "SOURCE");
+  assert.match(tested.calls, /^node scripts\/test-tier-manifest\.mjs --select-all /m);
+  assert.equal(tested.status, 1, tested.all);
+  assert.match(tested.all, /duration-balanced test selection failed; refusing to run a partial or unclassified coverage shard/);
+  assert.doesNotMatch(tested.calls, /test-with-retry\.mjs/);
+  assert.equal(existsSync(join(dir, "coverage", "raw")), false);
+});
+
+test("W1-T19972 criterion 2: a SOURCE shard with a non-empty selection still reaches the coverage run", () => {
+  const { cls, tested } = coverageShard(["src/lib/leaf.ts"], 1, {
+    STUB_NODE_STDOUT: "test/first.test.ts\ntest/second.test.ts",
+  });
+  assert.equal(cls, "SOURCE");
+  assert.match(tested.calls, /^node scripts\/test-tier-manifest\.mjs --select-all /m);
+  assert.match(tested.calls, /^node scripts\/test-with-retry\.mjs --coverage-first-pass coverage\/raw .* test\/first\.test\.ts test\/second\.test\.ts$/m);
 });

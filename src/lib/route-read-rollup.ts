@@ -129,6 +129,8 @@ export interface RouteReadsState {
   lastHour?: string;
   /** A drained generation's partial hour, waiting for the active one to close that hour. */
   carry?: { row: RouteReadsRow; last: Record<string, Partial<Record<RouteReadCaller, string>>> };
+  /** W1-T19751: when the newest serve began to count; gone once it stopped cleanly, so a mark left behind names a serve that crashed. */
+  open?: string;
   latency?: Record<string, RouteLatency>;
   staleness?: ViewStaleness;
   streams?: Partial<Record<RouteReadStream, StreamCounts>>;
@@ -255,6 +257,7 @@ function parseState(raw: string): RouteReadsState {
   if (parsed?.version !== 1 || typeof parsed.routes !== "object" || parsed.routes === null) return emptyState();
   return { version: 1, since: typeof parsed.since === "string" ? parsed.since : null, hours: Number(parsed.hours) || 0, routes: parsed.routes,
     ...(typeof parsed.lastHour === "string" ? { lastHour: parsed.lastHour } : {}), ...(parsed.carry?.row ? { carry: parsed.carry } : {}),
+    ...(typeof parsed.open === "string" ? { open: parsed.open } : {}),
     ...(parsed.latency ? { latency: parsed.latency } : {}), ...(parsed.staleness ? { staleness: parsed.staleness } : {}), ...(parsed.streams ? { streams: parsed.streams } : {}) };
 }
 
@@ -340,6 +343,8 @@ export function createRouteReadRollup(opts: {
   let counts = new Map<string, Record<RouteReadCaller, number>>();
   let last: LastReads = new Map();
   let active = false;
+  let openMark: string | undefined;
+  let fileRead = false;
   let latency = new Map<string, RouteLatency>();
   let staleness = emptyStaleness();
   const live: Record<RouteReadStream, number> = { views: 0, status: 0 };
@@ -363,9 +368,12 @@ export function createRouteReadRollup(opts: {
   };
 
   const readFile = (): RouteReadsState => {
+    fileRead = false;
     if (!file) return state;
     try {
-      return parseState(readFileSync(file, "utf8"));
+      const read = parseState(readFileSync(file, "utf8"));
+      fileRead = true;
+      return read;
     } catch (e) {
       // ENOENT is a serve that has flushed no hour yet; anything else is named, and memory is kept.
       if ((e as NodeJS.ErrnoException).code !== "ENOENT") opts.log?.("serve.route_reads.unreadable", { reason: String((e as Error)?.message ?? e) });
@@ -413,7 +421,9 @@ export function createRouteReadRollup(opts: {
       next = rest;
       const carried = new Map<string, Partial<Record<RouteReadCaller, string>>>();
       mergeLast(carried, carry.last);
-      if (carry.row.hour === row.hour || (next.lastHour !== undefined && carry.row.hour <= next.lastHour)) {
+      // A carry that ended before this window began leaves the time between them uncounted: it is written as its own row.
+      const touches = carry.row.window_end >= row.window_start;
+      if ((carry.row.hour === row.hour && touches) || (next.lastHour !== undefined && carry.row.hour <= next.lastHour)) {
         const window = carry.row.hour === row.hour ? {} : { window_start: row.window_start, window_end: row.window_end };
         row = mergeRouteReadRows(row, { ...carry.row, hour: row.hour, ...window });
         mergeLast(last, carry.last);
@@ -427,25 +437,39 @@ export function createRouteReadRollup(opts: {
     resetHour();
   };
 
-  /** Hands the active generation's partial hour to the state file once, for its successor to close. */
+  /** Writes a carry that no later hour can take as its own partial row, and returns the state without it. */
+  const closeCarry = (from: RouteReadsState): RouteReadsState => {
+    const { carry, ...rest } = from;
+    if (!carry) return from;
+    const carried: LastReads = new Map();
+    mergeLast(carried, carry.last);
+    emit({ ...carry.row, partial: true });
+    return { ...fold(rest, { ...carry.row, partial: true }, carried), lastHour: later(rest.lastHour ?? null, carry.row.hour)! };
+  };
+
+  /** Hands the active generation's partial hour to the state file once, for its successor to close. An hour with no read is
+   *  handed on too: it is coverage for a zero. */
   const handOff = (endMs: number): void => {
     if (bucket === undefined) return;
     const row = pendingRow(endMs);
-    if (row.reads === 0) return;
     const lastReads: LastReads = new Map(last);
     resetHour();
     if (!file) {
+      if (row.reads === 0) return;
       emit({ ...row, partial: true });
       state = fold(state, { ...row, partial: true }, lastReads);
       return;
     }
-    const next = readFile();
+    let next = readFile();
     let carried = row;
-    if (next.carry?.row.hour === row.hour) {
+    if (next.carry?.row.hour === row.hour && next.carry.row.window_end >= row.window_start) {
       carried = mergeRouteReadRows(next.carry.row, row);
       mergeLast(lastReads, next.carry.last);
+    } else {
+      next = closeCarry(next);
     }
-    persist({ ...next, carry: { row: carried, last: Object.fromEntries(lastReads) } });
+    const { open, ...rest } = next;
+    persist({ ...rest, ...(open !== undefined && open !== openMark ? { open } : {}), carry: { row: carried, last: Object.fromEntries(lastReads) } });
   };
 
   const rollTo = (nowMs: number): void => {
@@ -522,7 +546,13 @@ export function createRouteReadRollup(opts: {
       state = readFile();
       bucket = undefined;
       resetHour();
-      rollTo(clock.now());
+      const startedAt = clock.now();
+      rollTo(startedAt);
+      // No serve answered a read between a clean stop and this start, so this window begins where the carry ended.
+      const carryEnd = state.open === undefined && state.carry ? Date.parse(state.carry.row.window_end) : Number.NaN;
+      if (carryEnd < startedAt) windowStart = carryEnd;
+      openMark = isoAt(startedAt);
+      if (fileRead) persist({ ...state, open: openMark });
       const timer = setInterval(rollup.tick, opts.tickMs ?? ROUTE_READS_TICK_MS);
       timer.unref();
       return () => {

@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
+import { originWithClone } from "#test/helpers/git-repo.js";
 import { test } from "node:test";
 import { writeRecordOnlyReview } from "#src/cli/commands/review.js";
 import { realWriteAtomicIo, writeAtomic, type WriteAtomicIo } from "#src/lib/fs-race-safe.js";
@@ -353,10 +353,9 @@ test("W1-T2722: production claims before spawn, replays before post/comment, and
   // driving the real function instead — see the conflict-hold test below and its falsifier.
 });
 
-test("W1-T2722: a conflicting computed success is held at failure and the fix rung escalates once without resolving or arming", async () => {
+test("W1-T19945 criterion 2: a conflicting computed success is held at failure and escalates once on a fixture checkout", async (t) => {
   const dir = mkdtempSync(join(tmpdir(), "rmd-decision-fix-rung-"));
   const ledgerPath = join(dir, "ledger.ndjson");
-  const worktreePath = fileURLToPath(new URL("..", import.meta.url));
   const events: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   const opened: Array<{ title: string; body: string }> = [];
   let spawnCalls = 0;
@@ -407,6 +406,8 @@ test("W1-T2722: a conflicting computed success is held at failure and the fix ru
   };
 
   try {
+    const { clone } = originWithClone(join(dir, "checkout"), { scope: t });
+    const worktreePath = clone.dir;
     const outcome = await runFixRung({
       taskId: TASK,
       runId: `${TASK}-run`,
@@ -466,12 +467,11 @@ test("W1-T2722: terminal reader ignores a different digest", () => {
   assert.equal(terminal, undefined);
 });
 
-test("W1-T2722 (FALSIFIER): the SAME fixture without the conflict disposition never takes the conflict path", async () => {
+test("W1-T19945 criterion 3: only the conflict disposition takes the conflict path on a fixture checkout", async (t) => {
   // The conflict-hold test above proves the conflict path fires. It cannot, on its own, show that
   // the DISPOSITION is what fires it — every assertion there would also pass on a rung that
   // escalated unconditionally. This varies that one field and nothing else.
   const dir = mkdtempSync(join(tmpdir(), "rmd-decision-fix-rung-control-"));
-  const worktreePath = fileURLToPath(new URL("..", import.meta.url));
   const events: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   const opened: Array<{ title: string; body: string }> = [];
   const mount: Mount = { model: "sonnet", effort: "medium", maxTurns: 100, contextBudget: 120000 };
@@ -507,6 +507,8 @@ test("W1-T2722 (FALSIFIER): the SAME fixture without the conflict disposition ne
   };
 
   try {
+    const { clone } = originWithClone(join(dir, "checkout"), { scope: t });
+    const worktreePath = clone.dir;
     const outcome = await runFixRung({
       taskId: TASK,
       runId: `${TASK}-run`,

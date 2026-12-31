@@ -132,6 +132,39 @@ test("W1-T3423: a stale capability snapshot refuses before push without rewritin
   assert.equal(readFileSync(masterPlan, "utf8"), before, "the hook must report the deterministic remedy, never rewrite generated output");
 });
 
+test("a capability child that ends on a signal refuses and names the signal", (t) => {
+  const repoRoot = mkdtempSync(join(tmpdir(), "rmd-t19367-signalled-child-"));
+  t.after(() => rmSync(repoRoot, { recursive: true, force: true }));
+  mkdirSync(join(repoRoot, "scripts"));
+  symlinkSync(join(REPO_ROOT, "node_modules"), join(repoRoot, "node_modules"));
+  writeFileSync(join(repoRoot, "scripts", "generate-capability-snapshot.mjs"), 'process.kill(process.pid, "SIGTERM");\n');
+
+  const errors: string[] = [];
+  const status = runCiControlPlanePrecheck({
+    repoRoot,
+    readChangedFiles: () => ["MASTER-PLAN.md"],
+    error: (message: string) => errors.push(message),
+  });
+  assert.equal(status, 1);
+  assert.match(errors.join("\n"), /REFUSED.*SIGTERM/);
+  assert.doesNotMatch(errors.join("\n"), /stale/i);
+});
+
+test("a capability child that cannot spawn refuses and names its spawn error", (t) => {
+  const tempRoot = mkdtempSync(join(tmpdir(), "rmd-t19367-unspawnable-child-"));
+  t.after(() => rmSync(tempRoot, { recursive: true, force: true }));
+
+  const errors: string[] = [];
+  const status = runCiControlPlanePrecheck({
+    repoRoot: join(tempRoot, "missing"),
+    readChangedFiles: () => ["MASTER-PLAN.md"],
+    error: (message: string) => errors.push(message),
+  });
+  assert.equal(status, 1);
+  assert.match(errors.join("\n"), /REFUSED.*spawnSync .* ENOENT/);
+  assert.doesNotMatch(errors.join("\n"), /stale/i);
+});
+
 test("W1-T3423: an unrelated product push skips the static route without a test runner", (t) => {
   const f = fixture(t);
   writeFileSync(join(f.work.dir, "src", "product.ts"), "export const productChange = true;\n");

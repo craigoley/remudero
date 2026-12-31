@@ -9,7 +9,7 @@ export function readEscalationOpsSnapshot(stateDir: string): Promise<OpsCatalogS
   return readOpsCatalogSnapshotAsync({ repository: `${destination.owner}/${destination.repo}` }, undefined, { stateDir });
 }
 
-export function catalogReferentPlan(publicPlan: Plan, opsSnapshot: OpsCatalogSnapshot | undefined): Plan {
+export function catalogReferentPlan(publicPlan: Plan, opsSnapshot: Pick<OpsCatalogSnapshot, "outcome" | "plan"> | undefined): Plan {
   if (opsSnapshot?.outcome !== "ok" || opsSnapshot.plan === undefined) return publicPlan;
   const composition = composeSecondaryPlan(publicPlan, opsSnapshot.plan);
   if (composition.outcome !== "ok" || composition.secondaryIds.size === 0) return publicPlan;

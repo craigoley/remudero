@@ -4,8 +4,7 @@
 // then folds as before. The fixtures replay recorded clauses of 2026-11-19 (core ledger union, review.posted rows).
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
-import fsPromises from "node:fs/promises";
+import fs, { mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -373,11 +372,11 @@ test("W1-T13849 criterion 3: a rotation after archive listing cannot hide the sa
   assert.equal(first.verdict.verdictWithheld, "downgrade-unclassified");
 
   const stateDir = dirname(ledgerPath);
-  const readFile = fsPromises.readFile;
+  const openRead = fs.createReadStream;
   const initialLedger = readFileSync(ledgerPath);
   let rotations = 0;
   let rotationsRemaining = 1;
-  t.mock.method(fsPromises, "readFile", (...args: Parameters<typeof readFile>) => {
+  t.mock.method(fs, "createReadStream", (...args: Parameters<typeof openRead>) => {
     if (args[0] === ledgerPath && rotationsRemaining > 0) {
       rotationsRemaining -= 1;
       rotations += 1;
@@ -386,7 +385,7 @@ test("W1-T13849 criterion 3: a rotation after archive listing cannot hide the sa
       writeFileSync(nextLive, "");
       renameSync(nextLive, ledgerPath);
     }
-    return readFile(...args);
+    return openRead(...args);
   });
   syncBuiltinESMExports();
   t.after(() => { t.mock.restoreAll(); syncBuiltinESMExports(); });

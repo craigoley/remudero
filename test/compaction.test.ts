@@ -3,6 +3,7 @@ import { test } from "node:test";
 import {
   anchorReinjections,
   detectCompactionEvents,
+  IMPLEMENT_ROLE_LINES,
   isQualitySuspect,
   outputContractLines,
   renderAnchorBlock,
@@ -156,6 +157,47 @@ test("renderAnchorBlock: deterministic — the SAME inputs always produce the SA
 test("renderAnchorBlock: a task with no declared acceptance criteria still renders (never throws), with an explicit 'none declared' marker", () => {
   const anchor = renderAnchorBlock(task({ acceptance: undefined }), "RUN-1");
   assert.ok(anchor.includes("(none declared)"));
+});
+
+test("W1-T18823 criterion 3: a worktree-record task's anchor is byte-identical", () => {
+  const t = task();
+  const rules = "Read the worktree rules.";
+  const expected = [
+    ...IMPLEMENT_ROLE_LINES,
+    "",
+    "# ANCHOR (re-injected verbatim after compaction — MASTER-PLAN §8B)",
+    "",
+    "## RULE HEADLINES (CLAUDE.md, re-injected unchanged)",
+    rules,
+    "",
+    "## GOAL",
+    "detect W1-T36 compaction on run RUN-42 and re-inject the anchor verbatim",
+    "",
+    "## ACCEPTANCE CRITERIA",
+    "- claim: a compaction event is detected and ledgered",
+    "  proof: unit test over a recorded fixture",
+    "- claim: the anchor reappears byte-identical after compaction",
+    "  proof: fixture/transcript proof",
+    "",
+    ...outputContractLines(t.id, true),
+  ].join("\n");
+  assert.equal(renderAnchorBlock(t, "RUN-42", rules, true, "pointer"), expected);
+});
+
+test("W1-T18823 criterion 4: the anchor's goal and criteria sections are unchanged", () => {
+  const t = task({ acceptance: [
+    { claim: "worker-visible claim", proof: "unit test: visible" },
+    { claim: "holdout claim", proof: "unit test: holdout", holdout: true },
+  ] });
+  const expected = "## GOAL\ndetect W1-T36 compaction on run RUN-42 and re-inject the anchor verbatim\n\n" +
+    "## ACCEPTANCE CRITERIA\n- claim: worker-visible claim\n  proof: unit test: visible\n";
+  const pointer = renderAnchorBlock(t, "RUN-42");
+  const inline = renderAnchorBlock(t, "RUN-42", "", false, "inline", "    Design:\n      | Preserve this line.");
+  for (const anchor of [pointer, inline]) {
+    const sections = anchor.slice(anchor.indexOf("## GOAL\n")).split(/\n(?=#+ )/);
+    assert.equal(sections.slice(0, 2).join("\n"), expected);
+    assert.doesNotMatch(anchor, /holdout claim/);
+  }
 });
 
 // ── W1-T166 (acceptance criterion 1, the FALSIFIER): a holdout:true criterion

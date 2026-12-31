@@ -6,16 +6,18 @@ import { test } from "node:test";
 
 import type { Config } from "#src/lib/config.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
+import { withLiveSpawnAllowed } from "#src/lib/spawn-guard.js";
 import { openUsageProbeSession } from "#src/lib/worker.js";
 import {
   type ClaudeCredentialSeedEvent,
   materializeSpawnWorkerHome,
   seedClaudeFleetCredentials,
+  sharedClaudeCredentialDir,
   workerCredentialFilePath,
   WORKER_CLAUDE_CREDENTIAL_DIR_RELPATH,
   workerClaudeStoreEnv,
 } from "#src/lib/worker-home.js";
-import { usageCredentialSink } from "#src/run-task.js";
+import { readUsageSnapshotPreferSdk, usageCredentialSink } from "#src/run-task.js";
 
 /**
  * W1-T6252. Core and console each forked the owner's OAuth credential into a container-local
@@ -193,5 +195,37 @@ test("W1-T6252: an unusable owner credential provisions nothing and forks nothin
     assert.equal(existsSync(join(core, WORKER_CLAUDE_CREDENTIAL_DIR_RELPATH)), false);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("W1-T19822: a usage read of the fleet logs a refused repair of the store", async () => {
+  const home = mkdtempSync(join(tmpdir(), "rmd-w1-t19822-usage-"));
+  // A login in the environment would let the read open a real session, so none is left there.
+  const login = ["CLAUDE_CODE_OAUTH_TOKEN", "ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN", ...Object.keys(process.env).filter((key) => key.startsWith("CLAUDE_CODE_USE_"))];
+  const before = ["HOME", ...login].map((key) => [key, process.env[key]] as const);
+  process.env.HOME = home;
+  for (const key of login) delete process.env[key];
+  try {
+    const store = sharedClaudeCredentialDir(home);
+    mkdirSync(store, { recursive: true });
+    const signIn = (token: string, expiresAt: number) => JSON.stringify({ claudeAiOauth: { accessToken: token, refreshToken: token, expiresAt } });
+    writeFileSync(join(home, ".claude", ".credentials.json"), signIn("made-up", Date.now() + 3_600_000));
+    utimesSync(join(home, ".claude", ".credentials.json"), 1_000, 1_000);
+    writeFileSync(join(store, ".credentials.json"), signIn("", 0));
+    const root = join(home, "Remudero");
+    mkdirSync(join(root, "state"), { recursive: true });
+    // The real read, without a session: a store that is still empty after the repair ends it before one opens.
+    const stages: string[] = [];
+    await withLiveSpawnAllowed(() => readUsageSnapshotPreferSdk({ claudeBin: "/bin/true", root } as Config,
+      { viaCli: () => undefined, onUnreadable: (_stage, reason) => stages.push(reason) }));
+    assert.match(stages.join(), /credential/);
+    const rows = readFileSync(join(root, "state", LEDGER_FILENAME), "utf8").trim().split("\n").map((line) => JSON.parse(line) as { step: string; reason?: string });
+    assert.deepEqual(rows.filter((row) => row.step === "usage.credential_heal_refused").map((row) => row.reason), ["owner-not-newer-than-cleared-store"]);
+  } finally {
+    for (const [key, value] of before) {
+      if (value === undefined) delete process.env[key];
+      else process.env[key] = value;
+    }
+    rmSync(home, { recursive: true, force: true });
   }
 });

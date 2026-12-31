@@ -79,8 +79,8 @@ test("two consecutive rotations archive no row twice", () => {
 
 test("a shed pointer rides after the carried prefix and is archived by the next rotation", () => {
   inTempState((ledgerPath) => {
-    // A core bigger than the ceiling forces a shed, which writes a pointer row that no archive holds yet.
-    writeFileSync(ledgerPath, batch("S", T0, 60, 10).join("\n") + "\n");
+    // Droppable rows past the ceiling force a shed, which writes a pointer row that no archive holds yet.
+    writeFileSync(ledgerPath, [...Array.from({ length: 60 }, (_, i) => line("inbox.draft_account", `S-old-${i}`, T0 + i)), ...batch("S", T0 + 60, 5, 10)].join("\n") + "\n");
     const r1 = rotate(ledgerPath, T0 + 60_000, 3000);
     const pointer = readFileSync(ledgerPath, "utf8").split("\n").find((row) => row.includes("ledger.rotation_shed"));
     assert.ok(pointer, "sanity: the rotation shed and left its pointer");

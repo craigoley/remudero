@@ -1,9 +1,12 @@
 // W1-T16320 — a CI read is evidence about one head. The plan-PR arm re-reads the required checks at the head it
 // judged; the merge it admits must land on that head, never on one pushed since.
 import assert from "node:assert/strict";
-import { rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test } from "node:test";
-import { armAutoMergeDetailedAsync, fixRebaseMergeFactsFromRest, logArmAttribution, realArmDepsAsync, type ArmDeps } from "#src/lib/arm-auto-merge.js";
+import { armAutoMergeDetailedAsync, fixRebaseMergeFactsFromRest, logArmAttribution, realArmDeps, realArmDepsAsync, type ArmDeps } from "#src/lib/arm-auto-merge.js";
+import type { Config } from "#src/lib/config.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 
 const PR_URL = "https://github.com/craigoley/remudero/pull/16320";
@@ -11,6 +14,35 @@ const TASK = "PR-16320";
 const HEAD = "1".repeat(40);
 const MOVED = "2".repeat(40);
 const CLEAN_STATUS = "GraphQL: Pull request Pull request is in clean status (enablePullRequestAutoMerge)";
+
+test("W1-T19864 criterion 1: the synchronous real merge dependency forwards the expected head", (t) => {
+  const shim = ghShim([
+    { when: "/files?", stdout: JSON.stringify([{ filename: "docs/fixture.md" }]) },
+    { when: "api repos/craigoley/remudero/pulls/16320", stdout: JSON.stringify({
+      state: "open", head: { sha: HEAD }, changed_files: 1,
+      base: { sha: "3".repeat(40), ref: "main", repo: { full_name: "craigoley/remudero" } },
+    }) },
+  ]);
+  const priorPath = process.env.PATH;
+  process.env.PATH = `${shim.dir}:${priorPath ?? ""}`;
+  t.after(() => {
+    if (priorPath === undefined) delete process.env.PATH;
+    else process.env.PATH = priorPath;
+    rmSync(shim.dir, { recursive: true, force: true });
+  });
+  mkdirSync(join(shim.dir, "state"));
+  writeFileSync(join(shim.dir, "state", "ledger.ndjson"), "");
+  const deps = realArmDeps(() => ({ root: shim.dir } as Config));
+  const writes = () => shim.calls().filter(call => call.includes("--method PUT"));
+  withLiveWritesAllowed(() => {
+    deps.mergeDirect(PR_URL, HEAD);
+    assert.deepEqual(writes(), [
+      `api --method PUT repos/craigoley/remudero/pulls/16320/merge -f merge_method=squash -f sha=${HEAD}`,
+    ]);
+    assert.throws(() => deps.mergeDirect(PR_URL, MOVED), /security merge unknown/);
+  });
+  assert.equal(writes().length, 1, "a stale judged head never reaches the REST write");
+});
 
 const REVIEW_PASSED = {
   ts: new Date(Date.now() - 1_000).toISOString(),

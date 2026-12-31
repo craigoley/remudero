@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { closeSync, existsSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeSync } from "node:fs";
+import { closeSync, existsSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, unlinkSync, writeSync } from "node:fs";
 import { hostname } from "node:os";
-import { join } from "node:path";
-import { fixedClock } from "./clock.js";
+import { join, resolve } from "node:path";
+import { fixedClock, systemClock } from "./clock.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { isHolderStale, reclaimStaleLock } from "./fs-race-safe.js";
 import { sameHost } from "./host-identity.js";
@@ -65,6 +65,13 @@ export function readInflightLock(inflightDir: string, taskId: string): InflightL
   }
 }
 
+function logInflightReclaim({ lockPath, raw }: { lockPath: string; raw: string }): void {
+  const holder = parseInflightLockInfo(raw);
+  const ageMs = holder?.run_id.startsWith("OPERATOR-") ? systemClock.now() - Date.parse(holder.startedAt) : NaN;
+  const age = Number.isFinite(ageMs) ? ` (ageMs=${ageMs})` : "";
+  console.error(`[reclaimStaleLock] ${lockPath}: reclaiming stale holder before unlink${age}: ${raw}`);
+}
+
 export interface AcquireInflightOpts {
   /** reclaim:false refuses any existing inode without read/reclaim; info overrides identity (tests), with pid/host/startedAt defaulting to this process. */
   reclaim?: false;
@@ -117,14 +124,16 @@ export function acquireInflightLock(
     host: opts.info?.host ?? hostname(),
     startedAt: opts.info?.startedAt ?? new Date().toISOString(),
   };
+  if (!taskId || /[/\\\0]/.test(taskId)) throw new Error("invalid inflight lock task id");
   const lockPath = inflightLockPath(inflightDir, taskId);
   mkdirSync(inflightDir, { recursive: true });
+  if (!lstatSync(resolve(inflightDir)).isDirectory()) throw new Error("inflight lock directory must be a real directory");
 
   for (;;) {
     try {
       const fd = openSync(lockPath, "wx"); // create-or-fail; no TOCTOU gap
-      writeSync(fd, JSON.stringify({ ...opts.extra, ...info }, null, 2));
-      closeSync(fd);
+      try { writeSync(fd, JSON.stringify({ ...opts.extra, ...info }, null, 2)); }
+      finally { closeSync(fd); }
       break;
     } catch (e) {
       if ((e as NodeJS.ErrnoException).code !== "EEXIST" || opts.reclaim === false) throw e;
@@ -135,6 +144,7 @@ export function acquireInflightLock(
           return opts.isStale ? opts.isStale(held, byPid) : byPid();
         },
         onLostReclaim: opts.onLostReclaim,
+        onReclaim: logInflightReclaim,
         beforeDelete: opts.__beforeReclaimDelete,
       });
       if (result.outcome === "live") throw new InflightLockError(taskId, result.holder);
@@ -279,6 +289,7 @@ export function sweepStaleInflightLocks(
           hostname: opts.hostname,
         }),
       onLostReclaim: opts.onLostReclaim,
+      onReclaim: logInflightReclaim,
       beforeDelete: opts.__beforeReclaimDelete,
     });
     if (reclaim.outcome === "reclaimed") {

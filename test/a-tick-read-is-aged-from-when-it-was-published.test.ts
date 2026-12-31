@@ -28,11 +28,22 @@ function slowPlane() {
   return { plane, rows, bound, advance: (ms: number) => { clockMs += ms; }, now: () => clockMs };
 }
 
+test("W1-T16939 criterion 1: a plane-produced generation names its read start readStartedAtMs and carries no publishedAtMs", async () => {
+  const h = slowPlane();
+  try {
+    const generation = await h.plane.read({ openPrs: [12001] });
+    assert.equal(generation.source, "inline");
+    assert.equal(generation.readStartedAtMs, READ_BEGAN_MS);
+    assert.equal(generation.settledAtMs, READ_BEGAN_MS + READ_MS);
+    assert.equal("publishedAtMs" in generation, false);
+  } finally { await h.plane.stop(); }
+});
+
 test("W1-T9704: a generation whose read took longer than the bound is served when it is consumed as it is published", async () => {
   const h = slowPlane();
   try {
     const published = await h.plane.read({ openPrs: Array.from({ length: 31 }, (_, i) => 12000 + i) });
-    assert.equal(published.publishedAtMs, READ_BEGAN_MS, "the read's start still dates the facts");
+    assert.equal(published.readStartedAtMs, READ_BEGAN_MS, "the read's start still dates the facts");
     assert.equal(published.settledAtMs, READ_BEGAN_MS + READ_MS, "the instant the read settled is recorded beside it");
     h.advance(4);
     assert.equal(freshReadGeneration(published, { consumer: "full_sweep", ...h.bound }), published);
@@ -61,7 +72,7 @@ test("W1-T9704: a generation that sat unused past the bound after it was publish
 
 test("W1-T9704: a generation with no settle time is aged from its read's start, as before", () => {
   const legacy = freezeReadGeneration<ReadGeneration<Facts>>({ generation: 7, source: "worker",
-    publishedAtMs: READ_BEGAN_MS, facts: { openPrs: [1] } });
+    readStartedAtMs: READ_BEGAN_MS, facts: { openPrs: [1] } });
   const rows: string[] = [];
   const clock = clockFromMillisFn(() => READ_BEGAN_MS + TICK_READ_MAX_AGE_MS + 1);
   assert.equal(freshReadGeneration(legacy, { consumer: "board_items", clock, log: (step) => { rows.push(step); } }), undefined);

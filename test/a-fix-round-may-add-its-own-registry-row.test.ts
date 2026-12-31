@@ -213,7 +213,7 @@ test("census fix prompts name the bounded table and refuse existing-row edits", 
   assert.doesNotMatch(prompt(["plan/tasks.d/task.yaml"], "ledger-literal-census"), /ADDITIVE_REGISTRATION_SURFACES/);
   assert.doesNotMatch(prompt(declared, "typecheck"), /ADDITIVE_REGISTRATION_SURFACES/);
   assert.deepEqual(sweep.ADDITIVE_REGISTRATION_SURFACES.map((row) => row.path), [ledger, spend, env, authority, baseline,
-    parity, parityBaseline, guide]);
+    "src/lib/ledger-cold-readers.ts", parity, parityBaseline, guide]);
 });
 
 // W1-T13378: a pull request that adds a COMMANDS verb must register it in the console-parity table, its baseline

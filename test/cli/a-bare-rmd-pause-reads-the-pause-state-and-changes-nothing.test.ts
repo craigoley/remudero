@@ -91,7 +91,7 @@ test("W1-T12457 criterion 1: a bare rmd pause prints the instance's pause state 
   assert.equal(pushed.pushed, true, "positive control: the fixture origin holds the fleet-wide ref");
   const held = rmd(fx, "pause");
   assert.equal(held.status, 0, held.out);
-  assert.match(held.out, /instance 'core': PAUSED — reason: serve window; set by: .+; expires: 2099-01-01T00:00:00\.000Z/);
+  assert.match(held.out, /instance 'core': PAUSED — reason: serve window; set by: .+; ends: only when someone resumes it/);
   assert.match(held.out, /fleet-wide hold \(refs\/rmd-pause\/hold\): HELD/);
 });
 

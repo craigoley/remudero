@@ -1,7 +1,7 @@
 // test/benchmark-aa-wiring.test.ts — W1-T4575: `rmd benchmark-aa` reaches the A/A builder through the
 // command registry, refuses bad input by name, and keeps a stale report when its sources fail.
 import assert from "node:assert/strict";
-import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import os from "node:os";
 import { tmpdir } from "node:os";
@@ -124,8 +124,7 @@ test("the balanced operator verb invokes registration and the real readiness run
     const result = JSON.parse(printed.at(-1)!) as { ok: boolean; reason: string };
     assert.equal(result.ok, false);
     assert.match(result.reason, /another-prospective-aa-active:.*balanced-existing-aa/);
-    const followUps = readFileSync(join(stateDir, "benchmark-aa-readiness.follow-ups.ndjson"), "utf8");
-    assert.match(followUps, /"trialId":"balanced-cli-aa"/);
+    assert.deepEqual(readdirSync(stateDir), ["benchmark-aa-prospective"]);
   } finally {
     log.mock.restore();
     homedir.mock.restore();

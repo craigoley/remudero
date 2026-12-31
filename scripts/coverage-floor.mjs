@@ -103,6 +103,68 @@ export function lcovSourceCount(text) {
   return !record && measured > 0 ? sources : 0;
 }
 
+/** Clean only the producer's staged copy; consumers still validate the exact stored rows. */
+function provenanceLcov(text) {
+  const files = new Map();
+  let record = null;
+  const addHits = (rows, key, hits) => {
+    const total = (rows.get(key) ?? 0) + hits;
+    if (!Number.isSafeInteger(total)) throw new Error("lcov hit count is not a safe integer");
+    rows.set(key, total);
+  };
+  for (const line of text.split(/\r?\n/)) {
+    if (line === "" || line.startsWith("TN:")) continue;
+    if (line.startsWith("SF:")) {
+      if (record) throw new Error("lcov has an unterminated source record");
+      const source = line.slice(3);
+      if (!source || source.includes("\\")) throw new Error("lcov has an invalid source path");
+      const { repoPath } = owningSfSplitSourcePath(REPO_ROOT, source);
+      record = files.get(repoPath) ?? { lines: new Map(), branches: new Map(), functions: new Set(), functionTotals: new Map(), hasBranches: false };
+      if (repoPath) files.set(repoPath, record);
+    } else if (line === "end_of_record") {
+      if (!record) throw new Error("lcov ends a record without a source");
+      record = null;
+    } else {
+      if (!record) throw new Error("lcov has a row outside a source record");
+      let match;
+      if (line.startsWith("DA:")) {
+        match = /^DA:([1-9][0-9]*),([0-9]+)(?:,[a-zA-Z0-9]+)?$/.exec(line);
+        if (!match || !Number.isSafeInteger(Number(match[1])) || !Number.isSafeInteger(Number(match[2]))) {
+          throw new Error("lcov has an invalid DA row");
+        }
+        addHits(record.lines, Number(match[1]), Number(match[2]));
+      } else if ((match = /^BRDA:([1-9][0-9]*),([0-9]+),([0-9]+),(-|[0-9]+)$/.exec(line))) {
+        addHits(record.branches, match.slice(1, 4).join(","), match[4] === "-" ? 0 : Number(match[4]));
+        record.hasBranches = true;
+      } else if (line.startsWith("FN:") || line.startsWith("FNDA:")) {
+        if (/^FN:[1-9][0-9]*,.+$/.test(line) || /^FNDA:[0-9]+,.+$/.test(line)) record.functions.add(line);
+      } else if ((match = /^(FNF|FNH):([0-9]+)$/.exec(line)) && Number.isSafeInteger(Number(match[2]))) {
+        record.functionTotals.set(match[1], match[2]);
+      } else if (/^(LF|LH|BRF|BRH):/.test(line)) {
+        if (line.startsWith("BR")) record.hasBranches = true;
+      } else {
+        throw new Error(`lcov has an invalid row: ${line.slice(0, 100)}`);
+      }
+    }
+  }
+  if (record) throw new Error("lcov has an unterminated source record");
+  const output = ["TN:"];
+  for (const [source, file] of files) {
+    output.push(`SF:${source}`, ...file.functions);
+    for (const [label, value] of file.functionTotals) output.push(`${label}:${value}`);
+    for (const [line, hits] of file.lines) output.push(`DA:${line},${hits}`);
+    output.push(`LF:${file.lines.size}`, `LH:${[...file.lines.values()].filter(hits => hits > 0).length}`);
+    if (file.hasBranches) {
+      for (const [branch, hits] of file.branches) output.push(`BRDA:${branch},${hits}`);
+      output.push(`BRF:${file.branches.size}`, `BRH:${[...file.branches.values()].filter(hits => hits > 0).length}`);
+    }
+    output.push("end_of_record");
+  }
+  const lcov = Buffer.from(output.join("\n") + "\n");
+  if (!lcovSourceCount(lcov.toString("utf8"))) throw new Error("lcov has no measured repository source");
+  return lcov;
+}
+
 /** What a producer writes beside its lcov. `shardExits` maps shard number to its suite's exit code. */
 export function buildProvenance({ producer, lcov, shardExits, env = process.env, root = REPO_ROOT, now = new Date() }) {
   return {
@@ -634,7 +696,9 @@ export function main(argv = process.argv.slice(2), env = process.env) {
     const shardExits = matrix !== undefined || argv.includes("--all-shards-succeeded")
       ? Object.fromEntries(Array.from({ length: trusted.shards }, (_, i) => [i + 1, 0]))
       : readShardExits(flag(argv, "--shards-dir") ?? "", trusted.shards);
-    const record = buildProvenance({ producer, lcov: readFileSync(lcovPath), shardExits, env });
+    const lcov = provenanceLcov(readFileSync(lcovPath, "utf8"));
+    const record = buildProvenance({ producer, lcov, shardExits, env });
+    writeFileSync(lcovPath, lcov);
     writeFileSync(out, JSON.stringify(record, null, 2) + "\n");
     console.log(`coverage-floor: provenance for ${producer} run ${record.run_id} written to ${out}.`);
     return 0;

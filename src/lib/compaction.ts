@@ -70,6 +70,13 @@ export function isQualitySuspect(events: CompactionEvent[]): boolean {
   return events.length > 0;
 }
 
+/** W1-T12040: the commit subject row of docs/plain-language.md. 100 is commitlint's hard limit; the standard asks for 72. */
+const COMMIT_SUBJECT_STANDARD_LINES = [
+  "  * Write the subject as 72 characters or fewer, as one whole sentence saying what is now",
+  "    true: `type(scope): what is now true (task id)`. Never cut it short with `…`; write a",
+  "    shorter sentence. This is the writing standard, docs/plain-language.md.",
+];
+
 /**
  * Shared implement/fix commit contract (W1-T129/W1-T351; test/commit-message.test.ts).
  * Hosted commitlint reads the live PR title; local gates validate the commit range and hooks
@@ -169,6 +176,7 @@ export function ratchetContractLines({ shellless = false }: { shellless?: boolea
    * Describe both indirectly rather than weakening those assertions.
    */
   return [
+    ...(shellless ? [] : [
     "- BEFORE YOUR FIRST PUSH, run the two CHEAP ratchets over your own change — seconds, not",
     "  minutes, and the single most common reason a fleet build lands red:",
     "    npm run --silent comment-load-signal",
@@ -176,6 +184,7 @@ export function ratchetContractLines({ shellless = false }: { shellless?: boolea
     "  If either BLOCKS it prints the exact JSON line to write into its baseline file, and calls",
     "  recording 'an ordinary, reviewed outcome, not a defeat'. Record it in THIS commit and re-run",
     "  until both print OK. Deliberate growth is expected; leaving it unrecorded is not.",
+    ]),
     ...UNRECORDABLE_RATCHET_LINES,
     // W1-T19509: a worker without a shell cannot run the verb, so it is told who does and what that leaves unmeasured.
     ...(shellless ? [
@@ -311,6 +320,10 @@ export function outputContractLines(taskId: string, harnessCommits = false, reco
     "  `ALREADY_SATISFIED: <the PR number or url that already merged and satisfies this task>`.",
     `  That PR must actually be MERGED and its body must carry \`Remudero-Task: ${taskId}\` for`,
     "  THIS task, or the claim is refused and treated as if you had opened no PR at all.",
+    "  If another task's merged pull request already holds every claim in the code on origin/main,",
+    "  change nothing: refuse each criterion as `premise-rotted` in the REFUSED report block, naming",
+    "  that pull request and the file and line that hold the behaviour. A missing named test alone",
+    "  does not mean the work is missing. If even one claim is missing or only partly there, build it.",
     // The QUESTION contract parseQuestion (worker.ts) reads and run-task.ts logs without blocking.
     "- A fact you cannot settle from the repo, and that is not worth a DECISION_REQUEST: look it up",
     "  first; if it is still unknown, state it as three lines and proceed on the assumption —",
@@ -324,6 +337,7 @@ export function outputContractLines(taskId: string, harnessCommits = false, reco
         "  `COMMIT_MESSAGE: <type>(<scope>): <subject>`. Conventional Commits, lower-case subject,",
         "  at most 100 CHARACTERS total — a longer or missing line is refused and your edits are",
         "  NOT committed, so the run produces nothing.",
+        ...COMMIT_SUBJECT_STANDARD_LINES,
       ]
       : ["- Otherwise: stage the changed file(s) and commit."]),
     // W1-T465: headless runs have no background wake-up; eight runs ended with no_pr.
@@ -414,6 +428,7 @@ export function renderAnchorBlock(
   // W1-T3696: match turn 0 or compaction tells a shell-less worker to commit again.
   harnessCommits = false,
   recordDelivery: "pointer" | "inline" = "pointer",
+  inlineContract?: string,
 ): string {
   const goal = (task.prompt ?? task.title).split("${RUN_ID}").join(runId).split("${TASK_ID}").join(task.id);
   const criteria = visibleCriteria(task.acceptance ?? [])
@@ -432,6 +447,7 @@ export function renderAnchorBlock(
     "## ACCEPTANCE CRITERIA",
     criteria || "(none declared)",
     "",
+    ...(recordDelivery === "inline" && inlineContract ? ["## INLINE TASK CONTRACT", inlineContract, ""] : []),
     ...outputContractLines(task.id, harnessCommits, recordDelivery),
   ].join("\n");
 }

@@ -116,6 +116,24 @@ async function bTakesTheRoomOfA(h: ReturnType<typeof harness>, a: number, b: num
   await eventually(() => h.disposed(a).some((r) => r.startsWith("not admitted")), `${a} was not refused at its start`);
 }
 
+async function laterPickTakesRefillRoom(refill: ReturnType<typeof harness>, passes: Promise<unknown>[]): Promise<void> {
+  passes.push(runSweepLightPass([pr(311), pr(312)], refill.deps, oneLane));
+  await eventually(() => refill.started.includes(311), "311 did not start");
+  const headRead = refill.slow(312);
+  refill.advance(MINUTE);
+  refill.review(311).resolve();
+  await eventually(() => refill.walking.has(312), "the refill did not pick 312");
+  const walk = refill.slow(312);
+  headRead.resolve();
+  await eventually(() => refill.rows.some((r) => r.step === "sweep.review_refilled") && refill.walking.has(312),
+    "312's refilled walk did not begin");
+  refill.advance(MINUTE);
+  passes.push(runSweepLightPass([pr(312), pr(313)], refill.deps, oneLane));
+  await eventually(() => refill.started.includes(313), "313 did not start");
+  walk.resolve();
+  await eventually(() => refill.refusals().length > 0, "the refill's refusal wrote no row");
+}
+
 const facts = (row: Record<string, unknown>) => ({ pr_number: row.pr_number, head_sha: row.head_sha,
   picked_at: row.picked_at, stand_down_reason: row.stand_down_reason, started_since_pick: row.started_since_pick });
 
@@ -137,21 +155,7 @@ test("W1-T17647 criterion 1: a light pick and a refill pick refused at their sta
   const refill = harness();
   passes = [];
   try {
-    passes.push(runSweepLightPass([pr(311), pr(312)], refill.deps, oneLane));
-    await eventually(() => refill.started.includes(311), "311 did not start");
-    const headRead = refill.slow(312);
-    refill.advance(MINUTE);
-    refill.review(311).resolve();
-    await eventually(() => refill.walking.has(312), "the refill did not pick 312");
-    const walk = refill.slow(312);
-    headRead.resolve();
-    await eventually(() => refill.rows.some((r) => r.step === "sweep.review_refilled") && refill.walking.has(312),
-      "312's refilled walk did not begin");
-    refill.advance(MINUTE);
-    passes.push(runSweepLightPass([pr(312), pr(313)], refill.deps, oneLane));
-    await eventually(() => refill.started.includes(313), "313 did not start");
-    walk.resolve();
-    await eventually(() => refill.refusals().length > 0, "the refill's refusal wrote no row");
+    await laterPickTakesRefillRoom(refill, passes);
     assert.deepEqual(refill.refusals().map(facts), [{
       pr_number: 312, head_sha: head(312), picked_at: new Date(NOW + MINUTE).toISOString(), stand_down_reason: BOUND_ZERO_FULL,
       started_since_pick: [{ pr_number: 313, head_sha: head(313) }],
@@ -256,5 +260,69 @@ test("W1-T17647: a recycle wait refusing a picked head writes its row, and a fai
     } finally {
       await h.close(passes);
     }
+  }
+});
+
+test("W1-T19990 criterion 1: a light pick refused at its start for the admission bound writes hold_class capacity on its refusal row", { timeout: 60_000 }, async () => {
+  const h = harness();
+  const passes: Promise<unknown>[] = [];
+  try {
+    await bTakesTheRoomOfA(h, 301, 302, passes);
+    assert.deepEqual(h.refusals().map((row) => row.hold_class), ["capacity"]);
+  } finally {
+    await h.close(passes);
+  }
+});
+
+test("W1-T19990 criterion 2: a refill pick refused at its start for the admission bound writes hold_class capacity on its refusal row", { timeout: 60_000 }, async () => {
+  const h = harness();
+  const passes: Promise<unknown>[] = [];
+  try {
+    await laterPickTakesRefillRoom(h, passes);
+    assert.deepEqual(h.refusals().map((row) => row.hold_class), ["capacity"]);
+  } finally {
+    await h.close(passes);
+  }
+});
+
+test("W1-T19990 criterion 3: a refused start row keeps its five fields as main writes them", { timeout: 60_000 }, async () => {
+  const h = harness();
+  const passes: Promise<unknown>[] = [];
+  try {
+    await bTakesTheRoomOfA(h, 301, 302, passes);
+    assert.deepEqual(h.refusals().map(facts), [{
+      pr_number: 301, head_sha: head(301), picked_at: new Date(NOW).toISOString(), stand_down_reason: BOUND_ZERO_FULL,
+      started_since_pick: [{ pr_number: 302, head_sha: head(302) }],
+    }]);
+  } finally {
+    await h.close(passes);
+  }
+});
+
+test("W1-T19990 criterion 4: an admitted light pick's disposition row carries no hold_class field", { timeout: 60_000 }, async () => {
+  const h = harness();
+  const passes = [runSweepLightPass([pr(301)], h.deps, oneLane)];
+  try {
+    await eventually(() => h.started.includes(301), "301 did not start");
+    await Promise.all(passes);
+    const row = h.rows.find((row) => row.step === "sweep.disposed" && row.pr_number === 301 && row.acted === true);
+    assert.ok(row);
+    assert.equal(Object.hasOwn(row, "hold_class"), false);
+  } finally {
+    await h.close(passes);
+  }
+});
+
+test("W1-T19990 criterion 5: an unadmitted light pick's disposition row keeps its stand_down_reason and hold_class values", { timeout: 60_000 }, async () => {
+  const h = harness();
+  const passes: Promise<unknown>[] = [];
+  try {
+    await bTakesTheRoomOfA(h, 301, 302, passes);
+    const row = h.rows.findLast((row) => row.step === "sweep.disposed" && row.pr_number === 301);
+    assert.ok(row);
+    assert.equal(row.stand_down_reason, BOUND_ZERO_FULL);
+    assert.equal(row.hold_class, "capacity");
+  } finally {
+    await h.close(passes);
   }
 });

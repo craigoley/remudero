@@ -4,9 +4,11 @@
  * answers from the shared `gh` PATH shim, never the network.
  */
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, renameSync, rmSync, symlinkSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { recordFieldTrialsRefresh } from "#src/lib/field-trials-refresh.js";
+import type { IssueGateway } from "#src/lib/escalate.js";
 import { test } from "node:test";
 import {
   authorClassOf, emptyRepoStore, ghApiFetch, GITHUB_PAGE_SIZE, ingestFieldTrialsGithub, observedCurrentHeadGreen, pageOf, parseGithubStore, pullOf,
@@ -661,4 +663,42 @@ test('a failed head producer stays pending while scarce allocation rotates and t
     }
     refuseRun = false;
   }
+});
+
+test("W1-T17667 criterion 6: field-trial snapshot writes stay beside the configured snapshot", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-field-trials-boundary-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const outDir = join(root, "snapshot");
+  const outside = join(root, "outside");
+  mkdirSync(outside);
+  symlinkSync(outside, outDir, "dir");
+  const input = { outDir: `${outDir}/`, ledgerPath: join(root, "ledger.ndjson"), asOf: "2026-12-29T00:00:00Z",
+    scriptBlob: "fixture", steps: [], snapshotAsOf: null };
+  assert.throws(() => recordFieldTrialsRefresh(input), /snapshot directory must be a real directory/);
+  assert.deepEqual(readdirSync(outside), []);
+  unlinkSync(outDir);
+  mkdirSync(outDir);
+  const saved = recordFieldTrialsRefresh(input);
+  assert.deepEqual(JSON.parse(readFileSync(join(outDir, "field-trials-refresh-v1.json"), "utf8")), saved);
+});
+
+test("W1-T17667: a snapshot folder swapped while the refresh runs is refused, and neither folder is written", (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-field-trials-swap-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const outDir = join(root, "snapshot"), moved = join(root, "moved");
+  const base = { outDir, ledgerPath: join(root, "ledger.ndjson"), asOf: "2026-12-29T00:00:00Z", scriptBlob: "fixture", snapshotAsOf: null };
+  mkdirSync(outDir);
+  const file = join(outDir, "field-trials-refresh-v1.json");
+  const saved = recordFieldTrialsRefresh({ ...base, steps: [] });
+  const before = JSON.stringify({ ...saved, alerts: { snapshot: "https://github.com/o/r/issues/1" } });
+  writeFileSync(file, before);
+  let swapped = 0;
+  // Closing the open alert is the last thing the refresh does before it writes, so the swap lands between its two looks.
+  const issues = { closeWithComment: () => { swapped++; renameSync(outDir, moved); mkdirSync(outDir); } } as unknown as IssueGateway;
+  assert.throws(() => recordFieldTrialsRefresh({ ...base, steps: [{ name: "snapshot", state: "ok", exitCode: 0 }], issues }),
+    /snapshot directory changed/);
+  assert.equal(swapped, 1, "control: the folder was swapped during the refresh");
+  assert.deepEqual(readdirSync(outDir), []);
+  assert.deepEqual(readdirSync(moved), ["field-trials-refresh-v1.json"]);
+  assert.equal(readFileSync(join(moved, "field-trials-refresh-v1.json"), "utf8"), before);
 });

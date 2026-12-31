@@ -690,6 +690,27 @@ test("W1-T15207 criterion 4: identifier swap with old name retained in the chang
   }
 });
 
+test("W1-T19462 criterion 1: a pure alias declaration does not retain the old name", async (t) => {
+  for (const alias of [
+    `const ${NEXT} = ${OLD};`,
+    `export const ${NEXT}: () => void = ${OLD};`,
+    `const untouched = 1, ${NEXT} = (${OLD});`,
+  ]) {
+    await t.test(alias, async (sub) => {
+      const after = BEFORE.replace("export function call", `${alias}\nexport function call`)
+        .replace(`call() { ${OLD}()`, `call() { ${NEXT}()`);
+      assert.deepEqual(await judgeRound(sub, { [SOURCE]: BEFORE }, { [SOURCE]: after }), {
+        pairs: [{ old: OLD, next: NEXT }],
+        refusal: `census-rename-dodge: ${OLD} → ${NEXT} leaves an unchanged reader at ${READER}:2`,
+      });
+      const genuineUse = after + `export function other() { ${OLD}(); }\n`;
+      assert.deepEqual(await judgeRound(sub, { [SOURCE]: BEFORE }, { [SOURCE]: genuineUse }), {
+        pairs: [{ old: OLD, next: NEXT, retained: true }], refusal: undefined,
+      });
+    });
+  }
+});
+
 test("W1-T15207 criterion 5: a full-file rename still refuses an unchanged literal reader", async (t) => {
   const refused = (old: string, next: string, line: number) =>
     `census-rename-dodge: ${old} → ${next} leaves an unchanged reader at ${READER}:${line}`;

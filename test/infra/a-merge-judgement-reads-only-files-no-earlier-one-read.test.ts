@@ -81,7 +81,9 @@ function recordingBundle(): { url: URL; searched: () => { imports: string[]; cop
   const log = join(dir, "searched.ndjson"), file = join(dir, "recording.mjs");
   const note = (kind: string, text: string) => `process.getBuiltinModule("node:fs").appendFileSync(${JSON.stringify(log)}, JSON.stringify([${JSON.stringify(kind)}, ${text}]) + "\\n");`;
   let code = readFileSync(bundle, "utf8");
-  for (const [start, kind, text] of [["graphFileParses += 1;", "imports", "files.get(file)"], ["function fixtureCopyFacts(text) {", "copies", "text"]] as const) {
+  const graphText = code.match(/graphFileParses \+= 1;\s*const content = stripComments\(([^;]+)\);/)?.[1];
+  assert.ok(graphText, "control: the bundle reads the text whose graph facts it parses");
+  for (const [start, kind, text] of [["graphFileParses += 1;", "imports", graphText], ["function fixtureCopyFacts(text) {", "copies", "text"]] as const) {
     assert.equal(code.split(start).length, 2, `control: one place in the bundle starts the search for ${kind}`);
     code = code.replace(start, () => `${start} ${note(kind, text)}`);
   }

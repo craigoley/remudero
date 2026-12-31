@@ -6,12 +6,15 @@ import { readLedgerUnionRawLinesAsync } from "./ledger-union.js";
 export async function readFixScopeHistory(ledgerPath: string, prNumber: number): Promise<Record<string, unknown>[]> {
   if (!Number.isSafeInteger(prNumber) || prNumber <= 0) throw new Error("invalid scope authority PR");
   const key = `PR-${prNumber}`;
-  const history = await readLedgerUnionRawLinesAsync(dirname(ledgerPath), {
+  const readHistory = () => readLedgerUnionRawLinesAsync(dirname(ledgerPath), {
     refuseIncomplete: true,
     dedupe: true,
     keep: line => line.includes(key) &&
       (line.includes('"fix.scope_amendment"') || line.includes('"panel.question_answered"')),
   });
+  let history = await readHistory();
+  // A transient storage failure must not strand the rung; only a complete fresh read grants authority.
+  if (!history.ok || history.unclassified.length > 0) history = await readHistory();
   if (!history.ok || history.unclassified.length > 0) {
     if (history.filesRead === 0 && history.archiveCount === 0 && !history.liveFileRead &&
         history.unclassified.length === 0 && history.unread.length === 1 && history.unread[0] === dirname(ledgerPath)) {

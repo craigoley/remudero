@@ -1183,13 +1183,14 @@ test("W1-T13875: a proposal's evidence is read once and kept across rotation dur
     import { syncBuiltinESMExports } from "node:module";
     const live = ${JSON.stringify(f.ledgerPath)};
     const archive = ${JSON.stringify(archive)};
-    const read = fs.promises.readFile;
-    fs.promises.readFile = (path, ...args) => {
-      if (path === live && !fs.existsSync(archive)) {
+    const list = fs.readdirSync;
+    fs.readdirSync = (path, ...args) => {
+      const listed = list(path, ...args);
+      if (path === ${JSON.stringify(liveDir)} && !fs.existsSync(archive)) {
         fs.renameSync(${JSON.stringify(join(rotated.dir, archiveName))}, archive);
         fs.renameSync(${JSON.stringify(rotated.path)}, live);
       }
-      return read(path, ...args);
+      return listed;
     };
     syncBuiltinESMExports();
   `);

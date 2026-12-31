@@ -212,7 +212,7 @@ test("W1-T9403: serve.memory names the used heap of each thread and each held bo
 test("W1-T9403: a thread's used heap is read beside its committed heap, and an unreadable thread has none", async () => {
   const stats = { total_heap_size: 1_000, used_heap_size: 600, external_memory: 50 };
   const thread = (threadId: number, read: () => Promise<Partial<typeof stats>>): WorkerThread =>
-    ({ threadId, getHeapStatistics: read, once: () => undefined }) as unknown as WorkerThread;
+    ({ threadId, getHeapStatistics: read, cpuUsage: undefined, once: () => undefined }) as unknown as WorkerThread;
   const read = readWorkerHeaps as unknown as (w: Parameters<typeof readWorkerHeaps>[0], ms: number, holds?: (id: number) => Part["holds"]) => Promise<Reading[]>;
   const readings = await read([
     { kind: "probe:views", thread: thread(7, async () => stats) },
@@ -223,11 +223,12 @@ test("W1-T9403: a thread's used heap is read beside its committed heap, and an u
   const [reading] = readings;
   assert.equal(reading!.bytes, 1_370, "the committed heap is unchanged: total + external");
   assert.equal(reading!.used_bytes, 650, "the used heap is used + external, summed over the parts that report one");
+  const cpu_unmeasured_reason = "this runtime has no worker.cpuUsage()";
   assert.deepEqual(reading!.parts!["thread-7"], { entries: 1, bytes: 1_050, used_bytes: 650, holds: { "board:core": { entries: 3, bytes: 120 } },
     holds_age_reason: "holder report time unavailable or ahead of sample clock", unattributed_used_bytes: 530,
-    unattributed_used_basis: "used-heap-less-named-payload-estimates-not-exclusive-v8" });
-  assert.deepEqual(reading!.parts!["thread-8"], { entries: 1, bytes: 0 }, "an unreadable thread has no used_bytes: absent, never zero");
-  assert.deepEqual(reading!.parts!["thread-9"], { entries: 1, bytes: 320 }, "a runtime that reports no used heap leaves it absent, never NaN");
+    unattributed_used_basis: "used-heap-less-named-payload-estimates-not-exclusive-v8", cpu_unmeasured_reason });
+  assert.deepEqual(reading!.parts!["thread-8"], { entries: 1, bytes: 0, cpu_unmeasured_reason }, "an unreadable thread has no used_bytes: absent, never zero");
+  assert.deepEqual(reading!.parts!["thread-9"], { entries: 1, bytes: 320, cpu_unmeasured_reason }, "a runtime that reports no used heap leaves it absent, never NaN");
   assert.match(reading!.error ?? "", /thread 8 unsized: thread is gone/);
 });
 

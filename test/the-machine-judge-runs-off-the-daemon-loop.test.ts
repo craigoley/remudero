@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { DaemonDeps, DaemonSummary } from "#src/lib/daemon.js";
 import * as registry from "#src/lib/garden-registry.js";
+import * as machineFilingJudge from "#src/lib/machine-filing-judge.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import * as runTask from "#src/run-task.js";
 
@@ -20,11 +21,40 @@ function rows() {
   return { out, log: (step: string, extra: Record<string, unknown> = {}) => void out.push({ step, extra }) };
 }
 
+test("W1-T19268 criterion 1: the machine-filing judge module exports no in-process starter", () => {
+  assert.equal(Object.hasOwn(machineFilingJudge, "startMachineFilingJudge"), false);
+});
+
+test("W1-T19268 criterion 3: the machine-judge garden never starts a second pass while one is in flight", async (t) => {
+  const intervalMs = 60_000;
+  t.mock.timers.enable({ apis: ["setInterval", "Date"] });
+  let finishPass!: (exit: number) => void;
+  const pass = new Promise<number>((resolve) => { finishPass = resolve; });
+  const spawned: string[] = [];
+  const garden = registry.startGardenOffLoop(JUDGE, intervalMs, {
+    spawnPass: (name) => {
+      spawned.push(name);
+      return pass;
+    },
+    log: () => {},
+  });
+  t.after(() => { garden.stop(); finishPass(0); });
+
+  assert.deepEqual(spawned, [JUDGE]);
+  t.mock.timers.tick(intervalMs);
+  assert.deepEqual(spawned, [JUDGE], "the interval tick skips the in-flight pass");
+
+  finishPass(0);
+  await pass;
+  t.mock.timers.tick(intervalMs);
+  assert.deepEqual(spawned, [JUDGE, JUDGE], "a later tick starts a pass once the first has settled");
+});
+
 test("W1-T5361: the daemon starts no in-process machine-filing judge; the judge is a garden child that ledgers garden.pass", async (t) => {
   // Checked first, so a tree without the registered judge never starts a single garden below.
   assert.equal(registry.isRegisteredGardenName(JUDGE), true, "the judge is a registered garden");
   const names = registry.REGISTERED_GARDEN_NAMES as readonly string[];
-  assert.equal(names.indexOf(JUDGE), names.indexOf("hot-file") - 1, "it keeps the slot the in-process starter held, just before hot-file");
+  assert.equal(names.indexOf(JUDGE), names.indexOf("host-resource") - 1, "it keeps the slot the in-process starter held, just before host-resource");
   const schedule = registry.gardenSchedule(JUDGE as registry.RegisteredGardenName);
   assert.equal(schedule.intervalFor(60_000), 60_000, "the judge keeps the daemon's poll interval");
   assert.equal(schedule.minIntervalMs, 0);

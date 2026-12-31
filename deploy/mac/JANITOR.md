@@ -187,17 +187,8 @@ RSS alone also omits compressed memory; use Activity Monitor's pressure and swap
 observations when investigating a capacity refusal:
 <https://support.apple.com/guide/activity-monitor/view-memory-usage-actmntr1004/mac>.
 
-The installer also installs `cache-reclaim.py` and `retire-legacy-sweeper.py` in
-both layouts. `--retire-legacy-sweeper` is an explicit additional installer option,
-composable with `--shared`. It disables future launch admission only for the
-known `com.craigoley.disk-sweep` job after verifying its exact plist arguments
-and executable (an explicit `Program` must equal `/bin/zsh`), ownership and
-historical script hash. The plist is retained with a disabled
-suffix. It never stops a running process, changes cron entries, or retires an
-unknown/replaced job. Ordinary code-only installation does not change schedules.
-Retirement verification accepts the exact `disabled` token printed by macOS 27
-and the older `true` spelling. Unknown, enabled or duplicate job rows remain
-unverified, with the original plist retained.
+The installer also installs `cache-reclaim.py` in both layouts.
+The installer does not install `retire-legacy-sweeper.py`, which stays in the repository, uninstalled, until it moves to the home repo.
 
 The scan includes `~/Remudero`, nested disposable checkouts below the protected
 operator checkout `~/Remudero/remudero`, `~/rmd-work`, and temporary roots.
@@ -447,6 +438,22 @@ hold needs its original object store restored or an operator-reviewed recovery;
 an unpublished hold needs its work deliberately published, not forced cleanup,
 unless the account opts in to the preserve-then-retire phase below.
 
+On the Mac, a removal needs a durable decision first. An applied pass writes a row with action
+`decided` and reason `removal_decided` before each removal (checkout, artifact, cache content,
+scratch, preserved copy, dump, Codex log or thread), before each repack and worktree prune, and once
+before each helper it hands removals to (generated-cache sweeps, bounded evidence, dependency seeds,
+orphaned ssh clients). The row names the path and must be written whole, read back and flushed
+(`fsync`) to a regular file this account owns, not through a symlink, and the journal must stay the
+same file for the whole pass. The first `decided` row comes before any phase runs. If any of this
+fails, that removal and everything after it are refused and the janitor exits 2 with
+`REFUSE: decision log unwritable` on stderr and in the human log; there is no `=== done:` line. This
+needs `python3`: without it an applied pass refuses. A `decided` row proves intent, not completion.
+The outcome row after it does that. Each decision comes after the path's own guards, so it never
+stands in for the idle window, liveness, lender, parent or keep checks. A decision without an
+outcome row means the pass stopped there, or the removal was refused later. To recover, repair or
+move aside the journal file and let the next pass run; a torn last row can stay, because the next
+decision starts on its own line.
+
 Azure installs the shared guard through `deploy/install-host-units.sh` and records
 the same receipts. Broad temp globs route Git-containing units through these
 guards instead of recursively deleting them. Operator ruling 2026-10-23: preserved
@@ -509,7 +516,7 @@ bare origins, and every janitor pass reported `removed=0`.
 
 `preserve-retire.py` runs as the last phase of every pass. It does nothing until the
 account writes an owner-private (0600) `~/.local/state/remudero/preserve-retire.json`
-below private parents, for example `{"enabled": true, "idle_hours": 24, "retain_days": 7}`.
+below private parents, for example `{"enabled": true, "idle_hours": 24, "retain_days": 30}`.
 It scans `~/Remudero`, `~/rmd-work`, `~/.codex/work-artifacts`,
 `~/Developer/remudero-operator-worktrees`, every `~/Developer/remudero-operator-recovered-worktrees-*`
 every `~/Downloads/remudero-*` folder and `~/.local/share/remudero/source-recovery` (never
@@ -572,7 +579,9 @@ alternate object store), a locked worktree, an untracked file over `max_untracke
 for activity just before removal. Worktrees go through `git worktree remove --force`,
 then `git worktree prune`. Copies older than `retain_days` are expired; folders the
 phase did not stamp are never touched. After expiry, unpublished work exists nowhere
-else, so set `retain_days` to how long you might want it back.
+else, so set `retain_days` (default 30) to how long you might want it back.
+Every stash of a clone is saved, the older ones as `refs/preserved-stash/<n>`, and so are
+the files of a checkout nested inside the retired one.
 
 The same pass then does housekeeping that changes no history. On 2026-10-21 one
 clone held 8.6 GiB in 1,640 packs (repeated fetches with automatic gc off) that repacked
@@ -617,6 +626,10 @@ removals and preservation retirements together in `removed`. The
 unreadable terminal summary reports unknown counts and `removed-complete=no`;
 `removed` then includes only confirmed earlier removals. Disabled and throttled
 passes report zero retirements, with held repositories unknown because no scan ran.
+`preservation-status=journal-failed` means `preserve-retire.py` exited 3: a decision was not durable,
+so it removed nothing further and printed `FAILED` instead of a summary. The janitor then skips the
+rest of its pass and exits 2. The helper records a decision before it saves any copy, so a journal
+that stays broken does not add a new set of copies every hour.
 
 `reclaimed-scope=legacy` makes the existing byte estimate's scope explicit: it
 excludes the preservation phase. The `free=before->afterGiB` readings cover the

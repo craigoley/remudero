@@ -110,6 +110,7 @@ REF="${RMD_REF:-main}"
 : "${HOME:?HOME must be set — config.root derives from it and an unset HOME sends state to /}"
 CONFIG_ROOT="$HOME/Remudero"
 TREE="$CONFIG_ROOT/remudero"
+SHARED_STORE=/mnt/remudero.git
 
 # ── A credential helper, not a token on disk ─────────────────────────────────────────────────
 # `gh auth setup-git` refuses with only GH_TOKEN set, and a token-bearing remote URL or gitconfig
@@ -332,6 +333,30 @@ case "$FETCH_LOCK_RETRY_PAUSE_S" in
     ;;
 esac
 
+# The host provisions this bare lender; never create or prune it from a borrower.
+shared_git() (
+  [ -r "$SHARED_STORE/HEAD" ] && [ -r "$SHARED_STORE/objects" ] || return 1
+  [ "$(git -C "$SHARED_STORE" rev-parse --is-bare-repository 2>/dev/null)" = true ] || return 1
+  command -v flock >/dev/null || return 1
+  exec 9>"$SHARED_STORE/rmd-fetch.lock" || return 1
+  flock -w "$((FETCH_LOCK_RETRY_MAX * FETCH_LOCK_RETRY_PAUSE_S))" 9 || return 1
+  git -C "$SHARED_STORE" config gc.pruneExpire never || return 1
+  git -C "$SHARED_STORE" config gc.auto 0 || return 1
+  git -C "$SHARED_STORE" fetch --no-auto-maintenance "$REPO_URL" '+refs/heads/*:refs/heads/*' '+refs/tags/*:refs/tags/*' || return 1
+  if [ "$1" = clone ]; then
+    git clone --reference-if-able "$SHARED_STORE" "$REPO_URL" "$TREE"
+  else
+    alternates="$(git -C "$TREE" rev-parse --git-path objects/info/alternates)"
+    case "$alternates" in /*) ;; *) alternates="$TREE/$alternates" ;; esac
+    mkdir -p "$(dirname "$alternates")" || return 1
+    if ! grep -qxF "$SHARED_STORE/objects" "$alternates" 2>/dev/null; then
+      printf '%s\n' "$SHARED_STORE/objects" >> "$alternates" || return 1
+      git -C "$TREE" repack -a -d -l || return 1
+    fi
+    git -C "$TREE" fetch --prune --no-auto-maintenance "$SHARED_STORE" '+refs/heads/*:refs/remotes/origin/*' '+refs/tags/*:refs/tags/*'
+  fi
+)
+
 # Retries only a ref-lock failure, up to FETCH_LOCK_RETRY_MAX times. Returns 0 on first or later
 # success. Returns non-zero, having logged the git error, when the failure is not a lock (one
 # attempt only) or retries are exhausted (FETCH_LOCK_EXHAUSTED=1, so the caller names a stale boot).
@@ -339,7 +364,7 @@ boot_fetch() {
   fetch_attempt=1
   FETCH_LOCK_EXHAUSTED=0
   while :; do
-    if fetch_out="$(git -C "$TREE" fetch --prune origin 2>&1)"; then
+    if fetch_out="$(shared_git fetch 2>&1 || git -C "$TREE" fetch --prune origin 2>&1)"; then
       if [ "$fetch_attempt" -gt 1 ]; then
         log "fetch: succeeded on retry $fetch_attempt/$FETCH_LOCK_RETRY_MAX — the ref lock cleared"
       fi
@@ -509,7 +534,7 @@ if [ "${RMD_SUPERVISE_RESUME:-}" = "1" ]; then
 elif [ ! -e "$TREE/.git" ]; then
   log "no work tree at $TREE — cloning $REPO_URL"
   mkdir -p "$CONFIG_ROOT"
-  git clone "$REPO_URL" "$TREE" || die "clone failed — check GH_TOKEN and RMD_REPO_URL"
+  shared_git clone || git clone "$REPO_URL" "$TREE" || die "clone failed — check GH_TOKEN and RMD_REPO_URL"
   checkout_target
 else
   sync_tree

@@ -40,7 +40,7 @@ export function staticControlPlaneVerdict(repoRoot) {
 }
 
 /**
- * runCapabilitySnapshot is a RUNNER: a function returning { status, stdout?, stderr? }. It is called exactly once,
+ * runCapabilitySnapshot returns { status, signal?, error?, stdout?, stderr? }. It is called exactly once,
  * only when the diff touches a capability-snapshot input.
  */
 export function runCiControlPlanePrecheck({ base = "origin/main", repoRoot = process.cwd(), readChangedFiles = changedFiles, runCapabilitySnapshot = undefined, log = console.log, error = console.error } = {}) {
@@ -74,6 +74,13 @@ export function runCiControlPlanePrecheck({ base = "origin/main", repoRoot = pro
   if (capability) {
     const runner = runCapabilitySnapshot ?? (() => spawnSync(process.execPath, ["--import", "tsx", "scripts/generate-capability-snapshot.mjs", "--check"], { cwd: repoRoot, encoding: "utf8" }));
     const result = runner();
+    if (result.status === null) {
+      const details = ["no exit status"];
+      if (result.signal) details.push(`signal ${result.signal}`);
+      if (result.error) details.push(result.error.message);
+      error(`ci-control-plane-precheck: REFUSED -- capability snapshot check failed (${details.join(", ")})`);
+      return 1;
+    }
     if (result.status !== 0) {
       error(`ci-control-plane-precheck: REFUSED -- capability snapshot is stale; run 'npm run capability-snapshot' and commit its outputs.\n${`${result.stdout ?? ""}${result.stderr ?? ""}`.trim()}`);
       return 1;

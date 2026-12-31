@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
+import { readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { writeAtomic } from "../../lib/fs-race-safe.js";
@@ -7,6 +8,7 @@ import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
 import { FIX_CONTEXT_DEFERRED_STEP, settleReaderAgreement, sharedPriorReviewArchiveReader } from "../../lib/sweep.js";
 import { appendLedger, deriveLedgerActor } from "../../lib/ledger.js";
+import { SWEEP_OPEN_PRS_STEP } from "../../lib/ledger-carry.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { loadPlan, type Plan, type MergedResolver } from "../../lib/plan.js";
 import { repoRoot, resolveOwnerRepo } from "../../lib/repo-location.js";
@@ -16,12 +18,12 @@ import { flagValue, unknownArgError } from "../../lib/cli-args.js";
 import { instanceMode, readInstanceRegistryText } from "../../lib/instance-mode.js";
 import { keptPassReviewerCode, reviewerCodeJudge, type ReviewerCodeFreshness, type ReviewerCodeFreshnessOptions } from "../../lib/self-sync.js";
 import { buildBaseProofDir, releaseBaseProofDir, type BaseProofDir } from "../../lib/check-proof.js";
-import { ghJsonAsync } from "../../lib/github-transport.js";
+import { requireGhVersion, ghJsonAsync } from "../../lib/github-transport.js";
 import { readLedgerLines, buildBatchedGithub, planCreditOverridePath, readRequiredStatusCheckContextsAsync, type GitHub } from "../../lib/status.js";
 import { liveInflightRuns } from "../../lib/report-commands.js";
 import { worktreeRemove, worktreeRemoveAsync, releaseReviewWorktree, runWorktreeReapRung, type WorktreeReapSummary } from "../../lib/worker.js";
 import { automaticBranchReapStateFileName, readAutomaticBranchReapState, writeAutomaticBranchReapState, type AutomaticBranchReapState } from "../../lib/branch-reaper.js";
-import { withMainHealthOnLightPass } from "../../lib/main-health-rung.js";
+import { withMainHealthOnLightPass, type MainHealthOutcome } from "../../lib/main-health-rung.js";
 import { lightPassArmAdmitted, lightPassFixAdmitted, type LightPassScope, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
 import type { BoardSnapshotCache } from "../../lib/board-snapshot-cache.js";
 import type { PanelGraphDeps } from "../../lib/panel-graph.js";
@@ -964,6 +966,7 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
     console.error(badArg + "\n" + USAGE);
     return 2;
   }
+  await requireGhVersion();
   const dryRun = rest.includes("--dry-run");
   const config = loadConfig();
   const ledgerPath = ledgerPathFor(config);
@@ -1034,10 +1037,11 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
   const staleGateWorkflowsByPr = buildStaleGateWorkflowsByPr(owner, repo, prsForFixRung);
   const updatedForWorkflow = updatedForWorkflowFromLedger(ledgerPath);
   const baseChangedFilesByPr = new Map<number, BaseChangedFiles>();
-  const behindMainByPr = buildBehindMainByPr(owner, repo, prsForFixRung, undefined, undefined, baseChangedFilesByPr);
+  const pinnedMainSha = await effects.readMainTip?.();
+  const behindMainByPr = buildBehindMainByPr(owner, repo, prsForFixRung, undefined, undefined, baseChangedFilesByPr, pinnedMainSha);
   // W1-T15390: a compare list GitHub cut at 300 files is read again from the local checkout.
   await completeCutBaseFiles(prsForFixRung, baseChangedFilesByPr, defaultMergeProbeGit(join(config.root, "repos", repo)), log);
-  applyMergeProbeEvidence(prsForFixRung, await probeOpenPrMerges(prsForFixRung, ledgerPath, log, join(config.root, "repos", repo), { dryRun, behindMainByPr }));
+  applyMergeProbeEvidence(prsForFixRung, await probeOpenPrMerges(prsForFixRung, ledgerPath, log, join(config.root, "repos", repo), { dryRun, behindMainByPr, pinnedMainSha }));
   // W1-T2794 — BUILT HERE, BEFORE DISPOSITION, AND REUSED BY THE BACKFILL RUNG BELOW. This is a
   // composition change, not a new read: the credit rung already built exactly this set, just
   // AFTER `runSweep` had already disposed every open PR. That ordering is what left #3877 open
@@ -1183,6 +1187,26 @@ function fixTaskContextDigestFor(context: ReturnType<typeof sweepPlanContext>, p
   };
 }
 
+async function readRecordedOpenPrSet(ledgerPath: string, repository: string): Promise<unknown> {
+  let live: string;
+  try {
+    live = await readFile(ledgerPath, "utf8");
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") return undefined;
+    throw error;
+  }
+  for (const line of live.split("\n").reverse()) {
+    if (!line.includes(SWEEP_OPEN_PRS_STEP)) continue;
+    try {
+      const row = JSON.parse(line);
+      if (row?.step === SWEEP_OPEN_PRS_STEP && row.repo === repository) return row.open_prs;
+    } catch (error) {
+      console.error(`ledger: dropping unparseable open PR snapshot in ${ledgerPath}:`, error);
+    }
+  }
+  return undefined;
+}
+
 /**
  * The daemon's per-iteration sweep hook (acceptance 4: the SAME runSweep the CLI
  * uses). Best-effort by the DaemonDeps.sweep contract — swallows its own errors so
@@ -1220,7 +1244,7 @@ export function buildSweepHook(
   // W1-T2683: main's own rollup observer, supplied only by the real daemon wiring. Trailing and
   // optional so offline callers gain no network I/O. Its own boundary below preserves PR sweep
   // liveness even when a test injection or future implementation accidentally throws.
-  mainHealthRung?: () => Promise<void>,
+  mainHealthRung?: () => Promise<MainHealthOutcome | void>,
   snapshotCache?: BoardSnapshotCache,
   // W1-T3581 and W1-T3585 independently appended optional positional seams here. Preserve both
   // already-shipped call shapes: a recovery object first (then isMerged/readMainPlan), or the
@@ -1335,9 +1359,9 @@ export function buildSweepHook(
     // W1-T13255: a contained stage logs its throw and the pass carries on, exactly as before; what the pass saw of
     // it (threw, completed, or `false` for not run or not fully read) is kept for the watch below.
     const stageOutcomes = new Map<string, SweepStageOutcome>();
-    const contained = (stage: string, errorStep: string, run: () => Promise<boolean>): Promise<void> => prelude.time(stage, async () => {
+    const contained = (stage: string, errorStep: string, run: () => Promise<SweepStageOutcome>): Promise<void> => prelude.time(stage, async () => {
       try {
-        stageOutcomes.set(stage, { clean: await run() });
+        stageOutcomes.set(stage, await run());
       } catch (e) {
         const error = String((e as Error)?.message ?? e);
         log(errorStep, { error });
@@ -1354,17 +1378,17 @@ export function buildSweepHook(
         if (!github) await refreshEscalationTriageEvidence(triageRuntime, ledgerPath, log);
       }),
       contained("main_health", "main.health.error", async () => {
-        await mainHealthRung?.();
-        return mainHealthRung !== undefined;
+        const outcome = await mainHealthRung?.();
+        return outcome?.ok === false ? { error: outcome.error } : { clean: mainHealthRung !== undefined };
       }),
       // W1-T4471: land owner replies in `plan/questions.ndjson` BEFORE `buildOpenPrViews` reads it,
       // so a reply steers this same tick. Contained like `mainHealthRung` above.
       contained("escalation_answers", "escalation_answers.error", async () => {
-        if (!escalationAnswerGateway) return false;
+        if (!escalationAnswerGateway) return { clean: false };
         const answers = await readEscalationAnswers(repoRoot, runId, escalationAnswerGateway,
           { ledgerPath, ...(escalationFeedbackReply ? { feedback: escalationFeedbackReply } : {}) });
         if (answers.unreadable > 0) log("escalation_answers.unreadable", { ...answers });
-        return answers.unreadable === 0;
+        return { clean: answers.unreadable === 0 };
       }),
     ]);
     // W1-T13255: a stage whose streak outlasts the streaks it has recovered from opens one needs-human issue, and its
@@ -1415,6 +1439,17 @@ export function buildSweepHook(
           isMerged,
           ...planReads,
         }));
+      // W1-T20056: the daemon's list comes from its tick read. Its raw rows are the whole list, whatever the read was for; a
+      // read that has none says nothing about which PRs are open, so it records nothing.
+      const openNumbers = tickRead ? tickRead.openPrRows?.map(({ number }) => number) : openPrs.map(({ prNumber }) => prNumber);
+      if (openNumbers) {
+        const repository = `${owner}/${repo}`;
+        const open_prs = [...new Set(openNumbers.map((number) => `${repository}#${number}`))].sort();
+        const previous = await readRecordedOpenPrSet(ledgerPath, repository);
+        if (JSON.stringify(previous) !== JSON.stringify(open_prs)) {
+          log(SWEEP_OPEN_PRS_STEP, { repo: repository, open_prs });
+        }
+      }
       // W1-T4002 — derived ONLY from the `openPrs` just built: no second GitHub read.
       thisPassPlanOnlyRunBranchReceipts = planOnlyRunBranchReceipts(openPrs);
       thisPassReviewInputViews = openPrs.map(({ prNumber, prUrl, headSha, reviewInputDigest, reviewState, taskId }) =>
@@ -1463,8 +1498,15 @@ export function buildSweepHook(
       // W1-T15390: a compare list GitHub cut at 300 files is read again from the local checkout.
       await prelude.time("base_delta_local", () =>
         completeCutBaseFiles(prsForFixRung, baseChangedFilesByPr, defaultMergeProbeGit(join(config.root, "repos", repo)), log));
+      const pinnedMainSha = await effects.readMainTip?.();
       applyMergeProbeEvidence(prsForFixRung, await prelude.time("merge_probes", () =>
-        probeOpenPrMerges(prsForFixRung, ledgerPath, log, join(config.root, "repos", repo), { behindMainByPr })));
+        probeOpenPrMerges(prsForFixRung, ledgerPath, (step, extra) => {
+          log(step, extra);
+          if (step === "sweep.merge_probe.main_pinned" || step === "sweep.merge_probe.main_pin_absent") {
+            prelude.note({ merge_probe_main_pin: step, merge_probe_pinned_main_sha: extra?.pinned_main_sha,
+              merge_probe_fetched_main_sha: extra?.fetched_main_sha });
+          }
+        }, join(config.root, "repos", repo), { behindMainByPr, pinnedMainSha })));
       // W1-T2794 — BUILT HERE, BEFORE DISPOSITION, AND REUSED BY THE BACKFILL RUNG BELOW. This is a
       // composition change, not a new read: the credit rung already built exactly this set, just
       // AFTER `runSweep` had already disposed every open PR. That ordering is what left #3877 open
@@ -1702,7 +1744,7 @@ export function buildSweepLightHook(
   isMergedOrReadMainPlan?: MergedResolver | ((root: string) => Plan),
   readMainPlan?: (root: string) => Plan,
   planAccessor?: () => Plan,
-  mainHealthRung?: () => Promise<void>,
+  mainHealthRung?: () => Promise<MainHealthOutcome | void>,
   io: {
     /** W1-T12236: undefined leaves the hook on its own read. W1-T13831: `read` names the pass's read or a refill. */
     openPrViews?: (scope?: LightPassScope, read?: "pass" | "refill") =>
@@ -1723,7 +1765,7 @@ export function buildSweepLightHook(
   const {
     createPlanFilingClassificationTelemetry, fixRungAllowedBesideInFlight, buildSweepEffects,
     inFlightTaskIdsFrom, blockedFixableIsRequeueOnly, lightPassActionable, reviewOnlyLightPassDeps,
-    buildRereadPrAtAct, handedOffHeadRiskJudge, codeScanningJudgeDeps, createLightPassCompareReader,
+    buildRereadPrAtAct, handedOffHeadRiskJudge, standingRiskStopSettler, codeScanningJudgeDeps, createLightPassCompareReader,
   } = host;
   const legacyResequenceShape = typeof reviewerCodeRecoveryOrIsMerged === "function";
   const reviewerCodeRecovery = legacyResequenceShape ? undefined : reviewerCodeRecoveryOrIsMerged;
@@ -1911,6 +1953,8 @@ export function buildSweepLightHook(
           judgeHandedOffHead: handedOffHeadRiskJudge(owner, repo, config, judgePlan, ledgerPath, runId, log),
           judgeBesideChecks: true,
           checkMergeBesideCi: (pr, mainSha) => mergedHeadDeps(() => config).checkBesideCi(pr.prUrl, pr.headSha, mainSha),
+          // This pass starts fix rounds too, so it also asks the second model first about a stop the judge was only unsure of (#25585).
+          settleStandingStop: (stop, hands) => standingRiskStopSettler(config, judgePlan, ledgerPath, runId, log)(stop, hands),
           planContextDigestFor: riskJudgePlanContextDigestFor(judgePlan),
           fixTaskContextFor: fixTaskContextDigestFor(context, activePlan),
           ...codeScanningJudgeDeps(owner, repo, config, judgePlan, runId, log),

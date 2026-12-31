@@ -9,7 +9,7 @@ import { fixedClock } from "#src/lib/clock.js";
 import { daemonBoot, runDaemon, type DaemonDeps, type OpsTaskDispatchRead } from "#src/lib/daemon.js";
 import { createDaemonMemoryGovernor } from "#src/lib/daemon-memory-policy.js";
 import { runnableCandidates } from "#src/lib/drain.js";
-import { appendLedger, MAX_RETAINED_LINES_PER_STEP, rotateLedger, type LedgerLine } from "#src/lib/ledger.js";
+import { appendLedger, ledgerExceedsRotationCeiling, MAX_RETAINED_LINES_PER_STEP, rotateLedger, type LedgerLine } from "#src/lib/ledger.js";
 import { mergePlanBlobs, type Plan, type Task } from "#src/lib/plan.js";
 import { composeSecondaryPlan } from "#src/lib/task-lookup.js";
 
@@ -189,7 +189,7 @@ test("W1-T13461 criterion 4: hold evidence is bounded and dispatch uses the same
   assert.deepEqual(held.held, ["OPS-T1", "OPS-T2"].map(task_id => ({ outcome: "malformed", task_id, field: "verify", side: "secondary" })));
 });
 
-test("W1-T13461 criterion 3: per-boot holds survive the per-step cap and leave with shed boots", t => {
+test("W1-T13461 criterion 3: per-boot holds survive the per-step cap and a full file, each with its boot", t => {
   const dir = mkdtempSync(join(tmpdir(), "rmd-ops-hold-ceiling-"));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const path = join(dir, "ledger.ndjson");
@@ -212,6 +212,6 @@ test("W1-T13461 criterion 3: per-boot holds survive the per-step cap and leave w
   assert.equal(rotate(statSync(path).size - 1).length, bootCount);
   const ceiling = Math.floor(statSync(path).size / 2);
   const surviving = rotate(ceiling);
-  assert.ok(surviving.length > 0 && surviving.length < bootCount);
-  assert.ok(statSync(path).size < ceiling);
+  assert.equal(surviving.length, bootCount, "a full file drops no boot and no hold");
+  assert.equal(ledgerExceedsRotationCeiling(path, ceiling), false, "and the next append does not rotate it again");
 });

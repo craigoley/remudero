@@ -7,13 +7,17 @@
  */
 
 import { accessSync, constants as fsConstants, rmSync } from "node:fs";
-import { spawn as spawnProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
+import { spawn as spawnProcess } from "node:child_process";
 import { execFileSync } from "node:child_process";
 import { homedir } from "node:os";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { readBoundedRawBody, RawBodyTooLargeError, type Route } from "./service.js";
 import { sendJson } from "./panel-actions.js";
+import {
+  CODEX_INSTALL_GRACE_MS, CODEX_INSTALL_REFUSALS, CODEX_LOGIN_ARGS, codexLoginEnvironment, createCodexLoginDir, readCodexAccount, readCodexInstallReceipt,
+  removeCodexLogin, requestCodexInstall, sweepCodexLogins, withdrawCodexInstall, type CodexLoginChild, type CodexLoginSpawn,
+} from "./codex-fleet-login.js";
 import { createClaudeFleetLoginStagingDir, replaceClaudeFleetCredential, sharedClaudeCredentialDir, type ClaudeFleetCredentialReplacement } from "./worker-home.js";
 import { readAccountUsageFile, redactedAccountLabel } from "./account-usage.js";
 
@@ -30,6 +34,10 @@ export const CLAUDE_AUTH_HOSTS = new Set(["claude.com", "claude.ai", "platform.c
 export const MAX_CLAUDE_CODE_LENGTH = 1_024;
 const MAX_CLAUDE_OUTPUT_LENGTH = 64 * 1024;
 const CLAUDE_CODE_WAIT_MS = 20_000;
+const CODEX_RECEIPT_POLL_MS = 500;
+/** W1-T19904: the one-time code's strict form, as Codex 0.179.0 passes it on (`ABCD-12345`). */
+const CODEX_USER_CODE = /^[A-Z0-9]{3,12}(?:-[A-Z0-9]{3,12}){0,3}$/;
+const ALLOW_DEVICE_CODES = "allow device code login in ChatGPT's security settings, or ask the administrator of the workspace.";
 
 export type ProviderAuthProvider = "claude" | "codex";
 export type ProviderAuthState = "unavailable" | "unsupported" | "awaiting_browser" | "complete" | "failed" | "expired" | "cancelled";
@@ -38,7 +46,8 @@ export type ProviderAuthProfile = {
   id: string;
   provider: ProviderAuthProvider;
   label: string;
-  /** Server-only credential home. Never appears in a projection. */
+  /** Server-only credential home. Never appears in a projection. A login runs in a folder of its own, and a daemon
+   *  installs it into the fleet's CODEX_HOME (W1-T19904). */
   credentialHome?: string;
   /** Server-only executable override. Never appears in a projection. */
   codexBin?: string;
@@ -54,9 +63,11 @@ export type ProviderAuthProjection = {
   label: string | null;
   state: ProviderAuthState;
   authUrl: string | null;
+  /** W1-T19904: the one-time code to enter on the page at `authUrl`; only while a Codex login waits for it. */
+  userCode?: string;
   expiresAt: string;
   reason?: string;
-  /** W1-T10380: a redacted label for the account a completed Claude login now runs the fleet on. */
+  /** W1-T10380: a redacted label for the account a completed login now runs the fleet on. */
   accountLabel?: string;
 };
 
@@ -70,22 +81,25 @@ type ProviderAuthClock = {
   iso: (ms: number) => string;
 };
 
-type ProviderAuthChild = Pick<ChildProcessWithoutNullStreams, "stdin" | "stdout" | "stderr" | "kill" | "once" | "on">;
+type ProviderAuthChild = CodexLoginChild;
 
 export type ProviderAuthSessionDeps = {
   profiles: readonly ProviderAuthProfile[];
   now?: () => number;
   randomId?: () => string;
   ttlMs?: number;
-  spawn?: (command: string, args: string[], options: { env: NodeJS.ProcessEnv; stdio: ["pipe", "pipe", "pipe"] }) => ProviderAuthChild;
+  spawn?: CodexLoginSpawn;
   resolveCodexBin?: (profile: ProviderAuthProfile) => string | null;
   validateEffectiveProfile?: (profile: ProviderAuthProfile) => boolean | Promise<boolean>;
-  /** W1-T10380: the HOME whose `.claude/fleet-auth/claude` is the fleet store. Defaults to `homedir()`. */
+  /** W1-T10380: the HOME whose `.claude/fleet-auth/claude` is the fleet store. Codex logins are staged beside
+   *  that store too (W1-T19904). Defaults to `homedir()`. */
   claudeRealHome?: string;
   /** W1-T10380: the real Claude CLI; may throw when none resolves. Defaults to the profile's or PATH's. */
   resolveClaudeBin?: (profile: ProviderAuthProfile) => string | null;
   replaceClaudeStore?: typeof replaceClaudeFleetCredential;
   codeWaitMs?: number;
+  /** W1-T19904: how often a finished Codex login looks for the daemon's receipt. */
+  receiptPollMs?: number;
 };
 
 /** {@link ProviderAuthSessionStore.submitCode}'s answer; a projection never carries the code. */
@@ -100,10 +114,18 @@ type SessionRecord = {
   child?: ProviderAuthChild;
   loginId?: string;
   buffer: string;
-  /** W1-T10380: the session's private `CLAUDE_CONFIG_DIR`; removed on every terminal path. */
+  /** The session's private `CLAUDE_CONFIG_DIR` (W1-T10380) or `CODEX_HOME` (W1-T19904); removed on every terminal path. */
   stagingDir?: string;
   codeSubmitted?: boolean;
+  codexBin?: string;
   waiters?: Array<() => void>;
+  /** W1-T19904: Codex reported success, so its app-server's exit no longer ends the session. */
+  loginSucceeded?: boolean;
+  /** W1-T19904: a daemon was asked to install the staged sign-in; from here its receipt decides the session. */
+  installRequested?: boolean;
+  /** W1-T19904: what the staged sign-in's account read answered; shown only once it is installed. */
+  codexAccountLabel?: string;
+  timers?: Array<ReturnType<typeof setTimeout>>;
 };
 
 function clock(now?: () => number): ProviderAuthClock {
@@ -205,14 +227,6 @@ function baseProjection(
   };
 }
 
-function codexEnvironment(profile: ProviderAuthProfile): NodeJS.ProcessEnv {
-  const env: NodeJS.ProcessEnv = { CODEX_HOME: profile.credentialHome };
-  for (const key of ["PATH", "HOME", "TMPDIR", "LANG", "LC_ALL", "USER", "LOGNAME"]) {
-    if (process.env[key] !== undefined) env[key] = process.env[key];
-  }
-  return env;
-}
-
 function defaultCodexBin(profile: ProviderAuthProfile): string | null {
   return defaultProviderBin(profile.codexBin, "codex");
 }
@@ -234,21 +248,39 @@ function defaultProviderBin(candidate: string | undefined, command: string): str
   }
 }
 
+function stopChild(record: SessionRecord): void {
+  record.child?.kill("SIGTERM");
+  record.child = undefined;
+}
+
+/** W1-T19904: a stopped app-server may still write for some milliseconds, so its folder is removed again at its exit. */
+function removeCodexStaging(dir: string, child: ProviderAuthChild | undefined): void {
+  const remove = (): void => {
+    try {
+      removeCodexLogin(dir);
+    } catch (error) {
+      console.error(`provider-auth: a Codex login folder was not removed (${(error as NodeJS.ErrnoException).code ?? "unknown"}); the next sweep removes it.`);
+    }
+  };
+  child?.once("exit", remove);
+  remove();
+}
+
 function finishChild(record: SessionRecord, state: ProviderAuthState, reason?: string): void {
-  if (record.child) {
-    record.child.kill("SIGTERM");
-    record.child = undefined;
-  }
+  const child = record.child;
+  stopChild(record);
+  for (const timer of record.timers?.splice(0) ?? []) clearTimeout(timer);
+  const { userCode: _dropped, ...kept } = record.projection;
   record.projection = {
-    ...record.projection,
+    ...kept,
     state,
     authUrl: state === "complete" ? null : record.projection.authUrl,
     ...(reason ? { reason: safeReason(reason) } : {}),
   };
-  if (record.stagingDir) {
-    rmSync(record.stagingDir, { recursive: true, force: true });
-    record.stagingDir = undefined;
-  }
+  const stagingDir = record.stagingDir;
+  record.stagingDir = undefined;
+  if (stagingDir && record.projection.provider === "codex") removeCodexStaging(stagingDir, child);
+  else if (stagingDir) rmSync(stagingDir, { recursive: true, force: true });
   for (const wake of record.waiters?.splice(0) ?? []) wake();
 }
 
@@ -282,7 +314,16 @@ function writeRpc(child: ProviderAuthChild, message: Record<string, unknown>): v
   child.stdin.write(`${JSON.stringify(message)}\n`);
 }
 
+/** W1-T19904: why Codex 0.179.0 gave no device code. Its own words may quote a path, so only a known part of them is kept. */
+function codexRefusal(message: unknown, otherwise: string): string {
+  const text = typeof message === "string" ? message : "";
+  if (/device code login is not enabled/i.test(text)) return `The ChatGPT account does not allow device codes: ${ALLOW_DEVICE_CODES}`;
+  const status = /failed with status (\d{3})\b/.exec(text)?.[1];
+  return status ? `The provider refused the Codex login (status ${status}).` : otherwise;
+}
+
 function processCodexLine(store: ProviderAuthSessionStore, record: SessionRecord, line: string): void {
+  if (record.projection.state !== "awaiting_browser" || record.loginSucceeded) return;
   let message: unknown;
   try {
     message = JSON.parse(line);
@@ -297,41 +338,34 @@ function processCodexLine(store: ProviderAuthSessionStore, record: SessionRecord
   const error = typeof value.error === "object" && value.error !== null ? value.error as Record<string, unknown> : undefined;
   if (id === 1) {
     if (error) {
-      finishChild(record, "failed", boundedText(error.message, MAX_REASON_LENGTH) ?? "Codex app-server initialization failed.");
+      finishChild(record, "failed", "Codex app-server initialization failed.");
       return;
     }
     writeRpc(record.child!, { method: "initialized", params: {} });
-    writeRpc(record.child!, { method: "account/login/start", id: 2, params: { type: "chatgpt" } });
+    writeRpc(record.child!, { method: "account/login/start", id: 2, params: { type: "chatgptDeviceCode" } });
     return;
   }
   if (id === 2) {
-    const authUrl = allowedAuthUrl(result?.authUrl);
+    const authUrl = allowedAuthUrl(result?.verificationUrl);
     const loginId = boundedText(result?.loginId, 240);
-    if (error || !authUrl || !loginId) {
-      finishChild(record, "failed", boundedText(error?.message, MAX_REASON_LENGTH) ?? "Codex did not return an allowed browser authorization URL.");
+    const userCode = typeof result?.userCode === "string" && CODEX_USER_CODE.test(result.userCode) ? result.userCode : null;
+    if (error || !authUrl || !loginId || !userCode) {
+      finishChild(record, "failed", codexRefusal(error?.message, "Codex did not return an allowed login page and a one-time code."));
       return;
     }
     record.loginId = loginId;
-    record.projection = { ...record.projection, state: "awaiting_browser", authUrl };
+    record.projection = { ...record.projection, authUrl, userCode };
     return;
   }
   if (value.method !== "account/login/completed") return;
   const params = typeof value.params === "object" && value.params !== null ? value.params as Record<string, unknown> : {};
   const completedLoginId = boundedText(params.loginId, 240);
   if (!record.loginId || completedLoginId !== record.loginId) return;
-  const profile = record.profile;
-  if (!profile) {
-    finishChild(record, "failed", "Provider account profile is unavailable.");
+  if (params.success !== true) {
+    finishChild(record, "failed", codexRefusal(params.error, "The provider reported that the Codex login failed."));
     return;
   }
-  Promise.resolve(store.validateEffectiveProfile(profile)).then((valid) => {
-    if (record.projection.state !== "awaiting_browser") return;
-    if (!valid) {
-      finishChild(record, "failed", "The provider account profile changed before completion.");
-      return;
-    }
-    finishChild(record, "complete");
-  }).catch(() => finishChild(record, "failed", "The provider account profile could not be revalidated."));
+  void store.completeCodex(record);
 }
 
 export class ProviderAuthSessionStore {
@@ -382,9 +416,21 @@ export class ProviderAuthSessionStore {
       finishChild(record, "unavailable", "Codex executable is not available on the daemon.");
       return projection(record);
     }
+    return this.startCodex(record, bin);
+  }
+
+  /** W1-T19904: a device code login in a CODEX_HOME of its own. The fleet's sign-in is not in reach from it. */
+  private startCodex(record: SessionRecord, bin: string): ProviderAuthProjection {
     try {
-      const child = this.spawn(bin, ["app-server", "--listen", "stdio://"], { env: codexEnvironment(profile), stdio: ["pipe", "pipe", "pipe"] });
+      if (sweepCodexLogins(this.claudeRealHome)) {
+        finishChild(record, "unavailable", "Another Codex login is running. Finish or cancel it, or wait until it expires.");
+        return projection(record);
+      }
+      record.stagingDir = createCodexLoginDir(this.claudeRealHome);
+      const child = this.spawn(bin, CODEX_LOGIN_ARGS, { env: codexLoginEnvironment(record.stagingDir), stdio: ["pipe", "pipe", "pipe"] });
       record.child = child;
+      record.codexBin = bin;
+      (record.timers ??= []).push(setTimeout(() => this.expireSessions(), this.ttlMs + 50).unref());
       child.stdout.on("data", (chunk: Buffer) => {
         record.buffer += chunk.toString("utf8");
         for (;;) {
@@ -395,16 +441,87 @@ export class ProviderAuthSessionStore {
           processCodexLine(this, record, line);
         }
       });
-      child.once("error", (error: Error) => finishChild(record, "failed", `Codex app-server failed: ${error.message}`));
-      child.once("exit", (code: number | null) => {
-        if (record.projection.state === "awaiting_browser") finishChild(record, "failed", `Codex app-server exited before login completion (${code ?? "unknown"}).`);
-      });
+      child.stderr.on("data", () => undefined);
+      const stopped = (reason: string): void => {
+        if (record.projection.state === "awaiting_browser" && !record.loginSucceeded) finishChild(record, "failed", reason);
+      };
+      child.stdin.on("error", () => stopped("Codex app-server stopped reading."));
+      child.once("error", () => stopped("Codex app-server failed on the daemon."));
+      child.once("exit", (code: number | null) => stopped(`Codex app-server exited before login completion (${code ?? "unknown"}).`));
       writeRpc(child, { method: "initialize", id: 1, params: { clientInfo: { name: "remudero", title: "Remudero", version: "0.1.0" } } });
-      return projection(record);
-    } catch (error) {
-      finishChild(record, "unavailable", `Codex app-server could not start: ${error instanceof Error ? error.message : String(error)}`);
-      return projection(record);
+    } catch {
+      // A spawn or staging failure ends the session; its message may carry a path, so it stays server-side.
+      finishChild(record, "unavailable", record.stagingDir
+        ? "Codex app-server could not start on the daemon."
+        : "The fleet credential store is not reachable from this daemon.");
     }
+    return projection(record);
+  }
+
+  /** W1-T19904: Codex reported success. Prove the staged sign-in with an account read, then ask a daemon to install it. */
+  async completeCodex(record: SessionRecord): Promise<void> {
+    const { profile, stagingDir, codexBin } = record;
+    record.loginSucceeded = true;
+    stopChild(record);
+    const { userCode: _used, ...rest } = record.projection;
+    record.projection = { ...rest, authUrl: null };
+    if (!profile || !stagingDir || !codexBin) {
+      finishChild(record, "failed", "Provider account profile is unavailable.");
+      return;
+    }
+    const live = (): boolean => record.projection.state === "awaiting_browser";
+    try {
+      const valid = await this.validateEffectiveProfile(profile);
+      if (!live()) return;
+      if (!valid) {
+        finishChild(record, "failed", "The provider account profile changed before completion.");
+        return;
+      }
+    } catch {
+      if (live()) finishChild(record, "failed", "The provider account profile could not be revalidated.");
+      return;
+    }
+    const account = await readCodexAccount({
+      bin: codexBin, args: CODEX_LOGIN_ARGS, env: codexLoginEnvironment(stagingDir), spawn: this.spawn, onChild: (child) => { record.child = child; },
+    });
+    if (!live()) return;
+    if (!account) {
+      finishChild(record, "failed", "The new Codex sign-in could not read its account.");
+      return;
+    }
+    if (account.label === "unknown") {
+      finishChild(record, "failed", "The new Codex sign-in did not provide an account email.");
+      return;
+    }
+    record.child = undefined;
+    record.codexAccountLabel = account.label;
+    try {
+      requestCodexInstall(stagingDir, { expiresAtMs: record.expiresAtMs, account: account.key });
+    } catch {
+      finishChild(record, "failed", "The fleet daemon could not be asked to install the new Codex sign-in.");
+      return;
+    }
+    record.installRequested = true;
+    (record.timers ??= []).push(setInterval(() => this.expireSessions(), this.deps.receiptPollMs ?? CODEX_RECEIPT_POLL_MS).unref());
+  }
+
+  /** W1-T19904: the daemon's receipt, when there is one, ends the session. Without a receipt it is never `complete`. */
+  private takeCodexReceipt(record: SessionRecord): void {
+    const receipt = record.installRequested && record.stagingDir ? readCodexInstallReceipt(record.stagingDir) : undefined;
+    if (!receipt) return;
+    if (receipt.outcome === "refused") {
+      finishChild(record, "failed", CODEX_INSTALL_REFUSALS[receipt.reason]);
+      return;
+    }
+    if (record.codexAccountLabel && record.codexAccountLabel !== "unknown") {
+      record.projection = { ...record.projection, accountLabel: record.codexAccountLabel.slice(0, MAX_LABEL_LENGTH) };
+    }
+    finishChild(record, "complete");
+  }
+
+  /** W1-T19904: false once a daemon has started the install: it can no longer be taken back, so its receipt decides. */
+  private mayEnd(record: SessionRecord): boolean {
+    return !record.installRequested || !record.stagingDir || withdrawCodexInstall(record.stagingDir);
   }
 
   /** W1-T10380: drive the CLI's own `auth login` in a private staging dir; its authorize URL is the projection's. */
@@ -509,14 +626,23 @@ export class ProviderAuthSessionStore {
     this.expireSessions();
     const record = this.sessions.get(sessionId);
     if (!record) return null;
-    if (record.projection.state === "awaiting_browser") finishChild(record, "cancelled", "Provider browser authorization was cancelled.");
+    if (record.projection.state === "awaiting_browser" && this.mayEnd(record)) finishChild(record, "cancelled", "Provider browser authorization was cancelled.");
     return projection(record);
   }
 
   private expireSessions(): void {
     const now = this.clock.now();
     for (const record of this.sessions.values()) {
-      if (record.projection.state === "awaiting_browser" && now >= record.expiresAtMs) finishChild(record, "expired", "Provider browser authorization expired.");
+      if (record.projection.state === "awaiting_browser") this.takeCodexReceipt(record);
+      if (record.projection.state !== "awaiting_browser" || now < record.expiresAtMs) continue;
+      if (this.mayEnd(record)) {
+        if (record.installRequested) finishChild(record, "failed", "No fleet daemon installed the new Codex sign-in before the session ended.");
+        // 0.179.0 hears nothing when the page itself refuses the code: it asks again until the session ends.
+        else if (record.projection.userCode) finishChild(record, "expired", `Provider browser authorization expired. If the page refused the code, ${ALLOW_DEVICE_CODES}`);
+        else finishChild(record, "expired", "Provider browser authorization expired.");
+      } else if (now >= record.expiresAtMs + CODEX_INSTALL_GRACE_MS) {
+        finishChild(record, "failed", "The fleet daemon started to install the new Codex sign-in and did not report the result.");
+      }
     }
   }
 }

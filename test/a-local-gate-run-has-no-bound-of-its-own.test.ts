@@ -18,6 +18,7 @@ import { defaultProbe } from "#src/lib/host-memory-ledger.js";
 import { killProcessGroup } from "#src/lib/worker-containment.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { assertWallClockBound } from "#test/helpers/wall-clock-bound.js";
+import { requiresLinux } from "#test/helpers/host-requirement.js";
 
 const SPIN_MS = 20_000;
 const BOUND_MS = 700;
@@ -117,7 +118,7 @@ test("W1-T3303: a SIGTERM-ignoring suite and its grandchild die at the hard wall
   }
 });
 
-test("a terminated grandchild left a zombie reads as dead to the teardown check (#7398)", { skip: process.platform !== "linux" }, async () => {
+test("a terminated grandchild left a zombie reads as dead to the teardown check (#7398)", { skip: requiresLinux("the zombie assertion reads /proc/<pid>/stat") }, async () => {
   // `sleep 0` exits at once, and the shell `exec`s into a `sleep` that never reaps it: a real zombie for 5 s.
   const holder = spawn("sh", ["-c", "sleep 0 & echo $!; exec sleep 5"], { stdio: ["ignore", "pipe", "ignore"] });
   try {

@@ -45,6 +45,8 @@ export interface RunChildCycleEvidence {
   oomKills: number;
   /** Losses named as a container stop: not a contract failure, and they hold nothing. */
   containerStops: number;
+  /** Children core stopped before they first reported: core asked for the end, so they are not a contract failure and hold nothing. */
+  stopped: number;
   /** Probe tree peaks above the class estimate the probe was admitted under. */
   peaksOverEstimate: number;
   /** Probes that round-tripped but carry no peak or no admitted estimate to compare: they hold promotion. */
@@ -66,6 +68,8 @@ export interface RunChildModeEvidence {
   mode: RunChildAutoMode;
   /** W1-T9816: ledger files the window read could not read; any holds shadow. */
   unread?: readonly string[];
+  /** A child was lost and nothing has round-tripped the contract since. Detached work demotes on it (`detachedWorkModeNow`). */
+  lossUnanswered?: boolean;
 }
 
 export interface RunChildModeDecision {
@@ -80,7 +84,7 @@ export interface RunChildModeDecision {
 
 export function emptyCycleEvidence(): RunChildCycleEvidence {
   return {
-    roundTrips: 0, contractFailures: 0, contractMismatches: 0, misidentified: 0, lost: 0, oomKills: 0, containerStops: 0,
+    roundTrips: 0, contractFailures: 0, contractMismatches: 0, misidentified: 0, lost: 0, oomKills: 0, containerStops: 0, stopped: 0,
     peaksOverEstimate: 0, peaksUnmeasured: 0,
   };
 }
@@ -96,11 +100,13 @@ const MISIDENTIFIED = /was reused|names another run|misidentified/i;
 const num = (value: unknown): number | undefined => (typeof value === "number" && Number.isFinite(value) ? value : undefined);
 const text = (value: unknown): string => (typeof value === "string" ? value : "");
 
-/** How a `run_child.lost` row is counted: an outside kill is named, never charged to the contract. */
-export function classifyRunChildLoss(row: Record<string, unknown>): "oom_kill" | "container_stop" | "misidentified" | "lost" {
+/** How a `run_child.lost` row is counted: an outside kill is named, never charged to the contract, and neither is a child
+ *  core itself stopped before it first reported (2026-12-29: a review stopped 7 s after its spawn opened a page). */
+export function classifyRunChildLoss(row: Record<string, unknown>): "oom_kill" | "container_stop" | "stopped" | "misidentified" | "lost" {
   const said = `${text(row.detail)}\n${text(row.stderr_tail)}`;
   if (OOM_KILL.test(said)) return "oom_kill";
   if (CONTAINER_STOP.test(said)) return "container_stop";
+  if (row.stopped_before_start === true) return "stopped";
   if (MISIDENTIFIED.test(said)) return "misidentified";
   return "lost";
 }
@@ -108,6 +114,7 @@ export function classifyRunChildLoss(row: Record<string, unknown>): "oom_kill" |
 /** Folds one ledger row into `evidence` (mutated and returned). Rows of any other step change nothing. */
 export function foldRunChildModeEvidence(evidence: RunChildModeEvidence, row: Record<string, unknown>): RunChildModeEvidence {
   const cycle = evidence.current;
+  const { roundTrips, lost } = cycle;
   switch (row.step) {
     case "daemon.start":
       evidence.windowStart = evidence.bootTs;
@@ -135,6 +142,7 @@ export function foldRunChildModeEvidence(evidence: RunChildModeEvidence, row: Re
       const loss = classifyRunChildLoss(row);
       if (loss === "oom_kill") cycle.oomKills += 1;
       else if (loss === "container_stop") cycle.containerStops += 1;
+      else if (loss === "stopped") cycle.stopped += 1;
       else if (loss === "misidentified") cycle.misidentified += 1;
       else cycle.lost += 1;
       break;
@@ -153,6 +161,8 @@ export function foldRunChildModeEvidence(evidence: RunChildModeEvidence, row: Re
     default:
       break;
   }
+  if (cycle.lost > lost) evidence.lossUnanswered = true;
+  else if (cycle.roundTrips > roundTrips) evidence.lossUnanswered = false;
   return evidence;
 }
 
@@ -175,6 +185,7 @@ function windowEvidence(evidence: RunChildModeEvidence): RunChildModeDecision["e
     lost: a.lost + b.lost,
     oomKills: a.oomKills + b.oomKills,
     containerStops: a.containerStops + b.containerStops,
+    stopped: a.stopped + b.stopped,
     peaksOverEstimate: a.peaksOverEstimate + b.peaksOverEstimate,
     peaksUnmeasured: a.peaksUnmeasured + b.peaksUnmeasured,
     adoption: b.adoption ?? null,

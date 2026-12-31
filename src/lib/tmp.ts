@@ -133,6 +133,15 @@ export function removeOwnedTree(dir: string): OwnedTreeRemoval {
 }
 
 /**
+ * Remove a gate's throwaway folder. The gate's answer never depends on it: a folder that stays is a warning, and the
+ * stale temp sweep takes it later. A bare `rmSync` in a `finally` replaced the answer, so a passed gate ended its build.
+ */
+export function dropGateHome(dir: string): void {
+  const removal = removeOwnedTree(dir);
+  if (!removal.ok) process.emitWarning(`a gate's temporary folder stays behind: ${removal.reason}`);
+}
+
+/**
  * W1-T17603 — give each folder under `path` that lacks its owner's rwx that access, spawning /bin/chmod asynchronously so
  * no serve request or daemon tick waits on it. INVARIANT no-link-followed: only what lstat finds to be a folder is
  * changed, -h keeps a link put there since from reaching its target, and such a link is not walked into afterwards.

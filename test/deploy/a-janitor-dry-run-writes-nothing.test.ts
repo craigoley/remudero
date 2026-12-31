@@ -6,8 +6,8 @@
  */
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
 import { age, run, SCRIPT } from "#test/helpers/host-cleanup-fixture.js";
@@ -47,11 +47,13 @@ function env(fx: PhaseFixture, roots: { units: string; dumps: string }): Record<
 const DRY_FLAGS: Record<string, string>[] = [{ DRY_RUN: "1" }, { RMD_CLEANUP_DRY_RUN: "1" }];
 for (const flag of DRY_FLAGS) {
   const name = Object.keys(flag)[0];
-  test(`a dry run asked for by ${name} writes nothing anywhere and prints what it would reclaim per root`, () => {
+  test(`W1-T19426 criterion 3: dry-run writes nothing and reports reclaim totals (${name})`, t => {
     const fx = phaseFixture();
+    t.after(() => rmSync(fx.root, { recursive: true, force: true }));
     const roots = everything(fx);
+    const bytes = Number(execFileSync("du", ["-sk", "--", join(fx.scratch, "rmd-idle")], { encoding: "utf8" }).split("\t")[0]) * 1024;
     const before = treeSnapshot(fx.root);
-    const r = run(fx, { ...env(fx, roots), ...flag });
+    const r = run(fx, { ...env(fx, roots), ...flag, RMD_CLEANUP_TMP_ROOTS: `${fx.scratch}:${fx.scratch}/` });
     assert.equal(r.status, 0, r.stderr + r.stdout);
     assert.deepEqual(treeSnapshot(fx.root), before, `a dry run changed the tree:\n${r.stdout}`);
     for (const p of [fx.env.RMD_CLEANUP_LOCK_FILE, join(fx.home, ".local"), fx.preserved]) {
@@ -61,14 +63,18 @@ for (const flag of DRY_FLAGS) {
     for (const phase of ["preserve-retire", "dumps-gzip", "dumps-expire", "retention", "archive-expire", "sweep"]) {
       assert.ok(totals.some(l => l.includes(`reclaim-total ${phase} `)), `no ${phase} total in:\n${totals.join("\n")}\n${r.stdout}`);
     }
+    assert.deepEqual(totals.filter(line => line.includes("reclaim-total sweep ")), [
+      `rmd-host-cleanup: reclaim-total sweep ${fx.scratch}: would reclaim ${Math.floor(bytes / 1048576)} MB (${bytes} bytes) in 1 entries`,
+    ]);
     assert.match(r.stdout, /DRYRUN would: preserve /);
     assert.match(r.stdout, /DRYRUN would: gzip /);
     assert.match(r.stdout, /DRY_RUN=1 — nothing was changed/);
   });
 }
 
-test("a dry-run flag that is neither 0 nor 1 is refused before anything is touched", () => {
+test("a dry-run flag that is neither 0 nor 1 is refused before anything is touched", t => {
   const fx = phaseFixture();
+  t.after(() => rmSync(fx.root, { recursive: true, force: true }));
   const roots = everything(fx);
   const before = treeSnapshot(fx.root);
   const bad: Record<string, string>[] = [{ DRY_RUN: "yes" }, { RMD_CLEANUP_DRY_RUN: "true" }];
@@ -80,8 +86,9 @@ test("a dry-run flag that is neither 0 nor 1 is refused before anything is touch
   assert.deepEqual(treeSnapshot(fx.root), before);
 });
 
-test("the janitor runs from stdin with the guards beside its working directory", () => {
+test("the janitor runs from stdin with the guards beside its working directory", t => {
   const fx = phaseFixture();
+  t.after(() => rmSync(fx.root, { recursive: true, force: true }));
   const roots = everything(fx);
   const before = treeSnapshot(fx.root);
   const r = spawnSync("bash", ["-s"], {

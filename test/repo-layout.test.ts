@@ -219,7 +219,7 @@ function resolveMergeBase(root: string, baseRef = "origin/main"): string {
 /** Every non-test `src/*.ts` path tracked at `ref` (repo-relative), the git-backed counterpart of
  *  {@link listSrcFiles} for a ref that is not the working tree. */
 function listSrcFilesAtRef(root: string, ref: string): string[] {
-  return execFileSync("git", ["-C", root, "ls-tree", "-r", "--name-only", ref, "--", "src"], { encoding: "utf8" })
+  return execFileSync("git", ["-C", root, "ls-tree", "-r", "--name-only", ref, "--", "src"], { encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\n")
     .map((p) => p.trim())
     .filter((p) => p.endsWith(".ts"));

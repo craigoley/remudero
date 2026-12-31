@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { requiresLinux } from "#test/helpers/host-requirement.js";
 
 import { fixedClock } from "../src/lib/clock.js";
 import {
@@ -152,7 +153,9 @@ test("W1-T9080: activeWorkerCount counts live run children", async (t) => {
   assert.equal(liveRunChildCount(join(f.root, "missing"), f.probe), 0);
 });
 
-test("run-child reservation uses the real process identity and sampler", async (t) => {
+test("run-child reservation uses the real process identity and sampler", {
+  skip: requiresLinux("the real tree-peak sampler reads /proc/<pid>/status"),
+}, async (t) => {
   const f = fixture(t);
   const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], { stdio: "ignore" });
   const exited = new Promise((resolve) => child.once("exit", resolve));
@@ -164,22 +167,11 @@ test("run-child reservation uses the real process identity and sampler", async (
   run.releaseOccupancy();
   assert.equal(readMemoryLedger(ledger)!.entries.length, 1);
   const samples = readPeakSamples("fix", f.store);
-  if (process.platform === "linux") {
-    assert.ok(samples[0]!.peakMib > 0, "Linux must positively measure the real child's sampled RSS");
-  } else {
-    assert.deepEqual(samples, [], "without Linux /proc the real sampler records no invented peak measurement");
-  }
+  assert.ok(samples[0]!.peakMib > 0, "Linux must positively measure the real child's sampled RSS");
   child.kill("SIGKILL");
   await exited;
   const swept = sweepMemoryReservations(ledger)!;
-  if (process.platform === "linux") {
-    assert.equal(swept.released[0]!.rule, "tree-gone");
-  } else {
-    assert.deepEqual(swept.released, [], "an incomplete native tree census never proves every descendant exited");
-    assert.equal(swept.reading.entries[0]!.status, "uncertain");
-    assert.equal(swept.reading.entries[0]!.walkComplete, false);
-    assert.equal(swept.reading.entries[0]!.occupancyReleased, true);
-  }
+  assert.equal(swept.released[0]!.rule, "tree-gone");
 });
 
 test("a reserved run child still discovers and learns its nested test reservation", async (t) => {

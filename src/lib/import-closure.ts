@@ -22,6 +22,22 @@ const KEPT_GRAPHS = 4;
 /** The kept graphs, by repository and commit, the one asked for longest ago first. */
 const keptGraphs = new Map<string, Promise<ImportGraph>>();
 
+/**
+ * BACKSTOP (W1-T19778): one graph takes seconds to read. On 2026-12-28 one never settled, no git process of it was left,
+ * and since a kept graph is shared, every pull request that asked about the same main waited with it. Past this the read
+ * fails, so it is no longer kept and the next asker reads afresh.
+ */
+export const IMPORT_GRAPH_WAIT_MS = 5 * 60_000;
+
+function endedWithin<T>(read: Promise<T>, waitMs: number, rev: string): Promise<T> {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const overdue = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => reject(new Error(`the import graph of ${rev} was not read within ${waitMs}ms`)), waitMs);
+    timer.unref();
+  });
+  return Promise.race([read, overdue]).finally(() => clearTimeout(timer));
+}
+
 /** One commit's import graph, built from the edge lines of its tree. A multi-line import's `} from "x"` line is re-read as
  *  an import. */
 async function readImportGraph(gitText: GitText, rev: string): Promise<ImportGraph> {
@@ -44,10 +60,10 @@ async function readImportGraph(gitText: GitText, rev: string): Promise<ImportGra
 
 /** {@link readImportGraph}, once for each commit while it is kept. A name that can move, such as a branch, is read each
  *  time, and a read that failed is not kept. */
-function importGraphAt(repoDir: string, gitText: GitText, rev: string): Promise<ImportGraph> {
-  if (!/^[0-9a-f]{40}$/.test(rev)) return readImportGraph(gitText, rev);
+function importGraphAt(repoDir: string, gitText: GitText, rev: string, waitMs: number): Promise<ImportGraph> {
+  if (!/^[0-9a-f]{40}$/.test(rev)) return endedWithin(readImportGraph(gitText, rev), waitMs, rev);
   const key = `${repoDir}\n${rev}`;
-  const graph = keptGraphs.get(key) ?? readImportGraph(gitText, rev);
+  const graph = keptGraphs.get(key) ?? endedWithin(readImportGraph(gitText, rev), waitMs, rev);
   keptGraphs.delete(key);
   keptGraphs.set(key, graph);
   graph.then(undefined, (error: unknown) => {
@@ -64,11 +80,11 @@ function importGraphAt(repoDir: string, gitText: GitText, rev: string): Promise<
 /** W1-T8396 — each test file's import closure over `revs`, unioned. A test on no tree has no entry — an unknown closure,
  *  never an empty one. */
 export async function importClosureAt(
-  repoDir: string, gitText: GitText, revs: readonly string[], testFiles: readonly string[],
+  repoDir: string, gitText: GitText, revs: readonly string[], testFiles: readonly string[], waitMs = IMPORT_GRAPH_WAIT_MS,
 ): Promise<Map<string, Set<string>>> {
   const closure = new Map<string, Set<string>>();
   // Asked for together, so that of many asks at once each one names main again just before its own head.
-  for (const graph of await Promise.all(revs.map((rev) => importGraphAt(repoDir, gitText, rev)))) {
+  for (const graph of await Promise.all(revs.map((rev) => importGraphAt(repoDir, gitText, rev, waitMs)))) {
     for (const test of testFiles.filter((file) => graph.has(file))) {
       const reached = closure.get(test) ?? new Set<string>();
       const visited = new Set([test]);

@@ -2,6 +2,7 @@
 # Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Remedy (moved from DEBT (3) by R161): give the credit row an idempotency key.
 # R123: 0 of 29 union pairs repeat R122's entry, so this window shows no re-emission; the key is still absent.
 # R130: 31 of 39 union pairs and all 29 Merged-since-marker rows repeat R129's entry. The cause here is the marker
 # sitting 21.5 hours before R129's merged sync (P69); the key is still absent.
@@ -22,6 +23,22 @@
 # R157: two ledger-credit batches (04:26:38Z, 08:15:41Z) re-credit 58 ships already logged by R154-R156 (R156's 24 and
 # two it found out of band, R155's 23, nine of R154's); the union reads 102 with 44 new, and Merged-since-marker reads 29.
 # The run verdict column reads merged x19 after R156's zero. No writer change is named (DR-18(i)); the falsifier does not match.
+# R160: the 12:06:47Z marker precedes R159's 20:26Z run, so the union re-emits R159's whole 18:05:16Z batch (70 rows) and
+# its 20 gate-side ships: 90 of 103 repeat, all 23 Merged-since-marker rows among them; 13 are new. No writer change (DR-18(i)).
+# R162: the 15:34Z marker precedes a ledger-credit batch stamped 15:56:17Z, so 30 of 95 union ships repeat R161's entry; 65 are
+# new, all 44 Merged-since-marker rows among them. No writer change (DR-18(i)); the falsifier does not match.
+# R163: the 20:03Z marker precedes every ledger-credit batch R162 had already read (the last at 00:55:09Z), so 43 of 63 union ships
+# repeat R162's entry; 19 are new and W1-T11028 is credited for the first time. No writer change (DR-18(i)).
+# R164: a second cause, read in src/lib/retro.ts: `buildGather` caps the run tables at the 40 oldest runs after the marker
+# (RETRO_MAX_RUNS_PER_PASS) and moves the marker only to the 40th run's start, while `mergedSince` and `shippedSince` read every run.
+# Every ship from a deferred run is therefore printed now and again next cycle. 64 of 106 union ships are in that position, and 29
+# repeat R162 or R163. An idempotency key would stop the repeat; bounding the ship lists by the same cap would too.
+# R165: R164's prediction held. The 64 ships it expected again are all here, with nine from runs before the marker: 73 of 84 repeat R164's
+# entry and 11 are new. 50 ships come from runs past the new 40-run cap and will be printed to R166.
+# R166: R165's prediction held. The 50 ships it expected again are all here, with ten whose run ids predate the marker: 60 of 112 repeat an earlier
+# entry and 52 are new. 77 ships come from runs past the new 40-run cap and will be printed to R167.
+# R167: R166's prediction failed. It expected 77 ships again and 54 came back; the other 23 are missing because the gather lost the start of its
+# window (P108). 53 of the 105 ships repeat this log. 86 come from runs past the new cap and should be printed to R168.
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'
 status: open

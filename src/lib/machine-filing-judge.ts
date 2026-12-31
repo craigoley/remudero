@@ -505,7 +505,7 @@ export async function judgeMachineShard(
       action: planRiskJudgeAction(verdict, { confidenceThreshold: bar }).kind,
       ...(verdict.availability === undefined ? {} : { availability: verdict.availability }),
       ...(model === undefined ? { model_reason: modelReason } : { model }),
-      evidence_tier: "filing", family: record.family,
+      evidence_tier: "filing", family: record.family, spend_role: "restated",
     });
   }
   if (verdict.availability === "unavailable") {
@@ -716,7 +716,7 @@ function mainRecords(root: string, paths: string[]): Map<string, string> {
       return text === undefined ? [] : [[path, text] as const];
     }));
   }
-  const git = (args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: "pipe" });
+  const git = (args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: "pipe", maxBuffer: 1 << 28 });
   fetchOriginRetryingRefLock(git);
   const target = git(["rev-parse", "origin/main"]).trim();
   const present = new Set(git(["ls-tree", "-r", "--name-only", target, "--", ...paths]).trim().split("\n"));
@@ -2132,25 +2132,4 @@ function machineJudgePrBody(landed: { id: string; relPath: string; pin: string; 
         : [`- claim: ${l.id} carries the judge's pinned ${l.action} ruling`, `  proof: grep: pin: "${l.pin}" in ${l.relPath}`];
     }),
   ].join("\n");
-}
-
-/** Run the pass now, then on the interval, one at a time. */
-export function startMachineFilingJudge(ports: MachineJudgePorts, intervalMs: number): { stop: () => void } {
-  let running = false;
-  const tick = async () => {
-    if (running) return;
-    running = true;
-    try {
-      await runMachineFilingJudge(ports);
-    } catch (error) {
-      ports.log("machine_judge.failed", { error: String((error as Error)?.message ?? error) });
-    } finally {
-      running = false;
-    }
-  };
-  const first = setTimeout(tick, 0);
-  const timer = setInterval(tick, intervalMs);
-  first.unref();
-  timer.unref();
-  return { stop: () => { clearTimeout(first); clearInterval(timer); } };
 }

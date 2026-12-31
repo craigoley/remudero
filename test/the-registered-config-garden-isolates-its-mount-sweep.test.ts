@@ -1,96 +1,105 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import { promisify } from "node:util";
+import { systemClock } from "#src/lib/clock.js";
+import { RANDOMISED_FINDING_STEP } from "#src/lib/config-gardener.js";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { world } from "./helpers/why-me-world.js";
 import { mintProofDebtProposals } from "../src/lib/measurement-cadence.js";
 import { receiptIdentity } from "../src/lib/benchmark-run.js";
 import { runInboxGardener } from "../src/lib/inbox-gardener.js";
 import { buildRegisteredGarden, defaultProofDebtCadenceInput, inboxGardenerRunTaskPorts, type GardenBuildContext } from "../src/run-task.js";
 
-function fixture(t: { after(fn: () => void): void }, fail: boolean | "heap") {
+function fixture(t: { after(fn: () => void): void }) {
   const root = mkdtempSync(join(tmpdir(), "rmd-config-mount-boundary-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
-  for (const dir of ["state", "scripts", "plan/tasks.d"]) mkdirSync(join(root, dir), { recursive: true });
+  for (const dir of ["state", "plan/tasks.d"]) mkdirSync(join(root, dir), { recursive: true });
   writeFileSync(join(root, "plan/tasks.yaml"), "[]\n");
-  const receipt = join(root, "state", "sweep-thread.json");
-  // Only the measurement input is synthetic. The registered caller, real Worker,
-  // cache, error reply and filtered inventory all run their production defaults.
-  writeFileSync(join(root, "scripts", "mount-headroom-sweep.mjs"), `
-    import { isMainThread, threadId } from "node:worker_threads";
-    import { writeFileSync } from "node:fs";
-    export function buildMountHeadroomSweep() {
-      writeFileSync(${JSON.stringify(receipt)}, JSON.stringify({ isMainThread, threadId }));
-      ${fail === "heap" ? `
-        const retained = [];
-        for (let i = 0; i < 1200; i++) retained.push(new Array(65536).fill(i));
-        throw new Error("fixture did not exhaust the configured heap: " + retained.length);
-      ` : fail ? 'throw new Error("fixture recommendation read failed");' : "return { cells: [] };"}
-    }
-  `);
   const events: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   const ctx: GardenBuildContext = {
     config: { root, claudeBin: "/bin/true", overflow: "none" } as GardenBuildContext["config"],
     repoRoot: root, owner: "fixture", repo: "remudero",
     log: (step, extra) => void events.push({ step, extra }), raiseDuplicate: () => "",
   };
-  return { ctx, events, receipt, root };
+  return { ctx, events, root };
 }
 
-test("the registered config garden builds mount evidence in a real measurement worker", async (t) => {
-  const f = fixture(t, false);
-  const pass = await buildRegisteredGarden("config", f.ctx);
-  await pass();
-  const observed = JSON.parse(readFileSync(f.receipt, "utf8"));
-  assert.equal(observed.isMainThread, false, "the production caller must not supply an inline build");
-  assert.ok(observed.threadId > 0);
-  assert.ok(f.events.some((e) => e.step === "config.scorecard"), "the inventory still completes");
-  assert.equal(f.events.some((e) => e.step === "config.gardener_failed"), false);
+function garden(t: { after(fn: () => void): void }) {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}config-no-sweep-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (const dir of ["state", "plan/tasks.d"]) mkdirSync(join(root, dir), { recursive: true });
+  writeFileSync(join(root, "plan/tasks.yaml"), "[]\n");
+  mkdirSync(join(root, ".remudero"));
+  copyFileSync(join(REPO_ROOT, ".remudero", "mounts.yaml"), join(root, ".remudero", "mounts.yaml"));
+  const ts = systemClock.iso();
+  const arm = (name: string, rate: number) => ({ arm: name, pipelines: { build: { rate, tasks: 20 } } });
+  writeLedger([
+    { step: "run.start", run_id: "r1", task_id: "W1-T1", type: "implement", risk: "low", task_class: "src", ts },
+    { step: "implement.done", run_id: "r1", model: "sonnet", effort: "high", cost_usd: 3, num_turns: 4, ts },
+    { step: "verdict", run_id: "r1", verdict: "merged", cost_usd: 3, ts },
+    // A concluded experiment whose Codex arm won, on a host that sets no Codex model: a finding, never an edit.
+    { step: "routing.experiment.result", experiment_id: "sol-vs-sonnet55", day: ts.slice(0, 10), ts, result: { status: "concluded", conclusion: "winner", winner: "sol",
+      arms: [arm("sonnet", 0.2), arm("sol", 0.9)], differences: { build: { rate: { difference: 0.7, lower: 0.5, upper: 0.9, confidence: 0.95 } } } } },
+  ], { dir: join(root, "state") });
+  const events: Array<{ step: string; extra?: Record<string, unknown> }> = [];
+  const ctx: GardenBuildContext = {
+    config: { root, claudeBin: "/bin/true", overflow: "none" } as GardenBuildContext["config"],
+    repoRoot: root, owner: "fixture", repo: "remudero",
+    log: (step, extra) => void events.push({ step, extra }), raiseDuplicate: () => "",
+  };
+  return { root, events, ctx };
+}
+
+test("W1-T19802: the registered config garden completes a pass without loading the mount sweep", async (t) => {
+  const { root, events, ctx } = garden(t);
+  const loaded = join(root, "state", "sweep-loaded");
+  mkdirSync(join(root, "scripts"));
+  // Loading the script leaves a mark, so a run in the parent or in any worker is seen.
+  writeFileSync(join(root, "scripts", "mount-headroom-sweep.mjs"),
+    `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(loaded)}, "x");\nexport function buildMountHeadroomSweep() { return { cells: [] }; }\n`);
+  await (await buildRegisteredGarden("config", ctx))();
+  assert.equal(events.find((e) => e.step === "config.scorecard")?.extra?.runs, 1, "positive control: the pass read the fixture run");
+  assert.equal(existsSync(loaded), false, "nothing loaded the sweep script");
 });
 
-test("a registered config mount-worker read failure is explicit and does not abort the other classes", async (t) => {
-  const f = fixture(t, true);
-  const pass = await buildRegisteredGarden("config", f.ctx);
-  await pass();
-  assert.equal(JSON.parse(readFileSync(f.receipt, "utf8")).isMainThread, false);
-  assert.ok(f.events.some((e) => e.step === "config.mount_recommendations_unread" &&
-    e.extra?.error === "fixture recommendation read failed"));
-  assert.ok(f.events.some((e) => e.step === "config.scorecard"));
-  assert.equal(f.events.some((e) => e.step === "config.gardener_failed"), false);
+test("W1-T19802: the registered config garden still reads concluded experiments with no sweep script in the tree", async (t) => {
+  const { events, ctx } = garden(t);
+  await (await buildRegisteredGarden("config", ctx))();
+  assert.deepEqual(events.filter((e) => e.step === RANDOMISED_FINDING_STEP).map((e) => [e.extra?.evidence_id, e.extra?.setting]),
+    [["sol-vs-sonnet55", "workerProviders.codexModel"]]);
+  assert.deepEqual(events.filter((e) => /unread|gardener_failed/.test(e.step)), []);
 });
 
-test("a registered config mount-worker heap exhaustion leaves the garden process alive", async (t) => {
-  const f = fixture(t, "heap");
+test("a config measurement worker that exhausts its heap refuses the measurement and leaves the garden process alive", async (t) => {
+  const f = fixture(t);
   const repo = resolve(import.meta.dirname, "..");
+  const hungry = join(f.root, "hungry-worker.mjs");
+  writeFileSync(hungry, "const retained = [];\nfor (let i = 0; i < 1200; i++) retained.push(new Array(65536).fill(i));\nthrow new Error(`fixture did not exhaust the configured heap: ${retained.length}`);\n");
   const entry = join(f.root, "garden-child.mjs");
-  const context = { ...f.ctx, log: undefined, raiseDuplicate: undefined };
   writeFileSync(entry, `
-    import { buildRegisteredGarden } from ${JSON.stringify(pathToFileURL(join(repo, "src/run-task.ts")).href)};
-    const events = [];
-    const ctx = { ...${JSON.stringify(context)}, log: (step, extra) => events.push({ step, extra }), raiseDuplicate: () => "" };
-    const pass = await buildRegisteredGarden("config", ctx);
-    await pass();
-    console.log(JSON.stringify(events));
+    import { configMeasurementOffLoop } from ${JSON.stringify(pathToFileURL(join(repo, "src/lib/config-gardener.ts")).href)};
+    const input = { kind: "randomised", stateDir: ${JSON.stringify(join(f.root, "state"))}, sinceTs: "2026-09-01T00:00:00.000Z" };
+    let refused;
+    try { await configMeasurementOffLoop(input, new URL(${JSON.stringify(pathToFileURL(hungry).href)})); }
+    catch (error) { refused = String(error?.message ?? error); }
+    console.log(JSON.stringify({ refused }));
   `);
   const { stdout } = await promisify(execFile)(process.execPath, ["--max-old-space-size=256", "--import", "tsx", entry], {
     cwd: repo, timeout: 30_000, maxBuffer: 64 * 1024,
     env: { ...process.env, NODE_TEST_CONTEXT: undefined, NODE_V8_COVERAGE: "" },
   });
-  const events = JSON.parse(stdout.trim()) as typeof f.events;
-  assert.equal(JSON.parse(readFileSync(f.receipt, "utf8")).isMainThread, false);
-  assert.ok(events.some((e) => e.step === "config.mount_recommendations_unread" && /memory limit|out of memory/i.test(String(e.extra?.error))),
-    "the real worker heap refusal is reported, not manufactured by a fake");
-  assert.ok(events.some((e) => e.step === "config.scorecard"), "the process completes its other classes after worker termination");
-  assert.equal(events.some((e) => e.step === "config.gardener_failed"), false);
+  assert.match(JSON.parse(stdout.trim()).refused, /memory limit|out of memory/i, "the real heap refusal is reported, and the process that asked lives on");
 });
 
-
 test("the actual registered Inbox garden defaults off and supplies a governed bounded residual judge", async t => {
-  const f = fixture(t, false), old = process.env.RMD_INBOX_GARDENER_MODE;
+  const f = fixture(t), old = process.env.RMD_INBOX_GARDENER_MODE;
   delete process.env.RMD_INBOX_GARDENER_MODE;
   t.after(() => { if (old === undefined) delete process.env.RMD_INBOX_GARDENER_MODE; else process.env.RMD_INBOX_GARDENER_MODE = old; });
   const pass = await buildRegisteredGarden("inbox", f.ctx);

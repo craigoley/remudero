@@ -71,6 +71,7 @@ function fleet(t: TestContext) {
     const started = at(now).start(true);
     assert.ok(started.kind !== "none");
     await measurementCadenceChildMain(statePath, started.runId, async () => ({}) as MeasurementCadenceRunResult);
+    await started.settled; // the daemon that watches the run takes its result
     alive = false;
     const state = JSON.parse(readFileSync(statePath, "utf8"));
     assert.ok(Number.isFinite(Date.parse(state.finishedAt)), "a finished run records when it finished");

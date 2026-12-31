@@ -7,7 +7,7 @@
 import assert from "node:assert/strict";
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { deserialize } from "node:v8";
 import { gunzipSync } from "node:zlib";
 import {
@@ -31,6 +31,7 @@ import { PLAN_ONLY_REVIEW_MARKER_STEP } from "#src/lib/ledger-carry.js";
 import { createLedgerProjector, isFactStep, openProjectorReadModel, type LedgerProjector } from "#src/lib/ledger-projector.js";
 import { createNowView, type NowViewContext, type NowViewData, type NowViewOptions } from "#src/lib/now-view.js";
 import type { Plan, Task } from "#src/lib/plan.js";
+import { runConsistencyCheck, type OracleWindow } from "#src/lib/read-model-consistency.js";
 import { acquireLease, type ReadModelDb, type ReadModelLease } from "#src/lib/read-model-db.js";
 import { computeBoardSnapshot, feedRecentActivity, recentActivityEntries, savedRecentActivity, type BoardDeps } from "#src/lib/board.js";
 import { projectPlan, type GitHub, type PrRef } from "#src/lib/status.js";
@@ -771,6 +772,218 @@ test("W1-T18574 criterion 4: a running board saves again only after many rows or
   assert.equal(saves(), 2, "asked, it saves");
   next.board.save();
   assert.equal(saves(), 2, "asked again with nothing new, it writes nothing");
+});
+
+const OLD_BOARD_FACT = { ts: at(NOW0 - HOUR), step: "sweep.pass", host: "h1" };
+
+function duplicateFact(w: World, step: string): number {
+  const copy = w.db.prepare(`INSERT INTO fact(ts, ts_ms, step, task_id, run_id, body)
+    SELECT ts, ts_ms, step, task_id, run_id, body FROM fact WHERE step = ? ORDER BY ts_ms, seq LIMIT 1`).run(step);
+  assert.equal(copy.changes, 1, `control: the store has a ${step} to duplicate`);
+  return Number(w.db.prepare("SELECT max(seq) AS high FROM fact").get()!.high);
+}
+
+function healBoardFacts(w: World, removed: number, window: OracleWindow = { t0: NOW0 - 30 * DAY, t1: NOW0 }): void {
+  const check = runConsistencyCheck({
+    db: w.db, lease: w.lease, clock: w.clock, ledgerDir: w.ledgerDir, instance: "core",
+    metricLedgerPath: join(w.root, "metrics.ndjson"), window,
+  });
+  assert.equal(check.outcome, "healed");
+  assert.equal(check.mismatches.factCorrupt, 1);
+  assert.equal(w.db.prepare("SELECT seq FROM fact WHERE seq = ?").get(removed), undefined);
+}
+
+function factScanCursors(t: TestContext, w: World): number[] {
+  const cursors: number[] = [];
+  const prepare = w.db.prepare.bind(w.db);
+  t.mock.method(w.db, "prepare", (sql: string, options?: Parameters<ReadModelDb["prepare"]>[1]) => {
+    const statement = prepare(sql, options);
+    if (!sql.startsWith("SELECT seq, ts, ts_ms, step, body FROM fact WHERE seq >")) return statement;
+    return { ...statement, iterate: (...params: Parameters<typeof statement.iterate>) => {
+      cursors.push(Number(params[0]));
+      return statement.iterate(...params);
+    } };
+  });
+  return cursors;
+}
+
+test("W1-T19899 criterion 1: a saved Now board resumes after the check deletes an unused fact", (t) => {
+  const w = world(t);
+  const removed = duplicateFact(w, "sweep.pass");
+  built(w, w.view());
+  assert.equal(w.db.prepare("SELECT through FROM board_resume").get()?.through, removed, "the duplicate was the saved tail");
+  healBoardFacts(w, removed);
+  const cursors = factScanCursors(t, w);
+  const said: Said[] = [];
+  const next = w.view({ log: (step, extra) => void said.push({ step, extra }) });
+  const resumed = built(w, next);
+  assert.equal(said.find(({ step }) => step === "read_model.board_resumed")?.extra.through, removed - 1,
+    `the repair leaves the surviving prefix usable: ${JSON.stringify(said.filter(({ step }) => step.includes("board_not_resumed")))}`);
+  assert.deepEqual(cursors, [removed - 1], "the resumed view does not replay the prefix");
+  assert.equal(w.db.prepare("SELECT through FROM board_resume").get()?.through, removed - 1, "the save advances to the surviving prefix");
+  assert.equal(w.db.prepare("SELECT count(*) AS n FROM board_resume_removed").get()!.n, 0, "the new save clears the record");
+  w.db.exec("DROP TABLE board_resume");
+  assert.deepEqual(resumed, built(w, w.view()));
+});
+
+test("W1-T19899 criterion 1: a heal gives a replacement after the saved position", (t) => {
+  const w = world(t, [...history(), OLD_BOARD_FACT]);
+  w.db.exec("DELETE FROM fact WHERE seq = (SELECT min(seq) FROM fact WHERE step = 'verdict')");
+  const removed = duplicateFact(w, OLD_BOARD_FACT.step);
+  built(w, w.view());
+  healBoardFacts(w, removed);
+  assert.equal(w.db.prepare("SELECT max(seq) AS high FROM fact").get()!.high, removed + 1);
+  const cursors = factScanCursors(t, w);
+  const resumed = built(w, w.view());
+  assert.deepEqual(cursors, [removed - 1], "the restart reads only the repair's new fact");
+  w.db.exec("DROP TABLE board_resume");
+  assert.deepEqual(resumed, built(w, w.view()));
+});
+
+test("W1-T19899 criterion 2: stopping a first load saves its prefix and the next Now view finishes it", (t) => {
+  const w = world(t, longLoad());
+  const said: Said[] = [];
+  const log = (step: string, extra: Record<string, unknown>): void => void said.push({ step, extra });
+  const first = w.view({ log, boardIngestChunkRows: 23 });
+  const ctx = w.ctx();
+  for (let n = 0; n < 8; n++) {
+    let stages = 1;
+    assert.equal(first.prepare(ctx, () => stages-- > 0), false, "the first thread stays in the build");
+  }
+  assert.equal(first.stages(ctx)?.["board.persist"], undefined, "an incomplete board does not derive and publish projections");
+  first.save(); // The views thread calls this hook on its stop message.
+  assert.ok(said.some(({ step }) => step === "read_model.board_saved"), "the stopped thread saves its open fold");
+  const through = w.db.prepare("SELECT through FROM board_resume").get()!.through;
+  assert.ok(Number(through) > 0 && Number(through) < Number(w.db.prepare("SELECT max(seq) AS high FROM fact").get()!.high));
+  said.length = 0;
+  const cursors = factScanCursors(t, w);
+  const resumed = built(w, w.view({ log, boardIngestChunkRows: 31 }));
+  assert.equal(said.find(({ step }) => step === "read_model.board_resumed")?.extra.through, through);
+  assert.equal(cursors[0], through);
+  assert.ok(cursors.every((cursor) => cursor >= Number(through)), "the next thread never reads the prefix");
+  w.db.exec("DROP TABLE board_resume");
+  assert.deepEqual(resumed, built(w, w.view()));
+});
+
+test("W1-T19899 criterion 3: a removed held fact or unrecorded edit forces a full read", (t) => {
+  const w = world(t, [...history(), OLD_BOARD_FACT]);
+  const removed = duplicateFact(w, "triage.start");
+  const first = resuming(w);
+  drain(first.board);
+  const saved = deserialize(gunzipSync(w.db.prepare("SELECT state FROM board_resume").get()!.state as Uint8Array)) as {
+    kept: Map<Row, { ord: readonly number[] }>;
+  };
+  assert.ok([...saved.kept.values()].some(({ ord }) => ord[1] === 0 && ord[2] === removed), "the save holds the fact the check will remove");
+  healBoardFacts(w, removed);
+  const fullAfterChange = (): void => {
+    const next = resuming(w);
+    const read = next.board.update({ force: true, readerNowMs: w.clock.now() });
+    assert.equal(read.caughtUp, true);
+    assert.equal(read.newRows, w.db.prepare("SELECT count(*) AS n FROM fact").get()!.n, "the restart read the entire store");
+    assert.equal(next.said.find(({ step }) => step === "read_model.board_not_resumed")?.extra.reason, "facts_moved");
+    const cold = w.board({ codeVersion: "an independent full derive" });
+    drain(cold);
+    assert.deepEqual(readable(next.board), readable(cold));
+  };
+  fullAfterChange();
+  w.db.exec("UPDATE fact SET body = body || ' ' WHERE seq = (SELECT min(seq) FROM fact WHERE step = 'run.start')");
+  fullAfterChange();
+  // Change a body without moving the indexed digest, alongside a recorded deletion.
+  const unused = duplicateFact(w, OLD_BOARD_FACT.step);
+  const beforeHeal = resuming(w).board;
+  drain(beforeHeal);
+  beforeHeal.save();
+  // Move outside the previous heal's recurrence window.
+  w.set(NOW0 + 2 * DAY);
+  healBoardFacts(w, unused, { t0: NOW0 - HOUR, t1: NOW0 });
+  w.db.exec("UPDATE fact SET body = body || ' ' WHERE seq = (SELECT max(seq) FROM fact WHERE step = 'run.start')");
+  fullAfterChange();
+});
+
+test("W1-T19899 criterion 3: a check that repairs a fact during a cold fold prevents a stale stop save", (t) => {
+  const w = world(t);
+  const seq = Number(w.db.prepare("SELECT min(seq) AS seq FROM fact WHERE step = 'run.start'").get()!.seq);
+  w.db.prepare("UPDATE fact SET body = body || ' ' WHERE seq = ?").run(seq);
+  const first = resuming(w, { ingestChunkRows: 2 });
+  assert.equal(first.board.update({ force: true }).caughtUp, false);
+  healBoardFacts(w, seq);
+  first.board.save();
+  assert.deepEqual(first.steps(), ["read_model.board_not_resumed", "read_model.board_save_failed"]);
+  const fresh = resuming(w);
+  drain(fresh.board);
+  assert.equal(fresh.said.find(({ step }) => step === "read_model.board_not_resumed")?.extra.reason, "none");
+});
+
+test("W1-T19899 criterion 3: taskless removed facts are classified by the saved board's readers", (t) => {
+  const w = world(t);
+  const unretained = duplicateFact(w, "automerge.hold_released");
+  const first = resuming(w);
+  drain(first.board);
+  healBoardFacts(w, unretained);
+  const next = resuming(w);
+  const cold = next.board.update({ force: true, readerNowMs: w.clock.now() });
+  assert.equal(cold.caughtUp, true);
+  assert.equal(cold.newRows, Number(w.db.prepare("SELECT count(*) AS n FROM fact").get()!.n));
+  assert.equal(next.said.find(({ step }) => step === "read_model.board_not_resumed")?.extra.reason, "facts_moved",
+    "the released hold dirties the cross task answer even without a task id");
+
+});
+
+test("W1-T19899 criterion 3: a taskless PR disposition still affects a saved board", (t) => {
+  const w = world(t);
+  const disposition: Row = {
+    ts: at(NOW0 - 2_000), host: "h1", step: "sweep.disposed", pr_number: 1234,
+    pr_url: url(1234), disposition: "waiting", reason: "checks pending",
+  };
+  w.append([disposition]);
+  const copy = w.db.prepare(`INSERT INTO fact(ts, ts_ms, step, task_id, run_id, body)
+    SELECT ts, ts_ms, step, task_id, run_id, body FROM fact WHERE step = 'sweep.disposed' AND task_id IS NULL
+    ORDER BY ts_ms DESC, seq DESC LIMIT 1`).run();
+  assert.equal(copy.changes, 1, "control: the store has a taskless PR disposition to heal");
+  const removed = Number(w.db.prepare("SELECT max(seq) AS high FROM fact").get()!.high);
+  const saved = resuming(w);
+  drain(saved.board);
+  healBoardFacts(w, removed);
+
+  const next = resuming(w);
+  const read = next.board.update({ force: true, readerNowMs: w.clock.now() });
+  assert.equal(read.caughtUp, true);
+  assert.equal(read.newRows, Number(w.db.prepare("SELECT count(*) AS n FROM fact").get()!.n), "the removed disposition forces a full read");
+  assert.equal(next.said.find(({ step }) => step === "read_model.board_not_resumed")?.extra.reason, "facts_moved");
+});
+
+test("W1-T19899 criterion 3: a removed fact that newer rows replaced still forces a full read when an answer counted it", (t) => {
+  for (const [step, taskId] of [["run.start", "W1-T1"], ["sweep.disposed", null]] as const) {
+    const w = world(t, taskId !== null ? undefined : [...[5, 4, 3, 2].map((n): Row => ({
+      ts: at(NOW0 - 9 * DAY - n * 1_000), host: "h1", step, pr_number: 1234, pr_url: url(1234), disposition: n % 2 ? "waiting" : "merge", reason: `pass ${n}`,
+    })), ...history()]);
+    const removed = Number(w.db.prepare("SELECT seq FROM fact WHERE step = ? AND task_id IS ? ORDER BY ts_ms, seq LIMIT 1").get(step, taskId)!.seq);
+    w.db.prepare("UPDATE fact SET body = body || ' ' WHERE seq = ?").run(removed);
+    const first = resuming(w);
+    drain(first.board);
+    const saved = deserialize(gunzipSync(w.db.prepare("SELECT state FROM board_resume").get()!.state as Uint8Array)) as {
+      kept: Map<Row, { ord: readonly number[] }>;
+    };
+    assert.ok(![...saved.kept.values()].some(({ ord }) => ord[1] === 0 && ord[2] === removed), `control: the save no longer holds the ${step} row`);
+    healBoardFacts(w, removed);
+    const next = resuming(w);
+    const read = next.board.update({ force: true, readerNowMs: w.clock.now() });
+    assert.equal(read.newRows, Number(w.db.prepare("SELECT count(*) AS n FROM fact").get()!.n), `${step}: the restart read the entire store`);
+    assert.equal(next.said.find(({ step: said }) => said === "read_model.board_not_resumed")?.extra.reason, "facts_moved");
+  }
+});
+
+test("W1-T19899 criterion 3: a failed resume watch reports unreadable and cold-loads", (t) => {
+  const w = world(t);
+  const saved = resuming(w);
+  drain(saved.board);
+  w.db.exec("DROP TABLE board_resume_guard; CREATE VIEW board_resume_guard AS SELECT 1 AS id, 0 AS revision, 0 AS invalid");
+  const next = resuming(w);
+  const update = next.board.update({ force: true, readerNowMs: w.clock.now() });
+  assert.equal(update.caughtUp, true);
+  assert.equal(update.newRows, Number(w.db.prepare("SELECT count(*) AS n FROM fact").get()!.n), "the failed watch reads the store in full");
+  assert.equal(next.said.find(({ step }) => step === "read_model.board_not_resumed")?.extra.reason, "unreadable");
+  assert.match(String(next.said.find(({ step }) => step === "read_model.board_not_resumed")?.extra.error), /board_resume_guard/);
 });
 
 test("W1-T18931 criterion 1: a kept row holds its readers' fields only, and the week's rules hold no run placeholder", (t) => {

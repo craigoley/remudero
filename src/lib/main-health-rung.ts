@@ -17,7 +17,7 @@ import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { readLedgerLines } from "./status.js";
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
-import { baseProbeSetupFailure, baseReproductionFiles, boundedBaseProbeReason, probeCacheFromLedger, probeCacheKey, type BaseProbeFile, type BaseProbeOutcome, type BaseProbeResult } from "./base-reproduction.js";
+import { baseProbeSetupFailure, baseReproductionFiles, boundedBaseProbeReason, probeCacheFromLedger, probeCacheKey, probesFor, type BaseProbeFile, type BaseProbeOutcome, type BaseProbeResult } from "./base-reproduction.js";
 import { selectAffectedSuitesInTurns, type AffectedSuitesInput } from "./affected-suites.js";
 import { judgeFixProgress, type FixProgressInput, type FixProgressJudge, type FixProgressVerdict } from "./fix-progress-judge.js";
 import {
@@ -38,6 +38,7 @@ import {
   mainHealthUnattributedSpan,
   mainHealthEscalationDecision,
   mainHealthFallbackCandidates,
+  mainHealthFailingTestTitles,
   mainHealthWalkRuns,
   mainRunIsInProgress,
   mainHealthFromRollup,
@@ -1667,13 +1668,15 @@ function isMainHealthIssue(issue: OpenIssue): boolean {
   return /^\*\*Task:\*\*\s+MAIN-HEALTH\s*$/m.test(issue.body ?? "");
 }
 
+export type MainHealthOutcome = { ok: true; skipped?: true } | { ok: false; error: string };
+
 /** The rung, and when the earliest page or close it holds comes due: a daemon that parks must wake by then. A hold that a
  *  finished try did not settle is due again after its class's own bound, and never sooner than `minRetryMs`. */
-export type MainHealthRung = (() => Promise<void>) & { heldPageDueAtMs: (minRetryMs: number) => number | undefined };
+export type MainHealthRung = (() => Promise<MainHealthOutcome>) & { heldPageDueAtMs: (minRetryMs: number) => number | undefined };
 
 /** Build once per daemon; invoke on settled checks and every FULL sweep. Cache the branch name;
- *  refresh head/rollup after the settlement window. Name and swallow errors so failed GitHub/issue
- *  transport cannot stop the following PR reconciler. */
+ *  refresh head/rollup after the settlement window. Report transport errors as outcomes so callers
+ *  can track failed observations while continuing their work. */
 export function buildMainHealthRung(
   owner: string,
   repo: string,
@@ -1781,7 +1784,7 @@ export function buildMainHealthRung(
   const starvation = starvationSettler({ owner, repo, ledgerPath: deps.ledgerPath, runId: deps.runId, issues: deps.issues,
     clock: clockFromMillisFn(deps.now), log: deps.log });
   let lastSuccessfulObservationAtMs: number | undefined;
-  let inFlight: Promise<void> | undefined;
+  let inFlight: Promise<MainHealthOutcome> | undefined;
   let attempt: HeldAttempt | undefined;
   const localProbes = new Set<string>();
   // W1-T9930: re-judge older reds locally at the head; track per-file outcomes, red files and in-flight
@@ -2066,6 +2069,7 @@ export function buildMainHealthRung(
     reason: string,
     testFiles = baseReproductionFiles(failures),
   ): Promise<MainRepairFixRequest> => {
+    const logChecks = [...observation.failingChecks, ...failures.map((failure) => failure.name)];
     return {
       branch,
       headSha: sha,
@@ -2073,9 +2077,9 @@ export function buildMainHealthRung(
       ...(offendingPr !== undefined ? { offendingPr } : {}),
       diffStat: await diffStatOf(offendingSha),
       failingChecks: [...observation.failingChecks],
-      failingTestTitles: [...(observation.failingTestTitles ?? [])],
+      failingTestTitles: mainHealthFailingTestTitles(failures, logChecks).titles,
       testFiles,
-      logExcerpt: logExcerptOf(failures, [...observation.failingChecks, ...failures.map((failure) => failure.name)]),
+      logExcerpt: logExcerptOf(failures, logChecks),
       reason,
       mergesSinceGreen: await mergesSinceGreenOf(observation.firstRedCommit, sha, testFiles),
     };
@@ -2860,7 +2864,7 @@ export function buildMainHealthRung(
       if (lines.some((line) => line.step === "main.repair.bisecting" && line.purpose !== "revert-proof" &&
         !lines.some((l) => l.step === "main.repair.located" && l.bisection_of === line.first_red_sha))) {
         deps.log("main.repair.bisection_pending", { head_sha: sha });
-        return false;
+        return true;
       }
       // W1-T13135: a red longer than the run history window keeps the culprit located for it earlier.
       const reuse = observation.runHistoryWindowExhausted ? reusableMainRepairLocation(lines, red, atMs) : undefined;
@@ -3126,7 +3130,7 @@ export function buildMainHealthRung(
         inherited.testFiles.some((file) => redFilesAtHead.includes(file));
       if (redChecksAtHead.length > 0 && currentRedStillNamesInheritedFiles) continue;
       const { testFiles, mergeBases } = inherited;
-      const cachedProbes = probes ??= probeCacheFromLedger(lines);
+      const cachedProbes = probes ??= new Map(probesFor(probeCacheFromLedger(lines), []));
       const laterThanRed = async (tip: string) => (await Promise.all(mergeBases.map((base) => descendsFrom(tip, base)))).every(Boolean);
       const key = `inherited:${record.offendingSha}`;
       const local = headReproductionAt(sha, key);
@@ -3182,7 +3186,7 @@ export function buildMainHealthRung(
     repairsMayBeActive = pending;
   };
 
-  const observe = async (startedAtMs: number): Promise<void> => {
+  const observe = async (startedAtMs: number): Promise<MainHealthOutcome> => {
     try {
       if (!defaultBranch) {
         const metadata = (await deps.fetch(["api", `repos/${owner}/${repo}`])) as RepoMetadata;
@@ -3566,13 +3570,13 @@ export function buildMainHealthRung(
           if (!verdict.confirmed) {
             logPending(verdict);
             lastSuccessfulObservationAtMs = startedAtMs;
-            return;
+            return { ok: true };
           }
           heldSignature = undefined;
         }
         if (signature === escalatedSignature) {
           lastSuccessfulObservationAtMs = startedAtMs;
-          return;
+          return { ok: true };
         }
         // A red that is only a ratified ceiling is recorded by a baseline PR before any worker is spent.
         if (
@@ -3580,15 +3584,7 @@ export function buildMainHealthRung(
           (await recordRatchetRed(deps.repair, signature, sha, branch, [...observation.failingChecks, ...advisoryFailing], evidenceRollup))
         ) {
           lastSuccessfulObservationAtMs = startedAtMs;
-          return;
-        }
-        // W1-T6403: the same red the lane already owns re-reads no CI log; it only advances the repair.
-        if (signature === repairedSignature && deps.repair) {
-          if (await repairRedMain(deps.repair, observation, sha, branch, [], startedAtMs, decidedBySha, inheritedRepairs!.waiting, headReproduction)) {
-            lastSuccessfulObservationAtMs = startedAtMs;
-            return;
-          }
-          repairedSignature = undefined;
+          return { ok: true };
         }
         observation = enrichMainHealthObservation(observation, {
           // W1-T9690: always passed, so an empty (unknown) set names no green rather than reading every workflow.
@@ -3598,6 +3594,35 @@ export function buildMainHealthRung(
           ...(decidedHistory ? { runHistory: decidedHistory } : {}),
           ...(runHistoryUnavailable ? { runHistoryUnavailable } : {}),
         });
+        let repairFailures: readonly CiFailure[] = failures ?? [];
+        let shards: RollupCheckEntry[] = [];
+        let shardFailures: readonly CiFailure[] = [];
+        if (deps.repair) {
+          // The aggregator's log only points at its failing shard, so the shard's own log is read too:
+          // it names the failing tests and BLOCKED gates the red's signature is made of.
+          shards = earlyRedEvidenceRollup(dedupeRollupByLatestAttempt([...evidenceRollup]), observation.failingChecks).filter(
+            (entry) =>
+              !observation.failingChecks.includes(entry.name ?? "") &&
+              REQUIRED_CHECK_FAIL.has(String(entry.conclusion ?? entry.state ?? "").toUpperCase()) &&
+              String(entry.conclusion ?? "").toUpperCase() !== "CANCELLED",
+          );
+          if (shards.length > 0 && deps.readCiFailures) {
+            try {
+              shardFailures = (await deps.readCiFailures(shards)) ?? [];
+            } catch (error) {
+              deps.log("main.repair.shard_log_unreadable", { head_sha: sha, error: String((error as Error)?.message ?? error) });
+            }
+          }
+          repairFailures = [...repairFailures, ...shardFailures];
+        }
+        // W1-T6403: advance an owned red with its attribution and failing-test evidence intact.
+        if (signature === repairedSignature && deps.repair) {
+          if (await repairRedMain(deps.repair, observation, sha, branch, repairFailures, startedAtMs, decidedBySha, inheritedRepairs!.waiting, headReproduction)) {
+            lastSuccessfulObservationAtMs = startedAtMs;
+            return { ok: true };
+          }
+          repairedSignature = undefined;
+        }
         const failingNames = [...observation.failingChecks].sort();
         const evidenceNames = [...(failures ?? [])].map((failure) => failure.name).sort();
         const exactEvidenceSet =
@@ -3665,32 +3690,14 @@ export function buildMainHealthRung(
             }
             if (allDispatched) {
               lastSuccessfulObservationAtMs = startedAtMs;
-              return;
+              return { ok: true };
             }
           }
         }
         // W1-T6403: a red the lane locates is repaired through PRs; MAIN-HEALTH is raised only once
         // locating, fixing and reverting were all refused.
-        let repairFailures: readonly CiFailure[] = failures ?? [];
         if (deps.repair) {
-          // The aggregator's log only points at its failing shard, so the shard's own log is read too:
-          // it names the failing tests and BLOCKED gates the red's signature is made of.
-          const shards = earlyRedEvidenceRollup(dedupeRollupByLatestAttempt([...evidenceRollup]), observation.failingChecks).filter(
-            (entry) =>
-              !observation.failingChecks.includes(entry.name ?? "") &&
-              REQUIRED_CHECK_FAIL.has(String(entry.conclusion ?? entry.state ?? "").toUpperCase()) &&
-              String(entry.conclusion ?? "").toUpperCase() !== "CANCELLED",
-          );
-          let shardFailures: readonly CiFailure[] = [];
-          if (shards.length > 0 && deps.readCiFailures) {
-            try {
-              shardFailures = (await deps.readCiFailures(shards)) ?? [];
-            } catch (error) {
-              deps.log("main.repair.shard_log_unreadable", { head_sha: sha, error: String((error as Error)?.message ?? error) });
-            }
-          }
           const shardNames = shards.map((entry) => entry.name ?? entry.context ?? "unknown");
-          repairFailures = [...repairFailures, ...shardFailures];
           currentRed = {
             ...mainRedSignature(
               [...observation.failingChecks, ...shardNames],
@@ -3705,7 +3712,7 @@ export function buildMainHealthRung(
         if (deps.repair && (await repairRedMain(deps.repair, observation, sha, branch, repairFailures, startedAtMs, decidedBySha, inheritedRepairs!.waiting, headReproduction))) {
           repairedSignature = signature;
           lastSuccessfulObservationAtMs = startedAtMs;
-          return;
+          return { ok: true };
         }
         if (withheldNote) observation = { ...observation, reason: `${observation.reason}; ${withheldNote}` };
         const escalation = escalationFor(observation, branch, metLookup?.met);
@@ -3717,7 +3724,7 @@ export function buildMainHealthRung(
           heldSignature = signature;
           logPending(verdict, { notice_url: history.noticeUrl });
           lastSuccessfulObservationAtMs = startedAtMs;
-          return;
+          return { ok: true };
         }
         const issueUrl = await tryEscalateAsync(escalation, issueDeps);
         if (issueUrl || issueGatewayUnfiled(deps.issues) !== undefined) {
@@ -3742,7 +3749,7 @@ export function buildMainHealthRung(
           });
         }
         lastSuccessfulObservationAtMs = startedAtMs;
-        return;
+        return { ok: true };
       }
 
       escalatedSignature = undefined;
@@ -3754,7 +3761,7 @@ export function buildMainHealthRung(
       if (observation.state !== "green") {
         resolvedSignature = undefined;
         lastSuccessfulObservationAtMs = startedAtMs;
-        return;
+        return { ok: true };
       }
       if (deps.repair && decidedBySha === sha) {
         await resolveRepairs(sha);
@@ -3763,7 +3770,7 @@ export function buildMainHealthRung(
       const signature = `${observation.state}:${sha}`;
       if (signature === resolvedSignature) {
         lastSuccessfulObservationAtMs = startedAtMs;
-        return;
+        return { ok: true };
       }
       if (!deps.issues.listOpen || !deps.issues.closeWithComment) {
         throw new Error("main-health resolution requires issue list and close support");
@@ -3776,7 +3783,7 @@ export function buildMainHealthRung(
           // This green is not remembered as resolved, so every later observation judges the close again.
           logPending(verdict);
           lastSuccessfulObservationAtMs = startedAtMs;
-          return;
+          return { ok: true };
         }
       }
       const open = (await deps.issues.listOpen(NEEDS_HUMAN_LABEL)).filter(isMainHealthIssue).map((issue) => issue.url);
@@ -3796,19 +3803,22 @@ export function buildMainHealthRung(
       heldKnown = true;
       resolvedSignature = signature;
       lastSuccessfulObservationAtMs = startedAtMs;
-    } catch (error) {
-      deps.log("main.health.error", { error: String((error as Error)?.message ?? error) });
+      return { ok: true };
+    } catch (cause) {
+      const error = String((cause as Error)?.message ?? cause);
+      deps.log("main.health.error", { error });
+      return { ok: false, error };
     }
   };
 
-  const observeWhenDue = (): Promise<void> => {
+  const observeWhenDue = (): Promise<MainHealthOutcome> => {
     const startedAtMs = now();
     if (
       lastSuccessfulObservationAtMs !== undefined &&
       startedAtMs >= lastSuccessfulObservationAtMs &&
       startedAtMs - lastSuccessfulObservationAtMs < freshMs
     ) {
-      return Promise.resolve();
+      return Promise.resolve({ ok: true, skipped: true });
     }
     if (inFlight) return inFlight;
     const started = observe(startedAtMs);
@@ -3832,8 +3842,9 @@ export function buildMainHealthRung(
       sinceMs: clearedAtMs ?? openedAtMs, nowMs, history: episodes }), attempt, nowMs, minRetryMs);
   };
   // The starvation step runs on every call, whatever main's own read does: it is what files a page the daemon's hook held.
-  const rung = async (): Promise<void> => {
-    await Promise.all([readEpisodes(), observeWhenDue(), starvation.settle()]);
+  const rung = async (): Promise<MainHealthOutcome> => {
+    const [, outcome] = await Promise.all([readEpisodes(), observeWhenDue(), starvation.settle()]);
+    return outcome;
   };
   return Object.assign(rung, {
     heldPageDueAtMs: (minRetryMs: number) => {
@@ -3855,7 +3866,7 @@ export const MAIN_HEALTH_LIGHT_PASS_INTERVAL_MS = 2 * 60_000;
  *  failure is logged and never stops the light pass. */
 export function withMainHealthOnLightPass<A extends unknown[]>(
   lightPass: (...args: A) => Promise<void>,
-  rung: (() => Promise<void>) | undefined,
+  rung: (() => Promise<MainHealthOutcome | void>) | undefined,
   options: {
     readonly intervalMs?: number;
     readonly clock?: Clock;

@@ -4,7 +4,7 @@ raw: >-
   Evidence coverage gap (evidence-coverage-v1, over benchmark-quality-v1): lane
   `review`, field `cost`.
 
-  Coverage: 2442/4861 joined worker calls (50.2%) in the trailing 7-day window;
+  Coverage: 2738/5260 joined worker calls (52.1%) in the trailing 7-day window;
   trailing baseline 90.2% — below it by more than 10.0%.
 
   First seen: 2026-09-28T05:55:37.084Z.
@@ -62,9 +62,13 @@ raw: >-
   Evidence coverage reopened 2026-12-28T12:02:40.064Z: 50.2% (2442/4861); window
   2026-12-21T12:02:40.064Z through 2026-12-28T12:02:40.064Z; overrides rejected
   closed by https://github.com/craigoley/remudero/pull/11574.
+
+  Evidence coverage reopened 2026-12-29T01:22:30.725Z: 52.1% (2738/5260); window
+  2026-12-22T01:22:30.725Z through 2026-12-29T01:22:30.725Z; overrides rejected
+  closed by https://github.com/craigoley/remudero/pull/11574.
 attachments: []
 origin: cli
-status: new
+status: rejected
 reply_to: null
 proposal_pr: https://github.com/craigoley/remudero/pull/11574
 summary:
@@ -87,24 +91,24 @@ expansion: null
 submission_key: null
 thread_id: null
 answered_by: null
-evidence_coverage_last_reopened: "50.2"
+evidence_coverage_last_reopened: "52.1"
 evidence_coverage_revision:
   version: 2
-  mainSha: 5d922c36c560da4db9c1d6262a239b0ee4963f97
-  expectedRecordSha256: 234d16845facfb030d23bfb1ee77ca6428fa3e15cde470051100f88b49de6511
+  mainSha: 3ad505514974865e3a4bb441e741f688e98bdb17
+  expectedRecordSha256: ee7f838a70d50bed06ede27e7f108fae915be5bfbf322bcfab0e3b31f8270bde
   expectedPlan:
     plan/tasks.yaml: 0510406147c58366354550a959db9e758ae12618
     plan/tasks.d: 1925e62ed32b58b32b91d693d6d2783204536b77
   measurement:
     lane: review
     field: cost
-    observed: 2442
-    denominator: 4861
+    observed: 2738
+    denominator: 5260
     floor: 0.9
     baseline: 0.9015247776365947
-    at: 2026-12-28T12:02:40.064Z
-    since: 2026-12-21T12:02:40.064Z
-    line: "Coverage: 2442/4861 joined worker calls (50.2%) in the trailing 7-day
+    at: 2026-12-29T01:22:30.725Z
+    since: 2026-12-22T01:22:30.725Z
+    line: "Coverage: 2738/5260 joined worker calls (52.1%) in the trailing 7-day
       window; trailing baseline 90.2% — below it by more than 10.0%."
   closure:
     eligible: true

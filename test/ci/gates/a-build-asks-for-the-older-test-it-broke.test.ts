@@ -2,10 +2,11 @@
  * W1-T19217: before its pull request opens, a build is told which older tests it broke. 18 of 246 fleet builds between
  * 2026-12-24 and 2026-12-26 edited such a test and lost the edit, because the task's files do not name it; 15 of those pull
  * requests then needed a repair. A build may now ask for the test, for as long as the operator's one-week trial runs.
+ * The last tests here are the same ask for a file that is no test, when a filed proof passes only beside it.
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -23,6 +24,8 @@ const TASK = "W1-T990727";
 const CODE = "src/marker.ts";
 const MORE = "src/more.ts";
 const OLDER = "test/older.test.ts";
+/** Where main keeps the code since the task was filed. */
+const MOVED = "src/moved.ts";
 const SHARD = `plan/tasks.d/${TASK}-fixture.yaml`;
 const DURING = BUILD_TEST_SCOPE_TRIAL_END_MS - 1;
 const KEPT = "  assert.equal(marker(input), 7);";
@@ -60,7 +63,7 @@ function world(t: TestContext) {
   };
   const plan = (text: string) => writeFileSync(planPath, text);
   plan(record());
-  publish({ [SHARD]: record(), "plan/tasks.yaml": "[]\n", [CODE]: "export const marker = (n: number) => n + 4;\n", [OLDER]: BEFORE }, "seed");
+  publish({ [SHARD]: record(), "plan/tasks.yaml": "[]\n", [CODE]: "export const marker = (n: number) => n + 4;\n", [OLDER]: BEFORE, [MOVED]: "export const size = 0;\n" }, "seed");
   execFileSync("git", ["clone", "-q", origin.dir, repoDir]);
   const git = (...args: string[]) => execFileSync("git", ["-C", repoDir, ...args], { encoding: "utf8" });
   for (const [key, value] of [["core.hooksPath", hooks], ["user.email", "fixture@remudero.invalid"], ["user.name", "remudero test fixture"]]) git("config", key!, value!);
@@ -68,13 +71,13 @@ function world(t: TestContext) {
 
   const amendments: string[] = [];
   /** One run of the task: `turns` are the implement worker's edits, and the gate answers `gates` in turn, then passes. */
-  const run = async (turns: Array<Record<string, string | null>>, gates: PreopenGateResult[], opts: { now?: number; refuse?: boolean } = {}) => {
+  const run = async (turns: Array<Record<string, string | null>>, gates: PreopenGateResult[], 
+    opts: { now?: number; refuse?: boolean; proves?: (tree: string) => boolean } = {}) => {
     const prompts: string[] = [], opened: string[][] = [];
-    let calls = 0;
     const spawn = async (args: { cwd: string; prompt: string }) => {
-      if (calls++ === 0) return worker("RECON REPORT\nOBSERVED: fixture\n");
+      if (/^You are a RECON worker/.test(args.prompt)) return worker("RECON REPORT\nOBSERVED: fixture\n");
       prompts.push(args.prompt);
-      for (const [path, text] of Object.entries(turns[calls - 2] ?? {})) {
+      for (const [path, text] of Object.entries(turns[prompts.length - 1] ?? {})) {
         if (text === null) rmSync(join(args.cwd, path));
         else {
           mkdirSync(dirname(join(args.cwd, path)), { recursive: true });
@@ -91,7 +94,9 @@ function world(t: TestContext) {
       spawn: spawn as unknown as typeof spawnWorker, implementPush: async () => {},
       containmentExec: async (token) => ({ transcript: `touch ../${token}: Operation not permitted`, outsideWriteCreated: false, insideWriteCreated: true, costUsd: 0 }),
       isolationExec: async () => ({ transcript: "REPORT\naliases: 0\nfunctions: 0\nalias_names: -\nfunction_names: -", aliasCount: 0, functionCount: 0, functionNames: "-", costUsd: 0 }),
-      otherOpenPrReader: async () => [], prOpenProofRunner: async () => ({ status: 0, stdout: "verdict:    pass" }),
+      otherOpenPrReader: async () => [], prOpenRefusalIssues: { create: () => { w.pages += 1; return ""; } },
+      prOpenProofRunner: async (_proof: string, base: string | undefined, tree: string) => (opts.proves?.(tree) ?? true) ? { status: 0, stdout: "verdict:    pass" }
+        : { status: 1, stdout: `verdict:    fail${base === undefined ? "" : "\nbase:       fail"}` },
       prCreateExec: (_command, args) => { opened.push(args); return ""; },
       preopenGate: async () => queue.shift() ?? { kind: "pass", durationMs: 1 },
       buildTestScopeClock: { now: () => opts.now ?? DURING },
@@ -106,7 +111,8 @@ function world(t: TestContext) {
   };
   const grant = () => { plan(amendments.at(-1)!); publish({ [SHARD]: amendments.at(-1)! }, "the amendment merges"); };
   const asks = () => rows().filter((row) => row.step === "implement.scope_amendment");
-  return { run, rows, amendments, grant, asks, git };
+  const w = { run, rows, amendments, grant, asks, git, pages: 0 };
+  return w;
 }
 
 const broke = (...paths: string[]): PreopenGateResult => ({ kind: "fail", failedSteps: paths.map((path) => `${BROKEN_SUITE_STEP}${path}`), durationMs: 1 });
@@ -182,4 +188,47 @@ test("a build may ask for an older test it broke until 15 January 2027", () => {
   const build = { files: [CODE], harnessOwnsGit: true, askedBefore: false };
   assert.equal(buildMayAskForTests(build, Date.parse("2027-01-15T21:04:59Z")), true);
   assert.equal(buildMayAskForTests(build, Date.parse("2027-01-15T21:05:00Z")), false);
+});
+
+/** A proof that reads one file of the tree it runs in. */
+const proofReads = (path: string, text: string) => (tree: string) => existsSync(join(tree, path)) && readFileSync(join(tree, path), "utf8").includes(text);
+const MOVE = { ...BUILT, [MOVED]: "export const size = 7;\n", "docs/aside.md": "an edit no proof reads\n" };
+
+test("a build whose proof passes only beside a file its task does not name asks for that file and goes on once it is granted", async (t) => {
+  const w = world(t);
+  const proves = proofReads(MOVED, "size = 7");
+  const first = await w.run([MOVE], [], { proves });
+  assert.deepEqual([first.result.verdict, first.opened.length], ["no_pr", 0]);
+  assert.deepEqual(w.asks().map((row) => [row.outcome, row.paths, row.needed_by_proof]), [["created", [MOVED], true]], "the edit no proof reads is not asked for");
+  assert.deepEqual(parse(w.amendments[0]!)[0].files, [CODE, MORE, MOVED]);
+  assert.equal(w.rows().find((row) => row.step === "pr.open_refused")?.passes_with_left_out, true);
+  assert.equal(w.rows().findLast((row) => row.step === "verdict")?.reason, "scope_needed", "the stop the daemon releases when the record names the file");
+  assert.equal(w.rows().some((row) => row.step === "implement.refused_head_kept"), false, "the saved work goes on, not the head that lacks the file");
+
+  w.grant();
+  const second = await w.run([{}], [], { proves });
+  assert.equal(second.opened.length, 1);
+  const sha = String(w.rows().findLast((row) => row.step === "implement.harness_commit")?.sha);
+  for (const path of [CODE, MOVED] as const) assert.equal(w.git("show", `${sha}:${path}`), MOVE[path]);
+});
+
+test("a build refused twice for one missing file pages nobody while the file is asked for", async (t) => {
+  const w = world(t);
+  const proves = proofReads(MOVED, "size = 7");
+  for (const refuse of [true, true, false]) {
+    await w.run([MOVE], [], { proves, refuse });
+    assert.equal(w.pages, w.asks().length > 1 ? 1 : 0, "control: only the second refusal without an ask pages");
+  }
+  assert.deepEqual(w.asks().map((row) => row.outcome), ["refused", "refused", "created"]);
+});
+
+test("a proof that needs a test the task does not name, and an ask that is refused, end as a refused pull request", async (t) => {
+  for (const { path, text, refuse } of [{ path: OLDER, text: "size: 3", refuse: false }, { path: MOVED, text: "size = 7", refuse: true }]) {
+    const w = world(t);
+    const { result, opened } = await w.run([{ ...MOVE, [OLDER]: ADAPTED }], [], { proves: proofReads(path, text), refuse });
+    assert.deepEqual([result.verdict, opened.length, w.amendments.length], ["failed", 0, 0], path);
+    assert.deepEqual(w.asks().map((row) => row.outcome), refuse ? ["refused"] : [], path);
+    assert.equal(w.rows().findLast((row) => row.step === "verdict")?.stage, "pr_open.refused");
+    assert.equal(w.rows().some((row) => row.step === "implement.refused_head_kept"), true, "a corrected record still reopens the build");
+  }
 });

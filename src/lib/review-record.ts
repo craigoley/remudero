@@ -55,6 +55,15 @@ export interface ReviewDecisionRequest {
   inputDigest: string;
 }
 
+export interface ReviewerSteering {
+  author_labs: readonly string[];
+  sources: readonly string[];
+  exclude_providers: readonly string[];
+  reviewer_exclude_providers: readonly string[];
+  reviewer_credits_lane: boolean;
+  reason: string;
+}
+
 export interface ReviewDecisionRecord {
   version: typeof REVIEW_DECISION_RECORD_VERSION;
   pr_url: string;
@@ -71,6 +80,7 @@ export interface ReviewDecisionRecord {
   reviewer_code: ReviewerCodeReading;
   reviewer_outcome: string;
   evaluator_provenance: ReviewEvaluatorProvenance | null;
+  reviewer_steering?: ReviewerSteering | null;
   /** A real withhold reason (the judge never reached a postable verdict), or null when the verdict is postable. */
   withheld: string | null;
   verdict: ReviewVerdict;
@@ -96,6 +106,7 @@ export function reviewDecisionRecord(input: {
   request: ReviewDecisionRequest;
   taskId: string;
   reviewerCode: ReviewerCodeReading;
+  reviewerSteering?: ReviewerSteering;
   now: Date;
   host?: string;
 }): ReviewDecisionRecord {
@@ -116,6 +127,7 @@ export function reviewDecisionRecord(input: {
     reviewer_code: input.reviewerCode,
     reviewer_outcome: reviewerOutcome,
     evaluator_provenance: evaluatorProvenance ?? null,
+    ...(input.reviewerSteering === undefined ? {} : { reviewer_steering: input.reviewerSteering }),
     withheld: recordWithheldReason({ verdictWithheld, taskIdOwnershipWithheld: rest.taskIdOwnershipWithheld }),
     verdict,
     reviewer_finding_text: reviewerFindingText ?? null,
@@ -196,6 +208,14 @@ const REVIEWER_CODE: Kind = { by: "status", variants: {
   stale: { status: "string", codeSha: "sha", reason: "string" },
   unreadable: { status: "string", reason: "string" },
 } satisfies Record<ReviewerCodeReading["status"], Schema> };
+const REVIEWER_STEERING = {
+  author_labs: { array: "string" },
+  sources: { array: "string" },
+  exclude_providers: { array: "string" },
+  reviewer_exclude_providers: { array: "string" },
+  reviewer_credits_lane: "boolean",
+  reason: "text",
+} satisfies Record<keyof ReviewerSteering, Kind>;
 const RECORD: Schema = {
   version: "positive integer",
   pr_url: "string", owner: "string", repo: "string", pr_number: "positive integer", head_sha: "sha",
@@ -203,6 +223,7 @@ const RECORD: Schema = {
   review_decision_digest: { nullable: "decision digest", what: "a digest" },
   reviewer_code: REVIEWER_CODE, reviewer_outcome: "string",
   evaluator_provenance: { nullable: { object: PROVENANCE, closed: true }, what: "an object" },
+  reviewer_steering: { optional: { nullable: { object: REVIEWER_STEERING, closed: true }, what: "an object" } },
   withheld: { nullable: "string", what: "a reason" }, verdict: { object: VERDICT },
   reviewer_finding_text: { optional: { nullable: "text", what: "text" } },
   recorded_at: "timestamp", recorded_host: "string",

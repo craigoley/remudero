@@ -149,6 +149,20 @@ test("W1-T17014: a light pass that starts while another runs names it, and the f
   } finally { await f.cleanup(); }
 });
 
+test("W1-T18222: a light pass that throws leaves no timing hook enabled", async (t) => {
+  // The hook calls `push` before every async callback of the process, so a call after the pass ended means it is still on.
+  const push = t.mock.method(LightPassStageTiming.prototype as unknown as { push: (key?: string) => void }, "push");
+  const failure = new Error("the ledger cannot be read");
+  const deps = { ledgerPath: "/unused/ledger.ndjson", runId: "TLIGHT", log: () => {}, appendLine: () => {},
+    readLedger: () => { throw failure; } } as unknown as SweepDeps;
+  await assert.rejects(runSweepLightPass([view(91, "head-91")], deps, DEFAULT_SWEEP_POLICY), (error) => error === failure);
+  assert.ok(push.mock.callCount() > 0, "the pass was timed");
+  push.mock.resetCalls();
+  await tick();
+  await sleep(1);
+  assert.equal(push.mock.callCount(), 0, "no callback after the failed pass is timed");
+});
+
 test("W1-T17014: the stage timing counts each pull request's loop time to that pull request, exclusive of the pass", async (t) => {
   await t.test("a refilled review lane's action counts to its own pull request", refillCountsToItsPullRequest);
   const timing = new LightPassStageTiming();

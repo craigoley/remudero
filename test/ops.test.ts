@@ -18,7 +18,6 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import {
   alertFeedbackId,
-  alertLaneHistory,
   alertOriginId,
   alertTaskId,
   buildAlertEscalation,
@@ -780,8 +779,9 @@ test("an open alert escalation is never opened twice across polls", async (t) =>
   const f = retirementFixture(t);
   f.alerts.push(normalizeDependabotAlert(DEPENDABOT_RAW[0]));
   const lane = () => runAlertLane(f.alerts, { actSeverities: [], criticalPaths: {} }, {
+    repository: { owner: "o", repo: "r" },
     ledgerPath: f.deps.ledgerPath, runId: "ALERT-LANE",
-    readLedger: () => alertLaneHistory(f.lines(), f.alerts, "o", "r"),
+    readLedger: () => f.lines(),
     escalate: async (alert) => escalate(buildAlertEscalation(alert, "o", "r"), f.deps),
     dispatch: async () => { assert.fail("critical alerts must escalate"); },
   });

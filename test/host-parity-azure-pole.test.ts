@@ -154,7 +154,7 @@ function codeOnly(text: string): string {
  *  a stale worktree artefact or another lane's uncommitted fixture can neither trip this test
  *  nor hide a real violation from it. Same discipline as scripts/mkdtemp-callsite-check.mjs. */
 function trackedFiles(pattern: string): string[] {
-  return execFileSync("git", ["ls-files", pattern], { cwd: REPO_ROOT, encoding: "utf8" })
+  return execFileSync("git", ["ls-files", pattern], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\n")
     .filter(Boolean);
 }

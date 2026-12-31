@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFile } from "node:child_process";
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { promisify } from "node:util";
@@ -89,7 +89,7 @@ async function runWithSearch(t: import("node:test").TestContext, listStdout: str
     GH_APP_ID: "", GH_APP_INSTALLATION_ID: "", GH_APP_PRIVATE_KEY_PATH: "" };
   const { stdout } = await run(process.execPath, ["--import", "tsx", join(REPO_ROOT, "scripts", "private-field-trials-case-files.mjs")],
     { cwd: REPO_ROOT, env, timeout: 120_000 });
-  return { called, out, ledger, shim, summary: JSON.parse(stdout.trim().split("\n").at(-1)!) };
+  return { called, out, ledger, shim, env, summary: JSON.parse(stdout.trim().split("\n").at(-1)!) };
 }
 
 // W1-T14602 (W1-T14728: from the PR listing): a listed PR crediting the task links it.
@@ -120,4 +120,41 @@ test("W1-T14602: the daily case-file script reports a PR search that returns no 
   assert.equal(summary.readFailures.length, 1);
   assert.equal(summary.readFailures[0].target, "page 1");
   assert.match(summary.readFailures[0].error, /PR listing page 1 returned no list/);
+});
+
+// W1-T19872: a night that cannot read the log leaves the last good snapshot, with its own date, and says why.
+test("W1-T19872 criterion 1", async (t) => {
+  const pull = [{ when: "pr view 41003", stdout: JSON.stringify({ number: 41003, url: "https://github.com/craigoley/remudero/pull/41003",
+    state: "MERGED", headRefOid: sha, headRefName: "feature/other", body: "Remudero-Task: W1-T20003",
+    mergedAt: new Date().toISOString(), statusCheckRollup: [] }) }];
+  const listing = JSON.stringify([{ number: 41003, body: "Remudero-Task: W1-T20003", head: { ref: "feature/other" },
+    updated_at: new Date().toISOString() }]);
+  const { called, out, ledger, env } = await runWithSearch(t, listing, pull);
+  const good = readFileSync(out, "utf8");
+  assert.equal(JSON.parse(good)[0].ledger.state, "observed");
+  const script = [join(REPO_ROOT, "scripts", "private-field-trials-case-files.mjs")];
+  const night = () => run(process.execPath, ["--import", "tsx", ...script], { cwd: REPO_ROOT, env, timeout: 120_000 });
+
+  // An archive that is there but damaged: the first read, which picks the tasks, still finds the live rows.
+  const name = `ledger.${new Date().toISOString().replace(/[:.]/g, "-")}.ndjson.gz`;
+  const damaged = join(ledger.dir, name);
+  writeFileSync(damaged, "not a gzip file");
+  const carryPath = join(ledger.dir, "field-trials", "case-files-carry.json");
+  writeFileSync(carryPath, "{}");
+  await assert.rejects(night(), (failure: { code: number; stderr: string; stdout: string }) => {
+    assert.equal(failure.code, 1);
+    assert.ok(failure.stderr.includes(`stopped: no task's log could be read (ledger-source-unreadable: ${name}); the last good snapshot stays`), failure.stderr);
+    assert.doesNotMatch(failure.stdout, /field_trials\.case_files/);
+    return true;
+  });
+  assert.equal(readFileSync(out, "utf8"), good, "byte for byte, so its own date stays");
+  assert.equal(JSON.parse(readFileSync(carryPath, "utf8")).links[called], undefined);
+  assert.deepEqual(JSON.parse(readFileSync(carryPath, "utf8")).listedPrs["41003"], [called], "what GitHub said is kept");
+
+  // Once the archive can be read again, the next night writes a new snapshot.
+  rmSync(damaged);
+  await night();
+  const next = JSON.parse(readFileSync(out, "utf8"));
+  assert.equal(next[0].ledger.state, "observed");
+  assert.ok(next[0].asOf > JSON.parse(good)[0].asOf);
 });

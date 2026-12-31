@@ -327,6 +327,7 @@ export function parseLockHolder(raw: string): LockHolder | undefined {
 // ── evidence ─────────────────────────────────────────────────────────────────────────────────
 
 type WorktreeLookup = { state: "found"; path: string } | { state: "none" } | { state: "unknown"; reason: string };
+type RecoveryCwdCensus = StaleFixDispatchFacts["cwdCensus"] | { state: "unknown"; reason: "registration_unknown" };
 
 async function registeredWorktree(ports: RecoveryPorts, branch: string): Promise<WorktreeLookup> {
   const res = await ports.git(["worktree", "list", "--porcelain"], { cwd: ports.repoDir });
@@ -338,9 +339,9 @@ async function registeredWorktree(ports: RecoveryPorts, branch: string): Promise
   return { state: "none" };
 }
 
-async function cwdOf(ports: RecoveryPorts, branch: string): Promise<StaleFixDispatchFacts["cwdCensus"]> {
+async function cwdOf(ports: RecoveryPorts, branch: string): Promise<RecoveryCwdCensus> {
   const wt = await registeredWorktree(ports, branch);
-  if (wt.state === "unknown") return { state: "unknown" };
+  if (wt.state === "unknown") return { state: "unknown", reason: "registration_unknown" };
   return wt.state === "none" ? { state: "clear" } : ports.cwdCensus(wt.path);
 }
 
@@ -768,6 +769,7 @@ export async function authorizeStaleFixDispatchRecovery(args: AuthorizeArgs, wir
 
 interface Gathered {
   facts: StaleFixDispatchFacts;
+  cwdCensus: RecoveryCwdCensus;
   latestTs?: string;
 }
 
@@ -794,14 +796,19 @@ async function gather(
     dispatchRoundId: String(own?.round_id ?? ""), headSha: pr.headSha, baseSha: pr.baseSha, branch: pr.branch, authorizationId,
   };
   const latestTs = typeof latest?.ts === "string" ? latest.ts : undefined;
+  const process = processOf(ports, prior?.holder);
+  const descendants: StaleFixDispatchFacts["descendants"] = prior ? ports.descendants(prior.holder.pid) : { state: "unknown" };
+  const cwdCensus = await cwdOf(ports, t.branch);
   return {
     latestTs,
+    cwdCensus,
     facts: {
       observed,
       ...(latest !== undefined ? { latestDispatch: { runId: String(latest.run_id ?? ""), roundId: String(latest.round_id ?? ""), ...(latestTs ? { ts: latestTs } : {}) } } : {}),
-      process: processOf(ports, prior?.holder),
-      descendants: prior ? ports.descendants(prior.holder.pid) : { state: "unknown" },
-      cwdCensus: await cwdOf(ports, t.branch),
+      process,
+      descendants,
+      // The decision accepts process census reasons. The hold receipt also names registration failures.
+      cwdCensus: cwdCensus.reason === "registration_unknown" ? { state: cwdCensus.state } : cwdCensus,
       fixBranchClaim: claimFacts(claim.path, claim.storedRunId, prior),
       dispatchClaim: await dispatchClaimOf(ports, t.taskId),
       preservation,
@@ -874,9 +881,10 @@ async function applyUnderClaim(
     ...(prior !== undefined ? { priorFixBranchClaimRunId: prior.reclaimed.run_id } : {}),
   };
   const meta = (nowIso: string) => ({ actor: admin.login, nowIso, reason: auth.reason });
-  const hold = (facts: StaleFixDispatchFacts): RecoveryResult => {
+  const hold = ({ facts, cwdCensus }: Gathered): RecoveryResult => {
     if (file.state === "valid") return { outcome: "held", reason: "receipt_replay_pending", durable: false };
-    const receipt = staleFixDispatchRecoveryReceipt(expected, facts, meta(ports.nowIso())) as unknown as Row;
+    const baseReceipt = staleFixDispatchRecoveryReceipt(expected, facts, meta(ports.nowIso()));
+    const receipt = { ...baseReceipt, liveness: { ...baseReceipt.liveness, cwd_census: cwdCensus } };
     appendReceipt(ports, receipt);
     return { outcome: "held", reason: String(receipt.hold_reason), durable: true, receipt };
   };
@@ -884,14 +892,14 @@ async function applyUnderClaim(
   const firstRead = await gather(ports, t, authorizationId, claim, prior, { state: "unknown", reason: "first read: preservation runs after this decision" });
   if ("reason" in firstRead) return { outcome: "unknown", reason: firstRead.reason };
   const d1 = decideStaleFixDispatchRecovery(expected, firstRead.facts);
-  if (d1.kind === "hold" && d1.reason !== "preservation_unknown") return hold(firstRead.facts);
+  if (d1.kind === "hold" && d1.reason !== "preservation_unknown") return hold(firstRead);
   await ports.afterFirstRead?.();
 
   const preservation = await preserveRecoveryWork(ports, t, firstRead.facts.observed.headSha, recoveryId);
   await ports.beforeSecondRead?.();
   const second = await gather(ports, t, authorizationId, claim, prior, preservation);
   if ("reason" in second) return { outcome: "unknown", reason: second.reason };
-  if (decideStaleFixDispatchRecovery(expected, second.facts).kind === "hold") return hold(second.facts);
+  if (decideStaleFixDispatchRecovery(expected, second.facts).kind === "hold") return hold(second);
 
   if (file.state === "valid") {
     appendReceipt(ports, file.receipt);

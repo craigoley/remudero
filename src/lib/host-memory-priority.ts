@@ -20,7 +20,7 @@
  * catches its own failure; the pure rules take no clock and no fs.
  */
 
-import { mkdirSync, readFileSync, readdirSync } from "node:fs";
+import { chmodSync, mkdirSync, readFileSync, readdirSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 
@@ -212,7 +212,12 @@ export function publishReviewDemand(demand: ReviewDemand, opts: ReviewDemandOpti
     };
     const path = join(demandDir(opts), reviewDemandFileName(instance.name));
     const write = opts.write ?? ((target: string, content: string) => {
-      mkdirSync(dirname(target), { recursive: true });
+      const demandDirectory = dirname(target);
+      for (const dir of [dirname(demandDirectory), demandDirectory]) {
+        mkdirSync(dir, { recursive: true, mode: 0o777 });
+        const stat = statSync(dir);
+        if ((stat.mode & 0o777) !== 0o777 && stat.uid === process.getuid?.()) chmodSync(dir, 0o777);
+      }
       writeAtomic(target, content);
     });
     write(path, `${JSON.stringify(row)}\n`);

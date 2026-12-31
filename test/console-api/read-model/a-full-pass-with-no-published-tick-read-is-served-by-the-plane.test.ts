@@ -53,7 +53,7 @@ test("W1-T13880 criterion 1: a pass with no published generation joins the tick 
     const tick = await inFlight;
     assert.equal(facts, tick.facts, "W1-T13880 unpublished: the pass is served the read in flight, not left to the loop");
     assert.equal(p.requests(), 1, "the worker receives one request, not two");
-    assert.deepEqual(serve.lastServe(), { source: "joined", miss: "unpublished", waitMs: serve.lastServe()?.waitMs, publishedAtMs: tick.publishedAtMs });
+    assert.deepEqual(serve.lastServe(), { source: "joined", miss: "unpublished", waitMs: serve.lastServe()?.waitMs, publishedAtMs: tick.readStartedAtMs });
   } finally { await p.stop(); }
 });
 

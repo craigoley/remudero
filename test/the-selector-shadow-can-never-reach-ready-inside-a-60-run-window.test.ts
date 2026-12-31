@@ -12,7 +12,7 @@ import { test } from "node:test";
 // Namespace imports: the store and the replay are new, so this suite still loads (and fails) at the base sha.
 import * as gardener from "#src/lib/selector-shadow-gardener.js";
 import * as registry from "#src/lib/garden-registry.js";
-import { appendLedger, DECISION_RELEVANT_LEDGER_STEPS } from "#src/lib/ledger.js";
+import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import { clockFromMillisFn, fixedClock } from "#src/lib/clock.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -326,9 +326,18 @@ test("an unreadable observation store fails the pass rather than folding an empt
   await assert.rejects(h.pass([liveRun(1)]), /observation store is unreadable: .*ledger\.ndjson/);
 });
 
-test("the observation step survives ledger rotation", () => {
+test("the observation step survives ledger rotation", async () => {
   assert.equal(gardener.SELECTOR_SHADOW_OBSERVATION_STEP, STEP);
-  assert.ok(DECISION_RELEVANT_LEDGER_STEPS.has(STEP));
+  const h = harness();
+  const runs = [liveRun(1), liveRun(2)];
+  await h.pass(runs);
+  assert.equal(h.rows(STEP).length, 2, "control: both runs were stored before the rotation");
+  assert.equal(rotateLedger(join(h.stateDir, "ledger.ndjson"), { ceilingBytes: 1, smoothingWindowMs: 0 }).rotated, true);
+  // The store is the live file and its archives together: a rotation loses no run and makes no run be stored again.
+  const report = await h.pass(runs);
+  assert.equal(report.runsComplete, 2);
+  assert.deepEqual((await gardener.readSelectorShadowObservations(h.stateDir)).observations.map((o) => o.runId).sort(), [1, 2]);
+  assert.equal(h.rows(STEP).length, 0, "no row of the step is in the live file after the rotation and the second pass");
 });
 
 test("the production garden pass runs the replay through its own GitHub reads", async () => {
@@ -429,4 +438,31 @@ test("the default repair check re-selects a run's own diff over origin/main, whe
   assert.equal(atMain.record.failures[0]!.narrow, "selected", "today's selector over main's tree selects it");
   assert.equal(workspace.git("rev-parse", "HEAD"), origin.git("rev-parse", "main"), "the checkout was moved to origin/main");
   await assert.rejects(gardener.selectorShadowRepairSelection(workspace.dir, { id: 2, headSha }, ["test/a.test.ts"]), /no base sha/);
+
+  const h = harness();
+  const missed = { ...liveRun(2, [{ file: "test/a.test.ts", floor: "selected", narrow: "missed" }]), headSha };
+  const stored = await gardener.runSelectorShadowGardener(h.deps, () => [missed],
+    () => { throw new Error("changed paths unavailable while storing the miss"); }, () => "W1-T1", () => []);
+  assert.equal(stored.narrow.missed, 1);
+  let disposed = 0;
+  const reads: string[] = [];
+  const report = await gardener.runSelectorShadowGardener({ ...h.deps,
+    openWorkspace: () => ({ root: workspace.dir,
+      land: (): never => { throw new Error("repair selection never files a task"); },
+      dispose: () => { disposed++; } }),
+  }, () => [], () => [], () => "W1-T1", () => [], undefined, undefined, { replay: {
+    owner: "o", repo: "r",
+    readJson: async (args) => {
+      reads.push(args[1]!);
+      if (args[1] === `repos/o/r/commits/${headSha}/pulls`) {
+        return [{ number: 75, state: "closed", merged_at: "2026-10-05T00:00:00Z", base: { sha: baseSha } }];
+      }
+      return { workflow_runs: [] };
+    },
+  } });
+  assert.ok(reads.includes(`repos/o/r/commits/${headSha}/pulls`));
+  assert.equal(report.narrow.missed, 0, "the stored baseless run reaches the real repair selector with its resolved base");
+  assert.equal(report.observations.repaired, 1);
+  assert.deepEqual(h.rows("selector-shadow.repair_unchecked"), []);
+  assert.equal(disposed, 1);
 });

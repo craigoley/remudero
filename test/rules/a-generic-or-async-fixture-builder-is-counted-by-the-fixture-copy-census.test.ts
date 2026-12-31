@@ -64,7 +64,10 @@ test("W1-T15279 criterion 3: real-tree additions have generic or async declarati
     const after = new Set<string>();
     const widenedForms = new Set<string>();
     for (const text of code) {
-      for (const match of text.matchAll(plain)) before.add(match[1] ?? match[2]);
+      for (const match of text.matchAll(plain)) {
+        const builder = match[1] ?? match[2];
+        if (!/^scan[A-Z]/.test(builder)) before.add(builder);
+      }
       for (const match of text.matchAll(widened)) {
         const hasNewForm = match[1]
           ? /^function\s+[A-Za-z]+\s*</.test(match[0])

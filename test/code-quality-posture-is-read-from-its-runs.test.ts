@@ -5,7 +5,6 @@ import { ghShim } from "#test/helpers/gh-shim.js";
 
 import {
   checkGithubPosture,
-  classifyGithubPosture,
   ghPostureGateway,
   readGithubPosture,
   type GithubPostureBaseline,
@@ -122,7 +121,16 @@ test("W1-T4070: an active workflow state with no recent run is not reported", ()
   const snapshot = readGithubPosture(OWNER, REPO, { gateway, since: SINCE });
   assert.ok(snapshot);
   assert.equal(snapshot.code_quality, undefined, "state=active is not evidence of a run or an enabled setting");
-  assert.equal(classifyGithubPosture(snapshot).some((finding) => finding.capability === "code_quality"), false);
+  const findings = checkGithubPosture({
+    owner: OWNER,
+    repo: REPO,
+    configRoot: "/unused",
+    now: NOW,
+    loadBaseline: () => undefined,
+    saveBaseline: () => {},
+    gateway,
+  });
+  assert.equal(findings.some((finding) => finding.capability === "code_quality"), false);
   assert.ok(calls.some((args) => args.at(-1)?.includes(`/actions/workflows/${CODE_QUALITY_WORKFLOW_ID}/runs?created=`)));
 });
 

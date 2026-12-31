@@ -299,6 +299,18 @@ export function readLedgerDayRows(stateDir: string, nowMs: number): LedgerDayRow
   return processReader(stateDir, nowMs);
 }
 
+/**
+ * W1-T19745: {@link readLedgerDayRows} for a caller that spends against the answer. A ledger file of the day that cannot be
+ * read is read once more at once, since a rotation being packed is gone for a moment only. If it still cannot be read, the
+ * day's spend is unknown and this throws, naming the file: the caller holds new spend and asks again on its next tick.
+ */
+export function readWholeLedgerDayRows(stateDir: string, nowMs: number, read: typeof readLedgerDayRows = readLedgerDayRows): LedgerDayRows {
+  const first = read(stateDir, nowMs);
+  const day = first.read.unread.length === 0 ? first : read(stateDir, nowMs);
+  if (day.read.unread.length === 0) return day;
+  throw new Error(`the day's spend is incomplete, unread: ${day.read.unread.join(", ")}`);
+}
+
 /** The process reader's held rows, for the daemon's `memo_sizes`; zero before its first read. */
 export function ledgerDayRowsMemoSize(): MemoSize {
   return processReader?.size() ?? { entries: 0, approx_bytes: 0 };

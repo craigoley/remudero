@@ -169,7 +169,7 @@ test("W1-T4677: mark-handled records EVERY disposition in the closed set, verbat
       class: "BLOCKED",
       disposition,
     };
-    if (disposition === "snoozed_until") body.snoozedUntil = "2026-10-05T00:00:00.000Z";
+    if (disposition === "snoozed_until") body.snoozedUntil = "2099-10-05T00:00:00.000Z";
 
     await withService(deps, async (base) => {
       const res = await post(base, "/v1/escalation/mark-handled", body);
@@ -177,7 +177,7 @@ test("W1-T4677: mark-handled records EVERY disposition in the closed set, verbat
     });
     const lines = readLedgerLines(deps.ledgerPath);
     assert.equal(lines[0].disposition, disposition);
-    if (disposition === "snoozed_until") assert.equal(lines[0].snoozed_until, "2026-10-05T00:00:00.000Z");
+    if (disposition === "snoozed_until") assert.equal(lines[0].snoozed_until, "2099-10-05T00:00:00.000Z");
   }
 });
 

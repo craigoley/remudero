@@ -1,10 +1,10 @@
 import { execFileSync } from "node:child_process";
-import { mkdirSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join, resolve } from "node:path";
 import { canonicalWorkerProviderId, validateConfigShape, WORKER_PROVIDER_IDS, type Config, type WorkerProviderId } from "./config-schema.js";
 import { assertConfigPathNotLive } from "./live-write-guard.js";
 import { createOrReadPublished } from "./fs-race-safe.js";
+import { mkdirNamingComponent } from "./mkdir-named.js";
 export { canonicalWorkerProviderId, WORKER_PROVIDER_IDS } from "./config-schema.js";
 export type { Config, WorkerProviderId } from "./config-schema.js";
 
@@ -580,7 +580,7 @@ function resolveClaudeBin(reason: string): string {
  */
 export function loadConfig(): Config {
   const p = configPath();
-  mkdirSync(dirname(p), { recursive: true });
+  mkdirNamingComponent(dirname(p));
   const result = createOrReadPublished(p, 0o600);
   if (result.created) {
     try {

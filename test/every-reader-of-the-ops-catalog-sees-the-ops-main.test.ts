@@ -268,6 +268,7 @@ const ALLOWLIST: ReadonlyArray<{ file: string; text: string; reason: string }> =
   { file: "src/lib/feedback.ts", text: `existsSync(join(named.checkoutDir, ".git"))`, reason: "the read roots check that the checkout is a git checkout" },
   { file: "src/lib/feedback.ts", text: `existsSync(join(destination.checkoutDir, ".git"))`, reason: "the capture write site checks that its checkout is a git checkout before it writes" },
   { file: "src/lib/sweep.ts", text: "isPublic ? readTaskShard(target.checkoutDir, taskId)", reason: "the public target only; an ops target is read at main" },
+  { file: "src/lib/sweep.ts", text: "readParkedPrShard(resolution, (checkoutDir) => readTaskShard(checkoutDir, taskId))", reason: "the public target only: readParkedPrShard calls its callback only for a resolved task whose target is the public repository" },
   { file: "src/run-task.ts", text: "existsSync(destination.checkoutDir)", reason: "the architect filing checks that the checkout exists before it writes there" },
   { file: "src/lib/sweep.ts", text: `shardRelPath = readdirSync(join(repairRepoDir, "plan", "tasks.d"))`, reason: PUBLIC_ONLY },
   { file: "src/lib/sweep.ts", text: 'if (existsSync(monolith) && readFileSync(monolith, "utf8").includes(`id: ${taskId}\\n`)) {', reason: PUBLIC_ONLY },
@@ -282,13 +283,40 @@ const DESTRUCTURINGS = [
 
 /** The names that hold a checkoutDir under another spelling: each `checkoutDir: X` a destructuring binds, then each
  *  `const Y = join(X, …)`, one step only. */
-function checkoutDirAliases(code: string): string[] {
+function checkoutDirAliases(code: string, scopes = checkoutDirCallbackScopes(code)): string[] {
   const bound = DESTRUCTURINGS.flatMap(pattern => [...code.matchAll(pattern)])
     .flatMap(found => [...found[1]!.matchAll(/\bcheckoutDir\s*:\s*([A-Za-z_$][\w$]*)/g)].map(m => m[1]!));
-  if (bound.length === 0) return [];
   const names = bound.map(escapeRegExp).join("|");
   const joinOfAlias = new RegExp(`\\b(?:const|let|var)\\s+([A-Za-z_$][\\w$]*)\\s*=\\s*join\\(\\s*(?:${names})\\s*[,)]`, "g");
-  return [...new Set([...bound, ...[...code.matchAll(joinOfAlias)].map(m => m[1]!)])];
+  const joined = bound.length === 0 ? [] : [...code.matchAll(joinOfAlias)].map(m => m[1]!);
+  return [...new Set([...bound, ...joined, ...(scopes.length > 0 ? ["checkoutDir"] : [])])];
+}
+
+function checkoutDirCallbackScopes(code: string): Array<{ start: number; end: number }> {
+  // A call argument can bind this name; a function declaration or function-type annotation cannot.
+  const callbacks = /[(,]\s*(?:async\s+)?(?:\(\s*checkoutDir\s*(?::\s*string\s*)?\)|checkoutDir)\s*=>\s*/g;
+  return [...code.matchAll(callbacks)].map(match => {
+    const start = match.index! + match[0].length;
+    const block = code[start] === "{";
+    let depth = 0, quote = "";
+    let end = start;
+    for (; end < code.length; end += 1) {
+      const char = code[end]!;
+      if (quote) {
+        if (char === "\\") end += 1;
+        else if (char === quote) quote = "";
+        continue;
+      }
+      if (char === '"' || char === "'" || char === "`") { quote = char; continue; }
+      if ("({[".includes(char)) depth += 1;
+      else if (")}]".includes(char)) {
+        if (depth === 0) break;
+        depth -= 1;
+        if (block && depth === 0) { end += 1; break; }
+      }
+    }
+    return { start, end };
+  });
 }
 
 const escapeRegExp = (text: string): string => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
@@ -298,12 +326,21 @@ function opsWorkingTreeReads(sources: ReadonlyArray<{ path: string; text: string
   for (const { path, text } of sources) {
     if (path === HELPER) continue;
     const lines = codeLines(text);
-    const aliases = checkoutDirAliases(lines.join("\n"))
-      .map(name => new RegExp(`(?<![\\w$])${escapeRegExp(name)}(?![\\w$])`));
+    const source = lines.join("\n");
+    const scopes = checkoutDirCallbackScopes(source);
+    const globalAliases = checkoutDirAliases(source, []);
+    const aliases = checkoutDirAliases(source, scopes)
+      .map(name => ({ name, pattern: new RegExp(`(?<![\\w$])${escapeRegExp(name)}(?![\\w$])`) }));
+    let position = 0;
     for (const code of lines) {
-      if (READ_CALL.test(code) && (OPS_CHECKOUT.test(code) || aliases.some(alias => alias.test(code)))) {
-        found.push({ file: path, line: code });
+      if (READ_CALL.test(code)) {
+        const inCallback = scopes.some(scope => position < scope.end && position + code.length >= scope.start);
+        if (OPS_CHECKOUT.test(code) || aliases.some(alias =>
+          (alias.name !== "checkoutDir" || globalAliases.includes(alias.name) || inCallback) && alias.pattern.test(code))) {
+          found.push({ file: path, line: code });
+        }
       }
+      position += code.length + 1;
     }
   }
   return found;
@@ -337,6 +374,54 @@ test("W1-T14617 criterion 5: a guard fails on any new read of the ops checkout's
 });
 
 const flagged = (text: string) => unallowed(opsWorkingTreeReads([{ path: "src/lib/zz-fixture.ts", text }])).map(f => f.line);
+
+test("W1-T19922 criterion 1: a read through a checkoutDir callback parameter on its own line is flagged", () => {
+  for (const parameter of ["checkoutDir", "(checkoutDir)", "(checkoutDir: string)"]) {
+    const read = `readParkedPrShard(resolution, ${parameter} => readTaskShard(checkoutDir, taskId));`;
+    assert.deepEqual(flagged(read), [read]);
+  }
+});
+
+test("W1-T19922 criterion 2: a read on a later line of a multi-line checkoutDir callback body is flagged", () => {
+  const read = `return readTaskShard(checkoutDir, taskId);`;
+  assert.deepEqual(flagged(`readParkedPrShard(resolution, (checkoutDir: string) => {\nconst nested = { path: "}" };\n${read}\n});`), [read]);
+  const expression = `readTaskShard(checkoutDir, taskId)`;
+  assert.deepEqual(flagged(`readParkedPrShard(resolution, (checkoutDir) =>\n${expression}\n);`), [expression]);
+});
+
+test("W1-T19922 criterion 3: a read after a checkoutDir callback has closed is not flagged", () => {
+  const read = `readTaskShard(checkoutDir, taskId);`;
+  for (const callback of [
+    `readParkedPrShard(resolution, (checkoutDir) => {\nuse(checkoutDir);\n});`,
+    `readParkedPrShard(resolution, (checkoutDir) =>\nuse(checkoutDir)\n);`,
+  ]) assert.deepEqual(flagged(`${callback}\n${read}`), []);
+});
+
+test("W1-T19922 criterion 4: the real tree flags the parked-PR callback read as public-only", () => {
+  const found = opsWorkingTreeReads(trackedSources()).filter(f => f.file === "src/lib/sweep.ts" &&
+    f.line.includes("readParkedPrShard(resolution, (checkoutDir) => readTaskShard(checkoutDir, taskId))"));
+  assert.equal(found.length, 1);
+  assert.deepEqual(unallowed(found), []);
+});
+
+test("W1-T19922 criterion 6: the real src tree leaves no unallowed ops-checkout read", () => {
+  const found = opsWorkingTreeReads(trackedSources());
+  assert.ok(found.length > 0);
+  assert.deepEqual(unallowed(found), []);
+});
+
+test("W1-T19922 criterion 7: a direct checkout read and a destructured alias read are still flagged", () => {
+  const direct = `readTaskShard(target.checkoutDir, taskId);`;
+  const alias = `readTaskShard(opsDir, taskId);`;
+  assert.deepEqual(flagged(`const { checkoutDir: opsDir } = target;\n${direct}\n${alias}`), [direct, alias]);
+});
+
+test("W1-T19922 criterion 8: a checkoutDir function parameter that is not a callback binds no alias", () => {
+  const text = `function read(checkoutDir: string) {\nreturn readTaskShard(checkoutDir, taskId);\n}\n` +
+    `type Reader = (checkoutDir: string) => string;\nreadTaskShard(checkoutDir, taskId);`;
+  assert.deepEqual(checkoutDirAliases(text), []);
+  assert.deepEqual(flagged(text), []);
+});
 
 test("W1-T16412: the ops-checkout guard flags a read through a destructured checkoutDir alias", () => {
   const read = `const t = readFileSync(join(opsDir, "plan", "tasks.yaml"), "utf8");`;

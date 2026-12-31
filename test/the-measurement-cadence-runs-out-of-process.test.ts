@@ -377,3 +377,52 @@ test("a restarted cadence child does not record a second fire against the daily 
   await measurementCadenceChildRun({}, build, 1)();
   assert.deepEqual(recorded, [false, true], "only the first attempt spends a fire");
 });
+
+test("W1-T19847: a run that ended while no daemon watched it is logged once by the next daemon", { timeout: 5_000 }, async () => {
+  assert.equal(detachedActionInFlight("measurement-cadence"), false, "precondition: no cadence leaked in");
+  const statePath = join(scratch(), "state.json");
+  const children = fakeChildren();
+  // The daemon that started the run is gone: nothing polls its state file any more.
+  writeFileSync(statePath, JSON.stringify({ runId: "RUN-1", pid: 1, attempt: 1, startedAt: "2026-12-29T04:04:42Z", status: "running" }));
+  await measurementCadenceChildMain(statePath, "RUN-1", async () => cadenceResult());
+
+  const rows: Row[] = [];
+  const due = { checkMeasurementCadence: () => ({ fire: true, reason: "due" }) };
+  await boot(rows, { ...due, measurementCadenceChild: runnerFor(statePath, children, ["RUN-2"]) });
+  await drainDetachedSweepActions();
+  assert.deepEqual(childRows(rows).map((r) => [r.outcome, r.run_id]), [["finished", "RUN-1"]]);
+  assert.equal(rows.filter((r) => r.step === "measurement_cadence.ran")[0]?.extra.rule_efficacy, "SENTINEL_ruleEfficacy");
+  assert.equal(children.spawned.length, 0, "the finished run is logged before a new one starts");
+
+  const next: Row[] = [];
+  await boot(next, { ...due, measurementCadenceChild: runnerFor(statePath, children, ["RUN-2"]) });
+  assert.deepEqual(childRows(next).map((r) => [r.outcome, r.run_id]), [["started", "RUN-2"]], "a due run still starts, one look later");
+  assert.ok(!next.some((r) => r.step === "measurement_cadence.ran"), "and the finished one is logged once");
+  children.alive.clear();
+  await drainDetachedSweepActions();
+});
+
+test("W1-T19847: a watched run and a state file of older code are not logged a second time", { timeout: 5_000 }, async (t) => {
+  const statePath = join(scratch(), "state.json");
+  const children = fakeChildren();
+  const started = runnerFor(statePath, children).start({ fire: true });
+  await measurementCadenceChildMain(statePath, "RUN-1", async () => cadenceResult());
+  await settledOf(started);
+  assert.equal(runnerFor(statePath, children).pending(), false, "the daemon that watched it has taken the result");
+  assert.equal(runnerFor(statePath, children).start({ fire: false }).kind, "none");
+
+  writeFileSync(statePath, JSON.stringify({ runId: "RUN-0", pid: 1, attempt: 1, startedAt: "2026-12-28T04:00:00Z", status: "done", result: cadenceResult() }));
+  assert.equal(runnerFor(statePath, children).pending(), false, "older code left no word on whether it was logged");
+
+  // A state file that can't be rewritten costs a second row at worst, never the result.
+  await measurementCadenceChildMain(statePath, "RUN-0", async () => cadenceResult());
+  const said: string[] = [];
+  t.mock.method(process.stderr, "write", (text: string) => { said.push(text); return true; });
+  const finished = runnerFor(statePath, children);
+  t.mock.method(JSON, "stringify", () => { throw new Error("disk full"); });
+  const outcome = finished.start({ fire: false });
+  t.mock.restoreAll();
+  assert.equal(outcome.kind, "finished");
+  assert.equal((await settledOf(outcome))?.ruleEfficacy, cadenceResult().ruleEfficacy);
+  assert.match(said.join(), /not marked as taken: Error: disk full/);
+});

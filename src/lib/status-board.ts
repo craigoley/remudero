@@ -1,3 +1,4 @@
+import { interventionShareLine, latestInterventionShareRow, readInterventionShareRows } from "./operator-interventions.js";
 /**
  * `rmd status` read model (W1-T279/W1-T280; MASTER-PLAN §7/§5D).
  * Text, JSON and the console's Now tab share {@link StatusBoardModel} from {@link buildStatusBoard}.
@@ -614,6 +615,8 @@ export interface StatusBoardModel {
   /** W1-T4939. Optional so a model assembled before this section existed still renders; `buildStatusBoard` always sets it. */
   idleLane?: IdleLaneSection;
   restartCost?: RestartCostSection;
+  interventionShare?: string;
+  interventionShareDaily?: Record<string, unknown>;
   spendPerMerged?: LatestSpendPerMerged;
   /** Selector-shadow misses left unfiled in the window, with the newest reason. ABSENT when none. Read-only. */
   selectorShadowUnreplayable?: SelectorShadowUnreplayable;
@@ -2797,6 +2800,9 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
   const history = wholeWindow ? lines : readLedgerUnionBounded(ledgerPath, {
     keep: (line) => RESTART_HISTORY_NEEDLES.some((quotedStep) => line.includes(quotedStep)),
   });
+  const interventionRows = readInterventionShareRows(dirname(ledgerPath));
+  const interventionShare = interventionShareLine(interventionRows, nowMs);
+  const interventionShareDaily = latestInterventionShareRow(interventionRows);
   const spendPerMerged = latestSpendPerMergedRow(history);
   const restartCost = deriveRestartCost(history, nowMs);
   const selectorShadowUnreplayable = readSelectorShadowUnreplayable(ledgerPath, { nowMs, rows: wholeWindow ? lines : undefined });
@@ -2828,6 +2834,8 @@ export function buildStatusBoard(root: string, ledgerPath: string, deps: StatusB
     learningsInjection,
     idleLane,
     restartCost,
+    interventionShare,
+    ...(interventionShareDaily ? { interventionShareDaily } : {}),
     ...(spendPerMerged ? { spendPerMerged } : {}),
     ...(selectorShadowUnreplayable ? { selectorShadowUnreplayable } : {}),
     needsMe,
@@ -3138,7 +3146,12 @@ function renderCacheHitBlock(c: CacheHitSection): string[] {
   const overallFigure =
     overallRatio === undefined ? `UNKNOWN (coverage ${overallCoveragePct}%)` : `${(overallRatio * 100).toFixed(1)}% (coverage ${overallCoveragePct}%)`;
   out.push(`overall : ${overallFigure}`);
-  out.push(`by run  : ${renderCacheHitGrains(c.totals.byRun)}`);
+  const runs = Object.entries(c.totals.byRun)
+    .map(([id, grain]) => ({ id, grain, startedAt: Number(id.match(/-(\d+)$/)?.[1] ?? -1) }))
+    .sort((a, b) => b.startedAt - a.startedAt || a.id.localeCompare(b.id));
+  const shownRuns = runs.slice(0, 10).map(({ id, grain }) => `${id}=${formatCacheHitFigure(grain)}`).join(", ");
+  const omittedRuns = runs.length - 10;
+  out.push(`by run  : ${shownRuns}${omittedRuns > 0 ? `, and ${omittedRuns} more` : ""}`);
   out.push(`by class: ${renderCacheHitGrains(c.totals.byClass)}`);
   return out;
 }
@@ -3371,6 +3384,7 @@ export function renderStatusBoardText(model: StatusBoardModel, opts: { colourEna
   // Each block renders into its own array so the presence projection can read what the reader actually sees. The join
   // below reproduces the previous concatenation line for line.
   const blocks: { label: string; section: unknown; rendered: string[] }[] = [
+    ...(model.interventionShare === undefined ? [] : [{ label: "interventions", section: model.interventionShare, rendered: [model.interventionShare] }]),
     ...(model.opsCatalog === undefined ? [] : [{ label: "ops catalog", section: model.opsCatalog,
       rendered: model.opsCatalog.outcome === "unreadable" ? [`ops catalog: unreadable (${model.opsCatalog.reason})`]
         : [`ops catalog: ${model.opsCatalog.rows.length} task(s), observed ${model.opsCatalog.observedAt}`,

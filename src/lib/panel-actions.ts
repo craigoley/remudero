@@ -754,6 +754,8 @@ export function buildApproveManualRoute(deps: PanelActionDeps): Route {
 
 // ── POST /v1/escalation/mark-handled ─────────────────────────────────────────
 
+export const RFC3339_UTC = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?Z$/;
+
 interface MarkEscalationHandledInput {
   taskId: string;
   issueUrl: string;
@@ -765,7 +767,7 @@ interface MarkEscalationHandledInput {
   snoozedUntil?: string;
 }
 
-function validateMarkEscalationHandled(body: unknown): { error: string } | MarkEscalationHandledInput {
+function validateMarkEscalationHandled(body: unknown, requestAt: number): { error: string } | MarkEscalationHandledInput {
   if (!isRecord(body)) return { error: "body must be a JSON object" };
   if (typeof body.taskId !== "string" || !body.taskId.trim()) return { error: "taskId is required" };
   if (typeof body.issueUrl !== "string" || !body.issueUrl.trim()) return { error: "issueUrl is required" };
@@ -777,6 +779,12 @@ function validateMarkEscalationHandled(body: unknown): { error: string } | MarkE
     if (typeof body.snoozedUntil !== "string" || !body.snoozedUntil.trim()) {
       return { error: 'snoozedUntil is required when disposition is "snoozed_until"' };
     }
+    const wakeAt = Date.parse(body.snoozedUntil);
+    if (!RFC3339_UTC.test(body.snoozedUntil) || !Number.isFinite(wakeAt)
+      || new Date(wakeAt).toISOString().slice(0, 16) !== body.snoozedUntil.slice(0, 16)) {
+      return { error: "snoozedUntil must be an RFC 3339 UTC instant" };
+    }
+    if (wakeAt <= requestAt) return { error: "snoozedUntil must be after the request time" };
   } else if (body.snoozedUntil !== undefined) {
     return { error: 'snoozedUntil is only valid when disposition is "snoozed_until"' };
   }
@@ -801,27 +809,30 @@ export function buildEscalationMarkHandledRoute(deps: PanelActionDeps): Route {
     scope: "write",
     // W1-T404: LOW — bookkeeping, trivially reversible (closes an issue, resolves nothing itself).
     tier: "low",
-    handler: jsonAction(validateMarkEscalationHandled, (input, req, res) => {
-      deps.issues.close(input.issueUrl);
-      const origin = bearerTokenId(req);
-      ledgerPanelAction(deps, "panel.escalation_marked_handled", input.taskId, origin, {
-        issue_url: input.issueUrl,
-        class: input.class,
-        disposition: input.disposition,
-        ...(input.snoozedUntil !== undefined ? { snoozed_until: input.snoozedUntil } : {}),
-      });
-      const precision = escalationClassPrecision(readLedgerLines(deps.ledgerPath), input.class);
-      const tier = escalationClassTier(input.class, precision);
-      sendJson(res, 200, {
-        ok: true,
-        taskId: input.taskId,
-        issueUrl: input.issueUrl,
-        class: input.class,
-        disposition: input.disposition,
-        precision: precision.precision,
-        tier,
-      });
-    }),
+    handler: (req, res) => {
+      const requestAt = (deps.clock ?? systemClock).now();
+      return jsonAction((body) => validateMarkEscalationHandled(body, requestAt), (input, req, res) => {
+        if (input.disposition !== "snoozed_until") deps.issues.close(input.issueUrl);
+        const origin = bearerTokenId(req);
+        ledgerPanelAction(deps, "panel.escalation_marked_handled", input.taskId, origin, {
+          issue_url: input.issueUrl,
+          class: input.class,
+          disposition: input.disposition,
+          ...(input.snoozedUntil !== undefined ? { snoozed_until: input.snoozedUntil } : {}),
+        });
+        const precision = escalationClassPrecision(readLedgerLines(deps.ledgerPath), input.class);
+        const tier = escalationClassTier(input.class, precision);
+        sendJson(res, 200, {
+          ok: true,
+          taskId: input.taskId,
+          issueUrl: input.issueUrl,
+          class: input.class,
+          disposition: input.disposition,
+          precision: precision.precision,
+          tier,
+        });
+      })(req, res);
+    },
   };
 }
 

@@ -400,7 +400,7 @@ interface TestCallSite {
  *  via the SAME read-only `git ls-files` plumbing `test/instrument-surface-completeness.test.ts`
  *  already uses for its own tracked-file enumeration. */
 function findTestCallSites(entryNames: ReadonlySet<string>): TestCallSite[] {
-  const testFiles = execFileSync("git", ["ls-files", "test"], { cwd: REPO_ROOT, encoding: "utf8" })
+  const testFiles = execFileSync("git", ["ls-files", "test"], { cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 1 << 28 })
     .split("\n")
     .filter((f) => f.endsWith(".test.ts"));
   const rows: Array<Omit<TestCallSite, "ordinal">> = [];

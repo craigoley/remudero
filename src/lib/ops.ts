@@ -1,7 +1,7 @@
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { fixedClock } from "./clock.js";
-import { createGhCallPacer, ghExec, ghTextAsync, paceGhEntry } from "./github-transport.js";
+import { createGhCallPacer, ghExec, ghTextAsync, paceGhEntry, paceGhEntryAsync } from "./github-transport.js";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { appendLedger } from "./ledger.js";
@@ -9,9 +9,10 @@ import { escalate, NEEDS_HUMAN_LABEL, splitConcatenatedJsonPages, type Escalatio
 import { queuedFeedbackDir, readQueuedFeedbackRecords, releaseQueuedFeedback, type LandFeedbackOpts, type QueuedFeedbackRecord } from "./feedback-landing.js";
 import { classifyGhFailure, isGhRateLimitError, readLedgerLines } from "./status.js";
 import {
-  feedbackCaptured, feedbackDir, feedbackEntryRepoPath, feedbackHeld, readFeedbackEntry, setFeedbackStatus, stageFeedbackCapture,
+  feedbackCaptured, feedbackDir, feedbackEntryRepoPath, feedbackHeld, readFeedbackEntry, setFeedbackStatusAsync, stageFeedbackCapture,
   type FeedbackEntry, type FeedbackOrigin,
 } from "./feedback.js";
+import { belowFloorRetirementReason, recaptureReason } from "./feedback-record-merge.js";
 import { isTestRunner } from "./live-write-guard.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 
@@ -493,18 +494,6 @@ export function priorEscalatedAlertIds(lines: Array<Record<string, unknown>>): S
   return new Set([...opened].filter(([id, ts]) => !retired.has(id) || ts > retired.get(id)!).map(([id]) => id));
 }
 
-/** Escalation history for one repository's open alerts, under the bare ids the alert lane matches. */
-export function alertLaneHistory(
-  lines: Array<Record<string, unknown>>, open: RawAlert[], owner: string, repo: string,
-): Array<Record<string, unknown>> {
-  const bareIds = new Map(open.map((alert) => [repoAlertTaskId(owner, repo, alert), alertTaskId(alert)]));
-  return lines.flatMap((row) => {
-    if (row.step !== "escalation.issue_opened" && row.step !== "ops.alert_escalation_retired") return [row];
-    const taskId = typeof row.task_id === "string" ? bareIds.get(row.task_id) : undefined;
-    return taskId === undefined ? [] : [{ ...row, task_id: taskId }];
-  });
-}
-
 async function retireAlertEscalations(
   owner: string, repo: string, deps: OpsPollDeps, lines: Array<Record<string, unknown>>, open: RawAlert[], readFailures: ReadonlyMap<AlertSource, string>,
 ): Promise<void> {
@@ -678,23 +667,27 @@ export function staleAlertFeedbackIds(
 
 /** As this reconciler's below-floor retirement wrote it; a human's own rejection carries no such reason. */
 function isBelowFloorRetirement(record: { status?: unknown; settled_reason?: unknown } | undefined): boolean {
-  return record?.status === "rejected" && record.settled_reason === BELOW_FLOOR_REASON;
+  return record?.status === "rejected" && (record.settled_reason === BELOW_FLOOR_REASON
+    || (typeof record.settled_reason === "string" && /^below the capture floor \(retirement #[1-9][0-9]*\)$/.test(record.settled_reason)));
 }
 
-/**
- * How to undo entry `id`'s below-floor retirement. `requeue`: it still waits in the landing queue, so it goes
- * back to `new` there. `successor`: the checkout holds it, so it has landed, and the merge rule never moves a
- * record back to `new`: a new entry is filed instead. A landed, unsynced retirement waits for the sync.
- */
+/** Numbered retirements return in place; only landed legacy retirements need a successor. */
 function recaptureRoute(
   root: string, id: string, waiting: QueuedFeedbackRecord | undefined,
-): "requeue" | "successor" | undefined {
+): { kind: "requeue" | "successor"; reason: string } | undefined {
   const held = heldAlertRecord(root, id);
   if (isBelowFloorRetirement(held)) {
     const ours = !waiting || isBelowFloorRetirement(waiting) || (waiting.status === "new" && waiting.settled_reason === RECAPTURE_REASON);
-    return ours ? "successor" : undefined;
+    if (!ours) return undefined;
+  } else if (!isBelowFloorRetirement(waiting) || (held && held.status !== "new")) {
+    return undefined;
   }
-  return isBelowFloorRetirement(waiting) && (!held || held.status === "new") ? "requeue" : undefined;
+  const retired = isBelowFloorRetirement(waiting) ? waiting : held;
+  const number = /^below the capture floor \(retirement #([1-9][0-9]*)\)$/.exec(String(retired?.settled_reason));
+  return {
+    kind: number || !isBelowFloorRetirement(held) ? "requeue" : "successor",
+    reason: number ? recaptureReason(Number(number[1])) : RECAPTURE_REASON,
+  };
 }
 
 /**
@@ -852,9 +845,11 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
       const waiting = queued!.get(feedbackEntryRepoPath(feedbackId));
       const route = recaptureRoute(deps.root, feedbackId, waiting);
       if (!route) continue;
-      const successorId = route === "successor" ? `${ids[0]}-risen-${ids.length}` : undefined;
+      const previous = latest.get(feedbackId);
+      if (route.kind === "requeue" && previous?.step === OPS_FEEDBACK_RECAPTURED_STEP && previous.reason === route.reason) continue;
+      const successorId = route.kind === "successor" ? `${ids[0]}-risen-${ids.length}` : undefined;
       if (successorId === undefined) {
-        setFeedbackStatus(deps.root, feedbackId, "new", { land, settledReason: RECAPTURE_REASON });
+        await setFeedbackStatusAsync(deps.root, feedbackId, "new", { land, settledReason: route.reason });
       } else {
         file(alert, successorId, `\n\nCaptured again: it rose into the capture floor after ${feedbackId} was retired below it.`);
         // A queued move back to `new` that the landed retirement overtook can never land.
@@ -869,7 +864,7 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
         step: OPS_FEEDBACK_RECAPTURED_STEP,
         feedback_id: feedbackId,
         ...(successorId === undefined ? {} : { successor_id: successorId }),
-        reason: RECAPTURE_REASON,
+        reason: route.reason,
       });
     }
     // RECONCILE the other direction (impl-EV): the capture loop above only ever ADDS. An entry
@@ -881,14 +876,17 @@ export async function pollAlerts(owner: string, repo: string, deps: OpsPollDeps)
     );
     for (const feedbackId of stale) {
       const belowFloor = openIds.has(feedbackId);
-      setFeedbackStatus(deps.root, feedbackId, "rejected", { land, ...(belowFloor ? { settledReason: BELOW_FLOOR_REASON } : {}) });
+      const held = queued?.get(feedbackEntryRepoPath(feedbackId)) ?? heldAlertRecord(deps.root, feedbackId);
+      const recaptured = /^alert rose into the capture floor \(after retirement #([1-9][0-9]*)\)$/.exec(String(held?.settled_reason));
+      const reason = belowFloor ? belowFloorRetirementReason(1 + Number(recaptured?.[1] ?? 0)) : "alert is no longer open (dismissed or fixed)";
+      await setFeedbackStatusAsync(deps.root, feedbackId, "rejected", { land, ...(belowFloor ? { settledReason: reason } : {}) });
       reconciled.push(feedbackId);
       appendLedger(deps.ledgerPath, {
         run_id: deps.runId,
         task_id: "OPS",
         step: OPS_FEEDBACK_RECONCILED_STEP,
         feedback_id: feedbackId,
-        reason: belowFloor ? BELOW_FLOOR_REASON : "alert is no longer open (dismissed or fixed)",
+        reason,
       });
     }
     appendLedger(deps.ledgerPath, {
@@ -925,4 +923,59 @@ export async function readCodeScanningAlertsAsync(owner: string, repo: string): 
   try {
     return parseCodeScanningAlerts(await ghTextAsync(["api", `repos/${owner}/${repo}/code-scanning/alerts`, "--paginate"], { maxBuffer: 16 * 1024 * 1024, timeout: 10_000 }), { includeAnalysisInstances: true });
   } catch (error) { return { ok: false, error: codeScanningReadError(error), failureReason: codeScanningReadFailureKind(error) }; }
+}
+
+export interface DependabotAlert {
+  number: number;
+  state: string;
+  updatedAt?: string;
+  ghsa?: string;
+  ecosystem?: string;
+  package?: string;
+  manifestPath?: string;
+  vulnerableRange?: string;
+  firstPatchedVersion?: string;
+}
+
+export type DependabotAlertsRead =
+  | { ok: true; alerts: DependabotAlert[] }
+  | { ok: false; error: string; failureReason: CodeScanningReadFailureKind };
+
+interface DependabotAlertResponse {
+  number: number;
+  state: string;
+  updated_at?: string;
+  dependency?: { package?: { ecosystem?: string; name?: string }; manifest_path?: string };
+  security_advisory?: { ghsa_id?: string };
+  security_vulnerability?: { vulnerable_version_range?: string; first_patched_version?: { identifier?: string } | null };
+}
+
+export async function readDependabotAlertsAsync(owner: string, repo: string): Promise<DependabotAlertsRead> {
+  try {
+    const raw = await paceGhEntryAsync(codeScanningReadPacer, isGhRateLimitError, () => ghTextAsync(
+      ["api", `repos/${owner}/${repo}/dependabot/alerts?state=open`, "--paginate"],
+      { maxBuffer: 16 * 1024 * 1024, timeout: 10_000 },
+    ));
+    const pages = splitConcatenatedJsonPages(raw);
+    if (!pages.length) throw new Error("GitHub returned no Dependabot response");
+    const alerts = pages.flatMap((page) => {
+      const parsed: unknown = JSON.parse(page);
+      if (!Array.isArray(parsed)) throw new Error("GitHub returned a non-array Dependabot response");
+      return (parsed as DependabotAlertResponse[]).map((alert): DependabotAlert => {
+        if (alert === null || typeof alert !== "object" || !Number.isSafeInteger(alert.number) || typeof alert.state !== "string") {
+          throw new Error("GitHub returned a Dependabot alert without a number or state");
+        }
+        const str = (value: unknown) => typeof value === "string" && value.length ? value : undefined;
+        // The REST response has no installed version. Resolve it from the vulnerable pin in the named manifest.
+        return { number: alert.number, state: alert.state, updatedAt: str(alert.updated_at),
+          ghsa: str(alert.security_advisory?.ghsa_id), ecosystem: str(alert.dependency?.package?.ecosystem),
+          package: str(alert.dependency?.package?.name), manifestPath: str(alert.dependency?.manifest_path),
+          vulnerableRange: str(alert.security_vulnerability?.vulnerable_version_range),
+          firstPatchedVersion: str(alert.security_vulnerability?.first_patched_version?.identifier) };
+      });
+    });
+    return { ok: true, alerts };
+  } catch (error) {
+    return { ok: false, error: error instanceof Error ? error.message : String(error), failureReason: codeScanningReadFailureKind(error) };
+  }
 }

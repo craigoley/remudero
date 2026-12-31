@@ -5,10 +5,10 @@
  * A thread now commits `requests/<id>.json` to the `log-requests` branch. The daemon it names marks the request seen,
  * reads the ledger once for all waiting requests of a similar window (W1-T18374), in one low-priority child that is given no
  * credential, and commits every `answers/<id>.md` of that read together. Beside a read of old archives, a second child may
- * answer recent requests (W1-T19006).
+ * answer recent requests (W1-T19006). A request for task ids is reserved on origin instead, before any read (W1-T19739).
  *
  * INVARIANT answers-change-nothing: a pass never posts a status, comment or pull request, never writes any ref but
- * `refs/heads/log-requests`, refuses a destination GitHub does not report private (checked before every write), and
+ * `refs/heads/log-requests` (the ids of a request for ids are reserved by the command the host uses), refuses a destination GitHub does not report private (checked before every write), and
  * never throws into its caller. With it off or failing, the daemon behaves exactly as without it.
  */
 import { spawn } from "node:child_process";
@@ -18,10 +18,13 @@ import { setTimeout as delay } from "node:timers/promises";
 import { automationRedactionViolation } from "./automation-action.js";
 import { clockFromMillisFn, type Clock } from "./clock.js";
 import {
-  LOG_REQUEST_MAX_BYTES, LOG_REQUEST_NAME_RULE, logRequestClass, logRequestGuide, parseLogRequest, renderLogAnswer, renderLogRefusal, type LogRequest, type LogRequestAnswer,
+  LOG_REQUEST_MAX_BYTES, LOG_REQUEST_NAME_RULE, logRequestClass, logRequestGuide, parseLogRequest, renderLogAnswer, renderLogRefusal, TASK_ID_REQUEST_FORM, type LogRequest, type LogRequestAnswer,
 } from "./log-request.js";
 import { privateRecordsDestination, registryInstanceName, type EscalationRegistryRead } from "./plan-destination.js";
 import { ghMirrorApi, type GhJsonCall, type MirrorApi } from "./review-reasons-mirror.js";
+import {
+  liveTaskIdPorts, newTaskIdHolder, parseTaskIdRequest, renderTaskIds, reserveTaskIds, TASK_ID_HOLDER, TASK_ID_LEASE_MS, type TaskIdPorts,
+} from "./task-id-request.js";
 import { rankTestSlotChildForOutOfMemory, readMemoryRoom, type MemoryRoom } from "./test-slot.js";
 
 type Row = Record<string, unknown>;
@@ -104,6 +107,8 @@ export interface LogRequestPorts {
   sleep?: (ms: number) => Promise<void>;
   /** One read of the ledger for all of `requestTexts`; the answers come back in their order. */
   run: (requestTexts: readonly string[]) => Promise<LogRequestRun>;
+  /** Reserves task ids on origin. Only the core daemon has it, because the ids are core's. */
+  taskIds?: TaskIdPorts;
   log: (step: string, extra: Row) => void;
   clock: Clock;
 }
@@ -131,6 +136,16 @@ const named = (requests: ReadonlyArray<{ id: string }>): string => (requests.len
 interface TreeEntry { sha: string; size: number }
 type SeenState = "new" | "waiting for memory" | "running" | "waiting for a smaller read";
 interface Seen { state: SeenState; attempts: number }
+/** The marker of a request for ids. Its holder is on the branch before the first id is reserved, so no reserved id is ever without an owner. */
+interface IdMark { instance: string; state: "reserving" | "waiting to try again"; attempts: number; at: string; holder: string }
+function readIdMark(text: string): IdMark | "damaged" {
+  try {
+    const mark = JSON.parse(text) as IdMark | null;
+    return mark !== null && TASK_ID_HOLDER.test(mark.holder) && Number.isSafeInteger(mark.attempts) && Number.isFinite(Date.parse(mark.at)) ? mark : "damaged";
+  } catch {
+    return "damaged"; // deliberate: the request is refused by name; guessing a holder could hide ids that are already held.
+  }
+}
 interface OpenRequest { id: string; text: string; request: LogRequest; seen: Seen }
 
 /** The branch as one pass uses it. Every write re-reads the head, so it never undoes a commit made meanwhile. */
@@ -164,14 +179,20 @@ export function logRequestBranch(ports: Pick<LogRequestPorts, "api">, destinatio
     if (!Array.isArray(listed)) throw new Error(`the ${LOG_REQUEST_BRANCH} history could not be read`);
     return listed[0] === undefined ? undefined : String(listed[0].sha);
   };
-  /** Writes each file, or removes it when its content is null. */
-  const write = async (message: string, changes: Record<string, string | null>): Promise<string> => {
+  /**
+   * Writes each file, or removes it when its content is null. With `unless`, it is a compare-and-set: the check sees the files of the
+   * very head the commit is built on, and a head that moved meanwhile is checked again. Undefined means that it held the write back.
+   */
+  async function write(message: string, changes: Record<string, string | null>): Promise<string>;
+  async function write(message: string, changes: Record<string, string | null>, unless: (now: Map<string, TreeEntry>) => boolean): Promise<string | undefined>;
+  async function write(message: string, changes: Record<string, string | null>, unless?: (now: Map<string, TreeEntry>) => boolean): Promise<string | undefined> {
     const meta = await ports.api(["api", repo]) as Row;
     if (meta?.private !== true || (meta.visibility !== undefined && meta.visibility !== "private")) {
       throw new Error(`refused: GitHub does not report ${destination.owner}/${destination.repo} private`);
     }
     for (let tries = 1; ; tries++) {
       const parent = await head();
+      if (unless?.(parent === undefined ? new Map() : await files(parent)) === true) return undefined;
       const base = parent === undefined ? undefined : await ports.api(["api", `${repo}/git/commits/${parent}`]) as { tree?: { sha?: unknown } };
       const tree = await ports.api(["api", "--method", "POST", `${repo}/git/trees`, "--input", "-"], {
         ...(base === undefined ? {} : { base_tree: base.tree?.sha }),
@@ -190,7 +211,7 @@ export function logRequestBranch(ports: Pick<LogRequestPorts, "api">, destinatio
         if (tries === 3 || !/fast forward|already exists/i.test(errorText(e))) throw e;
       }
     }
-  };
+  }
   return { head, files, text, commitBefore, write };
 }
 
@@ -223,8 +244,9 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
     return result;
   };
 
-  /** `busy` holds the requests of a long read that is still running; a pass beside it leaves them alone and starts no second long read. */
-  const pass = async (busy: ReadonlySet<string> = new Set()): Promise<LogRequestPassResult> => {
+  /** `busy` holds the requests of a read that is still running; a pass beside it leaves them alone. Beside a long read it answers
+   *  short requests, and beside a short one (`idsOnly`) only requests for task ids. */
+  const pass = async (busy: ReadonlySet<string> = new Set(), idsOnly = false): Promise<LogRequestPassResult> => {
     const destination = ports.destination();
     if ("off" in destination) return { state: "off", why: destination.off };
     const branch = logRequestBranch(ports, destination);
@@ -269,6 +291,12 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
       const entry = open.get(id)!;
       const oversized = entry.size > LOG_REQUEST_MAX_BYTES;
       const text = oversized ? "" : await branch.text(entry);
+      const ids = ports.taskIds === undefined ? undefined : parseTaskIdRequest(text, ports.instance);
+      if (ids !== undefined) {
+        if (!ids.ok) refusals.push(refusal(id, ids.why));
+        else if (!(await giveTaskIds(ports.taskIds!, id, ids.count, files.get(seenPath(id))))) waiting = true;
+        continue;
+      }
       const parsed = oversized ? { ok: false as const, why: `the request is larger than ${LOG_REQUEST_MAX_BYTES} bytes` } : parseLogRequest(text);
       const instance = parsed.ok ? parsed.request.instance : "instance" in parsed ? parsed.instance : undefined;
       if (instance !== undefined && !ports.instance.includes(instance)) {
@@ -303,7 +331,8 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
     const now = ports.clock.now();
     const reachMs = ({ request }: OpenRequest): number => now - request.sinceMs;
     const isLight = ({ request }: OpenRequest): boolean => (request.untilMs ?? now) - request.sinceMs <= DAY_MS;
-    for (const [at, furthest] of READ_REACHES_MS.entries()) {
+    if (idsOnly && mine.length > 0) waiting = true;
+    for (const [at, furthest] of idsOnly ? [] : READ_REACHES_MS.entries()) {
       const group = mine.filter((r) => reachMs(r) <= furthest && reachMs(r) > (READ_REACHES_MS[at - 1] ?? -Infinity))
         .sort((a, b) => b.request.sinceMs - a.request.sinceMs);
       if (group.length > 0 && ((busy.size > 0 && at > 0) || !(await readTogether(group, furthest)))) waiting = true;
@@ -311,6 +340,48 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
     if (answered.length + refused.length > 0) return { state: "closed", answered, refused };
     settledHead = waiting ? undefined : head;
     return { state: waiting ? "waiting" : "idle" };
+
+    /**
+     * Reserves the ids of one request and answers it. The marker is claimed first, so of two daemons that overlap in a restart only one
+     * goes on, and a daemon that ended in between is followed by one that finds the ids it left. False while the request still waits.
+     */
+    async function giveTaskIds(taskIds: TaskIdPorts, id: string, count: number, marker: TreeEntry | undefined): Promise<boolean> {
+      const was = marker === undefined ? undefined : readIdMark(await branch.text(marker));
+      if (was === "damaged") {
+        await close([refusal(id, "the seen marker of this request is damaged; submit a new request")]);
+        return true;
+      }
+      if (was?.state === "reserving" && ports.clock.now() - Date.parse(was.at) < TASK_ID_LEASE_MS) return false;
+      const holder = was?.holder ?? newTaskIdHolder();
+      const attempts = (was?.attempts ?? 0) + 1;
+      const note = (state: IdMark["state"]): string => `${JSON.stringify({ instance: ports.instance[0]!, state, attempts, at: ports.clock.iso(), holder } satisfies IdMark)}\n`;
+      const claim = note("reserving");
+      if (await branch.write(`log-requests: ${id} is reserving`, { [seenPath(id)]: claim },
+        (now) => now.get(seenPath(id))?.sha !== marker?.sha || now.has(answerPath(id))) === undefined) return false;
+      const lost = (now: Map<string, TreeEntry>): boolean => now.get(seenPath(id))?.sha !== blobSha(claim) || now.has(answerPath(id));
+      let ids: string[] = [];
+      let found = 0;
+      let why: string | undefined;
+      try {
+        ({ ids, found, why } = await reserveTaskIds(taskIds, { holder, count, retry: was !== undefined, mayReserve: attempts <= LOG_REQUEST_ATTEMPTS }));
+      } catch (e) {
+        // deliberate: origin did not answer, so nothing is known about what is held; the next try looks again.
+        why = errorText(e);
+      }
+      if (ids.length < count && attempts <= LOG_REQUEST_ATTEMPTS) {
+        ports.log(LOG_REQUEST_PASS_FAILED_STEP, { phase: "task ids", request: id, attempts, held: ids.length, count, error: why ?? "origin holds fewer ids than were asked for" });
+        await branch.write(`log-requests: ${id} waits to try again`, { [seenPath(id)]: note("waiting to try again") }, lost);
+        return false;
+      }
+      const refusedWhy = ids.length > 0 ? undefined : `no id could be reserved in ${LOG_REQUEST_ATTEMPTS} tries${why === undefined ? "" : `: ${logRequestClass(why)}`}. If a try did leave one behind, its holder is ${holder}`;
+      const page = refusedWhy === undefined ? renderTaskIds({ name: id, holder, ids, count, at: ports.clock.iso() }) : renderLogRefusal(id, refusedWhy, ports.clock.iso());
+      const commit = await branch.write(`log-requests: ${refusedWhy === undefined ? "answer" : "refuse"} ${id}`, { [answerPath(id)]: page }, lost);
+      if (commit === undefined) return false;
+      (refusedWhy === undefined ? answered : refused).push(id);
+      ports.log(LOG_REQUEST_CLOSED_STEP, { request: id, outcome: refusedWhy === undefined ? "answered" : "refused", instance: ports.instance[0], commit, form: TASK_ID_REQUEST_FORM,
+        ids, holder, count, attempts, found_after_cut_off: found, ...(refusedWhy === undefined ? {} : { why: refusedWhy }) });
+      return true;
+    }
 
     /** Marks requests in one commit; one that already says so is not marked again. */
     async function mark(requests: readonly OpenRequest[], state: string, attempts: (seen: Seen) => number): Promise<void> {
@@ -333,7 +404,7 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
       const asked: OpenRequest[] = batch.map((r) => ({ ...r, seen: { state: "running", attempts: r.seen.attempts + 1 } }));
       await mark(batch, "running", (seen) => seen.attempts + 1);
       const reading = ports.run(batch.map((r) => r.text));
-      const run = await (furthest === READ_REACHES_MS[0] ? reading : besideShortReads(reading, new Set(batch.map(({ id }) => id))));
+      const run = await (busy.size > 0 ? reading : besideRead(reading, new Set(batch.map(({ id }) => id)), furthest === READ_REACHES_MS[0]));
       if (run.outcome === "answered") {
         takeNext.delete(furthest);
         await close(batch.map(({ id, text, request }, i) => {
@@ -358,16 +429,16 @@ export function createLogRequestPass(ports: LogRequestPorts): () => Promise<LogR
   /**
    * W1-T19006: a read of old archives can take an hour on a busy host, and from 12-21 to 12-25 it held up 522 of 1,925 short
    * requests on core. While `reading` runs, new requests of the shortest reach get reads of their own, one at a time, each
-   * only with the memory it needs. A failed look is one row; it never ends the long read.
+   * only with the memory it needs. A failed look is one row; it never ends the long read. Beside a short read only task ids are given out.
    */
-  const besideShortReads = async (reading: Promise<LogRequestRun>, busy: ReadonlySet<string>): Promise<LogRequestRun> => {
+  const besideRead = async (reading: Promise<LogRequestRun>, busy: ReadonlySet<string>, idsOnly: boolean): Promise<LogRequestRun> => {
     let done = false;
     const ended = reading.finally(() => { done = true; });
     for (;;) {
       await Promise.race([ended, (ports.sleep ?? ((ms) => delay(ms, undefined, { ref: false })))(LOG_REQUEST_POLL_MS)]);
       if (done) return ended;
       try {
-        await pass(busy);
+        await pass(busy, idsOnly);
       } catch (e) {
         // deliberate: the short requests stay open for the next look, and the long read goes on.
         ports.log(LOG_REQUEST_PASS_FAILED_STEP, { error: errorText(e), phase: "beside" });
@@ -477,7 +548,7 @@ export function logRequestChildRunner(opts: LogRequestChildOptions): (requestTex
 }
 
 /** The daemon's live ports: the private repository of `owner`/`repo`, `gh`, and one child over the ledger beside `stateDir`. */
-export function liveLogRequestPorts(o: { stateDir: string; owner: string; repo: string; primary: boolean; entry: string; execArgv?: readonly string[]; gh: GhJsonCall;
+export function liveLogRequestPorts(o: { stateDir: string; owner: string; repo: string; primary: boolean; entry: string; execArgv?: readonly string[]; gh: GhJsonCall; taskIds?: { repoRoot: string; entry: string };
   clock: Clock; log: (step: string, extra?: Row) => void; registry?: EscalationRegistryRead }): LogRequestPorts {
   const code = `${o.owner}/${o.repo}`;
   return {
@@ -485,6 +556,7 @@ export function liveLogRequestPorts(o: { stateDir: string; owner: string; repo: 
     api: ghMirrorApi(o.gh), instance: logRequestInstanceNames(o.repo, registryInstanceName(code, o.registry)), primary: o.primary,
     headroom: () => logRequestHeadroom(LOG_REQUEST_SMALL_START_BYTES),
     run: logRequestChildRunner({ entry: o.entry, stateDir: o.stateDir, log: o.log, ...(o.execArgv === undefined ? {} : { execArgv: o.execArgv }) }),
+    ...(o.primary && o.taskIds !== undefined ? { taskIds: liveTaskIdPorts({ ...o.taskIds, ...(o.execArgv === undefined ? {} : { execArgv: o.execArgv }) }) } : {}),
     log: o.log, clock: o.clock,
   };
 }
