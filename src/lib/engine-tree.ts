@@ -408,7 +408,8 @@ async function waitForPin(stateRoot: string, sourceHash: string, runId: string, 
 /**
  * Re-read `sourceHash`'s published record under the pin lock and hand its current revision to `publish` (which
  * writes the run's spec naming it), releasing the lock after. Resolves to the revision published, or to
- * `{ unavailable }` when the engine is gone or the pin stayed busy past {@link ENGINE_PIN_WAIT_MS}.
+ * `{ unavailable }` when the pin stayed busy past {@link ENGINE_PIN_WAIT_MS} or the engine is gone; `gone` marks the
+ * second, which a launch answers by choosing again: a newer engine was published and this one removed while it waited.
  */
 export async function pinEngineForRun(
   stateRoot: string,
@@ -416,12 +417,12 @@ export async function pinEngineForRun(
   runId: string,
   publish: (engine: { sourceHash: string; sha: string }) => void,
   opts: EnginePinOptions = {},
-): Promise<{ sourceHash: string; sha: string } | { unavailable: string }> {
+): Promise<{ sourceHash: string; sha: string } | { unavailable: string; gone?: true }> {
   const pin = await waitForPin(stateRoot, sourceHash, runId, opts.clock ?? systemClock, opts);
   if ("unavailable" in pin) return pin;
   try {
     const record = readRecord(enginePath(stateRoot, sourceHash));
-    if (!record || record.sourceHash !== sourceHash) return { unavailable: `engine ${sourceHash.slice(0, 12)} is no longer published` };
+    if (!record || record.sourceHash !== sourceHash) return { unavailable: `engine ${sourceHash.slice(0, 12)} is no longer published`, gone: true };
     const pinned = { sourceHash, sha: record.sha };
     publish(pinned);
     return pinned;
