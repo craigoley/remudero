@@ -98,8 +98,12 @@ case "$p" in
       partial) printf '123\\t%s\\n' "$p"; exit 1 ;;
       junk) printf 'junk\\t%s\\n' "$p"; exit 0 ;;
       missing) exit 1 ;;
+      absent) printf "du: cannot access '%s': No such file or directory\\n" "$p" >&2; exit 1 ;;
     esac
     n=27200000 ;;
+  "$FIXTURE/state-root/state")
+    n=52000000
+    [ -z "\${STATE_DU_ERROR:-}" ] || { printf '%s\\t%s\\n' "$n" "$p"; printf '%b' "$STATE_DU_ERROR" >&2; exit 1; } ;;
   "$FIXTURE/live-worktrees") n=42000 ;;
   "$FIXTURE/state-root/worktrees") n=1400000 ;;
   "$FIXTURE/live-coverage") n=27000000 ;;
@@ -472,4 +476,30 @@ test("a walk's sizes replace the saved ones, and the next beat has them", () => 
       assert.deepEqual(text.match(/^consumer_measured_ts=.*$/gm), [`consumer_measured_ts=${beatTs}`]);
     }
   } });
+});
+
+// du exits 1 when a file goes while it walks, and a folder in use always has one. On 2026-12-31 the host's live
+// state folder read unknown for that, on the disk the page was about.
+test("a folder whose files vanish while it is walked keeps its size", () => {
+  const gone = "du: cannot access '/s/a.tmp': No such file or directory\\ndu: cannot read directory '/s/b': No such file or directory\\n";
+  const beat = measure({ STATE_DU_ERROR: gone });
+  assert.equal(beat.consumer_state_kb, "52000000");
+  assert.equal(beat.consumer_state_unread, undefined);
+});
+
+test("a size that cannot be read is unknown and says why", () => {
+  const gone = "du: cannot access '/s/a.tmp': No such file or directory\\n";
+  for (const [error, why] of [
+    [`${gone}du: cannot read directory '/s/private': Permission denied\\n`, "denied"],
+    [`${gone}du: reading '/s/b': Input/output error\\n`, "error"],
+  ] as const) {
+    const beat = measure({ STATE_DU_ERROR: error });
+    assert.deepEqual([beat.consumer_state_kb, beat.consumer_state_unread], ["unknown", why]);
+  }
+  for (const [failure, why] of [["absent", "absent"], ["partial", "error"], ["junk", "error"], ["missing", "error"]]) {
+    const beat = measure({ BAD_CONTAINERD: failure! });
+    assert.deepEqual([beat.consumer_containerd_kb, beat.consumer_containerd_unread], ["unknown", why], failure);
+  }
+  const cut = measure({ FAKE_CLOCK: "1", SLOW_DU: "/var/lib/containerd", SLOW_DU_S: "10", RMD_CONSUMER_WALK_BUDGET_S: "2" });
+  assert.deepEqual([cut.consumer_containerd_unread, cut.consumer_tmp_leftovers_unread], ["cut", "cut"]);
 });

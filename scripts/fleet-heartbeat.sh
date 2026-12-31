@@ -916,8 +916,30 @@ du_idle() {
   command -v timeout >/dev/null 2>&1 || left=""
   if command -v ionice >/dev/null 2>&1; then ${left:+timeout "$left"} ionice -c3 -t nice -n 19 du -sk "$@"; else ${left:+timeout "$left"} nice -n 19 du -sk "$@"; fi
 }
+# One total over "$@" in DU_KB. A file that vanished during the walk is no error: a folder in use always has some, and
+# du exits 1 for them, so the live state folder read unknown on 2026-12-31 while it held most of a filling disk.
+# Any other complaint fails the read, and DU_WHY names it: cut, denied, absent or error.
+du_total() {
+  local out status
+  DU_KB=""; DU_WHY=""
+  out="$(LC_ALL=C du_idle "$@" 2>&1)"; status=$?
+  [ "$status" != 124 ] || { DU_WHY=cut; return 1; }
+  out="$(printf '%s\n' "$out" | awk -v status="$status" '
+    /^(nice|ionice): / { next }
+    /^du: / { if (/Permission denied$/) denied = 1; else if (/No such file or directory$/) gone = 1; else bad = 1; next }
+    $1 ~ /^[0-9]+$/ { s += $1; n++; next }
+    NF { bad = 1 }
+    END {
+      if (denied) print "denied"
+      else if (bad || (status != 0 && !gone)) print "error"
+      else if (n == 0) print (gone ? "absent" : "error")
+      else printf "%.0f", s
+    }')"
+  case "$out" in ''|*[!0-9]*) DU_WHY="${out:-error}"; return 1 ;; esac
+  DU_KB="$out"
+}
 consumer_kb() {
-  local name="$1" total=0 seen=0 failed=0 cut=0 p kb device devices="" paths=""
+  local name="$1" total=0 seen=0 why="" p kb device devices="" paths=""
   shift
   for p in "$@"; do
     case "$p" in *'*'*) continue ;; esac
@@ -931,18 +953,17 @@ ${p}"
     seen=1
     if kb="$(mount_root_used_kb "$p")" && [[ "$kb" =~ ^[0-9]+$ ]]; then
       total=$((total + kb))
-    elif kb="$(du_idle "$p" 2>/dev/null | awk 'NR==1 {print $1}')"; then
-      case "$kb" in ''|*[!0-9]*) failed=1 ;; *) total=$((total + kb)) ;; esac
+    elif du_total "$p"; then
+      total=$((total + DU_KB))
     else
-      [ "$?" = 124 ] && cut=1
-      failed=1
+      [ "$why" = cut ] || why="$DU_WHY"
     fi
     device="$(df_field "$p" 1)"; [ -n "$device" ] || device="unknown"
     devices="${devices}
 ${device}"
   done
-  if [ "$seen" = 0 ] || [ "$failed" = 1 ]; then total="unknown"; fi
-  if [ "$cut" = 1 ]; then CONSUMER_WALK_CUT="${CONSUMER_WALK_CUT:+${CONSUMER_WALK_CUT},}${name}"; fi
+  if [ "$seen" = 0 ] || [ -n "$why" ]; then total="unknown"; fi
+  if [ "$why" = cut ]; then CONSUMER_WALK_CUT="${CONSUMER_WALK_CUT:+${CONSUMER_WALK_CUT},}${name}"; fi
   if [ -z "$devices" ] || [[ "$devices" = *unknown* ]]; then
     devices="unknown"
   else
@@ -950,14 +971,15 @@ ${device}"
   fi
   CONSUMER_LINES="${CONSUMER_LINES}
 consumer_${name}_kb=${total}
-consumer_${name}_device=${devices}"
+consumer_${name}_device=${devices}${why:+
+consumer_${name}_unread=${why}}"
   return 0
 }
 
 # Batch temp entries into one du and use one df per root (W1-T13190). A failed, cut, or
-# nonnumeric result makes the whole total unknown. Each direct child uses the root's device.
+# nonnumeric result makes the whole total unknown (du_total). Each direct child uses the root's device.
 consumer_kb_by_root() {
-  local name="$1" total=0 seen=0 failed=0 cut=0 p root out status sum device devices="" paths="" roots="" group=()
+  local name="$1" total=0 seen=0 why="" p root device devices="" paths="" roots="" group=()
   shift
   for p in "$@"; do
     case "$p" in *'*'*) continue ;; esac
@@ -983,20 +1005,17 @@ ${p%/*}" ;; esac
       [ -n "$p" ] || continue
       [ "${p%/*}" = "$root" ] && group+=("$p")
     done <<<"$paths"
-    out="$(du_idle "${group[@]}" 2>/dev/null)"; status=$?
-    if [ "$status" != 0 ]; then
-      [ "$status" = 124 ] && cut=1
-      failed=1
+    if du_total "${group[@]}"; then
+      total=$((total + DU_KB))
     else
-      sum="$(printf '%s\n' "$out" | awk '{ if ($1 !~ /^[0-9]+$/) bad = 1; else s += $1; n++ } END { if (n == 0 || bad) print "bad"; else printf "%.0f", s }')"
-      case "$sum" in ''|*[!0-9]*) failed=1 ;; *) total=$((total + sum)) ;; esac
+      [ "$why" = cut ] || why="$DU_WHY"
     fi
     device="$(df_field "${group[0]}" 1)"; [ -n "$device" ] || device="unknown"
     devices="${devices}
 ${device}"
   done <<<"$roots"
-  if [ "$seen" = 0 ] || [ "$failed" = 1 ]; then total="unknown"; fi
-  if [ "$cut" = 1 ]; then CONSUMER_WALK_CUT="${CONSUMER_WALK_CUT:+${CONSUMER_WALK_CUT},}${name}"; fi
+  if [ "$seen" = 0 ] || [ -n "$why" ]; then total="unknown"; fi
+  if [ "$why" = cut ]; then CONSUMER_WALK_CUT="${CONSUMER_WALK_CUT:+${CONSUMER_WALK_CUT},}${name}"; fi
   if [ -z "$devices" ] || [[ "$devices" = *unknown* ]]; then
     devices="unknown"
   else
@@ -1004,7 +1023,8 @@ ${device}"
   fi
   CONSUMER_LINES="${CONSUMER_LINES}
 consumer_${name}_kb=${total}
-consumer_${name}_device=${devices}"
+consumer_${name}_device=${devices}${why:+
+consumer_${name}_unread=${why}}"
   return 0
 }
 
@@ -1038,7 +1058,7 @@ consumer_signature_kb() {
 # looks every 30 minutes, last saw any on 2026-12-23 and named eight-day-old sizes on a low-disk page.
 CONSUMER_SIZES_FILE="${RMD_ROOT}/state/consumer-sizes.last"
 # Sizes with no time are not repeated: a reader would take them for new ones.
-last_consumer_sizes() { grep -q '^consumer_measured_ts=' "$CONSUMER_SIZES_FILE" 2>/dev/null || return 1; grep -E '^consumer_([a-z0-9_]+_(kb|device)|measured_ts)=' "$CONSUMER_SIZES_FILE" 2>/dev/null; }
+last_consumer_sizes() { grep -q '^consumer_measured_ts=' "$CONSUMER_SIZES_FILE" 2>/dev/null || return 1; grep -E '^consumer_([a-z0-9_]+_(kb|device|unread)|measured_ts)=' "$CONSUMER_SIZES_FILE" 2>/dev/null; }
 CONSUMER_PROBE=""
 if [ $((BEAT_N % CONSUMER_EVERY)) -eq 0 ]; then
   CONSUMER_NOW_S="$(date +%s)"
