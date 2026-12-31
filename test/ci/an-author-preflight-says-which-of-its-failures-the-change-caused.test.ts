@@ -1,5 +1,5 @@
 // W1-T13215: when an author preflight's affected tests end red, it runs only the failing files again at the merge base
-// and says, for each failing test, whether the base fails it too. It never changes who may push.
+// and says, for each failing test, whether the base fails it too.
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
@@ -275,7 +275,8 @@ function fixture() {
   writeFileSync(join(root, "test/setup/tmp-hygiene.ts"), "export {};\n");
   writeFileSync(join(root, "src/run-task.ts"), "console.log('fixture static preflight passed');\n");
   const leaf = (value: number) => `import { test } from "node:test"; import assert from "node:assert/strict";\n` +
-    `test("red at both", () => assert.equal(1, 2));\ntest("green at the base", () => assert.equal(${value}, 1));\n`;
+    `test("red at both", () => assert.equal(1, 2));\ntest("green at the base", () => assert.equal(${value}, 1));\n` +
+    `test("green at both", () => assert.equal(1, 1));\n`;
   writeFileSync(join(root, "test/leaf.test.ts"), leaf(1));
   repo.git("add", ".");
   repo.git("commit", "-m", "test: baseline");
@@ -318,17 +319,30 @@ test("W1-T13215 criterion 3: the run prints one line per failing test and the ve
   rmSync(f.root, { recursive: true, force: true });
 });
 
-test("W1-T13215 criterion 4: invariant a-failure-the-change-caused-is-never-pre-existing, and a run with a failing test stays not push-eligible", () => {
+let eligibilityReceipt: Receipt | undefined;
+function runEligibilityFixture(): Receipt {
+  if (eligibilityReceipt) return eligibilityReceipt;
   const f = fixture();
   const quiet = console.log;
   console.log = () => {};
-  try { author.main([], { root: f.root, select }); } finally { console.log = quiet; }
-  const receipt = f.receipt();
+  try {
+    author.main([], { root: f.root, select });
+    eligibilityReceipt = f.receipt();
+    return eligibilityReceipt;
+  } finally {
+    console.log = quiet;
+    rmSync(f.root, { recursive: true, force: true });
+  }
+}
+
+test("W1-T13215 criterion 4: invariant a-failure-the-change-caused-is-never-pre-existing, and a run with a head-only red stays not push-eligible", () => {
+  const receipt = runEligibilityFixture();
   const states = Object.fromEntries(receipt.failureAttribution!.tests.map((test) => [`${test.file}: ${test.title}`, test.state]));
   assert.deepEqual(states, { "test/leaf.test.ts: red at both": "also-red", "test/leaf.test.ts: green at the base": "only-head", "test/fresh.test.ts: born red": "only-head" },
     "a failing test in a file the base does not hold is the change's; a test that passes at the base is never labelled red there");
   assert.equal(receipt.failureAttribution!.tests.length, 3, "positive control: both failing tests were seen");
-  // Even when every failing test is red at the base, the run is not push-eligible, for the reason it always had.
+  // W1-T13272 judges a completed test stage with a passing test and every failure labelled red at the merge
+  // base as if those tests passed. Counts alone are insufficient, and this fixture has two head-only reds.
   assert.equal(receipt.pushEligible, false);
   assert.match(receipt.pushEligibleReason, /^affected-tests failed: 3 failing test\(s\)/);
   const allRed = { ...receipt, failureAttribution: { counts: { failingAtHead: 3, alsoFailingAtBase: 3, failingOnlyAtHead: 0, unattributed: 0 } } };
@@ -339,5 +353,24 @@ test("W1-T13215 criterion 4: invariant a-failure-the-change-caused-is-never-pre-
   const passes = attribute(failing.slice(0, 1), { git, runBase: () => ok("TAP version 13\n# tests 2\n# suites 0\n# pass 2\n# fail 0\n# cancelled 0\n# skipped 0\n# todo 0\n") });
   assert.deepEqual(byTitle(passes), { "red at both": "only-head" });
   assert.equal(passes.counts.alsoFailingAtBase, 0);
-  rmSync(f.root, { recursive: true, force: true });
+});
+
+test("W1-T13468 criterion 1: counts without labelled tests or a merge base cannot make a run push-eligible", () => {
+  const receipt = runEligibilityFixture();
+  const counts = { failingAtHead: 3, alsoFailingAtBase: 3, failingOnlyAtHead: 0, unattributed: 0 };
+  const attributed = receipt.failureAttribution!;
+  const tests = attributed.tests.map((test) => ({ ...test, state: "also-red" }));
+  assert.equal(author.authorPushEligibility({ ...receipt, failureAttribution: { ...attributed, counts, tests } }).pushEligible, true,
+    "positive control: this stage is eligible with complete base-red attribution");
+  assert.deepEqual(author.authorPushEligibility({ ...receipt, failureAttribution: { counts } }), {
+    pushEligible: false,
+    pushEligibleReason: "affected-tests failed: 3 failing test(s)",
+  });
+});
+
+test("W1-T13468 criterion 2: the fixture's two head-only reds keep the affected-tests refusal", () => {
+  const receipt = runEligibilityFixture();
+  assert.equal(receipt.failureAttribution!.counts.failingOnlyAtHead, 2);
+  assert.equal(receipt.pushEligible, false);
+  assert.equal(receipt.pushEligibleReason, "affected-tests failed: 3 failing test(s)");
 });
