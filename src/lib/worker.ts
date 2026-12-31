@@ -137,7 +137,7 @@ import { foreignPackage, hashInstallInputs, installHoldsLockedPackages, linkedIn
 import { installCommand, installToolError, resolveInstallTool } from "./install-tool.js";
 import { configuredDependencySeedRoot, primeRefusalReceipt, SEED_PRIME_RECOVERY, seedPrimeChildEnv,
   type DependencyGenerationRefusalReceipt, type DependencySeedResult } from "./dependency-seeds.js";
-import { refreshCanonicalSeed } from "./typecheck-buildinfo.js";
+import { canonicalBuildInfo, hasUsableTypecheckBuildInfo, installedTypescriptVersion, modulesOwnerRoot, refreshCanonicalSeed, worktreeBuildInfoPath } from "./typecheck-buildinfo.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { ghExec, ghJson } from "./github-transport.js";
 import type { ClosingReferenceGuardResult } from "./closing-reference-guard.js";
@@ -7700,8 +7700,103 @@ function finishWorktreeAdd(repoDir: string, worktreePath: string, deps: Worktree
   // The clone this tree hangs off runs no typecheck of its own: refresh its seed from the linked install's, so the
   // tree's first `npm run typecheck` starts warm. Silent unless a seed existed and could not be written.
   const seed = refreshCanonicalSeed(worktreePath);
-  if (seed === "mismatch" || seed === "unwritable") deps.log?.("worktree.typecheck_seed_failed", { worktreePath, outcome: seed });
+  if (seed === "mismatch" || seed === "unwritable") {
+    const observation = typecheckSeedFailureObservation(worktreePath);
+    deps.log?.("worktree.typecheck_seed_failed", {
+      worktreePath, outcome: seed, observedAfterRefresh: true, ...observation,
+    });
+    if (seed === "mismatch" && Array.isArray(observation.donors) && observation.donors[0]?.reason === "version-mismatch") {
+      try { retireSupersededWholeTypecheckSeed(worktreePath); }
+      catch (error) {
+        deps.log?.("worktree.typecheck_seed_failed", { worktreePath, outcome: "unwritable", operation: "retire-superseded-whole", error: String(error) });
+      }
+    }
+  }
   routeFleetTscEntry(repoDir, worktreePath, deps);
+}
+
+/** One open file gives the text and the identity, so a replacement between two reads of the path can't mix them. */
+function readOpenedFile(path: string): { text: string; dev: number; ino: number; mtimeMs: number } {
+  const fd = openSync(path, "r");
+  try {
+    const { dev, ino, mtimeMs } = fstatSync(fd);
+    return { text: readFileSync(fd, "utf8"), dev, ino, mtimeMs };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// A compiler upgrade followed by checks in parts leaves the old whole-check donor behind indefinitely.
+// Retire only that incompatible cache, AFTER recording the failure and proving a complete newer replacement
+// reached the canonical checkout. Neither corrupt donors nor incomplete/failed replacements qualify.
+function retireSupersededWholeTypecheckSeed(worktreePath: string): void {
+  const owner = modulesOwnerRoot(worktreePath), canonical = canonicalBuildInfo(worktreePath);
+  const donor = owner === undefined ? undefined : worktreeBuildInfoPath(owner);
+  const version = installedTypescriptVersion(worktreePath);
+  if (donor === undefined || canonical === undefined || version === undefined || resolve(donor) === resolve(canonical.buildInfo)) return;
+  const before = readOpenedFile(donor), info = JSON.parse(before.text) as { version?: unknown } | null;
+  if (info === null || typeof info !== "object" || typeof info.version !== "string" || info.version === version) return;
+  const names = readdirSync(dirname(donor)).filter((name) => /^rmd-typecheck\.\d+of\d+\.tsbuildinfo$/.test(name));
+  for (const name of names) {
+    const match = /^rmd-typecheck\.1of(\d+)\.tsbuildinfo$/.exec(name);
+    if (match === null) continue;
+    const count = Number(match[1]);
+    if (!Number.isSafeInteger(count) || count < 2 || count > names.length) continue;
+    const complete = Array.from({ length: count }, (_, i) => `rmd-typecheck.${i + 1}of${count}.tsbuildinfo`).every((part) => {
+      const source = join(dirname(donor), part), target = join(dirname(canonical.buildInfo), part);
+      return hasUsableTypecheckBuildInfo(source, version) && hasUsableTypecheckBuildInfo(target, version) &&
+        statSync(source).mtimeMs > before.mtimeMs && statSync(target).mtimeMs >= statSync(source).mtimeMs;
+    });
+    if (!complete) continue;
+    // Move the pathname out of the way, then identify what was actually moved. A whole check may
+    // atomically replace the donor between the validation above and this rename.
+    const retired = `${donor}.${process.pid}.${randomUUID()}.retired`;
+    try { renameSync(donor, retired); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    const moved = readOpenedFile(retired);
+    if (moved.dev === before.dev && moved.ino === before.ino && moved.text === before.text) {
+      unlinkSync(retired);
+      return;
+    }
+    // The rename caught a newer donor. Restore it without replacing anything a concurrent check
+    // has published at the original path; a hard link makes that check-and-restore atomic.
+    try { fs.linkSync(retired, donor); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    unlinkSync(retired);
+    return;
+  }
+}
+
+// These are observations AFTER refresh, not its decision: a concurrent compiler can replace a donor between reads.
+function typecheckSeedFailureObservation(worktreePath: string): Record<string, unknown> {
+  const compilerVersion = installedTypescriptVersion(worktreePath) ?? null;
+  const donorRoot = modulesOwnerRoot(worktreePath) ?? null;
+  const donor = donorRoot === null ? undefined : worktreeBuildInfoPath(donorRoot);
+  try {
+    const names = donor === undefined ? [] : [basename(donor), ...readdirSync(dirname(donor))
+      .filter((name) => /^rmd-typecheck\.\d+of\d+\.tsbuildinfo$/.test(name)).sort()];
+    const donors = names.map((name) => {
+      const path = join(dirname(donor!), name);
+      let text: string;
+      try { text = readFileSync(path, "utf8"); }
+      catch (error) { return { path, donorVersion: null, reason: "unreadable", error: String(error) }; }
+      let info: unknown;
+      try { info = JSON.parse(text); }
+      catch (error) { return { path, donorVersion: null, reason: "invalid-json", error: String(error) }; }
+      if (info === null || typeof info !== "object") return { path, donorVersion: null, reason: "invalid-object" };
+      const version = (info as { version?: unknown }).version;
+      return { path, donorVersion: typeof version === "string" ? version : null,
+        reason: typeof version !== "string" ? "missing-version" : version !== compilerVersion ? "version-mismatch" : "compatible" };
+    });
+    return { compilerVersion, donorRoot, donors };
+  } catch (error) {
+    return { compilerVersion, donorRoot, reason: "observation-unavailable", error: String(error) };
+  }
 }
 
 /** W1-T9405: only a managed cut may change its linked, fleet-owned install; never an operator/CI donor. */

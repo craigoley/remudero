@@ -357,7 +357,23 @@ test("W1-T11763: a foreign plan tree without a matching base lint is held withou
   assert.deepEqual([held.evidence.base_sha, held.evidence.candidate_sha, held.evidence.gate_root_sha],
     [repo.git("rev-parse", "HEAD^"), repo.git("rev-parse", "HEAD"), spawnSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).stdout.trim()]);
   assert.equal(existsSync(ran), false);
-  assert.equal((await push.trustedPlanLintOverCandidate({ tree: repo.dir, candidate: "HEAD^", gateRoot: REPO_ROOT, probe }, neverRun)).kind, "not_needed");
+  assert.equal((await push.trustedPlanLintOverCandidate({ tree: repo.dir, candidate: "HEAD^", gateRoot: REPO_ROOT, probe }, neverRun)).kind, "no_lint");
+});
+
+test("W1-T11763: a repository with no plan lint is not held, and adding a lint script to it is", async (t) => {
+  const repo = gitRepo({ scope: t, kind: "t11763-no-lint" });
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const commit = (path: string, text: string): void => {
+    put(join(repo.dir, path), text);
+    repo.git("add", "-A");
+    repo.git("commit", "-q", "-m", "docs: plan");
+  };
+  const probe = () => ({ mode: "unavailable" as const, reason: "fixture" });
+  const ask = () => push.trustedPlanLintOverCandidate({ tree: repo.dir, gateRoot: REPO_ROOT, probe }, () => assert.fail("no lint runs"));
+  commit("plan/x.yaml", "x: 1\n");
+  assert.deepEqual(await ask(), { kind: "no_lint" });
+  commit("scripts/lint-plan-other.mjs", "process.exit(0);\n");
+  assert.equal((await ask()).kind, "held", "a candidate cannot bring its own lint");
 });
 
 test("W1-T11763: a plan change with no lint in either tree is absent, not held", async (t) => {
@@ -368,9 +384,9 @@ test("W1-T11763: a plan change with no lint in either tree is absent, not held",
   repo.git("commit", "-q", "-m", "docs: plan without lint");
   const probe = () => ({ mode: "unavailable" as const, reason: "fixture" });
   const neverRun: push.PlanLintRun = () => assert.fail("no lint exists to run");
-  assert.equal((await push.trustedPlanLintOverCandidate({ tree: repo.dir, gateRoot: REPO_ROOT, probe }, neverRun)).kind, "not_needed");
+  assert.equal((await push.trustedPlanLintOverCandidate({ tree: repo.dir, gateRoot: REPO_ROOT, probe }, neverRun)).kind, "no_lint");
   const unreadable = ownedFixtureDir(t, "t11763-unreadable-no-plan-lint").dir;
-  assert.equal((await push.trustedPlanLintOverCandidate({ tree: unreadable, gateRoot: REPO_ROOT, probe }, neverRun)).kind, "not_needed");
+  assert.equal((await push.trustedPlanLintOverCandidate({ tree: unreadable, gateRoot: REPO_ROOT, probe }, neverRun)).kind, "no_lint");
 
   // A scripts/ that is there and cannot be listed (a link to itself) does not prove the lint is absent.
   symlinkSync("scripts", join(unreadable, "scripts"));
