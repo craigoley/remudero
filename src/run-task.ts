@@ -532,6 +532,10 @@ export { GARDEN_BRANCH_FORM, GARDEN_BRANCH_RE, GARDEN_NAMES, RUN_BRANCH_UNFILED_
  * neither form named here (and carries no trailer), so the contract is bound on both the telling side and the refusing side. */
 export const BRANCH_NAME_CONTRACT_PART = [
   "",
+  "# TASK RECORD",
+  "- If your task has no record in this worktree and the ops catalog holds its authoritative record,",
+  "  read the copy of that ops catalog record supplied inline before starting any implementation work.",
+  "",
   "# BRANCH NAME CONTRACT",
   `- Name this session's branch \`${RUN_BRANCH_FILED_FORM}\` when you are building a filed task.`,
   `- Name it \`${RUN_BRANCH_UNFILED_FORM}\` when the work has no filed task to embed an id from`,
