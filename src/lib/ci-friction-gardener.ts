@@ -9,7 +9,7 @@ import { checkoutHeadStamp } from "./checkout-head.js";
 import { RULE_SUITE_NAME_RE } from "./ci-parity.js";
 import { escalationTaskId, ghIssueGatewayAsync, hostEscalationDestination, labelledIssuesRestArgs, NEEDS_HUMAN_LABEL, parseLabelledIssuesRest, type Escalation } from "./escalate.js";
 import type { GardenAction, GardenCheckout, GardenerDeps, GardenSpec } from "./gardener.js";
-import { prepareGardenTaskIds, gardenLedgerBucket, gardenUnitJournal, type GardenTaskIdMinter } from "./gardener.js";
+import { prepareGardenTaskIds, gardenRefusedAt, gardenLedgerBucket, gardenUnitJournal, type GardenTaskIdMinter } from "./gardener.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { ensureHeldTokenFresh } from "./github-app.js";
 import { ghExec, ghTextAsync } from "./github-transport.js";
@@ -2664,7 +2664,7 @@ export interface CiFrictionCauseLine {
   minutes: number;
   /** `below_cost`: the cause costs less than one of this gardener's own fixes ({@link ciFrictionRemedyCostFloor}). */
   /** `reported`: a file that merge conflicts cost time on, and that no fix is filed for. */
-  state: CiFrictionCauseState["state"] | "reported" | "escalated" | "below_cost" | "observed";
+  state: CiFrictionCauseState["state"] | "reported" | "escalated" | "below_cost" | "observed" | "refused";
   rung?: number;
   task?: string;
   effect?: string;
@@ -2676,6 +2676,8 @@ export interface CiFrictionInventory {
   preventionSources?: { registrations: PreventionSourceRegistration[]; unavailable: number };
   /** The cause this pass would act on, if any. */
   next?: { price: CiFrictionCausePrice; origin: string; rung: number; decision: CiFrictionGardenAction["decision"] };
+  /** W1-T20379: the origins passed over because their filing was refused a short while ago. */
+  setAside?: string[];
   /** Where each of the costliest causes stands. */
   ladder: CiFrictionCauseLine[];
   /** What one of this gardener's own fixes costs, when enough were built to say. Absent: no cause is held to it. */
@@ -2906,9 +2908,12 @@ export function ciFrictionLadder(input: {
   nowMs: number;
   /** Absent: every cause is worth a remedy, whatever it costs. */
   costFloor?: CiFrictionPayback;
-}): Pick<CiFrictionInventory, "next" | "ladder"> {
+  /** W1-T20379: when the filing under an origin was refused, while the refusal holds. The walk goes on past such a cause. */
+  refusedAt?: (origin: string) => string | undefined;
+}): Pick<CiFrictionInventory, "next" | "ladder" | "setAside"> {
   const remedyRounds = remedyRoundsOf(input.rounds);
   const ladder: CiFrictionCauseLine[] = [];
+  const setAside: string[] = [];
   let next: CiFrictionInventory["next"];
   for (const [rank, price] of input.priced.entries()) {
     // The scorecard reports the top LADDER_DEPTH causes, but a settled cause there (retired, open, measuring, escalated)
@@ -2951,6 +2956,11 @@ export function ciFrictionLadder(input: {
     const noOwnerHold = hold && (hold.hold_reason === "no-owner" || (hold.hold_reason === undefined && hold.why === legacyRefusal));
     if (held && (s.state !== "draft" || !noOwnerHold)) {
       line.state = "escalated";
+      continue;
+    }
+    if (s.state === "draft" && input.refusedAt?.(origin) !== undefined) {
+      line.state = "refused";
+      setAside.push(origin);
       continue;
     }
     if (next) continue;
@@ -2999,7 +3009,7 @@ export function ciFrictionLadder(input: {
         + (workflowGap(input.ownerSearch, key, details) ?? "") + testAlone, prior: s.prior, holdReason: "no-owner", evidence } };
     if (!owner) line.state = "escalate";
   }
-  return { next, ladder };
+  return { next, ladder, ...(setAside.length > 0 ? { setAside } : {}) };
 }
 
 /** The plan's records as one conflict cause reads them: a retired one opens again only at twice the cost it was filed at,
@@ -3128,15 +3138,16 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
       ownerSearch,
       nowMs: clock.now(),
       ...(costFloor ? { costFloor } : {}),
+      refusedAt: gardenRefusedAt(deps, "ci-friction"),
     });
-    const { ladder } = ladderRead;
+    const { ladder, setAside } = ladderRead;
     // W1-T13430: an unread destination catalog may hold any cause's task, so the ladder prices and reports, and nothing is drafted.
     const next = plan.destination?.outcome === "unreadable" ? undefined : ladderRead.next;
     const workflowGaps = ownerSearch.workflowGaps?.() ?? [];
     if (workflowGaps.length > 0) deps.log("ci-friction.workflow_ownership_unresolved", { gaps: workflowGaps });
     const registrations = plan.tasks.flatMap((task) => task.preventionSource && !("state" in task.preventionSource) ? [task.preventionSource] : []).slice(0, 32);
     const preventionSources = { registrations, unavailable: plan.tasks.length - registrations.length };
-    return { priced, rounds, ladder, handFixObservations, ...(costFloor ? { costFloor } : {}), preventionSources, ...(coverageShards.length > 0 ? { coverageShards } : {}), ...(workflowGaps.length > 0 ? { workflowGaps } : {}), ...(hand ? { handFixState: { state: hand.state, count: hand.fixes.length } } : {}), ...(next ? { next, untracked: next.price } : {}), ...(plan.degraded ? { degraded: plan.degraded } : {}) };
+    return { priced, rounds, ladder, setAside, handFixObservations, ...(costFloor ? { costFloor } : {}), preventionSources, ...(coverageShards.length > 0 ? { coverageShards } : {}), ...(workflowGaps.length > 0 ? { workflowGaps } : {}), ...(hand ? { handFixState: { state: hand.state, count: hand.fixes.length } } : {}), ...(next ? { next, untracked: next.price } : {}), ...(plan.degraded ? { degraded: plan.degraded } : {}) };
   }
   const spec: GardenSpec<CiFrictionGardenClass, CiFrictionInventory, CiFrictionGardenAction, GardenCheckout> = {
     name: "ci-friction",
@@ -3186,6 +3197,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
       return `${prices}|${inv.next?.origin ?? ""}${shardStamp}|${JSON.stringify(inv.handFixObservations ?? [])}`;
     },
     candidates: (inv) => draftCandidates(inv),
+    setAside: (inv) => inv.setAside ?? [],
     scorecard: (inv, plan) => {
       const startedAt = clock.now();
       appendCiFrictionTrendRow(ciFrictionGardenLogPath(deps.stateDir), clock.iso(), inv.priced);

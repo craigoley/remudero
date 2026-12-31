@@ -233,6 +233,12 @@ capabilities:
   provider_preference:
     frontier: claude
     balanced: codex
+  # A SHARE OF BALANCED BUILDS CAN LEAVE THE ROW ABOVE (W1-T20385). A build whose task is in the sample enters the headroom
+  # auction while Claude's reading is fresh, every Claude window has more than review_reserve_percent left and no pull request
+  # waits for a review. Otherwise it goes to Codex at once. The share is 0: no build moves until the operator approves the canary.
+  # To undo a canary, set the share back to 0. A new id draws a new sample.
+  preference_cohort:
+    balanced: { id: balanced-canary-1, share: 0, review_reserve_percent: 30 }
   # A REVIEW GOES TO CLAUDE FIRST (W1-T12172). DECIDED by the operator on 2026-11-10: Sonnet reviews first and
   # the balanced Codex model is the backup. MEASURED in the randomised experiment sol61-vs-sonnet55 over 293
   # pull requests, 2026-10-27 to 2026-11-10, by assigned reviewer: 42.4% failed review at least once with

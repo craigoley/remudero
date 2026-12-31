@@ -9,8 +9,9 @@
  * pair gets one `review.shadow_pair.scored` row, and {@link pairScores} turns those into the per-model false-FAIL and
  * detection scores {@link scoreCalibrationModel} reports.
  *
- * ADMISSION is the shadow provider's measured headroom alone ({@link comparisonEligibility}, which stops before live work does):
- * no count, share or percent bound. A pair without headroom is skipped, and its row names the short resource.
+ * ADMISSION is the shadow provider's measured headroom ({@link comparisonEligibility}, which stops before live work does). A pair
+ * without headroom is skipped, and its row names the short resource. W1-T20384: a shadow on Codex also needs a place in the
+ * fleet's budget (review-shadow-budget.ts), asked last, so a head that gives way for another reason takes no place.
  * W1-T17811: a pair also gives way while another green pull request waits for its review ({@link comparisonReviewHold}),
  * and never starts on a pull request that is no longer open. W1-T19296: nor while a container restart waits, and a running
  * one ends itself then (`comparisonRestartSignal` in review.ts); either way its row is `skipped` with `restart`.
@@ -29,6 +30,7 @@ import { ghJsonAsync } from "./github-transport.js";
 import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
 import { recyclePauseDetail } from "./recycle-yield.js";
 import { comparisonReviewHold } from "./review-precedence.js";
+import { liveShadowBudget, sampleShadowHead, type BudgetPlace, type ShadowBudgetPort } from "./review-shadow-budget.js";
 import {
   CALIBRATION_HEAD_FLAG, calibrationCaseResult, readCalibrationAttemptRows, REVIEWER_MODEL_PIN_FLAG, reviewedByModel, scoreCalibrationModel,
   type CalibrationModel, type CalibrationModelScore, type CalibrationOutcomeInput, type CalibrationRun,
@@ -72,6 +74,8 @@ export interface PostedLiveReview {
   criteria: PairCriterion[];
   ts: string;
   reviewAttemptId?: string;
+  /** The task's declared risk, when the review names one: half of the head's stratum in the shadow budget. */
+  taskRisk?: string;
 }
 
 type Row = Record<string, unknown>;
@@ -103,6 +107,7 @@ export function postedLiveReviewOf(row: Row): PostedLiveReview | undefined {
     prUrl: row.pr_url, headSha: row.head_sha, provider: model.provider, model: model.model,
     verdict: row.state === "success" ? "PASS" : "FAIL", criteria, ts: row.ts,
     ...(typeof row.review_attempt_id === "string" ? { reviewAttemptId: row.review_attempt_id } : {}),
+    ...(typeof row.task_risk === "string" ? { taskRisk: row.task_risk } : {}),
   };
 }
 
@@ -127,13 +132,12 @@ export function latestModelOf(provider: WorkerProviderId, rows: readonly Row[]):
 export type ShadowPairAdmission =
   | { admitted: true; provider: WorkerProviderId; model: string; headroomPercent: number | null }
   | { admitted: false; provider?: WorkerProviderId; short: "no-paired-provider" | "no-shadow-model" | "capacity-unread" | "headroom" | "no-pr-number" |
-    "reviews-waiting" | "pull-request-not-open" | "restart";
+    "reviews-waiting" | "pull-request-not-open" | "restart" | "budget-sample" | "budget-spent" | "budget-duplicate" | "budget-unread";
     reason: string; headroomPercent: number | null };
 
 /**
- * The admission for one live review's shadow. Only the shadow provider's measured headroom decides it —
- * {@link comparisonEligibility} over its capacity reading and reserve, so real work outlasts it — and nothing counts pairs or caps a
- * share of them.
+ * The capacity half of one live review's admission: the shadow provider's measured headroom, by
+ * {@link comparisonEligibility} over its capacity reading and reserve, so real work outlasts it.
  */
 export function shadowPairAdmission(
   live: Pick<PostedLiveReview, "provider">,
@@ -439,6 +443,8 @@ export interface ShadowPairPorts {
   prState: (prNumber: number) => Promise<string | undefined>;
   /** W1-T19296: the pause of a container restart that waits now, or undefined. An operator's own pause is not one. */
   restartWaiting?: () => string | undefined;
+  /** W1-T20384: the fleet's budget for shadows on Codex now, or undefined when none applies. */
+  budget?: () => ShadowBudgetPort | undefined;
 }
 
 export type ShadowPairResult = "paired" | "skipped" | "no-live-review" | "already-paired" | "in-flight";
@@ -482,6 +488,19 @@ async function pairFromRows(pr: { prUrl: string; headSha: string }, rows: readon
   if (held !== undefined) return skip("reviews-waiting", held);
   const restart = ports.restartWaiting?.();
   if (restart !== undefined) return skip("restart", restart);
+  const budget = provider === "codex" ? ports.budget?.() : undefined;
+  const enforced = budget?.policy.mode === "enforce";
+  const sample = budget && sampleShadowHead(budget.policy, live);
+  // Every row from here on says what the budget decided, or would have decided.
+  const budgetFields: Row = { ...(budget && sample ? { review_budget: { mode: budget.policy.mode, ...sample, limit: budget.policy.maxPer24h } } : {}) };
+  const log = (row: Row): void => ports.log({ ...row, ...budgetFields });
+  const budgetSkip = (short: Extract<ShadowPairAdmission, { admitted: false }>["short"], reason: string, headroomPercent: number | null = null): "skipped" => {
+    log(skippedPairRow(live, { admitted: false, provider, short, reason, headroomPercent }, ports.clock.iso()));
+    return "skipped";
+  };
+  if (enforced && sample && !sample.sampled) {
+    return budgetSkip("budget-sample", `the shadow budget samples ${sample.share} of ${sample.risk}-risk heads that ${sample.live_model} reviewed, and not this one`);
+  }
   const model = provider === undefined ? undefined : latestModelOf(provider, rows);
   let capacity: ProviderCapacity | undefined;
   try {
@@ -492,12 +511,12 @@ async function pairFromRows(pr: { prUrl: string; headSha: string }, rows: readon
   }
   const admission = shadowPairAdmission(live, model, capacity, ports.reservePercent);
   if (!admission.admitted) {
-    ports.log(skippedPairRow(live, admission, ports.clock.iso()));
+    log(skippedPairRow(live, admission, ports.clock.iso()));
     return "skipped";
   }
   const prNumber = prNumberOf(live.prUrl);
   if (prNumber === undefined) {
-    ports.log(skippedPairRow(live, { admitted: false, provider: admission.provider, short: "no-pr-number",
+    log(skippedPairRow(live, { admitted: false, provider: admission.provider, short: "no-pr-number",
       reason: `the pull request URL ${live.prUrl} names no number`, headroomPercent: admission.headroomPercent }, ports.clock.iso()));
     return "skipped";
   }
@@ -508,7 +527,24 @@ async function pairFromRows(pr: { prUrl: string; headSha: string }, rows: readon
     // Unread is not open: the skipped row carries why, and no reviewer is spent on a pull request that may be gone.
     state = `unread (${String((error as Error)?.message ?? error)})`;
   }
-  if (state !== "open") return skip("pull-request-not-open", `the pull request's state is ${state}, not open`);
+  if (state !== "open") return budgetSkip("pull-request-not-open", `the pull request's state is ${state}, not open`);
+  if (budget && sample?.sampled) {
+    // The reads above take time: a review that began to wait meanwhile still goes first, and no place is taken for a head that gives way.
+    const heldNow = enforced ? comparisonReviewHold(prNumber, ports.clock.now()) : undefined;
+    if (heldNow !== undefined) return budgetSkip("reviews-waiting", heldNow, admission.headroomPercent);
+    let place: BudgetPlace | { decision: "unread"; error: string };
+    try {
+      place = budget.take(live, ports.clock.now());
+    } catch (error) {
+      place = { decision: "unread", error: String((error as Error)?.message ?? error) };
+    }
+    budgetFields.review_budget = { ...(budgetFields.review_budget as Row), ...place };
+    if (enforced && place.decision !== "admitted") {
+      return budgetSkip(`budget-${place.decision}`, place.decision === "unread" ? `the fleet's shadow budget could not be read: ${place.error}`
+        : place.decision === "duplicate" ? "another process already took this head's place in the shadow budget"
+        : `the fleet's shadow budget is spent: ${place.used} of ${budget.policy.maxPer24h} in 24 hours`, admission.headroomPercent);
+    }
+  }
   const attemptId = (ports.attemptId ?? shadowAttemptIdFor)(prNumber);
   const startedAt = ports.clock.iso();
   let outcome: ShadowReviewOutcome;
@@ -520,11 +556,11 @@ async function pairFromRows(pr: { prUrl: string; headSha: string }, rows: readon
   }
   const gaveWay = outcome.verdict === null ? ports.restartWaiting?.() : undefined;
   if (gaveWay !== undefined) {
-    ports.log({ ...skippedPairRow(live, { admitted: false, provider: admission.provider, short: "restart", reason: gaveWay,
+    log({ ...skippedPairRow(live, { admitted: false, provider: admission.provider, short: "restart", reason: gaveWay,
       headroomPercent: admission.headroomPercent }, ports.clock.iso()), started_at: startedAt, review_attempt_id: attemptId, cost_usd: outcome.costUsd });
     return "skipped";
   }
-  ports.log(shadowPairRow(live, admission, outcome, attemptId, ports.clock.iso(), startedAt));
+  log(shadowPairRow(live, admission, outcome, attemptId, ports.clock.iso(), startedAt));
   return "paired";
 }
 
@@ -541,7 +577,7 @@ let shadowPairRotations: LedgerRotationMemo | undefined;
 export function pairingRowOf(row: Row): Row {
   if (row.step !== "review.posted") return row;
   const out: Row = {};
-  for (const key of ["ts", "step", "state", "pr_url", "head_sha", "review_attempt_id"]) if (key in row) out[key] = row[key];
+  for (const key of ["ts", "step", "state", "pr_url", "head_sha", "review_attempt_id", "task_risk"]) if (key in row) out[key] = row[key];
   const provenance = row.evaluator_provenance;
   if (provenance !== null && typeof provenance === "object") {
     const kept: Row = {};
@@ -564,7 +600,7 @@ export function pairingRowOf(row: Row): Row {
  *  in flight at once holding 96 MB of kept lines between them. */
 export async function readShadowPairRows(stateDir: string): Promise<Row[]> {
   shadowPairRotations ??= createLedgerRotationMemo((rows) => rows.flatMap((row) => typeof row.step === "string" && SHADOW_PAIR_STEPS.has(row.step) ? [pairingRowOf(row)] : []),
-    { holder: "review-shadow-pairs", durableDigest: { reducerVersion: "3" }, writeRetention: appendLedger });
+    { holder: "review-shadow-pairs", durableDigest: { reducerVersion: "4" }, writeRetention: appendLedger });
   const read = await readLedgerUnionRecordsMemoized(stateDir, shadowPairRotations, { step: SHADOW_PAIR_READ_STEPS, refuseIncomplete: true });
   if (!read.ok) throw new Error(`the ledger union under ${stateDir} is incomplete; unread: ${read.unread.join(", ")}`);
   return read.rows.flatMap((row) => Array.isArray(row) ? [] : [pairingRowOf(row)]);
@@ -607,6 +643,7 @@ export function liveShadowPairPorts(w: { config: Config; ledgerPath: string; own
       : provider === "claude" ? readClaudeProviderCapacity(w.config) : Promise.resolve(undefined),
     reservePercent,
     restartWaiting: () => recyclePauseDetail(w.config.root),
+    budget: () => liveShadowBudget(w.config),
     prState: async (prNumber) => {
       const pull = await (w.readPull ?? ((args) => ghJsonAsync(args)))(["api", `repos/${w.owner}/${w.repo}/pulls/${prNumber}`]) as { state?: unknown } | undefined;
       return typeof pull?.state === "string" ? pull.state : undefined;
