@@ -252,7 +252,7 @@ import { bootSpawnHelper, createRoutedSpawnWindow, execFileRouted, stopBootedSpa
 import { isDeepStrictEqual, promisify } from "node:util";
 import { StringDecoder } from "node:string_decoder";
 import { mkdir as mkdirAsync, open as openAsync, readdir as readdirAsync, readFile as readFileAsync, rm as rmAsync, stat as statAsync, unlink as unlinkAsync } from "node:fs/promises";
-import { BASE_PROBE_FAILED_ONCE, BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, decideBaseReproduction, probeCacheFromLedger, probeCacheKey, type BaseProbeFile } from "./lib/base-reproduction.js";
+import { BASE_PROBE_FAILED_ONCE, BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason, decideBaseReproduction, failingTestTitles, probeCacheFromLedger, probeCacheKey, probesFor, type BaseProbeFile } from "./lib/base-reproduction.js";
 import { type ImportClosureRead } from "./lib/base-reproduction.js";
 import { createTurnLine } from "./lib/turn-line.js";
 import { IMPORT_GRAPH_WAIT_MS, importClosureAt } from "./lib/import-closure.js";
@@ -1765,6 +1765,8 @@ import {
   resolvePlanCriteriaAtHeadAsync,
   type PlanCriteriaAtHeadResult,
   parseWhitelistedProof,
+  defaultAsyncProofSpawner,
+  nameFilteredOutcome,
   grepProofTargetKindAt,
   type GrepProofTargetReader,
   resolveNameFilteredCandidates,
@@ -2646,12 +2648,17 @@ export function buildBaseReproductionProbe(
     const probe = async () => {
       if (files.length > BASE_REPRODUCTION_MAX_FILES) return Object.assign([], { reason: "too many test files" });
       const results = new Map<string, BaseProbeFile>();
+      // CI named the failing tests, so main is asked about those alone: a whole file can outlast the time limit on tests nobody asked
+      // about. A trial merge and a revert proof still judge the whole file.
+      const titles = deps.merge || deps.fresh ? new Map<string, string[]>() : failingTestTitles(pr.ciFailures ?? []);
+      const namedKey = (file: string) => `${key(file)}:${JSON.stringify(titles.get(file) ?? [])}`;
       const key = (file: string) => `${repoDir}:${deps.merge ? `merge:${pr.headSha}:` : ""}${probeCacheKey(mainSha, file)}`;
       if (!deps.fresh) {
         const cache = await baseProbeTurn(async () =>
-          deps.merge ? new Map<string, BaseProbeFile>() : probeCacheFromLedger((deps.readLedger ?? readLedgerLines)(ledgerPath)));
+          deps.merge ? new Map<string, BaseProbeFile>()
+            : probesFor(probeCacheFromLedger((deps.readLedger ?? readLedgerLines)(ledgerPath)), pr.ciFailures ?? []));
         for (const file of files) {
-          const cached = baseReproductionHostCache.get(key(file)) ?? cache.get(probeCacheKey(mainSha, file));
+          const cached = baseReproductionHostCache.get(key(file)) ?? baseReproductionHostCache.get(namedKey(file)) ?? cache.get(probeCacheKey(mainSha, file));
           if (cached) results.set(file, { ...cached, cached: true });
         }
       }
@@ -2734,7 +2741,7 @@ export function buildBaseReproductionProbe(
         let treeMade = false;
         const probeFile = async (file: string): Promise<void> => {
           // Another request on the same commit may have answered this file while this one waited for its turn.
-          const known = deps.fresh ? undefined : baseReproductionHostCache.get(key(file));
+          const known = deps.fresh ? undefined : baseReproductionHostCache.get(key(file)) ?? baseReproductionHostCache.get(namedKey(file));
           if (known) return void results.set(file, { ...known, cached: true });
           if (!treeMade) await makeTree();
           treeMade = true;
@@ -2747,13 +2754,21 @@ export function buildBaseReproductionProbe(
               : unreadable(file, { reason: String(error) }));
             return;
           }
+          let named = titles.get(file);
           try {
-            const run = async () => {
+            const run = async (): Promise<"pass" | "fail" | "no-match"> => {
               const proof = parseWhitelistedProof(`unit test: ${file}`);
               if (!proof || proof.kind !== "test" || proof.nameFiltered) throw new Error(`unexecutable test path: ${file}`);
-              return await (deps.execute ?? execWhitelistedProofAsync)(proof, worktreePath, limitMs, undefined, {
-                refreshToolchain: () => { throw new Error("base probe cannot load its toolchain; installing is prohibited"); },
-              });
+              const args = named === undefined ? proof.args
+                : [...proof.args.slice(0, -1), ...named.map((title) => `--test-name-pattern=^${title.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`), proof.args.at(-1)!];
+              let output: string | undefined;
+              const answer = await (deps.execute ?? execWhitelistedProofAsync)({ ...proof, args }, worktreePath, limitMs,
+                named === undefined ? undefined : async (...call) => output = await defaultAsyncProofSpawner(...call), {
+                  refreshToolchain: () => { throw new Error("base probe cannot load its toolchain; installing is prohibited"); },
+                });
+              if (named === undefined || answer !== "pass" || output === undefined || nameFilteredOutcome(output) !== "no-match") return answer;
+              named = undefined; // Main's file holds none of these tests, so it answers as a whole.
+              return await run();
             };
             const first = await run();
             // On main alone, CI's own rule for a red: a failed file runs once more, and only a second failure counts. A second
@@ -2770,15 +2785,16 @@ export function buildBaseReproductionProbe(
               : unanswered !== undefined ? boundedBaseProbeReason(`its second run gave no answer: ${unanswered}`)
               : outcome === "no-match" ? "proof executed no matching test" : undefined;
             results.set(file, { file, outcome: outcome === "fail" ? "fails" : outcome === "pass" ? "passes" : "unrunnable",
-              duration_ms: clock.now() - fileStarted, cached: false, ...(reason === undefined ? {} : { reason }) });
+              duration_ms: clock.now() - fileStarted, cached: false, ...(reason === undefined ? {} : { reason }), ...(named === undefined ? {} : { tests: named }) });
           } catch (error) {
-            results.set(file, unreadable(file, { reason: String(error) }));
+            results.set(file, { ...unreadable(file, { reason: String(error) }), ...(named === undefined ? {} : { tests: named }) });
           }
         };
         for (const file of missing) {
           if (failedOnMerge() !== undefined) break;
           await baseProbeTurn(() => probeFile(file));
-          baseReproductionHostCache.set(key(file), results.get(file)!);
+          const result = results.get(file)!;
+          baseReproductionHostCache.set(result.tests !== undefined && result.outcome === "passes" ? namedKey(file) : key(file), result);
         }
       } catch (error) {
         const failed = baseProbeSetupFailure(missing, error);

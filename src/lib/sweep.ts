@@ -82,7 +82,7 @@ import {
   BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason,
   baseReproductionFiles, ciContradictedProbeFiles, decideBaseReproduction, failingRuleSuitesFromCiFailures, failingTestFilesFromCiFailures,
   isMainGreenOnItsOwnHead, mainFailingTestFiles, mainFormerlyFailingTestFiles, RULE_CHECKS_CHECK,
-  probeCacheFromLedger, probeCacheKey, refundedStrikeKeys, standingProbe, strikesToRefund, type BaseProbeFile, type BaseProbeResult,
+  failingTestTitles, probeAnswers, probeCacheFromLedger, probeCacheKey, probesFor, refundedStrikeKeys, rememberProbe, standingProbe, strikesToRefund, type BaseProbeFile, type BaseProbeResult,
   assessRefreshClearance, GITHUB_COMPARE_FILES_LISTED, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshClearanceKey,
   refreshedOnSameRed, refreshRecordsFromLedger, refusedRefreshClearancesFromLedger,
   topLevelTapFailures, type ImportClosureRead, type RefreshArm, type RefreshClearance, type RefreshHistorySource,
@@ -25316,7 +25316,8 @@ export async function abandonDetachedSweepAction(descriptor: DetachedSweepAction
 /** The base-reproduction probes a light pass started and has not seen settle, keyed by main sha and test files, so a
  *  pass that comes back before the verdict waits again instead of queueing the same probe twice. */
 const baseProbesInFlight = new Map<string, Promise<unknown>>();
-const baseProbeFlightKey = (mainSha: string, files: readonly string[]) => `${mainSha}\n${[...files].sort().join("\n")}`;
+const baseProbeFlightKey = (mainSha: string, files: readonly string[], titles: ReadonlyMap<string, readonly string[]>) =>
+  `${mainSha}\n${[...files].sort().map((file) => JSON.stringify([file, titles.get(file) ?? []])).join("\n")}`;
 /** The detached probe each head started and has not seen settle, keyed by {@link baseProbeHeadKey}. Its row will answer the
  *  head even at a later main ({@link standingClearProbe}), and all probes share one host queue, so a main that moves must
  *  not queue a second one behind it. */
@@ -29623,7 +29624,7 @@ async function runSweepPinned(
     const stalledFiles = baseReproductionFiles(pr.ciFailures ?? []);
     if (fields.blocker === "own-red" && mainTipSha !== undefined &&
         (deps.behindMainByPr?.get(pr.prNumber) ?? 0) > 0 &&
-        stalledFiles.some(file => !reproductionCache.has(probeCacheKey(mainTipSha, file)))) {
+        stalledFiles.some(file => !probesOf(pr).has(probeCacheKey(mainTipSha, file)))) {
       if (deps.reproduceFailingTestsOnMain) {
         const probe = await probeMain(pr, stalledFiles, mainTipSha, deps.reproduceFailingTestsOnMain);
         if (probe === undefined) diagnoses.push(`main reproduction running at ${mainTipSha}`);
@@ -29638,7 +29639,7 @@ async function runSweepPinned(
     // that main, is not this PR's red: take main once instead of escalating, and let the refreshed
     // head's own CI decide. A red that survives the refresh is a new own-red stage and escalates.
     const fixedFiles = fields.blocker === "own-red"
-      ? fixedOnMainTestFiles(pr, mainTipSha, deps.behindMainByPr, reproductionCache, formerlyFailingOnMain) : undefined;
+      ? fixedOnMainTestFiles(pr, mainTipSha, deps.behindMainByPr, probesOf(pr), formerlyFailingOnMain) : undefined;
     if (fixedFiles !== undefined && mainTipSha !== undefined) {
       await readRefreshHistory(pr);
       const refreshKey = `${pr.prNumber}@${pr.headSha}`;
@@ -30367,6 +30368,7 @@ async function runSweepPinned(
   if (endsForRestart("main_repair")) return endedEarly();
   const reproductionHistory = [...ledgerLines];
   const reproductionCache = probeCacheFromLedger(ledgerLines);
+  const probesOf = (pr: OpenPrView) => probesFor(reproductionCache, pr.ciFailures ?? []);
   const formerlyFailingOnMain = mainTipSha === undefined ? new Set<string>() : mainFormerlyFailingTestFiles(ledgerLines, mainTipSha);
   const inheritedRedNoted = new Set(ledgerLines.flatMap((row) => row.step === BASE_FIXED_INHERITED_STEP ? [`${String(row.pr_number)}@${String(row.head_sha)}`] : []));
   // W1-T7848: one `main.rule_checks.observed` row per main sha and suite set, across passes.
@@ -30384,9 +30386,10 @@ async function runSweepPinned(
   // A light pass starts an unprobed main's probe and returns undefined: the verdict lands in the ledger for a later pass.
   const probeMain = async (pr: OpenPrView, reproductionFiles: readonly string[], mainSha: string,
     reproduce: NonNullable<SweepDeps["reproduceFailingTestsOnMain"]>) => {
-    const missing = reproductionFiles.filter((file) => !reproductionCache.has(probeCacheKey(mainSha, file)));
+    const known = probesOf(pr);
+    const missing = reproductionFiles.filter((file) => !known.has(probeCacheKey(mainSha, file)));
     if (deps.detachBaseProbe === true && missing.length > 0 && reproductionFiles.length <= BASE_REPRODUCTION_MAX_FILES) {
-      const flightKey = baseProbeFlightKey(mainSha, missing);
+      const flightKey = baseProbeFlightKey(mainSha, missing, failingTestTitles(pr.ciFailures ?? []));
       type ProbeRow = Awaited<ReturnType<typeof probeMainNow>>;
       let work = baseProbesInFlight.get(flightKey) as Promise<ProbeRow | undefined> | undefined;
       if (work === undefined) {
@@ -30415,6 +30418,7 @@ async function runSweepPinned(
   };
   const probeMainNow = async (pr: OpenPrView, reproductionFiles: readonly string[], missing: readonly string[], mainSha: string,
     reproduce: NonNullable<SweepDeps["reproduceFailingTestsOnMain"]>) => {
+    const known = probesOf(pr);
     let probed: BaseProbeResult = [];
     try {
       if (reproductionFiles.length > BASE_REPRODUCTION_MAX_FILES) probed = Object.assign([], { reason: "too many test files" });
@@ -30424,7 +30428,7 @@ async function runSweepPinned(
       probed = baseProbeSetupFailure(missing, reason);
     }
     const files = probed.reason === undefined ? reproductionFiles.map((file): BaseProbeFile => {
-      const cached = reproductionCache.get(probeCacheKey(mainSha, file));
+      const cached = known.get(probeCacheKey(mainSha, file));
       const result = cached ? { ...cached, cached: true } : probed.find((probe) => probe.file === file) ??
         { file, outcome: "unrunnable", duration_ms: 0, cached: false, reason: "probe returned no outcome" };
       return probed.setup_error !== undefined && result.outcome === "unrunnable" ?
@@ -30436,7 +30440,7 @@ async function runSweepPinned(
       ...(probed.setup_error === undefined ? {} : { setup_error: boundedBaseProbeReason(probed.setup_error) }),
       ...(probed.reason === undefined ? {} : { reason: boundedBaseProbeReason(probed.reason) }) };
     appendLine(deps.ledgerPath, { ...row, step: "sweep.base_reproduction" });
-    if (probed.setup_error === undefined) for (const file of files) reproductionCache.set(probeCacheKey(mainSha, file.file), file);
+    if (probed.setup_error === undefined) for (const file of files) rememberProbe(reproductionCache, mainSha, file);
     return row;
   };
   // W1-T8396 — every refresh step, keyed by PR and red, and the refusals already decided.
@@ -35568,7 +35572,8 @@ async function runSweepPinned(
               // One probe per head and tip: a setup failure is not in the probe cache, and must not run again every pass.
               const answered = baseRed.kind !== "refresh" ? undefined : ledgerLines.findLast((line) => line.step === "sweep.base_reproduction" &&
                 line.pr_number === pr.prNumber && line.head_sha === pr.headSha && line.main_sha === mainTipSha && Array.isArray(line.files) &&
-                (files.length > BASE_REPRODUCTION_MAX_FILES || files.every((file) => (line.files as BaseProbeFile[]).some((probe) => probe?.file === file))));
+                (files.length > BASE_REPRODUCTION_MAX_FILES || files.every((file) =>
+                  (line.files as BaseProbeFile[]).some((probe) => probe?.file === file && probeAnswers(probe, failingTestTitles(failures))))));
               // This head's own answer puts rule-checks in main's census, and still decides: a refused refresh stays refused.
               if (baseRed.kind === "refresh" && mainTipSha !== undefined && deps.reproduceFailingTestsOnMain &&
                   ((baseRed.check === RULE_CHECKS_CHECK && answered !== undefined) ||
@@ -35933,7 +35938,7 @@ async function runSweepPinned(
               // verdict main already has costs no wait and still decides the pass.
               let mainCannotFail = false;
               const named = mainTipSha !== undefined && deps.reproduceFailingTestsOnMain && deps.readPrFileStatuses &&
-                reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
+                reproductionFiles.some((file) => !probesOf(pr).has(probeCacheKey(mainTipSha, file)))
                 ? pathsNamedByRuleSuiteRed(reproductionFiles, ciFailuresForFix) : undefined;
               const eachNames = (paths: readonly string[]) => named!.every((block) => block.some((path) => paths.includes(path)));
               if (named !== undefined && (pr.changedFiles === undefined || eachNames(pr.changedFiles))) {
@@ -35947,11 +35952,13 @@ async function runSweepPinned(
               }
               if (reproductionFiles.length > 0 && !mainCannotFail && mainTipSha !== undefined && deps.reproduceFailingTestsOnMain) {
                 // W1-T18996, W1-T19709: a later main cannot have caused a red this head already had, so a finished probe that was clear, only timed out or showed one file passing is not run again.
-                const standing = reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
-                  ? standingProbe(reproductionHistory, pr, reproductionFiles) : undefined;
+                const unprobed = reproductionFiles.some((file) => !probesOf(pr).has(probeCacheKey(mainTipSha, file)));
+                const stood = unprobed ? standingProbe(reproductionHistory, pr, reproductionFiles) : undefined;
+                const titles = failingTestTitles(ciFailuresForFix);
+                const standing = stood?.files.every((probe) => probeAnswers(probe, titles)) ? stood : undefined;
                 if (standing !== undefined) extraDisposedFields = { ...extraDisposedFields, main_probe_standing: standing.main_sha };
                 // Main moved while this head's probe runs: wait for that answer. One that does not stand is asked again after it.
-                const runningAt = standing === undefined && reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
+                const runningAt = standing === undefined && unprobed
                   ? baseProbeRunningAt(pr, reproductionFiles) : undefined;
                 const awaitsEarlierMain = runningAt !== undefined && runningAt !== mainTipSha;
                 const row = standing !== undefined
@@ -36999,7 +37006,7 @@ async function runSweepPinned(
                 }
               } else if (deps.depReview) {
                 const refresh = dependabotRefreshVerdict(decideBaseRed(pr, mainLatestRun, baseRedHistory),
-                  fixedOnMainTestFiles(pr, mainTipSha, deps.behindMainByPr, reproductionCache, formerlyFailingOnMain),
+                  fixedOnMainTestFiles(pr, mainTipSha, deps.behindMainByPr, probesOf(pr), formerlyFailingOnMain),
                   failingTestFilesChangedOnMain(pr, deps.behindMainByPr, deps.baseChangedFilesByPr));
                 if (refresh.kind === "wait" && !baseRedHistory.stoodDown.has(`${pr.prNumber}@${pr.headSha}`)) {
                   appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber,
