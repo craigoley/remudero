@@ -43,22 +43,36 @@ ROWS="$(timeout --kill-after=2s 60s az storage blob list --auth-mode login --acc
   --container-name "$CONTAINER" --prefix "$PREFIX" --num-results '*' --output tsv --only-show-errors \
   --query "[?ends_with(name, '.csv')].[properties.lastModified, name]" 2>/dev/null)" \
   || fail "the export container could not be listed"
-BLOB="$(printf '%s\n' "$ROWS" | awk -F '\t' 'NF == 2 { dir=$2; sub(/\/[^\/]*$/, "", dir); print dir "\t" $1 "\t" $2 }' \
-  | LC_ALL=C sort | tail -n 1 | cut -f 3)"
+# "<month folder>\t<written>\t<blob>", oldest first.
+FILES="$(printf '%s\n' "$ROWS" | awk -F '\t' 'NF == 2 { dir=$2; sub(/\/[^\/]*$/, "", dir); print dir "\t" $1 "\t" $2 }' | LC_ALL=C sort)"
+BLOB="$(tail -n 1 <<< "$FILES" | cut -f 3)"
 [ -n "$BLOB" ] || fail "the container holds no export file"
-NAME="${BLOB##*/}"
-[[ "$NAME" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.csv$ ]] || fail "the newest export has an unexpected file name"
-if [ -s "$DEST/$NAME" ]; then echo "cost-export-copy: $NAME is already here"; exit 0; fi
 
-# The partial name does not end in .csv, so core never reads a file that is still arriving.
-PART="$(mktemp "$DEST/.copying.XXXXXX")"
-timeout --kill-after=5s 300s az storage blob download --auth-mode login --account-name "$ACCOUNT" \
-  --container-name "$CONTAINER" --name "$BLOB" --file "$PART" --overwrite --no-progress --output none \
-  --only-show-errors >/dev/null 2>&1 || fail "the download of $NAME failed"
-[ -s "$PART" ] || fail "the download of $NAME is empty"
-touch "$PART"
-mv -f -- "$PART" "$DEST/$NAME"
-PART=""
-# Each file holds the whole month so far, so an older copy of the same export is no longer needed.
-find "$DEST" -maxdepth 1 -type f -name 'rmd-daily-actual-cost_*.csv' ! -name "$NAME" -delete
-echo "cost-export-copy: copied $NAME"
+# fetch <blob> <prefix for the local name>: copy it unless it is here, then drop this job's older copy under that prefix.
+fetch() {
+  local blob="$1" name="${1##*/}" local_name
+  [[ "$name" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*\.csv$ ]] || fail "the newest export has an unexpected file name"
+  local_name="$2$name"
+  if [ -s "$DEST/$local_name" ]; then echo "cost-export-copy: $local_name is already here"; return 0; fi
+  # The partial name does not end in .csv, so core never reads a file that is still arriving.
+  PART="$(mktemp "$DEST/.copying.XXXXXX")"
+  timeout --kill-after=5s 300s az storage blob download --auth-mode login --account-name "$ACCOUNT" \
+    --container-name "$CONTAINER" --name "$blob" --file "$PART" --overwrite --no-progress --output none \
+    --only-show-errors >/dev/null 2>&1 || fail "the download of $name failed"
+  [ -s "$PART" ] || fail "the download of $name is empty"
+  touch "$PART"
+  mv -f -- "$PART" "$DEST/$local_name"
+  PART=""
+  # Each file holds the whole month so far, so an older copy of the same export is no longer needed.
+  find "$DEST" -maxdepth 1 -type f -name "${2:+whole-month-*_}rmd-daily-actual-cost_*.csv" ! -name "$local_name" -delete
+  echo "cost-export-copy: copied $local_name"
+}
+
+fetch "$BLOB" ""
+
+# A month's last day has no later day in its own file, so core cannot see from the file that the day is whole. Azure
+# rewrites the finished month in the first five days of the next one. Take the newest such file that was written after the
+# 1st, a full day past the month's end, and say so in its name. Azure's own write time decides, never this copy's.
+WHOLE="$(awk -F '\t' '{ end=$1; sub(/.*-/, "", end); at=$2; gsub(/-/, "", at); at=substr(at, 1, 8)
+  if (end ~ /^[0-9]+$/ && length(end) == 8 && at ~ /^[0-9]+$/ && at > end && substr(at, 7, 2) != "01") print end "\t" $3 }' <<< "$FILES" | tail -n 1)"
+if [ -n "$WHOLE" ]; then fetch "${WHOLE#*$'\t'}" "whole-month-${WHOLE%%$'\t'*}_"; fi
