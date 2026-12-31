@@ -16,8 +16,8 @@ import { stringify } from "yaml";
 import { armIfVerdictPermitsAsync } from "#src/lib/arm-auto-merge.js";
 import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand, guidanceArms, guidanceDrafterOf, guidanceRouting, modelGuidanceEvidence, projectFlowRow, unavailableLedger,
   type FieldTrialsConsent, type FieldTrialsLedgerRead } from "#src/lib/field-trials-flow.js";
-import { buildModelGuidance, guidanceCell, guidanceCopyDrafter, INTERNAL_LANE_NAMES, INTERNAL_RE, lintPublicCopy, publicModelId,
-  publicModelName, RANKING_RE, routingPositions, type GuidanceUnit, type ModelGuidance, type ModelGuidanceInput, type ModelGuidanceResult } from "#src/lib/field-trials-model-guidance.js";
+import { buildModelGuidance, guidanceCell, guidanceCopyDrafter, INTERNAL_LANE_NAMES, INTERNAL_RE, lintPublicCopy, publicModelId, refusedPublicWord,
+  publicModelName, RANKING_RE, routingPositions, SITE_INTERNAL_WORDS, SITE_RANKING_WORDS, type GuidanceUnit, type ModelGuidance, type ModelGuidanceInput, type ModelGuidanceResult } from "#src/lib/field-trials-model-guidance.js";
 import { emptyRepoStore, parseGithubStore, type GithubPull, type GithubRepoStore } from "#src/lib/field-trials-github.js";
 import { buildGuidanceFromSite, SITE_CONSENTED_DATA_BRANCH, SITE_CONSENTED_DATA_FILES, SITE_GUIDANCE_BRANCH, SITE_GUIDANCE_FILE, SITE_GUIDANCE_STAGE_SCRIPT,
   SITE_IMPORT_BRANCH, SITE_STAGE_SCRIPT, siteImportBranchFor, syncFieldNoteSiteImport,
@@ -528,4 +528,48 @@ test("W1-T10878 the drafter asks a cheap mount once, with no tools and no intern
   assert.deepEqual(await guidanceDrafterOf({ repoRoot: REPO_ROOT, root: outDir, outDir, day: "2026-10-27", mount: after.synthesis.inbox_draft, spawn: reply({}) })(request), COPY);
   assert.deepEqual([seen.at(-1)!.runId, seen.at(-1)!.settingsFile], ["guidance-copy-2026-10-27", join(outDir, "model-guidance-worker-settings.json")]);
   assert.match(readFileSync(seen.at(-1)!.settingsFile, "utf8"), new RegExp(`${REPO_ROOT.replace(/\/$/, "")}/hooks`));
+});
+
+/** A site stage that refuses every release with a card that holds `word`, as the site's own importer does. */
+const REFUSING = (word: string) => `import { readFileSync, writeFileSync } from "node:fs";
+const [, , , candidate, summary] = process.argv;
+const release = readFileSync(candidate, "utf8");
+if (release.includes(${JSON.stringify(word)})) { console.log(JSON.stringify({ outcome: "refused", reason: "public copy" })); process.exit(1); }
+writeFileSync("data/model-guidance.json", release);
+writeFileSync(summary, "### Acceptance\\n- kept\\n");
+console.log(JSON.stringify({ outcome: "staged" }));
+`;
+
+test("W1-T20333 criterion 1: a text with a word that the site refuses costs only its own card, and the refresh row names the word", async () => {
+  for (const word of [...SITE_RANKING_WORDS, ...SITE_INTERNAL_WORDS]) assert.notEqual(lintPublicCopy(`Check it ${word}y first.`), null, word);
+  assert.deepEqual(refusedPublicWord("Check the result after an Escalation."), { reason: "internal-token", word: "escalation" });
+  assert.equal(refusedPublicWord("Check the result."), undefined);
+  const { guidance, copy } = await built({ draftCopy: async ({ modelId }) => modelId === SOL ? { ...COPY, role: "Takes work after an escalation." } : COPY });
+  assert.equal(guidance.models.some(({ modelId }) => modelId === SOL), false);
+  assert.ok(guidance.models.length > 0);
+  assert.deepEqual(copy.find(({ modelId }) => modelId === SOL), { modelId: SOL, copy: "withheld", reason: "copy-lint: internal-token (escalation)" });
+});
+
+test("W1-T20333 criterion 2: a card that only the site refuses is left out, and the other cards still go to the owner", async (t) => {
+  const odd = "Takes work with a newword.";
+  const draftCopy = async ({ modelId }: { modelId: string }) => modelId === SOL ? { ...COPY, role: odd } : COPY;
+  const remote = recordedPublish();
+  const pass = await importPass(t, { published: null, note: true, script: REFUSING("newword"), draftCopy, remote });
+  assert.deepEqual(pass.heads(), [SITE_CONSENTED_DATA_BRANCH, SITE_GUIDANCE_BRANCH], "the figures leave as before");
+  const { files, body } = pass.pulls.get(SITE_GUIDANCE_BRANCH)!;
+  const release = JSON.parse(files.get(SITE_GUIDANCE_FILE)!) as ModelGuidance;
+  assert.ok(release.models.length > 0);
+  assert.equal(release.models.some(({ modelId }) => modelId === SOL), false);
+  assert.equal(release.changes.some(({ modelId }) => modelId === SOL), false, "a change names only a model with a card");
+  assert.ok(body.includes(`${SOL}: card withheld (copy failed lint)`));
+  assert.equal(body.includes("newword"), false, "the refused text stays out of the pull request");
+  const said = (pass.guidance as { copy: { modelId: string; copy: string; reason?: string }[] }).copy.find(({ modelId }) => modelId === SOL)!;
+  assert.deepEqual([said.copy, said.reason!.includes(odd)], ["withheld", true], "the private refresh row holds the text");
+
+  // The next day the open pull request already holds every card that the site takes, so nothing is pushed.
+  const next = await importPass(t, { published: null, script: REFUSING("newword"), draftCopy, remote, nowIso: new Date(Date.parse(NOW) + 86_400_000).toISOString() });
+  assert.deepEqual([next.reason, remote.pulls.get(SITE_GUIDANCE_BRANCH)!.pushes], ["open-pr-text-stands", 1]);
+
+  const none = await importPass(t, { published: null, script: REFUSING("newword"), draftCopy: async () => ({ ...COPY, role: odd }) });
+  assert.deepEqual([none.heads(), none.reason], [[], 'site-stage-exit-1: {"outcome":"refused","reason":"public copy"}'], "no card is left to send");
 });

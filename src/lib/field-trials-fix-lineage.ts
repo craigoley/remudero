@@ -38,6 +38,19 @@ function skipReason(reason: string): string {
   return "other-unavailable";
 }
 
+interface PublicCounts {
+  rows: readonly { arm: string; cases: number; passes: number }[];
+  pairs: readonly { armA: string; armB: string; bothPass: number; bothFail: number; onlyA: number; onlyB: number }[];
+}
+/** Whether a finished file counts more cases, passes or fails of an arm in a comparison than its rows show: the rest is a withheld row. */
+export function revealsWithheldCases({ rows, pairs }: PublicCounts): boolean {
+  const exceeds = (arm: string, passes: number, fails: number) => {
+    const own = rows.filter(r => r.arm === arm);
+    return passes > own.reduce((sum, r) => sum + r.passes, 0) || fails > own.reduce((sum, r) => sum + r.cases - r.passes, 0);
+  };
+  return pairs.some(p => exceeds(p.armA, p.bothPass + p.onlyA, p.bothFail + p.onlyB) || exceeds(p.armB, p.bothPass + p.onlyB, p.bothFail + p.onlyA));
+}
+
 export function deriveFixLineageInput(lines: readonly Row[]) {
   const replay = lines.filter(r => r.step === STEPS[0] && typeof r.ts === "string" && Number.isFinite(Date.parse(r.ts)));
   const complete = completedFixLineageRows([...lines.filter(r => r.step === STEPS[1]), ...replay]);
@@ -54,6 +67,7 @@ export function deriveFixLineageInput(lines: readonly Row[]) {
     pools.set(key, [...pools.get(key) ?? [], row]);
   }
   let withheldRows = 0;
+  const shown = [...pools.values()].flatMap(pool => pool.length < FIX_LINEAGE_MIN_CASES ? [] : pool);
   const rows = [...pools.values()].flatMap(pool => {
     if (pool.length < FIX_LINEAGE_MIN_CASES) { withheldRows++; return []; }
     return [{ arm: siteArm(pool[0]!.arm), fixerModel: decisionModelsSiteId(pool[0]!.fixer_model as string), cases: pool.length,
@@ -70,16 +84,21 @@ export function deriveFixLineageInput(lines: readonly Row[]) {
     count.count++;
     skips.set(key, count);
   }
-  const skipped = [...skips.values()].filter(r => { if (r.count >= FIX_LINEAGE_MIN_CASES) return true; withheldRows++; return false; })
+  const manySkips = [...skips.values()].filter(r => { if (r.count >= FIX_LINEAGE_MIN_CASES) return true; withheldRows++; return false; })
     .sort((a, b) => ARM_ORDER.indexOf(a.arm) - ARM_ORDER.indexOf(b.arm) || a.reason.localeCompare(b.reason));
-  const pairs = fixLineagePairs(graded).filter(p => {
+  // The arms replay the same cases, so shown skip counts would give a withheld count away: all of them, or none.
+  const allShown = shown.length + manySkips.reduce((sum, r) => sum + r.count, 0) === settled.length;
+  const skipped = allShown ? manySkips : [];
+  // Only cases of shown rows: a pair total above its row's cases would tell how many a withheld row has.
+  const pairs = fixLineagePairs(shown).filter(p => {
     if (p.pairs >= FIX_LINEAGE_MIN_CASES) return true;
     if (p.pairs > 0) withheldRows++;
     return false;
   }).map(p => ({ armA: siteArm(p.left), armB: siteArm(p.right), bothPass: p.bothPass, bothFail: p.bothFail,
     onlyA: p.paidOnly, onlyB: p.controlOnly, mcnemarP: p.pValue }));
-  // The site has nothing to show without a graded row, and refuses the file.
-  if (rows.length === 0) return { state: "withheld" as const, reason: "no-row-reaches-the-case-minimum" };
+  // The site has nothing to show without a graded row, and refuses the file. A file that gives a withheld row away stays home alone.
+  const refusal = rows.length === 0 ? "no-row-reaches-the-case-minimum" : revealsWithheldCases({ rows, pairs }) ? "a-comparison-reveals-a-withheld-row" : undefined;
+  if (refusal) return { state: "withheld" as const, reason: refusal };
   const asOf = replay.map(r => fixedClock(Date.parse(r.ts as string)).iso()).sort().at(-1)!;
   return { state: "derived" as const, input: { asOf, rows, pairs, skipped }, withheldRows };
 }
