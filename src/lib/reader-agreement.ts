@@ -3,6 +3,7 @@ import { open, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { instanceBoardSnapshotSeed, OPEN_SNAPSHOT_RESAVE_MS } from "./board-snapshot-cache.js";
 import { appendLedger } from "./ledger.js";
+import { HeldTaskLines } from "./held-task-lines.js";
 import { createGithubKeepWarm } from "./github-refresh-pacer.js";
 import { readLedgerUnionRawLinesAsync, rotationStatKey, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerUnionRawRead, type LedgerUnionRawReadOptions } from "./ledger-union.js";
 import { TASK_STATUSES, type Plan } from "./plan.js";
@@ -60,7 +61,7 @@ function deployInstance(row: Row): string {
 }
 
 /** W1-T9981: what one reader's pre-parse filter was offered and kept, as the `reader.agreement` row reports it. */
-interface ReaderStats { scanned: number; kept: number }
+interface ReaderStats { scanned: number; kept: number; queueHeld?: { archives: number; bytes: number } }
 
 /** W1-T9981: one reader's walk of its window. A figure reads only a few steps and the halted tasks' rows, but the
  *  orphan rule and the plan projection take "now" from the newest `ts` anywhere, so that line is kept as well. */
@@ -150,7 +151,7 @@ interface HeldPass {
   keep: (line: string) => boolean;
   heldLines: HeldLines;
   /** Holds what the read took from each archive it read whole, and lets go of those outside its window. */
-  finish: (unread: readonly string[]) => void;
+  finish: (unread: readonly string[]) => void | Promise<void>;
 }
 
 /** One reader's archives, held in memory between checks. An archive never changes once written (its size and mtime are
@@ -399,6 +400,15 @@ export function independentQueueGateway(owner: string, repo: string): GitHub {
  *  refuse a credit. A merged task's status is final, so none of its other rows is read. */
 const CREDIT_STEP_TOKENS = [...PROJECTION_STEP_READS, "correction.provenance"].map(token);
 
+/** By ledger, the queued count's own lines of each archive, so a check opens only the archives cut since the last one. */
+const queueLines = new Map<string, HeldTaskLines>();
+
+function queueLinesOf(ledgerPath: string): HeldTaskLines {
+  let held = queueLines.get(ledgerPath);
+  if (!held) queueLines.set(ledgerPath, held = new HeldTaskLines(holdsAnyOf(CREDIT_STEP_TOKENS)));
+  return held;
+}
+
 /** By ledger, the tasks that the saved credit names and a projection still left unmerged (an override, a revert). */
 const refusedCredits = new Map<string, Set<string>>();
 
@@ -406,7 +416,7 @@ const refusedCredits = new Map<string, Set<string>>();
  *  window. One whose credit the projection refuses has its rows read too, now and by every later check. */
 async function projectedQueueCount(
   plan: Plan, ledgerPath: string, github: GitHub,
-  readNaming: (names: (line: string) => boolean) => Promise<Row[]>,
+  readNaming: (tasks: Plan["tasks"]) => Promise<Row[]>,
 ): Promise<number> {
   const refused = refusedCredits.get(ledgerPath) ?? new Set<string>();
   refusedCredits.set(ledgerPath, refused);
@@ -414,7 +424,7 @@ async function projectedQueueCount(
   const credited = new Set(plan.tasks.map(task => task.id)
     .filter(id => !refused.has(id) && (saved[id]?.trailer ?? saved[id]?.["head-branch"]) !== undefined));
   for (;;) {
-    const rows = await readNaming(namesPlanTask({ tasks: plan.tasks.filter(task => !credited.has(task.id)) }));
+    const rows = await readNaming(plan.tasks.filter(task => !credited.has(task.id)));
     const projections = projectPlan(plan, { ledgerPath, readLedger: () => rows, github, writeCreditStore: () => {} });
     if (github.readFailed?.()) throw new Error("independent queue projection is unavailable");
     const unmerged = [...credited].filter(id => projections.get(id)?.merged !== true);
@@ -433,15 +443,34 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
   const scan: WindowScan = { scanned: 0 };
   // Each pass parses only the lines it kept, and its raw lines are dropped once parsed.
   // With `tokens`, an archive already read for them answers from memory.
-  const readRows = async (keep: (line: string) => boolean, tokens?: string[]): Promise<Row[]> => {
+  const readRows = (keep: (line: string) => boolean, tokens?: string[]): Promise<Row[]> => {
     const held = tokens && !options.independentCorpus
       ? heldBy("independent", options.ledgerPath).pass(scan, tokens, keep, tokens === FIGURE_STEP_TOKENS) : undefined;
+    return readWindow(held?.keep ?? keep, held);
+  };
+  /** The rows of the credit steps and those naming one of `tasks`, with the window's newest row for its `ts`. */
+  const readTaskRows = async (tasks: Plan["tasks"]): Promise<Row[]> => {
+    if (options.independentCorpus) return readRows(keepNamed(scan, CREDIT_STEP_TOKENS, namesPlanTask({ tasks })));
+    const lines = queueLinesOf(options.ledgerPath);
+    const pass = lines.pass(new Set(tasks.map(task => task.id)), scan);
+    let newestRead = false;
+    const rows = await readWindow(line => {
+      const kept = pass.keep(line);
+      if (line !== scan.newestLine) return kept;
+      newestRead = true;
+      return true;
+    }, pass);
+    stats.queueHeld = lines.held;
+    if (!newestRead && scan.newestLine !== undefined) rows.push(JSON.parse(scan.newestLine) as Row);
+    return rows;
+  };
+  const readWindow = async (keep: (line: string) => boolean, held?: HeldPass): Promise<Row[]> => {
     const window: LedgerUnionRawReadOptions & { heldLines?: HeldLines } = {
       liveFirst: true, order: "newest-first", rotationWindowMs: STATUS_BOARD_WINDOW_MS,
-      minRotations: STATUS_BOARD_MIN_ROTATIONS, refuseIncomplete: true, keep: held?.keep ?? keep, heldLines: held?.heldLines,
+      minRotations: STATUS_BOARD_MIN_ROTATIONS, refuseIncomplete: true, keep, heldLines: held?.heldLines,
     };
     const union = await read(dirname(options.ledgerPath), window);
-    held?.finish(union.unread);
+    await held?.finish(union.unread);
     stats.scanned = scan.scanned;
     if (!union.ok || !union.liveFileRead || union.unclassified.length) throw new Error("independent ledger corpus is incomplete");
     if (scan.malformed !== undefined) throw scan.malformed;
@@ -477,8 +506,7 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
     github.warm?.();
     // W1-T6246: a cross-check never waits on GitHub. Until the off-loop walk has fresh facts the figure is absent.
     if (github.factsStale?.() !== false) return { dispatchStreaks, healthyDeploys, openPrCount, queuedTaskCount };
-    queuedTaskCount = await projectedQueueCount(options.plan, options.ledgerPath, github,
-      names => readRows(keepNamed(scan, CREDIT_STEP_TOKENS, names)));
+    queuedTaskCount = await projectedQueueCount(options.plan, options.ledgerPath, github, readTaskRows);
   }
   return { dispatchStreaks, healthyDeploys, openPrCount, queuedTaskCount };
 }
@@ -521,6 +549,7 @@ export async function checkReaderAgreement(options: ReaderAgreementOptions): Pro
       queued_figure: board.queuedTaskCount !== undefined && independent.queuedTaskCount !== undefined ? "compared"
         : !options.plan ? "no-plan" : board.queuedTaskCount === undefined ? "no-status-cache" : "stale-facts",
       lines_scanned: per(stats => stats.scanned), rows_kept: per(stats => stats.kept),
+      ...(independentStats?.queueHeld ? { queue_lines_held: independentStats.queueHeld } : {}),
       heap_used_before_bytes: heapUsedBefore, heap_used_after_bytes: heapUsedAfter,
       duration_ms: Math.round(performance.now() - started), disagreements: findings.length,
     });
