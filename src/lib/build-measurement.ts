@@ -69,6 +69,7 @@ export function keepBuildMeasurement(
     })}\n`, { mode: 0o600 });
     return undefined;
   } catch (error) {
+    // Answered, not thrown: the harvest's row names it and the round carries on.
     return String((error as Error)?.message ?? error);
   }
 }
@@ -84,6 +85,7 @@ export function measurementForJudges(stateDir: string, task: { id: string; desig
     }
     return { state: "recorded", text, run_id, recorded_at, ...(typeof pr_url === "string" ? { pr_url } : {}) };
   } catch (error) {
+    // Only an absent file means that nothing was recorded; every other failure is named to the judge.
     if ((error as NodeJS.ErrnoException).code === "ENOENT") return asksForMeasurement(task.design) ? { state: "none" } : undefined;
     return { state: "unreadable", why: String((error as Error).message) };
   }
