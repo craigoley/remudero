@@ -286,8 +286,7 @@ function onlyForwards(text: string, symbol: string): boolean {
 
 /**
  * W1-T20473: the functions that each task's design names and that left its declared files, at `rev`. One grep answers for
- * every task. A named function that no declared file declares is not reported: designs also name what they only call. On
- * 2026-12-31 all 24 waiting tasks of that shape named functions that had never been in their files.
+ * every task. A named function that no declared file declares is not reported: designs also name what they only call.
  */
 export async function movedFunctions(tasks: readonly PinningTask[], codeRoot: string, rev: string): Promise<MovedFunction[]> {
   const named = tasks.map((task) => ({ task, src: declaredSrcPaths(task),

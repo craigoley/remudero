@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import type { TaskFileInput } from "#src/lib/feedback-landing.js";
 import type { GardenerDeps } from "#src/lib/gardener.js";
 import { grepProofHolds, planGardenEdit, planGardenSpec, productionPlanGardenOps, type PlanGardenAction, type PlanGardenOps } from "#src/lib/plan-gardener.js";
+import { movedFunctions } from "#src/lib/pinning-tests.js";
 import { mergePlanBlobs } from "#src/lib/plan.js";
 import { originWithClone, gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -104,6 +105,10 @@ test("W1-T20473 criterion 2: a function with two possible homes gets no proposal
 
   const unread = await garden(t, { "W1-T1": { design: "Change fixRound." } }, { claimedIds: async () => { throw new Error("origin is unreachable"); } });
   assert.deepEqual([unread.actions, unread.scorecard.movedCodeUnreadable], [[], "origin is unreachable"], "with its claims unread, no task is touched");
+  const unknown = await garden(t, { "W1-T1": { design: "Add newHelper." } });
+  assert.deepEqual([unknown.actions, unknown.scorecard.movedCodeUnreadable], [[], undefined], "a function that no file holds yet has not moved");
+  const { dir } = gitRepo({ scope: t });
+  await assert.rejects(movedFunctions([{ id: "W1-T1", files: ["src/main.ts"], design: "Change fixRound." } as Parameters<typeof movedFunctions>[0][number]], dir, "refs/remotes/origin/none"));
   assert.equal("movedWithoutOneHome" in (await garden(t, { "W1-T1": { design: "Change parseBoth." } }, { claimedIds: undefined })).scorecard, false);
 });
 
