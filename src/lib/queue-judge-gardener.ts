@@ -1023,6 +1023,23 @@ export async function queueJudgeInventory(sources: QueueJudgeSources, deps: Pick
   const { moves: proposed, malformed } = reading;
   const checked = checkMoves(proposed, packs, judged);
   for (const r of checked.refused) deps.log("queue_judge.row_refused", { task_id: r.id, reason: r.reason });
+  // Retry duplicate-only answers once; mixed validation failures keep their existing disposition.
+  const duplicates = new Set(checked.refused.filter((r) => r.reason === "proposed twice").map((r) => r.id));
+  if (duplicates.size > 0 && malformed.length === 0 && checked.refused.every((r) => r.reason === "proposed twice")) {
+    const retryPacks = new Map([...judged].filter(([id]) => duplicates.has(id)));
+    const retryPrompt = fit.prompt.split("\n").filter((line) => !line.startsWith('{"id":') || duplicates.has(JSON.parse(line).id)).join("\n")
+      .replace(START_WINDOW_INSTRUCTION, "Retry: proposed twice; one move/task. starts_within: numeric hours > 0.");
+    const retry = await ask(retryPrompt);
+    const corrected = checkMoves(retry.moves, packs, retryPacks);
+    for (const r of corrected.refused) deps.log("queue_judge.row_refused", { task_id: r.id, reason: r.reason });
+    checked.accepted = [...checked.accepted.filter((a) => !duplicates.has(a.target)), ...corrected.accepted];
+    checked.escalate = [...checked.escalate.filter((a) => !duplicates.has(a.target)), ...corrected.escalate];
+    checked.refused.push(...corrected.refused);
+    if (retry.moves.length + retry.malformed.length > 0 && corrected.accepted.length + corrected.escalate.length === 0 && corrected.refused.length === retry.moves.length) {
+      deps.log(UNAVAILABLE_STEP, { reason: "every duplicate correction was refused" });
+      throw new QueueJudgeUnavailableError("every duplicate correction was refused");
+    }
+  }
   if (proposed.length + malformed.length > 0 && checked.accepted.length + checked.escalate.length === 0 && checked.refused.length === proposed.length) {
     deps.log(UNAVAILABLE_STEP, { reason: `every proposed row was refused: ${[...malformed.map((r) => `${r.id ?? "?"}: ${r.reason}`), ...checked.refused.map((r) => `${r.id}: ${r.reason}`)].join("; ")}` });
     throw new QueueJudgeUnavailableError("every proposed row was refused");
