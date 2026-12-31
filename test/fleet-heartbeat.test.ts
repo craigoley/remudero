@@ -51,7 +51,8 @@ function sub(call: Call): string {
   return call.argv[i] ?? "";
 }
 
-// The probe directly shifts only this process's clocks, including its stat results (W1-T6035).
+// The probe shifts only THIS process's clocks, including stat results (W1-T6035).
+// A child process's clock still does not move.
 // Read `date -u` through PATH as the heartbeat subprocess does, so both pick up the probe's
 // `date` shim when present (W1-T17723). Keep milliseconds like appendLedger does.
 function fixtureClock(): (msAgo: number) => string {

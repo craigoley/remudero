@@ -635,7 +635,8 @@ function printWithPaths(stateDir: string, credDir: string, scriptPath = SCRIPT, 
   return { out: r.stdout ?? "", status: r.status ?? -1 };
 }
 
-// The probe directly shifts only this process's clocks, including its stat results (W1-T6035).
+// The probe shifts only THIS process's clocks, including stat results (W1-T6035).
+// A child process's clock still does not move.
 // `deploy/host-update.sh` gets its time from `date` on PATH. Use the same command so both pick up
 // the probe's `date` shim when present (W1-T17723). Read it for each fixture to avoid using a
 // module-load timestamp that may age during a long coverage shard.
