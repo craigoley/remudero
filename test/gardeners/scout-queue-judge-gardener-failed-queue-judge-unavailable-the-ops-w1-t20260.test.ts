@@ -72,6 +72,8 @@ test("W1-T20260: queue-judge.gardener_failed no longer recurs", { timeout: 30_00
     assert.deepEqual(inventory.plan?.all.map((task) => task.id).sort(), ["W1-T1", "W1-T2"]);
     assert.deepEqual(inventory.plan?.open.map((task) => task.id), ["W1-T2"]);
     assert.equal(inventory.plan?.known?.has("W1-T1"), true);
+    assert.equal(inventory.plan?.shards.has("W1-T1"), false, "the public record about to leave takes no edit");
+    assert.equal(inventory.plan?.ops?.shards.has("W1-T1"), false, "nor does its ops copy");
     assert.equal(inventory.plan?.ops?.pin, pin);
     assert.deepEqual(inventory.moves, []);
   }
@@ -86,6 +88,7 @@ test("W1-T20260: queue-judge.gardener_failed no longer recurs", { timeout: 30_00
   unlinkSync(join(publicRepo.dir, movingPath));
   const completed = await garden.spec.inventoryAsync!();
   assert.deepEqual(completed.plan?.open.map((task) => task.id).sort(), ["W1-T1", "W1-T2"]);
+  assert.equal(completed.plan?.ops?.shards.has("W1-T1"), true, "a finished move can be edited again");
   assert.deepEqual(judged[3], ["W1-T1", "W1-T2"]);
   const precedingRanking = readFileSync(rankingPath(stateDir), "utf8");
 
