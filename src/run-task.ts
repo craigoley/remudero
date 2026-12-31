@@ -42935,9 +42935,16 @@ export function selfSyncRefusalSink(cmd: string | undefined, rest: string[], led
   };
 }
 
-/** W1-T1134: verbs that cannot dispatch are exempt from freshness refusal, but still ledger a
- * would-be refusal. `preflight` measures this checkout (W1-T2769); `gh-broker` is tree-independent
- * (W1-T11788). `sweep` and `inbox` retain the gate because they dispatch. */
+/** W1-T1134: Explicit verb exemptions from CLI freshness. The gate protects dispatch decisions from
+ * stale plans. A verb-level exemption also covers invocations without `--dry-run`.
+ * `doctor` refuses `--fix`. `status` only writes its cache. `pr-owner` reads host-local ledger state (W1-T3281).
+ * `preflight` must measure this checkout without a sync or a diverged-branch refusal (W1-T2769).
+ * Exporting `RMD_SELF_SYNC_DONE` as a workaround leaked into child self-sync tests, so
+ * `defaultPreflightSpawn` also scrubs this guard.
+ * `gh-broker` is tree-independent. Freshness refusals previously restarted its serve unit and
+ * forced readers onto the 180-second fallback (W1-T11788, 2026-11-08). Exempt runs still assess
+ * freshness and ledger one `self_sync.exempt` on would-be refusals ({@link ledgerFreshnessExemption}).
+ * `sweep` and `inbox` retain the gate because their normal invocations dispatch. `gh` runs earlier in {@link main}. */
 export const READ_ONLY_FRESHNESS_EXEMPT_VERBS: ReadonlySet<string> = new Set(["doctor", "status", "preflight", "pr-owner", "gh-broker"]);
 
 /** W1-T11788 — WHAT THE GATE WOULD HAVE SAID, WITHOUT LETTING IT ACT. Runs the CLI freshness check for an exempt verb with a git runner that stops at
