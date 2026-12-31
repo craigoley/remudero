@@ -194,6 +194,17 @@ export const AUTHORITY_TABLE: readonly AuthorityRow[] = [
       "This inventory grants no provider or execution authority.",
   },
   {
+    id: "remove-handed-start",
+    action: "delete the start branch of a task once its pull request holds the work",
+    module: "src/lib/handed-start.ts",
+    symbol: "removeHandedStart",
+    boundary: "git-push",
+    gate: "always",
+    ledgerSteps: ["implement.handed_start"],
+    verb: "rmd run-task (after the pull request opens)",
+    note: "W1-T20436: no assertLiveWriteAllowed guard wraps this write. It deletes only refs/heads/start-<own task id>, and a force-with-lease at the head the build read leaves a branch that moved since alone.",
+  },
+  {
     id: "restore-checkpoint-branch",
     action: "recreate an absent source branch at its persisted checkpoint head",
     module: "src/cli/commands/run-task-verb.ts",

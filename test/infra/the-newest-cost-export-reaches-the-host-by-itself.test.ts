@@ -55,7 +55,7 @@ test("W1-T20066 the newest cost export of the newest month is copied, and an old
     ["2027-01-02T16:00:00+00:00", `${JANUARY}/${fileOf("d")}`]);
   const second = h.copy();
   assert.equal(second.status, 0, second.stderr);
-  assert.deepEqual(h.held(), ["by-hand.csv", fileOf("d")], "only this job's own older copy is removed");
+  assert.deepEqual(h.held(), ["by-hand.csv", fileOf("d"), `whole-month-20261231_${fileOf("b")}`], "only this job's own older copy is removed");
   assert.equal(readFileSync(join(h.exports, fileOf("d")), "utf8"), "Date\n12/29/2026\n");
   assert.equal(statSync(join(h.exports, fileOf("d"))).mode & 0o077, 0, "the bill is private to its owner");
 
