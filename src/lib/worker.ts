@@ -137,7 +137,7 @@ import { foreignPackage, hashInstallInputs, installHoldsLockedPackages, linkedIn
 import { installCommand, installToolError, resolveInstallTool } from "./install-tool.js";
 import { configuredDependencySeedRoot, primeRefusalReceipt, SEED_PRIME_RECOVERY, seedPrimeChildEnv,
   type DependencyGenerationRefusalReceipt, type DependencySeedResult } from "./dependency-seeds.js";
-import { refreshCanonicalSeed } from "./typecheck-buildinfo.js";
+import { installedTypescriptVersion, modulesOwnerRoot, refreshCanonicalSeed, worktreeBuildInfoPath } from "./typecheck-buildinfo.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { ghExec, ghJson } from "./github-transport.js";
 import type { ClosingReferenceGuardResult } from "./closing-reference-guard.js";
@@ -7661,8 +7661,37 @@ function finishWorktreeAdd(repoDir: string, worktreePath: string, deps: Worktree
   // The clone this tree hangs off runs no typecheck of its own: refresh its seed from the linked install's, so the
   // tree's first `npm run typecheck` starts warm. Silent unless a seed existed and could not be written.
   const seed = refreshCanonicalSeed(worktreePath);
-  if (seed === "mismatch" || seed === "unwritable") deps.log?.("worktree.typecheck_seed_failed", { worktreePath, outcome: seed });
+  if (seed === "mismatch" || seed === "unwritable") deps.log?.("worktree.typecheck_seed_failed", {
+    worktreePath, outcome: seed, observedAfterRefresh: true, ...typecheckSeedFailureObservation(worktreePath),
+  });
   routeFleetTscEntry(repoDir, worktreePath, deps);
+}
+
+// These are observations AFTER refresh, not its decision: a concurrent compiler can replace a donor between reads.
+function typecheckSeedFailureObservation(worktreePath: string): Record<string, unknown> {
+  const compilerVersion = installedTypescriptVersion(worktreePath) ?? null;
+  const donorRoot = modulesOwnerRoot(worktreePath) ?? null;
+  const donor = donorRoot === null ? undefined : worktreeBuildInfoPath(donorRoot);
+  try {
+    const names = donor === undefined ? [] : [basename(donor), ...readdirSync(dirname(donor))
+      .filter((name) => /^rmd-typecheck\.\d+of\d+\.tsbuildinfo$/.test(name)).sort()];
+    const donors = names.map((name) => {
+      const path = join(dirname(donor!), name);
+      let text: string;
+      try { text = readFileSync(path, "utf8"); }
+      catch (error) { return { path, donorVersion: null, reason: "unreadable", error: String(error) }; }
+      let info: unknown;
+      try { info = JSON.parse(text); }
+      catch (error) { return { path, donorVersion: null, reason: "invalid-json", error: String(error) }; }
+      if (info === null || typeof info !== "object") return { path, donorVersion: null, reason: "invalid-object" };
+      const version = (info as { version?: unknown }).version;
+      return { path, donorVersion: typeof version === "string" ? version : null,
+        reason: typeof version !== "string" ? "missing-version" : version !== compilerVersion ? "version-mismatch" : "compatible" };
+    });
+    return { compilerVersion, donorRoot, donors };
+  } catch (error) {
+    return { compilerVersion, donorRoot, reason: "observation-unavailable", error: String(error) };
+  }
 }
 
 /** W1-T9405: only a managed cut may change its linked, fleet-owned install; never an operator/CI donor. */
