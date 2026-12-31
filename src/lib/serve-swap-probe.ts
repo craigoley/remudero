@@ -1,6 +1,6 @@
 /**
  * W1-T13832: after a serve generation swap, serve reads each view in serve mode once, in its own process, and writes
- * what each answered to one serve.swap_probe ledger row. Swap evidence then no longer waits for a client to read views.
+ * what each answered to a serve.swap_probe ledger row. Follow-up rounds measure when stale or failing views recover.
  * The probe reads through the same path GET /v1/views/<name> uses, is bounded in views and time, and never throws.
  */
 import { systemClock, type Clock } from "./clock.js";
@@ -10,6 +10,7 @@ import { appendLedger } from "./ledger.js";
 export const SWAP_PROBE_MAX_VIEWS = 32;
 /** BACKSTOP: a probe still reading by now writes what it has, with probe_failed. */
 export const SWAP_PROBE_TIMEOUT_MS = 10_000;
+export const SWAP_PROBE_SETTLE_DELAYS_MS = [15_000, 60_000, 240_000] as const;
 
 /** Who asked for a view read: a client request, or serve's own probe after a generation swap. */
 export type ViewAnswerSource = "client" | "swap-probe";
@@ -35,6 +36,7 @@ export type SwapProbeRow = {
   run_id: "serve"; task_id: ""; step: "serve.swap_probe";
   trigger: SwapProbeTrigger; generation: number; sha: string; fromSha?: string;
   views: Record<string, SwapProbeViewResult>; ms: number; probe_failed?: string;
+  round?: number; sinceSwapMs?: number; settled?: boolean;
 };
 
 export interface SwapProbeOptions {
@@ -44,6 +46,8 @@ export interface SwapProbeOptions {
   ledgerPath: string;
   /** `<generation>:<trigger>` of each probe already run, so a repeated request is ignored. */
   seen: Set<string>;
+  settle?: { cancel?: () => void };
+  schedule?: (run: () => void, ms: number) => () => void;
   clock?: Clock;
   timeoutMs?: number;
   log?: (step: string, extra: Record<string, unknown>) => void;
@@ -82,47 +86,127 @@ function report(opts: SwapProbeOptions, extra: Record<string, unknown>): void {
   }
 }
 
-/** Reads each served view once and writes one serve.swap_probe row; undefined when it ran before or no view serves. */
-export async function runSwapProbe(request: SwapProbeRequest, opts: SwapProbeOptions): Promise<SwapProbeRow | undefined> {
-  const once = `${request.generation}:${request.trigger}`;
-  if (opts.seen.has(once)) return undefined;
-  opts.seen.add(once);
-  const clock = opts.clock ?? systemClock;
-  const started = clock.now();
-  const views: Record<string, SwapProbeViewResult> = {};
-  const boundMs = opts.timeoutMs ?? SWAP_PROBE_TIMEOUT_MS;
+function scheduleUnref(run: () => void, ms: number): () => void {
+  const timer = setTimeout(run, ms);
+  timer.unref?.();
+  return () => clearTimeout(timer);
+}
+
+async function readWithinBound(clock: Clock, started: number, boundMs: number, read: () => Promise<unknown>): Promise<string | undefined> {
   const bound = armBound(boundMs);
   let failed: string | undefined;
   try {
-    const reader = opts.reader;
-    const served = reader ? reader.names.filter((name) => reader.mode(name) === "serve").slice(0, SWAP_PROBE_MAX_VIEWS) : [];
-    if (!reader || served.length === 0) return undefined;
-    const reads = Promise.all(served.map(async (name) => {
-      const key = probeKey(reader, opts.heldKeys(name), name);
-      if (key === undefined) {
-        views[name] = { key: null, code: "no_key" };
-        return;
-      }
-      views[name] = { key, ...(await reader.read(name, new URLSearchParams(key))) };
-    }));
-    failed = await Promise.race([reads.then(() => undefined, failureText), bound.expired]);
+    failed = await Promise.race([read().then(() => undefined, failureText), bound.expired]);
   } catch (error) {
-    // The probe never throws: a failure is the row's probe_failed reason.
+    // A synchronous reader failure becomes the row's probe_failed reason.
     failed = failureText(error);
   } finally {
     bound.clear();
   }
-  if (failed === undefined && clock.now() - started > boundMs) failed = `timeout after ${boundMs} ms`;
-  const row: SwapProbeRow = {
-    run_id: "serve", task_id: "", step: "serve.swap_probe", trigger: request.trigger, generation: request.generation, sha: request.sha,
-    ...(request.fromSha === undefined ? {} : { fromSha: request.fromSha }),
-    views: { ...views }, ms: clock.now() - started, ...(failed === undefined ? {} : { probe_failed: failed }),
-  };
+  return failed ?? (clock.now() - started > boundMs ? `timeout after ${boundMs} ms` : undefined);
+}
+
+function writeProbe(opts: SwapProbeOptions, row: SwapProbeRow): void {
   try {
     appendLedger(opts.ledgerPath, row);
   } catch (error) {
     // Observation must not take down the generation when its ledger is unavailable; the report says why.
-    report(opts, { reason: String(error), trigger: request.trigger, generation: request.generation });
+    report(opts, { reason: String(error), trigger: row.trigger, generation: row.generation });
   }
+}
+
+/** Reads the served views, writes the initial row, and schedules bounded re-reads of stale or failing answers. */
+export async function runSwapProbe(request: SwapProbeRequest, opts: SwapProbeOptions): Promise<SwapProbeRow | undefined> {
+  const once = `${request.generation}:${request.trigger}`;
+  if (opts.seen.has(once)) return undefined;
+  opts.seen.add(once);
+  const { settle, reader } = opts;
+  settle?.cancel?.();
+  let cancelled = false;
+  let cancelTimer: (() => void) | undefined;
+  if (settle) settle.cancel = () => {
+    cancelled = true;
+    cancelTimer?.();
+  };
+
+  if (!reader) {
+    if (settle) delete settle.cancel;
+    return undefined;
+  }
+  const clock = opts.clock ?? systemClock;
+  const started = clock.now();
+  const boundMs = opts.timeoutMs ?? SWAP_PROBE_TIMEOUT_MS;
+  const views: Record<string, SwapProbeViewResult> = {};
+  let served: string[] | undefined;
+  const failed = await readWithinBound(clock, started, boundMs, () => {
+    served = reader.names.filter((name) => reader.mode(name) === "serve").slice(0, SWAP_PROBE_MAX_VIEWS);
+    return Promise.all(served.map(async (name) => {
+      const key = probeKey(reader, opts.heldKeys(name), name);
+      views[name] = key === undefined
+        ? { key: null, code: "no_key" }
+        : { key, ...(await reader.read(name, new URLSearchParams(key))) };
+    }));
+  });
+
+  if (served?.length === 0) {
+    if (settle && !cancelled) delete settle.cancel;
+    return undefined;
+  }
+  const identity = {
+    run_id: "serve", task_id: "", step: "serve.swap_probe", trigger: request.trigger, generation: request.generation, sha: request.sha,
+    ...(request.fromSha === undefined ? {} : { fromSha: request.fromSha }),
+  } as const;
+  const row: SwapProbeRow = {
+    ...identity, views: { ...views }, ms: clock.now() - started, ...(failed === undefined ? {} : { probe_failed: failed }),
+  };
+  writeProbe(opts, row);
+
+  const reread = async (round: number, pending: Array<[string, string]>): Promise<void> => {
+    if (cancelled) return;
+    const roundStarted = clock.now();
+    const answers: Record<string, SwapProbeViewResult> = {};
+    const failure = await readWithinBound(clock, roundStarted, boundMs, () => Promise.all(pending.map(async ([name, key]) => {
+      answers[name] = { key, ...(await reader.read(name, new URLSearchParams(key))) };
+    })));
+    if (cancelled) return;
+    const remaining = pending.filter(([name]) => answers[name]?.status !== 200 || answers[name]?.stale !== false);
+    const settled = remaining.length === 0;
+    const last = round === SWAP_PROBE_SETTLE_DELAYS_MS.length;
+    const finished = clock.now();
+    writeProbe(opts, {
+      ...identity, views: { ...answers }, ms: finished - roundStarted, round, sinceSwapMs: finished - started,
+      ...(failure === undefined ? {} : { probe_failed: failure }),
+      ...(settled || last ? { settled } : {}),
+    });
+    if (settled || last) {
+      if (settle && !cancelled) delete settle.cancel;
+    } else {
+      scheduleRound(round + 1, remaining);
+    }
+  };
+
+  function scheduleRound(round: number, pending: Array<[string, string]>): void {
+    if (cancelled) return;
+    const onError = (error: unknown): void => {
+      if (settle && !cancelled) delete settle.cancel;
+      report(opts, { reason: failureText(error), trigger: request.trigger, generation: request.generation, round });
+    };
+    try {
+      cancelTimer = (opts.schedule ?? scheduleUnref)(() => {
+        cancelTimer = undefined;
+        void reread(round, pending).catch(onError);
+      }, SWAP_PROBE_SETTLE_DELAYS_MS[round - 1]!);
+    } catch (error) {
+      // A scheduler failure is reported without rejecting the initial probe.
+      onError(error);
+    }
+  }
+
+  const pending: Array<[string, string]> = [];
+  for (const [name, result] of Object.entries(row.views)) {
+    if (result.key !== null && (result.stale || (result.status ?? 0) >= 400)) pending.push([name, result.key]);
+  }
+  if (pending.length > 0) scheduleRound(1, pending);
+  else if (settle && !cancelled) delete settle.cancel;
   return row;
 }
