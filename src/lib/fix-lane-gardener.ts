@@ -34,7 +34,7 @@ import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import {
   briefCause, episodesOf, ladderGardenSpec, ladderOf, ladderOpsReader, markEligibility, readLadderPlan, readLadderRecords, readOutcomes, reasonClass,
-  type Charge, type Episode, type FlowAction, type Inventory, type LadderKind, type PrOutcome, LADDER_RESULTS_REACH_MS,
+  type Charge, type Episode, type FlowAction, type Inventory, type LadderKind, type LadderRefusedAt, type PrOutcome, LADDER_RESULTS_REACH_MS,
 } from "./flow-remedy-gardener.js";
 import { countHandRepairs, handChangeOf, handRepairKey, handRepairResults, handRepairRules, judgeHandRepairRemedy, laneBefore,
   readHandRepairBook, touchedClasses, writeHandRepairBook, type HandChange, type HandFile, type HandRepairBook, type HandRepairRemedy } from "./hand-repairs.js";
@@ -738,7 +738,7 @@ function interventionCauseOf(events: readonly DefectEvent[], sweeps: ReadonlyMap
 
 /** Builds the fix-lane episodes (one per defect event, plus the fix-lane-owned sweep blockers) and runs the shared ladder. */
 export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Parameters<typeof ladderOf>[3], outcomes: ReadonlyMap<number, PrOutcome>,
-  interventions: InterventionRead, now: number, sources: FixLaneEvidence = {}, book?: HandRepairBook): FixLaneInventory {
+  interventions: InterventionRead, now: number, sources: FixLaneEvidence = {}, book?: HandRepairBook, refusedAt?: LadderRefusedAt): FixLaneInventory {
   const events = defectEventsOf(records, now, sources);
   const terminal = new Map<number, number>();
   for (const r of records) {
@@ -802,7 +802,7 @@ export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Para
   episodes.push(...blocked.filter(e => e.eligible));
   // Hand actions that could not be read are unknown, not zero, so no remedy is judged on this pass.
   const seen = { earlierCharges, ...(interventions.ok ? {} : { remedies: [] }), interventions: { read: interventions, byClass, total: list.length, fresh } };
-  if (book === undefined) return { ...ladderOf(FIX_LANE_LADDER, episodes, records, tasks, now, thresholds), ...seen };
+  if (book === undefined) return { ...ladderOf(FIX_LANE_LADDER, episodes, records, tasks, now, thresholds, undefined, refusedAt), ...seen };
   const repairRemedies = tasks.flatMap<HandRepairRemedy>(t => {
     const key = /^fix-lane:(hand-repair:.+?)(?:#r\d+)?$/.exec(t.origin)?.[1], mergedMs = Date.parse(t.mergedAt ?? "");
     return key !== undefined && Number.isFinite(mergedMs) ? [{ taskId: t.id, key, mergedMs }] : [];
@@ -811,7 +811,7 @@ export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Para
   const filed = new Set(records.filter(r => r.step === FIX_LANE_LADDER.receiptStep && typeof r.pr_url === "string").map(r => (r.next as { origin?: string } | null | undefined)?.origin));
   const own = new Set(tasks.filter(t => filed.has(t.origin)).map(t => t.id));
   const inventory = ladderOf({ ...FIX_LANE_LADDER, effectOf: (key, mergedMs, nowMs) =>
-    judgeHandRepairRemedy(book, key, touchedClasses(repairRemedies, mergedMs, nowMs), mergedMs, nowMs) }, episodes, records, tasks, now, thresholds);
+    judgeHandRepairRemedy(book, key, touchedClasses(repairRemedies, mergedMs, nowMs), mergedMs, nowMs) }, episodes, records, tasks, now, thresholds, undefined, refusedAt);
   return { ...inventory, ...seen, ruledResults: handRepairResults(book, repairRemedies, now).filter(result => own.has(result.task_id)), handRepairs: book };
 }
 
@@ -1386,14 +1386,14 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
     return { outcomes, read };
   };
   const inventoryOf = (now: number, records: readonly LedgerRecord[], plan: CiFrictionPlanState, evidence: FixLaneEvidence,
-    reads: { outcomes: ReadonlyMap<number, PrOutcome>; read: InterventionRead }, readTranscripts: PromptLessonRead, book?: HandRepairBook) => {
-    const inventory = fixLaneInventoryOf(records, plan.tasks, reads.outcomes, reads.read, now, evidence, book);
+    reads: { outcomes: ReadonlyMap<number, PrOutcome>; read: InterventionRead }, readTranscripts: PromptLessonRead, refusedAt: LadderRefusedAt, book?: HandRepairBook) => {
+    const inventory = fixLaneInventoryOf(records, plan.tasks, reads.outcomes, reads.read, now, evidence, book, refusedAt);
     shadowInputs.set(inventory, readTranscripts);
     return inventory;
   };
   return ladderGardenSpec(deps, {
     kind: FIX_LANE_LADDER, sources, bucket: c => Math.floor(c.now() / DAY),
-    inventory: () => {
+    inventory: (_fileable, refusedAt) => {
       if (ops.needed()) return ops.unavailable("ops-async-read-required");
       const { now, records, plan, readTranscripts } = readInputs();
       const coverageRows = records.filter(row => row.step === "fix.dispatch" && failuresOf(row).some(isCoverage));
@@ -1413,16 +1413,16 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
           return logCache.get(head);
         },
       };
-      return inventoryOf(now, records, plan, evidence, injectedReadsOf(now, records, evidence), readTranscripts);
+      return inventoryOf(now, records, plan, evidence, injectedReadsOf(now, records, evidence), readTranscripts, refusedAt);
     },
-    inventoryAsync: async () => {
+    inventoryAsync: async (_fileable, refusedAt) => {
       const { now, records, plan, readTranscripts } = readInputs((await ops.read())?.plan);
       const evidence = await readFixLaneEvidence(sources, records, deps.log, deps.stateDir);
       const reads = await readsOf(now, records, evidence);
       const kept = readHandRepairBook(deps.stateDir);
       const { read, book, unanswered } = await withHandChanges({ ...sources, repoRoot: deps.repoRoot }, reads.read, kept, records, now - FIX_LANE_WINDOW_MS, now, deps.log, part => writeHandRepairBook(deps.stateDir, part));
       if (book !== kept) writeHandRepairBook(deps.stateDir, book);
-      return inventoryOf(now, records, plan, evidence, { ...reads, read: await withHandCommitFiles(sources, read, records, unanswered) }, readTranscripts, book);
+      return inventoryOf(now, records, plan, evidence, { ...reads, read: await withHandCommitFiles(sources, read, records, unanswered) }, readTranscripts, refusedAt, book);
     },
     onScorecard: (inv, scorecard) => {
       const full = inv as FixLaneInventory;
