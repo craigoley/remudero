@@ -20230,7 +20230,7 @@ function stageStallEvidence(rows: Array<Record<string, unknown>>): Array<Record<
   return [...new Set([...evidence, ...last.values()])];
 }
 
-let stageStallHistory: EscalationTriageHistoryReader | undefined;
+let stageStallHistory: ReturnType<typeof createEscalationTriageHistoryReader> | undefined;
 
 function stageStallExcludedMs(rows: ReadonlyArray<Record<string, unknown>>, stageRows: ReadonlyArray<Record<string, unknown>>,
   since: number, now: number) {
@@ -29712,6 +29712,23 @@ async function runSweepPinned(
     const since = Date.parse(fields.blocker_since);
     let currentRows: ReadonlyArray<Readonly<Record<string, unknown>>> = ledgerLines;
     let stageHistoryError: string | undefined;
+    // The archived run boundaries and PR passes the stall clock reads, awaited here with the live-state read so
+    // no await sits between the dedupe check below and the report.
+    let archivedClockRows: Array<Record<string, unknown>> | undefined;
+    if (!deps.readLedger) {
+      try {
+        stageStallHistory ??= createEscalationTriageHistoryReader({ slice: {
+          holder: "sweep-stage-stall", steps: [], rawPattern: /"DAEMON-|"sweep\.disposed"/,
+          sharedSnapshot: true, reduce: stageStallEvidence,
+        } });
+        const archived = await stageStallHistory.rotations(dirname(deps.ledgerPath));
+        if (!archived.ok) throw new Error(`stage clock history unreadable: ${archived.unread.join(", ")}`);
+        archivedClockRows = archived.rotations.flatMap(rotation => rotation.rows as Array<Record<string, unknown>>);
+      } catch (error) {
+        stageHistoryError = String(error);
+        log("sweep.stuck_history_unavailable", { pr_number: pr.prNumber, reason: stageHistoryError });
+      }
+    }
     try { currentRows = readLedger(deps.ledgerPath); }
     catch (error) {
       stageHistoryError = String(error);
@@ -29728,21 +29745,7 @@ async function runSweepPinned(
       stuckStages.set(key, reportedAtHead);
       return;
     }
-    let clockRows = currentRows;
-    if (!deps.readLedger) {
-      try {
-        stageStallHistory ??= createEscalationTriageHistoryReader({ slice: {
-          holder: "sweep-stage-stall", steps: [], rawPattern: /"DAEMON-|"sweep\.disposed"/,
-          reduce: stageStallEvidence,
-        } });
-        const history = stageStallHistory.current(dirname(deps.ledgerPath));
-        if (!history.ok) throw new Error(`stage clock history unreadable: ${history.unread.join(", ")}`);
-        clockRows = history.rows;
-      } catch (error) {
-        stageHistoryError = String(error);
-        log("sweep.stuck_history_unavailable", { pr_number: pr.prNumber, reason: stageHistoryError });
-      }
-    }
+    const clockRows = archivedClockRows === undefined ? currentRows : [...archivedClockRows, ...currentRows];
     const stageRows = currentRows.filter(row => belongs(row) && Date.parse(String(row.ts)) >= since);
     const clockStageRows = clockRows.filter(row => belongs(row) && Date.parse(String(row.ts)) >= since);
     const excludedMs = stageStallExcludedMs(clockRows, clockStageRows, since, now);
@@ -44517,14 +44520,6 @@ export function createEscalationTriageHistoryReader(
   };
   const strictUnread = new Set<string>();
   const current = (stateDir: string, opts: { publishSnapshot?: boolean; onlyKeys?: ReadonlySet<string> } = {}): LedgerUnionRecordRead => {
-    if (wholeRotationMemo) {
-      const pass = wholeRotationMemo.pass({ parseMissing: true });
-      const read = readLedgerUnionRecordsSync(stateDir, {
-        pattern: rawPattern, refuseIncomplete: true, rotationRecords: pass.rotationRecords,
-      }, fsDeps);
-      pass.complete(read.archiveFiles);
-      return read;
-    }
     seedSnapshot(stateDir);
     if (strictUnread.size > 0) {
       // Do not let the permissive sync fallback write a clean digest under the strict identity.
@@ -44540,7 +44535,6 @@ export function createEscalationTriageHistoryReader(
       const matching = slice.reduce ? slice.reduce(rows) : rows.filter((row) => typeof row.step === "string" && steps.includes(row.step));
       return projectLine === undefined ? matching.map(project) : matching;
     }, { holder: identity.holder, statKey, projectLine, ...(io.parseAll ? { requireObjects: true, pattern: rawPattern } : { pattern }), ...source });
-  const wholeRotationMemo = slice.reduce ? rotationMemo({ durableDigest }) : undefined;
   const load = async (stateDir: string): Promise<{ entries: LedgerCorpusEntry[]; stats: Map<string, string>; fresh: number }> => {
     lastLoad = { rotations: 0, digestHits: 0, digestMisses: 0, bytesRead: 0, rotationsRead: 0, snapshotHit: false };
     seedSnapshot(stateDir);
