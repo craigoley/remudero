@@ -7,8 +7,8 @@ import { createGithubKeepWarm } from "./github-refresh-pacer.js";
 import { readLedgerUnionRawLinesAsync, rotationStatKey, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerUnionRawRead, type LedgerUnionRawReadOptions } from "./ledger-union.js";
 import { TASK_STATUSES, type Plan } from "./plan.js";
 import {
-  buildBatchedGithub, buildLedgerIndex, dispatchesWithoutNewOwnedPr, infrastructureRefusal,
-  orphanedRunIds, PROJECTION_STEP_READS, projectPlan, STATUS_BOARD_MIN_ROTATIONS,
+  buildBatchedGithub, buildLedgerIndex, defaultCreditStorePath, dispatchesWithoutNewOwnedPr, infrastructureRefusal,
+  loadCreditStore, orphanedRunIds, PROJECTION_STEP_READS, projectPlan, STATUS_BOARD_MIN_ROTATIONS,
   STATUS_BOARD_WINDOW_MS, type GitHub, type LedgerLines,
 } from "./status.js";
 
@@ -395,6 +395,39 @@ export function independentQueueGateway(owner: string, repo: string): GitHub {
   return gateway;
 }
 
+/** What decides whether the projection calls a task merged: the steps it reads by step, and a correction, which can
+ *  refuse a credit. A merged task's status is final, so none of its other rows is read. */
+const CREDIT_STEP_TOKENS = [...PROJECTION_STEP_READS, "correction.provenance"].map(token);
+
+/** By ledger, the tasks that the saved credit names and a projection still left unmerged (an override, a revert). */
+const refusedCredits = new Map<string, Set<string>>();
+
+/** The plan's queued tasks, from the rows naming a task with no saved credit. Rows of credited tasks are most of the
+ *  window. One whose credit the projection refuses has its rows read too, now and by every later check. */
+async function projectedQueueCount(
+  plan: Plan, ledgerPath: string, github: GitHub,
+  readNaming: (names: (line: string) => boolean) => Promise<Row[]>,
+): Promise<number> {
+  const refused = refusedCredits.get(ledgerPath) ?? new Set<string>();
+  refusedCredits.set(ledgerPath, refused);
+  const saved = loadCreditStore(defaultCreditStorePath(ledgerPath));
+  const credited = new Set(plan.tasks.map(task => task.id)
+    .filter(id => !refused.has(id) && (saved[id]?.trailer ?? saved[id]?.["head-branch"]) !== undefined));
+  for (;;) {
+    const rows = await readNaming(namesPlanTask({ tasks: plan.tasks.filter(task => !credited.has(task.id)) }));
+    const projections = projectPlan(plan, { ledgerPath, readLedger: () => rows, github, writeCreditStore: () => {} });
+    if (github.readFailed?.()) throw new Error("independent queue projection is unavailable");
+    const unmerged = [...credited].filter(id => projections.get(id)?.merged !== true);
+    if (unmerged.length === 0) {
+      return [...projections.values()].reduce((count, task) => count + Number(task.status === "queued"), 0);
+    }
+    for (const id of unmerged) {
+      refused.add(id);
+      credited.delete(id);
+    }
+  }
+}
+
 async function independentFigures(options: ReaderAgreementOptions, stats: ReaderStats): Promise<ReaderFigures> {
   const read = options.independentCorpus ?? readLedgerUnionRawLinesAsync;
   const scan: WindowScan = { scanned: 0 };
@@ -444,14 +477,8 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
     github.warm?.();
     // W1-T6246: a cross-check never waits on GitHub. Until the off-loop walk has fresh facts the figure is absent.
     if (github.factsStale?.() !== false) return { dispatchStreaks, healthyDeploys, openPrCount, queuedTaskCount };
-    // W1-T9981: the projection reads the plan tasks' own rows and the steps it reads by step, never the whole window.
-    const projected = await readRows(keepNamed(scan, [...PROJECTION_STEP_READS].map(token), namesPlanTask(options.plan)));
-    const projections = projectPlan(options.plan, {
-      ledgerPath: options.ledgerPath, readLedger: () => projected,
-      github, writeCreditStore: () => {},
-    });
-    if (github.readFailed?.()) throw new Error("independent queue projection is unavailable");
-    queuedTaskCount = [...projections.values()].reduce((count, task) => count + Number(task.status === "queued"), 0);
+    queuedTaskCount = await projectedQueueCount(options.plan, options.ledgerPath, github,
+      names => readRows(keepNamed(scan, CREDIT_STEP_TOKENS, names)));
   }
   return { dispatchStreaks, healthyDeploys, openPrCount, queuedTaskCount };
 }
