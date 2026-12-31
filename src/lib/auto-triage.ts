@@ -632,6 +632,8 @@ export interface AutoTriageMarker {
   fires: string[];
   /** W1-T18218: when the last weekly follow-up batch started; absent when none did, or when the last one failed. */
   followUpBatchAt?: string;
+  /** The last incident taken was an alarm, so the next one is an ordinary report; see {@link orderFeedbackByClass}. */
+  alarmHadLastTurn?: boolean;
 }
 
 export type MarkerResolution =
@@ -651,23 +653,25 @@ export function readAutoTriageMarker(path: string): MarkerResolution {
     if (!raw || typeof raw !== "object") return { kind: "corrupt" };
     const fires = (raw as AutoTriageMarker).fires;
     if (!Array.isArray(fires) || fires.some((f) => typeof f !== "string")) return { kind: "corrupt" };
-    const { followUpBatchAt } = raw as AutoTriageMarker;
+    const { followUpBatchAt, alarmHadLastTurn } = raw as AutoTriageMarker;
     if (followUpBatchAt !== undefined && (typeof followUpBatchAt !== "string" || Number.isNaN(Date.parse(followUpBatchAt)))) return { kind: "corrupt" };
-    return { kind: "ok", marker: { fires, ...(followUpBatchAt === undefined ? {} : { followUpBatchAt }) } };
+    return { kind: "ok", marker: { fires, ...(followUpBatchAt === undefined ? {} : { followUpBatchAt }), ...(alarmHadLastTurn === true ? { alarmHadLastTurn } : {}) } };
   } catch {
     return { kind: "corrupt" };
   }
 }
 
-/** Appends a fire and trims to the rolling window. Best-effort: a write failure is the caller's. */
-export function recordAutoTriageFire(path: string, at: Date, windowMs: number): AutoTriageMarker {
+/** Appends a fire and trims to the rolling window. Best-effort: a write failure is the caller's.
+ *  `alarm` tells which of the two kinds of incident had this turn; leave it out for anything else, and the turn stays. */
+export function recordAutoTriageFire(path: string, at: Date, windowMs: number, alarm?: boolean): AutoTriageMarker {
   const prior = readAutoTriageMarker(path);
   const kept =
     prior.kind === "ok"
       ? prior.marker.fires.filter((f) => at.getTime() - Date.parse(f) < windowMs && !Number.isNaN(Date.parse(f)))
       : [];
   const batchAt = prior.kind === "ok" ? prior.marker.followUpBatchAt : undefined;
-  const marker: AutoTriageMarker = { fires: [...kept, at.toISOString()], ...(batchAt === undefined ? {} : { followUpBatchAt: batchAt }) };
+  const marker: AutoTriageMarker = { fires: [...kept, at.toISOString()], ...(batchAt === undefined ? {} : { followUpBatchAt: batchAt }),
+    ...((alarm ?? alarmHadLastTurn(prior)) ? { alarmHadLastTurn: true } : {}) };
   writeAutoTriageMarker(path, marker);
   return marker;
 }
@@ -679,7 +683,12 @@ export function recordAutoTriageFire(path: string, at: Date, windowMs: number): 
 export function recordFollowUpBatch(path: string, at: Date | undefined): void {
   const prior = readAutoTriageMarker(path);
   if (prior.kind === "corrupt") return;
-  writeAutoTriageMarker(path, { fires: prior.kind === "ok" ? prior.marker.fires : [], ...(at === undefined ? {} : { followUpBatchAt: at.toISOString() }) });
+  writeAutoTriageMarker(path, { fires: prior.kind === "ok" ? prior.marker.fires : [], ...(at === undefined ? {} : { followUpBatchAt: at.toISOString() }),
+    ...(alarmHadLastTurn(prior) ? { alarmHadLastTurn: true } : {}) });
+}
+
+export function alarmHadLastTurn(marker: MarkerResolution): boolean {
+  return marker.kind === "ok" && marker.marker.alarmHadLastTurn === true;
 }
 
 function writeAutoTriageMarker(path: string, marker: AutoTriageMarker): void {
@@ -940,6 +949,15 @@ export function decideAutoTriage(i: AutoTriageInputs): AutoTriageDecision {
   };
 }
 
+interface NewFeedbackEntry {
+  id: string;
+  ts: string;
+  /** One of core's own alarm rules raised it (incident-invariants.ts), not a report of a single event. */
+  alarm: boolean;
+}
+
+const ALARM_CLASSIFICATION = /^\s*Classification: invariant\./m;
+
 /**
  * The one read of `<root>/plan/feedback/*.yaml` — both {@link newFeedbackIdsOldestFirst} (count)
  * and {@link oldestFeedbackAgeMs} (age) build on this single walk. Reads each entry's own
@@ -948,7 +966,7 @@ export function decideAutoTriage(i: AutoTriageInputs): AutoTriageDecision {
  * W1-T7754: explicit shadow policy observes lineage; it never filters the legacy queue.
  * Why: docs/forensics/auto-triage.md#feedbackentriesoldestfirst.
  */
-function feedbackEntriesOldestFirst(root: string, admission?: FeedbackAdmissionContext): Array<{ id: string; ts: string }> {
+function feedbackEntriesOldestFirst(root: string, admission?: FeedbackAdmissionContext): NewFeedbackEntry[] {
   // W1-T12202: the public root and, while the host file names one, the destination checkout. One id is read once.
   const texts = new Map<string, { path: string; text: string }>();
   const destination = planDestinationRepository(instanceStateDir());
@@ -962,7 +980,7 @@ function feedbackEntriesOldestFirst(root: string, admission?: FeedbackAdmissionC
       else assertOneFeedbackCopy(id, held, copy);
     }
   }
-  const out: Array<{ id: string; ts: string }> = [];
+  const out: NewFeedbackEntry[] = [];
   // W1-T18966: a note whose closure waits to land still reads `new` on main, so it is not triaged a second time.
   const stateDir = instanceStateDir();
   const closed = stateDir === undefined ? new Map<string, string>() : waitingNoteClosures(dirname(stateDir));
@@ -997,7 +1015,7 @@ function feedbackTextsOf(root: string): Map<string, { path: string; text: string
   return out;
 }
 
-function admitNewEntry(id: string, text: string, admission: FeedbackAdmissionContext | undefined, out: Array<{ id: string; ts: string }>): void {
+function admitNewEntry(id: string, text: string, admission: FeedbackAdmissionContext | undefined, out: NewFeedbackEntry[]): void {
   if (!/^status:\s*new\s*$/m.test(text)) return;
   if (admission?.mode === "shadow") {
     let record: unknown;
@@ -1005,11 +1023,11 @@ function admitNewEntry(id: string, text: string, admission: FeedbackAdmissionCon
     catch { /* The shared observer classifies parse failure as unreadable-entry, never trusted absence. */ record = null; }
     observeFeedbackAdmission(record, admission, "autonomous-selection");
   }
-  out.push({ id, ts: text.match(/^ts:\s*(\S+)\s*$/m)?.[1] ?? "" });
+  out.push({ id, ts: text.match(/^ts:\s*(\S+)\s*$/m)?.[1] ?? "", alarm: feedbackClassOf(id) === "incident" && ALARM_CLASSIFICATION.test(text) });
 }
 
 /** `ts` sorts lexicographically because it is ISO-8601; the id is the tiebreak, so the order is total and stable. */
-function sortOldestFirst(out: Array<{ id: string; ts: string }>): Array<{ id: string; ts: string }> {
+function sortOldestFirst(out: NewFeedbackEntry[]): NewFeedbackEntry[] {
   return out.sort((a, b) => a.ts.localeCompare(b.ts) || a.id.localeCompare(b.id));
 }
 
@@ -1225,6 +1243,11 @@ export function newFeedbackIdsOldestFirst(root: string, admission?: FeedbackAdmi
   return feedbackEntriesOldestFirst(root, admission).map((e) => e.id);
 }
 
+/** The incidents at `status: new` that an alarm rule raised. */
+export function waitingAlarmIds(root: string): ReadonlySet<string> {
+  return new Set(feedbackEntriesOldestFirst(root).filter((e) => e.alarm).map((e) => e.id));
+}
+
 /**
  * The classes auto-triage takes feedback in, first to last. An id matching no machine filer's prefix is an
  * operator's (`fb-*`, `host-*`, ...), so an unrecognised capture is never demoted.
@@ -1243,11 +1266,22 @@ export function feedbackClassOf(id: string): FeedbackClass {
   return "operator";
 }
 
-/** Reorders, never admits or drops: class first ({@link FEEDBACK_CLASS_ORDER}), the given order within a class. */
-export function orderFeedbackByClass(candidates: readonly string[]): string[] {
-  const rank = (id: string): number => FEEDBACK_CLASS_ORDER.indexOf(feedbackClassOf(id));
-  return candidates.map((id, at) => ({ id, at, rank: rank(id) }))
-    .sort((a, b) => a.rank - b.rank || a.at - b.at).map((e) => e.id);
+/**
+ * Reorders, never admits or drops: class first ({@link FEEDBACK_CLASS_ORDER}), the given order within a class. Among
+ * incidents, alarms and ordinary reports take turns, so neither waits for all of the other. OBSERVED 2026-12-31: three
+ * alarms had waited 31 hours behind 27 older reports of single events, at about 15 incidents a day.
+ */
+export function orderFeedbackByClass(
+  candidates: readonly string[],
+  alarms: ReadonlySet<string> = new Set(),
+  reportFirst = false,
+): string[] {
+  const taken = { alarm: 0, report: 0 };
+  return candidates.map((id, at) => {
+    const kind = alarms.has(id) ? "alarm" : "report";
+    const turn = feedbackClassOf(id) === "incident" ? 2 * taken[kind]++ + ((kind === "report") === reportFirst ? 0 : 1) : 0;
+    return { id, at, rank: FEEDBACK_CLASS_ORDER.indexOf(feedbackClassOf(id)), turn };
+  }).sort((a, b) => a.rank - b.rank || a.turn - b.turn || a.at - b.at).map((e) => e.id);
 }
 
 /** The one id a weekly batch of reviewer follow-ups fires, claims and ledgers under (W1-T18218). No entry has it. */
