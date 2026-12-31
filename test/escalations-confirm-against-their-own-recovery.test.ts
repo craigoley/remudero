@@ -16,7 +16,7 @@ import { FLEET_NOTICE_LABEL, NEEDS_HUMAN_LABEL, type AsyncIssueGateway, type Iss
 import { escalateStarvation, escalateStarvationCleared, starvationSettler, type StarvationCensus } from "#src/lib/escalation-catalogue.js";
 import { confirmEscalation, mainHealthEpisodes, readMainHealthEpisodes, starvationEpisodes, type EpisodeHistory } from "#src/lib/escalation-debounce.js";
 import { rotateLedger } from "#src/lib/ledger.js";
-import { buildMainHealthRung, type MainHealthRung } from "#src/lib/main-health-rung.js";
+import { buildMainHealthRung, type MainHealthOutcome, type MainHealthRung } from "#src/lib/main-health-rung.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -101,7 +101,7 @@ function world(t: TestContext, rowsAt: (now: number) => Row[], opts: { repo?: st
   };
 }
 /** Calls the rung every two minutes, as the light pass does, for `minutes`. */
-async function pass(w: ReturnType<typeof world>, rung: () => Promise<void>, minutes: number): Promise<void> {
+async function pass(w: ReturnType<typeof world>, rung: MainHealthRung, minutes: number): Promise<void> {
   for (let i = 0; i < minutes; i += 2) {
     w.clock.now += 2 * MIN;
     await rung();
@@ -317,7 +317,7 @@ async function daemonRun(t: TestContext, w: ReturnType<typeof world>, runId: str
   const ctx = { owner: "o", repo: w.repo, ledgerPath: w.path, runId, issues: w.gateway };
   let slept = 0;
   let ended = false;
-  let passing: Promise<void> | undefined;
+  let passing: Promise<MainHealthOutcome> | undefined;
   const rows: Array<Row & { step: string }> = [];
   const wakes: Array<number | undefined> = [];
   const summary = await runDaemon(loadPlan(file), {
@@ -330,7 +330,10 @@ async function daemonRun(t: TestContext, w: ReturnType<typeof world>, runId: str
     confirmedOpenPrCount: () => 0,
     idleStarvedSupervised: true,
     targetRepo: "remudero-site",
-    sweep: () => passing = rung(),
+    sweep: async () => {
+      passing = rung();
+      await passing;
+    },
     onStarvation: (census) => escalateStarvation(census, ctx),
     onStarvationCleared: (info) => escalateStarvationCleared(info, ctx),
     heldPageDueAtMs: rung.heldPageDueAtMs,

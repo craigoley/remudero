@@ -143,6 +143,69 @@ test("an id stays reserved when a place that may hold its file does not answer",
   assert.deepEqual(failedGitAnswer(new Error("spawn EAGAIN")), { status: 1, stdout: "", stderr: "spawn EAGAIN" });
 });
 
+test("W1-T20373: a branch's files that main holds are read once, on main, and every filed id is still found", (t) => {
+  const w = world(t);
+  const { clone } = w.ops;
+  const commit = (branch: string, files: Record<string, string>) => {
+    clone.git("checkout", "-q", "-B", "filing", "origin/main");
+    for (const [path, text] of Object.entries(files)) {
+      mkdirSync(join(clone.dir, path, ".."), { recursive: true });
+      writeFileSync(join(clone.dir, path), text);
+    }
+    clone.git("add", ".");
+    clone.git("commit", "-q", "-m", branch);
+    clone.git("push", "-q", "origin", `HEAD:refs/heads/${branch}`);
+  };
+  // The text of W1-T91063 is on main too, but outside its plan folder, so on main it is no task file.
+  commit("main", { [pathOf("W1-T91060")]: shard("W1-T91060"), "docs/example.yaml": shard("W1-T91063") });
+  clone.git("fetch", "-q", "origin");
+  for (const n of [1, 2, 3]) commit(`pull-request-${n}`, { [pathOf("W1-T91061")]: shard("W1-T91061"), [`plan/note-${n}.md`]: `note ${n}\n` });
+  commit("moves-it-into-the-plan", { [pathOf("W1-T91063")]: shard("W1-T91063") });
+  const asked: string[][] = [];
+  const run = (args: string[]) => {
+    asked.push(args);
+    return hostWorktreeGitResult(clone.dir, args) as { status: number; stdout: string; stderr: string };
+  };
+  const places = () => [{ name: "the plan destination" as const, run, branches: "all" as const }];
+  const main = "a task file on the main branch of the plan destination", live = "a task file on a live branch of the plan destination";
+  const found = filedTaskIds(["W1-T90000", "W1-T91060", "W1-T91061", "W1-T91062", "W1-T91063"], { places });
+  assert.deepEqual([...found].sort(), [["W1-T90000", main], ["W1-T91060", main], ["W1-T91061", live], ["W1-T91063", live]]);
+  const objects = asked.filter(([verb]) => verb === "grep").flatMap((args) => args.filter((arg) => /^[0-9a-f]{40}$/.test(arg)));
+  const blob = (ref: string) => clone.git("rev-parse", ref);
+  assert.deepEqual(objects.sort(), [
+    clone.git("ls-remote", "origin", "refs/heads/main").split("\t")[0]!, blob(`filing:${pathOf("W1-T91063")}`),
+    ...[1, 2, 3].map((n) => blob(`origin/pull-request-${n}:plan/note-${n}.md`)), blob(`origin/pull-request-1:${pathOf("W1-T91061")}`),
+  ].sort(), "main once, and each file that differs from it once, however many branches hold it");
+  asked.length = 0;
+  assert.deepEqual(filedTaskId("W1-T91060", { places }), { filed: true, where: main });
+  assert.equal(asked.filter(([verb]) => verb === "grep").length, 1, "an id that main files needs no look at the branches");
+  assert.deepEqual(filedTaskId("W1-T91062", { places }), { filed: false });
+});
+
+test("W1-T20373: a search that was cut off, or that lists fewer files than there are, never says that an id is free", (t) => {
+  const w = world(t);
+  w.file(w.ops, "W1-T91071", "open-pull-request");
+  w.file(w.ops, "W1-T91073", "another-pull-request");
+  const real = (args: string[]) => hostWorktreeGitResult(w.ops.clone.dir, args) as { status: number; stdout: string; stderr: string };
+  const verdict = (id: string, run: typeof real) => filedTaskId(id, { places: () => [{ name: "the plan destination", run, branches: "all" }] });
+  assert.deepEqual(verdict("W1-T91072", real), { filed: false }, "positive control: the whole search says free");
+  const killed = { status: 1, stdout: "", stderr: "" }; // what the callers' adapters make of a git that a signal ended
+  const greps = (stand: (nth: number, args: string[]) => ReturnType<typeof real> | undefined) => {
+    let nth = 0;
+    return (args: string[]) => (args[0] === "grep" ? stand(++nth, args) ?? real(args) : real(args));
+  };
+  const cases: Array<[string, typeof real]> = [
+    ["every search is cut off", greps(() => killed)],
+    ["only the branches' search is cut off", greps((nth) => (nth >= 3 ? killed : undefined))],
+    ["it is cut off after some hits", greps((nth) => (nth === 1 ? { ...killed, stdout: "part of a hit" } : undefined))],
+    ["the second search lists one file less", greps((nth, args) => (args.includes("-L") ? { ...real(args), stdout: real(args).stdout.split("\n").slice(1).join("\n") } : undefined))],
+    ["the files of the branches cannot be listed", (args) => (args[0] === "rev-list" ? { status: 128, stdout: "", stderr: "bad tree" } : real(args))],
+    ["the list of files is malformed", (args) => (args[0] === "rev-list" ? { status: 0, stdout: "garbage\n", stderr: "" } : real(args))],
+  ];
+  for (const [why, run] of cases) assert.equal(verdict("W1-T91072", run).filed, "unreadable", why);
+  assert.equal(verdict("W1-T91071", cases[1]![1]).filed, "unreadable", "a filed id is not free either when its branch was not read");
+});
+
 test("with no plan destination every live branch of the public repository counts, and an empty repository holds no file", (t) => {
   const w = world(t);
   const sources = hostFiledIdSources({ stateDir: () => undefined, publicRun: w.run }, hostWorktreeGitResult);

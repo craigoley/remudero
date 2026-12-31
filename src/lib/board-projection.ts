@@ -1051,12 +1051,16 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   };
   const tableExists = (name: string): boolean => db.prepare("SELECT 1 AS ok FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;
   /** A task's run stand-in sources, prepared once the store has their tables (a store built before them has none). */
-  let taskRunSql: { worker?: ReadModelStatement; activity?: ReadModelStatement } | undefined;
-  const taskRunStatements = (): { worker?: ReadModelStatement; activity?: ReadModelStatement } => {
+  type TaskRunStatements = { worker?: ReadModelStatement; activity?: ReadModelStatement; newestActivity?: ReadModelStatement };
+  let taskRunSql: TaskRunStatements | undefined;
+  const taskRunStatements = (): TaskRunStatements => {
     if (taskRunSql?.worker && taskRunSql.activity) return taskRunSql;
     taskRunSql = {
       ...(tableExists("run_worker") ? { worker: db.prepare("SELECT ts_ms, body, fields, seq FROM run_worker WHERE task_id = ?") } : {}),
-      ...(tableExists("run_activity") ? { activity: db.prepare("SELECT run_id, ts, ts_ms, seq FROM run_activity WHERE task_id = ?") } : {}),
+      ...(tableExists("run_activity") ? {
+        activity: db.prepare("SELECT run_id, ts, ts_ms, seq FROM run_activity WHERE task_id = ?"),
+        newestActivity: db.prepare("SELECT run_id, ts, ts_ms, seq FROM run_activity WHERE task_id = ? AND ts_ms >= ? ORDER BY ts_ms DESC, seq DESC"),
+      } : {}),
     };
     return taskRunSql;
   };
@@ -1300,8 +1304,14 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   function place(row: Row, tsMs: number, bytes: number, bulk: boolean): void {
     let at = rows.length;
     if (!bulk) {
+      // W1-T20363: `rowTsMs` is in time order, so halving finds the end of this instant; only its own rows are compared.
+      for (let low = 1; low < at;) {
+        const mid = (low + at) >>> 1;
+        if (rowTsMs[mid]! > tsMs) at = mid;
+        else low = mid + 1;
+      }
       const ord = kept.get(row)!.ord;
-      while (at > 1) {
+      while (at > 1 && rowTsMs[at - 1] === tsMs) {
         const previous = kept.get(rows[at - 1]!);
         if (previous && ordCompare(previous.ord, ord) <= 0) break;
         at--;
@@ -1416,10 +1426,12 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       for (const r of sources.worker?.iterate(taskId) ?? []) {
         consider(workerEntry(r), workerRows, String(r.body).length + String(r.fields).length);
       }
-      for (const r of sources.activity?.iterate(taskId) ?? []) {
-        if (Number(r.ts_ms) > newestFactMsOf(taskId, String(r.run_id))) {
-          consider(activityEntry(r, taskId), activityRows, String(r.ts).length + taskId.length + String(r.run_id).length);
-        }
+      // W1-T20363: a run older than each slot's newest fact takes no slot, and of the rest the newest unanswered one is enough.
+      const since = Math.min(...activityFallbacks.map((fallbacks) => fallbacks.get(taskId)?.ord[0] ?? Number.MIN_SAFE_INTEGER));
+      for (const r of sources.newestActivity?.iterate(taskId, since) ?? []) {
+        if (Number(r.ts_ms) <= newestFactMsOf(taskId, String(r.run_id))) continue;
+        consider(activityEntry(r, taskId), activityRows, String(r.ts).length + taskId.length + String(r.run_id).length);
+        break;
       }
       for (const [at, slot] of activitySlots.entries()) {
         const fallback = activityFallbacks[at]!.get(taskId);

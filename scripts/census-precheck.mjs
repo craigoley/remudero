@@ -2060,6 +2060,10 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
       "package.json", "package-lock.json", "test/rules/the-open-dependency-alerts-stay-cleared.test.ts",
     ].includes(p)) && readHead?.("test/rules/the-open-dependency-alerts-stay-cleared.test.ts") != null,
     remedy: "keep every locked minimatch at 7.0.0 or later out of every range its suite names (11.0.25 or later today)" },
+  // W1-T68: compiling all of src/ takes seconds, so a src/ change leaves this suite to CI, which selects it by its `@census-reads`.
+  { testFile: "test/rules/no-source-file-declares-an-unused-local.test.ts",
+    trigger: ({ changed }) => changed.includes("test/rules/no-source-file-declares-an-unused-local.test.ts"),
+    remedy: "remove the unused local or import it names" },
   // W1-T17111: run the deny-floor lock and shell-variable regression suite when its rule changes.
   { testFile: "test/rules/a-test-run-behind-a-lock-needs-the-setup-preload.test.ts",
     trigger: ({ changed }) => changed.some((p) => [

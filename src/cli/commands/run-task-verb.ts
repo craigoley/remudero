@@ -84,6 +84,7 @@ import { brokenOlderTests, buildMayAskForTests, buildTestsToAskFor } from "../..
 import { buildScopeSourceCommit, findTaskShard, isUngrantableInstrumentPath, requestOpsScopeAmendment, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, scopeRecoveryNotes, keepScopeRecoveryNotes, restoreBuildScopeRecovery, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger } from "../../lib/ledger.js";
+import { cloneIntegrityPreflight, repairMissingObjects } from "../../lib/clone-integrity.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { resolveReleasedIds, type ReleaseReaders } from "../../lib/drain.js";
 import { cashTrialEligible, cashTrialModelFor, cashTrialModels, cashTrialPolicy, cashTrialSpawnFields, decideCashTrial, readCashTrialReadiness } from "../../lib/cash-trial.js";
@@ -1166,7 +1167,7 @@ export function persistRunTaskCredit(
 
 export type ManagedCheckoutRefresh = { release: () => void } & (
   | { kind: "unborrowed" | "current" | "fast_forwarded" }
-  | { kind: "skipped"; reason: string }
+  | { kind: "skipped"; reason: string; integrityIncomplete?: true }
 );
 
 export type SourceSizeGatePostureRuntime = GatePostureRuntime & {
@@ -3082,15 +3083,21 @@ function isManagedCheckoutLockBusy(error: unknown): boolean {
   return error instanceof ManagedCheckoutRefreshRefusedError && error.lockHolder !== undefined;
 }
 
+type ManagedCheckoutIntegrity = Omit<Parameters<typeof repairMissingObjects>[1], "log"> & {
+  prepareHealthyStore?: () => Promise<void>;
+};
+
 function refreshManagedCheckout(
   helperHost: Pick<RunTaskHelperHost, "execFilePromise">, repoDir: string,
   lockPath: string,
   log: (step: string, extra?: Record<string, unknown>) => void,
   install?: (repoDir: string) => void | Promise<void>,
   escalate?: (failure: StagedInstallFailure) => void,
+  integrity?: ManagedCheckoutIntegrity,
 ): Promise<ManagedCheckoutRefresh> {
   const { execFilePromise } = helperHost;
-  if (!existsSync(join(repoDir, "node_modules"))) return Promise.resolve({ kind: "unborrowed", release: () => {} });
+  const hasDependencies = existsSync(join(repoDir, "node_modules"));
+  if (!hasDependencies && !integrity) return Promise.resolve({ kind: "unborrowed", release: () => {} });
   // W1-T4933: staged and swapped, never the in-place clear-then-fill of ensureInstallFresh, which empties a tree others are linked to.
   const runInstall = install ?? ((dir: string) => void stagedInstall(dir, { log, escalate }));
   // W1-T6356: take the lock synchronously so waitOutLockHolders catches a busy lock. Await the Git work after it.
@@ -3105,17 +3112,18 @@ function refreshManagedCheckout(
   }
   // Async, so a fetch over a slow origin never holds the daemon loop (2026-10-08 profile: 20.1 s and 29.5 s blocks).
   const git = async (...args: string[]) => (await execFilePromise("git", ["-C", repoDir, ...args], { encoding: "utf8" })).stdout.trim();
-  return refreshHeldManagedCheckout(repoDir, () => lock.release(), log, runInstall, git);
+  return refreshHeldManagedCheckout(repoDir, () => lock.release(), log, runInstall, git, hasDependencies, integrity);
 }
 
 export async function waitForManagedCheckout(
   host: Pick<RunTaskHelperHost, "execFilePromise">, repoDir: string, lockPath: string,
   log: RunTaskContext["log"], install?: Parameters<typeof refreshManagedCheckout>[4],
   escalate?: (failure: StagedInstallFailure) => void, sleep?: (ms: number) => Promise<void>,
+  integrity?: ManagedCheckoutIntegrity,
 ): Promise<ManagedCheckoutRefresh> {
   try {
     return await waitOutLockHolders(
-      () => refreshManagedCheckout(host, repoDir, lockPath, log, install, escalate),
+      () => refreshManagedCheckout(host, repoDir, lockPath, log, install, escalate, integrity),
       isManagedCheckoutLockBusy,
       (error) => (error as ManagedCheckoutRefreshRefusedError).reason,
       { log, sleep },
@@ -3132,12 +3140,30 @@ async function refreshHeldManagedCheckout(
   log: (step: string, extra?: Record<string, unknown>) => void,
   runInstall: (repoDir: string) => void | Promise<void>,
   git: (...args: string[]) => Promise<string>,
+  hasDependencies: boolean,
+  integrity?: ManagedCheckoutIntegrity,
 ): Promise<ManagedCheckoutRefresh> {
-  const skip = (reason: string): ManagedCheckoutRefresh => {
+  const skip = (reason: string): Extract<ManagedCheckoutRefresh, { kind: "skipped" }> => {
     log("managed_checkout.refresh_skipped", { reason });
     return { kind: "skipped", reason, release };
   };
   try {
+    const neededRefs = integrity?.neededRefs ?? ["refs/remotes/origin/main"];
+    const reading = await cloneIntegrityPreflight(repoDir, { ...integrity, neededRefs });
+    if (reading.kind !== "clean") {
+      const scrub = integrity?.scrub ?? ((text: string) => text);
+      if (reading.kind === "unreadable") throw new Error(scrub(reading.reason));
+      const repaired = await repairMissingObjects(reading, { ...integrity, neededRefs, log });
+      if (repaired.kind === "unreadable") throw new Error(scrub(repaired.reason));
+      if (repaired.kind === "missing") {
+        const affected = neededRefs.filter((ref) => repaired.unreadRefs.includes(ref) || repaired.byRef.some((group) => group.ref === ref));
+        if (affected.length) throw new Error(`Git objects still missing or unreadable for ${affected.join(", ")}: ${scrub(repaired.reason)}`);
+        return { ...skip(`Git objects still missing elsewhere in ${repaired.store}: ${scrub(repaired.reason)}`),
+          integrityIncomplete: true };
+      }
+    }
+    await integrity?.prepareHealthyStore?.();
+    if (!hasDependencies) return { kind: "unborrowed", release };
     const dirty = await git("status", "--porcelain");
     if (dirty) return skip(`checkout is dirty (${dirty.split("\n").length} changed path(s))`);
     const branch = await git("rev-parse", "--abbrev-ref", "HEAD");
@@ -3179,6 +3205,21 @@ async function refreshHeldManagedCheckout(
     release();
     throw new ManagedCheckoutRefreshRefusedError(String((error as Error)?.message ?? error));
   }
+}
+
+export async function addWorktreeFromCheckedBase(
+  repoDir: string, worktreePath: string, branch: string, options: NonNullable<Parameters<typeof worktreeAdd>[4]>,
+): Promise<void> {
+  const [checked, resolved] = await Promise.all(["refs/remotes/origin/main", "origin/main"].map((ref) =>
+    hostWorktreeGitAsync(repoDir, ["rev-parse", "--verify", `${ref}^{commit}`], { timeout: 10_000 })));
+  if (checked.trim() !== resolved.trim()) {
+    throw new ManagedCheckoutRefreshRefusedError("origin/main resolves outside the checked tracking ref");
+  }
+  const readRemoteHead = options.readRemoteHead ?? await hostWorktreeGitAsync(
+    repoDir, ["ls-remote", "--exit-code", "origin", "refs/heads/main"], { timeout: 30_000 },
+  ).then((out) => () => out.trim().split(/\s+/)[0], (error: unknown) => () => { throw error; });
+  // The regular fetch can delete dangling tracking refs. Use the verified base and keep its currency check.
+  worktreeAdd(repoDir, worktreePath, branch, "origin/main", { ...options, fetchGit: () => "", readRemoteHead });
 }
 
 function sourceSizeGateFollowupConsumer(
@@ -4487,6 +4528,8 @@ export async function runTask(
     reapStartupObjects?: RunTaskBodyOptions["reapStartupObjects"];
     /** W1-T18702: why the daemon has no worker free for this build's comparison copies. */
     comparisonHold?: string;
+    /** W1-T20385: green pull requests that waited for a review when the daemon let this build in. */
+    reviewsWaiting?: number;
     /** Test ports for the model trials' paired builds; production uses the committed trials and live readings. */
     trialBuilds?: Partial<TrialBuildInput>;
     /** W1-T5115: the daemon's git credential socket, handed to every spawn below. Only the daemon passes it — a direct
@@ -4601,6 +4644,7 @@ export async function runTask(
       assertProviderProven: providerProof.assertProven,
       // A dispatch run builds in its task worktree: its workers reserve (and learn) host memory as "implement".
       workerClass: effectiveSpawnArgs.workerClass ?? "implement",
+      reviewsWaiting: opts.reviewsWaiting,
       // Join routing and terminal rows by run identity. Notify injected observers after logging.
       runId: effectiveSpawnArgs.runId ?? runId,
       taskId: effectiveSpawnArgs.taskId ?? taskId,
@@ -5915,29 +5959,31 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (ended) return ended;
   }
 
-  // ── Reclaim debris from crashed prior runs (WS-1: a max-turns death left its worktree and branch) BEFORE adding ours, so
-  // leftovers cannot block them. Best-effort and ledgered.
-  const pruned = pruneStaleRuns(repoDir, worktreesDir(config), { graceMs: DEFAULT_PRUNE_GRACE_MS });
-  if (pruned.worktrees.length || pruned.branches.length || pruned.skipped.length) {
-    log("worktree.prune", { worktrees: pruned.worktrees, branches: pruned.branches, skipped: pruned.skipped });
-    say(
-      `pruned ${pruned.worktrees.length} stale worktree(s), ${pruned.branches.length} branch(es)` +
-        (pruned.skipped.length ? `; SKIPPED ${pruned.skipped.length} live worktree(s)` : ""),
-    );
-  }
-  // W1-T406: pruneStaleRuns covers only git's worktree registry; invisible dirs, detached `sweep-*` orphans and widowed
-  // `.lock` files need reapStaleWorktrees, which this one-shot dispatch otherwise never reaches. Best-effort, ships dry.
-  logWorktreeReapBootSurvey(config, log);
-  // W1-T2847: sweep the ad-hoc root too. Those siblings escaped runWorktreeReapRung (2026-09-04).
-  // Default to survey. Only policy can arm reaping, still bounded by live pid, upstream, probe and age checks.
-  runAdhocLaneReapRung(config, log, { repoDir, enabled: () => opts.armAdhocLaneReap ?? loadDefaultPolicy().values.sweep.armAdhocLaneReap });
-  // The one-shot verb supplies the object sweep. Daemon lanes use their maintenance cadence.
-  const objectSweep = opts.reapStartupObjects === undefined ? undefined : {
-    repoDir,
-    ownInflightLock: basename(inflightLockPath(join(config.root, "state", "inflight"), taskId)),
-    reap: opts.reapStartupObjects,
+  const prepareHealthyStore = async (): Promise<void> => {
+    // ── Reclaim debris from crashed prior runs (WS-1: a max-turns death left its worktree and branch) BEFORE adding ours, so
+    // leftovers cannot block them. Best-effort and ledgered.
+    const pruned = pruneStaleRuns(repoDir, worktreesDir(config), { graceMs: DEFAULT_PRUNE_GRACE_MS });
+    if (pruned.worktrees.length || pruned.branches.length || pruned.skipped.length) {
+      log("worktree.prune", { worktrees: pruned.worktrees, branches: pruned.branches, skipped: pruned.skipped });
+      say(
+        `pruned ${pruned.worktrees.length} stale worktree(s), ${pruned.branches.length} branch(es)` +
+          (pruned.skipped.length ? `; SKIPPED ${pruned.skipped.length} live worktree(s)` : ""),
+      );
+    }
+    // W1-T406: pruneStaleRuns covers only git's worktree registry; invisible dirs, detached `sweep-*` orphans and widowed
+    // `.lock` files need reapStaleWorktrees, which this one-shot dispatch otherwise never reaches. Best-effort, ships dry.
+    logWorktreeReapBootSurvey(config, log);
+    // W1-T2847: sweep the ad-hoc root too. Those siblings escaped runWorktreeReapRung (2026-09-04).
+    // Default to survey. Only policy can arm reaping, still bounded by live pid, upstream, probe and age checks.
+    runAdhocLaneReapRung(config, log, { repoDir, enabled: () => opts.armAdhocLaneReap ?? loadDefaultPolicy().values.sweep.armAdhocLaneReap });
+    // The one-shot verb supplies the object sweep. Daemon lanes use their maintenance cadence.
+    const objectSweep = opts.reapStartupObjects === undefined ? undefined : {
+      repoDir,
+      ownInflightLock: basename(inflightLockPath(join(config.root, "state", "inflight"), taskId)),
+      reap: opts.reapStartupObjects,
+    };
+    await logDiskReclaimRung(config, log, { objectSweep });
   };
-  await logDiskReclaimRung(config, log, { objectSweep });
 
   const branch = `run-${runId}`;
   const worktreePath = join(worktreesDir(config), branch);
@@ -5953,9 +5999,26 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   // W1-T4356: refresh repos/<repo> before a stale lockfile would defer every build at W1-T4193.
   let checkoutRefresh: ManagedCheckoutRefresh;
   try {
+    const reportCheckout: RunTaskContext["log"] = (step, fields) => {
+      log(step, fields);
+      if (step === "clone_integrity.repaired") {
+        say(`Git objects missing in ${fields?.store}: ${fields?.before} before repair, ${fields?.after ?? "unreadable"} after`);
+      }
+      if (step === "clone_integrity.escalate") {
+        say(fields?.issue_url ? `Git object recovery needs an operator: ${fields.issue_url}` : `Git object recovery escalation failed: ${fields?.reason}`);
+      }
+    };
     checkoutRefresh = await waitForManagedCheckout(
-      host, repoDir, join(config.root, "state", `managed-checkout-${task.repo}.lock`), log, opts.managedCheckoutInstall, (failure) => {
+      host, repoDir, join(config.root, "state", `managed-checkout-${task.repo}.lock`), reportCheckout, opts.managedCheckoutInstall, (failure) => {
         void tryEscalate(managedCheckoutInstallEscalation(failure, task.id, runId), { issues: opts.prOpenRefusalIssues ?? ghIssueGateway(owner, task.repo), ledgerPath, runId });
+      },
+      undefined,
+      {
+        inflightDir: join(config.root, "state", "inflight"),
+        neededRefs: ["refs/remotes/origin/main", `refs/heads/${branch}`, `refs/remotes/origin/${branch}`],
+        escalation: { issues: () => opts.prOpenRefusalIssues ?? ghIssueGatewayAsync(owner, task.repo), ledgerPath, runId },
+        scrub: host.scrubGitCredentialText,
+        prepareHealthyStore,
       },
     );
   } catch (e) {
@@ -5974,15 +6037,20 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     writeRunLock(worktreePath, runLockRecord({ pid: process.pid, run_id: runId, startedAt: new Date().toISOString() }));
     // W1-T2621: `log` goes last so a test's `worktreeBaseDeps` can never swallow this run's ledger.
     // W1-T4193: the implement lane, and only it, refuses a same-package lockfile mismatch (the arm below defers it).
-    await worktreeAddAsync(repoDir, worktreePath, branch, "origin/main", {
+    const baseOptions = {
       ...opts.worktreeBaseDeps,
-      log: (step, fields) => {
+      log: (step: string, fields?: Record<string, unknown>) => {
         // The base has settled after any catch-up and precedes checkpoint restoration.
         if (step === "worktree.add") writeRunStart(worktreePath);
         log(step, fields);
       },
       refuseSamePackageLockfileMismatch: true,
-    });
+    };
+    if (checkoutRefresh.kind === "skipped" && checkoutRefresh.integrityIncomplete) {
+      await addWorktreeFromCheckedBase(repoDir, worktreePath, branch, baseOptions);
+    } else {
+      await worktreeAddAsync(repoDir, worktreePath, branch, "origin/main", baseOptions);
+    }
     if (opts.onArmWorktreeProvisioned) opts.onArmWorktreeProvisioned(worktreePath);
   } catch (caught) {
     removeRunLock(worktreePath); // W1-T5280: no arm below hands this worktree on

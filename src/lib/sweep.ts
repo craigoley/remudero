@@ -82,7 +82,7 @@ import {
   BASE_REPRODUCTION_MAX_FILES, baseProbeSetupFailure, boundedBaseProbeReason,
   baseReproductionFiles, ciContradictedProbeFiles, decideBaseReproduction, failingRuleSuitesFromCiFailures, failingTestFilesFromCiFailures,
   isMainGreenOnItsOwnHead, mainFailingTestFiles, mainFormerlyFailingTestFiles, RULE_CHECKS_CHECK,
-  probeCacheFromLedger, probeCacheKey, refundedStrikeKeys, standingProbe, strikesToRefund, type BaseProbeFile, type BaseProbeResult,
+  failingTestTitles, probeAnswers, probeCacheFromLedger, probeCacheKey, probesFor, refundedStrikeKeys, rememberProbe, standingProbe, strikesToRefund, type BaseProbeFile, type BaseProbeResult,
   assessRefreshClearance, GITHUB_COMPARE_FILES_LISTED, mainPathsReachingRed, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshClearanceKey,
   refreshedOnSameRed, refreshRecordsFromLedger, refusedRefreshClearancesFromLedger,
   topLevelTapFailures, type ImportClosureRead, type RefreshArm, type RefreshClearance, type RefreshHistorySource,
@@ -25322,7 +25322,8 @@ export async function abandonDetachedSweepAction(descriptor: DetachedSweepAction
 /** The base-reproduction probes a light pass started and has not seen settle, keyed by main sha and test files, so a
  *  pass that comes back before the verdict waits again instead of queueing the same probe twice. */
 const baseProbesInFlight = new Map<string, Promise<unknown>>();
-const baseProbeFlightKey = (mainSha: string, files: readonly string[]) => `${mainSha}\n${[...files].sort().join("\n")}`;
+const baseProbeFlightKey = (mainSha: string, files: readonly string[], titles: ReadonlyMap<string, readonly string[]>) =>
+  `${mainSha}\n${[...files].sort().map((file) => JSON.stringify([file, titles.get(file) ?? []])).join("\n")}`;
 /** The detached probe each head started and has not seen settle, keyed by {@link baseProbeHeadKey}. Its row will answer the
  *  head even at a later main ({@link standingClearProbe}), and all probes share one host queue, so a main that moves must
  *  not queue a second one behind it. */
@@ -29218,8 +29219,7 @@ async function runSweepPinned(
     else await work;
   }
   const memoryHeld = openPrs.filter(heldByMemoryWait);
-  const memoryHeldSummaries = memoryHeld.map((pr) =>
-    lightPassMemoryWaitSummary(pr, sweepDeps, lightPassMemoryWaits.get(lightPassHeadKey(pr))!.sinceMs));
+  const memoryHeldSummaries = memoryHeld.map((pr) => memoryHoldSummary(pr, sweepDeps));
   openPrs = openPrs.filter((pr) => !memoryHeld.includes(pr));
   const olderWalkHeld = openPrs.filter(heldByOlderWalk);
   memoryHeldSummaries.push(...olderWalkHeld.map((pr) => olderWalkSummary(pr, sweepDeps)));
@@ -29723,7 +29723,7 @@ async function runSweepPinned(
     const stalledFiles = baseReproductionFiles(pr.ciFailures ?? []);
     if (fields.blocker === "own-red" && mainTipSha !== undefined &&
         (deps.behindMainByPr?.get(pr.prNumber) ?? 0) > 0 &&
-        stalledFiles.some(file => !reproductionCache.has(probeCacheKey(mainTipSha, file)))) {
+        stalledFiles.some(file => !probesOf(pr).has(probeCacheKey(mainTipSha, file)))) {
       if (deps.reproduceFailingTestsOnMain) {
         const probe = await probeMain(pr, stalledFiles, mainTipSha, deps.reproduceFailingTestsOnMain);
         if (probe === undefined) diagnoses.push(`main reproduction running at ${mainTipSha}`);
@@ -29738,7 +29738,7 @@ async function runSweepPinned(
     // that main, is not this PR's red: take main once instead of escalating, and let the refreshed
     // head's own CI decide. A red that survives the refresh is a new own-red stage and escalates.
     const fixedFiles = fields.blocker === "own-red"
-      ? fixedOnMainTestFiles(pr, mainTipSha, deps.behindMainByPr, reproductionCache, formerlyFailingOnMain) : undefined;
+      ? fixedOnMainTestFiles(pr, mainTipSha, deps.behindMainByPr, probesOf(pr), formerlyFailingOnMain) : undefined;
     if (fixedFiles !== undefined && mainTipSha !== undefined) {
       await readRefreshHistory(pr);
       const refreshKey = `${pr.prNumber}@${pr.headSha}`;
@@ -29964,11 +29964,12 @@ async function runSweepPinned(
     let onMemoryWait!: () => void;
     const memoryWait = new Promise<"memory-wait">((resolve) => { onMemoryWait = () => resolve("memory-wait"); });
     const startedAtMs = systemClock.now(); // the action's own start, not its detach: see the light pass below
-    const settled = memoryWaitScope.run({ onMemoryWait }, judgeAndRecord);
+    const watch = memoryWaitWatch(deps, onMemoryWait);
+    const settled = memoryWaitScope.run(watch.scope, judgeAndRecord);
     const first = await Promise.race([settled, memoryWait]);
     if (first !== "memory-wait") return first;
     const key = lightPassHeadKey(pr);
-    const hold = { sinceMs: deps.now ? deps.now() : systemClock.now(), passed: passedAndGreen(pr) };
+    const hold = watch.hold(passedAndGreen(pr));
     lightPassMemoryWaits.set(key, hold);
     detachSweepAction(settled.finally(() => {
       if (lightPassMemoryWaits.get(key) === hold) lightPassMemoryWaits.delete(key);
@@ -30467,6 +30468,7 @@ async function runSweepPinned(
   if (endsForRestart("main_repair")) return endedEarly();
   const reproductionHistory = [...ledgerLines];
   const reproductionCache = probeCacheFromLedger(ledgerLines);
+  const probesOf = (pr: OpenPrView) => probesFor(reproductionCache, pr.ciFailures ?? []);
   const formerlyFailingOnMain = mainTipSha === undefined ? new Set<string>() : mainFormerlyFailingTestFiles(ledgerLines, mainTipSha);
   const inheritedRedNoted = new Set(ledgerLines.flatMap((row) => row.step === BASE_FIXED_INHERITED_STEP ? [`${String(row.pr_number)}@${String(row.head_sha)}`] : []));
   // W1-T7848: one `main.rule_checks.observed` row per main sha and suite set, across passes.
@@ -30484,9 +30486,10 @@ async function runSweepPinned(
   // A light pass starts an unprobed main's probe and returns undefined: the verdict lands in the ledger for a later pass.
   const probeMain = async (pr: OpenPrView, reproductionFiles: readonly string[], mainSha: string,
     reproduce: NonNullable<SweepDeps["reproduceFailingTestsOnMain"]>) => {
-    const missing = reproductionFiles.filter((file) => !reproductionCache.has(probeCacheKey(mainSha, file)));
+    const known = probesOf(pr);
+    const missing = reproductionFiles.filter((file) => !known.has(probeCacheKey(mainSha, file)));
     if (deps.detachBaseProbe === true && missing.length > 0 && reproductionFiles.length <= BASE_REPRODUCTION_MAX_FILES) {
-      const flightKey = baseProbeFlightKey(mainSha, missing);
+      const flightKey = baseProbeFlightKey(mainSha, missing, failingTestTitles(pr.ciFailures ?? []));
       type ProbeRow = Awaited<ReturnType<typeof probeMainNow>>;
       let work = baseProbesInFlight.get(flightKey) as Promise<ProbeRow | undefined> | undefined;
       if (work === undefined) {
@@ -30515,6 +30518,7 @@ async function runSweepPinned(
   };
   const probeMainNow = async (pr: OpenPrView, reproductionFiles: readonly string[], missing: readonly string[], mainSha: string,
     reproduce: NonNullable<SweepDeps["reproduceFailingTestsOnMain"]>) => {
+    const known = probesOf(pr);
     let probed: BaseProbeResult = [];
     try {
       if (reproductionFiles.length > BASE_REPRODUCTION_MAX_FILES) probed = Object.assign([], { reason: "too many test files" });
@@ -30524,7 +30528,7 @@ async function runSweepPinned(
       probed = baseProbeSetupFailure(missing, reason);
     }
     const files = probed.reason === undefined ? reproductionFiles.map((file): BaseProbeFile => {
-      const cached = reproductionCache.get(probeCacheKey(mainSha, file));
+      const cached = known.get(probeCacheKey(mainSha, file));
       const result = cached ? { ...cached, cached: true } : probed.find((probe) => probe.file === file) ??
         { file, outcome: "unrunnable", duration_ms: 0, cached: false, reason: "probe returned no outcome" };
       return probed.setup_error !== undefined && result.outcome === "unrunnable" ?
@@ -30536,7 +30540,7 @@ async function runSweepPinned(
       ...(probed.setup_error === undefined ? {} : { setup_error: boundedBaseProbeReason(probed.setup_error) }),
       ...(probed.reason === undefined ? {} : { reason: boundedBaseProbeReason(probed.reason) }) };
     appendLine(deps.ledgerPath, { ...row, step: "sweep.base_reproduction" });
-    if (probed.setup_error === undefined) for (const file of files) reproductionCache.set(probeCacheKey(mainSha, file.file), file);
+    if (probed.setup_error === undefined) for (const file of files) rememberProbe(reproductionCache, mainSha, file);
     return row;
   };
   // W1-T8396 — every refresh step, keyed by PR and red, and the refusals already decided.
@@ -35699,7 +35703,8 @@ async function runSweepPinned(
               // One probe per head and tip: a setup failure is not in the probe cache, and must not run again every pass.
               const answered = baseRed.kind !== "refresh" ? undefined : ledgerLines.findLast((line) => line.step === "sweep.base_reproduction" &&
                 line.pr_number === pr.prNumber && line.head_sha === pr.headSha && line.main_sha === mainTipSha && Array.isArray(line.files) &&
-                (files.length > BASE_REPRODUCTION_MAX_FILES || files.every((file) => (line.files as BaseProbeFile[]).some((probe) => probe?.file === file))));
+                (files.length > BASE_REPRODUCTION_MAX_FILES || files.every((file) =>
+                  (line.files as BaseProbeFile[]).some((probe) => probe?.file === file && probeAnswers(probe, failingTestTitles(failures))))));
               // This head's own answer puts rule-checks in main's census, and still decides: a refused refresh stays refused.
               if (baseRed.kind === "refresh" && mainTipSha !== undefined && deps.reproduceFailingTestsOnMain &&
                   ((baseRed.check === RULE_CHECKS_CHECK && answered !== undefined) ||
@@ -36064,7 +36069,7 @@ async function runSweepPinned(
               // verdict main already has costs no wait and still decides the pass.
               let mainCannotFail = false;
               const named = mainTipSha !== undefined && deps.reproduceFailingTestsOnMain && deps.readPrFileStatuses &&
-                reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
+                reproductionFiles.some((file) => !probesOf(pr).has(probeCacheKey(mainTipSha, file)))
                 ? pathsNamedByRuleSuiteRed(reproductionFiles, ciFailuresForFix) : undefined;
               const eachNames = (paths: readonly string[]) => named!.every((block) => block.some((path) => paths.includes(path)));
               if (named !== undefined && (pr.changedFiles === undefined || eachNames(pr.changedFiles))) {
@@ -36078,11 +36083,13 @@ async function runSweepPinned(
               }
               if (reproductionFiles.length > 0 && !mainCannotFail && mainTipSha !== undefined && deps.reproduceFailingTestsOnMain) {
                 // W1-T18996, W1-T19709: a later main cannot have caused a red this head already had, so a finished probe that was clear, only timed out or showed one file passing is not run again.
-                const standing = reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
-                  ? standingProbe(reproductionHistory, pr, reproductionFiles) : undefined;
+                const unprobed = reproductionFiles.some((file) => !probesOf(pr).has(probeCacheKey(mainTipSha, file)));
+                const stood = unprobed ? standingProbe(reproductionHistory, pr, reproductionFiles) : undefined;
+                const titles = failingTestTitles(ciFailuresForFix);
+                const standing = stood?.files.every((probe) => probeAnswers(probe, titles)) ? stood : undefined;
                 if (standing !== undefined) extraDisposedFields = { ...extraDisposedFields, main_probe_standing: standing.main_sha };
                 // Main moved while this head's probe runs: wait for that answer. One that does not stand is asked again after it.
-                const runningAt = standing === undefined && reproductionFiles.some((file) => !reproductionCache.has(probeCacheKey(mainTipSha, file)))
+                const runningAt = standing === undefined && unprobed
                   ? baseProbeRunningAt(pr, reproductionFiles) : undefined;
                 const awaitsEarlierMain = runningAt !== undefined && runningAt !== mainTipSha;
                 const row = standing !== undefined
@@ -37130,7 +37137,7 @@ async function runSweepPinned(
                 }
               } else if (deps.depReview) {
                 const refresh = dependabotRefreshVerdict(decideBaseRed(pr, mainLatestRun, baseRedHistory),
-                  fixedOnMainTestFiles(pr, mainTipSha, deps.behindMainByPr, reproductionCache, formerlyFailingOnMain),
+                  fixedOnMainTestFiles(pr, mainTipSha, deps.behindMainByPr, probesOf(pr), formerlyFailingOnMain),
                   failingTestFilesChangedOnMain(pr, deps.behindMainByPr, deps.baseChangedFilesByPr));
                 if (refresh.kind === "wait" && !baseRedHistory.stoodDown.has(`${pr.prNumber}@${pr.headSha}`)) {
                   appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber,
@@ -39584,7 +39591,28 @@ export function holdReviewIntake(detail: string): () => void {
 }
 
 /** `passed`: the head was already green with a passed review when the waiting action began. */
-const lightPassMemoryWaits = new Map<string, { sinceMs: number; passed: boolean }>();
+interface MemoryWaitHold { sinceMs: number; passed: boolean; overAtMs?: number }
+const lightPassMemoryWaits = new Map<string, MemoryWaitHold>();
+/** Tells a held action's wait from the work after it. An action can wait more than once: each new wait clears the end of the last. */
+function memoryWaitWatch(deps: Pick<SweepDeps, "now">, onFirstWait: () => void) {
+  const at = (): number => deps.now ? deps.now() : systemClock.now();
+  let hold: MemoryWaitHold | undefined;
+  let waiting = false;
+  return {
+    scope: {
+      onMemoryWait: (): void => {
+        if (!waiting && hold !== undefined) Object.assign(hold, { sinceMs: at(), overAtMs: undefined });
+        waiting = true;
+        onFirstWait();
+      },
+      onMemoryWaitOver: (): void => {
+        if (waiting && hold !== undefined) hold.overAtMs = at();
+        waiting = false;
+      },
+    },
+    hold: (passed: boolean): MemoryWaitHold => hold = { sinceMs: at(), passed, ...(waiting ? {} : { overAtMs: at() }) },
+  };
+}
 /** W1-T19778: walks a pass went on without while an effect of theirs still ran, by pull request. Each owns its pull request
  *  until it is left or settles, whatever the head, so no second walk acts beside it. */
 const walksStillActing = new Map<string, { work: LeavableWork; sinceMs: number }>();
@@ -39599,6 +39627,11 @@ function heldByMemoryWait(pr: OpenPrView): boolean {
   return hold !== undefined && (hold.passed || !passedAndGreen(pr));
 }
 
+function memoryHoldSummary(pr: OpenPrView, deps: SweepDeps): SweepSummary {
+  const { sinceMs, overAtMs } = lightPassMemoryWaits.get(lightPassHeadKey(pr))!;
+  return lightPassMemoryWaitSummary(pr, deps, sinceMs, undefined, overAtMs);
+}
+
 /** W1-T9780: an enforced admission backs off through `sleep`, so its first call detaches the waiting light-pass action. */
 export function lightPassMemoryWaitPorts(): Pick<AdmissionPorts, "sleep"> {
   return {
@@ -39609,12 +39642,15 @@ export function lightPassMemoryWaitPorts(): Pick<AdmissionPorts, "sleep"> {
   };
 }
 
-function lightPassMemoryWaitSummary(pr: OpenPrView, deps: SweepDeps, sinceMs?: number, stillWaiting?: string): SweepSummary {
+function lightPassMemoryWaitSummary(pr: OpenPrView, deps: SweepDeps, sinceMs?: number, stillWaiting?: string, overAtMs?: number): SweepSummary {
   const nowMs = deps.now ? deps.now() : systemClock.now();
+  const seconds = (ms: number) => `${Math.round(Math.max(0, ms) / 1000)}s`;
   const reason = stillWaiting ?? (sinceMs === undefined
     ? "light-pass action detached while waiting for memory admission"
+    : overAtMs !== undefined ? `light-pass action for this head is running (admitted ${seconds(nowMs - overAtMs)} ago after waiting ` +
+      `${seconds(overAtMs - sinceMs)} for memory) — not re-admitted until it settles`
     : `light-pass action for this head is still waiting for memory admission (detached ` +
-      `${Math.round(Math.max(0, nowMs - sinceMs) / 1000)}s ago) — not re-admitted until it settles`);
+      `${seconds(nowMs - sinceMs)} ago) — not re-admitted until it settles`);
   if (sinceMs !== undefined && !deps.dryRun) {
     (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
       step: "sweep.disposed", pr_number: pr.prNumber, pr_url: pr.prUrl, disposition: "wait", acted: false, reason,
@@ -40151,7 +40187,7 @@ async function runSweepLightPassCore(
   const memoryHeld = openPrs.filter((pr) => heldByMemoryWait(pr) || heldByOlderWalk(pr));
   if (memoryHeld.length > 0) {
     const held = memoryHeld.map((pr) => heldByOlderWalk(pr) ? olderWalkSummary(pr, deps)
-      : lightPassMemoryWaitSummary(pr, deps, lightPassMemoryWaits.get(lightPassHeadKey(pr))!.sinceMs));
+      : memoryHoldSummary(pr, deps));
     return [...held, ...await runSweepLightPassCore(openPrs.filter((pr) => !memoryHeld.includes(pr)), deps, policy, passId, passScope, planMergeReport,
       memoryPass, stageTiming)];
   }
@@ -40797,7 +40833,8 @@ async function runSweepLightPassCore(
       // restart latch read as admitted after it, so the drain waited the full 559 s sweep bound for it (14:51 to 15:00Z).
       const startedAtMs = systemClock.now();
       const walk = new LeavableWork();
-      const runAction = () => walk.run(() => memoryWaitScope.run({ onMemoryWait: () => onMemoryWait() }, sweepOne));
+      const watch = memoryWaitWatch(deps, onMemoryWait);
+      const runAction = () => walk.run(() => memoryWaitScope.run(watch.scope, sweepOne));
       const giveUpTurns = (): void => {
         fixClaimTurn?.done();
         planMergeTurn?.finish();
@@ -40846,7 +40883,7 @@ async function runSweepLightPassCore(
         }
         if (first !== "memory-wait") return first;
         const key = lightPassHeadKey(pr);
-        const hold = { sinceMs: deps.now ? deps.now() : systemClock.now(), passed: passedAndGreen(pr) };
+        const hold = watch.hold(passedAndGreen(pr));
         lightPassMemoryWaits.set(key, hold);
         memoryDetachedNumbers.add(pr.prNumber);
         fixClaimTurn?.done(); // a walk waiting on memory admission holds no other head's claim

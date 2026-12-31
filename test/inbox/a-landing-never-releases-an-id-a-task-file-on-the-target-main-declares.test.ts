@@ -126,7 +126,8 @@ function world(t: TestContext) {
 
 type World = ReturnType<typeof world>;
 const asideRow = (w: World, id: string): Row | undefined => w.steps("task_files_landing.set_aside").find((r) => r.path === pathOf(id));
-const isGrep = (c: Call): boolean => c.args[0] === "grep";
+/** A search for an id. The listing (-L) that proves its "no match" (W1-T20373) is no search. */
+const isGrep = (c: Call): boolean => c.args[0] === "grep" && c.args[1] !== "-L";
 const released = (w: World): unknown[] => w.steps("task_id.reservation_released").map((r) => r.reserved_id);
 
 /** Stage a new file behind a sealed landing pull request, so a later call can set it aside. */
