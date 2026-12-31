@@ -238,7 +238,8 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   // daemonCommand > daemonCommandHost > buildAutoTriageDaemonHooks > triageCommand > triageCommandLocked
   // > publishTriageInPlanDestination > landFeedbackStatusContent > landContent > syncPreflightOf
   // > planPrPreflightAtCommit > planPrPreflight > defaultPreflightChecks > runInTree.
-  // A public feedback entry with no public task edits lands inline when its proposal goes to the plan destination.
+  // Auto-triage can select an existing public feedback entry while new tasks go to the plan destination.
+  // If the proposal only adds a new task, publishTriageInPlanDestination passes { log } to the inline status writer.
   runInTree: 1,
   runMachineFilingJudge: 1,
   runNpmScriptViaSpawn: 1,
@@ -1019,6 +1020,9 @@ test("W1-T9736: a property sharing a sync function name is not loop reach", () =
 });
 
 test("W1-T9736: a value-position name and a bare call still reach", () => {
+  const propertyOnly: Fn = {
+    name: "propertyOnly", file: "fixture.ts", body: "function propertyOnly() { spawnSync(cmd); }",
+  };
   for (const body of [
     "const opts = { fallback: syncThing };",
     "const opts = { syncThing };",
@@ -1030,8 +1034,9 @@ test("W1-T9736: a value-position name and a bare call still reach", () => {
     "const run = ready ? syncThing : runAsync;",
     'const callable = typeof syncThing === "function";',
   ]) {
-    const fns = [{ name: "caller", file: "caller.ts", body }, SYNC_REFERENCE_FIXTURE];
-    assert.ok(loopReachable(fns, "caller").has("syncThing"), body);
+    const caller: Fn = { name: "caller", file: "caller.ts", body: `${body}\nawait deps.propertyOnly();` };
+    const fns = [caller, SYNC_REFERENCE_FIXTURE, propertyOnly];
+    assert.deepEqual(loopReachable(fns, "caller"), new Set(["caller", "syncThing"]), body);
   }
 });
 
