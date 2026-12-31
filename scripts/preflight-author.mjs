@@ -9,9 +9,10 @@ import { affectedSelectionOrFull, buildAffectedSuitesGraph, changedSymbols, full
   readReadMapInput, symbollessSourceFiles } from '../src/lib/affected-suites.ts';
 import { authorCiSplit, callerReachableSuites, readAuthorCiContract } from '../src/lib/ci-parity.ts';
 import { authorTestRunnerArgs } from '../src/lib/test-run-timeout.ts';
-import { admitStaticWork, enqueueTestSlot, lowPriorityCommand, memoryTestConcurrency, readHostLoad, readMemoryHeadroom,
+import { admitStaticWork, enqueueTestSlot, lowPriorityCommand, memoryTestConcurrency, readHostLoad, readLiveStaticWork, readMemoryHeadroom,
   readVmStat, TEST_FILE_PEAK_BYTES, testRunArgv, testRunConcurrency, testSlotExecutionAllowed } from '../src/lib/test-slot.ts';
 import { TYPECHECK_COLD_PEAK_BYTES } from '../src/lib/typecheck-buildinfo.ts';
+import { fixedClock, systemClock } from '../src/lib/clock.ts';
 import { configPath } from '../src/lib/config.ts';
 import { writeAtomic } from '../src/lib/fs-race-safe.ts';
 import { appendLedger, deriveLedgerActor } from '../src/lib/ledger.ts';
@@ -27,7 +28,7 @@ import { captureStepSync, AUTHOR_OUTPUT_LIMIT_BYTES, AUTHOR_STEP_RUNTIME_MS } fr
 import { AUTHOR_RUNTIME_SAFETY_FACTOR, AUTHOR_SHUTDOWN_RESERVE_MS, runtimeBindings, readRuntimeProfile, runtimeDeadlineFit, closedDurationEvidence } from './lib/native-author-runtime.mjs';
 import { authorDependencyProvenance, reprimeOwnSeedMaterialization, sameAuthorDependencyProvenance } from './lib/author-dependency-provenance.mjs';
 import { AUTHOR_CONTEXT_FORMAT, observeAuthorContext, requireAuthorContext } from './lib/author-context-compatibility.mjs';
-import { homedir, tmpdir } from 'node:os';
+import { homedir, loadavg, tmpdir } from 'node:os';
 import { accountAuthorPhases } from './lib/author-phase-accounting.mjs';
 import { authorFlightKey, defaultAuthorFlightRoot, finishAuthorFlight, joinAuthorFlight } from './lib/author-single-flight.mjs';
 import { AUTHOR_WORKFLOW_CONTRACT_MAX_MS, AUTHOR_WORKFLOW_CONTRACT_SUITES, authorWorkflowContractInputs } from './lib/author-workflow-contract.mjs';
@@ -432,6 +433,37 @@ export function authorCensusPrecheckArgs(root, baseSha, countsOnly = true, paren
   return [join(root, 'scripts/census-precheck.mjs'), '--base', baseSha, countsOnly ? '--counts-only' : '--skip-when-unread',
     // W1-T10948: the full pass is told when this step will be stopped, so it defers a suite rather than lose the run.
     ...(countsOnly || parentBudgetMs === undefined ? [] : ['--parent-budget-ms', String(parentBudgetMs)])];
+}
+
+function censusAdmissionShadow(testSlot) {
+  const load = loadavg();
+  let concurrentHeavySteps = null;
+  let wouldWaitMs = 0;
+  try {
+    const live = readLiveStaticWork(testSlot);
+    concurrentHeavySteps = live.records?.filter((row) => row.admitted).map((row) => row.label) ?? null;
+    const admission = admitStaticWork('census-suites', {
+      ...testSlot, memoryBytes: TEST_FILE_PEAK_BYTES, waitBoundMs: 0, queue: false, proofCpu: undefined,
+      clock: fixedClock((testSlot.clock ?? systemClock).now()), ledger: () => {},
+      sleep: (ms) => {
+        wouldWaitMs = ms;
+        throw new Error('census shadow stops before sleeping');
+      },
+      log: (line) => {
+        const { step, holders } = JSON.parse(line);
+        if (step === 'test_slot.static_wait_bound_exceeded' || step === 'test_slot.wait_bound_exceeded' ||
+            step === 'test_slot.over_capacity') {
+          concurrentHeavySteps = holders;
+          // A single observation can price the next poll, not when the holders will finish.
+          wouldWaitMs = testSlot.pollMs ?? 5_000;
+        }
+      },
+    });
+    admission.release();
+    return { outcome: admission.outcome, wouldWaitMs, concurrentHeavySteps, loadavg: load, note: admission.note };
+  } catch (error) {
+    return { outcome: 'unavailable', wouldWaitMs: null, concurrentHeavySteps, loadavg: load, note: String(error) };
+  }
 }
 
 /** The receipt line naming each check the author path left to CI, and the job and required check that run it. */
@@ -1763,6 +1795,7 @@ function authorRun(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap = n
           stdout: `${receipt.affectedTestsNotRunReason}\n`, stderr: '' }, ok, notMeasured ? { notMeasured } : {});
       } else {
         const censusReused = Boolean(reuseStage('census-precheck'));
+        if (!censusReused && !ciSplit.censusCountsOnly) receipt.censusAdmissionShadow = censusAdmissionShadow(testSlot);
         const census = censusReused ? { status: 0 } : runStep('census-precheck', authorCensusPrecheckArgs(root, receipt.baseSha, ciSplit.censusCountsOnly,
           stepLimitMs(AUTHOR_STEP_RUNTIME_MS)));
         receipt.censusFullPass = censusReused ? previous.censusFullPass ?? { skipped: false } : censusFullPassNote(census);
