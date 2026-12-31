@@ -99,8 +99,7 @@ export interface MemoryReservationEntry {
   /** Why and when the incomplete-walk hold began: the listing's reason from the walk that first missed. `walk` is
    *  overwritten by every later walk, so without this the cause of a hold that lasts for hours is lost. */
   holdCause?: { at: string; reason: string };
-  /** W1-T13658: on a finished entry held for an incomplete walk whose recorded tree is gone, the orphans (and their
-   *  descendants) that may be its escaped processes. Absent: the entry reads exactly as before this field existed. */
+  /** The orphans and descendants that may have escaped an incomplete walk, including while the work still runs. */
   orphans?: ProcessIdentity[];
 }
 
@@ -198,6 +197,8 @@ export interface ReadingEntry {
   path: string;
   /** Root processes that own this reservation; admission uses these for per-worker RSS attribution. */
   rootPids?: number[];
+  /** Possible escaped processes, known only after a complete listing in this container generation. */
+  possibleOrphans?: ProcessIdentity[];
   /** The work it reserved for has ended; only processes it left behind still hold memory, and they cannot grow into the
    *  estimate. Absent on a reading built before this field existed. */
   occupancyReleased?: boolean;
@@ -834,7 +835,9 @@ function judgeAfterGap(
   const occupancyOver = entry.occupancyReleasedAt !== undefined || identityState(ctx, entry.owner) === "gone";
   // While the work runs its tree is judged by the walk alone, as an entry never held is.
   const states = occupancyOver ? walked.tree.map((identity) => identityState(ctx, identity)) : ["alive"];
-  if (states.some((state) => state !== "gone")) return { keep: orphans.length > 0 || states.includes("unknown") ? hold : walked };
+  if (states.some((state) => state !== "gone")) {
+    return { keep: orphans.length > 0 || states.includes("unknown") ? { ...hold, ...(!occupancyOver ? { orphans } : {}) } : walked };
+  }
   if (orphans.length === 0) return { release: "tree-gone-after-gap" };
   return { keep: { ...hold, orphans } };
 }
@@ -911,6 +914,8 @@ function readingOf(
       walkComplete: entry.walk ? entry.walk.complete : null,
       path,
       rootPids: entry.roots.map((root) => root.pid),
+      ...(owned && entry.holdReason === INCOMPLETE_WALK_HOLD && entry.walk?.complete === true && Array.isArray(entry.orphans)
+        ? { possibleOrphans: entry.orphans } : {}),
       occupancyReleased: entry.occupancyReleasedAt !== undefined,
       ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),
       ...(entry.holdReason && entry.holdCause ? { holdCause: entry.holdCause } : {}),
