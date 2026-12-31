@@ -79,7 +79,7 @@ test("W1-T2877: check mode reports missing units and changes nothing, including 
     assert.deepEqual(filesUnder(root), [
       "bin/acr-login.sh", "bin/rmd-reap-stray-containers", "bin/rmd-resource-policy", "bin/rmd-scratch-mounts", "bin/rmd-session-reaper", "rmd-relaunch.sh",
       "systemd/rmd-acr-login.service", "systemd/rmd-acr-login.timer",
-      "systemd/rmd-fleet-watchdog.service", "systemd/rmd-fleet-watchdog.timer", "systemd/rmd-fleet.service",
+      "systemd/rmd-fleet-exit-watch.service", "systemd/rmd-fleet-watchdog.service", "systemd/rmd-fleet-watchdog.timer", "systemd/rmd-fleet.service",
       "systemd/rmd-reap-stray.service", "systemd/rmd-reap-stray.timer",
       "systemd/rmd-session-reaper.service", "systemd/rmd-session-reaper.timer", dropinRelative,
       "systemd/session-.scope.d/50-rmd-cap.conf", "systemd/user.slice.d/50-rmd-cap.conf",
@@ -558,7 +558,7 @@ test("W1-T3245: the watchdog tick evaluates a recycle and no second timer exists
     assert.deepEqual(entries.filter((entry) => entry.isDirectory()).map((entry) => entry.name).sort(),
       [`user-${SESSION_UID}.slice.d`, "session-.scope.d", "user.slice.d"].sort(), "only the session memory and CPU drop-in directories exist");
     assert.deepEqual(entries.filter((entry) => entry.isFile()).map((entry) => entry.name).sort(), [
-      "rmd-acr-login.service", "rmd-acr-login.timer", "rmd-fleet-watchdog.service",
+      "rmd-acr-login.service", "rmd-acr-login.timer", "rmd-fleet-exit-watch.service", "rmd-fleet-watchdog.service",
       "rmd-fleet-watchdog.timer", "rmd-fleet.service", "rmd-reap-stray.service", "rmd-reap-stray.timer",
       "rmd-session-reaper.service", "rmd-session-reaper.timer",
     ], "registry refresh adds only its service and timer to the existing units");
@@ -1426,7 +1426,7 @@ test("W1-T10501: a changed unit file runs exactly one daemon-reload and enables 
   try {
     const { fx, first } = freshInstall(root);
     const firstEnables = first.calls.filter((line) => line.startsWith("enable"));
-    assert.equal(firstEnables.length, 5, "the core instance enables its service and four timers");
+    assert.equal(firstEnables.length, 6, "the core instance enables its service and five timers");
     assert.ok(first.calls.indexOf("daemon-reload") < first.calls.indexOf(firstEnables[0]!), "a new unit is loaded before it is enabled");
     const service = join(root, "systemd", "rmd-fleet.service"), timer = join(root, "systemd", "rmd-fleet-watchdog.timer");
     rmSync(timer);
