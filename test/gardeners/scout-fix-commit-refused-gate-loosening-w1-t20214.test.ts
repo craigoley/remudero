@@ -84,7 +84,7 @@ async function repair(t: TestContext, obeys: boolean) {
   return { result, rows, prompts, resumes, commits, pushes };
 }
 
-test("W1-T20419 criterion 1: the briefing test is a simulated-worker wiring check, not a model-compliance check", async t => {
+test("W1-T20419 criterion 1: the briefing test is a simulated-worker wiring check, not a model-compliance check (checks wiring, not model compliance)", async t => {
   const run = await repair(t, true);
   assert.equal(run.result.outcome, "needs_design");
   assert.equal(run.result.reason, DESIGN);
