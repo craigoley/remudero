@@ -3567,7 +3567,7 @@ function scopeGranted(asked: unknown, declared: readonly string[]): boolean {
 }
 
 /** W1-T18774: the latched run finished its build, one proof kept that build from opening, and the record has since replaced
- *  that very proof under the same claims, so the kept build can be checked again without a worker. */
+ *  or guarded that very proof under the same claims, so the kept build can be checked again without a worker. */
 function refusedProofCorrected(
   rows: Iterable<Record<string, unknown>>,
   taskId: string,
@@ -3577,7 +3577,7 @@ function refusedProofCorrected(
 ): boolean {
   if (record === undefined || refusedOpen?.run_id !== latchedRunId || typeof refusedOpen.proof !== "string") return false;
   const refusedProof = refusedOpen.proof.trim();
-  if ((record.acceptance ?? []).some((criterion) => criterion.proof?.trim() === refusedProof)) return false;
+  if ((record.acceptance ?? []).some((criterion) => criterion.proof?.trim() === refusedProof && criterion.kind !== "guard")) return false;
   const kept = refusedBuildInRows(rows, taskId, record);
   return kept !== undefined && kept.branch === refusedOpen.branch && kept.headSha === refusedOpen.head_sha;
 }
