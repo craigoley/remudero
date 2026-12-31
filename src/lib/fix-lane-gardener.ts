@@ -72,7 +72,7 @@ export const OPERATOR_INTERVENTION_HOURS = 4;
  */
 export function fixLaneClassKey(key: string): string {
   return key
-    .replace(/^(commit-refused:fix-round-[a-z-]+):.*$/s, "$1")
+    .replace(/^(commit-refused:(?:fix-round-[a-z-]+|census-rename-dodge)):.*$/s, "$1")
     // The refusal can carry more text after its bracket, such as the repairs a partial round pushed.
     .replace(/^(commit-refused:non-test paths need scope \([a-z-]+):.*$/s, "$1)")
     .replace(/^(stood-down:rung\.needs_design):.*$/s, "$1");

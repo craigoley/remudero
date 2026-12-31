@@ -12,6 +12,7 @@ import { enterKeptRead, taskItems } from "./kept-reads.js";
 import { sameTestFile } from "./test-path-resolver.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import type { RepoLayout } from "./repo-layout.js";
+import { plainTestSlug } from "./rule-suites.js";
 import { PLACEMENT_DIR, placeTest, type SubsystemMap } from "./test-placement.js";
 
 // comments compressed
@@ -695,9 +696,12 @@ export function computedTestFolder(slug: string, srcFiles: readonly string[], su
   return placed.confidence !== "none" ? placed.folder : placeTest({ imports: [{ module: subject, reach: "direct" }], name: slug, kind: "unit" }, map).folder;
 }
 
-/** `test/<computed folder>/<slug>.test.ts` for a new test (W1-T9875); see {@link computedTestFolder}. */
+/** `test/<computed folder>/<slug>.test.ts` for a new test (W1-T9875); see {@link computedTestFolder}.
+ *  A machine names the test after its cause, and a cause can quote a rule such as `census-rename-dodge`. That word alone
+ *  made lint-plan read the test as a CI rule suite and refuse the record, so the name uses {@link plainTestSlug}. */
 export function newTestPath(slug: string, srcFiles: readonly string[], subject: string): string {
-  return `test/${computedTestFolder(slug, srcFiles, subject)}/${slug}.test.ts`;
+  const name = plainTestSlug(slug);
+  return `test/${computedTestFolder(name, srcFiles, subject)}/${name}.test.ts`;
 }
 
 /** Whether `path` sits in a folder the subsystem map knows: `test/<folder>/` or `test/<folder>/<second level>/` (W1-T9875). */
