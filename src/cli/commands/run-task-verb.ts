@@ -133,7 +133,7 @@ import { loadPlanIndex, renderPlanIndex } from "../../lib/plan-index.js";
 import { cappedOverrideFromLedger, isTddStrict, judgeRubric, resolveAutoMergeArm, type PlanCriteriaAtHeadResult, execWhitelistedProofAsync, type ReviewVerdict, type ReviewEvaluatorProvenance } from "../../lib/review.js";
 import { recordHeadProviderAfterPush, type HeadReflogEntry } from "../../lib/review-provider-provenance.js";
 import { noteWriter, selfCheckReviewerFields, selfCheckReviewerPreference } from "../../lib/review-cross-lab.js";
-import { decideDispatchClaim, releaseDispatchClaimAsync, releaseHeldDispatchClaim, realBootSweepHostProbe, gitClaimRunnerAsync, dispatchClaimRef, pidIsPresent, readNamespaceBootMs, reclaimSilentDispatchClaim, yieldToFreshHandBuild, holdDispatchClaim, type DispatchClaimReserverAsync } from "../../lib/dispatch-claim.js";
+import { claimRefusalAnchorFields, decideDispatchClaim, releaseDispatchClaimAsync, releaseHeldDispatchClaim, realBootSweepHostProbe, gitClaimRunnerAsync, dispatchClaimRef, pidIsPresent, readNamespaceBootMs, reclaimSilentDispatchClaim, yieldToFreshHandBuild, holdDispatchClaim, type DispatchClaimReserverAsync } from "../../lib/dispatch-claim.js";
 import { validateWorkerSettingsFile } from "../../lib/settings.js";
 import { classifyGhFailure, projectPlan, readLedgerLines, type GitHub, type GhFailureReason, preferImplementingPr, type PrRef, type BatchedPr, type StatusProjection, persistVerifiedCredit, type ThrownRunVerdictStage, type RefusedRunVerdictStage } from "../../lib/status.js";
 import { DEFAULT_SWEEP_POLICY } from "../../lib/sweep.js";
@@ -5859,6 +5859,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     outcome: claimOutcome,
     proceed: claimDecision.proceed,
     reason: claimDecision.reason,
+    ...(claimHolder === undefined ? {} : {
+      // A drop during the anchor read can still end the daemon's deferral.
+      ts: systemClock.iso(),
+      ...await claimRefusalAnchorFields(claimReserver, task.id, claimHolder),
+    }),
     ...(handBuild.note ? { hand_build_check: handBuild.note } : {}),
   });
   if (!claimDecision.proceed) {

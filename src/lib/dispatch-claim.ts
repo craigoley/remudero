@@ -414,6 +414,35 @@ export function parseClaimRenewal(message: string | undefined): { by: string; re
   return newest;
 }
 
+export async function claimRefusalAnchorFields(reserver: DispatchClaimReserverAsync, taskId: string, holder: string) {
+  const message = await reserver.anchorMessage?.(taskId, holder);
+  const identity = parseClaimAnchorMessage(message);
+  if (identity === undefined) return { holder };
+
+  const tipRenewal = parseClaimRenewal(message);
+  const renewals = new Map<number, string>();
+  if (tipRenewal !== undefined) {
+    renewals.set(tipRenewal.renewedAtMs, tipRenewal.renewedAtIso);
+    // Each renewal replaces the message's renewal line and points to the preceding commit.
+    const mintLine = message?.split("\n", 1)[0];
+    for (const parent of await reserver.anchorParentMessages?.(holder) ?? []) {
+      if (parent.split("\n", 1)[0] !== mintLine) break;
+      const renewal = parseClaimRenewal(parent);
+      if (renewal === undefined) break;
+      renewals.set(renewal.renewedAtMs, renewal.renewedAtIso);
+    }
+  }
+  const history = [...renewals].sort(([a], [b]) => a - b).map(([, timestamp]) => timestamp);
+  return {
+    holder,
+    holder_pid: identity.pid,
+    holder_host: identity.host,
+    holder_minted_at: identity.mintedAtIso,
+    holder_renewed_at: history.at(-1),
+    holder_renewals: history,
+  };
+}
+
 /** W1-T9432: one renewal's outcome. `lost` means the ref no longer carries the sha this holder last
  *  wrote — reclaimed, dropped or re-minted — and `holder` names what is there now, if anything. */
 export type DispatchClaimRenewal =
@@ -513,6 +542,8 @@ export interface DispatchClaimReserverAsync {
   drop(taskId: string, opts?: { expect?: string }): Awaitable<boolean>;
   lastAttemptStderr?(): string | undefined;
   anchorMessage?(taskId: string, expect?: string): Awaitable<string | undefined>;
+  /** First-parent messages after the exact tip, whose object `anchorMessage` fetched. */
+  anchorParentMessages?(holder: string): Awaitable<string[]>;
   list?(): Awaitable<string[]>;
   listHeld?(): Awaitable<DispatchClaimListing>;
   renew?(taskId: string, expect: string): Awaitable<DispatchClaimRenewal>;
@@ -582,6 +613,10 @@ export function gitDispatchClaimReserverAsync(deps: ClaimGitDepsAsync): Dispatch
       if (!sha) return undefined;
       await deps.run(claimFetchArgs(taskId, expect));
       return messageFromCatFile(await deps.run(["cat-file", "-p", sha]));
+    },
+    async anchorParentMessages(holder) {
+      const history = await deps.run(["log", "--first-parent", "-z", "--format=%B", holder, "--"]);
+      return history.status === 0 ? history.stdout.split("\0").slice(1) : [];
     },
     async renew(taskId, expect) {
       const ref = dispatchClaimRef(taskId);
