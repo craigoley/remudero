@@ -7050,7 +7050,10 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         if (turn.kind === "spawned" && turn.result.notStarted === undefined) {
           const answer = accountWriter(turn.result);
           renameTurnCostUsd = answer.costUsd ?? 0;
-          fixReport = `${fixReport}\n${workerTranscript(answer)}`;
+          const answerReport = workerTranscript(answer);
+          // A rename repair answers the refusal, not the worker's earlier design decision. Keep that
+          // decision unless the repair turn itself names a design blocker for this same finding.
+          if (anchoredFixOutcome(answerReport)?.kind === "NEEDS_DESIGN") fixReport = `${fixReport}\n${answerReport}`;
           renameRefusal = await checkRoundRename();
         }
         deps.log("fix.rename_dodge_turn", { ...row, outcome: turn.kind !== "spawned" ? turn.kind : renameRefusal === undefined ? "cleared" : "still_refused",
