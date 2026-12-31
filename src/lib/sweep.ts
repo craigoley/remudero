@@ -154,6 +154,9 @@ import {
   type BlockerFacts, type DispatchHeld, type PrBlocker, type SloRung,
   ownFilesHoldAtHead, securityArmRefusalAtHead, securityHoldReason, securityPolicyCause, type SecurityArmRefusal,
 } from "./pr-blocker.js";
+import { tornLineCouldBeStep } from "./draft-routing.js";
+import { RECOVERY_STEPS, readRecoveryRecords, recoveryEscalationGate, recoveryRecordFor, recoveryTransition,
+  type RecoveryFailure, type RecoveryKey } from "./pr-recovery-record.js";
 import { clockFromMillisFn, fixedClock, systemClock, type Clock } from "./clock.js";
 import { isWorkerProviderId, type Config, type WorkerProviderId, fixStrikeCap, overflowFallbackRefusal } from "./config.js";
 import { STICKY_REVIEWER_STEP, stickyReviewerExclusion } from "./review-sticky-provider.js";
@@ -5316,7 +5319,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           .filter(issue => issue.title === `[MANUAL] ${escalationTaskIdFor(pr)}: ${summary}`) } : {}),
       }, ledgerPath, runId });
     },
-    escalate: (pr, reason, question) => {
+    escalate: (pr, reason, question, onRecoveryIssue) => {
       const logged = appendQuestion(repoRoot, toQuestionEntry(question, new Date().toISOString()));
       log(logged ? "sweep.question.logged" : "sweep.question.log_failed", {
         pr_number: pr.prNumber,
@@ -5382,7 +5385,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           runId,
           // W1-T195: reuse runFixRung's (PR, head, cause) from pr.headSha, mergeState and isBlockedCi so escalation appends to an existing exhaustion issue (#412/#413).
           headSha: pr.headSha,
-          ...(reason === "review failing with no actionable unmet criteria (contradictory) — escalating"
+          ...(onRecoveryIssue === undefined && reason === "review failing with no actionable unmet criteria (contradictory) — escalating"
             ? { headDedup: "independent" as const }
             : {}),
           cause,
@@ -5396,7 +5399,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           recommendation: ask?.recommended.label ?? question.resolutions[0].label,
           ...(answerable ? { answerable: "fix-constraint" as const } : {}),
         },
-        { issues: escalationIssues, ledgerPath, runId },
+        { issues: escalationIssues, ledgerPath, runId,
+          ...(onRecoveryIssue && { onRecoveryIssue, triage: { mode: "shadow" } }) },
       ); await refreshStoredHead(filedUrl); return filedUrl; };
       // W1-T12046: a PR with no stall question of its own, stalled for a cause another PR's open stall issue (or one
       // this pass opened) already names, is listed on that issue by a comment instead of opening its own.
@@ -20523,12 +20527,13 @@ function dispatchHeldAs(
 }
 
 async function holdRepeatedFixClaimDecline(
-  pr: OpenPrView, hold: FixDispatchHold | undefined, escalate: SweepDeps["escalate"],
+  pr: OpenPrView, hold: FixDispatchHold | undefined, escalate: SweepDeps["escalate"], recoveryHeld: (pr: OpenPrView) => boolean,
 ): Promise<{ reason: string; fields: Record<string, unknown> } | undefined> {
   if (hold === undefined) return undefined;
   if (hold.fields.judge_verdict === "escalate" && hold.fields.escalation_deferred !== true &&
       !fixDispatchMemoryCause(String(hold.fields.cause))) {
     if (!hold.escalated) await escalate(pr, hold.reason, renderClarificationQuestion(pr, hold.reason, pr.strikeHistory ?? []));
+    if (recoveryHeld(pr)) return { reason: hold.reason, fields: hold.fields };
     hold.fields.dispatch_cause_escalated = hold.fields.dispatch_cause_key;
     if (hold.fields.dispatch_held === "fix_claim_decline")
       hold.fields.fix_claim_decline_escalated = String(hold.fields.cause).replace(/^(?:owner-held:|preservation:)/, "");
@@ -20916,7 +20921,8 @@ export interface SweepDeps {
   /** Escalate a BLOCKED-AMBIGUOUS PR. `question` is the rung's rendered
    *  {@link ClarificationQuestion}: the real wiring logs it to the §2 backlog AND uses `escalate()`
    *  as the notification transport, carrying the same two resolutions as its options. */
-  escalate: (pr: OpenPrView, reason: string, question: ClarificationQuestion) => void | Promise<void>;
+  escalate: (pr: OpenPrView, reason: string, question: ClarificationQuestion,
+    onRecoveryIssue?: (url: string) => void) => void | Promise<void>;
   /** Notify the operator about an unchanged disposition independently of repair questions. */
   escalateRepeat?: (pr: OpenPrView, disposition: Disposition, reason: string, streak: number, bound: number) => void | Promise<void>;
   /** W1-T7998: re-asks the claim path's local owner decision for a held decline; true = recoverable now. */
@@ -29147,6 +29153,21 @@ const RECOVERY_ACTION: Record<Disposition, string> = {
   "discriminate-only": "rerun proof discrimination",
 };
 
+const RECOVERY_BLOCKER = { review: "review-failed", ci: "own-red", conflict: "conflict" } as const;
+let recoveryDecisionHistory: EscalationTriageHistoryReader | undefined;
+type RecoveryHold = { recovery_owner: string; recovery_deadline_at: string | null; reason: string };
+
+async function recoveryEscalationRecords(ledgerPath: string) {
+  recoveryDecisionHistory ??= createEscalationTriageHistoryReader({ parseAll: true, slice: {
+    holder: "sweep.recovery-escalation", steps: RECOVERY_STEPS,
+  } });
+  const read = await recoveryDecisionHistory(dirname(ledgerPath));
+  if (!read.ok || !read.liveFileRead || read.unread.length > 0 || read.unclassified.length > 0 ||
+      read.coldExcluded !== undefined || (read.tornLines === undefined ? read.torn > 0
+        : read.tornLines.some(line => tornLineCouldBeStep(line, RECOVERY_STEPS)))) return undefined;
+  return readRecoveryRecords(read.rows);
+}
+
 function recoveryPrIdentity(pr: Pick<OpenPrView, "prUrl" | "prNumber">): { repo: string; pr_number: number } | undefined {
   const key = prUrlKey(pr.prUrl)?.toLowerCase();
   const suffix = `#${pr.prNumber}`;
@@ -29176,6 +29197,10 @@ async function runSweepPinned(
     actionsFailed: 0, actions: [], noneCount: 0 });
   if (endsForRestart("start")) return endedEarly();
   const recoveryObserved = new Map<string, RecoveryObservation>();
+  const recoveryHolds = new Map<string, RecoveryHold>();
+  const recoverySubject = (pr: OpenPrView, cause: EscalationCause = escalationCause(pr.mergeState === "dirty", isBlockedCi(pr))) =>
+    `${pr.prUrl}@${pr.headSha}:${cause}`;
+  const recoveryHeld = (pr: OpenPrView) => recoveryHolds.has(recoverySubject(pr));
   if (sweepDeps.observePrRecoveries && !sweepDeps.dryRun) for (const pr of openPrs) {
     const identity = recoveryPrIdentity(pr);
     if (identity) recoveryObserved.set(`${identity.repo}#${pr.prNumber}`, {
@@ -29210,6 +29235,81 @@ async function runSweepPinned(
   const deps: SweepDeps = {
     ...sweepDeps,
     sharedMemoryPass: memoryPass,
+    escalate: async (pr, reason, question) => {
+      const cause = question.cause ?? escalationCause(pr.mergeState === "dirty", isBlockedCi(pr));
+      if (cause === "stage-stall" || !sweepDeps.observePrRecoveries || sweepDeps.dryRun) {
+        return sweepDeps.escalate(pr, reason, question);
+      }
+      const prIdentity = recoveryPrIdentity(pr);
+      if (!prIdentity) return sweepDeps.escalate(pr, reason, question);
+      const key: RecoveryKey = { ...prIdentity, head_sha: pr.headSha.toLowerCase(), failure_class: cause };
+      const decide = async (): Promise<RecoveryHold | undefined> => {
+        const readGate = async () => {
+          const records = await recoveryEscalationRecords(sweepDeps.ledgerPath).catch((error: unknown) => {
+            console.error(`pull request recovery escalation history unreadable for ${pr.prUrl}: ${String(error)}`);
+            return undefined;
+          });
+          return recoveryEscalationGate(recoveryRecordFor(records, key), deps.now?.() ?? systemClock.now());
+        };
+        const takeGate = async (gate: Awaited<ReturnType<typeof readGate>>): Promise<RecoveryHold | undefined> => {
+          const at = deps.now?.() ?? systemClock.now();
+          const write = (row: ReturnType<typeof recoveryTransition>) => appendLine(deps.ledgerPath, {
+            run_id: deps.runId, task_id: escalationTaskIdFor(pr), pr_url: pr.prUrl, ts: clockFromMillisFn(() => at).iso(), ...row,
+          });
+          if (gate.kind === "escalate") {
+            if (!gate.missed) {
+              await sweepDeps.escalate(pr, reason, question);
+              return;
+            }
+            let delivered = false;
+            await sweepDeps.escalate(pr, reason, question, url => {
+              const issue = /\/issues\/(\d+)$/.exec(url)?.[1];
+              write(recoveryTransition(key, { step: "pr.recovery.terminal", outcome: "escalated_to_human",
+                evidence: url, ...(issue === undefined ? {} : { issue_number: Number(issue) }) },
+              JSON.stringify(["escalated_to_human", url])));
+              delivered = true;
+            });
+            if (delivered) return;
+            return { recovery_owner: gate.missed.owner, recovery_deadline_at: gate.missed.deadline_at,
+              reason: "recovery deadline missed and needs-human delivery is pending" };
+          }
+          const fields = { recovery_owner: gate.owner, recovery_deadline_at: gate.deadline_at };
+          if (gate.kind === "defer") return { ...fields, reason: gate.delivered
+            ? "the recovery record already names a needs-human issue"
+            : gate.acted ? `recovery owner ${gate.owner} acted after the wake`
+              : `recovery owner ${gate.owner} has the escalation through ${gate.deadline_at ?? "an unmeasured deadline"}` };
+          write(recoveryTransition(key, { step: "pr.recovery.woke", at: clockFromMillisFn(() => at).iso(),
+            action: gate.action, deadline_at: gate.deadline_at }, gate.wake_at));
+          const blocker = RECOVERY_BLOCKER[cause];
+          const windowMs = Date.parse(gate.deadline_at) - Date.parse(gate.wake_at);
+          const outcome = await applyStrikeLadder(pr, { blocker, owner: gate.owner, ageMs: windowMs + at - Date.parse(gate.wake_at) + 1,
+            deadlineMs: windowMs, noOp: pr.repeatedFixRefusal !== undefined, strikeOwned: false, recoveryWake: true });
+          if (ladderActedPrs.has(pr.prNumber)) {
+            write(recoveryTransition(key, { step: "pr.recovery.acted", action: gate.action, outcome }, `wake:${gate.wake_at}`));
+          }
+          return { ...fields, reason: `recovery woke ${gate.owner}: ${outcome}` };
+        };
+        const gate = await readGate();
+        const next = gate.kind === "wake" ? gate : gate.kind === "escalate" ? gate.missed : undefined;
+        if (!next) return takeGate(gate);
+        // The recorder and other sweep processes read and write the same receipts under this lock.
+        let lock: DatabaseSync | undefined;
+        try {
+          lock = new DatabaseSync(join(dirname(deps.ledgerPath), "pr-recovery.lock.sqlite"), { timeout: 0 });
+          try {
+            lock.exec("BEGIN IMMEDIATE");
+          } catch (error) {
+            return { recovery_owner: next.owner, recovery_deadline_at: next.deadline_at,
+              reason: `the recovery record could not be claimed: ${String(error)}` };
+          }
+          return await takeGate(await readGate());
+        } finally {
+          lock?.close();
+        }
+      };
+      const held = await decide();
+      if (held) recoveryHolds.set(recoverySubject(pr, cause), held);
+    },
     dispatchFix: (pr, evidence, onPhase, control) => {
       const started = performance.now();
       try {
@@ -30994,7 +31094,7 @@ async function runSweepPinned(
   // An unanswered escalation enters the repair ladder after its own operator response window expires.
   interface SloContext {
     blocker: PrBlocker; owner: string; ageMs: number; deadlineMs: number | undefined; noOp: boolean; strikeOwned: boolean;
-    held?: string;
+    held?: string; recoveryWake?: true;
   }
   const applyStrikeLadder = async (pr: OpenPrView, slo?: SloContext): Promise<string> => {
     const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, head_sha: pr.headSha };
@@ -31034,6 +31134,7 @@ async function runSweepPinned(
         taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha, mainSha: mainRepair?.sha });
       if (slo) {
         const unavailable: SloRung[] = [];
+        if (slo.recoveryWake) unavailable.push("digest");
         if (mainRepair === undefined || input.refreshedAtMainTip || !currentMergeBaseSha ||
             currentMergeBaseSha === mainRepair.sha || !deps.updateBranch) unavailable.push("refresh");
         if (!effects || pr.taskId === undefined || input.requeueable !== true || (!deps.fixProgressJudge && rebuilds >= 2)) unavailable.push("rebuild");
@@ -31042,7 +31143,8 @@ async function runSweepPinned(
           unavailable,
         };
         const rungDecision = slo.held !== undefined ? decideUnansweredEscalationRung(availability) : decideSloRung({
-          ...availability, blocker: slo.blocker, owner: slo.owner, blockerAgeMs: slo.ageMs, deadlineMs: slo.deadlineMs,
+          // Recovery has already admitted its named owner to this rung.
+          ...availability, blocker: slo.blocker, owner: slo.recoveryWake ? "NONE" : slo.owner, blockerAgeMs: slo.ageMs, deadlineMs: slo.deadlineMs,
           reasonClass: slo.noOp ? "no-op-hold" : decision.rung === "hold" ? "ladder-hold" : "other",
         });
         const trigger = slo.held === undefined ? "slo" : "unanswered escalation";
@@ -31072,6 +31174,7 @@ async function runSweepPinned(
         if (outcome === "conflict") {
           // A conflict cannot clear by refreshing again; only a rebuild from main (or a human) can.
           record("sweep.strike_ladder.held", { reason: hold("refresh did not take: conflict"), refresh_outcome: outcome, main_sha: mainRepair!.sha });
+          if (slo?.recoveryWake) return hold("refresh did not take: conflict");
           decision = decideStrikeLadderRung({ ...input, refreshedAtMainTip: true });
           if (!deps.fixProgressJudge && decision.rung === "rebuild" && rebuiltOnUtcDay(rungHistory, now)) {
             decision = { rung: "digest", reason: "strike ladder digest: a rebuild already ran for this task today (UTC); one per task per day" };
@@ -31163,6 +31266,7 @@ async function runSweepPinned(
         ladderActedPrs.add(pr.prNumber);
         return reason;
       }
+      if (slo?.recoveryWake) return hold(decision.reason);
       const listedIssues = strikeLadderRows.filter(r =>
         (r.step === "sweep.strike_ladder.digest_opened" || r.step === "sweep.strike_ladder.digest_appended") &&
         r.pr_number === pr.prNumber && r.cause_key === causeKey && typeof r.issue_url === "string")
@@ -31934,6 +32038,13 @@ async function runSweepPinned(
     // W1-T4459: dedup keys on this pass's row (see `sameHeadRedFixRefusal`); set only by the main walk's "blocked-fixable" arm.
     extraDisposedFields: Record<string, unknown> | undefined = undefined,
   ): Promise<void> {
+    const recoveryHold = recoveryHolds.get(recoverySubject(pr, question?.cause));
+    if (recoveryHold) {
+      acted = false;
+      standDownReason = recoveryHold.reason;
+      extraDisposedFields = { ...extraDisposedFields, recovery_owner: recoveryHold.recovery_owner,
+        recovery_deadline_at: recoveryHold.recovery_deadline_at };
+    }
     const metadataWait = metadataWaitOf(pr, extraDisposedFields);
     let reviewerWithheld = false;
     let blockerReadFailure: { reason: string } | undefined;
@@ -32026,22 +32137,38 @@ async function runSweepPinned(
     };
     const recoveryPr = deps.observePrRecoveries && !deps.dryRun ? recoveryPrIdentity(pr) : undefined;
     if (recoveryPr) {
-      const backstop = policy.stageBackstops[blocker];
-      const sloMs = blockerDeadlineOf(blocker) ?? (backstop === undefined ? undefined : backstop.minutes * 60_000);
+      const deadlineFor = (kind: PrBlocker) => blockerDeadlineOf(kind) ??
+        (policy.stageBackstops[kind]?.minutes ?? NaN) * 60_000;
+      const sloMs = deadlineFor(blocker);
+      const sinceMs = Date.parse(blockerRow.blocker_since);
+      const failures: RecoveryFailure[] = [{ failureClass: blocker, owner: blockerRow.blocker_owner, action: RECOVERY_ACTION[disposition],
+        sinceMs, sloMs: Number.isFinite(sloMs) ? sloMs : undefined, evidence: shownReason,
+        ...(acted || actionError ? { acted: { id: deps.runId, outcome: actionError ?? shownReason } } : {}) }];
+      const observeCause = (cause: keyof typeof RECOVERY_BLOCKER) => {
+        const kind = RECOVERY_BLOCKER[cause];
+        if (blocker === cause) return;
+        const due = deadlineFor(kind);
+        if (!Number.isFinite(due)) return;
+        failures.push({ failureClass: cause, owner: blockerFields(kind, undefined, now).blocker_owner,
+          action: RECOVERY_ACTION[disposition], sinceMs: blocker === kind ? sinceMs : now, sloMs: due,
+          evidence: shownReason, ...(acted && blocker === kind && disposition === "blocked-fixable"
+            ? { acted: { id: deps.runId, outcome: shownReason } } : {}) });
+      };
+      if (pr.mergeState === "dirty") observeCause("conflict");
+      if (isBlockedCi(pr)) observeCause("ci");
+      if (pr.reviewState === "failure") observeCause("review");
       recoveryObserved.set(`${recoveryPr.repo}#${pr.prNumber}`, armOutcome === "direct-merged" ? {
         ...recoveryPr, state: "merged", atMs: now, evidence: `direct-merged ${pr.prUrl} at ${pr.headSha}`,
       } : {
         ...recoveryPr, state: "open", head_sha: pr.headSha, evidence: shownReason,
         ...(pr.rollupUnreadable === true || blockerReadFailure ? {} : {
-          failures: [{ failureClass: blocker, owner: blockerRow.blocker_owner, action: RECOVERY_ACTION[disposition],
-            sinceMs: Date.parse(blockerRow.blocker_since), sloMs, evidence: shownReason,
-            ...(acted || actionError ? { acted: { id: deps.runId, outcome: actionError ?? shownReason } } : {}) }],
+          failures,
         }),
       });
     }
     if (armOutcome !== "armed" && armOutcome !== "direct-merged" && !gardenRecordRefusals.has(pr.prNumber)) {
       const repairStarted = acted && spent !== false && (disposition === "conflicted" || disposition === "blocked-fixable");
-      const escalationHandled = extraDisposedFields?.code_scanning_fix_owns_hold === true ||
+      const escalationHandled = recoveryHold !== undefined || extraDisposedFields?.code_scanning_fix_owns_hold === true ||
         (disposition === "blocked-ambiguous" || disposition === "refused-escalate") &&
         (acted || deduped || actionError !== undefined || (pr.isPlanFiling === true && !pr.taskId)) ||
         // Ownerless stages still report immediately; the disposition owns repairs, waits and prior escalations.
@@ -32633,7 +32760,8 @@ async function runSweepPinned(
         return;
       }
       await finalizeDisposition(prIndex, pr, "refused-escalate", grilled, question, true, false, undefined,
-        undefined, undefined, undefined, false, undefined, { ...answerFields, [REDESIGN_GRILL_ESCALATION_FIELD]: "delivered" });
+        undefined, undefined, undefined, false, undefined,
+        { ...answerFields, ...(recoveryHeld(pr) ? {} : { [REDESIGN_GRILL_ESCALATION_FIELD]: "delivered" }) });
     };
     if (redesignHold !== undefined && (disposition === "blocked-fixable" || disposition === "conflicted")) {
       await recordRedesignHold(redesignHold);
@@ -33112,9 +33240,10 @@ async function runSweepPinned(
         const before = readLedger(deps.ledgerPath).some((row) => row.step === OWNED_CONFLICT_OWNERSHIP_ESCALATED_STEP &&
           row.pr_number === pr.prNumber && row.head_sha === pr.headSha);
         if (!before && !deps.dryRun) {
-          appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: OWNED_CONFLICT_OWNERSHIP_ESCALATED_STEP,
-            pr_number: pr.prNumber, head_sha: pr.headSha, ownership: ownership.reads, reason: ownership.reason });
           await deps.escalate(pr, why, renderClarificationQuestion(pr, why, pr.strikeHistory ?? []));
+          if (!recoveryHeld(pr)) appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr),
+            step: OWNED_CONFLICT_OWNERSHIP_ESCALATED_STEP, pr_number: pr.prNumber, head_sha: pr.headSha,
+            ownership: ownership.reads, reason: ownership.reason });
         }
         disposition = "wait";
         reason = `${why} — ${before ? "already escalated for this head" : deps.dryRun ? "escalation deferred: dry run" : "escalated once for this head"}`;
@@ -34642,17 +34771,17 @@ async function runSweepPinned(
                       break;
                     }
                   }
-                  if (fixRoute.dispatchRow !== undefined) appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: CODE_SCANNING_FIX_DISPATCH_STEP,
+                  await deps.escalate(pr, reason, renderClarificationQuestion(pr, reason, pr.strikeHistory ?? []));
+                  if (fixRoute.dispatchRow !== undefined && !recoveryHeld(pr)) appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", step: CODE_SCANNING_FIX_DISPATCH_STEP,
                     pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, dispatched: false, escalated: true, reason,
                     ...(alertNumbers === undefined ? {} : { alert_numbers: alertNumbers }) });
-                  await deps.escalate(pr, reason, renderClarificationQuestion(pr, reason, pr.strikeHistory ?? []));
                   acted = false;
                   standDownReason = reason;
                   break;
                 }
                 if (standDownForNewPathRefusal()) break;
                 if (standDownForPriorRound(await readSweepPriorRoundHold(pr))) break;
-                const retryHold = await holdRepeatedFixClaimDecline(pr, dispatchCauseHolds.get(pr.prNumber), deps.escalate);
+                const retryHold = await holdRepeatedFixClaimDecline(pr, dispatchCauseHolds.get(pr.prNumber), deps.escalate, recoveryHeld);
                 if (retryHold !== undefined) {
                   acted = false;
                   standDownReason = retryHold.reason;
@@ -34947,7 +35076,7 @@ async function runSweepPinned(
                 if (!preflightEscalation.alreadyDelivered) {
                   await deps.escalate(pr, reason, renderClarificationQuestion(pr, reason, pr.strikeHistory ?? []));
                 }
-                extraDisposedFields = { ...extraDisposedFields, progress_escalated_key: preflightEscalation.inputKey };
+                if (!recoveryHeld(pr)) extraDisposedFields = { ...extraDisposedFields, progress_escalated_key: preflightEscalation.inputKey };
                 acted = false;
                 spent = false;
                 standDownReason = reason;
@@ -35033,7 +35162,7 @@ async function runSweepPinned(
                     `fix progress loop: ${result.loop} — ${result.reason}`, input);
                   await deps.escalate(pr, reason, question);
                   const contract = pr.taskId !== undefined ? deps.readTaskContractRevision?.(pr.taskId) : undefined;
-                  extraDisposedFields = { ...extraDisposedFields, progress_escalated_key: inputKey,
+                  if (!recoveryHeld(pr)) extraDisposedFields = { ...extraDisposedFields, progress_escalated_key: inputKey,
                     ...(contract !== undefined ? { progress_contract_revision: contract } : {}) };
                   spent = false;
                   standDownReason = reason;
@@ -35201,7 +35330,7 @@ async function runSweepPinned(
                   standDownReason = hold;
                   break;
                 }
-                const codeqlFailureHold = await holdRepeatedFixClaimDecline(pr, dispatchCauseHolds.get(pr.prNumber), deps.escalate);
+                const codeqlFailureHold = await holdRepeatedFixClaimDecline(pr, dispatchCauseHolds.get(pr.prNumber), deps.escalate, recoveryHeld);
                 if (codeqlFailureHold) {
                   extraDisposedFields = { ...extraDisposedFields, ...codeqlFailureHold.fields };
                   acted = false;
@@ -35326,6 +35455,7 @@ async function runSweepPinned(
                       `metadata-only required checks ${metadataChecks.join(", ")} need title/body repair: ${result.reason}`,
                       { ...renderClarificationQuestion(pr, result.reason, pr.strikeHistory ?? []), checks: metadataChecks },
                     );
+                    if (recoveryHeld(pr)) extraDisposedFields.metadata_repair_outcome = "recovery-held";
                   }
                   acted = false;
                   standDownReason = `metadata-only red ${outcome}: ${result.reason}; no fix worker dispatched`;
@@ -35363,9 +35493,10 @@ async function runSweepPinned(
                 if (!fleetHead) {
                   const asked = ledgerLines.some((line) => line.step === "sweep.disposed" && line.pr_number === pr.prNumber &&
                     line.head_sha === pr.headSha && line.scope_refusal_outcome === "escalated");
-                  extraDisposedFields = { ...extraDisposedFields, scope_refusal_paths: scopePaths, scope_refusal_outcome: "escalated" };
                   const question = scopeExceededClarificationQuestion(pr, split);
                   if (!asked) await deps.escalate(pr, question.reviewerRequirement, question);
+                  extraDisposedFields = { ...extraDisposedFields, scope_refusal_paths: scopePaths,
+                    ...(recoveryHeld(pr) ? {} : { scope_refusal_outcome: "escalated" }) };
                   acted = false;
                   standDownReason = `${question.reviewerRequirement}; an operator-authored head is escalated, no fix worker dispatched`;
                   break;
@@ -36190,12 +36321,12 @@ async function runSweepPinned(
                   line.step === "sweep.disposed" && line.pr_number === pr.prNumber &&
                   line.head_sha === pr.headSha && line.stale_proof_escalated === true);
                 if (!flagEscalated) await deps.escalate(pr, reason, renderClarificationQuestion(pr, reason, pr.strikeHistory ?? []));
-                extraDisposedFields = { ...extraDisposedFields, stale_proof_escalated: true };
+                if (!recoveryHeld(pr)) extraDisposedFields = { ...extraDisposedFields, stale_proof_escalated: true };
                 acted = false;
                 standDownReason = reason;
                 break;
               }
-              const declineHold = await holdRepeatedFixClaimDecline(pr, dispatchCauseHolds.get(pr.prNumber), deps.escalate);
+              const declineHold = await holdRepeatedFixClaimDecline(pr, dispatchCauseHolds.get(pr.prNumber), deps.escalate, recoveryHeld);
               if (declineHold) {
                 extraDisposedFields = { ...extraDisposedFields, ...declineHold.fields };
                 acted = false;
@@ -36392,9 +36523,9 @@ async function runSweepPinned(
                   if (progress.verdict === "escalate") {
                     const why = `merge conflict on ${ownedRound.kind}-owned head ${pr.headRefName}: fix progress loop: ` +
                       `${progress.loop} — ${progress.reason}`;
-                    appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr),
-                      step: OWNED_CONFLICT_ESCALATED_STEP, pr_number: pr.prNumber, head_sha: pr.headSha, reason: why });
                     await deps.escalate(pr, why, renderClarificationQuestion(pr, why, pr.strikeHistory ?? []));
+                    if (!recoveryHeld(pr)) appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr),
+                      step: OWNED_CONFLICT_ESCALATED_STEP, pr_number: pr.prNumber, head_sha: pr.headSha, reason: why });
                     standDownReason = why;
                     break;
                   }
@@ -36428,7 +36559,7 @@ async function runSweepPinned(
                 standDownReason = stackHold.reason;
                 break;
               }
-              const conflictedDeclineHold = await holdRepeatedFixClaimDecline(pr, dispatchCauseHolds.get(pr.prNumber), deps.escalate);
+              const conflictedDeclineHold = await holdRepeatedFixClaimDecline(pr, dispatchCauseHolds.get(pr.prNumber), deps.escalate, recoveryHeld);
               if (conflictedDeclineHold) {
                 extraDisposedFields = { ...extraDisposedFields, ...conflictedDeclineHold.fields };
                 acted = false;
@@ -36592,7 +36723,7 @@ async function runSweepPinned(
                   break;
                 }
                 await deps.escalate(pr, reason, question!);
-                if (standDownHold) extraDisposedFields = { ...extraDisposedFields, stand_down_escalation_outcome: "delivered" };
+                if (standDownHold && !recoveryHeld(pr)) extraDisposedFields = { ...extraDisposedFields, stand_down_escalation_outcome: "delivered" };
               } catch (error) {
                 if (standDownHold) extraDisposedFields = { ...extraDisposedFields, stand_down_escalation_outcome: "failed",
                   stand_down_escalation_error: String(error) };
@@ -36603,11 +36734,11 @@ async function runSweepPinned(
               if (withheldExhaustedHeld && standDownHold === undefined && !strikeLadderDue && !sloLadderDue) {
                 // W1-T13945: one hold row naming each attempt, then one escalation; the row keys the dedup above.
                 const ladder = withheldLadderOf(pr)!;
-                appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: REVIEW_WITHHELD_EXHAUSTED_STEP,
+                await deps.escalate(pr, reason, question ?? renderClarificationQuestion(pr, reason, pr.strikeHistory ?? []));
+                if (!recoveryHeld(pr)) appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: REVIEW_WITHHELD_EXHAUSTED_STEP,
                   pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, review_input_digest: pr.reviewInputDigest,
                   attempts: ladder.attempts.map((attempt) => ({ run_id: attempt.runId, provider: attempt.provider ?? null,
                     routed_model: attempt.routedModel ?? null, cause: attempt.cause })), reason: ladder.reason });
-                await deps.escalate(pr, reason, question ?? renderClarificationQuestion(pr, reason, pr.strikeHistory ?? []));
                 acted = false;
                 standDownReason = `${reason} — escalated once for this head and input; no review admitted`;
                 break;
@@ -36636,10 +36767,10 @@ async function runSweepPinned(
                   break;
                 }
                 // Legacy, with no remedy host wired: the hold's own row keys its dedup, like the ownership escalation.
-                appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: REVIEW_SETUP_REFUSAL_ESCALATED_STEP,
+                await deps.escalate(pr, reason, question ?? renderClarificationQuestion(pr, reason, pr.strikeHistory ?? []));
+                if (!recoveryHeld(pr)) appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: REVIEW_SETUP_REFUSAL_ESCALATED_STEP,
                   pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, review_input_digest: pr.reviewInputDigest,
                   reason: held.reason, refusals: held.count, reviewer_code_sha: held.reviewerCodeSha });
-                await deps.escalate(pr, reason, question ?? renderClarificationQuestion(pr, reason, pr.strikeHistory ?? []));
                 acted = false;
                 standDownReason = `${reason} — escalated once for this head and input; no review admitted`;
                 break;
@@ -36952,7 +37083,7 @@ async function runSweepPinned(
                   standDownReason = remedied;
                 } else {
                   await deps.escalate(pr, reason, question!);
-                  contradictoryEscalated = isContradictory;
+                  contradictoryEscalated = isContradictory && !recoveryHeld(pr);
                 }
               }
               break;

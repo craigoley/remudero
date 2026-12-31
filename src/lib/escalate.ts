@@ -1452,6 +1452,8 @@ export interface EscalateDeps<G extends AsyncIssueGateway = IssueGateway> {
   /** OPTIONAL (W1-T4069) — why this condition is not a page yet. The issue opens under {@link FLEET_NOTICE_LABEL} with
    *  this as its first comment, without triage: its caller pages it if it lasts. */
   heldNotice?: string;
+  /** Receipt for a recovery-owned question, including an existing needs-human match. */
+  onRecoveryIssue?: (url: string) => void;
 }
 
 /** W1-T8868 — the knobs {@link triageRoute} reads. Every field is optional; an absent `execute`
@@ -1857,6 +1859,10 @@ function recordUnreadableDedup(e: Escalation, error: unknown, deps: Pick<Escalat
  *  W1-T13218: with a gateway that can list and edit comments, the observation is ROLLING — the first
  *  match of a UTC day posts one comment, and every later match that day edits it in place. */
 function* recordDuplicateEscalation(e: Escalation, dup: OpenIssue, deps: EscalateDeps<AsyncIssueGateway>): Steps<string> {
+  if (deps.onRecoveryIssue) {
+    deps.onRecoveryIssue(dup.url);
+    return dup.url;
+  }
   const prRef = extractPrRef(`${e.summary}\n${e.detail}`);
   const observedHead = e.headDedup === "independent" && e.headSha ? `, observed head ${e.headSha}` : "";
   const observedKey = prRef
@@ -2067,6 +2073,7 @@ function* createEscalationIssue(
     labels,
     ...opts.extra,
   });
+  if (opts.queueLabel === NEEDS_HUMAN_LABEL) deps.onRecoveryIssue?.(url);
   return url;
 }
 
@@ -2287,10 +2294,11 @@ function* triageRoute(
  *  let it open a sibling. The key reads every field the dedup match reads, plus the ledger it writes to. */
 const escalationsInFlight = new Map<string, Promise<string>>();
 
-function escalationInFlightKey(e: Escalation, deps: Pick<EscalateDeps<AsyncIssueGateway>, "ledgerPath" | "heldNotice">): string {
+function escalationInFlightKey(e: Escalation,
+  deps: Pick<EscalateDeps<AsyncIssueGateway>, "ledgerPath" | "heldNotice" | "onRecoveryIssue">): string {
   return JSON.stringify([
     deps.ledgerPath, e.taskId, e.class, extractPrRef(`${e.summary}\n${e.detail}`) ?? null, e.headSha ?? null,
-    e.headDedup ?? null, e.cause ?? null, e.contractRevision ?? null, e.summary, deps.heldNotice !== undefined,
+    e.headDedup ?? null, e.cause ?? null, e.contractRevision ?? null, e.summary, deps.heldNotice !== undefined, deps.onRecoveryIssue !== undefined,
   ]);
 }
 
@@ -2374,7 +2382,7 @@ function* raiseEscalation(resolved: Escalation, deps: EscalateDeps<AsyncIssueGat
   });
   // W1-T4659: a new issue for a NEW head retires whichever older-head issue(s) it just superseded.
   const prRef = extractPrRef(`${resolved.summary}\n${resolved.detail}`);
-  if (prRef) yield* closeSupersededEscalations(resolved, prRef, dedup.open, url, deps);
+  if (prRef && !deps.onRecoveryIssue) yield* closeSupersededEscalations(resolved, prRef, dedup.open, url, deps);
   if (route.pending?.cfg.observe && deps.issues.closeWithComment) {
     try {
       const pending = route.pending;
