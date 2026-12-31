@@ -350,10 +350,10 @@ test("W1-T13868 criterion 1: a codex call and a GPT call each record the model t
   assert.equal(CODEX_REROUTE_RE.test("some unrelated warning"), false);
   assert.equal(CODEX_REROUTE_RE.test("the model rerouted: a -> b (x)"), false);
 
-  // A call that received any model name records it, even when only one of its turns was rerouted.
+  // A reroute on the first turn does not name an unnamed final turn.
   const twoTurns = await runCodex([reroute], 2);
-  assert.equal(twoTurns.servedModel, "gpt-5.2");
-  assert.equal(twoTurns.servedModelReason, undefined);
+  assert.equal(twoTurns.servedModel, null);
+  assert.equal(twoTurns.servedModelReason, CODEX_SERVED_MODEL_REASON);
   // An event that itself carries a model id (codex 0.152.0 streams none) names what served the call: the latest name wins.
   const finalNamed = await runCodex([], 1, "gpt-5.3-codex");
   assert.equal(finalNamed.servedModel, "gpt-5.3-codex");
