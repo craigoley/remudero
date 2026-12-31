@@ -207,8 +207,10 @@ export function logRequestBranch(ports: Pick<LogRequestPorts, "api">, destinatio
           : ["api", "--method", "PATCH", `${repo}/git/refs/heads/${LOG_REQUEST_BRANCH}`, "-f", `sha=${commit.sha}`, "-F", "force=false"]);
         return commit.sha;
       } catch (e) {
-        // deliberate: another writer moved the branch; the change is rebuilt on its new head, twice at most.
-        if (tries === 3 || !/fast forward|already exists/i.test(errorText(e))) throw e;
+        // GitHub can report a competing ref update as a generic 422. Rebuild from the current head at most twice.
+        const error = errorText(e);
+        const updateRefused = parent !== undefined && /Reference cannot be updated \(HTTP 422\)/i.test(error);
+        if (tries === 3 || (!updateRefused && !/fast forward|already exists/i.test(error))) throw e;
       }
     }
   }
