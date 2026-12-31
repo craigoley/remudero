@@ -6,7 +6,7 @@ import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { escalationIssueTitle, matchDuplicateEscalation, renderIssueBody } from "#src/lib/escalate.js";
+import { matchDuplicateEscalation } from "#src/lib/escalate.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { planCommand } from "../src/run-task.js";
 import {
@@ -2108,7 +2108,7 @@ test("only a canonical producer header can supply a clipped issue's PR referent"
 
 /** True when an incoming escalation (summary/detail) dedups onto an open issue keyed on `pr`. */
 function keysOnPr(summary: string, detail: string, pr: string): boolean {
-  const base = { class: "BLOCKED", taskId: "W1-T20489", cause: "review", options: [{ label: "a", detail: "b" }], recommendation: "a" } as const;
+  const base = { class: "BLOCKED", taskId: "W1-T20489", cause: "review", options: [{ label: "a", detail: "b" }], recommendation: "a" } as unknown as Escalation;
   const open = { ...base, summary: `PR #${pr} review failed`, detail: "" };
   const row = { number: 1, url: "https://github.com/o/ops/issues/1", title: escalationIssueTitle(open), body: renderIssueBody(open) };
   return matchDuplicateEscalation({ ...base, summary, detail }, [row]) === row;
