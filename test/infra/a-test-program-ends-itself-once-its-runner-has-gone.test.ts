@@ -1,5 +1,5 @@
 // W1-T20397: `node --test` was killed outright and the programs of its test files lived on: two copies of one test were 91
-// hours old on an operator's machine. This runs the real runner over two waiting test files, kills it, and looks who is left.
+// hours old on an operator's machine. This runs the real runner over a waiting test file, twice, kills both runners, and looks who is left.
 import assert from "node:assert/strict";
 import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
@@ -28,8 +28,8 @@ const until = async (what: string, holds: () => boolean, ms = 60_000) => {
 const names = ["awaits", "loops", "detached"];
 /** Two test files that never end, each of which writes its process id and its temporary folder, and one of which starts a detached program. */
 function waitingRun(t: TestContext) {
-  let runner: ChildProcess | undefined;
-  endsAfter(t, () => [runner?.pid, ...names.map((name) => (existsSync(join(dir, name)) ? said(name)[0] : undefined))]);
+  const runners: ChildProcess[] = [];
+  endsAfter(t, () => [...runners.map((runner) => runner.pid), ...names.map((name) => (existsSync(join(dir, name)) ? said(name)[0] : undefined))]);
   const { dir } = ownedFixtureDir(t, "ends-with-its-runner");
   const says = (name: string) => `writeFileSync(${JSON.stringify(join(dir, name))}, JSON.stringify([process.pid, process.env.HOME]));`;
   const head = 'import { writeFileSync } from "node:fs"; import { fork } from "node:child_process"; import { test } from "node:test";\n';
@@ -42,11 +42,12 @@ function waitingRun(t: TestContext) {
     for (;;) await new Promise((next) => setTimeout(next, 50)); });`);
   writeFileSync(join(dir, "loops.test.mjs"), `${head}test("loops", () => { ${says("loops")}
     for (;;) Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, 50); });`);
-  runner = spawn(process.execPath, ["--test", "--test-concurrency=2", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts",
-    join(dir, "awaits.test.mjs"), join(dir, "loops.test.mjs")], { cwd: REPO_ROOT, stdio: "ignore", env: { ...withoutNodeTestContext(), NODE_V8_COVERAGE: "" } });
+  // A runner for each file: on a busy host a runner's second file waits until its first has ended, and these never end.
+  for (const name of ["awaits", "loops"]) runners.push(spawn(process.execPath, ["--test", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts",
+    join(dir, `${name}.test.mjs`)], { cwd: REPO_ROOT, stdio: "ignore", env: { ...withoutNodeTestContext(), NODE_V8_COVERAGE: "" } }));
   const said = (name: string) => JSON.parse(readFileSync(join(dir, name), "utf8") || "[]") as [number, string];
   const up = () => names.every((name) => existsSync(join(dir, name)) && said(name).length === 2);
-  return { runner, up, pid: (name: string) => said(name)[0], home: (name: string) => said(name)[1] };
+  return { runners, up, pid: (name: string) => said(name)[0], home: (name: string) => said(name)[1] };
 }
 
 test("W1-T20397: a test program that waits or loops ends itself once its runner has gone, and one that a test detached lives on", async (t) => {
@@ -54,7 +55,7 @@ test("W1-T20397: a test program that waits or loops ends itself once its runner 
   await until("all three programs are up", run.up);
   await delay(2_500); // longer than the time between two looks
   for (const name of ["awaits", "loops", "detached"]) assert.ok(alive(run.pid(name)), `${name} lives as long as its runner`);
-  run.runner.kill("SIGKILL");
+  for (const runner of run.runners) runner.kill("SIGKILL");
   await until("the test that awaits has ended", () => !alive(run.pid("awaits")), 20_000);
   await until("the test that loops without a turn of the event loop has ended", () => !alive(run.pid("loops")), 20_000);
   for (const name of ["awaits", "loops"]) assert.equal(existsSync(run.home(name)), false, `${name} removed its temporary folder on the way out`);
