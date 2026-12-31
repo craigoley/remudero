@@ -1027,6 +1027,7 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
   let dir: string;
   let launch: EngineChildLaunch;
   let engineSha = "";
+  let replacedEngineSha: string | undefined;
   let engineMs = 0;
   let entryMs = 0;
   let planMs = 0;
@@ -1038,16 +1039,24 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
   try {
     options.selectedRegistryIntent = await qualifySelectedRegistryIntent(options.selectedRegistryIntent);
     if (listEngines(input.stateRoot).length === 0) return unavailable("no engine tree has been built yet");
-    const mainSha = (await (ports.mainSha ?? mainTipSha)(input.repoDir)).trim();
-    const engine = await newestCurrentEngine(input.stateRoot, mainSha, { repoDir: input.repoDir, log, ...ports.engine });
-    askForCurrentEngine(ports.refreshEngine, input, engine, mainSha, log);
+    const chooseEngine = async (): Promise<EngineRef | undefined> => {
+      const mainSha = (await (ports.mainSha ?? mainTipSha)(input.repoDir)).trim();
+      const newest = await newestCurrentEngine(input.stateRoot, mainSha, { repoDir: input.repoDir, log, ...ports.engine });
+      askForCurrentEngine(ports.refreshEngine, input, newest, mainSha, log);
+      return newest;
+    };
+    const entryOf = async (tree: EngineRef): Promise<EngineChildLaunch> => {
+      const found = (ports.launch ?? ((ref, args) => engineChildEntryArgv(ref.root, RUN_CHILD_ENTRY.name, RUN_CHILD_ENTRY.source, args, undefined, { log })))(tree, [], log);
+      if (input.work) await requireDetachedWorkEntry(found, input.work.kind);
+      if (input.work?.recheck !== undefined) requireProofRecheckEngine(tree.root);
+      return found;
+    };
+    let engine = await chooseEngine();
     if (!engine) return unavailable("no current engine tree for main");
     engineSha = engine.sha;
     const engineResolvedAt = clock();
     engineMs = engineResolvedAt - launchStartedAt;
-    const entry = (ports.launch ?? ((tree, args) => engineChildEntryArgv(tree.root, RUN_CHILD_ENTRY.name, RUN_CHILD_ENTRY.source, args, undefined, { log })))(engine, [], log);
-    if (input.work) await requireDetachedWorkEntry(entry, input.work.kind);
-    if (input.work?.recheck !== undefined) requireProofRecheckEngine(engine.root);
+    const entry = await entryOf(engine);
     const entryResolvedAt = clock();
     entryMs = entryResolvedAt - engineResolvedAt;
     const admitted = await input.plan();
@@ -1117,21 +1126,36 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
     rmSync(admissionWaitPath(input.stateRoot, input.taskId), { force: true });
     // Only now, with the reservation held: a waiting run leaves no spec-less directory behind (W1-T10000).
     mkdirSync(dir, { recursive: true });
-    // The snapshot and the spec are written back to back, so a prune between them cannot take a snapshot a spec is about to name.
-    const snapshot = writePlanSnapshot(input.stateRoot, admitted.plan.tasks);
     inFlightRunDirs.add(dir);
     // The spec names the revision the engine's record holds under the pin, never the one resolved before the wait.
     const runReservation = reservation;
     let pinned: Awaited<ReturnType<typeof pinEngineForRun>>;
     try {
-      pinned = await pinEngineForRun(input.stateRoot, engine.sourceHash, runId, (current) => writeSpec(dir, {
-        schema: RUN_CHILD_SCHEMA, taskId: input.taskId, runId, instance: defaultInstance(input.root).name,
-        engine: current, planSnapshotPath: snapshot.path,
-        reservationId: runReservation.id ?? "", options,
-        ...(input.work ? { work: input.work } : {}),
-        ...(offer ? { opsCatalogBlobsOffered: true } : {}),
-        ...(input.work ? {} : { probeVerdictsServed: true }),
-      } as RunChildSpec), ports.enginePin);
+      // No spec names the engine while the launch waits for memory, so a newer one can be published and this one removed.
+      // The launch then moves to the newer one: a build that starts in the daemon instead holds every restart until it ends.
+      const tried = new Set<string>();
+      for (;;) {
+        tried.add(engine.sourceHash);
+        // The snapshot and the spec are written back to back, so a prune between them cannot take a snapshot a spec is about to name.
+        const snapshot = writePlanSnapshot(input.stateRoot, admitted.plan.tasks);
+        pinned = await pinEngineForRun(input.stateRoot, engine.sourceHash, runId, (current) => writeSpec(dir, {
+          schema: RUN_CHILD_SCHEMA, taskId: input.taskId, runId, instance: defaultInstance(input.root).name,
+          engine: current, planSnapshotPath: snapshot.path,
+          reservationId: runReservation.id ?? "", options,
+          ...(input.work ? { work: input.work } : {}),
+          ...(offer ? { opsCatalogBlobsOffered: true } : {}),
+          ...(input.work ? {} : { probeVerdictsServed: true }),
+        } as RunChildSpec), ports.enginePin);
+        if (!("unavailable" in pinned) || pinned.gone !== true) break;
+        const newer = await chooseEngine();
+        if (newer === undefined || tried.has(newer.sourceHash)) break;
+        const newerEntry = await entryOf(newer);
+        // The memory held was sized for this kind of entry (a bundle, or tsx from source, which needs more).
+        if (newerEntry.kind !== launch.kind) break;
+        replacedEngineSha ??= engineSha;
+        engine = newer;
+        launch = { ...newerEntry, argv: [...newerEntry.argv, "--run-dir", dir] };
+      }
     } catch (error) {
       inFlightRunDirs.delete(dir);
       removeEmptyRunDir(dir);
@@ -1202,7 +1226,7 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
   const abort = (): Promise<AbortRunChildOutcome> => abortRunChild(dir, abortPorts);
   log(RUN_CHILD_SPAWNED_STEP, {
     task_id: input.taskId, run_id: runId, child_pid: pid, entry_kind: launch.kind, entry_reason: launch.reason, engine_sha: engineSha,
-    node_args: nodeArgs,
+    ...(replacedEngineSha === undefined ? {} : { replaced_engine_sha: replacedEngineSha }), node_args: nodeArgs,
   });
   const onAbort = (): void => {
     abort().catch((error: unknown) => log(RUN_CHILD_ABORT_STEP, { task_id: input.taskId, run_id: runId, error: reasonOf(error) }));

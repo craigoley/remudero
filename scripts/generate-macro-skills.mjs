@@ -27,12 +27,14 @@
 //   - a macro may not share a name with an `rmd` verb, nor cite a backticked `rmd <verb>` that does
 //     not exist: one name meaning two things, or an orphaned instruction, is the ambiguity removed.
 
-import { existsSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { existsSync, lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, writeFileSync } from "node:fs";
+import { homedir } from "node:os";
+import { basename, dirname, join, resolve, sep } from "node:path";
 import { isMainModule } from "./lib/argv.mjs";
 import { REPO_ROOT } from "./lib/repo-root.mjs";
 import { parseArgs } from "node:util";
 import { parse } from "yaml";
+import { gitWorkTreeAncestor } from "../src/lib/worker-home.js";
 
 export { REPO_ROOT };
 export const MACRO_TABLE_PATH = join(REPO_ROOT, "settings", "macros.yaml");
@@ -77,6 +79,18 @@ export function renderMacroSkill(macro) {
   }
   if (macro.args) lines.push("$ARGUMENTS", "");
   return lines.join("\n");
+}
+
+export function renderCodexMacroSkill(macro) {
+  if (typeof macro.name !== "string" || !/^[a-z0-9][a-z0-9-]*$/.test(macro.name)) {
+    throw new MacroSkillError(`invalid Codex macro name: ${macro.name}`);
+  }
+  return {
+    "agents/openai.yaml": "policy:\n  allow_implicit_invocation: false\n",
+    "SKILL.md": renderMacroSkill({ ...macro, args: false }).replace(
+      "run `npm run macro-skills`", "run `npm run macro-skills:codex`",
+    ),
+  };
 }
 
 /** Every `rmd` verb name, read from the CLI's own usage block — never a second hand-kept list. */
@@ -126,7 +140,9 @@ export function validateMacro(macro, headlines, verbNames) {
 }
 
 /** Read the table and render every row — the one function both the write and the check drive. */
-export function renderAllMacroSkills(deps = {}) {
+export function renderAllMacroSkills(deps = {}, render = (macro) => ({
+  relPath: `.claude/skills/${macro.name}/SKILL.md`, text: renderMacroSkill(macro),
+})) {
   const read = deps.readFile ?? ((p) => readFileSync(p, "utf8"));
   const table = parse(read(deps.tablePath ?? MACRO_TABLE_PATH));
   const macros = table?.macros ?? [];
@@ -141,7 +157,7 @@ export function renderAllMacroSkills(deps = {}) {
     validateMacro(macro, headlines, verbNames);
     if (seen.has(macro.name)) throw new MacroSkillError(`macro \`${macro.name}\` is declared twice`);
     seen.add(macro.name);
-    rendered.push({ name: macro.name, relPath: `.claude/skills/${macro.name}/SKILL.md`, text: renderMacroSkill(macro) });
+    rendered.push({ name: macro.name, ...render(macro) });
   }
   return rendered;
 }
@@ -165,14 +181,62 @@ export function orphanedSkillNames(rendered, skillsDir = SKILLS_DIR) {
     .sort();
 }
 
+function canonicalPath(path) {
+  if (lstatSync(path, { throwIfNoEntry: false })) return realpathSync(path);
+  return join(canonicalPath(dirname(path)), basename(path));
+}
+
+function codexInstallRoot(target) {
+  if (!target) throw new MacroSkillError("--codex-home requires a nonempty directory after '='");
+  const path = resolve(target);
+  const physical = canonicalPath(path);
+  const codexHome = resolve(process.env.CODEX_HOME || join(homedir(), ".codex"));
+  const physicalCodexHome = canonicalPath(codexHome);
+  if ([path, physical].some((candidate) => [codexHome, physicalCodexHome].some((home) =>
+    candidate === home || candidate.startsWith(home.endsWith(sep) ? home : home + sep)))) {
+    throw new MacroSkillError(`Codex macro target ${target} is inside CODEX_HOME (${codexHome})`);
+  }
+  const gitAncestor = gitWorkTreeAncestor(path) ?? gitWorkTreeAncestor(physical);
+  if (gitAncestor) throw new MacroSkillError(`Codex macro target ${target} is inside a git worktree (${gitAncestor})`);
+  return physical;
+}
+
+function runCodexInstall(target, check, deps, log, err) {
+  const root = codexInstallRoot(target);
+  const rendered = renderAllMacroSkills(deps, (macro) => ({ files: renderCodexMacroSkill(macro) }));
+  const files = rendered.flatMap(({ name, files }) => Object.entries(files).map(([relPath, text]) => {
+    const path = join(root, name, relPath);
+    if (canonicalPath(path) !== path || gitWorkTreeAncestor(path)) {
+      throw new MacroSkillError(`unsafe Codex macro output path: ${path}`);
+    }
+    return { path, text };
+  }));
+  if (check) {
+    const stale = files.filter(({ path, text }) => !existsSync(path) || readFileSync(path, "utf8") !== text);
+    if (stale.length) {
+      err(`macro-skills:codex: STALE — rerun the installer for ${target}: ${stale.map(({ path }) => path).join(", ")}`);
+      return 1;
+    }
+  } else {
+    for (const { path, text } of files) {
+      mkdirSync(dirname(path), { recursive: true });
+      writeFileSync(path, text);
+    }
+  }
+  log(`macro-skills:codex: ${check ? "verified" : "wrote"} ${rendered.length} skill(s) in ${root}.`);
+  return 0;
+}
+
 export function main(argv, deps = {}) {
-  const { values } = parseArgs({ args: argv, options: { check: { type: "boolean" } } });
+  const args = argv.map((arg) => arg === "--codex-home" ? `--codex-home=${join(homedir(), ".agents", "skills")}` : arg);
+  const { values } = parseArgs({ args, options: { check: { type: "boolean" }, "codex-home": { type: "string" } } });
   const log = deps.log ?? console.log;
   const err = deps.error ?? console.error;
   const root = deps.repoRoot ?? REPO_ROOT;
 
   let rendered;
   try {
+    if (values["codex-home"] !== undefined) return runCodexInstall(values["codex-home"], values.check, deps, log, err);
     rendered = renderAllMacroSkills(deps);
   } catch (e) {
     err(e instanceof Error ? e.message : String(e));

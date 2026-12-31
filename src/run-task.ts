@@ -234,10 +234,8 @@ import {
 import { createReadyPrCompareReader } from "./lib/light-pass-compare.js";
 import { readPlaneWorkerInput } from "./lib/read-plane.worker.js";
 import { chmodSync, renameSync } from "node:fs";
-// The doctorCommand-only reads (DOCTOR_USAGE_EXIT, buildDoctorReport, readGitLocks, readMemInfo,
-// readPauseAgeMs, refuseUnsupportedArgs, classifyReadFailure, readDiskTotalBytes,
-// classifyWorktreeBase, MemInfo, WorktreeBaseRow, readNvmrcVersion) moved with doctorCommand to src/lib/report-commands.ts
-// (W1-T2888), importing them from lib/doctor.js; symbols below have other callers and stay imported here.
+// W1-T2888: doctorCommand's exclusive lib/doctor.js imports moved to src/lib/report-commands.ts;
+// shared symbols remain here for other callers.
 import { loadProposalRecords, retroProposalParityRefusal } from "./lib/plan-proposals.js";
 import { retryPollRead } from "./lib/poll-read-retry.js";
 import { claimRetroAttempt, recordRecycleYield, recycleYieldDetail, recyclePauseDetail, recycleYieldSignal, stampRetroAttempt, undoRetroAttempt, type RetroAttemptClaim, runAfterRetro, type AfterRetroWork } from "./lib/recycle-yield.js";
@@ -9258,15 +9256,11 @@ function readRuleSourceFileOrUndefined(path: string): string | undefined {
   }
 }
 
-/** W1-T2508: the ON-DEMAND half of the progressive-disclosure mechanism `learnings.ts` now exposes — given a headline+body rule corpus's raw markdown
- * (CLAUDE.md's own bullets, W1-T2507's migrated residue, or anything in the same `- **HEADLINE** body` shape) and one headline, resolve JUST that rule's
- * body without the whole corpus sitting in context up front. `learnings.ts` owns the pure split/index/degrade logic ({@link parseRuleHeadlines}/{@link
- * buildHeadlineIndex}/ {@link retrieveRuleBodyOrDegrade}); this owns the repo-relative FILE resolution `run-task.ts` already centralises for every other
- * repo-rooted read (`join(repoRoot, ...)`, throughout this file). `readFile` is injectable — default a real `readFileSync` — so a test can simulate an
- * unreadable source (the retrieval path failing) without touching disk. This older single-headline helper remains available to readers; implement workers
- * use `lookupWorkerRule` through their rule tool to accept stable ids and phrases as well. What W1-T2761 DOES wire in is this function's SIBLING primitive,
- * {@link retrieveRuleBodyOrDegrade}: {@link buildRuleHeadlinesPart} (below) reuses it to degrade the WHOLE headline index to a synthetic full-rule line
- * when CLAUDE.md is unreadable, the same never-silence discipline this function already proved safe for one rule at a time. */
+/** W1-T2508: retrieve one rule body from a `- **HEADLINE** body` corpus (including W1-T2507 residue) without loading it all.
+ * `learnings.ts` owns {@link parseRuleHeadlines}, {@link buildHeadlineIndex} and {@link retrieveRuleBodyOrDegrade};
+ * this helper resolves files through an injectable read, defaulting to `readFileSync`.
+ * Workers use `lookupWorkerRule` for stable ids and phrases. W1-T2761: {@link buildRuleHeadlinesPart} reuses
+ * {@link retrieveRuleBodyOrDegrade} to expose an unreadable CLAUDE.md as a full-rule line, never silence. */
 export function retrieveRuleBodyOnDemand(
   headline: string,
   sourcePath: string,
@@ -9289,12 +9283,9 @@ export function retrieveRuleBodyOnDemand(
   return retrieveRuleBodyOrDegrade(rule, (h) => followRuleBodyPointer(h, index.get(h), sourcePath, readFile));
 }
 
-/** W1-T3323: CLAUDE.md's index now answers `index.get(headline)` with `→ doctrine/…`, the ADDRESS of the body rather than the body. This lane follows it. IT
- * DEGRADES WHERE {@link resolveRuleBodyPointer} THROWS, and that difference is deliberate, the same split `learnings.ts` already documents between the
- * reader path and the worker path: a test asserting a doctrine fact must FAIL when it cannot read that fact, but a worker prompt must never go silent — a
- * headline whose body cannot be fetched leaves the worker knowing a rule exists, unable to read it, and proceeding anyway. So an unreadable or mismatched
- * target yields a NAMED unavailability that {@link retrieveRuleBodyOrDegrade} turns into the full rule, and the pointer text itself is what the worker
- * sees: an address it can open with its own tools. */
+/** W1-T3323: follow CLAUDE.md's `→ doctrine/…` body address. Unlike the strict {@link resolveRuleBodyPointer},
+ * worker retrieval degrades unreadable or mismatched targets to named unavailability: a worker must never lose a rule
+ * silently. {@link retrieveRuleBodyOrDegrade} exposes the full rule, including the address the worker can open. */
 export function followRuleBodyPointer(
   headline: string,
   body: string | undefined,
@@ -20069,18 +20060,13 @@ function reportRetroTriggerBackoff(
   }
 }
 
-/** W1-T160: evaluate the retro cadence trigger against the REAL marker + ledger + GitHub read — the impure wiring behind `evaluateRetroTrigger` (retro.ts,
- * pure). Returns `undefined` when there is nothing safe to evaluate this tick: a corrupt marker (fail closed exactly like `retroCommand`'s own guard —
- * never replay a torn marker as "no marker") or a degraded GitHub read (never claim a false merges-since-marker of 0 off an unhealthy gateway — this just
- * skips ONE tick's evaluation; the daemon re-tries every tick after, and the days-threshold path still advances off `marker.ts` regardless of GitHub's
- * health). `deps` is a test seam (W1-T160 coverage): a test injects a tmp `config` (pointing at its own root's marker/ledger fixtures) and a fake `github`
- * gateway to drive this real marker/ledger/shipped wiring without a live `gh` round-trip. Production passes neither, so `config` is the live `loadConfig()`
- * and `github` the shared `retroShippedGithubGateway` — the same construction `retroCommand`'s own gather uses. `deps.policy` is the SAME seam for the
- * cadence thresholds (W1-T264, P37 CONSUMER): production passes none, so the cadence reads `plan/policy.yaml`'s `retro` row (the same
- * `loadPolicy(policyPath(repoRoot))` construction `daemonCommand`/`drainCommand` already use) instead of `evaluateRetroTrigger`'s own source-literal
- * default; a test injects a fixture `Policy` to prove a threshold edit changes the firing decision with no source edit. W1-T2288: `mergesSinceMarker` is no
- * longer `shippedSince(runs, ...).shipped.length` alone. `shippedSince` iterates `runs` (reduced from the ledger) — a merge with NO run at all (a
- * plan/triage/feedback filing; every plan filing has none) has no loop iteration there and is structurally unreachable, not merely undercounted. */
+/** W1-T160: wire pure `evaluateRetroTrigger` to the real marker, ledger and GitHub gateway.
+ * A corrupt marker returns `undefined`, as in `retroCommand`; never replay a torn marker as "no marker".
+ * A degraded GitHub read skips this tick rather than claiming zero merges; later ticks retry, and the days threshold
+ * still advances from `marker.ts`. Injectable config/GitHub default to `loadConfig()`/`retroShippedGithubGateway`.
+ * W1-T264 (P37 CONSUMER): injectable policy defaults to `plan/policy.yaml`'s `retro` thresholds, not source literals.
+ * W1-T2288: `shippedSince(runs, ...).shipped.length` misses merges without ledger runs, including plan/triage/feedback
+ * filings: they have no iteration in `shippedSince`, so the trigger must count them outside that loop. */
 export function retroTriggerCheck(
   now: Date = new Date(),
   deps: { config?: Config; github?: ShippedGithub; policy?: Policy } = {},
@@ -23415,18 +23401,13 @@ export function usageCredentialSink(config: Config): (event: ClaudeCredentialSee
  * seam (worker.ts) exactly: production passes nothing and gets the real `query`, a test passes a fake and creates no process. */
 export type UsageQueryFn = UsageProbeQueryFn;
 
-/** READ HEADROOM FROM THE SDK, not by shelling `claude -p "/usage"`. WHY THIS SHAPE AND NOT THE HANDLE `spawnWorker` ALREADY HOLDS. The pinned SDK 0.3.220
- * declares `usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET(): Promise<SDKControlGetUsageResponse>` INSIDE `Query`'s control-request block, whose
- * own header reads "The following methods are control requests, and are only supported when streaming input/output is used". `spawnWorker` passes `prompt:
- * string`, so reading its handle is contract-unsupported even where the CLI tolerates it — two unsupported layers, not one. The contract-supported shape is
- * a DEDICATED session with a STREAMING prompt, which is what this is. Converting `spawnWorker` to streaming input is a separate decision (it restructures
- * the paid spawn path) and is deliberately NOT done here. WHAT IT COSTS: a streaming generator that yields nothing, one control request, then teardown.
- * Measured at ~890 ms, $0, zero turns, no prompt sent. THREE UNREADABLE STATES, THREE DISTINCT REASONS, AND NONE OF THEM IS ZERO-USED. A future SDK may
- * rename or remove the method (it says so in its own name); the call may throw; or the credential may legitimately have no plan limits
- * (`rate_limits_available: false`, true for API-key, Bedrock and Vertex sessions). All three return `undefined` — the caller then falls back to the CLI
- * probe — and each ledgers a DIFFERENT reason under the `"sdk"` stage, because each has a different fix. Reporting any of them as 0% used would dispatch a
- * fleet against an exhausted account. THE RETURN POLARITY IS UNCHANGED AND NOT THIS FUNCTION'S TO CHANGE. Adding a SOURCE is not a polarity change: when
- * every source is unreadable the drain/daemon still continues, still bounded by max + budget, exactly as {@link readUsageSnapshot}'s own doc ratifies. */
+/** Read SDK headroom through a dedicated streaming session. SDK 0.3.220 supports control requests only with
+ * streaming input/output; `spawnWorker` uses `prompt: string`, so reusing its handle is contract-unsupported.
+ * Changing that paid spawn path is a separate decision. This probe yields no prompt, requests usage, then tears down
+ * (measured ~890 ms, $0, zero turns). A removed method, a thrown request and unavailable plan limits
+ * (`rate_limits_available: false` for API-key, Bedrock or Vertex) each return `undefined` and ledger distinct
+ * reasons under the "sdk" stage before CLI fallback. None means zero-used: that would dispatch into exhaustion.
+ * The unreadable-source polarity remains {@link readUsageSnapshot}'s: drain/daemon continues under max + budget. */
 export async function readUsageSnapshotViaSdk(
   runQuery?: UsageQueryFn,
   onUnreadable: UsageProbeFailureSink = () => {},

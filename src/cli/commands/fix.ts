@@ -6577,7 +6577,16 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const fixLearnings = await fixLearningsInjection({ taskId: opts.taskId, config: opts.config,
       repo: opts.reviewBase.repo, failures: priorCiFailures ?? [], review: evidence.review,
       worktreePath: opts.worktreePath, skillsPart: fixSkillsPart, protocolInGitMetadata: true });
+    const declaredGatePaths = declaredGateGrants(roundDeclaredFiles());
+    const protectedGatePaths = (roundDeclaredFiles() ?? []).filter(path =>
+      isGateJudgedPath(path) && !declaredGatePaths.includes(path));
     const prompt = [
+      ...(protectedGatePaths.length > 0 ? [
+        `PROTECTED GATE PATHS: ${protectedGatePaths.join(", ")}. Listing these paths in files: does not grant ` +
+        `permission to change their gates. Without an existing exact-path operator grant or an applicable merged ` +
+        `self-serve judge, do not loosen them. If the requested repair requires such a change, report ` +
+        `FIX_OUTCOME: NEEDS_DESIGN naming the protected path and required authorization, and save no unauthorized edit.`,
+      ] : []),
       renderFixPrompt({
         harnessCommits: fixHarnessOwnsGit,
         censusSnapshotPath,
