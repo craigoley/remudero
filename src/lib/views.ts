@@ -280,6 +280,9 @@ export type ViewSwitchMode = "serve" | "shadow" | "off" | "auto";
 export type EffectiveViewMode = Exclude<ViewSwitchMode, "auto">;
 /** The read model's own status view, whose body carries every shadowed view's persisted readiness. */
 export const READ_MODEL_STATUS_VIEW = "read-model";
+export const VIEWS_SERVED_BY_DEFAULT: readonly string[] = [
+  READ_MODEL_STATUS_VIEW, "agent", "inbox-thread", "inbox-threads", "changes",
+];
 /** The fields of view-shadow.ts's `ShadowReadiness` an `auto` switch reads (a type import of it would be a cycle). */
 export type ShownReadiness = { ready: boolean; reason: string; samples: number | null; lastRealMs: number | null; qualificationGeneration?: string };
 
@@ -343,9 +346,8 @@ export type { ViewAnswerSource, ViewProbeReader };
 /**
  * `/v1/views/<name>` served from the read-model worker's in-memory bodies (Phase 1 P1-06).
  *
- * A view is DARK unless its switch says otherwise: with no entry in the switch file (or no file) it
- * answers as `off`. Only {@link ReadModelViewRoutesOptions.servedByDefault} (the read model's own
- * status) serves without one.
+ * With no switch entry, views listed in {@link ReadModelViewRoutesOptions.servedByDefault} answer
+ * as `serve`; the rest answer as `off`.
  * - `serve` answers with the worker's body. Its sources are re-judged at request time, so a stalled
  *   projector or a body loaded at boot reads stale and says which source and why. A view with no body
  *   yet answers from its legacy computation, else 404 `view_not_ready`.
