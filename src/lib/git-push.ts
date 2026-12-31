@@ -1177,6 +1177,7 @@ export interface PlanLintEvidence {
 }
 export type TrustedPlanLint =
   | { kind: "sandbox" } // bwrap starts here: the caller's own route runs the lint
+  | { kind: "no_lint" } // neither the merge base nor the candidate carries a plan lint: CI has none to run, nor has any host
   | { kind: "not_needed" } // no plan/ path in the diff: scripts/lint-plan-precheck.mjs skips it too
   | { kind: "timed_out"; timedOutMs: number }
   | { kind: "pass" | "finding" | "held"; evidence: PlanLintEvidence; lines: string[] };
@@ -1272,15 +1273,15 @@ export async function trustedPlanLintOverCandidate({ tree, candidate = "HEAD", g
     const [baseHasLint, candidateHasLint] = await Promise.all([
       treeHasPlanLint(base, git), treeHasPlanLint(sha, git),
     ]);
-    if (!baseHasLint && !candidateHasLint) return { kind: "not_needed" };
+    if (!baseHasLint && !candidateHasLint) return { kind: "no_lint" };
     if (!baseHasLint) {
       if (!planChanged) return { kind: "not_needed" };
       return held("the candidate's merge base has no plan lint to match");
     }
     if (!planChanged) return { kind: "not_needed" };
   } catch (error) {
-    // A folder that is no checkout has nothing to publish, and one without the linter has no lint to match.
-    if (!hasPlanLintOnDisk(tree)) return { kind: "not_needed" };
+    // Git cannot say what is here. With no lint on disk either, there is none that could run or match; else it is held.
+    if (!hasPlanLintOnDisk(tree)) return { kind: "no_lint" };
     return held(`the candidate or its merge base with origin/main could not be read: ${firstErrorLine(error)}`);
   }
   const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}plan-lint-home-`));

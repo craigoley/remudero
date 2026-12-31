@@ -31,7 +31,7 @@ import { readFileIfExists } from "./fs-race-safe.js";
 import { resolvePlanDestination } from "./plan-destination.js";
 import { basename, dirname, join, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
-import { acceptanceBlockDiagnostics, acceptanceHeaderLine, movedFromCommit, parseAcceptanceBlock, parseWhitelistedProof, probeProofSandbox, wrappedGrepPattern } from "./review.js";
+import { acceptanceBlockDiagnostics, acceptanceHeaderLine, movedFromCommit, parseAcceptanceBlock, parseWhitelistedProof, proofSandboxStatus, wrappedGrepPattern } from "./review.js";
 import { breMetacharsIn } from "./bre-metachars.js";
 import { emDashSeparatedProof, refuseNonDiscriminatingCriteria } from "./body-repair.js";
 import {
@@ -1043,6 +1043,7 @@ const fleetLintHeld = (cause: string): PlanPrPreflightReading =>
 function trustedLintReading(cwd: string, lint: TrustedPlanLint): PlanPrPreflightReading | undefined {
   if (lint.kind === "sandbox") return undefined;
   if (lint.kind === "not_needed") return { status: 0, output: "" };
+  if (lint.kind === "no_lint") return absentFromTree(LINT_PLAN_SCRIPT); // the answer a host with the sandbox gives
   if (lint.kind === "timed_out") return { status: null, output: "", timedOutMs: lint.timedOutMs };
   const { evidence } = lint;
   if (lint.kind === "held") return { status: null, output: "", lint: evidence, couldNotRun: `held unpublished: ${evidence.reason}` };
@@ -1054,7 +1055,7 @@ const TRUSTED_LINT_SCRIPT = `const [url, tree, gateRoot] = process.argv.slice(1)
 const p = await import(url);
 console.log("\\n" + JSON.stringify(await p.trustedPlanLintOverCandidate({ tree, gateRoot }, p.runPlanLintChild)));`;
 function trustedLintInChild(cwd: string, budgetMs: number): TrustedPlanLint {
-  if (probeProofSandbox().mode === "bwrap") return { kind: "sandbox" };
+  if (proofSandboxStatus().mode === "bwrap") return { kind: "sandbox" };
   const entry = "src/lib/git-push.ts";
   const child = runInTree(HARNESS_ROOT, entry, ["--import", "tsx", "--input-type=module", "-e", TRUSTED_LINT_SCRIPT, "--",
     pathToFileURL(join(HARNESS_ROOT, entry)).href, cwd, HARNESS_ROOT], budgetMs);
