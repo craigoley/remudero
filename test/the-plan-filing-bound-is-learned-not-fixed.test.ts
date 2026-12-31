@@ -5,6 +5,7 @@ import { test, type TestContext } from "node:test";
 import { systemClock } from "#src/lib/clock.js";
 import { createInstallationBudget } from "#src/lib/github-installation-budget.js";
 import { configureGithubInstallationBudget, githubInstallationBudget } from "#src/lib/github-transport.js";
+import { rotateLedger } from "#src/lib/ledger.js";
 import * as planFiles from "#src/lib/open-prs-rest.js";
 import { buildOpenPrViewsAsync } from "#src/lib/tick-read-worker.js";
 import { makeTempDir } from "#src/lib/tmp.js";
@@ -52,10 +53,10 @@ function passes(t: TestContext, costMs = 100) {
       return {};
     },
   });
-  const bounds = () => readFileSync(ledgerPath, "utf8").trim().split("\n")
+  const bounds = () => readFileSync(ledgerPath, "utf8").trim().split("\n").filter(Boolean)
     .map((line) => JSON.parse(line))
     .filter((row) => row.step === "sweep.plan_filing_file_bound");
-  return { run, bounds, reads, cache, rows, budget, setCost: (ms: number) => { costMs = ms; },
+  return { run, bounds, reads, cache, rows, budget, ledgerPath, setCost: (ms: number) => { costMs = ms; },
     failFiles: () => { failFiles = true; } };
 }
 
@@ -85,6 +86,20 @@ test("W1-T9824: the per-pass read budget follows the uncached backlog and measur
   assert.equal(planFiles.derivePlanFilingFileMissCap({ ...inputs, quotaReads: 4 }).bound, 4);
   assert.equal(planFiles.derivePlanFilingFileMissCap({ ...inputs, cadenceMs: 1, quotaReads: 0 }).bound, 1);
   assert.equal(planFiles.derivePlanFilingFileMissCap({ ...inputs, cadenceMs: 0 }).bound, 1);
+});
+
+test("the learned filing read cost survives ledger rotation", async (t) => {
+  const h = passes(t);
+  await h.run();
+  const before = h.bounds();
+  assert.equal(before.length, 1);
+  assert.deepEqual(before[0].read_timing, { elapsed_ms: 300, reads: 3 });
+  assert.equal(rotateLedger(h.ledgerPath, { ceilingBytes: 1 }).rotated, true);
+  assert.deepEqual(h.bounds(), before, "rotation retains the production timing input");
+  await h.run();
+  assert.equal(h.bounds().at(-1).basis, "learned");
+  assert.equal(h.bounds().at(-1).bound, 9);
+  assert.equal(h.reads.length, 12, "rotation preserves progress through the remaining backlog");
 });
 
 test("W1-T9824: the bound row names each input and its source", async (t) => {

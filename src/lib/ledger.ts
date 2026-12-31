@@ -686,6 +686,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "sweep.owner_merge_wait.escalated", // escalateOwnerMergeWait dedups delivered owner notifications per PR and head.
   "sweep.blocker_cleared", // W1-T15382: each blocker class's SLO deadline is the p95 of these cleared dwell episodes.
   "sweep.blocker_open", // W1-T15382: an episode still open when rotation pruned its polls, so a later end can close it.
+  "sweep.plan_filing_file_bound", // planFilingFileReadCost needs hydration timings after rotation to learn the next read budget.
   "auto_triage.fired", // W1-T15095: failedFireBackoff pairs daemon fire rows with terminal errors to count one fire once.
   "auto_triage.run_failed", // W1-T9853: failedFireBackoff derives the per-entry retry from these rows.
   "retro_triggered", // W1-T9119: the retro cadence reader learns the persistent-deferral interval from these rows.
