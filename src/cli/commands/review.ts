@@ -270,20 +270,22 @@ export function reviewPromptTemplate(): string {
 const NO_PASS_WHEN_CHOSEN_FLAG = "--no-pass-when-chosen";
 /** How a fresh-tree review is told {@link ReviewCommandDeps.askedByFixPid}. */
 const ASKED_BY_FIX_PID_FLAG = "--asked-by-fix-pid";
+const CROSS_LAB_EXCLUSION_FLAG = "--cross-lab-exclusion";
 
-export function reviewOptionFlags(host: ReviewCommandHost, opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "askedByFixPid">): string[] {
+export function reviewOptionFlags(host: ReviewCommandHost, opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "crossLabExclusion" | "noPassWhenChosen" | "askedByFixPid">): string[] {
   const attemptId = host.acceptedReviewAttemptId(opts.reviewAttemptId);
   return [
     ...(opts.planOnlyFiling === undefined ? [] : [opts.planOnlyFiling ? "--plan-only-filing" : "--not-plan-only-filing"]),
     ...(opts.executionMode === undefined ? [] : ["--execution-mode", opts.executionMode]),
     ...(attemptId === undefined ? [] : ["--review-attempt-id", attemptId]),
     ...(opts.excludeProviders?.length ? ["--exclude-providers", [...new Set(opts.excludeProviders)].join(",")] : []),
+    ...(opts.excludeProviders?.length && opts.crossLabExclusion === true ? [CROSS_LAB_EXCLUSION_FLAG] : []),
     ...(opts.noPassWhenChosen === true ? [NO_PASS_WHEN_CHOSEN_FLAG] : []),
     ...(opts.askedByFixPid === undefined ? [] : [ASKED_BY_FIX_PID_FLAG, String(opts.askedByFixPid)]),
   ];
 }
 
-export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "planLintRetryHead" | "askedByFixPid"> {
+export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "crossLabExclusion" | "noPassWhenChosen" | "planLintRetryHead" | "askedByFixPid"> {
   const { JUDGE_AT_OWN_START_FLAG, acceptedReviewAttemptId } = host;
   const mode = flagValue(rest, "--execution-mode");
   const reviewAttemptId = acceptedReviewAttemptId(flagValue(rest, "--review-attempt-id"));
@@ -300,6 +302,7 @@ export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]):
     ...(reviewAttemptId === undefined ? {} : { reviewAttemptId }),
     ...(planLintRetryHead !== undefined && /^[a-f0-9]{40}$/i.test(planLintRetryHead) ? { planLintRetryHead } : {}),
     ...(excludeProviders.length ? { excludeProviders } : {}),
+    ...(excludeProviders.length > 0 && rest.includes(CROSS_LAB_EXCLUSION_FLAG) ? { crossLabExclusion: true } : {}),
     ...(rest.includes(NO_PASS_WHEN_CHOSEN_FLAG) ? { noPassWhenChosen: true } : {}),
     ...(askedByFixPid !== undefined && /^[1-9]\d*$/.test(askedByFixPid) ? { askedByFixPid: Number(askedByFixPid) } : {}),
   };
@@ -4254,8 +4257,10 @@ export interface ReviewCommandDeps {
   fetchCommit?: (repoDir: string, sha: string) => unknown;
   /** The CLI verb defaults to semantic through operatorReviewArgs; internal callers that pass no flag stay deterministic. */
   executionMode?: "deterministic" | "semantic";
-  /** Providers to avoid on a re-admitted review after a reviewer-unavailable result. */
+  /** Providers the caller asks the review to avoid. */
   excludeProviders?: SpawnWorkerArgs["excludeProviders"];
+  /** Allow Codex credits to honour the caller's provider exclusion. */
+  crossLabExclusion?: SpawnWorkerArgs["crossLabExclusion"];
   /** W1-T18278: the sweep's reading showed no pass on this head when it chose this review (#23387: that reading was three
    *  minutes old at the start), so any pass found now is newer than the choice and only its trust decides. */
   noPassWhenChosen?: boolean;
@@ -4785,6 +4790,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     executionMode,
     planOnlyFiling,
     excludeProviders: callerExcludeProviders,
+    crossLabExclusion: callerCrossLabExclusion,
     noPassWhenChosen,
     readCoAuthors,
     readMoverRemoval: readMoverRemovalDep,
@@ -5234,8 +5240,9 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     coAuthors: coAuthorRead.coAuthors, callerExclusion: callerExcludeProviders });
   const excludeProviders = callerExcludeProviders?.length ? callerExcludeProviders
     : crossLab.excludeProviders.length ? crossLab.excludeProviders : callerExcludeProviders;
-  // W1-T16623 (operator 2026-12-11): only this preference's own exclusion may be honoured by Codex credits.
-  const crossLabExclusion = (callerExcludeProviders?.length ?? 0) === 0 && crossLab.excludeProviders.length > 0;
+  const crossLabExclusion = callerExcludeProviders?.length
+    ? callerCrossLabExclusion === true
+    : crossLab.excludeProviders.length > 0;
   const reviewerSteering: ReviewerSteering = { author_labs: crossLab.authorLabs,
     sources: crossLab.sources, exclude_providers: crossLab.excludeProviders, reviewer_exclude_providers: excludeProviders ?? [],
     reviewer_credits_lane: crossLabExclusion, reason: crossLab.reason };
