@@ -44,6 +44,8 @@ export const MIN_TRANSACTION_LINES = 64;
 export const FACT_SET_VERSION = 4;
 /** Meta key: each named fact step, and since when this store keeps it (0: since the store was built). */
 const FACT_STEPS_META = "fact_steps";
+/** The fact steps the stored rows were last cut to: a step that left the set since then may still have rows (W1-T20444). */
+const FACT_STEPS_CUT_META = "fact_steps_cut";
 /** How many of the newest rows of any step the activity ring keeps (Phase 4 design, `workstreams`). */
 export const ACTIVITY_RING_ROWS = 500;
 const FINGERPRINT_BYTES = 4_096;
@@ -119,6 +121,11 @@ function storedFactSteps(db: ReadModelDb): Record<string, number> | undefined {
 export function addedFactSteps(db: ReadModelDb): ReadonlyMap<string, number> {
   return new Map(Object.entries(storedFactSteps(db) ?? {}).filter(([, since]) => since > 0));
 }
+
+/** Each step with a stored fact, by one seek of `fact_step` per step: a DISTINCT walks every fact. */
+const STORED_STEPS = `WITH RECURSIVE stored(step) AS (SELECT min(step) FROM fact
+  UNION ALL SELECT (SELECT min(step) FROM fact WHERE step > stored.step) FROM stored WHERE stored.step IS NOT NULL)
+  SELECT step FROM stored WHERE step IS NOT NULL`;
 
 /** A row's numeric spend field: the day's spend sums every run's first costed row, of whatever step it is. */
 const COST_KEY = '"cost_usd":';
@@ -556,6 +563,22 @@ export function createLedgerProjector(opts: LedgerProjectorOptions): LedgerProje
     return at;
   }
 
+  /**
+   * W1-T20444: removes the facts of every step the code stopped keeping, in one pass for each change of the set. Left in place,
+   * the consistency oracle removes them a few per slice for days, and each removal can discard a saved board. A priced row stays: {@link isFactRow}.
+   */
+  function dropUnkeptFacts(): void {
+    const kept = JSON.stringify([...NAMED_FACT_STEPS].sort());
+    if (db.meta(FACT_STEPS_CUT_META) === kept) return;
+    withWriteTransaction(db, lease, () => {
+      const drop = db.prepare("DELETE FROM fact WHERE step = ? AND coalesce(json_type(body, '$.cost_usd'), '') NOT IN ('integer', 'real')");
+      let dropped = 0;
+      for (const { step } of db.prepare(STORED_STEPS).all()) if (!factStep(String(step))) dropped += Number(drop.run(step as string).changes);
+      if (dropped > 0) sql.generation.run();
+      db.prepare("INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(FACT_STEPS_CUT_META, kept);
+    });
+  }
+
   /** Creates each projection's tables; one this store has not built empties the store so the tick re-reads it all. */
   function buildProjections(): void {
     const versions = [{ name: "fact", version: FACT_SET_VERSION }, ...projections];
@@ -575,6 +598,7 @@ export function createLedgerProjector(opts: LedgerProjectorOptions): LedgerProje
     if (steps !== db.meta(FACT_STEPS_META)) {
       withWriteTransaction(db, lease, () => db.prepare("INSERT INTO meta(k, v) VALUES(?, ?) ON CONFLICT(k) DO UPDATE SET v = excluded.v").run(FACT_STEPS_META, steps));
     }
+    dropUnkeptFacts();
     if (!factAliasReady(db)) {
       withWriteTransaction(db, lease, () => {
         db.exec(FACT_ALIAS_BACKFILL);

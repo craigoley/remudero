@@ -27,7 +27,7 @@ import { withMainHealthOnLightPass, type MainHealthOutcome } from "../../lib/mai
 import { lightPassArmAdmitted, lightPassFixAdmitted, type LightPassScope, type ReviewAdmissionGate, type SweepCycleOutcome } from "../../lib/daemon.js";
 import type { BoardSnapshotCache } from "../../lib/board-snapshot-cache.js";
 import type { PanelGraphDeps } from "../../lib/panel-graph.js";
-import { createGhCallPacer, createPlanFilingFileCache, loadPlanFilingFileCache, type GhApiFetcher, type GhCallPacer } from "../../lib/open-prs-rest.js";
+import { createGhCallPacer, createPlanFilingFileCache, loadPlanFilingFileCache, type GhApiFetcher, type GhCallPacer, type OpenPrList, type OpenPrListCutOff } from "../../lib/open-prs-rest.js";
 import { configureEscalationTriage, ghIssueGateway, tryEscalate } from "../../lib/escalate.js";
 import { createSweepStageWatch, escalateOwnerMergeWait, escalatePostReviewStall, SWEEP_STAGE_STREAK_SLICE, type SweepStageOutcome } from "../../lib/escalation-catalogue.js";
 import { ghPrDiffAsync } from "../../lib/pr-diff.js";
@@ -35,7 +35,7 @@ import { riskJudgePlanContextDigestFor } from "../../lib/risk-judge.js";
 import { findTaskInCatalogs, opsFixTaskContextDigest } from "../../lib/task-lookup.js";
 import { verdictToCarryOver, type CurrentReviewContract } from "../../lib/review-evidence-record.js";
 import { usesUntaskedReviewMetadata } from "../../lib/untasked-review.js";
-import { armIfVerdictPermitsAsync, fixRebaseMergeFactsFromRest, ghUpdateBranch, logArmAttribution, mergedHeadDeps, mergeTargetFromPrUrl, readHeadShaRest } from "../../lib/arm-auto-merge.js";
+import { armIfVerdictPermitsAsync, fixRebaseMergeFactsFromRest, ghUpdateBranch, logArmAttribution, mergedHeadDeps, mergeTargetFromPrUrl, readHeadShaRest, verdictArmDeps } from "../../lib/arm-auto-merge.js";
 import { reviewLedgerLegibilityFields, fetchPrLifecycle, fetchPrLifecycleAsync, postReviewPending, postReviewStatusGuarded } from "../../lib/review.js";
 import { applyMergeProbeEvidence, defaultMergeProbeGit, mergedHeadTypechecks, probeHeadAgainstMain, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
 import { registerMergedTreeTypecheck } from "../../lib/merged-head-check.js";
@@ -428,10 +428,13 @@ export function buildSweepEffects(
     const armKeptPass = async (kept: ReviewVerdict): Promise<void> => {
       if (kept.state !== "success") return;
       try {
-        await armIfVerdictPermitsAsync(kept, { ...reviewedHeadArmContext({ owner: deps.owner, repo: deps.repo, prUrl: pr.prUrl,
+        const ctx = { ...reviewedHeadArmContext({ owner: deps.owner, repo: deps.repo, prUrl: pr.prUrl,
           taskId: reviewLedgerKeyFor(pr.taskId, pr.prNumber), headSha: pr.headSha, ledgerPath: deps.ledgerPath, headRefName: pr.headRefName,
-          log: deps.log, runId: reuseRunId, reviewAttemptId, repoMode: deps.repoMode }), isDraft: pr.isDraft },
-        deps.armImpl === undefined ? {} : { arm: (prUrl, taskId) => deps.armImpl!(prUrl, taskId) });
+          log: deps.log, runId: reuseRunId, reviewAttemptId, repoMode: deps.repoMode }), isDraft: pr.isDraft };
+        // The pass's own arm gets what the default one has. Without this review's run ids its branch update waited on this
+        // review's own hold: 13 of the 23 `automerge.direct_merge_update_failed` rows in the week to 2026-12-23 (W1-T18298).
+        await armIfVerdictPermitsAsync(kept, ctx, deps.armImpl === undefined ? {} : { arm: (prUrl, taskId) =>
+          deps.armImpl!(prUrl, taskId, { ...verdictArmDeps(ctx), requireSweepLedger: true }, pr.isDraft) });
       } catch (error) {
         const reason = String((error as Error)?.message ?? error);
         logArmAttribution(deps.log, "arm-error-ignored", pr.prUrl, reviewLedgerKeyFor(pr.taskId, pr.prNumber), "review", { reason, error: reason, head_sha: pr.headSha });
@@ -992,17 +995,20 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
   }
 
   let openPrs: OpenPrView[];
+  let list: OpenPrList | undefined;
   const listReadStartedAtMs = systemClock.now();
   const planFilingFileCache = createPlanFilingFileCache();
   const onPlanFilingClassification = createPlanFilingClassificationTelemetry(log);
   try {
     openPrs = buildOpenPrViews(owner, repo, ledgerPath, {
       ciGateSource, log, planFilingFileCache, onPlanFilingClassification,
+      observeOpenPrList: (rows: OpenPrList) => { list = rows; },
     });
   } catch (e) {
     console.error(`### rmd sweep — could not list open PRs for ${owner}/${repo}: ${String((e as Error)?.message ?? e)}`);
     return 1;
   }
+  if (list) await recordSweepOpenPrList(ledgerPath, `${owner}/${repo}`, list.map(({ number }) => number), list.cutOff === undefined, list.cutOff, log);
 
   // W1-T474 — the post-fix re-verification rung, RUN BEFORE the fix rung below (rationale (10)):
   // once a systemic cause merges (a DEFAULT_FIX_CLASSES row's `fixPrNumber`), a PR that inherited
@@ -1187,7 +1193,7 @@ function fixTaskContextDigestFor(context: ReturnType<typeof sweepPlanContext>, p
   };
 }
 
-async function readRecordedOpenPrSet(ledgerPath: string, repository: string): Promise<{ open_prs?: unknown; whole?: unknown } | undefined> {
+async function readRecordedOpenPrSet(ledgerPath: string, repository: string): Promise<{ open_prs?: unknown; whole?: unknown; reason?: unknown } | undefined> {
   let live: string;
   try {
     live = await readFile(ledgerPath, "utf8");
@@ -1205,6 +1211,19 @@ async function readRecordedOpenPrSet(ledgerPath: string, repository: string): Pr
     }
   }
   return undefined;
+}
+
+async function recordSweepOpenPrList(ledgerPath: string, repo: string, numbers: number[], whole: boolean, cutOff: OpenPrListCutOff | undefined,
+  log: (step: string, fields: Record<string, unknown>) => void): Promise<void> {
+  const open_prs = [...new Set(numbers.map((number) => `${repo}#${number}`))].sort();
+  const previous = await readRecordedOpenPrSet(ledgerPath, repo);
+  if (cutOff !== undefined) {
+    console.log(`The sweep read ${cutOff.read} open pull requests for ${repo}. The list is cut off. ${cutOff.reason}.`);
+  }
+  if (JSON.stringify(previous?.open_prs) !== JSON.stringify(open_prs) || (whole && previous?.whole !== true) ||
+      (cutOff !== undefined && cutOff.reason !== previous?.reason)) {
+    log(SWEEP_OPEN_PRS_STEP, { repo, open_prs, ...(whole ? { whole } : {}), ...(cutOff === undefined ? {} : { cut_off: true, reason: cutOff.reason }) });
+  }
 }
 
 /**
@@ -1430,6 +1449,7 @@ export function buildSweepHook(
       const ciGateSource = await ciGateSourceRead;
       // W1-T15341: a served tick read names its own list's read start; a list this pass reads itself starts here.
       const listReadStartedAtMs = tickRead ? openPrListReadStart(servedAtMs, tickRead.readStageMs) : systemClock.now();
+      let ownList: OpenPrList | undefined;
       const openPrs = tickRead ? structuredClone(tickRead.openPrViews) : await prelude.time("open_pr_views", () =>
         buildOpenPrViewsAsync(owner, repo, ledgerPath, {
           ciGateSource, log,
@@ -1437,20 +1457,15 @@ export function buildSweepHook(
           planFilingFileCache,
           onPlanFilingClassification: reportPlanFilingClassification,
           isMerged,
+          observeOpenPrList: (rows) => { ownList = rows; },
           ...planReads,
         }));
-      // W1-T20056: the daemon's list comes from its tick read. Its raw rows are the whole list, whatever the read was for; a
-      // read that has none says nothing about which PRs are open, so it records nothing.
-      const openNumbers = tickRead ? tickRead.openPrRows?.map(({ number }) => number) : openPrs.map(({ prNumber }) => prNumber);
-      if (openNumbers) {
-        const repository = `${owner}/${repo}`;
-        const open_prs = [...new Set(openNumbers.map((number) => `${repository}#${number}`))].sort();
-        const previous = await readRecordedOpenPrSet(ledgerPath, repository);
-        // W1-T20452: only a list known to hold every open pull request may show that one is no longer open.
-        const whole = tickRead?.openPrRowsWhole === true;
-        if (JSON.stringify(previous?.open_prs) !== JSON.stringify(open_prs) || (whole && previous?.whole !== true)) {
-          log(SWEEP_OPEN_PRS_STEP, { repo: repository, open_prs, ...(whole ? { whole } : {}) });
-        }
+      // W1-T20452: only a list that reached its last page can establish that a pull request has closed.
+      const list = tickRead ? tickRead.openPrRows : ownList;
+      if (list) {
+        const cutOff = tickRead ? tickRead.openPrRowsCutOff : ownList?.cutOff;
+        const whole = tickRead ? tickRead.openPrRowsWhole === true : cutOff === undefined;
+        await recordSweepOpenPrList(ledgerPath, `${owner}/${repo}`, list.map(({ number }) => number), whole, cutOff, log);
       }
       // W1-T4002 — derived ONLY from the `openPrs` just built: no second GitHub read.
       thisPassPlanOnlyRunBranchReceipts = planOnlyRunBranchReceipts(openPrs);

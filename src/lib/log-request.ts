@@ -8,7 +8,7 @@
  *
  * INVARIANT no-free-text: a request names steps, fields and exact values. It holds no code, pattern, path or shell. An
  * answer holds text only from {@link LOG_REQUEST_TEXT_FIELDS}, from {@link LOG_REQUEST_WORD_FIELDS} when the value is one word,
- * and `reason` and `error` only as a counted class, a rare one cut to the words that this public repository's code holds. The `fields` form prints names, never values. The names
+ * and `reason`, `error` and `stand_down_reason` only as a counted class, a rare one cut to the words that this public repository's code holds. The `fields` form prints names, never values. The names
  * that `loop_blockers`, `main_thread_cpu` and `serve_heap` print pass {@link frameName} and {@link framePlace} first, and those of
  * `container_cpu` {@link printable}.
  */
@@ -33,16 +33,17 @@ type Row = Record<string, unknown>;
 export const LOG_REQUEST_FORMS = ["count", "count_by", "numbers", "first_last", "timeline", "next", "repeats", "loop_blockers", "main_thread_cpu", "container_cpu", "run_child_cpu", "serve_heap", "open_prs", "rows", "fields", "sizes"] as const;
 export type LogRequestForm = (typeof LOG_REQUEST_FORMS)[number];
 
-/** Each text field a request may name, and the row keys that carry it. `reason` and `error` answer as classes only. */
+/** Each text field a request may name, and the row keys that carry it. `reason`, `error` and `stand_down_reason` answer as classes only. */
 export const LOG_REQUEST_TEXT_FIELDS: Readonly<Record<string, readonly string[]>> = Object.freeze({
   step: ["step"], run_id: ["run_id"], task_id: ["task_id"], repo: ["repo"], pr_number: ["pr_number", "pr", "pr_url"],
   head_sha: ["head_sha", "headSha"], lane: ["lane"], model: ["model"], provider: ["provider"], effort: ["effort"],
   outcome: ["outcome"], state: ["state"], status: ["status"], kind: ["kind"], signal: ["signal"],
   exit_code: ["exit_code", "exitCode"], pid: ["pid"], actor_pid: ["actor_pid"], code_sha: ["code_sha"],
   asked_by: ["asked_by"],
-  reason: ["reason"], error: ["error"],
+  reason: ["reason"], error: ["error"], stand_down_reason: ["stand_down_reason"],
 });
-const CLASS_FIELDS = new Set(["reason", "error"]);
+/** W1-T20487: `stand_down_reason` says why a pass left a pull request alone. It is a sentence, so as a word it printed nothing. */
+const CLASS_FIELDS = new Set(["reason", "error", "stand_down_reason"]);
 /**
  * W1-T19735: more text fields an answer may print, by the last part of their name, and only when the value is one word
  * ({@link WORD}): each holds a name from the code's own short lists, so a sentence under one of them is an accident and stays
@@ -54,13 +55,13 @@ export const LOG_REQUEST_WORD_FIELDS: ReadonlySet<string> = new Set([
   "action", "admission_rung", "ahead_worker_class", "amendment_outcome", "amendment_state", "arm", "arm_failure_class", "arm_outcome", "backstop_basis", "basis",
   "billing_mode", "binding", "blocker", "blocker_owner", "catalog", "cause", "cause_class", "channel", "check_name", "class", "cold", "container", "continued_by",
   "decision", "delivered_state", "discrimination_result", "disposition", "effective_review_mode", "end_step", "engine_sha", "entry", "entry_kind", "entry_reason",
-  "error_class", "event", "exit", "exit_class", "file", "fix_outcome", "fold", "former_state", "gate", "gate_mode", "guard", "hold_task", "hosted_outcome", "hosted_result",
+  "error_class", "event", "exit", "exit_class", "file", "fix_outcome", "fold", "former_state", "gate", "gate_mode", "guard", "hold_class", "hold_task", "hosted_outcome", "hosted_result",
   "input_digest", "instance_mode", "judge", "light_pass_scope", "main_sha", "mergeable_state", "merge_state", "method", "mode", "no_pr_shape", "old_sha",
   "origin_main", "outcome_class", "own_files_cause", "own_files_held_by", "part", "pass_scope", "phase", "pressure_binding", "previous_cause", "previous_rule",
-  "prior_head_sha", "proof_correction", "proof_status", "provider_class", "push_gate", "rank_as", "red_class", "refusal", "refusal_class", "remedy",
+  "prior_head_sha", "prior_round_hold", "proof_correction", "proof_status", "provider_class", "push_gate", "rank_as", "red_class", "refusal", "refusal_class", "remedy",
   "requested_model", "result", "retry_outcome", "reuse_lost", "review_mode", "review_source", "reviewer_code_freshness", "reviewer_code_sha", "reviewer_model",
   "reviewer_outcome", "reviewer_provider", "route", "routedModel", "routed_model", "rule", "run_kind", "served_model", "servedModel", "shadow_model",
-  "shadow_provider", "short_resource", "side", "site", "skipped_reason", "source", "stage", "stand_down_reason", "stopped_by", "strike", "subtype",
+  "shadow_provider", "short_resource", "side", "site", "skipped_reason", "source", "stage", "stopped_by", "strike", "subtype",
   "suite_selection", "surface", "task", "terminal_class", "test_file", "tier", "type", "unit", "update_reason", "verb", "verdict", "via", "view", "views_source",
   "wait_source", "waiting_on", "worker_class", "worker_exit", "worker_subtype",
 ]);
@@ -1289,7 +1290,7 @@ Example:
  "then": {"steps": ["pr.terminal"], "match": "pr_number", "within_minutes": 120, "by": "state"}}
 \`\`\`
 
-Text fields you can name: ${text.join(", ")}. \`reason\` and \`error\` come back only as counted classes, and a class seen fewer than ${LOG_REQUEST_RARE_CLASS_ROWS} times reads "other" unless it names a known error or shares words with this repository's code: then it starts with "rare:", those words follow, and "…" stands for the rest.
+Text fields you can name: ${text.join(", ")}. \`reason\`, \`error\` and \`stand_down_reason\` come back only as counted classes, and a class seen fewer than ${LOG_REQUEST_RARE_CLASS_ROWS} times reads "other" unless it names a known error or shares words with this repository's code: then it starts with "rare:", those words follow, and "…" stands for the rest.
 These text fields can be named too, also as the last part of a nested name, and print when the value is one word: ${[...LOG_REQUEST_WORD_FIELDS].join(", ")}. These lists of words print as well: ${[...LIST_FIELDS].join(", ")}.
 Any number or true/false field can be named too, as \`outer.inner\` when it is nested. A name that points at a person, an account or a key is refused.
 
