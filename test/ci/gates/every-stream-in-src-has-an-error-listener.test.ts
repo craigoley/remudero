@@ -44,6 +44,8 @@ test("W1-T20369 criterion 1: every socket, child, worker and stream in src has a
 test("W1-T20369 criterion 2: the census finds each way a listener goes missing", () => {
   const spawned = 'import { spawn as start } from "node:child_process";\n';
   const net = 'import { createServer, connect } from "node:net";\n';
+  // A variable, so this file's text carries no relative import of its own (W1-T9864).
+  const starter = "./child-entry-argv.js";
   const unheard: Array<[string, string, string[]]> = [
     ["a child nothing listens to", `${spawned}function run() { const child = start("x"); child.unref(); }`, ["run: child_process.spawn"]],
     ["a listener on another child of the same name", `${spawned}function run() { const child = start("x"); child.unref(); const other = () => { const child = start("y"); child.on("error", f); }; }`,
@@ -58,7 +60,7 @@ test("W1-T20369 criterion 2: the census finds each way a listener goes missing",
       http.on("connect", (req, client) => { if (!ok(req)) { client.end("403"); return; } client.once("error", f); });
       http.on("upgrade", (_req, client) => client.end("403")); }`,
       ["proxy: connection socket", "proxy: connect socket", "proxy: upgrade socket"]],
-    ["a worker from the shared starter", 'import { startWorker } from "./child-entry-argv.js";\nfunction run() { const thread = startWorker(u); }', ["run: ./child-entry-argv.js.startWorker"]],
+    ["a worker from the shared starter", `import { startWorker } from ${JSON.stringify(starter)};\nfunction run() { const thread = startWorker(u); }`, [`run: ${starter}.startWorker`]],
   ];
   for (const [what, source, places] of unheard) assert.deepEqual(placesIn(source), places, what);
 
