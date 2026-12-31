@@ -96,9 +96,9 @@ import { PAIRED_ATTEMPT_MAX_BUDGET_USD, PAIRED_CLI_REFUSAL, runPairedTrial, seal
 import { runProspectiveAaPair } from "../../lib/benchmark-aa-prospective.js";
 import { parseSelfForecast, SELF_FORECAST_REPORT_CONTRACT } from "../../lib/self-forecast.js";
 import { readLedgerUnionRecordsSync } from "../../lib/ledger-union.js";
-import { assertRunnable, loadPlan, parseTasksFromYaml, selectTask, type AcceptanceCriterion, type LedgerEvidenceSpec, type TaskRisk, type Plan, type Task, taskRecordPath, visibleCriteria } from "../../lib/plan.js";
+import { assertRunnable, unmetTaskPrecondition, loadPlan, parseTasksFromYaml, selectTask, type AcceptanceCriterion, type LedgerEvidenceSpec, type TaskRisk, type Plan, type Task, taskRecordPath, visibleCriteria } from "../../lib/plan.js";
 import { GENERIC_EXIT_CODE, RmdError } from "../../lib/errors.js";
-import { assertLintClean, lintTask, TaskLintError } from "../../lib/task-linter.js";
+import { assertLintClean, lintTask, publicationHoldMessage, TaskLintError } from "../../lib/task-linter.js";
 import { extractRefusal, refusalExcerptFromFixReport } from "../../lib/refusal-amendment.js";
 import { REFUSED_HEAD_KEPT_STEP, refusedBuildToReopen, refusedHeadKeptRow } from "../../lib/refused-build-head.js";
 import { readPriorRefusal, preDispatchContractRevision, writePriorRefusal, repairRefusedTask, type RefusalViolation } from "../../lib/dispatch-repair.js";
@@ -7523,8 +7523,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // W1-T2522: `evidence`, the scrubbed and bounded text the class was read from, rides the same line as `cause`/`detail`.
       log("fallback_push.cause", { branch, cause: pushCause.cause, detail: pushCause.detail, evidence: pushCause.evidence });
       say(`fallback push firing for ${branch} — cause: ${pushCause.cause} (${pushCause.detail})`);
-      // W1-T142 SCOPE GUARD, W1-T434 PUSH-AND-FLAG: compare this worktree's fresh diff before a fallback push.
-      // Refusal discarded the branch needed to distinguish phantom reverts from under-declared files.
+      // Compare the fresh diff before publishing; a held head survives in the main repository.
       let diffFiles: string[] | undefined;
       try {
         diffFiles = hostWorktreeGit(worktreePath, MERGE_BASE_DIFF_ARGS)
@@ -7549,22 +7548,63 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       }
       const outOfScope = diffFiles === undefined ? [] : pushScopeOutOfScopeFiles(worktreePath, diffFiles, task,
         readRegistrationChanges(worktreePath, diffFiles, "origin/main"));
-      if (outOfScope.length > 0) {
-        // #981: record the reason from the decision that produced this outcome.
-        log("scope_guard.overrun", {
-          out_of_scope: outOfScope,
-          declared_files: task.files ?? [],
-          reason:
-            "pushed and flagged rather than refused: the branch is the only evidence that separates a " +
-            "phantom revert from an under-declared files:, and a refusal reaped it — W1-T401's review-side " +
-            "advisory carries the overrun to the human gate instead",
+      if (outOfScope.length > 0) log("scope_guard.overrun", {
+        out_of_scope: outOfScope, declared_files: task.files ?? [],
+        reason: "the diff contains paths outside the task's declared files",
+      });
+      const unmetPrecondition = unmetTaskPrecondition(task, { inputAnswer: taskInputAnswerWithLedger(repoRoot, ledgerPath) });
+      if (outOfScope.length > 0 || unmetPrecondition) {
+        const reason = outOfScope.length > 0 ? `SCOPE OVERRUN: ${outOfScope.join(", ")}` : `unmet precondition: ${JSON.stringify(unmetPrecondition)}`;
+        let headSha: string;
+        let recoveryRef: string;
+        try {
+          headSha = (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim();
+          recoveryRef = `refs/rmd-recovery/held/${branch}/${headSha}`;
+          await hostWorktreeGitAsync(repoDir, ["update-ref", recoveryRef, headSha]);
+          if ((await hostWorktreeGitAsync(repoDir, ["rev-parse", recoveryRef])).trim() !== headSha) {
+            throw new Error(`recovery ref ${recoveryRef} does not resolve to ${headSha}`);
+          }
+        } catch (error) {
+          log("verdict", { verdict: "failed", reason: `${reason}; recovery ref failed: ${String(error)}`, worktree: worktreePath });
+          say(`publication recovery failed: ${String(error)}; worktree kept: ${worktreePath}`);
+          return { taskId, runId, merged: false, costUsd, verdict: "failed" };
+        }
+        const restore = `git push origin ${recoveryRef}:refs/heads/${branch}`;
+        const dated = unmetPrecondition?.reason === "not-before" || unmetPrecondition?.reason === "invalid-not-before";
+        const holdOwner = outOfScope.length > 0 ? "plan: a separately merged files: amendment"
+          : dated ? "not_before" : task.precondition ? `rmd ${task.precondition.read.join(" ")}` : "needs_input";
+        const wake = outOfScope.length > 0 ? "origin/main's task files: covers every out_of_scope path"
+          : dated ? `the clock reaches ${task.not_before}` : "the precondition read returns expect";
+        const receipt = {
+          step: "run.publication_held",
+          task: taskId, branch, head_sha: headSha, recovery_ref: recoveryRef,
+          declared_files: task.files ?? [], out_of_scope: outOfScope,
+          ...(unmetPrecondition ? { unmet_precondition: unmetPrecondition } : {}),
+          owner: holdOwner, wake, restore_command: restore,
+        };
+        log("run.publication_held", receipt);
+        const heldMessage = publicationHoldMessage(receipt);
+        const contractRevision = preDispatchContractRevision(task);
+        writePriorRefusal(join(config.root, "state"), taskId, {
+          verdict: reason, attempts: 1, escalated: true, preDispatchContractRevision: contractRevision,
         });
-        // Name the two trees compared. The resulting file list cannot establish why they differ.
-        say(
-          `SCOPE OVERRUN: branch ${branch}'s diff against its merge base with origin/main touches file(s) ` +
-            `outside task ${taskId}'s declared scope — either the work genuinely went out of scope or ` +
-            `the task under-declares files:; pushing and flagging on the PR: ${outOfScope.join(", ")}`,
-        );
+        recordRefusedPrOpen(new PrOpenRefusedError("branch-gap", `${reason}; owner: ${holdOwner}; wake: ${wake}; restore: ${restore}`),
+          { taskId, branch, headSha, changedFiles: diffFiles, declaredFiles: task.files, contractRevision }, log,
+          { issues: opts.prOpenRefusalIssues ?? ghIssueGateway(owner, task.repo), ledgerPath, runId });
+        try {
+          const issueUrl = await escalateAsync({ class: "BLOCKED", taskId, runId, headSha,
+            summary: `${taskId}: publication held`,
+            detail: `${heldMessage}\nRecovery: ${recoveryRef}`,
+            options: [{ label: "amend-contract", detail: "merge a separate contract amendment, then restore the kept head" }],
+            recommendation: "amend-contract", consequence: "the task stays held until its contract revision changes" },
+          { issues: opts.prOpenRefusalIssues ?? ghIssueGatewayAsync(owner, task.repo), ledgerPath, runId });
+          log("pr.open_refused.escalated", { branch, issue_url: issueUrl });
+        } catch (error) {
+          say(`publication hold follow-up issue failed: ${String(error)}; recovery: ${restore}`);
+        }
+        log("verdict", { verdict: "failed", reason, branch, head_sha: headSha, recovery_ref: recoveryRef });
+        say(heldMessage);
+        return { taskId, runId, merged: false, costUsd, verdict: "failed" };
       }
       say("fallback: pushing branch from orchestrator (outside sandbox)");
       dropTierRowsBeforePush(worktreePath, log);

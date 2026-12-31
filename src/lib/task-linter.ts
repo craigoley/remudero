@@ -1517,6 +1517,14 @@ export function proofEngineDivergenceViolations(task: Task, opts: LintOpts = {})
   return violations;
 }
 
+/** Render the publication receipt's correction instructions without re-deriving its decision. */
+export function publicationHoldMessage(row: Record<string, unknown>): string {
+  if (row.step !== "run.publication_held") throw new TypeError("expected a publication hold receipt");
+  const paths = row.out_of_scope as string[];
+  const reason = paths.length > 0 ? `SCOPE OVERRUN: ${paths.join(", ")}`
+    : `unmet precondition: ${JSON.stringify(row.unmet_precondition)}`;
+  return `${reason}; publication held; owner: ${row.owner}; wake: ${row.wake}; restore: ${row.restore_command}`;
+}
 // ── PROOF-SCOPE (W1-T310 — a proof naming a path the task never declared) ───
 // `scopeGuardOutOfScopeFiles` matches the diff to `files:` by exact membership, so a proof path
 // outside it will trip the guard. `judgeCriterion` also grades an absent pure-path `unit test:`
@@ -1554,8 +1562,8 @@ export function proofScopeViolations(task: Task, opts: LintOpts = {}): LintViola
       message:
         `criterion ${i + 1} ("${claimHead}") proof names "${path}", which is OUTSIDE this task's ` +
         `declared files: [${[...declared].join(", ")}]. The scope guard (run-task.ts's ` +
-        "scopeGuardOutOfScopeFiles) does NOT refuse this — it pushes the branch and logs " +
-        "scope_guard.overrun, flagged rather than blocked. The real consequence is graded, not " +
+        "scopeGuardOutOfScopeFiles) holds publication and keeps a local recovery ref, logging " +
+        "run.publication_held. The review consequence is graded, not " +
         `refused: judgeCriterion (review.ts) can only carve this proof out as not_yet_built when ` +
         `"${path}" is a member of this task's declared files: — since it is not, if "${path}" is ` +
         "still absent when this is reviewed, the criterion grades executed_fail instead, which " +

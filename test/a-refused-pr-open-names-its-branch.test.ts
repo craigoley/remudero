@@ -300,7 +300,7 @@ const testOnlySpawn: typeof spawnWorker = (() => {
 })() as unknown as typeof spawnWorker;
 
 test("a run whose test-only build meets a stale proof is retired as satisfied by main, not escalated", async () => {
-  const fx = buildRun("grep: seed in README.md");
+  const fx = buildRun("grep: seed in README.md", { files: ["README.md", "test/a-regression.test.ts"] });
   try {
     const issues: IssueGateway = {
       create: () => assert.fail("no escalation for a build that found nothing to change"),

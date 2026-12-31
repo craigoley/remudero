@@ -19,31 +19,10 @@ import type { spawnWorker } from "#src/lib/worker.js";
 import type { Config } from "#src/lib/config.js";
 
 /**
- * W1-T434 — THE SCOPE GUARD'S PUSH-SITE REFUSAL BECOMES A FLAGGED PUSH.
- *
- * `scopeGuardOutOfScopeFiles` (src/run-task.ts) used to answer an out-of-scope diff at
- * `runTask`'s fallback push site by returning verdict `"failed"` with no push. THAT ANSWER
- * DESTROYED ITS OWN EVIDENCE: the branch never reached origin and died with the reaped worktree,
- * so nobody could afterwards tell a phantom revert from an under-declared `files:` — the two
- * shapes produce an IDENTICAL file list, and the refusal deleted the only artifact that separates
- * them. Meanwhile the class it exists to contain merged anyway through the worker's OWN sandbox
- * push (W1-T393's implementation, #1521), because this guard reaches ONE of `gitPushRunBranch`'s
- * nine call sites and only when the branch is ABSENT from origin.
- *
- * WHAT CHANGED IS ONLY WHAT THE ANSWER DOES. The detector is untouched — exact-match, fail-closed
- * on an undeclared scope, W1-T401's "it is correct" settlement stands — and the first test below
- * re-pins it so a future edit to the DETECTOR cannot hide behind a change to the ACTION.
- *
- * WHY THESE LIVE HERE AND NOT IN test/run-task.test.ts, where their W1-T142 ancestors did:
- * CLAUDE.md's coverage rule — that file intermittently crashes at FILE level under
- * `--experimental-test-coverage`, zeroing the coverage record for everything in it, and these are
- * the ONLY tests that reach the new push-and-flag arms.
- *
- * THE FIXTURES REACH THE GUARD, ASSERTED RATHER THAN ASSUMED. Every behavioural test below drives
- * the REAL `runTask` and returns a worker report carrying NO `PR_URL`, which is what makes the run
- * fall through to the orchestrator's own push fallback (`if (!branchOnOrigin)`) — the one guarded
- * site. Each then asserts a ledger line only that branch can write, so a fixture that silently
- * took another path fails rather than passing green over nothing.
+ * The exact-match scope detector is unchanged. The fallback now holds publication and keeps
+ * a verified local recovery ref, so worktree retirement cannot destroy the evidence.
+ * Worker-owned publication remains outside this fallback guard. These fixtures drive the
+ * real runTask with no worker PR_URL and assert the fallback's observable result.
  */
 
 // ── THE HARNESS: a real throwaway git origin, a fake `gh` on PATH, zero network, zero real
@@ -51,7 +30,7 @@ import type { Config } from "#src/lib/config.js";
 
 const FIXTURE_PLAN = [
   "- id: T-SCOPE",
-  "  title: scope guard push-and-flag probe",
+  "  title: scope guard publication probe",
   "  repo: remudero",
   "  type: implement",
   "  verify: auto",
@@ -116,13 +95,17 @@ function result(over: Partial<WorkerResult>): WorkerResult {
  *  really runs, so "did the branch reach origin?" is answered by `ls-remote`, not by a recorder
  *  that could agree with a push that never happened. */
 function gitFixture(root: string): { repoDir: string } {
-  const originGit = mkdtempSync(join(tmpdir(), "scope-overrun-origin-"));
+  const originGit = join(root, "origin.git");
   execFileSync("git", ["init", "-q", "--bare", "--initial-branch=main", originGit]);
-  const seed = mkdtempSync(join(tmpdir(), "scope-overrun-seed-"));
+  const seed = join(root, "seed");
   execFileSync("git", ["clone", "-q", originGit, seed]);
   execFileSync("git", ["-C", seed, "config", "user.email", "scope-test@example.invalid"]);
   execFileSync("git", ["-C", seed, "config", "user.name", "scope-test"]);
   writeFileSync(join(seed, "README.md"), "seed\n");
+  mkdirSync(join(seed, "test"), { recursive: true });
+  for (const path of ["first-existing.test.ts", "second-existing.test.ts"]) {
+    writeFileSync(join(seed, "test", path), "existing test\n");
+  }
   execFileSync("git", ["-C", seed, "add", "-A"]);
   execFileSync("git", ["-C", seed, "commit", "-q", "-m", "seed"]);
   execFileSync("git", ["-C", seed, "push", "-q", "origin", "main"]);
@@ -185,7 +168,7 @@ function readLedger(root: string): LedgerLine[] {
     .map((l) => JSON.parse(l) as LedgerLine);
 }
 
-function branchOnOrigin(root: string, branch: string): boolean {
+export function branchOnOrigin(root: string, branch: string): boolean {
   try {
     execFileSync("git", ["-C", join(root, "repos", "remudero"), "ls-remote", "--exit-code", "origin", branch], {
       stdio: "pipe",
@@ -279,7 +262,7 @@ test("wiring: runReview computes the scope section AND pushes it into the commen
 
 // ── THE PUSH SITE, driven through the REAL runTask ────────────────────────────────────────────
 
-async function runFixture(opts: {
+export async function runFixture(opts: {
   ts: number;
   prefix: string;
   /** Runs inside the implement worker's worktree; makes the commit whose diff the guard reads. */
@@ -290,10 +273,13 @@ async function runFixture(opts: {
    *  `commitsAhead(worktreePath, "origin/main")` — which fails to 0 and would divert the run to
    *  `no_pr` BEFORE the guarded site, masking the branch under test. */
   report?: string;
-}): Promise<{ root: string; branch: string; verdict: string; prUrl?: string; ledger: LedgerLine[] }> {
+  plan?: string;
+  recordPublication?: boolean;
+  issueFailure?: boolean;
+}): Promise<{ root: string; branch: string; verdict: string; prUrl?: string; ledger: LedgerLine[]; publications: string[]; worktree: string; issues: string[] }> {
   const root = mkdtempSync(join(tmpdir(), opts.prefix));
   const planPath = join(root, "tasks.yaml");
-  writeFileSync(planPath, FIXTURE_PLAN); // declares files: [src/lib/daemon.ts]
+  writeFileSync(planPath, opts.plan ?? FIXTURE_PLAN); // declares files: [src/lib/daemon.ts]
   const config: Config = { claudeBin: "/bin/true", root, installRoot: process.cwd() };
   gitFixture(root);
 
@@ -304,6 +290,9 @@ async function runFixture(opts: {
   const savedNow = Date.now;
   Date.now = () => opts.ts;
 
+  const publications: string[] = [];
+  const issues: string[] = [];
+  let worktree = "";
   let spawnCalls = 0;
   const spawn: typeof spawnWorker = async (args) => {
     spawnCalls++;
@@ -313,6 +302,7 @@ async function runFixture(opts: {
         text: "RECON REPORT\nOBSERVED: nothing\nINFERRED: nothing\nCOULDN'T-VERIFY: nothing\n",
       });
     }
+    worktree = args.cwd;
     opts.implement(args.cwd);
     // NO PR_URL in the report — this is what makes the run fall through to the orchestrator's
     // own push fallback, the ONE site the guard is wired at.
@@ -329,16 +319,35 @@ async function runFixture(opts: {
         spawn,
         containmentExec: holdingContainmentExec,
         isolationExec: cleanIsolationExec,
+        prOpenRefusalIssues: {
+          create: (_title, body) => {
+            if (opts.issueFailure) throw new Error("fixture issue creation unavailable");
+            issues.push(body);
+            return "https://github.com/acme/remudero/issues/100";
+          },
+          listOpen: () => [], comment: () => {},
+        },
+        ...(opts.recordPublication ? {
+          implementPush: async (cwd, options) => {
+            publications.push("push");
+            execFileSync("git", ["-C", cwd, "push", ...(options?.force ? ["--force"] : []), "origin", "HEAD"], { encoding: "utf8" });
+          },
+          prCreateExec: (command, args, options) => {
+            publications.push("pr");
+            return execFileSync(command, args, options);
+          },
+        } : {}),
       }),
     );
-    return { root, branch, verdict: res.verdict, prUrl: res.prUrl, ledger: readLedger(root) };
+    return { root, branch, verdict: res.verdict, prUrl: res.prUrl, ledger: readLedger(root), publications, worktree, issues };
   } finally {
     Date.now = savedNow;
     process.env.PATH = savedPath;
+    rmSync(fakeBinDir, { recursive: true, force: true });
   }
 }
 
-function commitFile(cwd: string, relPath: string, body: string): void {
+export function commitFile(cwd: string, relPath: string, body: string): void {
   const g = (a: string[]) => execFileSync("git", ["-C", cwd, ...a], { encoding: "utf8" });
   mkdirSync(join(cwd, relPath.split("/").slice(0, -1).join("/")), { recursive: true });
   writeFileSync(join(cwd, relPath), body);
@@ -346,7 +355,7 @@ function commitFile(cwd: string, relPath: string, body: string): void {
   g(["commit", "--quiet", "-m", `change ${relPath}`]);
 }
 
-test("BEHAVIORAL: an OUT-OF-SCOPE diff is PUSHED and ledgered as an overrun naming its paths — the evidence survives", async () => {
+test("W1-T11775 criterion 2 the overrun suite holds instead of pushing", async () => {
   const r = await runFixture({
     ts: 1785000100001,
     prefix: "scope-overrun-flagged-",
@@ -355,27 +364,18 @@ test("BEHAVIORAL: an OUT-OF-SCOPE diff is PUSHED and ledgered as an overrun nami
     implement: (cwd) => commitFile(cwd, "src/lib/issues-intake.ts", "out-of-scope-edit\n"),
   });
   try {
+    const held = r.ledger.filter((l) => l.step === "run.publication_held");
+    assert.equal(held.length, 1);
+    assert.deepEqual(held[0].out_of_scope, ["src/lib/issues-intake.ts"]);
+    assert.deepEqual(held[0].declared_files, ["src/lib/daemon.ts"]);
     const overrun = r.ledger.find((l) => l.step === "scope_guard.overrun");
-    assert.ok(overrun, "the overrun is ledgered, named — and its presence proves the run reached the guarded site");
-    assert.deepEqual(overrun.out_of_scope, ["src/lib/issues-intake.ts"]);
-    assert.deepEqual(overrun.declared_files, ["src/lib/daemon.ts"]);
-    // The #981 rule: the line carries the reason from THIS decision, not from a neighbouring gate.
-    assert.equal(typeof overrun.reason, "string");
-    assert.match(String(overrun.reason), /pushed and flagged rather than refused/);
-
-    // THE POINT OF THE WHOLE CHANGE: the branch reached origin. Under the old refusal it died
-    // with the reaped worktree, and every refused run branch that week is gone.
-    assert.equal(branchOnOrigin(r.root, r.branch), true, "the branch reached origin — the evidence survives");
-    assert.equal(r.prUrl, "https://github.com/acme/remudero/pull/99", "and a PR exists for a human to look at");
-    // NOT halting: the run continues to its own terminal verdict (ci answers RED on the first
-    // poll), rather than the `failed` the refusal used to return.
-    assert.equal(r.verdict, "blocked_ci");
-    assert.notEqual(r.verdict, "failed", "an overrun is no longer a verdict");
-    assert.equal(
-      r.ledger.find((l) => l.step === "scope_guard.refused"),
-      undefined,
-      "the refusal step is gone from the wire entirely — not merely unreached",
-    );
+    assert.deepEqual(overrun?.out_of_scope, held[0].out_of_scope);
+    assert.equal(overrun?.reason, "the diff contains paths outside the task's declared files");
+    assert.equal(branchOnOrigin(r.root, r.branch), false);
+    assert.equal(r.prUrl, undefined);
+    assert.equal(r.verdict, "failed");
+    const repo = join(r.root, "repos", "remudero");
+    assert.equal(execFileSync("git", ["-C", repo, "rev-parse", String(held[0].recovery_ref)], { encoding: "utf8" }).trim(), held[0].head_sha);
   } finally {
     rmSync(r.root, { recursive: true, force: true });
   }
