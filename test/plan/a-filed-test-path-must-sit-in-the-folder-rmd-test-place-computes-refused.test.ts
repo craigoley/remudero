@@ -7,7 +7,8 @@ const slug = "filed-test-placement";
 const source = "src/lib/task-linter.ts";
 const misplaced = `test/inbox/${slug}.test.ts`;
 const placed = `test/plan/${slug}.test.ts`;
-const absentAtBase: LintOpts = { pathExistsAtBase: () => false };
+const MAP = "scripts/test-placement/subsystem-map.json";
+const absentAtBase: LintOpts = { addedTaskIds: new Set(["W1-T20222"]), pathExistsAtBase: (path) => path === MAP };
 
 function record(path = misplaced, overrides: Partial<Task> = {}): Task {
   return {
@@ -61,7 +62,7 @@ test("W1-T20222 criterion 2: a correctly placed new test passes lint-plan", () =
   // An existing test retains its path, including a flat or moved test resolved by basename.
   for (const path of [misplaced, `test/${slug}.test.ts`]) {
     const existing = record(path);
-    assert.deepEqual(filed(existing, { pathExistsAtBase: (candidate) => candidate === path }), filed(existing, {}));
+    assert.deepEqual(filed(existing, { ...absentAtBase, pathExistsAtBase: (candidate) => candidate === path || candidate === MAP }), filed(existing, {}));
   }
   assert.deepEqual(placement(filed(record("test/helpers/placement.ts"))), []);
 });
@@ -92,4 +93,13 @@ test("W1-T20222 criterion 4: lintTask without a base fact reports no placement v
   assert.deepEqual(placement(lintTask(task, withoutBase)), []);
   assert.deepEqual(lintTask(task, withoutBase), lintTask(record(placed), withoutBase));
   assert.equal(placement(lintTask(task, absentAtBase)).length, 1, "a supplied base fact activates the rule");
+});
+
+test("W1-T20222: an edit to a waiting task, or a tree without the folder map, is not judged by placement", () => {
+  const task = record();
+  assert.equal(placement(filed(task)).length, 1, "the same task is refused when it is filed");
+  for (const addedTaskIds of [undefined, new Set<string>(), new Set(["W1-T1"])]) {
+    assert.deepEqual(placement(filed(task, { ...absentAtBase, addedTaskIds })), []);
+  }
+  assert.deepEqual(placement(filed(task, { ...absentAtBase, pathExistsAtBase: () => false })), []);
 });

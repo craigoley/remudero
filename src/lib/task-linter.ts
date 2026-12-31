@@ -3975,9 +3975,14 @@ function statusDoneWithoutRetirementViolations(task: Task, opts: LintOpts): Lint
   }];
 }
 
-/** W1-T20222: only an unlanded queued or blocked task's tests known to be new are placement-judged. */
+/** The folder map a computed placement comes from. A tree without it (another repo, a fixture) has no folders to judge. */
+const TEST_PLACEMENT_MAP = "scripts/test-placement/subsystem-map.json";
+
+/** W1-T20222: judged at filing only. A task the diff adds, unlanded, with a test known to be new; an edit to a record
+ *  that already waits is never refused for a folder it chose earlier. */
 function testPlacementViolations(task: Task, opts: LintOpts): LintViolation[] {
   if (!opts.pathExistsAtBase || (task.status !== "queued" && task.status !== "blocked")) return [];
+  if (opts.addedTaskIds?.has(task.id) !== true || !opts.pathExistsAtBase(TEST_PLACEMENT_MAP)) return [];
   if (opts.mergedTaskIds?.has(task.id) === true) return [];
   if (opts.postMergeAmendment?.statusResolvable === true && opts.postMergeAmendment.merged) return [];
   const files = task.files ?? [];
