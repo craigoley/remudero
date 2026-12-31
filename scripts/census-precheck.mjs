@@ -1354,8 +1354,13 @@ export function runCensusSuitesViaChild({ root, files, run = runCensusChild, pri
       const startedMs = now();
       const res = run(judgedChild.file, judgedChild.args, judged ? { ...options, env: { ...options.env, ...judged.env } } : options);
       pending.add(res);
-      observe?.(res);
-      const finishedMs = now();
+      let finishedMs;
+      try {
+        observe?.(res);
+      } finally {
+        finishedMs = now();
+        console.log(`census-precheck: suite child ${JSON.stringify({ files, elapsedMs: res.durationMs ?? finishedMs - startedMs, startLoad })}`);
+      }
       const nodeDeadline = String(res.stdout ?? "").split(/^\s*\.\.\.\s*$/m).some((block) =>
         /^\s*failureType: ['"]testTimeoutFailure['"]\s*$/m.test(block) &&
         Number(block.match(/^\s*error: ['"]test timed out after ([0-9]+)ms['"]\s*$/m)?.[1]) === options.timeout);
