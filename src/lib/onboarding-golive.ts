@@ -9,17 +9,12 @@ import { LEDGER_FILENAME } from "./ledger-path.js";
 import { readLedgerUnionRecords } from "./ledger-union.js";
 import { LIVE_WRITE_SENTINEL_TOKEN, LiveWriteBlockedError } from "./live-write-guard.js";
 import { resolveRepoLayout, type RepoLayout } from "./repo-layout.js";
-import { readFileIfExists } from "./fs-race-safe.js";
-import { parseOverlayHome } from "./overlay-home.js";
+import { overlayRegistryTarget } from "./instance-mode.js";
 
 export function overlayGoLiveTarget(repoRoot: string): RegistryWriteTarget | undefined {
   try {
-    const stateDir = resolveRepoLayout("", () => undefined).stateDir;
-    const text = readFileIfExists(join(repoRoot, stateDir, "overlay-home.json"));
-    if (text === undefined) return undefined;
-    const pointer = parseOverlayHome(text);
-    const filePath = join(stateDir, "daemon-instances.yaml");
-    return pointer.paths.includes(filePath) ? selectedTarget({ repository: pointer.repo, filePath }) : undefined;
+    const target = overlayRegistryTarget(repoRoot);
+    return target === undefined ? undefined : selectedTarget(target);
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return undefined;
     throw new GoLiveError("overlay_pointer_unreadable", 503);
