@@ -7456,6 +7456,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       busy,
       busy_reasons: busyReasons,
       ...(adoptableLanes !== undefined ? { adoptable_lanes: adoptableLanes } : {}),
+      ...(pendingChildren.size > 0 && deps.handoff?.enabled() === true ? { waiting_lanes: pendingChildren.size } : {}),
       // W1-T15401: whether a busy daemon could hand over now, and why not.
       ...(handover ? { handover: handover.safe ? { safe: true, detail: handover.detail } : { safe: false, reason: handover.reason } } : {}),
       background,
@@ -11426,7 +11427,11 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     const inFlightTasks = new Set<Task>();
     const occupiedPoolLanes = (): number => inFlightTasks.size + targetJobLanes();
     // W1-T14662: each live lane's run-child directory for the freshness question; a lane with no child reads undefined.
-    const freshnessLanes = (): (string | undefined)[] => [...inFlightTasks].map((task) => batchChildren.get(task)?.dir);
+    // Under a handoff it leaves out a run that waits for its child's memory: no child exists yet, and a decided restart
+    // abandons the wait (W1-T10000), so it is nothing a restart interrupts. Counted as in-process, it held the restart.
+    const freshnessLanes = (): (string | undefined)[] => [...inFlightTasks]
+      .filter((task) => !(deps.handoff?.enabled() === true && batchChildren.get(task) === undefined && pendingChildren.has(task.id)))
+      .map((task) => batchChildren.get(task)?.dir);
     // W1-T13695: a grow is a never-started lane's proposal: no finished task, and the reading that admitted it.
     type LaneGrow = { target: number; inFlight: number };
     const refillAdmissions = new WeakMap<Task, {
