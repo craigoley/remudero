@@ -35,7 +35,7 @@ import { lstatSync, readFileSync, readdirSync } from "node:fs";
 // changes.test.ts) instead of an untested comment.
 import fs from "node:fs";
 import { createRequire } from "node:module";
-import { dirname, join, normalize, relative, sep } from "node:path";
+import { dirname, join, normalize, relative, resolve, sep } from "node:path";
 import { parseArgs } from "node:util";
 // `plan-scope.ts` is the canonical predicate's dependency-free leaf. Node 22.22.3 can strip its
 // type annotations without `tsx`, so coverage-ratchet can classify before installing dependencies.
@@ -508,8 +508,7 @@ export function repoImportPath(spec, fromDir, root) {
 }
 
 /**
- * Relative import/require specifiers a file names — never a bare package name. The only kind
- * {@link importedWalkerWalksArea} follows: one hop, matching the floor's own restraint. With
+ * Literal relative import/require specifiers a file names — never a bare package name. With
  * `aliases`, a repository `#alias/` specifier ({@link repoImportPath}) counts too.
  */
 export function relativeImportSpecifiers(content, { aliases = false } = {}) {
@@ -525,6 +524,35 @@ export function relativeImportSpecifiers(content, { aliases = false } = {}) {
     }
   }
   return out;
+}
+
+const PATH_LITERAL = /"[^"\\\r\n\0]*"|'[^'\\\r\n\0]*'|`(?:[^`\\$\r\n\0]|\$(?!\{))*`/g;
+const PATH_CALL = String.raw`(?<method>join|resolve)\s*\(\s*(?<base>REPO_ROOT|__dirname)` +
+  String.raw`(?<segments>(?:\s*,\s*(?:${PATH_LITERAL.source}))+?)\s*,?\s*\)`;
+const PATH_NAME = /[A-Za-z_$][\w$]*/.source;
+const COMPUTED_IMPORT = new RegExp(String.raw`(?<![\w$.])import\s*\(\s*pathToFileURL\s*\(\s*` +
+  String.raw`(?:${PATH_CALL}|(?<name>${PATH_NAME}))\s*,?\s*\)\s*\.\s*href\s*,?\s*\)`, "g");
+const PATH_CONST = new RegExp(String.raw`\bconst\s+(?<name>${PATH_NAME})\s*(?::\s*string\s*)?=\s*${PATH_CALL}` +
+  String.raw`(?=[ \t]*(?:[;,}]|$)|[ \t]*\r?\n(?!\s*(?:[.([?+*/%&|^<>=-]|as\b|satisfies\b)))`, "g");
+
+function* computedImportPaths(content, testDir, root) {
+  if (!content.includes("pathToFileURL")) return;
+  const { stripComments, maskLiterals } = runOrReadScanner();
+  const code = stripComments(content);
+  const masked = maskLiterals(code);
+  const imports = [...code.matchAll(COMPUTED_IMPORT)].filter((m) => masked.startsWith("import", m.index));
+  if (imports.length === 0) return;
+
+  const constPaths = new Map([...code.matchAll(PATH_CONST)]
+    .filter((m) => masked.startsWith("const", m.index))
+    .map((m) => [m.groups.name, m.groups]));
+  for (const m of imports) {
+    const path = m.groups.name === undefined ? m.groups : constPaths.get(m.groups.name);
+    if (path === undefined) continue;
+    const segments = [...path.segments.matchAll(PATH_LITERAL)].map(([literal]) => literal.slice(1, -1));
+    const build = path.method === "join" ? join : resolve;
+    yield build(path.base === "REPO_ROOT" ? root : testDir, ...segments);
+  }
 }
 
 /**
@@ -548,14 +576,15 @@ export function namesAreaLoosely(content, areas) {
  * test/clock-signature-census.test.ts imports `scanClockSignatures` from
  * scripts/clock-signature-ratchet.mjs, whose OWN `readdirSync`-based walk of `src/` is what the
  * census actually holds — the test file's own text names no enumeration idiom and no `src/`
- * literal, so `walksAnArea` above never sees it. Follows ONE hop of the suite's own relative
- * imports/requires into `scripts/`, `src/`, or `bin/`; a module that itself enumerates a
- * population and names one of `areas` (loosely — see {@link namesAreaLoosely}) makes the suite
- * that imports it a census suite too, exactly as if it had walked the tree inline.
+ * literal, so `walksAnArea` above never sees it. Follows one hop of the suite's imports/requires,
+ * including `import(pathToFileURL(path).href)` for literal paths into `scripts/`, `src/`, or `bin/`.
+ * A module that enumerates a population and names one of `areas` ({@link namesAreaLoosely}) makes
+ * the suite that imports it a census suite too, exactly as if it had walked the tree inline.
  */
 export function importedWalkerWalksArea(content, testDir, root, areas) {
-  for (const spec of relativeImportSpecifiers(content, { aliases: true })) {
-    const abs = /** @type {string} */ (repoImportPath(spec, testDir, root));
+  const importedPaths = relativeImportSpecifiers(content, { aliases: true })
+    .map((spec) => /** @type {string} */ (repoImportPath(spec, testDir, root)));
+  for (const abs of [...importedPaths, ...computedImportPaths(content, testDir, root)]) {
     const rel = relative(root, abs).split(sep).join("/");
     if (!/^(?:scripts|src|bin)\//.test(rel)) continue;
     let moduleContent;
