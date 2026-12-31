@@ -686,7 +686,8 @@ export function coalesceFreshnessRestart(input: {
   /** W1-T17764: the green heads waiting for review in the newest queue reading; undefined (no current reading) holds nothing. */
   reviewsWaiting?: number;
   /** W1-T17764: the reviews running in their own children. A restart interrupts none of them, so they are not busy work, but
-   *  each ends in a free lane that a booting daemon does not fill. */
+   *  each ends in a free lane that a booting daemon does not fill. W1-T19451: under a handoff the daemon leaves out those the
+   *  next daemon would adopt, because the old one keeps filling lanes until its standby is ready. */
   reviewsRunning?: number;
 }): { action: "restart" | "hold" | "defer"; reason: string; heldMs?: number; windowEndsAtMs?: number; expedite?: FreshnessExpedite; heldBy?: string } {
   const { decision } = input;
