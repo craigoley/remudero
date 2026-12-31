@@ -1,7 +1,7 @@
 import { readFile, readdir, realpath, stat } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
-import { escalateAsync, type AsyncIssueGateway } from "./escalate.js";
+import { escalateAsync, NEEDS_HUMAN_LABEL, type AsyncIssueGateway } from "./escalate.js";
 import { parseInflightLockInfo } from "./inflight-lock.js";
 import { execFileLoopBounded } from "./loop-bounded-child.js";
 import { BOOT_RECEIPT_DIR } from "./object-reaper.js";
@@ -140,7 +140,8 @@ interface Tip {
 
 function objectAt(object: MissingObject, from: string, root: string, ref?: string): MissingObject {
   const suffix = object.name?.startsWith(from) ? object.name.slice(from.length) : undefined;
-  return { oid: object.oid, type: object.type, ref, name: suffix === undefined ? root : root + suffix };
+  const name = suffix !== undefined ? root + suffix : object.oid === from ? root : undefined;
+  return { oid: object.oid, type: object.type, ref, name };
 }
 
 export async function cloneIntegrityPreflight(dir: string, deps: IntegrityScanOptions = {}): Promise<Preflight> {
@@ -274,12 +275,18 @@ async function escalateMissing(result: MissingStore, deps: IntegrityRepairOption
   const existing = escalations.get(result.store);
   if (existing) return existing;
   const escalate = async () => {
+    const operatorIssues = gateway.issues();
+    const storeKey = `**Git object store:** ${JSON.stringify(result.store)}`;
+    const listForStore = operatorIssues.listOpen && (async (label: string) =>
+      (await operatorIssues.listOpen!(label)).filter(({ body }) => body?.split(/\r?\n/).includes(storeKey)));
+    // The gateway's usual dedup can key on a PR link quoted in Git's diagnostics. Use the store identity across runs.
+    if ((await listForStore?.(NEEDS_HUMAN_LABEL))?.length) return;
     const instances = await mountingInstances(result.store);
     const reason = deps.scrub?.(result.reason) ?? result.reason;
     const options = [{ label: "Inspect the affected store", detail: "Confirm the owners before any operator-led recovery or replacement." }];
-    const operatorIssues = gateway.issues();
     const issues: AsyncIssueGateway = {
       ...operatorIssues,
+      listOpen: listForStore,
       async create(title, body, labels) {
         const url = await operatorIssues.create(title, body, labels);
         if (url) deps.log("clone_integrity.escalate", {
@@ -291,7 +298,7 @@ async function escalateMissing(result: MissingStore, deps: IntegrityRepairOption
     const url = await escalateAsync({
       class: "BLOCKED", taskId: "W1-T12119", runId: gateway.runId,
       summary: `Missing Git objects in ${result.store}`,
-      detail: [reason, `Missing objects: ${issueEvidence(result.objects)}`, `Affected refs: ${issueEvidence(result.byRef)}`,
+      detail: [storeKey, reason, `Missing objects: ${issueEvidence(result.objects)}`, `Affected refs: ${issueEvidence(result.byRef)}`,
         `Unread refs: ${issueEvidence(result.unreadRefs)}`, `Registered live worktrees: ${issueEvidence(result.byWorktree)}`,
         `Inflight claims (including unverified holders): ${issueEvidence(result.claims)}`,
         `Mounting instance receipts: ${issueEvidence(instances)}`].join("\n\n"),
@@ -309,7 +316,12 @@ async function escalateMissing(result: MissingStore, deps: IntegrityRepairOption
 }
 
 export async function repairMissingObjects(result: MissingStore, deps: IntegrityRepairOptions): Promise<Preflight> {
-  const refs = result.byRef.map(({ ref }) => ref).filter((ref) => ref.startsWith(ORIGIN) && ref !== `${ORIGIN}HEAD`);
+  const protectedRefs = new Set([
+    ...result.claims.entries.flatMap(({ refs }) => refs),
+    ...result.byWorktree.map(({ ref }) => ref),
+  ]);
+  const refs = result.byRef.map(({ ref }) => ref)
+    .filter((ref) => ref.startsWith(ORIGIN) && ref !== `${ORIGIN}HEAD` && !protectedRefs.has(ref));
   let after: Preflight = result;
   let fetchReason: string | undefined;
   if (refs.length) {
@@ -328,7 +340,7 @@ export async function repairMissingObjects(result: MissingStore, deps: Integrity
     remaining: after.kind === "missing" ? after.objects : after.kind === "clean" ? [] : null,
     remaining_refs: after.kind === "missing" ? after.byRef : [],
     unread_refs: after.kind === "missing" ? after.unreadRefs : [],
-    reason: fetchReason ?? (refs.length ? after.kind : "no affected origin ref"),
+    reason: fetchReason ?? (refs.length ? after.kind : "no eligible affected origin ref"),
   });
   if (after.kind === "missing" && deps.escalation) await escalateMissing(after, deps, deps.escalation);
   return after;

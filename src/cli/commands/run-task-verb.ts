@@ -3210,6 +3210,11 @@ async function refreshHeldManagedCheckout(
 export async function addWorktreeFromCheckedBase(
   repoDir: string, worktreePath: string, branch: string, options: NonNullable<Parameters<typeof worktreeAdd>[4]>,
 ): Promise<void> {
+  const [checked, resolved] = await Promise.all(["refs/remotes/origin/main", "origin/main"].map((ref) =>
+    hostWorktreeGitAsync(repoDir, ["rev-parse", "--verify", `${ref}^{commit}`], { timeout: 10_000 })));
+  if (checked.trim() !== resolved.trim()) {
+    throw new ManagedCheckoutRefreshRefusedError("origin/main resolves outside the checked tracking ref");
+  }
   const readRemoteHead = options.readRemoteHead ?? await hostWorktreeGitAsync(
     repoDir, ["ls-remote", "--exit-code", "origin", "refs/heads/main"], { timeout: 30_000 },
   ).then((out) => () => out.trim().split(/\s+/)[0], (error: unknown) => () => { throw error; });
