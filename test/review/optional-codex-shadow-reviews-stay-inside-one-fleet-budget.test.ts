@@ -52,16 +52,22 @@ function instance(t: TestContext, budget: ReviewShadowBudget, take: (head: { prU
 const statePath = (t: TestContext): string => join(ownedFixtureDir(t, "shadow-budget-").dir, "budget.sqlite");
 const onFile = (path: string, limit = 5) => (head: { prUrl: string; headSha: string }, nowMs: number) => takeShadowBudgetPlace(path, head, nowMs, limit);
 
+const ROUNDS = 25;
 test("instances that ask for the last places at the same moment admit exactly the budget between them", async (t) => {
   const path = statePath(t);
   const module = pathToFileURL(join(REPO_ROOT, "src/lib/review-shadow-budget.ts")).href;
   // Each child is one instance's process. It loads, says so and waits for one line, so that all four ask at the same moment.
+  // One round is one budget file, and only the asks at its last place can collide, so there are many rounds.
   const script = `const { takeShadowBudgetPlace } = await import(${JSON.stringify(module)});
     const [path, cell] = process.argv.slice(1);
-    const ask = (headSha) => takeShadowBudgetPlace(path, { prUrl: "https://github.com/acme/x/pull/1", headSha }, Date.now(), 7).decision;
+    // On a loaded host the wait for the lock can run out. That ask took no place, so it asks again.
+    const ask = (round, headSha) => {
+      try { return takeShadowBudgetPlace(path + round, { prUrl: "https://github.com/acme/x/pull/1", headSha }, Date.now(), 3).decision; }
+      catch (error) { if ((error.errcode & 255) === 5) return ask(round, headSha); throw error; }
+    };
     console.log("ready");
     process.stdin.once("data", () => {
-      console.log(JSON.stringify({ shared: ask("shared"), own: [1, 2, 3, 4, 5].map((n) => ask(cell + "-" + n)) }));
+      console.log(JSON.stringify(Array.from({ length: ${ROUNDS} }, (_, round) => ({ shared: ask(round, "shared"), own: [1, 2].map((n) => ask(round, cell + "-" + n)) }))));
       process.exit(0);
     });`;
   const children = ["core", "site", "console", "ops"].map((cell) =>
@@ -69,12 +75,15 @@ test("instances that ask for the last places at the same moment admit exactly th
   const lines = children.map((child) => createInterface({ input: child.stdout })[Symbol.asyncIterator]());
   for (const line of lines) assert.equal((await line.next()).value, "ready");
   for (const child of children) child.stdin.write("go\n");
-  const cells = await Promise.all(lines.map(async (line) => JSON.parse(String((await line.next()).value)) as { shared: string; own: string[] }));
-  const all = cells.flatMap((cell) => [cell.shared, ...cell.own]);
-  assert.equal(all.length, 24);
-  assert.equal(all.filter((d) => d === "admitted").length, 7, "the budget is one count, not one for each instance");
-  assert.equal(cells.filter((cell) => cell.shared === "admitted").length <= 1, true, "one head is admitted once at most");
-  assert.equal(all.filter((d) => d !== "admitted" && d !== "spent" && d !== "duplicate").length, 0);
+  const cells = await Promise.all(lines.map(async (line) => JSON.parse(String((await line.next()).value)) as { shared: string; own: string[] }[]));
+  for (let round = 0; round < ROUNDS; round++) {
+    const asked = cells.map((cell) => cell[round]!);
+    const all = asked.flatMap((cell) => [cell.shared, ...cell.own]);
+    assert.equal(all.length, 12);
+    assert.equal(all.filter((d) => d === "admitted").length, 3, `round ${round}: the budget is one count, not one for each instance`);
+    assert.ok(asked.filter((cell) => cell.shared === "admitted").length <= 1, "one head is admitted once at most");
+    assert.equal(all.filter((d) => d !== "admitted" && d !== "spent" && d !== "duplicate").length, 0);
+  }
 });
 
 test("a head that another process already admitted gets no second shadow review", async (t) => {
