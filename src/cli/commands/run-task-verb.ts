@@ -84,7 +84,7 @@ import { brokenOlderTests, buildMayAskForTests, buildTestsToAskFor } from "../..
 import { buildScopeSourceCommit, findTaskShard, isUngrantableInstrumentPath, requestOpsScopeAmendment, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, scopeRecoveryNotes, keepScopeRecoveryNotes, restoreBuildScopeRecovery, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger } from "../../lib/ledger.js";
-import { cloneIntegrityPreflight, repairMissingObjects } from "../../lib/clone-integrity.js";
+import { cloneIntegrityPreflight, lastStoreScan, neededRefsReadable, repairMissingObjects, scanStoreWhenDue } from "../../lib/clone-integrity.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { resolveReleasedIds, type ReleaseReaders } from "../../lib/drain.js";
 import { cashTrialEligible, cashTrialModelFor, cashTrialModels, cashTrialPolicy, cashTrialSpawnFields, decideCashTrial, readCashTrialReadiness } from "../../lib/cash-trial.js";
@@ -3112,8 +3112,10 @@ function refreshManagedCheckout(
   }
   // Async, so a fetch over a slow origin never holds the daemon loop (2026-10-08 profile: 20.1 s and 29.5 s blocks).
   const git = async (...args: string[]) => (await execFilePromise("git", ["-C", repoDir, ...args], { encoding: "utf8" })).stdout.trim();
-  return refreshHeldManagedCheckout(repoDir, () => lock.release(), log, runInstall, git, hasDependencies, integrity);
+  return refreshHeldManagedCheckout(repoDir, () => lock.release(), log, runInstall, git, hasDependencies, storeScanPath(lockPath), integrity);
 }
+
+const storeScanPath = (lockPath: string): string => `${lockPath.replace(/\.lock$/, "")}.object-scan.json`;
 
 export async function waitForManagedCheckout(
   host: Pick<RunTaskHelperHost, "execFilePromise">, repoDir: string, lockPath: string,
@@ -3122,6 +3124,8 @@ export async function waitForManagedCheckout(
   integrity?: ManagedCheckoutIntegrity,
 ): Promise<ManagedCheckoutRefresh> {
   try {
+    // W1-T20453: minutes long, so never under the lock every build waits for.
+    if (integrity) await scanStoreWhenDue(repoDir, storeScanPath(lockPath), { ...integrity, log });
     return await waitOutLockHolders(
       () => refreshManagedCheckout(host, repoDir, lockPath, log, install, escalate, integrity),
       isManagedCheckoutLockBusy,
@@ -3141,6 +3145,7 @@ async function refreshHeldManagedCheckout(
   runInstall: (repoDir: string) => void | Promise<void>,
   git: (...args: string[]) => Promise<string>,
   hasDependencies: boolean,
+  scanPath: string,
   integrity?: ManagedCheckoutIntegrity,
 ): Promise<ManagedCheckoutRefresh> {
   const skip = (reason: string): Extract<ManagedCheckoutRefresh, { kind: "skipped" }> => {
@@ -3149,17 +3154,25 @@ async function refreshHeldManagedCheckout(
   };
   try {
     const neededRefs = integrity?.neededRefs ?? ["refs/remotes/origin/main"];
-    const reading = await cloneIntegrityPreflight(repoDir, { ...integrity, neededRefs });
-    if (reading.kind !== "clean") {
-      const scrub = integrity?.scrub ?? ((text: string) => text);
-      if (reading.kind === "unreadable") throw new Error(scrub(reading.reason));
-      const repaired = await repairMissingObjects(reading, { ...integrity, neededRefs, log });
-      if (repaired.kind === "unreadable") throw new Error(scrub(repaired.reason));
-      if (repaired.kind === "missing") {
-        const affected = neededRefs.filter((ref) => repaired.unreadRefs.includes(ref) || repaired.byRef.some((group) => group.ref === ref));
-        if (affected.length) throw new Error(`Git objects still missing or unreadable for ${affected.join(", ")}: ${scrub(repaired.reason)}`);
-        return { ...skip(`Git objects still missing elsewhere in ${repaired.store}: ${scrub(repaired.reason)}`),
+    if (await neededRefsReadable(repoDir, neededRefs, integrity)) {
+      const scan = await lastStoreScan(scanPath);
+      if (scan && scan.kind !== "clean") {
+        return { ...skip(`Git objects ${scan.kind === "missing" ? "still missing elsewhere" : "unreadable elsewhere"} in ${repoDir}: ${scan.reason}`),
           integrityIncomplete: true };
+      }
+    } else {
+      const reading = await cloneIntegrityPreflight(repoDir, { ...integrity, neededRefs });
+      if (reading.kind !== "clean") {
+        const scrub = integrity?.scrub ?? ((text: string) => text);
+        if (reading.kind === "unreadable") throw new Error(scrub(reading.reason));
+        const repaired = await repairMissingObjects(reading, { ...integrity, neededRefs, log });
+        if (repaired.kind === "unreadable") throw new Error(scrub(repaired.reason));
+        if (repaired.kind === "missing") {
+          const affected = neededRefs.filter((ref) => repaired.unreadRefs.includes(ref) || repaired.byRef.some((group) => group.ref === ref));
+          if (affected.length) throw new Error(`Git objects still missing or unreadable for ${affected.join(", ")}: ${scrub(repaired.reason)}`);
+          return { ...skip(`Git objects still missing elsewhere in ${repaired.store}: ${scrub(repaired.reason)}`),
+            integrityIncomplete: true };
+        }
       }
     }
     await integrity?.prepareHealthyStore?.();
