@@ -223,6 +223,10 @@ ARG RMD_BUILD_SHA=unknown
 LABEL org.opencontainers.image.revision="${RMD_BUILD_SHA}"
 RUN printf '%s\n' "${RMD_BUILD_SHA}" > /etc/rmd-build-sha && chmod 0444 /etc/rmd-build-sha
 
+# W1-T20305: this git (2.39) leaves unreachable objects loose, and serve's checkout or a locked .git/config
+# never gets the per-store setting. System-wide it needs no write in a checkout; a store's own value wins.
+RUN git config --system gc.cruftPacks true && test "$(git config --system --get gc.cruftPacks)" = true
+
 # The runtime user, set as late as possible so every install above still had root.
 USER node
 
