@@ -4,10 +4,11 @@
 // W1-T9105's memo_sizes named 7 MiB of it. These tests hold the `daemon.memory` row (every heap space, the process's
 // swap, every holder with how it was sized), its sliced sizing, its coverage measure, and the offline census ranking.
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { after, before, describe, test } from "node:test";
 import { setFlagsFromString } from "node:v8";
 import { runInNewContext } from "node:vm";
 import {
@@ -24,6 +25,7 @@ import { fixedClock, systemClock } from "../src/lib/clock.js";
 import { boardClosedRowsDigest, createBoardSnapshotCache, type BoardSnapshotCache } from "#src/lib/board-snapshot-cache.js";
 import type { BoardPrRest } from "#src/lib/open-prs-rest.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const MIB = 1024 * 1024;
 
@@ -494,6 +496,135 @@ test("W1-T9647: the offline census ranks holders by retained bytes and proposes 
   assert.equal(calibrationFrom(ranking)["key.grown"]!.census_sha, "0123456789ab");
   assert.equal(rankHeapCensus([], { liveSetBytes: 0, censusSha: "x", censusDate: "d" }).holders.length, 0);
   assert.equal(rankHeapCensus(measured, { liveSetBytes: 0, censusSha: "x", censusDate: "d" }).holders[0]!.share, 0);
+});
+
+describe("the offline census reads its own V8 snapshot", () => {
+  let scratch: string;
+  type Path = { nodes: { id: number; type: string; name: string; self_size: number }[];
+    edges: { type: string; name_or_index: string | number }[] };
+  let report: { snapshot_file: string; scope: string; selection: string; paths: Path[];
+    limits: { paths: number; edges_per_path: number; label_chars: number };
+    candidate_paths: number; omitted_paths: number; omitted_by_depth: number };
+  let heap: { snapshot: { meta: { node_fields: string[]; node_types: string[][]; edge_fields: string[]; edge_types: string[][] } };
+    nodes: number[]; edges: number[]; strings: string[] };
+  let markdown: string;
+  before(() => {
+    scratch = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}retainer-paths-`));
+    const args = ["--expose-gc", "--no-concurrent-sparkplug", "--no-concurrent-recompilation", "--import", "tsx",
+      join(REPO_ROOT, "scripts/daemon-heap-census.mts"), "--out", join(scratch, "out"), "--synthetic", join(scratch, "corpus"),
+      "--rotations", "0", "--live-rows", "0", "--closed-prs", "0", "--issues", "0", "--skip",
+      ["plan-copies", "incremental-union:dispatch-value", "incremental-union:sweep.escalation-triage-history",
+        "incremental-union:run-task.escalation-triage-evidence", "rotation-memo:status.ts", "board-snapshot.closed",
+        "board-snapshot.issues", "gateway.known-board-prs (not on the row)", "unattributed (code and module state)", "source-map-cache"].join(",")];
+    for (const snapshot of [false, true]) {
+      const run = spawnSync(process.execPath, [...args, ...(snapshot ? ["--snapshot"] : [])], {
+        cwd: REPO_ROOT, encoding: "utf8", timeout: 240_000, maxBuffer: 4 * 1024 * 1024,
+      });
+      assert.equal(run.status, 0, `signal=${run.signal} error=${run.error?.message}\n${run.stderr}`);
+      const result = JSON.parse(readFileSync(join(scratch, "out/census.json"), "utf8"));
+      markdown = readFileSync(join(scratch, "out/census.md"), "utf8");
+      assert.equal(run.stdout, markdown);
+      assert.deepEqual(result.holders, [], "the snapshot adds no holder ranking entries");
+      if (snapshot) {
+        report = result.snapshot_retainer_paths;
+        heap = JSON.parse(readFileSync(join(scratch, "out/census.heapsnapshot"), "utf8"));
+      } else {
+        assert.equal(result.snapshot_retainer_paths, undefined);
+        assert.doesNotMatch(markdown, /Observed retainer paths/);
+      }
+    }
+  });
+  after(() => { if (scratch) rmSync(scratch, { recursive: true, force: true }); });
+
+  test("W1-T20269 criterion 1: snapshot reporting names observed retainer paths and their retaining edges", () => {
+    assert.ok(report, "--snapshot adds the observed path report");
+    assert.equal(report.snapshot_file, join(scratch, "out/census.heapsnapshot"));
+    assert.match(report.scope, /offline census process/);
+    assert.match(report.scope, /children are excluded/);
+    assert.match(report.selection, /do not establish retained sizes or daemon causes/);
+    assert.match(markdown, /## Observed retainer paths/);
+    assert.ok(report.paths.length > 0);
+    const { nodes, edges, strings, snapshot: { meta } } = heap;
+    const nw = meta.node_fields.length, ew = meta.edge_fields.length;
+    const ni = meta.node_fields.indexOf("id"), nn = meta.node_fields.indexOf("name"), nt = meta.node_fields.indexOf("type");
+    const ns = meta.node_fields.indexOf("self_size"), nc = meta.node_fields.indexOf("edge_count");
+    const et = meta.edge_fields.indexOf("type"), en = meta.edge_fields.indexOf("name_or_index"), to = meta.edge_fields.indexOf("to_node");
+    const offsets = new Map<number, { node: number; start: number; end: number }>();
+    for (let n = 0, e = 0; n < nodes.length; n += nw) {
+      const end = e + nodes[n + nc]! * ew;
+      offsets.set(nodes[n + ni]!, { node: n, start: e, end });
+      e = end;
+    }
+    function matchesLabel(shown: string | number, raw: string | number): boolean {
+      return shown === raw || (typeof shown === "string" && typeof raw === "string" &&
+        raw.length > report.limits.label_chars && shown.endsWith("…") && raw.startsWith(shown.slice(0, -1)));
+    }
+    for (const path of report.paths) {
+      assert.equal(path.nodes[0]!.id, nodes[ni]);
+      assert.equal(path.nodes[0]!.type, "synthetic");
+      assert.equal(path.nodes.length, path.edges.length + 1);
+      assert.equal(new Set(path.nodes.map((node) => node.id)).size, path.nodes.length, "cycles do not become paths");
+      assert.ok(path.edges.length > 0);
+      for (const node of path.nodes) {
+        const n = offsets.get(node.id)!.node;
+        assert.equal(node.type, meta.node_types[nt]![nodes[n + nt]!]);
+        assert.equal(node.self_size, nodes[n + ns]);
+        assert.ok(matchesLabel(node.name, strings[nodes[n + nn]!]!));
+      }
+      for (let p = 0; p < path.edges.length; p++) {
+        const edge = path.edges[p]!, source = offsets.get(path.nodes[p]!.id)!;
+        assert.ok(edge.type !== "weak" && edge.type !== "shortcut");
+        let observed = false;
+        for (let e = source.start; e < source.end; e += ew) {
+          const type = meta.edge_types[et]![edges[e + et]!];
+          const rawName = type === "element" || type === "hidden" ? edges[e + en]! : strings[edges[e + en]!]!;
+          if (type === edge.type && nodes[edges[e + to]! + ni] === path.nodes[p + 1]!.id && matchesLabel(edge.name_or_index, rawName)) observed = true;
+        }
+        assert.ok(observed, `snapshot contains ${JSON.stringify(edge)} between the reported objects`);
+      }
+      assert.ok(markdown.includes(JSON.stringify(path).replace(/`/g, "\\u0060")), "Markdown carries the same object and edge evidence");
+    }
+  });
+
+  test("W1-T20269 criterion 2: retainer path output is bounded and names omitted paths", () => {
+    assert.ok(report, "--snapshot adds bounded paths and omission counts");
+    assert.deepEqual(report.limits, { paths: 20, edges_per_path: 16, label_chars: 120 });
+    assert.equal(report.paths.length, 20, "the real process heap exercises the output bound");
+    assert.ok(report.omitted_paths > 0);
+    assert.equal(report.candidate_paths, report.paths.length + report.omitted_paths);
+    assert.ok(report.omitted_by_depth >= 0 && report.omitted_by_depth <= report.omitted_paths);
+    const { nodes, edges, snapshot: { meta } } = heap;
+    const nw = meta.node_fields.length, ew = meta.edge_fields.length;
+    const nc = meta.node_fields.indexOf("edge_count"), nt = meta.node_fields.indexOf("type"), ns = meta.node_fields.indexOf("self_size");
+    const et = meta.edge_fields.indexOf("type"), to = meta.edge_fields.indexOf("to_node");
+    const starts = new Map<number, number>();
+    for (let n = 0, e = 0; n < nodes.length; n += nw) { starts.set(n, e); e += nodes[n + nc]! * ew; }
+    const pending = [0], visited = new Set<number>();
+    let candidates = 0;
+    while (pending.length) {
+      const n = pending.pop()!;
+      if (visited.has(n)) continue;
+      visited.add(n);
+      if (nodes[n + ns]! > 0 && meta.node_types[nt]![nodes[n + nt]!] !== "synthetic") candidates++;
+      const start = starts.get(n)!;
+      for (let e = start; e < start + nodes[n + nc]! * ew; e += ew) {
+        const type = meta.edge_types[et]![edges[e + et]!];
+        if (type !== "weak" && type !== "shortcut") pending.push(edges[e + to]!);
+      }
+    }
+    assert.equal(report.candidate_paths, candidates, "the omitted count covers the independently walked reachable population");
+    let previousSize = Infinity;
+    for (const path of report.paths) {
+      assert.ok(path.edges.length <= 16);
+      assert.ok(path.nodes.every((node) => node.name.length <= 120));
+      assert.ok(path.edges.every((edge) => typeof edge.name_or_index === "number" || edge.name_or_index.length <= 120));
+      const target = path.nodes.at(-1)!;
+      assert.ok(target.self_size > 0 && target.self_size <= previousSize, "selection uses observed shallow size");
+      previousSize = target.self_size;
+    }
+    assert.ok(markdown.includes(`Paths shown: 20; paths omitted: ${report.omitted_paths} (${report.omitted_by_depth} exceed 16 edges).`));
+    assert.match(report.selection, /One shortest root path per reachable non-synthetic node/);
+  });
 });
 
 test("W1-T9647: the default seams read the real heap spaces and proc status", async () => {
