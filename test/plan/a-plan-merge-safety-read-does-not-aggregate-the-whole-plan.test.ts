@@ -6,7 +6,7 @@
  * `git ls-tree -l` lists. These fixtures scale the cap down, so a small real repository crosses it.
  */
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, readdirSync, readlinkSync, rmSync, truncateSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readlinkSync, rmSync, truncateSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
@@ -17,6 +17,7 @@ import {
 } from "#src/lib/plan-pr-merge-safety.js";
 import { installSpawnHelper, runDirect, type SpawnRequest, type SpawnResult } from "#src/lib/spawn-helper.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+import { requiresLinux } from "#test/helpers/host-requirement.js";
 
 const TARGET = { owner: "fixture", repo: "remudero", prNumber: 7 };
 const PLAN = { monolith: "plan/tasks.yaml", planDir: "plan" };
@@ -234,7 +235,6 @@ test("W1-T11504 criterion 2: a merge that conflicts stays a conflict", (t) => {
 
 /** Descriptors this process holds on a path under one of `dirs`, removed or not. Linux names them in /proc. */
 function heldUnder(dirs: readonly string[]): string[] {
-  if (process.platform !== "linux") return [];
   return readdirSync("/proc/self/fd").flatMap((fd) => {
     try {
       const path = readlinkSync(`/proc/self/fd/${fd}`);
@@ -257,16 +257,15 @@ function watched(t: TestContext) {
       return seam.after(request.files!.out, await runDirect(request));
     } });
   t.after(() => installSpawnHelper(undefined));
+  const dirs = () => seen.map((r) => dirname(r.files!.out));
   const assertClean = (what: string): void => {
     assert.ok(seen.length > 0, `the control: ${what} started git`);
-    const dirs = seen.map((r) => dirname(r.files!.out));
-    assert.deepEqual(dirs.filter((dir) => existsSync(dir)), [], `${what} left its files`);
-    assert.deepEqual(heldUnder(dirs), [], `${what} left a descriptor open`);
+    assert.deepEqual(dirs().filter((dir) => existsSync(dir)), [], `${what} left its files`);
   };
-  return { seen, seam, assertClean };
+  return { seen, seam, dirs, assertClean };
 }
 
-test("W1-T11504 criterion 3: the default file transport reads the plan and leaves no file or descriptor on any outcome", async (t) => {
+test("W1-T11504 criterion 3: the default file transport reads the plan and leaves no file on any outcome", async (t) => {
   const { repo, rest } = merge(t);
   const { seen, seam, assertClean } = watched(t);
 
@@ -308,6 +307,34 @@ test("W1-T11504 criterion 3: the default file transport reads the plan and leave
   seam.after = (out, ended) => { truncateSync(out, (1 << 26) + 1); return ended; };
   assert.equal((await git(["cat-file", "blob", id])).stderr, "ERR_CHILD_PROCESS_STDIO_MAXBUFFER");
   assertClean("an answer past the default cap");
+});
+
+test("W1-T11504 criterion 3: every call that opened git's output closes it", { skip: requiresLinux("open descriptors are named in /proc") }, async (t) => {
+  const { repo } = merge(t);
+  const { seam, dirs } = watched(t);
+  const id = repo.git("rev-parse", `HEAD:${shardPath("W1-T10")}`);
+  const git = planSafetyGitAsync(repo.dir);
+  let held: string[] = [];
+  seam.after = (out, ended) => {
+    const fd = openSync(out, "r");
+    held = heldUnder(dirs());
+    closeSync(fd);
+    return ended;
+  };
+  assert.equal((await git(["cat-file", "blob", id])).status, 0);
+  assert.equal(held.length, 1, "the control: an open output is seen");
+  assert.deepEqual(heldUnder(dirs()), [], "a decoded read");
+
+  seam.after = (_, ended) => ended;
+  assert.equal((await git(["cat-file", "blob", id], undefined, "bytes")).status, 0);
+  assert.deepEqual(heldUnder(dirs()), [], "an undecoded read");
+  assert.equal((await planSafetyGitAsync(repo.dir, 10)(["cat-file", "blob", id])).status, null);
+  assert.deepEqual(heldUnder(dirs()), [], "an answer past the cap");
+  assert.equal((await git(["cat-file", "blob", "0".repeat(40)])).status, 128);
+  assert.deepEqual(heldUnder(dirs()), [], "a git failure");
+  seam.after = (_, ended) => ({ ...ended, timedOut: true });
+  assert.equal((await git(["cat-file", "blob", id])).signal, "SIGTERM");
+  assert.deepEqual(heldUnder(dirs()), [], "a git stopped at its bound");
 });
 
 test("W1-T11504 criterion 3: with no cap given, batches are cut at the 64 MiB one call keeps", () => {
