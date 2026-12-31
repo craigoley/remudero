@@ -81,6 +81,7 @@ import type { ChildEntryStoreOptions } from "../../lib/child-entry-argv.js";
 import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, failingWithoutLeftOutFiles, keepSuiteProofPasses, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
 import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter.js";
 import { brokenOlderTests, buildMayAskForTests, buildTestsToAskFor } from "../../lib/build-test-scope.js";
+import { HANDED_START_STEP, handedStartBranch, handedStartPrompt, removeHandedStart, takeHandedStart, type HandedStart } from "../../lib/handed-start.js";
 import { buildScopeSourceCommit, findTaskShard, isUngrantableInstrumentPath, requestOpsScopeAmendment, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, scopeRecoveryNotes, keepScopeRecoveryNotes, restoreBuildScopeRecovery, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger } from "../../lib/ledger.js";
@@ -5507,6 +5508,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   /** W1-T10752: main's merge into the restored checkpoint; unresolved paths gate the pre-open check. */
   let restoredReconcile: { mainSha: string; paths: string[]; merged?: true } | undefined;
   let reopenedRefusedBuild = false;
+  let handedStart: HandedStart | undefined;
   let reconcilePrompt = "";
   let modePrompt = "\nMode: STARTING FRESH. No checkpoint of earlier work was restored into your worktree.\n";
   /** W1-T10752: the install-input hash `node_modules` was last provisioned for. Set once the worktree exists. */
@@ -6166,6 +6168,18 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           source_branch: checkpoint.branch, detail: String((error as Error)?.message ?? error), cost_usd: costUsd });
         return { taskId, runId, merged: false, costUsd, verdict: "no_pr" };
       }
+    }
+    // Work that this task's own builds saved is newer than a start, so a start serves the first build alone.
+    if (!checkpoint && !scopeRecovery) {
+      try {
+        handedStart = await takeHandedStart(taskId, task.files ?? [], (args) => hostWorktreeGitAsync(worktreePath, args));
+        if (handedStart) log(HANDED_START_STEP, { ...handedStart, source_head_sha: handedStart.headSha });
+      } catch (error) {
+        // deliberate: a start that can't be read costs the draft, never the build.
+        log(HANDED_START_STEP, { outcome: "unread", branch: handedStartBranch(taskId), error: String((error as Error)?.message ?? error) });
+      }
+      modePrompt = handedStartPrompt(handedStart) ?? modePrompt;
+      if (handedStart?.outcome === "used") reprovisionInstallIfDrifted("handed_start");
     }
     let scopeRecoveryPrompt = "";
     if (restoredCheckpoint) {
@@ -7866,6 +7880,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T4614: the head the PR opened at, joinable to its review and CI verdicts and to the assignment that wrote it.
     const openedHead = headProvenanceFields(worktreePath);
     log("pr.opened", { pr_url: prUrl, ...(saveKept ? { scope_save_kept: saveKept.reason } : {}), ...openedHead });
+    if (handedStart) {
+      await removeHandedStart(handedStart, (args) => hostWorktreeGitAsync(worktreePath, args)).then(
+        () => log(HANDED_START_STEP, { outcome: "removed", branch: handedStart!.branch, pr_url: prUrl }),
+        (error: unknown) => log(HANDED_START_STEP, { outcome: "kept", branch: handedStart!.branch, pr_url: prUrl, error: String((error as Error)?.message ?? error) }));
+    }
     await host.ledgerRunPrBaseDistance(worktreePath, { pr_url: prUrl, branch, head_sha: openedHead.head_sha }, log, say);
     say(`PR: ${prUrl}`);
 
