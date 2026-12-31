@@ -11685,6 +11685,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
         let heldForRestart = false;
         const refillDeferrals: PriorityDeferral[] = [];
         let nextSnapshot: { plan: Plan; isMerged: MergedSet } | undefined;
+        let picked: Task | undefined;
         let refillEligible: Task[] = [];
         let refillContext: DispatchValueContext | undefined;
         let refillOpsPendingHold: typeof opsPendingHold;
@@ -11730,6 +11731,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
             offered = true;
             refillEligible = [kicked];
             [next, nextSnapshot] = [kicked, snapshot];
+            refillProposals.add(picked = kicked);
             return;
           }
           const runBranchState = runBranchStateFrom(
@@ -11787,7 +11789,11 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
             next = timing.probe("runsAsChild", () => candidates.find(runsAsChild));
             heldForRestart = !next && candidates.length > 0;
           } else next = candidates[0];
-          if (next) nextSnapshot = snapshot;
+          if (next) {
+            nextSnapshot = snapshot;
+            // Taken in the step that picked it: lanes whose reads settle together all pick before any of them concludes.
+            refillProposals.add(picked = next);
+          }
         };
         const readFailed = (e: unknown, read = failedRead): void => {
           failedRead = read;
@@ -11811,6 +11817,9 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
           prefetchLive(timing, refillPlan, isMerged).then((live) => decideWithClosed({ plan: refillPlan, isMerged }, live))
             .then(conclude, (e) => { readFailed(e); return conclude(); });
         const conclude = (): Task | undefined | Promise<Task | undefined> => {
+          // Nothing below awaits before the pick is proposed or dropped, so no other lane can take it in between.
+          if (picked) refillProposals.delete(picked);
+          picked = undefined;
           if (refillReselectionPlan) {
             const latest = refillReselectionPlan;
             refillReselectionPlan = undefined;
