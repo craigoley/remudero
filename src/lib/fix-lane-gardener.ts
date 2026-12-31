@@ -789,7 +789,8 @@ export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Para
     const at = Date.parse(i.at);
     // The wait after a hand repair is not its cost: the repair ended it.
     const end = repair !== undefined ? at : Math.min(Math.max(at, terminal.get(i.pr) ?? at), now);
-    const charge: Charge = { pr: i.pr, key, start: at, end, hours: (end - at) / HOUR + OPERATOR_INTERVENTION_HOURS, reason: repair ?? `${i.actor}: ${i.detail}`, owner: "fix-lane" };
+    const charge: Charge = { pr: i.pr, key, start: at, end, hours: (end - at) / HOUR + OPERATOR_INTERVENTION_HOURS, reason: repair ?? `${i.actor}: ${i.detail}`, owner: "fix-lane",
+      ...(repair !== undefined ? { files: i.evidence?.files ?? [] } : {}) };
     episodes.push({ pr: i.pr, key, owner: "fix-lane", start: at, end, outcome: "cleared", eligible: true, charges: [charge] });
   }
   // PRs the fix lane held past the fleet's own p90 for the same blocker: priced by the flow gardener's episodes, owned here.
