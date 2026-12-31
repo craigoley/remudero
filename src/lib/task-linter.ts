@@ -114,6 +114,7 @@ export type LintCheck =
   | "design-invariant-proof"
   | "invariant-unguarded"
   | "guards-only"
+  | "guard-review-rests-on-body"
   | "needs-input"
   | "after-check-missing"
   | "production-caller"
@@ -3996,6 +3997,17 @@ function testPlacementViolations(task: Task, opts: LintOpts): LintViolation[] {
   return out;
 }
 
+function guardReviewRestsOnBodyWarnings(task: Task): LintViolation[] {
+  return (task.acceptance ?? []).flatMap((c, i) =>
+    (c as { kind?: unknown }).kind === "guard" ? [{
+      check: "guard-review-rests-on-body" as const,
+      severity: "warn" as const,
+      message: `criterion ${i + 1} ("${c.claim}") is a guard: the reviewer re-runs its proof at the merge base, ` +
+        "where it passes by design, so the criterion is judged on the PR body's keyword floor; " +
+        `state the claim and name its proof (${c.proof ?? "no proof supplied"}) in the PR body before the first review.`,
+    }] : []);
+}
+
 export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   const violations: LintViolation[] = [];
   const sizing = sizingViolation(task, opts);
@@ -4036,6 +4048,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...invariantSlugViolations(task, opts));
   violations.push(...unguardedInvariantViolations(task, opts));
   violations.push(...guardsOnlyViolations(task));
+  violations.push(...guardReviewRestsOnBodyWarnings(task));
   violations.push(...blockedRecordUnruledViolations(task));
   violations.push(...callSiteViolations(task, opts));
   violations.push(...monolithFilingViolations(task, opts));

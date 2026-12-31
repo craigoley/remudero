@@ -914,6 +914,26 @@ export function censusSuiteChildBound({ files = [], suiteHistory } = {}) {
     : { ms: CENSUS_SUITE_CHILD_TIME_BOUND_MS, source: "backstop", historyRuns: runs.length, overruns };
 }
 
+/** W1-T10948: loaded as git-spawn-shapes is below, so a copied census without it still answers a run given no budget.
+ *  A run given one refuses with this error. */
+const parentBudgetModule = await import("./lib/census-parent-budget.mjs").catch((error) => ({ error }));
+
+/** The budget of this run, or undefined when its parent gave none. */
+export function parentBudgetFor(text, now, load = parentBudgetModule) {
+  if (text === undefined) return undefined;
+  if (load.error) throw new Error(`the parent budget (scripts/lib/census-parent-budget.mjs) could not be loaded: ${load.error.message}`);
+  return load.censusParentBudget(load.parseParentBudgetMs(text), { now });
+}
+
+/** W1-T10948: a reader may use a history run, a calibration, a qualification and its one re-measure. */
+const READER_CHILDREN_MAX = 4;
+
+/** W1-T10948: the longest one suite may take over one tree, which a parent's budget must hold before it starts. */
+export function censusSuiteReserveMs(files, { timeoutMs, readerRuntimePolicy, suiteHistory } = {}) {
+  if (readerRuntimePolicy !== undefined) return READER_CHILDREN_MAX * CENSUS_SUITE_CHILD_TIME_BOUND_MS;
+  return timeoutMs ?? censusSuiteChildBound({ files, suiteHistory }).ms;
+}
+
 /** Where a suite child's runs are kept, or null when its caller asked for no history or gave no usable policy. */
 function suiteChildRecord(files, suiteHistory) {
   const policy = suiteHistory?.policy;
@@ -2130,6 +2150,11 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
       "test/ci/a-rejected-census-measurement-retains-its-complete-capture.test.ts",
     ].includes(p)),
     remedy: "retain rejected complete census evidence through qualification and the actual producer exit" },
+  { testFile: "test/ci/census-parent-budget.test.ts",
+    trigger: ({ changed }) => changed.some((p) => [
+      "scripts/census-precheck.mjs", "scripts/lib/census-parent-budget.mjs", "test/ci/census-parent-budget.test.ts",
+    ].includes(p)),
+    remedy: "defer only a census suite that never started; a failed, stopped or incomplete suite keeps its own result" },
   { testFile: "test/ci/gates/an-incomplete-census-capture-survives-its-producer-exit.test.ts",
     trigger: ({ changed }) => changed.some((p) => [
       "scripts/census-precheck.mjs", "scripts/lib/retained-fixtures.mjs", "scripts/lib/retained-fixtures.d.mts",
@@ -2208,12 +2233,16 @@ export const GATE_REPAIR_RULES = [...PRECHECK_TRIGGERED_SUITES, ...PRECHECK_PATH
  * A diff joining none starts no child. Every failure
  * to read the table or run the suites is `unmeasured` with its reason, never an empty violation list.
  *
+ * W1-T10948: `admitSuite`, given only with a parent's budget, is asked before each suite starts. Every suite then has
+ * its own child, one at a time, so a refusal defers that one suite and no other. A refused suite is in `overCapacity`.
+ *
  * @param {{ changed: string[], loadMembers: () => { testFile: string, script: string, walks: string[] }[],
  *   runSuites: (files: string[]) => string[], readHead?: (p: string) => string | null,
- *   readBase?: (p: string) => string | null }} input
- * @returns {{ violations: string[], unmeasured: string | null }}
+ *   readBase?: (p: string) => string | null,
+ *   admitSuite?: (files: string[], options: object) => { needMs: number, remainingMs: number } | undefined }} input
+ * @returns {{ violations: string[], unmeasured: string | null, overCapacity?: { file: string, needMs: number, remainingMs: number }[] }}
  */
-export function evaluateAdmittedCensusSuites({ changed, loadMembers, runSuites, readHead, readBase }) {
+export function evaluateAdmittedCensusSuites({ changed, loadMembers, runSuites, readHead, readBase, admitSuite }) {
   if (changed.length === 0) return { violations: [], unmeasured: null };
   let members;
   let triggered;
@@ -2240,17 +2269,24 @@ export function evaluateAdmittedCensusSuites({ changed, loadMembers, runSuites, 
   if (joined.length === 0) return { violations: [], unmeasured: null };
   // W1-T5693: the slow whole-tree suites each run in their OWN child, so one that exceeds its time bound reads
   // NOT MEASURED alone and cannot turn the others' verdicts into a silent pass.
-  const groups = [joined.filter((m) => !m.structural), ...joined.filter((m) => m.structural).map((m) => [m])]
+  const groups = admitSuite ? joined.map((m) => [m]) : [joined.filter((m) => !m.structural), ...joined.filter((m) => m.structural).map((m) => [m])]
     .filter((group) => group.length > 0);
   const violations = [];
   const unmeasured = [];
   const deferred = [];
+  const overCapacity = [];
   for (const group of groups) {
     let failing;
     try {
       const files = [...new Set(group.map((m) => m.testFile))];
-      failing = new Set(group[0].readerRuntimePolicy !== undefined ? runSuites(files, { readerRuntimePolicy: group[0].readerRuntimePolicy }) :
-        group[0].timeoutMs === undefined ? runSuites(files) : runSuites(files, { timeoutMs: group[0].timeoutMs }));
+      const { readerRuntimePolicy, timeoutMs } = group[0];
+      const options = readerRuntimePolicy !== undefined ? { readerRuntimePolicy } : timeoutMs === undefined ? undefined : { timeoutMs };
+      const refusal = admitSuite?.(files, options ?? {});
+      if (refusal) {
+        overCapacity.push({ file: files[0], ...refusal });
+        continue;
+      }
+      failing = new Set(options === undefined ? runSuites(files) : runSuites(files, options));
     } catch (e) {
       if (e?.censusPlatformDeferred === true) {
         deferred.push(String(e.message));
@@ -2267,7 +2303,7 @@ export function evaluateAdmittedCensusSuites({ changed, loadMembers, runSuites, 
     );
   }
   return { violations, unmeasured: unmeasured.length === 0 ? null : unmeasured.join("; "),
-    ...(deferred.length === 0 ? {} : { deferred }) };
+    ...(deferred.length === 0 ? {} : { deferred }), ...(overCapacity.length === 0 ? {} : { overCapacity }) };
 }
 
 // src/lib/source-text-readers.ts's markers and walk rule, restated: the hook copies this script's import closure.
@@ -2797,12 +2833,18 @@ function gitOut(root, args, options = {}) {
   return res.stdout;
 }
 
-function runCausedCensusSuites({ root, files, mergeBase, runSuites, newFiles = [], ...optionsForSuites }) {
+function runCausedCensusSuites({ root, files, mergeBase, runSuites, newFiles = [], admitSuite, ...optionsForSuites }) {
   const failing = [...new Set(runSuites({ root, files, ...optionsForSuites }))];
   if (failing.length === 0) return [];
   // A newly discovered rule absent at the base cannot carry an inherited failure.
   const carried = failing.filter((file) => !newFiles.includes(file));
   if (carried.length === 0) return failing;
+  // W1-T10948: the suite already ran and failed, so a budget too small for the merge base defers nothing: it is not measured.
+  const refusal = admitSuite?.(carried, optionsForSuites);
+  if (refusal) {
+    throw new Error(`${carried.join(", ")} failed at the head, and the parent's budget has ${refusal.remainingMs} ms left for a ` +
+      `merge-base run that may take ${refusal.needMs} ms`);
+  }
   const temporary = mkdtempSync(join(tmpdir(), "rmd-census-base-"));
   const baseRoot = join(temporary, "tree");
   // Hook GIT_* variables must not redirect the private checkout into the pushing checkout.
@@ -3341,15 +3383,19 @@ function decideCensusFullPass({ root, changed, snapshot, readers, loadMembers, c
 }
 
 export function main(argv, { measure = measureViaChild, admitted = listAdmittedCensusMembers, runSuites = runCensusSuitesViaChild,
-  suiteHistoryPath = censusReaderHistoryPath(), platform = process.platform } = {}) {
+  suiteHistoryPath = censusReaderHistoryPath(), platform = process.platform, now } = {}) {
   let values;
+  let parentBudget;
   try {
     ({ values } = parseArgs({
       args: argv,
       options: { root: { type: "string", default: "." }, base: { type: "string", default: "origin/main" }, "snapshot-budget": { type: "boolean", default: false },
         "counts-only": { type: "boolean", default: false }, "skip-when-unread": { type: "boolean", default: false },
-        uncommitted: { type: "boolean", default: false } },
+        uncommitted: { type: "boolean", default: false }, "parent-budget-ms": { type: "string" } },
     }));
+    parentBudget = parentBudgetFor(values["parent-budget-ms"], now);
+    // A snapshot run has its controller's own budget (snapshotControllerBudget), and counts start no suite.
+    if (parentBudget && (values["counts-only"] || process.env[CENSUS_SNAPSHOT_ENV])) throw new Error("--parent-budget-ms bounds census suites, which this run does not start from a checkout");
     // The suites run on what git holds, so only the counts can be asked of files it does not hold yet.
     if (values.uncommitted && !values["counts-only"]) throw new Error("--uncommitted needs --counts-only");
     // A snapshot already names the tree's new files.
@@ -3466,19 +3512,25 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
     if (instrument.unmeasured !== null) unmeasured.push(`instrument-surface NOT MEASURED - ${instrument.unmeasured}`);
     if (countsRefuse) unmeasured.unshift("census suites NOT STARTED - the counts above already refuse this branch");
     if (snapshot && !countsRefuse) censusStage("admission");
+    // W1-T13146: the policy is the one the admission table hands its readers (ci-parity's floor and multiple).
+    const suiteHistory = () => {
+      const policy = loadMembers().find((m) => m.readerRuntimePolicy !== undefined)?.readerRuntimePolicy;
+      return policy === undefined ? {} : { suiteHistory: { path: suiteHistoryPath, policy } };
+    };
+    const admitSuite = parentBudget && ((files, options) =>
+      parentBudget.refusal(censusSuiteReserveMs(files, { ...suiteHistory(), ...options })));
     const suites = countsRefuse ? { violations: [], unmeasured: null } : evaluateAdmittedCensusSuites({
       changed,
       ...readers,
       loadMembers,
+      admitSuite,
       runSuites: (files, options = {}) => {
         if (!snapshot) {
           try {
-            // W1-T13146: the policy is the one the admission table hands its readers (ci-parity's floor and multiple).
-            const policy = loadMembers().find((m) => m.readerRuntimePolicy !== undefined)?.readerRuntimePolicy;
-            return runCausedCensusSuites({ root, files, mergeBase, runSuites, ...options,
+            return runCausedCensusSuites({ root, files, mergeBase, runSuites, ...(admitSuite ? { admitSuite } : {}), ...options,
               newFiles: files.filter((file) => loadMembers().some((m) => m.testFile === file && m.automatic) && readers.readBase(file) === null),
               ...(options.readerRuntimePolicy === undefined ? {} : { platform }),
-              ...(policy === undefined ? {} : { suiteHistory: { path: suiteHistoryPath, policy } }) });
+              ...suiteHistory() });
           } catch (e) {
             if (e?.censusPlatformDeferred !== true) suiteErrors.push(e);
             throw e;
@@ -3506,6 +3558,11 @@ export function main(argv, { measure = measureViaChild, admitted = listAdmittedC
       suiteErrors.every((e) => e?.censusTimeBound === true);
     if (suiteReasons.length > 0) {
       unmeasured.push(`${timeBoundOnly ? CENSUS_TIME_BOUND_LABEL : "census suites NOT MEASURED"} - ${suiteReasons.join("; ")}`);
+    }
+    if (suites.overCapacity) {
+      const lines = parentBudgetModule.censusDeferredLines(suites.overCapacity, parentBudget.budgetMs);
+      console.log(lines.json);
+      unmeasured.push(lines.sentence);
     }
   } catch (e) {
     console.error(`census-precheck: could not measure — ${String(e.message ?? e)}`);
