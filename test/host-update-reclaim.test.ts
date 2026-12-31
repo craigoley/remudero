@@ -635,18 +635,10 @@ function printWithPaths(stateDir: string, credDir: string, scriptPath = SCRIPT, 
   return { out: r.stdout ?? "", status: r.status ?? -1 };
 }
 
-// `deploy/host-update.sh` is a REAL bash subprocess (`spawnSync("bash", ...)` throughout this
-// file) that computes its own "now" through a real `date` call to render "valid for N more
-// minute(s)"/"EXPIRED N minute(s) ago" — a syscall `scripts/clock-shift.mjs` cannot reach, since
-// it monkeypatches only THIS process's global `Date`, never a child process's. Stamping
-// `expiresAt` from `Date.now()` (shifted under the clock-sweep probe) offset every fixture's
-// expiry by the FULL shift relative to the script's own real clock, so a "90 minutes ago"
-// expiry read as ~7 days VALID instead (measured: "valid for 9990 more minute(s)" at +7d, i.e.
-// 10080 - 90) — the same ts-vs-reader-clock mismatch #2250 fixed, except here the reader is a
-// subprocess no injected JS clock can shift at all. Deriving the baseline from the SAME real
-// `date` the script itself calls keeps the fixture's clock and the subject's clock the same one,
-// regardless of shift. Read it for EACH fixture: a module-load snapshot ages while a long
-// coverage shard runs, turning a 90-minute expiry into 95 minutes by the time this test executes.
+// `deploy/host-update.sh` gets its time from `date` on PATH, and that `date` follows the probe through
+// the shim `scripts/clock-shift.mjs` puts first on PATH (W1-T17723). Ask the same `date` here, so the
+// fixture and the script read one clock, shifted or not. Read it for each fixture: a module-load
+// timestamp may age during a long coverage shard.
 function realNowMs(): number {
   return Number(spawnSync("date", ["-u", "+%s"]).stdout.toString().trim()) * 1000;
 }

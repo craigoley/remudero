@@ -60,6 +60,9 @@ still matters.
  */
 ```
 
+On 2026-10-06, W1-T6035 (#9669) superseded the prune-liveness example and the mtime lines above.
+The probe now shifts timestamps returned by Node's stat APIs alongside `Date.now()`.
+
 ## ShiftedDate constructor
 
 `scripts/clock-shift.mjs:52-54` at `f148a1303173cb5789e36cc70aee8b78d90ca57f`, 3 comment lines.
