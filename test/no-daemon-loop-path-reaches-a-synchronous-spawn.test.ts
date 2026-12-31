@@ -241,7 +241,8 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   // > planPrPreflightAtCommit > planPrPreflight > defaultPreflightChecks > runInTree.
   // Auto-triage takes this path when it files a new task in the plan destination for a public feedback
   // entry and moves no public task edits. The inline status writer receives no queue stateRoot.
-  // The walk also follows setFeedbackStatus into this chain, including callers that pass a queue stateRoot.
+  // The walk also follows buildIntakeRungsDaemonHooks > pollAlerts > setFeedbackStatus into the inline branch.
+  // The daemon's alert poll supplies a queue stateRoot, so that call queues its write at runtime.
   runInTree: 1,
   runMachineFilingJudge: 1,
   runNpmScriptViaSpawn: 1,
@@ -1062,6 +1063,18 @@ test("W1-T9736: the daemon landing callbacks reach the async sweep and preflight
   const landingReach = loopReachable(fns, land.name);
   assert.ok(landingReach.has("runInTreeAsync"), "the async landing reaches the awaited in-tree runner");
   assert.ok(!landingReach.has("runInTree"), "the async landing reaches no synchronous in-tree runner");
+});
+
+test("W1-T9736: the daemon loop no longer reaches runInTree", {
+  todo: "Public auto-triage still calls landFeedbackStatusContent inline from publishTriageInPlanDestination.",
+}, () => {
+  const fns = loopCensusFunctions({ valueReferences: true });
+  const reach = loopReachable(fns, "daemonCommand");
+  if (reach.has("runInTree")) {
+    const path = pathAround(fns, "daemonCommand", ["runInTree"], new Set());
+    assert.fail(`The daemon loop reaches runInTree through ${path?.join(" > ") ?? "an unreported path"}`);
+  }
+  assert.ok(!Object.hasOwn(SYNC_SPAWN_LOOP_BASELINE, "runInTree"), "delete the unreachable runInTree row");
 });
 
 /** Rows the loop "reached" only through a word in a string or a comment (drainCommand is named in daemonCommand's comments). */
