@@ -38,6 +38,7 @@ import {
   mainHealthUnattributedSpan,
   mainHealthEscalationDecision,
   mainHealthFallbackCandidates,
+  mainHealthFailingTestTitles,
   mainHealthWalkRuns,
   mainRunIsInProgress,
   mainHealthFromRollup,
@@ -2066,6 +2067,7 @@ export function buildMainHealthRung(
     reason: string,
     testFiles = baseReproductionFiles(failures),
   ): Promise<MainRepairFixRequest> => {
+    const logChecks = [...observation.failingChecks, ...failures.map((failure) => failure.name)];
     return {
       branch,
       headSha: sha,
@@ -2073,9 +2075,9 @@ export function buildMainHealthRung(
       ...(offendingPr !== undefined ? { offendingPr } : {}),
       diffStat: await diffStatOf(offendingSha),
       failingChecks: [...observation.failingChecks],
-      failingTestTitles: [...(observation.failingTestTitles ?? [])],
+      failingTestTitles: mainHealthFailingTestTitles(failures, logChecks).titles,
       testFiles,
-      logExcerpt: logExcerptOf(failures, [...observation.failingChecks, ...failures.map((failure) => failure.name)]),
+      logExcerpt: logExcerptOf(failures, logChecks),
       reason,
       mergesSinceGreen: await mergesSinceGreenOf(observation.firstRedCommit, sha, testFiles),
     };
@@ -3590,9 +3592,30 @@ export function buildMainHealthRung(
           ...(decidedHistory ? { runHistory: decidedHistory } : {}),
           ...(runHistoryUnavailable ? { runHistoryUnavailable } : {}),
         });
+        let repairFailures: readonly CiFailure[] = failures ?? [];
+        let shards: RollupCheckEntry[] = [];
+        let shardFailures: readonly CiFailure[] = [];
+        if (deps.repair) {
+          // The aggregator's log only points at its failing shard, so the shard's own log is read too:
+          // it names the failing tests and BLOCKED gates the red's signature is made of.
+          shards = earlyRedEvidenceRollup(dedupeRollupByLatestAttempt([...evidenceRollup]), observation.failingChecks).filter(
+            (entry) =>
+              !observation.failingChecks.includes(entry.name ?? "") &&
+              REQUIRED_CHECK_FAIL.has(String(entry.conclusion ?? entry.state ?? "").toUpperCase()) &&
+              String(entry.conclusion ?? "").toUpperCase() !== "CANCELLED",
+          );
+          if (shards.length > 0 && deps.readCiFailures) {
+            try {
+              shardFailures = (await deps.readCiFailures(shards)) ?? [];
+            } catch (error) {
+              deps.log("main.repair.shard_log_unreadable", { head_sha: sha, error: String((error as Error)?.message ?? error) });
+            }
+          }
+          repairFailures = [...repairFailures, ...shardFailures];
+        }
         // W1-T6403: advance an owned red with its attribution and failing-test evidence intact.
         if (signature === repairedSignature && deps.repair) {
-          if (await repairRedMain(deps.repair, observation, sha, branch, failures ?? [], startedAtMs, decidedBySha, inheritedRepairs!.waiting, headReproduction)) {
+          if (await repairRedMain(deps.repair, observation, sha, branch, repairFailures, startedAtMs, decidedBySha, inheritedRepairs!.waiting, headReproduction)) {
             lastSuccessfulObservationAtMs = startedAtMs;
             return;
           }
@@ -3671,26 +3694,8 @@ export function buildMainHealthRung(
         }
         // W1-T6403: a red the lane locates is repaired through PRs; MAIN-HEALTH is raised only once
         // locating, fixing and reverting were all refused.
-        let repairFailures: readonly CiFailure[] = failures ?? [];
         if (deps.repair) {
-          // The aggregator's log only points at its failing shard, so the shard's own log is read too:
-          // it names the failing tests and BLOCKED gates the red's signature is made of.
-          const shards = earlyRedEvidenceRollup(dedupeRollupByLatestAttempt([...evidenceRollup]), observation.failingChecks).filter(
-            (entry) =>
-              !observation.failingChecks.includes(entry.name ?? "") &&
-              REQUIRED_CHECK_FAIL.has(String(entry.conclusion ?? entry.state ?? "").toUpperCase()) &&
-              String(entry.conclusion ?? "").toUpperCase() !== "CANCELLED",
-          );
-          let shardFailures: readonly CiFailure[] = [];
-          if (shards.length > 0 && deps.readCiFailures) {
-            try {
-              shardFailures = (await deps.readCiFailures(shards)) ?? [];
-            } catch (error) {
-              deps.log("main.repair.shard_log_unreadable", { head_sha: sha, error: String((error as Error)?.message ?? error) });
-            }
-          }
           const shardNames = shards.map((entry) => entry.name ?? entry.context ?? "unknown");
-          repairFailures = [...repairFailures, ...shardFailures];
           currentRed = {
             ...mainRedSignature(
               [...observation.failingChecks, ...shardNames],
