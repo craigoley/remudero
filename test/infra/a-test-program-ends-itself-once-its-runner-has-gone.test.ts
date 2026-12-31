@@ -1,7 +1,7 @@
 // W1-T20397: `node --test` was killed outright and the programs of its test files lived on: two copies of one test were 91
 // hours old on an operator's machine. This runs the real runner over two waiting test files, kills it, and looks who is left.
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -12,19 +12,8 @@ import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { isRunnersFileProgram } from "#test/setup/ends-with-its-runner.js";
 
-const alive = (pid: number): boolean => {
-  try {
-    process.kill(pid, 0);
-  } catch {
-    return false; // no such process
-  }
-  // A process that ended and that nobody has collected yet still takes a signal.
-  try {
-    return !existsSync("/proc/self/stat") || !/\) Z /.test(readFileSync(`/proc/${pid}/stat`, "utf8"));
-  } catch {
-    return false; // it ended between the two reads
-  }
-};
+/** `ps` names no state for a process that has gone, and Z for one that ended and that nobody has collected yet. */
+const alive = (pid: number): boolean => /^[^Z\s]/.test(spawnSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).stdout.trim());
 /** Ends this test's own programs, by the ids they wrote, before their folder goes: hooks run in the order they are given. */
 function endsAfter(t: TestContext, ids: () => Array<number | undefined>) {
   t.after(() => {
