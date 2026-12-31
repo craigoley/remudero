@@ -218,7 +218,7 @@ import {
 import { checkDispatchGovernors, checkNewBuildReservation, governorDeferPayload, newBuildReservationPayload, type DispatchGovernorDeps, type DispatchGovernorVerdict, type MemoryReadTracker, type QuietHoursHoldResult } from "./dispatch-governor.js";
 import type { ProductNotesReport, ProductNotesTick } from "./product-notes.js";
 import type { DrainedQueue, DrainedQueueReport, OpenPullRequests } from "./product-plan-operation.js";
-import { assertRunnable, retirementHoldsOrigin, readTaskPrecondition, unmetTaskPrecondition, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
+import { assertRunnable, retirementHoldsOrigin, readTaskPrecondition, unmetTaskPrecondition, transitiveDependents, PlanError, TaskAdmissionError, type MergedResolver, type Plan, type Task, type TaskInputAnswer } from "./plan.js";
 import { composeSecondaryPlan, compositionHoldEdge, type CompositionHold, type CompositionRecordFailure } from "./task-lookup.js";
 import { resolveReleases, closedUnmergedRunBranchRefs, hasClosedRecordStatus, taskTargetsRepo, type DispatchFilterReason, type ReleaseResolution } from "./drain.js";
 import { createOpenPrBuildBackoffLogger, type OpenPrBuildBackoffPolicy } from "./open-pr-build-backoff.js";
@@ -8480,7 +8480,13 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
 
       blockRetryStates.delete(task.id); // resolved one way or another below
 
-      if (disposition.kind === "independent_failure") {
+      // Keep admission's safety set and include dependents the next dispatch's plan added.
+      const snapshotDependents = new Set(disposition.dependents);
+      const lateDependents = [...transitiveDependents(plan, task.id)].filter((id) => !snapshotDependents.has(id)).sort();
+      const dependents = [...disposition.dependents, ...lateDependents].sort();
+      const blockPlans = { snapshot_plan_tasks: planForBatch.tasks.length, current_plan_tasks: plan.tasks.length };
+
+      if (dependents.length === 0) {
         if (result.verdict === "blocked_illformed") {
           illformedAdmissionBlocksThisRun.set(task.id, JSON.stringify(task));
           report("daemon.block.illformed_admission", {
@@ -8498,6 +8504,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
         if (environmental) environmentalBlocksThisRun.set(task.id, daemonClock.now());
         else if (!harnessCommitRefused) independentFailureBlocksThisRun.set(task.id, { runId: result.runId, verdict: result.verdict });
         report("dispatch.blocked_independent", {
+          ...blockPlans,
           task_id: task.id,
           task: task.id,
           verdict: result.verdict,
@@ -8532,32 +8539,35 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
 
       // A genuine block dependency-gates descendants. Escalate once and park, including fixable blocks with no strikes or fix rung (W1-T174, W1-T3122).
       report("daemon.blocked", {
+        ...blockPlans,
         task: task.id,
         verdict: result.verdict,
         pr_url: result.prUrl,
-        dependents: disposition.dependents,
+        dependents,
+        late_dependents: lateDependents,
       });
       if (deps.escalateBlock) {
-        await deps.escalateBlock({ task, result, dependents: disposition.dependents });
+        await deps.escalateBlock({ task, result, dependents });
       }
       // The park below ends as soon as the task has no open PR, and a refusal by the environment opens none and spends no
       // attempt. It takes the same wait as a task nothing depends on: without it one task started 1,814 runs in three days.
       if (isEnvironmentalBlock(result.verdict, undefined)) {
         environmentalBlocksThisRun.set(task.id, daemonClock.now());
         report("dispatch.blocked_independent", {
+          ...blockPlans,
           task_id: task.id,
           task: task.id,
           verdict: result.verdict,
           pr_url: result.prUrl,
           run_id: result.runId,
           environmental: true,
-          dependents: disposition.dependents,
+          dependents,
         });
       }
       return {
         kind: "genuine_blocker",
-        detail: `${task.id} → ${result.verdict}${result.prUrl ? ` (${result.prUrl})` : ""} — blocks ${disposition.dependents.join(", ")}`,
-        dependents: disposition.dependents,
+        detail: `${task.id} → ${result.verdict}${result.prUrl ? ` (${result.prUrl})` : ""} — blocks ${dependents.join(", ")}`,
+        dependents,
       };
     }
     merged.push(task.id);
