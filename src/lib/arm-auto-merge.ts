@@ -3625,7 +3625,7 @@ export function logArmAttribution(
     : {};
   const observation = directMergePreflight?.planPrMergeability;
   if (observation?.settleMs !== undefined) {
-    log("automerge.plan_pr_mergeability_settled", { task_id: taskId, pr_number: prNumber, pr_url: prUrl, lane,
+    log("automerge.plan_pr_mergeability_settled", { task_id: taskId, pr_number: prNumber, lane,
       prior_head_sha: directMergePreflight?.priorHeadSha ?? extra.head_sha, settle_ms: observation.settleMs,
       behind_by: observation.behindBy, mergeability_wait_ms: observation.waitMs, mergeability_wait_source: observation.waitSource });
   }

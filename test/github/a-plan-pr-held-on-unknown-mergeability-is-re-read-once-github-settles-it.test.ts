@@ -90,7 +90,7 @@ describe("test/github/a-plan-pr-held-on-unknown-mergeability-is-re-read-once-git
     assert.equal(settled?.mergeability_wait_source, "fallback");
     assert.equal(settled?.mergeability_wait_ms, 6_000);
     assert.equal(settled?.lane, "review");
-    assert.equal(settled?.pr_url, PR);
+    assert.equal(settled?.pr_url, undefined, "a PR address would make it a cost row");
     const next = scenario(time, rows, { settleRead: 8 });
     assert.equal(next.run().outcome, "direct-merged");
     assert.deepEqual(next.sleeps, [2_000, 2_000, 2_000, 2_000, 4_000, 8_000, 1_000]);
