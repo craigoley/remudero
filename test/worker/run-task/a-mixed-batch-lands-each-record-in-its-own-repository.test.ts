@@ -8,6 +8,7 @@ import { machineShardHeaderLines } from "#src/lib/machine-filing.js";
 import { runMachineFilingJudge, type MachineJudgePorts } from "#src/lib/machine-filing-judge.js";
 import type { OpsCatalogSnapshot } from "#src/lib/ops-catalog-source.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
+import { probeProofSandbox } from "#src/lib/review.js";
 import { DEFAULT_RISK_POLICY } from "#src/lib/risk-judge.js";
 import { GIT_REPO_FIXTURE_IDENTITY, originWithClone, type GitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
@@ -23,6 +24,10 @@ const record = (id: string): string => [
   "  files:", `    - ${FILE}`, "  acceptance:", `    - claim: the remedy for ${id} is recorded`,
   `      proof: "grep: ${id} in ${FILE}"`, "",
 ].join("\n");
+
+/** W1-T11763: a host whose proof sandbox cannot start holds a landing in a repository that has no plan lint, as these are. */
+const sandbox = probeProofSandbox();
+const skip = sandbox.mode === "bwrap" ? false : `this host holds these landings: ${sandbox.reason}`;
 
 type PullRequest = { repository: string; url: string; branch: string; sha: string; paths: string[]; merged: boolean };
 const heads = (origin: GitRepo) => origin.git("for-each-ref", "--format=%(refname:short)", "refs/heads").split("\n").sort();
@@ -113,7 +118,7 @@ function assertPublicLanding(fx: ReturnType<typeof mixedBatch>, url: string | un
   return pr;
 }
 
-test("W1-T18611 criterion 2: a mixed batch lands its public record as one public pull request", async t => {
+test("W1-T18611 criterion 2: a mixed batch lands its public record as one public pull request", { skip }, async t => {
   const fx = mixedBatch(t, true);
   const plan = await fx.ports.plan();
   assert.deepEqual(plan.tasks.map(task => task.id).sort(), [PUBLIC_ID, OPS_ID].sort());
@@ -126,7 +131,7 @@ test("W1-T18611 criterion 2: a mixed batch lands its public record as one public
   assert.deepEqual(heads(fx.ops.origin), ["main"], "the ops ruling waits for its own landing");
 });
 
-test("W1-T18611 criterion 3: with a named destination the ops record lands only in the ops repository", async t => {
+test("W1-T18611 criterion 3: with a named destination the ops record lands only in the ops repository", { skip }, async t => {
   const fx = mixedBatch(t, true);
   const first = await fx.run();
   const publicPr = assertPublicLanding(fx, first.prUrl);
@@ -145,7 +150,7 @@ test("W1-T18611 criterion 3: with a named destination the ops record lands only 
   assertPublicLanding(fx, first.prUrl);
 });
 
-test("W1-T18611 criterion 4: without a named destination the ops record is held and the ops origin is not written", async t => {
+test("W1-T18611 criterion 4: without a named destination the ops record is held and the ops origin is not written", { skip }, async t => {
   const fx = mixedBatch(t, false);
   const plan = await fx.ports.plan();
   assert.deepEqual(plan.tasks.map(task => task.id).sort(), [PUBLIC_ID, OPS_ID].sort());
