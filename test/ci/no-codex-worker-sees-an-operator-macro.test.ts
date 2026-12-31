@@ -8,6 +8,15 @@ import { makeTempDir } from "#src/lib/tmp.js";
 import { WORKER_HOME_SYMLINKS } from "#src/lib/worker-home.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
+// @ts-expect-error The JavaScript generator is outside the TypeScript project.
+const { main } = (await import("#scripts/generate-macro-skills.mjs")) as {
+  main: (argv: string[], deps: {
+    tablePath?: string;
+    log?: (message: string) => void;
+    error?: (message: string) => void;
+  }) => number;
+};
+
 // @ts-expect-error The JavaScript gate is outside the TypeScript project.
 const { isOperatorOnlyMacroTable } = (await import("#scripts/prompt-surface-gate.mjs")) as {
   isOperatorOnlyMacroTable: (
@@ -35,6 +44,32 @@ function install(home: string, ...args: string[]) {
   assert.ifError(result.error);
   return result;
 }
+
+test("the default macro check verifies the generated Claude skills", () => {
+  const log: string[] = [];
+  const errors: string[] = [];
+  const status = main(["--check"], {
+    log: (message) => log.push(message),
+    error: (message) => errors.push(message),
+  });
+  assert.equal(status, 0, errors.join("\n"));
+  assert.deepEqual(log, [`macro-skills:check: OK — ${macros.length} generated skill(s) match settings/macros.yaml.`]);
+});
+
+test("the Codex installer refuses a macro name containing a path separator", (t) => {
+  const home = operatorHome(t);
+  const tablePath = join(home, "macros.yaml");
+  writeFileSync(tablePath, "macros:\n  - name: invalid/name\n    summary: Example\n    expansion: Example instruction\n");
+  const skills = join(home, "skills");
+  const errors: string[] = [];
+  const status = main([`--codex-home=${skills}`], {
+    tablePath,
+    error: (message) => errors.push(message),
+  });
+  assert.equal(status, 1);
+  assert.deepEqual(errors, ["invalid Codex macro name: invalid/name"]);
+  assert.equal(existsSync(skills), false);
+});
 
 test("W1-T13755 criterion 1: the operator npm command installs each explicit-only macro under HOME", (t) => {
   const home = operatorHome(t);
