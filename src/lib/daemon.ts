@@ -315,6 +315,7 @@ interface ClaimHeldRefusal {
   readonly refusedAtMs: number;
   readonly holder?: string;
   readonly holderIdentity?: string;
+  readonly renewalIntervalMs?: number;
 }
 
 const CLAIM_DROP_STEPS: ReadonlySet<string> = new Set(["dispatch.claim_released", "dispatch.claim_reclaimed"]);
@@ -324,22 +325,40 @@ function ledgerRow(raw: string): Record<string, unknown> | undefined {
   catch (error) { void error; /* a torn row is no evidence either way */ return undefined; }
 }
 
+function claimRowHolder(row: Record<string, unknown>, readLegacyReason: boolean): string | undefined {
+  if (typeof row.holder === "string") return row.holder;
+  // The claim-stall reader still correlates older rows written before the holder field existed.
+  return readLegacyReason ? /\(held by ([0-9a-f]{7,64})\)/.exec(String(row.reason ?? ""))?.[1] : undefined;
+}
+
+function claimRenewalIntervalMs(renewals: unknown): number | undefined {
+  if (!Array.isArray(renewals)) return undefined;
+  const timestamps = [...new Set(renewals.flatMap((value: unknown) => typeof value === "string" ? [Date.parse(value)] : [])
+    .filter(Number.isFinite))].sort((a, b) => a - b);
+  return medianOf(timestamps.slice(1).map((at, i) => at - timestamps[i]!));
+}
+
 /** W1-T13242: set only when this run met a `taken` claim and did not drop it (a dropped claim holds nothing). */
-function claimHeldRefusalFrom(lines: readonly string[], taskId: string, runId: string): ClaimHeldRefusal | undefined {
+function claimHeldRefusalFrom(lines: readonly string[], taskId: string, runId: string, readLegacyReason = false): ClaimHeldRefusal | undefined {
   const rows = lines.filter((raw) => raw.includes(runId)).flatMap((raw) => {
     const row = ledgerRow(raw);
     return row && row.run_id === runId && row.task_id === taskId ? [row] : [];
   });
   const taken = rows.find((row) => row.step === "dispatch.claim" && row.outcome === "taken" && typeof row.ref === "string");
   if (taken === undefined || rows.some((row) => CLAIM_DROP_STEPS.has(String(row.step)) && row.dropped === true)) return undefined;
-  const holder = /\(held by ([0-9a-f]{7,64})\)/.exec(String(taken.reason ?? ""))?.[1];
-  const judged = rows.find((row) => typeof row.holder === "string" && /^\d+@\S+$/.test(row.holder));
+  const rowHolder = claimRowHolder(taken, readLegacyReason);
+  const judged = rows.find((row) => row.step === "dispatch.claim_unrenewed" && row.ref === taken.ref &&
+    (rowHolder === undefined || row.sha === rowHolder) && typeof row.holder === "string" && /^\d+@\S+$/.test(row.holder));
+  const holder = rowHolder ?? (typeof judged?.sha === "string" ? judged.sha : undefined);
+  const holderIdentity = typeof taken.holder_pid === "number" && typeof taken.holder_host === "string"
+    ? `${taken.holder_pid}@${taken.holder_host}` : judged?.holder as string | undefined;
   const refusedAtMs = typeof taken.ts === "string" ? Date.parse(taken.ts) : NaN;
   return {
     ref: taken.ref as string,
     refusedAtMs,
-    ...(holder !== undefined ? { holder } : {}),
-    ...(judged !== undefined ? { holderIdentity: judged.holder as string } : {}),
+    holder,
+    holderIdentity,
+    renewalIntervalMs: claimRenewalIntervalMs(taken.holder_renewals),
   };
 }
 
@@ -1437,7 +1456,7 @@ export function decideClaimStall(
       });
     } else if (gapBound !== undefined) {
       const first = rows.find((row) => row.step === "dispatch.claim" && row.outcome === "taken" && row.ref === held.ref &&
-        typeof row.reason === "string" && row.reason.includes(`(held by ${held.holder})`) && typeof row.ts === "string");
+        claimRowHolder(row, true) === held.holder && typeof row.ts === "string");
       const firstAt = Date.parse(String(first?.ts));
       if (!Number.isFinite(firstAt)) continue;
       const claimAgeMs = Math.max(0, nowMs - firstAt);
@@ -8093,7 +8112,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   };
 
   // Block reasoning shared by solo and multi-lane dispatch: pass the rebound plan and return a disposition so siblings finish bookkeeping before a subtree
-  // parks. Use the raw reader (the tick snapshot predates the run). Claims promise no renewal cadence, so environmental cooldown bounds it. Forensics:
+  // parks. Use the raw reader (the tick snapshot predates the run). Forensics:
   // docs/forensics/daemon.md.
   const deferClaimHeldTask = (taskId: string, runId: string, report: typeof emitLog): void => {
     if (ledgerReader === undefined) return;
@@ -8107,7 +8126,10 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     }
     if (refusal === undefined) return;
     const nowMs = daemonClock.now();
-    const untilMs = nowMs + ENVIRONMENTAL_BLOCK_COOLDOWN_MS;
+    const { renewalIntervalMs } = refusal;
+    // Wait three median renewal intervals to allow for a delayed renewal before trying again.
+    const boundMs = renewalIntervalMs === undefined ? ENVIRONMENTAL_BLOCK_COOLDOWN_MS : 3 * renewalIntervalMs;
+    const untilMs = nowMs + boundMs;
     claimHeldDeferrals.set(taskId, { ref: refusal.ref, sinceMs: Number.isFinite(refusal.refusedAtMs) ? refusal.refusedAtMs : nowMs, untilMs });
     report("dispatch.claim_held_deferred", {
       task_id: taskId,
@@ -8117,8 +8139,9 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       holder: refusal.holder ?? null,
       ...(refusal.holderIdentity !== undefined ? { holder_identity: refusal.holderIdentity } : {}),
       deferred_until: fixedClock(untilMs).iso(),
-      bound_ms: ENVIRONMENTAL_BLOCK_COOLDOWN_MS,
-      bound_basis: "environmental_cooldown",
+      bound_ms: boundMs,
+      bound_basis: renewalIntervalMs === undefined ? "environmental_cooldown" : "claim_renewal_cadence",
+      ...(renewalIntervalMs === undefined ? {} : { renewal_interval_ms: renewalIntervalMs }),
     });
   };
 
@@ -8129,7 +8152,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     if (result.verdict === "blocked_inflight" || result.verdict === "blocked_git_fetch") {
       let refusal: ClaimHeldRefusal | undefined;
       try {
-        refusal = ledgerReader === undefined ? undefined : claimHeldRefusalFrom(ledgerReader(), task.id, result.runId);
+        refusal = ledgerReader === undefined ? undefined : claimHeldRefusalFrom(ledgerReader(), task.id, result.runId, true);
       } catch (error) {
         report("dispatch.claim_stall.evidence_unreadable", { task: task.id, run_id: result.runId,
           error: String((error as Error)?.message ?? error).slice(0, 300) });

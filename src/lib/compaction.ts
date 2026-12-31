@@ -176,6 +176,7 @@ export function ratchetContractLines({ shellless = false }: { shellless?: boolea
    * Describe both indirectly rather than weakening those assertions.
    */
   return [
+    ...(shellless ? [] : [
     "- BEFORE YOUR FIRST PUSH, run the two CHEAP ratchets over your own change — seconds, not",
     "  minutes, and the single most common reason a fleet build lands red:",
     "    npm run --silent comment-load-signal",
@@ -183,6 +184,7 @@ export function ratchetContractLines({ shellless = false }: { shellless?: boolea
     "  If either BLOCKS it prints the exact JSON line to write into its baseline file, and calls",
     "  recording 'an ordinary, reviewed outcome, not a defeat'. Record it in THIS commit and re-run",
     "  until both print OK. Deliberate growth is expected; leaving it unrecorded is not.",
+    ]),
     ...UNRECORDABLE_RATCHET_LINES,
     // W1-T19509: a worker without a shell cannot run the verb, so it is told who does and what that leaves unmeasured.
     ...(shellless ? [

@@ -53,7 +53,9 @@ test("W1-T14915 criterion 2: a guarded invariant gets no warn and existing check
   const grepProved = task({ proof: "grep: keep-buckets in src/a.ts" });
   for (const t of [guarded, credited, grepProved]) assert.deepEqual(warns(t, ON), []);
   assert.deepEqual(warns(task({}), {}), [], "silent outside the changed-task pass");
-  const others = (t: Task) => lintTask(t, ON).violations.filter((v) => v.check !== "invariant-unguarded");
+  // W1-T14168: a guard gets its own warn about the PR body, so that one is left out beside this check's.
+  const ownWarns: readonly string[] = ["invariant-unguarded", "guard-review-rests-on-body"];
+  const others = (t: Task) => lintTask(t, ON).violations.filter((v) => !ownWarns.includes(v.check));
   assert.deepEqual(others(task({})), others(guarded), "every other check reads the same with or without the guard");
   assert.equal(lintTask(guarded, ON).violations.some((v) => v.check === "invariant-unguarded"), false);
 });

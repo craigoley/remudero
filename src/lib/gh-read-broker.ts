@@ -1851,8 +1851,27 @@ export function runGhDirect(args: string[]): Promise<number> {
   });
 }
 
-function writeGhCommandOutput(stream: "stdout" | "stderr", text: string): void {
-  process[stream].write(text);
+async function writeGhCommandOutput(stream: "stdout" | "stderr", text: string): Promise<void> {
+  const target = process[stream];
+  if (target.destroyed) return;
+  await new Promise<void>((resolve) => {
+    const onError = (error: NodeJS.ErrnoException) => {
+      if (error.code !== "EPIPE" && error.code !== "ERR_STREAM_DESTROYED") throw error;
+    };
+    target.on("error", onError);
+    let finishing = false;
+    const finish = () => {
+      if (finishing) return;
+      finishing = true;
+      // Node emits a write error after its callback; keep the listener through that event.
+      setImmediate(() => {
+        target.removeListener("error", onError);
+        resolve();
+      });
+    };
+    // An accepted write needs no drain wait, including writers that complete synchronously.
+    if (target.write(text, finish)) finish();
+  });
 }
 
 /** `rmd gh [--class c] [--fresh] -- <gh args>`: preserves `gh` stdout and exit status. */
@@ -1861,7 +1880,7 @@ export async function ghCommand(
   env: NodeJS.ProcessEnv = process.env,
   runDirect: (args: string[]) => number | Promise<number> = runGhDirect,
   read: GhBrokerClientRead = brokerGhReadAs,
-  write = writeGhCommandOutput,
+  write: (stream: "stdout" | "stderr", text: string) => void = writeGhCommandOutput,
   // A caller that captures stderr can opt in. Otherwise it could consume the CLI's one warning.
   checkout = write === writeGhCommandOutput ? resolve(import.meta.dirname, "../..") : undefined,
 ): Promise<number> {
@@ -1869,7 +1888,7 @@ export async function ghCommand(
   const err = (t: string) => write("stderr", t);
   const dash = rest.indexOf("--");
   if (dash < 0) {
-    err(`${GH_COMMAND_USAGE}\n`);
+    await err(`${GH_COMMAND_USAGE}\n`);
     return 2;
   }
   let cls = defaultGhBrokerClass(env);
@@ -1881,38 +1900,38 @@ export async function ghCommand(
     else if (flags[i] === "--class" && isGhBrokerClass(flags[i + 1])) cls = flags[(i += 1)] as GhBrokerClass;
     else if (flags[i] === "--client" && isGhBrokerClient(flags[i + 1])) client = flags[(i += 1)] as GhBrokerClient;
     else {
-      err(`${GH_COMMAND_USAGE}\n`);
+      await err(`${GH_COMMAND_USAGE}\n`);
       return 2;
     }
   }
   const args = rest.slice(dash + 1);
   if (args.length === 0) {
-    err(`${GH_COMMAND_USAGE}\n`);
+    await err(`${GH_COMMAND_USAGE}\n`);
     return 2;
   }
   // A READ CLIENT. A write (the one write rule, ghArgvIsWrite) or any `auth` call is refused, never run:
   // run here it would pass hooks/deny-floor.sh's gh rules, which judge the command a session typed.
   const cwd = process.cwd();
   if (args[0] === "auth" || ghArgvIsWrite(args, { cwd })) {
-    err(`rmd gh: refused - rmd gh serves GitHub reads only, and \`gh ${args.slice(0, 2).join(" ")}\` is ${args[0] === "auth" ? "an auth call" : "a write"}.\n`);
-    err("  Run it as a plain `gh` call, where the deny floor judges it.\n");
+    await err(`rmd gh: refused - rmd gh serves GitHub reads only, and \`gh ${args.slice(0, 2).join(" ")}\` is ${args[0] === "auth" ? "an auth call" : "a write"}.\n`);
+    await err("  Run it as a plain `gh` call, where the deny floor judges it.\n");
     return 2;
   }
   const socketPath = apiUsesStdin(args) ? undefined : ghReadBrokerLive(env);
   const warning = checkout === undefined ? undefined : await installedBrokerWarning(env, checkout);
-  if (warning !== undefined) err(warning);
+  if (warning !== undefined) await err(warning);
   if (socketPath === undefined) return runDirect(args);
   try {
     const result = await read(socketPath, args, {
       class: cls, client: client ?? defaultGhBrokerClient(cls, env), caller: ghBrokerCallerId(env), fresh, cwd, repo: resolvePorcelainRepo(args, env),
       onProgress: (p) => err(`gh-broker: queued, position ${p.position}, about ${Math.ceil(p.expectedWaitMs / 1000)}s\n`),
     });
-    out(result.stdout);
-    err(result.stderr);
+    await out(result.stdout);
+    await err(result.stderr);
     return result.exitCode;
   } catch (cause) {
     // The broker went away mid-read: answer the caller the old way rather than not at all.
-    err(`gh-broker: unreachable (${String((cause as Error)?.message ?? cause)}); running gh directly\n`);
+    await err(`gh-broker: unreachable (${String((cause as Error)?.message ?? cause)}); running gh directly\n`);
     return runDirect(args);
   }
 }
