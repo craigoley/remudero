@@ -86,7 +86,7 @@ test("W1-T14208 criterion 2: the final turn supplies its own reroute and one-tur
 });
 
 test("W1-T14208 criterion 3: an interrupted attempt only names a model observed in the current turn", () => {
-  const stdout = new CodexJsonlAccumulator();
+  const stdout = new CodexJsonlAccumulator(0);
   stdout.push(jsonl(turn(reroute(terra))));
   assert.deepEqual(stdout.observedServedModel(), { servedModel: terra });
   stdout.push(jsonl([start]));
