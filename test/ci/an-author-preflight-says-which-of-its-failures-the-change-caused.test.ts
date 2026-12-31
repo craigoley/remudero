@@ -1,5 +1,6 @@
 // W1-T13215: when an author preflight's affected tests end red, it runs only the failing files again at the merge base
 // and says, for each failing test, whether the base fails it too.
+// Attribution moves push eligibility only when every failing test is also red at the merge base (W1-T13272).
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
