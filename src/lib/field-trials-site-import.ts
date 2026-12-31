@@ -187,11 +187,30 @@ async function shipGuidance(siteDir: string, workDir: string, build: NonNullable
     const built = await build(before);
     if (built.state !== "candidate") return { state: "not-written", reason: built.reason, ...(built.copy ? { copy: built.copy } : {}) };
     const { releaseId } = built.guidance, told = { releaseId, copy: built.copy, overLimit: built.overLimit };
-    if (guidanceStands(before, built.guidance)) return { state: "not-written", reason: before === published ? "published-text-stands" : "open-pr-text-stands", ...told };
+    const stands = (guidance: ModelGuidance) => guidanceStands(before, guidance)
+      ? { state: "not-written" as const, reason: before === published ? "published-text-stands" : "open-pr-text-stands", ...told } : undefined;
+    const same = stands(built.guidance);
+    if (same) return same;
     const candidatePath = join(workDir, "model-guidance.json"), summaryPath = join(workDir, "model-guidance-summary.md");
-    writeFileSync(candidatePath, `${JSON.stringify(built.guidance, null, 2)}\n`, { mode: 0o600 });
-    const run = (deps.spawn ?? defaultStageSpawn)(process.execPath,
-      ["--experimental-strip-types", SITE_GUIDANCE_STAGE_SCRIPT, "--daily-stage", candidatePath, summaryPath], { cwd: siteDir });
+    const stage = (guidance: ModelGuidance) => {
+      rmSync(summaryPath, { force: true });
+      writeFileSync(candidatePath, `${JSON.stringify(guidance, null, 2)}\n`, { mode: 0o600 });
+      return (deps.spawn ?? defaultStageSpawn)(process.execPath,
+        ["--experimental-strip-types", SITE_GUIDANCE_STAGE_SCRIPT, "--daily-stage", candidatePath, summaryPath], { cwd: siteDir });
+    };
+    let run = stage(built.guidance);
+    if (run.status === SITE_STAGE_EXIT.refused) {
+      const accepted = await siteAccepted(built.guidance, siteDir, (guidance) => stage(guidance).status);
+      if (accepted !== undefined) {
+        const kept = new Set(accepted.models.map(({ modelId }) => modelId));
+        told.copy = built.copy.map((outcome) => { const card = built.guidance.models.find(({ modelId }) => modelId === outcome.modelId);
+          return card === undefined || kept.has(card.modelId) ? outcome
+            : { modelId: card.modelId, copy: "withheld", reason: `copy-lint: the site refuses this card: ${[card.role, ...card.cautions].join(" | ")}` }; });
+        const left = stands(accepted);
+        if (left) return left;
+        run = stage(accepted);
+      }
+    }
     if (run.status !== SITE_STAGE_EXIT.staged) {
       const said = run.stdout.trim().split("\n").at(-1) || run.stderr.trim();
       return { state: "not-written", reason: run.status === SITE_STAGE_EXIT.unchanged ? "unchanged" : `site-stage-exit-${run.status}: ${said}`, ...told };
@@ -199,7 +218,7 @@ async function shipGuidance(siteDir: string, workDir: string, build: NonNullable
     const files = await stagedFiles(siteDir);
     if (typeof files === "string") return { state: "not-written", reason: files, ...told };
     if (files.some((file) => file !== SITE_GUIDANCE_FILE)) return { state: "not-written", reason: `stage-wrote-more-than-guidance: ${files.join(", ")}`, ...told };
-    const summary = `${withPublicationLine(readFileSync(summaryPath, "utf8"), SITE_GUIDANCE_BRANCH).replace(/\n*$/, "\n\n")}${modelGuidanceLines(built.copy)}`;
+    const summary = `${withPublicationLine(readFileSync(summaryPath, "utf8"), SITE_GUIDANCE_BRANCH).replace(/\n*$/, "\n\n")}${modelGuidanceLines(told.copy)}`;
     if (withheld(readFileSync(join(siteDir, SITE_GUIDANCE_FILE), "utf8")) || withheld(summary)) {
       return { state: "not-written", reason: "names a model whose results may not be published yet", ...told };
     }
@@ -208,6 +227,23 @@ async function shipGuidance(siteDir: string, workDir: string, build: NonNullable
   } catch (error) {
     return { state: "not-written", reason: `guidance-failed: ${error instanceof Error ? error.message : String(error)}` };
   }
+}
+
+/**
+ * The release without the cards that the site refuses, or undefined when leaving cards out does not help. The site refuses a
+ * whole release for one card and does not say which, so each card is staged alone. Its own rules decide, so a word that the
+ * site refuses and core's list does not know costs that card and never the release.
+ */
+async function siteAccepted(guidance: ModelGuidance, siteDir: string, stage: (guidance: ModelGuidance) => number | null): Promise<ModelGuidance | undefined> {
+  const only = (ids: ReadonlySet<string>): ModelGuidance => ({ ...guidance, models: guidance.models.filter(({ modelId }) => ids.has(modelId)),
+    changes: guidance.changes.filter(({ modelId }) => ids.has(modelId)) });
+  const kept = new Set<string>();
+  for (const { modelId } of guidance.models) {
+    if (stage(only(new Set([modelId]))) !== SITE_STAGE_EXIT.staged) continue;
+    kept.add(modelId);
+    for (const args of [["reset", "--quiet", "--hard", "HEAD"], ["clean", "--quiet", "-fd"]]) await runGit(args, siteDir);
+  }
+  return kept.size === 0 || kept.size === guidance.models.length ? undefined : only(kept);
 }
 
 /** The PR body's account of the guidance: what moved, model by model, so the owner reviews exactly that. */
