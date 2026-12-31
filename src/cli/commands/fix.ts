@@ -6190,6 +6190,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               });
             readReason = held.reason;
             if (held.missing) {
+              const retryRowsStart = roundRows.length;
               const retried = await amendScope(paths, paths, priorHeadSha, false, {
                 lost_amendment_number: resumed.amendmentNumber, replaces_pinned: askedPins,
                 ...(Array.isArray(pendingScope.saved_paths) ? { saved_paths: pendingScope.saved_paths as string[] } : {}),
@@ -6199,7 +6200,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               deps.log("fix.commit_refused", { head_sha: priorHeadSha,
                 reason: `${retried.reason}: ${retried.detail}`, scope_amendment_detail: `NEEDS_SCOPE ${paths.join(",")}` });
               scopeRecoveryEvidence = `Scope amendment refused: ${retried.reason}: ${retried.detail}. Repair without editing ${paths.join(", ")}.`;
-              roundLedger = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
+              roundLedger = [...roundLedger, ...roundRows.slice(retryRowsStart)];
               break scopeResume;
             }
           }
