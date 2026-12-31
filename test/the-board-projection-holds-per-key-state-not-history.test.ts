@@ -929,6 +929,29 @@ test("W1-T19899 criterion 3: taskless removed facts are classified by the saved 
 
 });
 
+test("W1-T19899 criterion 3: a taskless PR disposition still affects a saved board", (t) => {
+  const w = world(t);
+  const disposition: Row = {
+    ts: at(NOW0 - 2_000), host: "h1", step: "sweep.disposed", pr_number: 1234,
+    pr_url: url(1234), disposition: "waiting", reason: "checks pending",
+  };
+  w.append([disposition]);
+  const copy = w.db.prepare(`INSERT INTO fact(ts, ts_ms, step, task_id, run_id, body)
+    SELECT ts, ts_ms, step, task_id, run_id, body FROM fact WHERE step = 'sweep.disposed' AND task_id IS NULL
+    ORDER BY ts_ms DESC, seq DESC LIMIT 1`).run();
+  assert.equal(copy.changes, 1, "control: the store has a taskless PR disposition to heal");
+  const removed = Number(w.db.prepare("SELECT max(seq) AS high FROM fact").get()!.high);
+  const saved = resuming(w);
+  drain(saved.board);
+  healBoardFacts(w, removed);
+
+  const next = resuming(w);
+  const read = next.board.update({ force: true, readerNowMs: w.clock.now() });
+  assert.equal(read.caughtUp, true);
+  assert.equal(read.newRows, Number(w.db.prepare("SELECT count(*) AS n FROM fact").get()!.n), "the removed disposition forces a full read");
+  assert.equal(next.said.find(({ step }) => step === "read_model.board_not_resumed")?.extra.reason, "facts_moved");
+});
+
 test("W1-T19899 criterion 3: a failed resume watch reports unreadable and cold-loads", (t) => {
   const w = world(t);
   const saved = resuming(w);
