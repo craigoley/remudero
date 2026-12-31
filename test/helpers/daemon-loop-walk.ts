@@ -317,7 +317,8 @@ export function namesIn(fn: Fn): readonly string[] {
   let body = referenceBodies.get(fn);
   if (body === undefined) {
     try {
-      body = valueReferenceText(fn.body);
+      // Apply the census's lexical filter to fixture bodies as well as the tracked source.
+      body = codeOnly(valueReferenceText(fn.body));
     } catch (error) {
       // Planted bodies may be fragments or use codeOnly's blanked template text.
       // Keep their names conservatively if they cannot be parsed.

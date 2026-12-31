@@ -28,10 +28,11 @@ import { parkedVerifyHumanCandidateTasks } from "#src/lib/measurement-cadence.js
 import { loadPlan, type Task } from "#src/lib/plan.js";
 import { readMergeCreditedTaskIdsAsync } from "#src/lib/status.js";
 import { buildOpenPrViewsAsync } from "#src/lib/tick-read-worker.js";
+import { namesIn } from "#test/helpers/daemon-loop-walk.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-import { codeOnly, factoryNames, loopCensusFunctions, loopReachable, MODULE_LOAD, namesIn, splitObjectLiteral, topLevelFunctions, type Fn } from "./helpers/daemon-loop-walk.js";
+import { codeOnly, factoryNames, loopCensusFunctions, loopReachable, MODULE_LOAD, splitObjectLiteral, topLevelFunctions, type Fn } from "./helpers/daemon-loop-walk.js";
 
 /** Loop-reachable functions that still call a synchronous spawn primitive or hand one over as a value,
  *  with the count recorded at build time (2026-10-10, f49ee17d3; re-recorded the same day on e91d490f1
@@ -238,8 +239,8 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   // daemonCommand > daemonCommandHost > buildAutoTriageDaemonHooks > triageCommand > triageCommandLocked
   // > publishTriageInPlanDestination > landFeedbackStatusContent > landContent > syncPreflightOf
   // > planPrPreflightAtCommit > planPrPreflight > defaultPreflightChecks > runInTree.
-  // Auto-triage can select an existing public feedback entry while new tasks go to the plan destination.
-  // If the proposal only adds a new task, publishTriageInPlanDestination passes { log } to the inline status writer.
+  // Auto-triage takes this path when it files a new task in the plan destination for a public feedback
+  // entry and moves no public task edits. The inline status writer receives no queue stateRoot.
   runInTree: 1,
   runMachineFilingJudge: 1,
   runNpmScriptViaSpawn: 1,
@@ -1006,6 +1007,8 @@ test("W1-T9736: a property sharing a sync function name is not loop reach", () =
     "await deps.syncThing();",
     "deps?.syncThing?.();",
     "const opts = { syncThing: runAsync };",
+    'const opts = { "syncThing": runAsync };',
+    'deps["syncThing"]();',
     "interface Deps { syncThing?: () => void }",
     "function caller(deps: { syncThing?: () => void }) { deps.syncThing?.(); }",
     "type Result = ReturnType<typeof syncThing>;",
@@ -1025,6 +1028,7 @@ test("W1-T9736: a value-position name and a bare call still reach", () => {
   };
   for (const body of [
     "const opts = { fallback: syncThing };",
+    'const opts = { "fallback": syncThing };',
     "const opts = { syncThing };",
     "syncThing();",
     "const run = deps.syncThing ?? syncThing;",
