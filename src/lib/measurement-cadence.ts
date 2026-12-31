@@ -5248,6 +5248,14 @@ function cadenceChildSpawn<Input>(opts: CadenceChildSpawnOptions, flag: string):
     } finally {
       if (stderrFd !== undefined) closeSync(stderrFd);
     }
+    // W1-T20369: a child that could not start says so in an `error` event, after the throw below.
+    child.once?.("error", (error) => {
+      try {
+        appendFileSync(logPath, `\n[${label} child: ${error.message}]\n`);
+      } catch {
+        // Best-effort, like the log itself.
+      }
+    });
     if (child.pid === undefined) throw new Error(`${label} child did not start`);
     const pid = child.pid;
     child.once?.("exit", (code, signal) => {

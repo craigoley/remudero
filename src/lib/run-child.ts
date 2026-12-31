@@ -968,11 +968,15 @@ export const defaultProbeSpawn: NonNullable<RunChildProbePorts["spawn"]> = (comm
     cwd: options.cwd, env: withoutTestRunnerGuard(process.env), stdio: ["ignore", "ignore", "pipe"],
   });
 
-export const defaultRunChildSpawn: NonNullable<SpawnRunChildPorts["spawn"]> = (command, args, options) =>
-  nodeSpawn(command, [...args], {
+export const defaultRunChildSpawn: NonNullable<SpawnRunChildPorts["spawn"]> = (command, args, options) => {
+  const child = nodeSpawn(command, [...args], {
     cwd: options.cwd, env: withoutTestRunnerGuard(options.env), detached: true,
     stdio: ["ignore", "ignore", options.stderrFd, options.offerPipe ? "pipe" : "ignore", ...(options.verdictPipe ? ["pipe" as const] : [])],
   });
+  // W1-T20369: a child that could not start has no pid, and spawnRunChild reports that. Its `error` event comes later.
+  child.on("error", () => {});
+  return child;
+};
 
 export const RUN_CHILD_OPS_BLOBS_UNSENT_STEP = "run_child.ops_blobs_unsent";
 

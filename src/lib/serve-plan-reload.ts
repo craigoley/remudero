@@ -96,7 +96,10 @@ const PLAN_RELOAD_WORKER_KIND = "remudero-serve-plan-reload" as const;
 
 function gitAsync(repoDir: string, args: string[], stdin?: string): Promise<string> {
   const command = execFileLoopBounded("git", ["-C", repoDir, ...args], { encoding: "utf8", maxBuffer: 1 << 26, timeout: PLAN_RELOAD_TIMEOUT_MS });
-  if (stdin !== undefined) command.child.stdin?.end(stdin);
+  if (stdin !== undefined) {
+    command.child.stdin?.on("error", () => { /* Reason: git ended before it read its input; its exit reports it. */ });
+    command.child.stdin?.end(stdin);
+  }
   return command.then(({ stdout }) => stdout);
 }
 
