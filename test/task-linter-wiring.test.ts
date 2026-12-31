@@ -768,7 +768,7 @@ function classifyPlanPorcelainDelta(before: string, after: string):
   return {
     status: "pre_existing",
     paths: afterPaths,
-    message: `This plan dirt predates this suite and was already present at startup\n${afterPaths.join("\n")}`,
+    message: `This plan dirt predates this suite and was already present at startup (not a regression in this file)\n${afterPaths.join("\n")}`,
   };
 }
 
@@ -778,7 +778,7 @@ test("a before-snapshot identical to after classifies as pre-existing dirt", () 
   assert.deepEqual(classifyPlanPorcelainDelta(snapshot, snapshot), {
     status: "pre_existing",
     paths: [path],
-    message: `This plan dirt predates this suite and was already present at startup\n${path}`,
+    message: `This plan dirt predates this suite and was already present at startup (not a regression in this file)\n${path}`,
   });
 });
 
