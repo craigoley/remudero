@@ -48,17 +48,37 @@ export async function lintPlanForReview(
       ...(options.codeRoot === undefined ? [] : ["--code-root", options.codeRoot])],
       undefined, { log: options.log });
     options.log?.(CHILD_ENTRY_SPAWNED_STEP, childEntrySpawnedRow("run-task", "lint-plan", launch));
-    const result = await run(launch.argv, { cwd: harnessRoot, signal: options.signal });
-    if (options.signal?.aborted) return { ran: false, reason: "lint-plan aborted", aborted: true };
-    if (result.error) return { ran: false, reason: `lint-plan could not start: ${result.error.message}` };
-    if (result.signal) return { ran: false, reason: `lint-plan killed by ${result.signal}` };
-    if (result.status === null) return { ran: false, reason: "lint-plan exited without a status" };
-    const lines = `${result.stdout}\n${result.stderr}`.split(/\r?\n/);
-    const outcome = planLintOutcomeFromOutput(result.status, lines, mergeBase, existsSync(join(headCheckoutDir, "plan", "tasks.d")));
-    return outcome.ran ? outcome : planLintUnreadable(outcome, result, options.log);
+    // W1-T20355: a lint that crashed before its summary judged nothing, so it runs once more. One ledger row either way.
+    let crashed: PlanLintChildResult | undefined;
+    for (;;) {
+      const result = await run(launch.argv, { cwd: harnessRoot, signal: options.signal });
+      if (options.signal?.aborted) return { ran: false, reason: "lint-plan aborted", aborted: true };
+      if (result.error) return { ran: false, reason: `lint-plan could not start: ${result.error.message}` };
+      if (result.signal) return { ran: false, reason: `lint-plan killed by ${result.signal}` };
+      if (result.status === null) return { ran: false, reason: "lint-plan exited without a status" };
+      const lines = `${result.stdout}\n${result.stderr}`.split(/\r?\n/);
+      const outcome = planLintOutcomeFromOutput(result.status, lines, mergeBase, existsSync(join(headCheckoutDir, "plan", "tasks.d")));
+      if (outcome.ran) {
+        if (crashed) logPlanLintUnreadable(crashed, "crashed once, then ran", options.log, { recovered: true });
+        return outcome;
+      }
+      if ("refused" in outcome || crashed) return planLintUnreadable(outcome, result, options.log);
+      crashed = result;
+    }
   } catch (e) {
     return { ran: false, reason: `lint-plan threw: ${String((e as Error).message).split("\n")[0]}` };
   }
+}
+
+function logPlanLintUnreadable(
+  result: PlanLintChildResult,
+  reason: string,
+  log: ((step: string, extra?: Record<string, unknown>) => void) | undefined,
+  extra: Record<string, unknown> = {},
+): string {
+  const tail = formatTail(result.stdout, result.stderr, 20, 2000);
+  log?.(PLAN_LINT_UNREADABLE_STEP, { exit_status: result.status, signal: result.signal ?? null, reason, tail, ...extra });
+  return tail;
 }
 
 /** W1-T11225: the ledger step that keeps what a lint child printed when it finished with no summary. */
@@ -70,15 +90,16 @@ const PLAN_LINT_PRINTED_MAX = 160;
  * so "lint-plan exited 1 with no summary" (wreckterra#6, remudero-site#359) named no cause anyone could read. Ledger the
  * redacted, bounded tail under its own step, and end the reason with the last line the child printed, even when that line
  * is the `### rmd lint-plan:` line the reason was read from. A child that printed nothing keeps its reason unchanged.
+ * W1-T20355: a crash ends in stack frames, which name no cause, so the line above them is the one the reason carries.
  */
 function planLintUnreadable(
   outcome: Extract<PlanLintOutcome, { ran: false }>,
   result: PlanLintChildResult,
   log: ((step: string, extra?: Record<string, unknown>) => void) | undefined,
 ): PlanLintOutcome {
-  const tail = formatTail(result.stdout, result.stderr, 20, 2000);
-  log?.(PLAN_LINT_UNREADABLE_STEP, { exit_status: result.status, signal: result.signal ?? null, reason: outcome.reason, tail });
-  const last = tail.split("\n").filter((line) => line.trim() !== "").at(-1);
+  const tail = logPlanLintUnreadable(result, outcome.reason, log);
+  const printedLines = tail.split("\n").filter((line) => line.trim() !== "");
+  const last = printedLines.findLast((line) => !/^\s+at /.test(line)) ?? printedLines.at(-1);
   if (last === undefined) return outcome;
   const printed = last.length > PLAN_LINT_PRINTED_MAX ? `${last.slice(0, PLAN_LINT_PRINTED_MAX - 1)}…` : last;
   return { ...outcome, reason: `${outcome.reason}; it printed: ${printed}` };

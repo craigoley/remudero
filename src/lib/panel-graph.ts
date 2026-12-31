@@ -11,7 +11,7 @@ import { adoptionFindingGone, adoptionLatestPath, readAdoptionLatest, planTaskLa
 import { createHash, randomUUID } from "node:crypto";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { inboxBoardReferents } from "./inbox-board-referents.js";
-import { closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { execFileSync, spawn } from "node:child_process";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { SHARE_ENV, Worker } from "node:worker_threads";
@@ -4194,6 +4194,8 @@ export function ratifyCliGateway(repoRoot: string, logDir: string, seams?: Ratif
     const log = openLog(label);
     try {
       const child = spawn(rmdBin, args, { cwd: repoRoot, detached: true, stdio: ["ignore", log.fd, log.fd], env: { ...process.env, [COPIED_GH_TOKEN_ENV]: "1" } });
+      // W1-T20369: nothing waits for this child, so a failed start is said where its output would have been.
+      child.once("error", (error) => appendFileSync(join(logDir, log.name), `could not start ${args[0]}: ${error.message}\n`));
       child.unref();
     } finally {
       closeSync(log.fd);
