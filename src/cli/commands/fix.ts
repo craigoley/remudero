@@ -3584,6 +3584,7 @@ function spawnFixWorkerWithActivity(opts: FixRungOptions, host: FixCommandHost):
     try {
       recordActivity = host.fixWorkerActivityObserver({ ledgerPath: opts.deps.ledgerPath, runId: ctx.runId, taskId: ctx.taskId }, args, () => assignment);
     } catch (error) {
+      // An observer that cannot start never stops the repair it would have watched.
       stopRecording(error);
     }
     try {

@@ -7926,8 +7926,8 @@ export function fixWorkerReceipt(
       throw error;
     }
   }, workerBoundaryStack, work);
-  // Tail ONLY: the capped ring and its best-effort write, never the per-event worker.activity rows a
-  // build's full sensor appends, so a frequent fix lane adds no ledger volume for this.
+  // Tail ONLY: the capped ring and its best-effort write. The worker.activity rows of a round come from
+  // {@link fixWorkerActivityObserver}, with a build's fields and limits.
   const tailRoot = typeof tail?.root === "string" && tail.root.length > 0 ? tail.root : undefined;
   const tailPath = tailRoot ? join(tailRoot, "state", "runs", `${workerRunId}.tail`) : undefined;
   const tailField = tailPath ? { worker_tail: join("state", "runs", `${workerRunId}.tail`) } : {};
