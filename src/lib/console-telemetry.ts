@@ -41,6 +41,7 @@ export interface ConsoleLatencyRecord {
   view: string;
   key: string;
   cause: "body" | "judge" | "hello" | "poll";
+  servedFrom?: "durable";
   /** The serve-clock time the view event was emitted, when the update came from one. */
   emittedAt?: string;
   transportMs?: number;
@@ -79,6 +80,10 @@ export function validateTelemetryBatch(body: unknown): { ok: true; records: Cons
     if (r.clockOffsetMs !== undefined) {
       if (typeof r.clockOffsetMs !== "number" || !Number.isFinite(r.clockOffsetMs)) return { ok: false, reason: `records[${i}].clockOffsetMs must be a number` };
       record.clockOffsetMs = Math.round(r.clockOffsetMs);
+    }
+    if (r.servedFrom !== undefined) {
+      if (r.servedFrom !== "durable") return { ok: false, reason: `records[${i}].servedFrom must be durable` };
+      record.servedFrom = r.servedFrom;
     }
     out.push(record);
   }
