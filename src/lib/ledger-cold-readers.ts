@@ -41,8 +41,6 @@ function declare(cold: LedgerColdValue, reason: string, sites: Record<string, st
 export const LEDGER_COLD_READERS_FILE = "src/lib/ledger-cold-readers.ts";
 
 export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
-  { file: "src/lib/pr-recovery-recorder.ts", site: "readRecoveryHistory", cold: "refuses",
-    reason: "both the initial read and locked current read must be complete, with no coldExcluded, before any recovery is appended" },
   { file: "scripts/box-cost-report.ts", site: "boxCostReport", cold: "refuses",
     reason: "onColdExcluded marks the read incomplete, so the report throws instead of printing partial window aggregates" },
   { file: "src/lib/docs-gardener.ts", site: "docsGardenPass", cold: "refuses",
