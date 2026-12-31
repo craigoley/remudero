@@ -81,7 +81,7 @@ import type { ChildEntryStoreOptions } from "../../lib/child-entry-argv.js";
 import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, failingWithoutLeftOutFiles, keepSuiteProofPasses, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
 import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter.js";
 import { brokenOlderTests, buildMayAskForTests, buildTestsToAskFor } from "../../lib/build-test-scope.js";
-import { HANDED_START_STEP, handedStartBranch, handedStartPrompt, removeHandedStart, takeHandedStart, type HandedStart } from "../../lib/handed-start.js";
+import { HANDED_START_STEP, handedStartBranch, handedStartPrompt, readHandedStart, removeHandedStart, startInBuild, type HandedStart, type StartInBuild } from "../../lib/handed-start.js";
 import { buildScopeSourceCommit, findTaskShard, isUngrantableInstrumentPath, requestOpsScopeAmendment, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, scopeRecoveryNotes, keepScopeRecoveryNotes, restoreBuildScopeRecovery, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger } from "../../lib/ledger.js";
@@ -5509,6 +5509,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   let restoredReconcile: { mainSha: string; paths: string[]; merged?: true } | undefined;
   let reopenedRefusedBuild = false;
   let handedStart: HandedStart | undefined;
+  let draft: StartInBuild | undefined;
   let reconcilePrompt = "";
   let modePrompt = "\nMode: STARTING FRESH. No checkpoint of earlier work was restored into your worktree.\n";
   /** W1-T10752: the install-input hash `node_modules` was last provisioned for. Set once the worktree exists. */
@@ -6172,14 +6173,14 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // Work that this task's own builds saved is newer than a start, so a start serves the first build alone.
     if (!checkpoint && !scopeRecovery) {
       try {
-        handedStart = await takeHandedStart(taskId, task.files ?? [], (args) => hostWorktreeGitAsync(worktreePath, args));
-        if (handedStart) log(HANDED_START_STEP, { ...handedStart, source_head_sha: handedStart.headSha });
+        handedStart = await readHandedStart(taskId, task.files ?? [], (args) => hostWorktreeGitAsync(worktreePath, args));
+        if (handedStart?.outcome === "ready") {
+          draft = startInBuild(handedStart, (args) => hostWorktreeGit(worktreePath, args), (row) => log(HANDED_START_STEP, row));
+        } else if (handedStart) log(HANDED_START_STEP, { ...handedStart, source_head_sha: handedStart.headSha });
       } catch (error) {
         // deliberate: a start that can't be read costs the draft, never the build.
         log(HANDED_START_STEP, { outcome: "unread", branch: handedStartBranch(taskId), error: String((error as Error)?.message ?? error) });
       }
-      modePrompt = handedStartPrompt(handedStart) ?? modePrompt;
-      if (handedStart?.outcome === "used") reprovisionInstallIfDrifted("handed_start");
     }
     let scopeRecoveryPrompt = "";
     if (restoredCheckpoint) {
@@ -6530,7 +6531,16 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, BRANCH_NAME_CONTRACT_PART,
       SELF_FORECAST_REPORT_CONTRACT, PAPERCUT_REPORT_CONTRACT,
     ].join("\n");
-    const prompt = `${renderedImplementPrompt}${reconcilePrompt}${modePrompt}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
+    const promptInMode = (mode: string): string =>
+      `${renderedImplementPrompt}${reconcilePrompt}${mode}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
+    let prompt = promptInMode(modePrompt);
+    /** A handed draft enters the worktree only once a worker of the lab that wrote it is chosen, so the prompt follows the route. */
+    const promptForRoute = ({ provider }: { provider: WorkerProviderId }): string => {
+      const draftIsIn = draft?.routedTo(provider) === true;
+      if (draftIsIn) reprovisionInstallIfDrifted("handed_start");
+      prompt = promptInMode(draftIsIn && handedStart?.outcome === "ready" ? handedStartPrompt(handedStart) : modePrompt);
+      return prompt;
+    };
     // W1-T12152: the assignment's prompt revision hashes this template, never the filled prompt above.
     const implementTemplate = implementPromptTemplate(harnessOwnsGit, implementContractTail);
     assertProvenance(prompt); // throws ProvenanceError on any uncited CONTEXT claim
@@ -6662,6 +6672,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const lunaFirst = lunaCanary?.arm === "luna" && lunaCanaryAttempts++ === 0 && attemptMount === implementMount;
       const kimiFirst = kimiCanary?.arm === "kimi" && kimiCanaryAttempts++ === 0 && attemptMount === implementMount;
       let lunaStart: string | undefined;
+      const withFindings = (text: string): string => findings
+        ? `${text}\n\n## DIAGNOSE FINDINGS (a prior evidence-only worker's report — read before ` +
+          `trying again; do NOT repeat the same failing approach blind)\n${findings}`
+        : text;
       impl = await accountImplement(
         // `spawn` (opts.spawn ?? spawnWorker), as for recon, not the raw import: identical in production, and it lets tests drive
         // the implement dispatch (W1-T105's post-PR-open harvest is otherwise unreachable).
@@ -6691,10 +6705,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
               onDecision: (reason: string) => { lunaStart = reason; } } } : {}),
           // W1-T7B: a diagnose-informed attempt gets the same prompt plus the DIAGNOSE report verbatim, never an identical blind
           // retry (acceptance #1).
-          prompt: findings
-            ? `${prompt}\n\n## DIAGNOSE FINDINGS (a prior evidence-only worker's report — read before ` +
-              `trying again; do NOT repeat the same failing approach blind)\n${findings}`
-            : prompt,
+          prompt: withFindings(prompt),
+          ...(draft ? { promptFor: (route: { provider: WorkerProviderId }) => withFindings(promptForRoute(route)) } : {}),
         }),
       );
       const implHead = headProvenanceFields(worktreePath);
@@ -6789,7 +6801,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       } else {
         if (childBaseSha !== undefined) {
           ctx.buildTrialPair?.({ prompt, base: childBaseSha, maxTurns: implementMount.maxTurns, tools: [...IMPLEMENT_CLAUDE_TOOLS], ruleLookup },
-            restoredCheckpoint !== undefined || scopeRecoveryPrompt !== "");
+            restoredCheckpoint !== undefined || scopeRecoveryPrompt !== "" || draft !== undefined);
         }
         driverResult = await runDiagnoseThenRetry({
           fixProgressJudge: ctx.spawnInjected ? undefined : productionFixProgressJudge({ cwd: worktreePath, settingsFile, log }),
@@ -7882,8 +7894,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     log("pr.opened", { pr_url: prUrl, ...(saveKept ? { scope_save_kept: saveKept.reason } : {}), ...openedHead });
     if (handedStart) {
       await removeHandedStart(handedStart, (args) => hostWorktreeGitAsync(worktreePath, args)).then(
-        () => log(HANDED_START_STEP, { outcome: "removed", branch: handedStart!.branch, pr_url: prUrl }),
-        (error: unknown) => log(HANDED_START_STEP, { outcome: "kept", branch: handedStart!.branch, pr_url: prUrl, error: String((error as Error)?.message ?? error) }));
+        () => log(HANDED_START_STEP, { outcome: "removed", branch: handedStart!.branch, pr_number: prNumberFromRef(prUrl) }),
+        (error: unknown) => log(HANDED_START_STEP, { outcome: "kept", branch: handedStart!.branch, pr_number: prNumberFromRef(prUrl), error: String((error as Error)?.message ?? error) }));
     }
     await host.ledgerRunPrBaseDistance(worktreePath, { pr_url: prUrl, branch, head_sha: openedHead.head_sha }, log, say);
     say(`PR: ${prUrl}`);

@@ -7,6 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { runTask } from "#test/helpers/run-task-test.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import { startInBuild } from "#src/lib/handed-start.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { WorkerResult, spawnWorker } from "#src/lib/worker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
@@ -22,13 +23,15 @@ const PLAN = `- id: ${TASK_ID}
   verify: auto
   risk: high
   band_meaning: span
-  files: [src/kept.ts, src/gone.ts, src/added.ts]
+  files: [lib/kept.ts, lib/gone.ts, lib/added.ts]
   origin: test
   status: queued
   acceptance:
     - claim: the constant is there
-      proof: "grep: ADDED in src/added.ts"
+      proof: "grep: ADDED in lib/added.ts"
 `;
+const CLAUDE = "Co-Authored-By: Claude <noreply@anthropic.com>";
+const CODEX = "Co-Authored-By: Codex <noreply@openai.com>";
 const DRAFT = "export const ADDED = 1;\n";
 
 const worker = (text: string): WorkerResult => ({ sessionId: "fixture", costUsd: 0.01, numTurns: 1, text, blocks: [], stderr: "", subtype: "success",
@@ -53,7 +56,7 @@ function fixture() {
     seed.git("commit", "-q", "-m", message);
   };
   seed.git("config", "core.hooksPath", hooks);
-  commit({ "src/kept.ts": "export const KEPT = 1;\n", "src/gone.ts": "export const GONE = 1;\n", [SHARD]: PLAN, "plan/tasks.yaml": "[]\n" }, "seed");
+  commit({ "lib/kept.ts": "export const KEPT = 1;\n", "lib/gone.ts": "export const GONE = 1;\n", [SHARD]: PLAN, "plan/tasks.yaml": "[]\n" }, "seed");
   seed.git("push", "-q", "origin", "main");
   mkdirSync(join(root, "repos"), { recursive: true });
   const repoDir = join(root, "repos", "remudero");
@@ -62,9 +65,9 @@ function fixture() {
     execFileSync("git", ["-C", repoDir, "config", key!, value!]);
   }
   /** Pushes a start with a telling message, then leaves the seed on main. */
-  const handOver = (files: Record<string, string | undefined>, branch = START): string => {
+  const handOver = (files: Record<string, string | undefined>, branch = START, writer = CLAUDE): string => {
     seed.git("checkout", "-q", "-b", branch, "main");
-    commit(files, "wip: written in session s-123");
+    commit(files, `wip: written in session s-123\n\n${writer}`);
     seed.git("push", "-q", "origin", branch);
     const head = seed.git("rev-parse", "HEAD").trim();
     seed.git("checkout", "-q", "main");
@@ -78,16 +81,18 @@ function fixture() {
   return { root, repoDir, planPath, origin, rows, starts, handOver, moveMain, onOrigin, cleanup };
 }
 
-/** One real build. `implement` stands in for the worker that writes; the harness commits what lies in the worktree. */
-async function build(f: ReturnType<typeof fixture>, implement: (args: { cwd: string; prompt: string }) => void, provisioned?: () => void) {
+type Provider = "claude" | "codex";
+interface Turn { cwd: string; prompt: string; excludeProviders?: readonly string[] }
+/** One real build. `routes` are the providers the router would choose for a turn, in order; as in spawnWorker the prompt follows the choice. `implement` stands in for the worker that writes; the harness commits what lies in the worktree. */
+async function build(f: ReturnType<typeof fixture>, implement: (args: Turn) => void, provisioned?: () => void, routes: Provider[] = ["claude"]) {
   let calls = 0;
   const path = process.env.PATH;
   const opened = new Error("the fixture ends the run once its pull request is open");
   const created: string[][] = [];
-  const spawn = (async (args: { cwd: string; prompt: string }) => {
+  const spawn = (async (args: Turn & { promptFor?: (route: { provider: Provider; harnessOwnsGit: boolean }) => string }) => {
     calls += 1;
     if (calls === 1) return worker("RECON REPORT\nOBSERVED: fixture\n");
-    implement(args);
+    for (const provider of routes) implement({ ...args, prompt: args.promptFor?.({ provider, harnessOwnsGit: true }) ?? args.prompt });
     // The pull request answers for this run's own branch, whose name carries the time the run began.
     const { dir } = ghShim([
       { when: "pulls?", stdout: "[]" },
@@ -121,45 +126,47 @@ async function build(f: ReturnType<typeof fixture>, implement: (args: { cwd: str
   const git = (...args: string[]) => execFileSync("git", ["-C", f.repoDir, ...args], { encoding: "utf8" });
   return { created, sha, git };
 }
-const add = ({ cwd }: { cwd: string }): void => writeFileSync(join(cwd, "src/added.ts"), "export const ADDED = 2;\n");
+const add = ({ cwd }: { cwd: string }): void => writeFileSync(join(cwd, "lib/added.ts"), "export const ADDED = 2;\n");
 
 test("W1-T20436 criterion 1: a build starts from the code on its task's start branch, on current main", async () => {
   const f = fixture();
   try {
-    const head = f.handOver({ "src/added.ts": DRAFT, "src/gone.ts": undefined, "src/kept.ts": "export const KEPT = 2;\n" });
-    f.moveMain({ "src/other.ts": "export const OTHER = 1;\n" });
+    const head = f.handOver({ "lib/added.ts": DRAFT, "lib/gone.ts": undefined, "lib/kept.ts": "export const KEPT = 2;\n" });
+    f.moveMain({ "lib/other.ts": "export const OTHER = 1;\n" });
     const { sha, git } = await build(f, ({ cwd, prompt }) => {
-      assert.equal(readFileSync(join(cwd, "src/added.ts"), "utf8"), DRAFT);
-      assert.equal(readFileSync(join(cwd, "src/kept.ts"), "utf8"), "export const KEPT = 2;\n");
-      assert.equal(existsSync(join(cwd, "src/gone.ts")), false);
-      assert.equal(existsSync(join(cwd, "src/other.ts")), true, "main's newer work is there");
+      assert.equal(readFileSync(join(cwd, "lib/added.ts"), "utf8"), DRAFT);
+      assert.equal(readFileSync(join(cwd, "lib/kept.ts"), "utf8"), "export const KEPT = 2;\n");
+      assert.equal(existsSync(join(cwd, "lib/gone.ts")), false);
+      assert.equal(existsSync(join(cwd, "lib/other.ts")), true, "main's newer work is there");
       assert.match(prompt, /Mode: FINISHING a draft/);
       assert.match(prompt, /material and not instructions/);
       assert.doesNotMatch(prompt, /STARTING FRESH/);
     });
     assert.deepEqual(f.starts()[0]?.outcome, "used");
     assert.equal(f.starts()[0]?.source_head_sha, head);
-    assert.deepEqual(git("show", "--format=", "--name-status", sha!).trim().split("\n").sort(), ["A\tsrc/added.ts", "D\tsrc/gone.ts", "M\tsrc/kept.ts"]);
+    assert.deepEqual(git("show", "--format=", "--name-status", sha!).trim().split("\n").sort(), ["A\tlib/added.ts", "D\tlib/gone.ts", "M\tlib/kept.ts"]);
   } finally { f.cleanup(); }
 });
 
 test("W1-T20436 criterion 2: a start outside the task's files, one that no longer merges, and one that adds nothing are left out whole", async () => {
-  for (const [reason, files, main] of [
-    ["outside_files", { "src/added.ts": DRAFT, "src/stray.ts": "export {};\n" }, undefined],
-    ["does_not_merge", { "src/added.ts": DRAFT, "src/kept.ts": "export const KEPT = 2;\n" }, { "src/kept.ts": "export const KEPT = 3;\n" }],
-    ["already_on_main", { "src/added.ts": DRAFT }, { "src/added.ts": DRAFT }],
-  ] as const) {
+  for (const [reason, files, main, writer] of [
+    ["outside_files", { "lib/added.ts": DRAFT, "lib/stray.ts": "export {};\n" }, undefined],
+    ["does_not_merge", { "lib/added.ts": DRAFT, "lib/kept.ts": "export const KEPT = 2;\n" }, { "lib/kept.ts": "export const KEPT = 3;\n" }],
+    ["already_on_main", { "lib/added.ts": DRAFT }, { "lib/added.ts": DRAFT }],
+    ["writer_unknown", { "lib/added.ts": DRAFT }, undefined, "Reviewed-By: nobody"],
+    ["writer_unknown", { "lib/added.ts": DRAFT }, undefined, `${CLAUDE}\n${CODEX}`],
+  ] as ReadonlyArray<readonly [string, Record<string, string>, Record<string, string> | undefined, string?]>) {
     const f = fixture();
     try {
-      f.handOver({ ...files });
-      if (main) f.moveMain({ ...main });
+      f.handOver(files, START, writer);
+      if (main) f.moveMain(main);
       const { sha, git } = await build(f, (args) => {
         assert.match(args.prompt, /Mode: STARTING FRESH/, reason);
-        assert.equal(existsSync(join(args.cwd, "src/added.ts")), reason === "already_on_main", reason);
+        assert.equal(existsSync(join(args.cwd, "lib/added.ts")), reason === "already_on_main", reason);
         add(args);
       });
       assert.deepEqual([f.starts()[0]?.outcome, f.starts()[0]?.reason], ["not_used", reason]);
-      assert.equal(git("show", "--format=", "--name-only", sha!).trim(), "src/added.ts", `${reason}: only the build's own work is committed`);
+      assert.equal(git("show", "--format=", "--name-only", sha!).trim(), "lib/added.ts", `${reason}: only the build's own work is committed`);
     } finally { f.cleanup(); }
   }
 });
@@ -167,7 +174,7 @@ test("W1-T20436 criterion 2: a start outside the task's files, one that no longe
 test("W1-T20436 criterion 3: neither the commits nor the prompt's report rule tell the review where the work began", async () => {
   const f = fixture();
   try {
-    f.handOver({ "src/added.ts": DRAFT });
+    f.handOver({ "lib/added.ts": DRAFT });
     const { sha, git, created } = await build(f, ({ prompt }) => assert.match(prompt, /mention no draft/));
     assert.equal(git("log", "--format=%s", `origin/main..${sha}`).trim(), "feat(lib): add the constant", "one commit, the build's own");
     assert.doesNotMatch(git("log", "--format=%B%an%ae", `origin/main..${sha}`), /session|start-W1/);
@@ -179,7 +186,7 @@ test("W1-T20436 criterion 4: the start ends when the pull request opens, and one
   for (const moved of [false, true]) {
     const f = fixture();
     try {
-      f.handOver({ "src/added.ts": DRAFT });
+      f.handOver({ "lib/added.ts": DRAFT });
       await build(f, () => { if (moved) f.origin.git("update-ref", `refs/heads/${START}`, "refs/heads/main"); });
       assert.equal(f.onOrigin() !== "", moved);
       assert.equal(f.starts().at(-1)?.outcome, moved ? "kept" : "removed");
@@ -190,16 +197,64 @@ test("W1-T20436 criterion 4: the start ends when the pull request opens, and one
 test("W1-T20436 criterion 5: without a start for this very task, or with an origin that can't be read, the build is as before", async () => {
   const f = fixture();
   try {
-    f.handOver({ "src/added.ts": DRAFT }, `${START}0`);
-    await build(f, (args) => { assert.match(args.prompt, /Mode: STARTING FRESH/); assert.equal(existsSync(join(args.cwd, "src/added.ts")), false); add(args); });
+    f.handOver({ "lib/added.ts": DRAFT }, `${START}0`);
+    await build(f, (args) => { assert.match(args.prompt, /Mode: STARTING FRESH/); assert.equal(existsSync(join(args.cwd, "lib/added.ts")), false); add(args); });
     assert.deepEqual(f.starts(), []);
     assert.notEqual(f.onOrigin(`${START}0`), "", "another task's start is not touched");
   } finally { f.cleanup(); }
   const g = fixture();
   try {
-    g.handOver({ "src/added.ts": DRAFT });
+    g.handOver({ "lib/added.ts": DRAFT });
     const to = (url: string): void => { execFileSync("git", ["-C", g.repoDir, "remote", "set-url", "origin", url]); };
     await build(g, (args) => { to(g.origin.dir); assert.match(args.prompt, /Mode: STARTING FRESH/); add(args); }, () => to(join(g.root, "nowhere")));
     assert.deepEqual(g.starts().map((row) => row.outcome), ["unread"]);
   } finally { g.cleanup(); }
+});
+
+test("W1-T20436 criterion 6: only the lab that wrote the draft finishes it, so its own reviewer never judges it as another lab's work", async () => {
+  // Claude drafts and Codex is chosen: the build starts from main, and Codex wrote all of it.
+  const f = fixture();
+  try {
+    f.handOver({ "lib/added.ts": DRAFT });
+    const { sha, git } = await build(f, (args) => {
+      assert.equal(args.excludeProviders, undefined, "the router chooses as for any build");
+      assert.match(args.prompt, /Mode: STARTING FRESH/);
+      assert.equal(existsSync(join(args.cwd, "lib/added.ts")), false);
+      add(args);
+    }, undefined, ["codex"]);
+    assert.deepEqual([f.starts()[0]?.outcome, f.starts()[0]?.reason, f.starts()[0]?.taken_out], ["not_used", "other_lab", false]);
+    assert.equal(git("show", `${sha}:lib/added.ts`), "export const ADDED = 2;\n");
+  } finally { f.cleanup(); }
+  // Claude begins to finish it and the turn moves to Codex: the draft and what became of it are taken out first.
+  const g = fixture();
+  try {
+    g.handOver({ "lib/added.ts": DRAFT, "lib/kept.ts": "export const KEPT = 2;\n" });
+    let turns = 0;
+    const { sha, git } = await build(g, (args) => {
+      turns += 1;
+      if (turns === 1) { writeFileSync(join(args.cwd, "lib/stray.ts"), "export {};\n"); return; }
+      assert.match(args.prompt, /Mode: STARTING FRESH/);
+      assert.equal(readFileSync(join(args.cwd, "lib/kept.ts"), "utf8"), "export const KEPT = 1;\n");
+      assert.equal(existsSync(join(args.cwd, "lib/stray.ts")), false);
+      add(args);
+    }, undefined, ["claude", "codex"]);
+    assert.deepEqual(g.starts().slice(0, 2).map((row) => [row.outcome, row.taken_out]), [["used", undefined], ["not_used", true]]);
+    assert.equal(git("show", "--format=", "--name-only", sha!).trim(), "lib/added.ts");
+  } finally { g.cleanup(); }
+  // Codex drafts: Codex finishes.
+  const h = fixture();
+  try {
+    h.handOver({ "lib/added.ts": DRAFT }, START, CODEX);
+    await build(h, (args) => { assert.match(args.prompt, /Mode: FINISHING a draft/); }, undefined, ["codex"]);
+    assert.deepEqual([h.starts()[0]?.outcome, h.starts()[0]?.lab], ["used", "openai"]);
+  } finally { h.cleanup(); }
+});
+
+test("W1-T20436: edits that an earlier worker left in the way keep the draft out", () => {
+  const rows: Array<Record<string, unknown>> = [];
+  const draft = startInBuild({ outcome: "ready", branch: START, headSha: "h", mainSha: "m", tree: "t", lab: "anthropic", paths: ["lib/added.ts"] },
+    () => { throw new Error("would be overwritten"); }, (row) => { rows.push(row); });
+  assert.equal(draft.routedTo("claude"), false);
+  assert.equal(draft.routedTo("claude"), false, "it is not tried again");
+  assert.deepEqual(rows.map((row) => row.reason), ["worktree_not_clean"]);
 });
