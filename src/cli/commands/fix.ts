@@ -17,7 +17,7 @@ import { fixLaneCompiledSourceStore, withCompiledSources } from "../../lib/compi
 import { targetProfileFor } from "../../lib/target-profiles.js";
 import { acquireProofCpuAdmission } from "../../lib/test-slot.js";
 import { LoopBoundedChildTimeout } from "../../lib/loop-bounded-child.js";
-import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, standingClearProbe, type BaseProbeResult } from "../../lib/base-reproduction.js";
+import { BASE_REPRODUCTION_MAX_FILES, boundedBaseProbeReason, baseReproductionFiles, decideBaseReproduction, mainCiGreenSha, mainFailingTestFiles, standingClearProbe, type BaseProbeFile, type BaseProbeResult } from "../../lib/base-reproduction.js";
 import { assessRefreshClearance, failingRuleSuitesFromCiFailures, mainPathsReachingRed, testsReproducedAcrossJobs, topLevelTapFailures, REFRESH_CLEARANCE_STEP, refreshClearanceFields, refreshedOnSameRed, refreshRecordsFromLedger } from "../../lib/base-reproduction.js";
 import { refusedTestScopeNote, scopeRefusedTestPaths } from "../../lib/fix-test-scope.js";
 import { anchoredFindingDispositions, anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields,
@@ -3875,6 +3875,13 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const held = listed.status === 0 ? String(listed.stdout).split("\0") : [];
     return paths.filter((path) => held.includes(path));
   };
+  /** What main's own CI said when this round started. The round lets go of main's health row before its worker runs. */
+  let mainCi: { greenSha: string | undefined; failing: ReadonlySet<string> } = { greenSha: undefined, failing: new Set() };
+  /** Whether a test main holds passes there. W1-T20321: a probe that ran out of time says nothing about the test, so main's own
+   *  green CI answers for the same file. A probe that saw the test fail is never overruled. */
+  const passesOnMain = (probe: BaseProbeFile): boolean => probe.outcome === "passes" ||
+    (probe.outcome === "unrunnable" && mainCi.greenSha !== undefined && !mainCi.failing.has(probe.file) &&
+      host.hostWorktreeGitResult(opts.worktreePath, ["diff", "--quiet", mainCi.greenSha, "refs/remotes/origin/main", "--", probe.file]).status === 0);
   // W1-T19002: read at each use, since the review and the red checks move with every push. A task that declares no
   // files has no scope to amend.
   const scopeRefusedPaths = (): string[] => (opts.task.files ?? []).length === 0 ? [] : [
@@ -4191,9 +4198,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (!paths.every((path) => failing.includes(path))) return ineligible("a test did not fail in CI on this head");
       const at = { prNumber: prNumber!, headSha: round.headSha };
       const probes = standingClearProbe(round.ledger, at, paths)?.files ?? (await probeOnMain(paths, round.headSha)).probes;
-      if (!paths.every((path) => probes.some((probe) => probe.file === path && probe.outcome === "passes"))) {
-        return ineligible("a test does not pass on main");
+      if (!paths.every((path) => probes.some((probe) => probe.file === path && passesOnMain(probe)))) {
+        return ineligible(probes.some((probe) => paths.includes(probe.file) && probe.outcome === "unrunnable")
+          ? "main's result for a test is unknown" : "a test does not pass on main");
       }
+      const byCi = probes.filter((probe) => paths.includes(probe.file) && probe.outcome === "unrunnable").map((probe) => probe.file);
+      if (byCi.length > 0) Object.assign(asked, { main_ci_sha: mainCi.greenSha, passed_in_main_ci: byCi });
       const found = await readScopeCatalog();
       if (found.outcome !== "found" || found.catalog !== "ops") return ineligible("the task record could not be read from the ops catalog");
       const diffs = new Map<string, string>();
@@ -6345,8 +6355,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         return { outcome: "stood_down", review, strikes, retriggers, reason: "awaiting scope amendment merge" };
       }
     }
+    mainCi = { greenSha: mainCiGreenSha(roundLedger), failing: new Set([...mainFailingTestFiles(roundLedger), ...roundLedger
+      .filter((row) => row.step === "sweep.base_reproduction" && row.head_sha === priorHeadSha && Array.isArray(row.files))
+      .flatMap((row) => row.files as BaseProbeFile[]).filter((probe) => probe?.outcome === "fails").map((probe) => probe.file)]) };
     const passOnMain = !pinTrialOpen() ? [] : baseReproductionFiles(currentCiFailures ?? []).filter((file) =>
-      standingClearProbe(roundLedger, { prNumber: prNumber!, headSha: priorHeadSha }, [file])?.files[0]?.outcome === "passes");
+      standingClearProbe(roundLedger, { prNumber: prNumber!, headSha: priorHeadSha }, [file])?.files.some(passesOnMain));
     outdatedTests = passOnMain.length === 0 ? [] : testsOnMain(passOnMain);
     const priorUnmetClaims = new Set(unmet.map((c) => c.claim));
     // W1-T2328: snapshot this strike's CI evidence for the post-push comparison. Other modes abstain.
