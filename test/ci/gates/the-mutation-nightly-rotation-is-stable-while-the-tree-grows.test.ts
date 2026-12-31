@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
-import { spawnSync } from "node:child_process";
+import { spawnSync, type SpawnSyncReturns } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-const scriptModule = "#scripts/mutation-ratchet.mjs";
-const { sampleForNight, resolveMutateScope, loadNightlyScopeConfig } = await import(scriptModule);
+// @ts-expect-error The executable .mjs module has no declaration file.
+import { sampleForNight, resolveMutateScope, loadNightlyScopeConfig } from "#scripts/mutation-ratchet.mjs";
 const config = loadNightlyScopeConfig();
 const paths = (count: number) => Array.from({ length: count }, (_, i) =>
   `src/lib/module-${String(i).padStart(3, "0")}.ts`);
@@ -82,7 +82,7 @@ test("W1-T13402 criterion 3: the rotation is a repeatable true partition and an 
   writeFileSync(tests, "");
   writeFileSync(scope, JSON.stringify({ ...config, fileCap: cap }));
   for (const mode of ["--nightly-scope", "--nightly-plan"]) {
-    const result = spawnSync(process.execPath, [
+    const result: SpawnSyncReturns<string> = spawnSync(process.execPath, [
       join(REPO_ROOT, "scripts/mutation-ratchet.mjs"), mode,
       "--files", candidates, "--test-files", tests, "--scope-config", scope,
       "--night-index", String(oversized.groupIndex), "--plan-dir", join(root, "plan"),
