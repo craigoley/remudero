@@ -459,6 +459,7 @@ export function overallSemverLevel(title: string, body: string): SemverLevel {
 // ── Diff confinement: manifest/lockfile allowlist ───────────────────────
 
 import { isDependencyDeclarationPath } from "./head-shapes.js";
+// The shared allowlist includes deploy/cloudflared/Dockerfile; deploy scripts remain outside it.
 export { declaredWorkspaceGlobs, isDependencyDeclarationPath, isManifestPath } from "./head-shapes.js";
 
 /**
