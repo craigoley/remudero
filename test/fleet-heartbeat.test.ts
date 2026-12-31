@@ -123,7 +123,7 @@ test("each beat is a PARENTLESS root commit, so the branch stays one commit and 
   assert.ok(push!.argv.includes("--force"), "the beat is force-pushed over the branch");
 });
 
-test("daemon liveness is the MAX ts over daemon.-prefixed steps — not the last line, not another step", () => {
+test("daemon liveness is the MAX ts over daemon.-prefixed steps — not the last line, not another step (W1-T6035: timestamps follow the heartbeat clock)", () => {
   // MIRRORS `deriveLastPoll` rather than inventing a second rule. The fixture is built so that all
   // three wrong answers are distinguishable: the last LINE is older, the newest LINE is not a
   // daemon step, and only a MAX over the prefix picks the right one.

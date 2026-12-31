@@ -557,7 +557,7 @@ test("W1-T317: drainCommand's WIRED checkCostGovernor reads a REAL ledger — we
   }
 });
 
-test("W1-T317: daemonCommand's WIRED checkCostGovernor reads a REAL ledger, deferred over / clear under the daily ceiling", async () => {
+test("W1-T317: daemonCommand's WIRED checkCostGovernor reads a REAL ledger, deferred over / clear under the daily ceiling (W1-T6035 file-clock fixture)", async () => {
   const { home, root, planPath } = daemonFixtureHome();
   const oldHome = process.env.HOME;
   process.env.HOME = home;

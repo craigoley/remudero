@@ -8303,7 +8303,7 @@ test("buildSweepLightHook (W1-T463): the concurrency fix does not widen what fir
   }
 });
 
-test("daemonCommand: builds the real daemon deps (sweep + sweepLight wiring) then a present STOP returns exit 0 before any dispatch/sweep/gh (W1-T254)", async () => {
+test("daemonCommand: builds the real daemon deps (sweep + sweepLight wiring) then a present STOP returns exit 0 before any dispatch/sweep/gh (W1-T254) (W1-T6035 file-clock fixture)", async () => {
   // loadConfig() takes no injection and reads $HOME, so redirect HOME at a throwaway
   // dir: the REAL daemonCommand then runs entirely against tmp state, never the live
   // daemon's root or drain lock. Pre-write the config so loadConfig takes the read path

@@ -732,7 +732,7 @@ test("host-update credential fixture reads its clock at creation, not module loa
   assert.equal(second - first, 5 * 60_000, "a later fixture must not reuse the module-import clock");
 });
 
-test("an EXPIRED credential WARNS, naming how long ago — the check that cost four restarts", () => {
+test("an EXPIRED credential WARNS, naming how long ago — the check that cost four restarts (W1-T6035: expiry follows the script clock)", () => {
   const { dead } = stateFixture();
   const run = printWithPaths(dead, credFixture(-90 * 60_000)); // 90 minutes stale
   assert.match(run.out, /credential at .* EXPIRED/);
