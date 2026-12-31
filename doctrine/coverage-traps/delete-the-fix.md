@@ -1,2 +1,3 @@
-- **Verify a new falsifier by deleting the fix and re-running. `# fail N` removed vs `# fail 0`** A guard seeded with rows already carrying the field
+- **Verify a new falsifier by deleting the fix and re-running. `# fail N` removed vs `# fail 0`
+  restored is the evidence it is load-bearing.** A guard seeded with rows already carrying the field
   under test passed either way. *(#2250)*

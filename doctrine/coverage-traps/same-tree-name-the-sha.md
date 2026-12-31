@@ -1,4 +1,5 @@
-- **Build the lcov and the diff from the same tree, so commit before you measure. Name that SHA in** An lcov from a dirty working tree measured against `git diff origin/main...HEAD`
+- **Build the lcov and the diff from the same tree, so commit before you measure. Name that SHA in
+  what you report.** An lcov from a dirty working tree measured against `git diff origin/main...HEAD`
   (which excludes uncommitted work) misaligns line numbers and reports untouched pre-existing code
   as newly uncovered. The quieter variant: reusable artefact paths (`/tmp/x.lcov`) survive while
   `origin/main` MOVES under you mid-session, so a re-run silently compares a stale lcov against a

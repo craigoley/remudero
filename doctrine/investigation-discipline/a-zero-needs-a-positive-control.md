@@ -1,5 +1,6 @@
 - **Run a positive control on every sweep you act on: a zero is not a measurement until one proves
-the query saw its corpus. It proves only that: name the question the query answers, check the**
+  the query saw its corpus. It proves only that: name the question the query answers, check the
+  corpus's newest ts covers the window, and re-run a surprise in another environment.**
   The four W1-T3323 bullets below are the measurements behind each clause, in order: the control
   itself, (d) the wrong question, (e) the wrong corpus or environment, (i) the uncovered window.
   The lettered items still in the index — (a), (b), (f)-(h) — are further traps of the same family;

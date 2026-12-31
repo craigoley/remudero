@@ -1,4 +1,5 @@
-- **A baked-path merge (`deploy/Dockerfile`, `deploy/entrypoint.sh`) ships itself by auto ACR build +** The frozen
+- **A baked-path merge (`deploy/Dockerfile`, `deploy/entrypoint.sh`) ships itself by auto ACR build +
+  recycle, not at merge. Confirm with `docker inspect` before you call it shipped.** The frozen
   W1-T3323 rule below says an image rebuild waits on an operator running `acr-build.yml` by hand.
   Both halves of that stopped being true:
 

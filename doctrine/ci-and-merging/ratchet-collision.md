@@ -1,4 +1,5 @@
-- **PRs green on their own bases can cross a ceiling together: a `# fail 0` main red is a ratchet**
+- **PRs green on their own bases can cross a ceiling together: a `# fail 0` main red is a ratchet
+  collision, and main records it (#10724).**
   Main's branch protection is not strict, so each PR is checked against its OWN base and merges
   without re-measuring against the other PRs that landed first. A recorded ceiling is checked per PR
   and crossed by the sum.

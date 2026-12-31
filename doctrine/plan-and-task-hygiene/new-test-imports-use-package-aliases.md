@@ -1,4 +1,5 @@
-- **New test code imports repository modules through `#src/*`, `#scripts/*` and `#test/*`, never a** The existing W1-T9864 census in
+- **New test code imports repository modules through `#src/*`, `#scripts/*` and `#test/*`, never a
+  location-relative specifier.** The existing W1-T9864 census in
   `test/a-test-imports-through-the-subpath-alias.test.ts` rejects a new test file containing a
   relative repository import and any increase in the number of such files. Test placement moves
   files across folders; the package's aliases preserve their imports across those moves. Use

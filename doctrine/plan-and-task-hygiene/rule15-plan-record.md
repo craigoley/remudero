@@ -1,5 +1,5 @@
-- **File a plan task from the operator checkout. A session that cannot reserve mints on hope.** → doctrine/plan-and-task-hygiene/file-from-the-operator-checkout.md
-- **`rule15-filing` refuses a plan record in `files:` only when an out-of-plan path rides along. The** MEASURED through `rule15FilingViolation`
+- **`rule15-filing` refuses a plan record in `files:` only when an out-of-plan path rides along. The
+  record alone passes at `verify: auto`.** MEASURED through `rule15FilingViolation`
   (`src/lib/task-linter.ts`) with a blocking control: own shard alone, and own shard +
   `MASTER-PLAN.md`, pass; own shard + `src/lib/x.ts` BLOCKS; `verify: human` and
   `blocked`/`merged`/`done` are carve-outs. The MIXTURE is the mechanism (the gate's own message

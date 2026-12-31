@@ -1,4 +1,5 @@
-- **Start every proof with a dialect prefix, `unit test:` or `grep:`. A bare title is prose and** `rmd check-proof` refuses it in as many words: *"a proof with no dialect prefix at all
+- **Start every proof with a dialect prefix, `unit test:` or `grep:`. A bare title is prose and
+  never executes.** `rmd check-proof` refuses it in as many words: *"a proof with no dialect prefix at all
   is prose and never executes."* It does not fail loudly; it silently contributes nothing and the
   verdict lands CAPPED at `proof_exec: 0/N`, which will not arm auto-merge. #1194 posted 0/3 that
   way, and **#1189 MERGED at 2/4** — only its two `grep:` proofs ever ran, and nothing said so.

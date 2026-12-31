@@ -1,4 +1,5 @@
-- **Treat a `catch` that returns a success-shaped literal as a claim: name what it collapses. Where**
+- **Treat a `catch` that returns a success-shaped literal as a claim: name what it collapses. Where
+  remedies differ, return a third value the caller sees.**
   Never a comment asserting the collapse is fine. Reasoning vocabulary (fail-soft, degrade, treat as,
   unknown) does NOT track correctness. diff-coverage is the gate for NEW conflations, forcing tests per
   arm and thus naming outcomes. *(Headline shortened 2026-10-10 to fold CLAUDE.md; these three

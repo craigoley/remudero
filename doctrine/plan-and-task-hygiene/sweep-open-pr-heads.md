@@ -1,4 +1,5 @@
-- **Before filing, sweep the task's subject over every open PR head's tree**
+- **Before filing, sweep the task's subject over every open PR head's tree
+  (`git ls-remote --heads origin`), not only `origin/main`, counting per head against main.**
   *(Index line retired 2026-10-11: the W1-T3323 bullet below leaned on its neighbour ("the id half already does") and named its command only in its body. It is kept verbatim; its id resolves here through `doctrine/merged-rules.json`.)*
 
 - **Sweep the SUBJECT over open PR heads, not only `origin/main` — the id half already does.** A

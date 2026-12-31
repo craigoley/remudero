@@ -1,6 +1,5 @@
-- **recurrence is a class signal, not a root-cause diagnosis; preserve the per-PR disposition and file a bounded observation proposal before class-wide repair.** → doctrine/investigation-discipline/recurrence-is-a-class-signal.md
-- **Replay a projected effect on the ledger before building for it; audit a shipped mechanism's** → doctrine/investigation-discipline/recurrence-is-a-class-signal.md
-- **Replay a projected effect on the ledger before building for it; audit a shipped mechanism's**
+- **Replay a projected effect on the ledger before building for it; audit a shipped mechanism's
+  first live rows for contradictions.**
   **REPLAY FIRST.** A change built for a projected effect (fewer restarts, faster admission, a shorter
   queue) is a hypothesis until the ledger says the effect exists. Replay the projection over recorded
   rows before building, and name the expected count in the filing. W1-T9092 (#12428, 32a76279e) made

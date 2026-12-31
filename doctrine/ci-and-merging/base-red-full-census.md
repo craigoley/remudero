@@ -1,4 +1,5 @@
-- **Compare a base-red PR's failing check to main's full check census, not ci-gate's aggregates, or**
+- **Compare a base-red PR's failing check to main's full check census, not ci-gate's aggregates, or
+  every shard red is held.**
   `decideBaseRed` holds a PR whose red main also has, so the fleet waits instead of "fixing" a red the
   PR did not cause. It decides by comparing the PR's failing checks to the checks main was observed
   failing.

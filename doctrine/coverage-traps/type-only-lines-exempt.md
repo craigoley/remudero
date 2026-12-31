@@ -1,4 +1,5 @@
-- **Treat a new `.ts` file's `DA:<line>,0` on a doc comment or `interface` body as exempt. Never**
+- **Treat a new `.ts` file's `DA:<line>,0` on a doc comment or `interface` body as exempt. Never
+  reorder a file to dodge it.**
   `isNonExecutableLine` carves out blank lines, `//` lines and block-comment furniture, saying why in
   its own doc — *"a new file's leading comment block gets `DA:<line>,0` records too, so the gate would
   false-block every file that opens with a doc comment"* — and `computeTypeOnlyRanges` (W1-T171)

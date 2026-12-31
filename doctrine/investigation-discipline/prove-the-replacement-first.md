@@ -1,4 +1,5 @@
-- **(g) Before you remove an access path, prove the replacement from a new session. An existing** `PasswordAuthentication no` went live against a
+- **(g) Before you remove an access path, prove the replacement from a new session. An existing
+  connection is not evidence.** `PasswordAuthentication no` went live against a
   0-byte `authorized_keys`; two pre-change sessions survived only because sshd never
   re-authenticates an established connection, and no third could have opened by any method. Prove
   the replacement under `BatchMode=yes` (which fails rather than prompting) and keep the old path
