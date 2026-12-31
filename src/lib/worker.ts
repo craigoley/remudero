@@ -137,7 +137,7 @@ import { foreignPackage, hashInstallInputs, installHoldsLockedPackages, linkedIn
 import { installCommand, installToolError, resolveInstallTool } from "./install-tool.js";
 import { configuredDependencySeedRoot, primeRefusalReceipt, SEED_PRIME_RECOVERY, seedPrimeChildEnv,
   type DependencyGenerationRefusalReceipt, type DependencySeedResult } from "./dependency-seeds.js";
-import { refreshCanonicalSeed } from "./typecheck-buildinfo.js";
+import { canonicalBuildInfo, hasUsableTypecheckBuildInfo, installedTypescriptVersion, modulesOwnerRoot, refreshCanonicalSeed, worktreeBuildInfoPath } from "./typecheck-buildinfo.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { ghExec, ghJson } from "./github-transport.js";
 import type { ClosingReferenceGuardResult } from "./closing-reference-guard.js";
@@ -2874,15 +2874,14 @@ export function workerExecutionForProvider(args: Pick<SpawnWorkerArgs,
 export { currentWorkerSpawnScope, runInWorkerSpawnScope, workerSpawnRetiredBy, WorkerSpawnRetiredError, type WorkerSpawnScope } from "./worker-provider.js";
 import { workerSpawnRetiredBy, WorkerSpawnRetiredError } from "./worker-provider.js";
 
-export async function spawnWorker(args: SpawnWorkerArgs): Promise<WorkerResult> {
+type WorkerMountRequest = Pick<SpawnWorkerArgs, "model" | "effort">;
+
+export async function spawnWorker(
+  args: SpawnWorkerArgs,
+  mountRequest: WorkerMountRequest = { model: args.model, effort: args.effort },
+): Promise<WorkerResult> {
   // W1-T13868: a wrapper may replace this call's result with its own error; the call's table keeps the result's model.
   forgetReturnedServedModel();
-  const result = await spawnWorkerUnobserved(args);
-  observeReturnedServedModel(result);
-  return result;
-}
-
-async function spawnWorkerUnobserved(args: SpawnWorkerArgs): Promise<WorkerResult> {
   const attemptId = randomUUID();
   let assignment: WorkerSelectionAssignment | undefined;
   const onSelectionAssignment = args.onSelectionAssignment;
@@ -2894,12 +2893,13 @@ async function spawnWorkerUnobserved(args: SpawnWorkerArgs): Promise<WorkerResul
       assignment = snapshot;
     },
   } : args;
-  const result = await spawnWorkerImpl({ ...spawnArgs, workerSpawnAttemptId: attemptId });
+  const result = await spawnWorkerImpl({ ...spawnArgs, workerSpawnAttemptId: attemptId }, mountRequest);
   result.executionEvidence = workerExecutionEvidence(attemptId, result, assignment);
+  observeReturnedServedModel(result);
   return result;
 }
 
-async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
+async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountRequest): Promise<WorkerResult> {
   const privateRegistry = runtimeInstanceRegistryPrivateFile();
   const selectedRealHome = privateRegistry === undefined ? undefined : process.env.HOME ?? homedir();
   if (privateRegistry !== undefined) {
@@ -3105,10 +3105,10 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     const pinned = routingPolicy.codexModelPreference;
     if (!tier || args.mountProvider || !providers.includes("codex") || config.workerProviders?.codexModel !== undefined ||
         config.workerProviders?.codexModels?.[tier] !== undefined ||
-        (pinned?.capability === tier && pinned.effort === (args.effort ?? "default"))) return undefined;
+        (pinned?.capability === tier && pinned.effort === (mountRequest.effort ?? "default"))) return undefined;
     const byEffort = capabilities?.codex[tier];
     return routeCodexModelTrial({ taskId: args.taskId, workerClass: workerClassOf(args),
-      row: (args.effort ? byEffort?.[args.effort] : undefined) ?? byEffort?.medium,
+      row: (mountRequest.effort ? byEffort?.[mountRequest.effort] : undefined) ?? byEffort?.medium,
       stateDir: join(config.root, "state"), trials: args.providerRouting?.codexModelTrials });
   };
   let codexArm = codexTrialFor(requestedCapability);
@@ -3202,20 +3202,20 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       const tier = codexCapability ?? requestedCapability;
       const arm = codexTrialFor(tier);
       return (args.providerRouting?.readCodex ?? readCodexCapacity)(config, {
-        requestedModel: args.model,
-        requestedEffort: args.effort,
+        requestedModel: mountRequest.model,
+        requestedEffort: mountRequest.effort,
         // W1-T13447: the task reaches the Codex model selection, which applies the Sol trial's arm itself, and a
         // preference says whether it is the operator's console policy or the fix learner's re-read.
         ...(args.taskId ? { taskId: args.taskId } : {}),
         // A preferred model stands the Sol and Terra trials aside, so the two never both move one task.
-        ...(arm ? { preferredModel: { capability: tier!, effort: args.effort ?? "default", model: arm.model } } : preferred ? { preferredModel: preferred,
+        ...(arm ? { preferredModel: { capability: tier!, effort: mountRequest.effort ?? "default", model: arm.model } } : preferred ? { preferredModel: preferred,
           preferenceSource: preferred === routingPolicy.codexModelPreference ? "operator" as const : "fix-learner" as const } : {}),
         ...(codexCapability ? { codexCapability } : {}),
         ...(codexCapability && economyFirst?.reason ? { economyReason: economyFirst.reason } : {}),
         ...(refusedModels.length > 0 ? { refusedModels } : {}),
         reservePercent,
         headroomTiming,
-        ...(args.model && capabilities ? { capabilities } : {}),
+        ...(mountRequest.model && capabilities ? { capabilities } : {}),
       });
     };
     let capacities = await Promise.all(
@@ -3306,7 +3306,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         else {
           const preferred = byPreference(capacities);
           const learning = await applyFixLearner({
-            args, learned, capacities, seed: routingDrawValue(keyed).seed, capability: requestedCapability, capabilities,
+            args: args.modelTrial ? { ...args, effort: mountRequest.effort } : args,
+            learned, capacities, seed: routingDrawValue(keyed).seed, capability: requestedCapability, capabilities,
             codexPreference: routingPolicy.codexModelPreference ?? args.codexTrial, reservePercent: routingPolicy.reservePercent, headroomTiming, readCodexFor,
             ...(preferred && !preferred.preferenceBypass ? { only: preferred.selection.provider } : {}),
           });
@@ -3374,7 +3375,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           economyFirst: undefined,
           ...(fallback.routingFallback ? { routingFallback: { ...fallback.routingFallback, headroomTiming } } : {}),
           mountProvider,
-        });
+        }, mountRequest);
       };
       if (error instanceof ProviderCapacityBlockedError && args.mountProvider === undefined && subscriptionOnly && !deferred) {
         const divertTools = args.cashTools ?? args.tools;
@@ -3491,6 +3492,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       publishProviderRoutingStatus({ ...statusBase, state: "blocked", capacities });
       throw error;
     }
+    if (selection.provider === "codex" && args.modelTrial) args = { ...args, ...mountRequest };
     publishProviderRoutingStatus({ ...statusBase, state: "selected", capacities, selection, preferenceBypass });
     console.error(
       JSON.stringify({
@@ -3634,6 +3636,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     routedClaudePreferenceBypass = preferenceBypass;
   }
   if (args.mountProvider === "codex") {
+    if (args.modelTrial) args = { ...args, ...mountRequest };
     // No ProviderCapacity is read or fabricated on this path. The mount is the authority for
     // choosing Codex; capacity remains an auction-only concept.
     const named = args.model !== undefined && modelAllowed(args.model, config) &&
@@ -3685,7 +3688,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         return await spawnWorker({
           ...args,
           mountProvider: undefined,
-        });
+        }, mountRequest);
       } catch (error) {
         if (!(error instanceof ProviderCapacityBlockedError)) throw error;
       }
@@ -3757,7 +3760,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
             ...args,
             mountProvider: undefined,
             cashDeferred: deferral,
-          });
+          }, mountRequest);
         } catch (error) {
           if (!(error instanceof ProviderCapacityBlockedError)) throw error;
           console.error(JSON.stringify({ event: "worker.provider.cash_deferral_unserved", deployment: deferral.deployment,
@@ -3907,7 +3910,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           signal: cashController.signal,
           cashSonnetEmergency: false,
           routingFallback: { rule: "cash-fallback", capacities: args.routingFallback?.capacities ?? [], headroomTiming },
-        });
+        }, mountRequest);
       }
       return result;
     } catch (error) {
@@ -7700,8 +7703,103 @@ function finishWorktreeAdd(repoDir: string, worktreePath: string, deps: Worktree
   // The clone this tree hangs off runs no typecheck of its own: refresh its seed from the linked install's, so the
   // tree's first `npm run typecheck` starts warm. Silent unless a seed existed and could not be written.
   const seed = refreshCanonicalSeed(worktreePath);
-  if (seed === "mismatch" || seed === "unwritable") deps.log?.("worktree.typecheck_seed_failed", { worktreePath, outcome: seed });
+  if (seed === "mismatch" || seed === "unwritable") {
+    const observation = typecheckSeedFailureObservation(worktreePath);
+    deps.log?.("worktree.typecheck_seed_failed", {
+      worktreePath, outcome: seed, observedAfterRefresh: true, ...observation,
+    });
+    if (seed === "mismatch" && Array.isArray(observation.donors) && observation.donors[0]?.reason === "version-mismatch") {
+      try { retireSupersededWholeTypecheckSeed(worktreePath); }
+      catch (error) {
+        deps.log?.("worktree.typecheck_seed_failed", { worktreePath, outcome: "unwritable", operation: "retire-superseded-whole", error: String(error) });
+      }
+    }
+  }
   routeFleetTscEntry(repoDir, worktreePath, deps);
+}
+
+/** One open file gives the text and the identity, so a replacement between two reads of the path can't mix them. */
+function readOpenedFile(path: string): { text: string; dev: number; ino: number; mtimeMs: number } {
+  const fd = openSync(path, "r");
+  try {
+    const { dev, ino, mtimeMs } = fstatSync(fd);
+    return { text: readFileSync(fd, "utf8"), dev, ino, mtimeMs };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// A compiler upgrade followed by checks in parts leaves the old whole-check donor behind indefinitely.
+// Retire only that incompatible cache, AFTER recording the failure and proving a complete newer replacement
+// reached the canonical checkout. Neither corrupt donors nor incomplete/failed replacements qualify.
+function retireSupersededWholeTypecheckSeed(worktreePath: string): void {
+  const owner = modulesOwnerRoot(worktreePath), canonical = canonicalBuildInfo(worktreePath);
+  const donor = owner === undefined ? undefined : worktreeBuildInfoPath(owner);
+  const version = installedTypescriptVersion(worktreePath);
+  if (donor === undefined || canonical === undefined || version === undefined || resolve(donor) === resolve(canonical.buildInfo)) return;
+  const before = readOpenedFile(donor), info = JSON.parse(before.text) as { version?: unknown } | null;
+  if (info === null || typeof info !== "object" || typeof info.version !== "string" || info.version === version) return;
+  const names = readdirSync(dirname(donor)).filter((name) => /^rmd-typecheck\.\d+of\d+\.tsbuildinfo$/.test(name));
+  for (const name of names) {
+    const match = /^rmd-typecheck\.1of(\d+)\.tsbuildinfo$/.exec(name);
+    if (match === null) continue;
+    const count = Number(match[1]);
+    if (!Number.isSafeInteger(count) || count < 2 || count > names.length) continue;
+    const complete = Array.from({ length: count }, (_, i) => `rmd-typecheck.${i + 1}of${count}.tsbuildinfo`).every((part) => {
+      const source = join(dirname(donor), part), target = join(dirname(canonical.buildInfo), part);
+      return hasUsableTypecheckBuildInfo(source, version) && hasUsableTypecheckBuildInfo(target, version) &&
+        statSync(source).mtimeMs > before.mtimeMs && statSync(target).mtimeMs >= statSync(source).mtimeMs;
+    });
+    if (!complete) continue;
+    // Move the pathname out of the way, then identify what was actually moved. A whole check may
+    // atomically replace the donor between the validation above and this rename.
+    const retired = `${donor}.${process.pid}.${randomUUID()}.retired`;
+    try { renameSync(donor, retired); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") return;
+      throw error;
+    }
+    const moved = readOpenedFile(retired);
+    if (moved.dev === before.dev && moved.ino === before.ino && moved.text === before.text) {
+      unlinkSync(retired);
+      return;
+    }
+    // The rename caught a newer donor. Restore it without replacing anything a concurrent check
+    // has published at the original path; a hard link makes that check-and-restore atomic.
+    try { fs.linkSync(retired, donor); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    }
+    unlinkSync(retired);
+    return;
+  }
+}
+
+// These are observations AFTER refresh, not its decision: a concurrent compiler can replace a donor between reads.
+function typecheckSeedFailureObservation(worktreePath: string): Record<string, unknown> {
+  const compilerVersion = installedTypescriptVersion(worktreePath) ?? null;
+  const donorRoot = modulesOwnerRoot(worktreePath) ?? null;
+  const donor = donorRoot === null ? undefined : worktreeBuildInfoPath(donorRoot);
+  try {
+    const names = donor === undefined ? [] : [basename(donor), ...readdirSync(dirname(donor))
+      .filter((name) => /^rmd-typecheck\.\d+of\d+\.tsbuildinfo$/.test(name)).sort()];
+    const donors = names.map((name) => {
+      const path = join(dirname(donor!), name);
+      let text: string;
+      try { text = readFileSync(path, "utf8"); }
+      catch (error) { return { path, donorVersion: null, reason: "unreadable", error: String(error) }; }
+      let info: unknown;
+      try { info = JSON.parse(text); }
+      catch (error) { return { path, donorVersion: null, reason: "invalid-json", error: String(error) }; }
+      if (info === null || typeof info !== "object") return { path, donorVersion: null, reason: "invalid-object" };
+      const version = (info as { version?: unknown }).version;
+      return { path, donorVersion: typeof version === "string" ? version : null,
+        reason: typeof version !== "string" ? "missing-version" : version !== compilerVersion ? "version-mismatch" : "compatible" };
+    });
+    return { compilerVersion, donorRoot, donors };
+  } catch (error) {
+    return { compilerVersion, donorRoot, reason: "observation-unavailable", error: String(error) };
+  }
 }
 
 /** W1-T9405: only a managed cut may change its linked, fleet-owned install; never an operator/CI donor. */

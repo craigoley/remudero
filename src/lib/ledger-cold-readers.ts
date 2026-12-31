@@ -41,6 +41,8 @@ function declare(cold: LedgerColdValue, reason: string, sites: Record<string, st
 export const LEDGER_COLD_READERS_FILE = "src/lib/ledger-cold-readers.ts";
 
 export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
+  { file: "src/lib/pr-recovery-recorder.ts", site: "readRecoveryHistory", cold: "refuses",
+    reason: "both the initial read and locked current read must be complete, with no coldExcluded, before any recovery is appended" },
   { file: "scripts/box-cost-report.ts", site: "boxCostReport", cold: "refuses",
     reason: "onColdExcluded marks the read incomplete, so the report throws instead of printing partial window aggregates" },
   { file: "src/lib/docs-gardener.ts", site: "docsGardenPass", cold: "refuses",
@@ -95,6 +97,8 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "reads through auditLedgerUnion and keeps no history when it is not ok; its slice path is declared in sweep.ts" },
   { file: "src/run-task.ts", site: "unreadStateRefusal", cold: "refuses",
     reason: "a cold index that is unreadable or reaches the last day is no evidence of a gone daemon, so the release goes ahead" },
+  { file: "src/lib/sweep.ts", site: "admitRejudgeProofAmendment", cold: "refuses",
+    reason: "refuseIncomplete keeps a cold-excluded proposal history from authorizing auto-resolution" },
   ...declare("never-reaches", LIVE_ONLY, {
     "src/cli/commands/review.ts": "fetchLifecycle withdrawArmIfVerdictRefusesAsync reviewClaimLost keptVerdictPosted claimedReviewSpan " +
       "untasked unjudgedPassHold",

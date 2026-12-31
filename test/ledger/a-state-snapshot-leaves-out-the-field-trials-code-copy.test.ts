@@ -22,7 +22,7 @@ function fixture(t: { after: (fn: () => void) => void }) {
   return { state, backups: join(root, "backups") };
 }
 
-test("a state snapshot leaves out the code copy of a running field-trials pass, whose link points nowhere", (t) => {
+test("W1-T20316 criterion 2: a running field-trials code copy with a dangling link is omitted from the snapshot", (t) => {
   const { state, backups } = fixture(t);
   fs.mkdirSync(join(state, "field-trials-code", "src"), { recursive: true });
   fs.writeFileSync(join(state, "field-trials-code", "src", "a.ts"), "export {};\n");
@@ -32,7 +32,7 @@ test("a state snapshot leaves out the code copy of a running field-trials pass, 
   assert.deepEqual(snapshot.vanished, [], "nothing was lost on the way");
 });
 
-test("a link that points nowhere anywhere else in the state still fails the snapshot, and nothing is published", (t) => {
+test("W1-T20316 criterion 1: a dangling link outside field-trials-code still fails the snapshot without publishing", (t) => {
   const { state, backups } = fixture(t);
   fs.symlinkSync("/not-mounted/daemon-install/node_modules", join(state, "field-trials", "node_modules"));
   assert.throws(() => snapshotState(state, backups), /ENOENT.*field-trials\/node_modules/);

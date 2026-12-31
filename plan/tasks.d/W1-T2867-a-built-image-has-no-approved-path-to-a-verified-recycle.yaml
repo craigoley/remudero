@@ -4,6 +4,7 @@
   depends_on: [W1-T2841, W1-T2857, W1-T2858]
   type: implement
   verify: auto
+  dispatch_hold: true # waits for an operator decision: since #6647 the watchdog recycles onto a new image by itself
   principles: {tdd: strict}
   risk: high
   band_meaning: span
@@ -18,6 +19,7 @@
     - test/deployment-control.test.ts
     - test/deployment-supervisor.test.ts
     - "test/route-wiring.test.ts"
+    - "src/lib/config-schema.ts"
   origin: "operator-session#automatic-build-to-approved-verified-deploy-2026-09-05"
   plan_refs: ["W1-T1010", "W1-T496", "W1-T1021", "W1-T2841", "W1-T2857", "W1-T2858"]
   status: queued

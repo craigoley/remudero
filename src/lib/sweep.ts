@@ -1,4 +1,6 @@
 import { recordRepositoryFlowChecks, recordRepositoryFlowHistory } from "./repository-flow-history.js";
+import { type RecoveryObservation } from "./pr-recovery-record.js";
+import { prRecoveryRecorder } from "./pr-recovery-recorder.js";
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
 import { fixLearningsRoundsToGreen } from "./fix-rounds-to-green.js";
@@ -451,7 +453,7 @@ import {
   prReferentFromIssueText,
   type EscalateDeps,
 } from "./escalate.js";
-import { triageEscalation, type EscalationTriageMode, type TriageEvidence, type TriageAction } from "./escalation-triage.js";
+import { triageEscalation, type EscalationTriageMode, type TriageEvidence, type TriageAction, type TriageOutcome } from "./escalation-triage.js";
 import {
   CODEQL_CHECK_NAME,
   SECURITY_MERGE_POLICY_CONTEXT,
@@ -528,6 +530,7 @@ import {
   taskAwaitsAmendment,
   openerPagedNobody,
   unwrittenStaleProofEscalation,
+  verifiedProofProposal,
   type RefusalAmendmentResult,
   type RefusalCandidate,
 } from "./refusal-amendment.js";
@@ -2583,6 +2586,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "readMainChangedPaths",
   "readOpenEscalations",
   "reconcilePrimaryShadowAlert",
+  "observePrRecoveries",
   "recordFlowBacklog", // W1-T8707
   "reviewProductPlanPulls",
   "deferToLiveFixRound", // W1-T13991
@@ -3344,6 +3348,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "readMainChangedPaths"
   | "readOpenEscalations"
   | "reconcilePrimaryShadowAlert"
+  | "observePrRecoveries"
   | "reviewProductPlanPulls"
 > & {
   /** W1-T3618 — see `reviewerCodeStaleThisPassImpl`. Not a `SweepDeps` member: it is a read-back on
@@ -4280,6 +4285,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       });
     },
     reconcilePrimaryShadowAlert: () => maintainPrimaryShadowAlert(primaryShadowAlerts.reconcile).catch(primaryShadowAlertFailed),
+    observePrRecoveries: prRecoveryRecorder(ledgerPath).observe,
     reviewProductPlanPulls: deps.productionProgressJudge && repoMode === "live" && repo === "remudero" && repo === localRepoName
       ? productPlanReviewSweep(deps, readJsonImpl, reviewCommandImpl) : undefined,
     readOpenEscalations: () => openEscalationIssues.listOpen?.(NEEDS_HUMAN_LABEL) ?? [],
@@ -20669,6 +20675,7 @@ export interface SweepDeps {
   readReviewEvidenceRecord?: typeof readReviewEvidenceRecord;
   /** Awaited once per effects instance; unknown selection never closes a shadow notice. */
   reconcilePrimaryShadowAlert?: () => Promise<void>;
+  observePrRecoveries?: (observations: readonly RecoveryObservation[]) => void;
   reviewProductPlanPulls?: (mayStart: () => boolean) => Promise<void>;
   /** One shared open needs-human snapshot per pass; missing or unreadable fails toward fixing. */
   readOpenEscalations?: () => OpenIssue[] | Promise<OpenIssue[]>;
@@ -29221,6 +29228,21 @@ export async function runSweep(
   }
 }
 
+const RECOVERY_ACTION: Record<Disposition, string> = {
+  mergeable: "arm or merge", "blocked-fixable": "repair the current head",
+  "refused-escalate": "route the review refusal", stale: "close the stale pull request",
+  "blocked-ambiguous": "route the unresolved blocker", "dep-review": "review the dependency update",
+  "post-review": "review the current head", conflicted: "repair the merge conflict", wait: "recheck the blocker",
+  "held-draft": "wait for ready-for-review", "review-reused": "repost the existing review",
+  "discriminate-only": "rerun proof discrimination",
+};
+
+function recoveryPrIdentity(pr: Pick<OpenPrView, "prUrl" | "prNumber">): { repo: string; pr_number: number } | undefined {
+  const key = prUrlKey(pr.prUrl)?.toLowerCase();
+  const suffix = `#${pr.prNumber}`;
+  return key?.endsWith(suffix) ? { repo: key.slice(0, -suffix.length), pr_number: pr.prNumber } : undefined;
+}
+
 async function runSweepPinned(
   openPrs: OpenPrView[],
   sweepDeps: SweepDeps,
@@ -29243,6 +29265,13 @@ async function runSweepPinned(
   const endedEarly = (): SweepSummary => ({ total: openPrs.length, byDisposition: ZERO_COUNTS(), actionsTaken: 0,
     actionsFailed: 0, actions: [], noneCount: 0 });
   if (endsForRestart("start")) return endedEarly();
+  const recoveryObserved = new Map<string, RecoveryObservation>();
+  if (sweepDeps.observePrRecoveries && !sweepDeps.dryRun) for (const pr of openPrs) {
+    const identity = recoveryPrIdentity(pr);
+    if (identity) recoveryObserved.set(`${identity.repo}#${pr.prNumber}`, {
+      ...identity, state: "open", head_sha: pr.headSha, evidence: pr.prUrl,
+    });
+  }
   if (!sweepDeps.dryRun && sweepDeps.repairAdmissionSurface !== "light") {
     await sweepDeps.reconcilePrimaryShadowAlert?.();
   }
@@ -32078,6 +32107,21 @@ async function runSweepPinned(
         blocker.startsWith("security-") ? securityText : sharedCommitsBlockerCause(blocker, extraDisposedFields) ?? policyCause, pr.headSha),
       ...(blockerReadFailure ? { blocker_read_error: blockerReadFailure.reason } : {}),
     };
+    const recoveryPr = deps.observePrRecoveries && !deps.dryRun ? recoveryPrIdentity(pr) : undefined;
+    if (recoveryPr) {
+      const backstop = policy.stageBackstops[blocker];
+      const sloMs = blockerDeadlineOf(blocker) ?? (backstop === undefined ? undefined : backstop.minutes * 60_000);
+      recoveryObserved.set(`${recoveryPr.repo}#${pr.prNumber}`, armOutcome === "direct-merged" ? {
+        ...recoveryPr, state: "merged", atMs: now, evidence: `direct-merged ${pr.prUrl} at ${pr.headSha}`,
+      } : {
+        ...recoveryPr, state: "open", head_sha: pr.headSha, evidence: shownReason,
+        ...(pr.rollupUnreadable === true || blockerReadFailure ? {} : {
+          failures: [{ failureClass: blocker, owner: blockerRow.blocker_owner, action: RECOVERY_ACTION[disposition],
+            sinceMs: Date.parse(blockerRow.blocker_since), sloMs, evidence: shownReason,
+            ...(acted || actionError ? { acted: { id: deps.runId, outcome: actionError ?? shownReason } } : {}) }],
+        }),
+      });
+    }
     if (armOutcome !== "armed" && armOutcome !== "direct-merged" && !gardenRecordRefusals.has(pr.prNumber)) {
       const repairStarted = acted && spent !== false && (disposition === "conflicted" || disposition === "blocked-fixable");
       const escalationHandled = extraDisposedFields?.code_scanning_fix_owns_hold === true ||
@@ -37822,6 +37866,8 @@ async function runSweepPinned(
         ? "review lanes taken by repairs queued before their reviews — re-derived next pass"
         : "review admissions stopped — re-derived next pass"), undefined, holdClass);
   }
+
+  if (!deps.dryRun) deps.observePrRecoveries?.([...recoveryObserved.values()]);
 
   const summary: SweepSummary = {
     total: openPrs.length + memoryHeld.length,
@@ -43896,6 +43942,26 @@ export function buildStaleEscalationRejudgePrompt(c: StaleEscalationRejudgeCandi
   ].join("\n");
 }
 
+/** The PR opener records a verified replacement before filing a proof refusal for a retained build. */
+async function admitRejudgeProofAmendment(
+  escalation: Escalation, ledgerPath: string, triaged: TriageOutcome,
+): Promise<TriageOutcome> {
+  if (triaged.kind !== "auto_resolve" || triaged.action !== "plan_amendment_pr" ||
+      escalation.runId === undefined || escalation.headSha === undefined) return triaged;
+  try {
+    const history = await ledgerRowsFor(dirname(ledgerPath), {
+      taskIds: [escalation.taskId], steps: [STALE_PROOF_AMENDMENT_STEP],
+    }, { refuseIncomplete: true });
+    if (!history.ok) {
+      return { kind: "deliver", decidedBy: "rule", reason: `proof amendment history is unreadable (${history.unread.join(", ")})` };
+    }
+    if (verifiedProofProposal(history.rows, escalation.taskId, escalation.headSha)) return triaged;
+    return { kind: "deliver", decidedBy: "rule", reason: "the refused build has no verified replacement proof" };
+  } catch (err) {
+    return { kind: "deliver", decidedBy: "rule", reason: `proof amendment history is unreadable (${String(err)})` };
+  }
+}
+
 /** Re-judge eligible OPEN escalations with time-supplied evidence. Demote-only: "demote" relabels via `deps.demote`; anything else (deliver, exempt class, judge
  * throw/timeout/unparseable) stays open and needs-human, fail-open like {@link judgeEscalation}. Bounded per cycle and keyed so unchanged state spawns nothing. */
 export async function runStaleEscalationRejudge(
@@ -43972,9 +44038,12 @@ export async function runStaleEscalationRejudge(
     }
     // Preserve the original producer receipt before shadow/act triage replaces the verdict.
     const judgeReceipt = escalationJudgeReceiptFields(verdict);
-    const triaged = evidenceError !== undefined
+    let triaged: TriageOutcome = evidenceError !== undefined
       ? { kind: "deliver" as const, decidedBy: "default" as const, reason: verdict.reason }
       : triageEscalation(c.escalation, evidence, verdict);
+    if (!deps.dryRun && deps.triage?.mode === "act" && deps.triage.autoResolve && triaged.kind === "auto_resolve") {
+      triaged = await admitRejudgeProofAmendment(c.escalation, deps.ledgerPath, triaged);
+    }
     if (!deps.dryRun && deps.triage) {
       appendLine(deps.ledgerPath, {
         run_id: deps.runId, task_id: c.escalation.taskId, step: "escalation.triaged",
