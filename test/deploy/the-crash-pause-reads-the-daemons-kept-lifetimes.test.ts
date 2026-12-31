@@ -50,6 +50,16 @@ function ledger(t: TestContext, rows: Row[], rotations: LedgerRotationFixture[] 
 
 const archivesOf = (world: World): string[] => readdirSync(world.dir).filter((name) => name.endsWith(".ndjson.gz")).sort();
 
+function longRunWithRotation(t: TestContext): World {
+  return ledger(t, [lived("DAEMON-a", 240, 70), lived("DAEMON-b", 170, 74), boot(RUN, 102)],
+    [{ at: minutesAgo(60), rows: [boot("DAEMON-b", 244)], gz: true }]);
+}
+
+function shortRunWithRotatedStreak(t: TestContext): World {
+  return ledger(t, [lived("DAEMON-a", 300, 70), lived("DAEMON-b", 220, 74), boot(RUN, 1)],
+    [{ at: minutesAgo(5), rows: [boot("DAEMON-loop", 8), shortCrash("DAEMON-loop", 7)], gz: true }]);
+}
+
 /** Pad an archive so that it unpacks to more than the whole read budget. */
 function outgrowBudget(world: World, name: string): void {
   const path = join(world.dir, name);
@@ -101,9 +111,7 @@ test("W1-T20358 criterion 3: the pause rule and its cap are unchanged", (t) => {
       [tier, earlier + 1, seconds, "short_lifetime"], `after ${earlier} earlier short crashes`);
   }
   // The streak is counted through a rotation, so a loop never looks like a first crash.
-  const rotated = ledger(t, [...history, boot(RUN, 1)],
-    [{ at: minutesAgo(5), rows: [boot("DAEMON-loop", 8), shortCrash("DAEMON-loop", 7)], gz: true }]);
-  assert.equal(decide(rotated).recent_crashes, 2);
+  assert.equal(decide(shortRunWithRotatedStreak(t)).recent_crashes, 2);
 });
 
 test("W1-T20358 criterion 4: a failed history read names its error on the row", (t) => {
@@ -113,4 +121,32 @@ test("W1-T20358 criterion 4: a failed history read names its error on the row", 
   assert.equal(decision.reason, "unreadable_history");
   assert.equal(decision.error, "incorrect header check");
   assert.match(decision.stderr, /could not read daemon crash history \(incorrect header check\)/);
+});
+
+test("W1-T20417 criterion 1: a long run with two kept lifetimes records archives_read 0", (t) => {
+  const decision = decide(longRunWithRotation(t));
+  assert.equal(decision.reason, "isolated");
+  assert.equal(decision.archives_read, 0);
+});
+
+test("W1-T20417 criterion 2: a short run whose streak reads one rotation records archives_read 1", (t) => {
+  const decision = decide(shortRunWithRotatedStreak(t));
+  assert.equal(decision.reason, "short_lifetime");
+  assert.equal(decision.archives_read, 1);
+});
+
+test("W1-T20417 criterion 3: a long run with two kept lifetimes never opens an unreadable archive", (t) => {
+  const world = longRunWithRotation(t);
+  writeFileSync(join(world.dir, archivesOf(world)[0]), "not gzip");
+  const decision = decide(world);
+  assert.equal(decision.reason, "isolated", decision.stderr);
+  assert.equal(decision.stderr, "");
+  assert.equal(decision.archives_read, 0);
+});
+
+test("W1-T20417 criterion 4: a short run's streak still counts a shortCrash found in a rotation", (t) => {
+  const decision = decide(shortRunWithRotatedStreak(t));
+  assert.deepEqual([decision.tier, decision.recent_crashes, decision.sleep_s, decision.reason],
+    [2, 2, 3.75, "short_lifetime"], decision.stderr);
+  assert.equal(decision.archives_read, 1);
 });
