@@ -1,4 +1,4 @@
-- **NAME A SESSION BRANCH `run-<taskId>-<epochMs>` WHEN BUILDING A FILED TASK.** It is the only thing
+- **When you build a filed task, name the session branch `run-<taskId>-<epochMs>`.** It is the only thing
   that makes session work visible to the fleet: `isDispatchEligible` (`drain.ts`) consults
   `opts.isOpenPr`, and `projectPlan` attributes an OPEN PR by `/^run-(.+)-\d+$/` against
   `headRefName` — NOT by the trailer — so a PR on `fix/…`, `docs/…`, `chore/…` or `claude/…` is

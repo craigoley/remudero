@@ -1,5 +1,5 @@
-- **A test run with no `# tests` summary is NOT A RESULT, and a summary over an UNVERIFIED FILE LIST
-  is not one either — `node --test` given a ghost path returns a green count, silently. `ls` first.** A killed or timed-out run prints every assertion it reached and no totals, so its
+- **Before you trust a `node --test` run, `ls` its file list: a ghost path returns a green count,
+  silently. A run with no `# tests` summary is not a result.** A killed or timed-out run prints every assertion it reached and no totals, so its
   failure set is a SUBSET BY CONSTRUCTION and reads as "fewer failures on this side". One session
   recorded 3436 assertions with no summary and was about to diff it against a complete 5660-test run,
   which would have manufactured a four-file regression that does not exist. This COMPOUNDS the
