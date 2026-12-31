@@ -1,5 +1,5 @@
-- **A RETITLE RE-LINTS ITSELF on user/App edits; `GITHUB_TOKEN` edits need a re-run. Stale-red
-  `ci-gate` self-clears.** The PR-title commitlint is `.github/workflows/pr-title-lint.yml`'s
+- **After a `GITHUB_TOKEN` edit to a title, request a re-run; a user/App retitle re-lints itself.
+  Stale-red `ci-gate` self-clears.** The PR-title commitlint is `.github/workflows/pr-title-lint.yml`'s
   `commitlint` job. Its `on: pull_request` lists `types: [opened, synchronize, reopened, edited]`,
   and it reads the title LIVE (`gh pr view --json title`), so the edit's own run sees the new title.
   Since #6062 (W1-T3781), 2026-09-19. `ci.yml`'s `commitlint` key is the `light-gates` job and lints no title

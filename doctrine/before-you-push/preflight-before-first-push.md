@@ -1,5 +1,5 @@
-- **Before your FIRST push (not every commit), run `node --import tsx scripts/preflight-author.mjs` on the
-  committed tree; required hosted checks still gate merge.**
+- **Before your first push (not every commit), run `node --import tsx scripts/preflight-author.mjs`
+  on the committed tree; required hosted checks still gate merge.**
 
 The hand route previously paid for a full instrumented suite locally and again in GitHub. Its
 20-GiB scratch admission requirement made a source change depend on Mac disk capacity, even when

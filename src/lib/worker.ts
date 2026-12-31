@@ -248,6 +248,9 @@ import {
   type ProviderSelection,
   type ProviderMixing,
   selectWorkerProvider,
+  pipelineValueShadowSelection,
+  readPipelineValueAdvantage,
+  type PipelineValueShadow,
   routingDrawValue,
   type ProviderWindowConsumption,
   type ProviderWindowMeasurement,
@@ -607,6 +610,9 @@ export interface WorkerSelectionAssignment {
     /** WHY: the rule that fired, what it weighed, and each subscription's headroom at that moment. */
     decision?: RoutingDecision;
     propensity?: RoutingPropensity;
+    /** W1-T12148: the choice the auction would have made with each weight multiplied by the provider's measured advantage on
+     *  this pipeline. Present when two or more providers were eligible; it changes no routing. */
+    pipeline_value_shadow?: PipelineValueShadow;
     experiment?: ExperimentIntentionToTreat;
     /** W1-T12150: the effort arm a Codex build on the current Sol ran under; absent outside the effort experiment. */
     effort_experiment?: EffortExperimentAssignment;
@@ -1995,6 +2001,7 @@ export function workerSelectionAssignment(
     headroomTiming?: ProviderHeadroomTiming;
     /** W1-T12150: the effort arm this assignment drew; its effort replaces the mount's. */
     effortExperiment?: EffortExperimentAssignment;
+    pipelineValueShadow?: PipelineValueShadow;
   },
 ): WorkerSelectionAssignment {
   const selected = input.capacity;
@@ -2045,6 +2052,7 @@ export function workerSelectionAssignment(
         unavailableReason: decision.rule.endsWith("-fallback") ? "no-eligible-candidates"
           : decision.rule === "cash-trial" ? "assigned-by-cash-trial" : undefined,
       }),
+      ...(input.pipelineValueShadow ? { pipeline_value_shadow: input.pipelineValueShadow } : {}),
       ...(experiment ? { experiment } : {}),
       ...(input.effortExperiment ? { effort_experiment: input.effortExperiment } : {}),
       // Cash keeps one elsewhere, and the Claude trial's wins.
@@ -2071,6 +2079,30 @@ function codexBuildEffortArm(
   return effortExperimentArmForTask(solEffortExperiment(currentSol), {
     taskId: args.taskId, provider: route.provider, model: route.model, capability: route.capability, effort: route.effort, work,
   });
+}
+
+/** W1-T12148: what the auction would have chosen had each weight carried the provider's measured advantage on this pipeline.
+ *  It draws between the candidates the auction drew between, so a preference or an exclusion holds in both: `differs` counts
+ *  only what the advantage moves. Every eligible provider's multiplier is recorded, drawn or not. */
+async function pipelineValueShadow(
+  args: Pick<SpawnWorkerArgs, "workerClass" | "sandboxIntent" | "ruleLookup" | "effort">,
+  auction: { selection: ProviderSelection; capacities: ProviderCapacity[]; reservePercent: number; draw: number | RoutingDrawSeed;
+    mixing?: ProviderMixing; timing: ProviderHeadroomTiming; capability?: CodexModelTier; stateDir: string },
+): Promise<PipelineValueShadow | undefined> {
+  const eligible = auction.capacities.filter((capacity) => providerEligibility(capacity, auction.reservePercent, auction.timing).eligible);
+  if (eligible.length < 2) return undefined;
+  const drawn = auction.selection.draw?.probabilities ?? [];
+  const work = workerClassOf(args);
+  const pipeline = work === "implement" ? "build" : work === "fix" || work === "review" ? work : null;
+  const advantage = await readPipelineValueAdvantage(auction.stateDir, pipeline,
+    { capability: auction.capability, effort: args.effort }, auction.timing.nowMs);
+  const shadow = pipelineValueShadowSelection(
+    eligible.filter((capacity) => drawn.some((entry) => entry.provider === capacity.provider)),
+    auction.reservePercent, auction.draw, advantage, auction.timing, auction.mixing);
+  return { pipeline, ...advantage,
+    multipliers: Object.fromEntries(eligible.map(({ provider }) => [provider, advantage.multipliers[provider] ?? 1])),
+    provider: shadow.provider, probabilities: { auction: drawn, shadow: shadow.draw?.probabilities ?? [] },
+    differs: shadow.provider !== auction.selection.provider };
 }
 
 /** W1-T10382: a credits-lane arm is never drawn beside subscription headroom, so it cannot enrol an experiment. */
@@ -3112,6 +3144,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
   let routedClaudePreferenceBypass: { provider: WorkerProviderId; reason: string } | undefined;
   let routedCapabilityPreference: WorkerSelectionAssignment["routing"]["capabilityPreference"];
   let routedRolePreference: { role: string; provider: WorkerProviderId } | undefined;
+  let routedPipelineValueShadow: PipelineValueShadow | undefined;
   if (providers.length === 1 && providers[0] === "claude" && claudeHealthRoute && !claudeHealthRoute.eligible) {
     const capacity = unavailableClaudeCapacity(claudeHealthRoute);
     try {
@@ -3235,6 +3268,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     };
     let selection: ProviderSelection;
     let preferenceBypass: ProviderRoutingWriteInput["preferenceBypass"];
+    let drew: { reservePercent: number; draw: number | RoutingDrawSeed; mixing?: ProviderMixing };
     try {
       const auction: ReturnType<typeof policyForCapability> = startsOnEconomy
         ? { policy: { ...routingPolicy, preference: "codex" } }
@@ -3305,6 +3339,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         : selectWorkerProviderWithExclusions(capacities, auction.policy, draw, args.excludeProviders, headroomTiming,
           args.crossLabExclusion);
       selection = routed.selection;
+      drew = { reservePercent: auction.policy.reservePercent, draw, mixing: fixLearning?.mixing };
       preferenceBypass = routed.preferenceBypass;
       assignmentExclusionUnhonoured = routed.exclusion_unhonoured;
       const learnedProbabilities = selection.draw?.learned?.probabilities;
@@ -3491,6 +3526,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         })),
       }),
     );
+    routedPipelineValueShadow = await pipelineValueShadow(args, { ...drew, selection, capacities, timing: headroomTiming,
+      capability: startsOnEconomy ? economyCapability : requestedCapability, stateDir: join(config.root, "state") });
     if (selection.provider === "codex") {
       args.assertProviderProven?.("codex", selection.capacity.model);
       const spawnCodex: NonNullable<NonNullable<SpawnWorkerArgs["providerRouting"]>["spawnCodex"]> =
@@ -3523,6 +3560,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         preferenceBypass,
         capabilityPreference: routedCapabilityPreference,
         rolePreference: routedRolePreference,
+        pipelineValueShadow: routedPipelineValueShadow,
         capability: startsOnEconomy ? economyCapability : requestedCapability,
         exclusion_unhonoured: assignmentExclusionUnhonoured,
       });
@@ -4142,6 +4180,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       preferenceBypass: routedClaudePreferenceBypass,
       capabilityPreference: routedCapabilityPreference,
       rolePreference: routedRolePreference,
+      pipelineValueShadow: routedPipelineValueShadow,
       capability: requestedCapability,
       exclusion_unhonoured: assignmentExclusionUnhonoured,
     });

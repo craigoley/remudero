@@ -1,5 +1,5 @@
-- **Judge main from its newest commit with genuine evidence — its head alone reads undetermined
-  forever under steady merges, and a push run CANCELLED while pending is not red.**
+- **Judge main from its newest commit with genuine evidence; its head alone reads undetermined
+  forever under steady merges. A push run cancelled while pending is not red.**
   Main merges faster than CI concludes, and most main push runs are cancelled while pending (see the
   CANCELLED rule below). So the newest head almost never has evidence of its own. A reader that waits
   for the head's own verdict waits forever, and every consumer of that verdict (the base-red hold, the

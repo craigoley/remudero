@@ -198,7 +198,7 @@ test("auto is a switch mode the file and the switch verb accept", (t) => {
   const out: string[] = [];
   assert.equal(readModelCommand(["switch", "now", "auto"], { stateDir, out: (line) => void out.push(line), error: (line) => assert.fail(line) }), 0);
   assert.deepEqual(readCliSwitches(stateDir).views, { now: "auto" });
-  assert.deepEqual(out, ["read-model switch now: serve -> auto"]);
+  assert.deepEqual(out, ["read-model switch now: off -> auto"]);
 });
 
 test("the worker builds an auto view's slow-lane bodies whatever its readiness", (t) => {
