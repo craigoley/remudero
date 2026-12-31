@@ -121,12 +121,13 @@ reads no file and no SQLite.
   says which. A re-judged `stale` changes the ETag.
 - **Keys.** The query string, sorted by parameter name, selects the body (`?instance=console`); an
   unkeyed view has the empty key.
-- **Switches: dark by default.** `state/read-model/switches.json` holds `{"projector": "on"|"off", "push"?: "on"|"off", "views":
-  {"<name>": "serve"|"shadow"|"off"|"auto"}}`, and serve re-reads it every 5 s off the request path. A view
-  with no entry, or no file at all, is **dark**: it answers as `off`. Only the `read-model` status view
-  serves without an entry. An absent file writes one `read_model.switch_absent` row and an unreadable
-  one a `read_model.switch_unreadable` row (once per distinct reason); an unreadable file turns every
-  view back to its default, so a half-written `off` never reads as `serve`.
+- **Switches.** `state/read-model/switches.json` holds `{"projector": "on"|"off", "push"?: "on"|"off", "views":
+  {"<name>": "serve"|"shadow"|"off"|"auto"}}`, and serve re-reads it every 5 s off the request path.
+  With no entry, `read-model`, `agent`, `inbox-thread`, `inbox-threads`, and `changes` default to
+  `serve`. Every other view defaults to `off`. The `rmd read-model switch` receipt uses these same
+  defaults when it names the previous mode. An absent file writes one `read_model.switch_absent`
+  row. An unreadable file writes a `read_model.switch_unreadable` row (once per distinct reason)
+  and returns every view to its default.
   - `off`: the view's Phase 0 computation in core answers where one exists (nav-badge), otherwise
     **404 `view_disabled`**, and the console reads its own legacy routes.
   - `shadow`: **legacy primary**. The Phase 0 computation answers where one exists (nav-badge),
@@ -226,7 +227,7 @@ data: {"reason":"recycle","retryMs":0}
 - **`view.emitted`** (P2-07): at most one ledger row per view key a minute samples an emitted event, with
   `rowTs` (the newest ledger row the body reflects), `emittedAt`, `cause`, `bytes`, `inline` and
   `subscribers`, so the host-side hops of the latency budget (row → screen) are measured on one clock.
-- Only views switched `serve` (and the read model's own status) emit. `?views=a,b` narrows the stream.
+- Views emit while their serving mode is `serve`, including views served by default. `?views=a,b` narrows the stream.
   Keys carry the instance (`instance=console`), so one stream covers every instance.
 - **Backpressure:** while a socket holds more than 64 KiB, a new event REPLACES the one pending for its
   key, so a slow reader costs at most one event per key. A reader backed up for 60 s gets `handover`
@@ -500,7 +501,7 @@ Schema: `ChangesView`. Served with no switch entry: no older route answers the s
 
 `GET /v1/views/agent?instance=&part=`: the agent pages' reads, one body per (instance, part) (arch Phase 4
 §1.1 and §7.1, P4-T12, W1-T5051, `src/lib/agent-view.ts`). Schema: `AgentView`. Both parameters are required.
-Dark until `switches.json` sets `agent` to `serve`; until then the console reads `/v1/operator-agent/*` as before.
+Served with no switch entry. When the switch holds it dark, the console can read `/v1/operator-agent/*`.
 
 `data`: `{ instance, part, repository?, body, scoped? }`. `body` is exactly what the part's route answers for the
 instance: `history` = `GET /v1/operator-agent/proposals`, `settings` = `GET /v1/operator-agent/settings` (with
