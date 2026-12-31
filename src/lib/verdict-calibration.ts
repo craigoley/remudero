@@ -66,6 +66,7 @@
 
 import { resolveLedgerUnion, type LedgerGrepFsDeps, type LedgerUnionResult } from "./ledger-grep.js";
 import { updateProposalRegistry, type Proposal, type UpdateProposalRegistryOpts } from "./inbox.js";
+import { prNumberFromSquashSubject } from "./reverted-merges.js";
 
 // ── The verdict side ────────────────────────────────────────────────────────────────────────
 
@@ -89,6 +90,8 @@ export interface VerdictRow {
    *  shape can never join to a `review.posted` line (there is no key to join on) and always
    *  carries `verdictClass: null` with `unjoinableCause: "no-head-sha"`. */
   headSha?: string;
+  /** The pull request number from the joined `review.posted` row's `pr_url`, when readable. */
+  prNumber?: number;
   /** The `automerge.armed` line's own `ts` — the arm event, used to locate the merge commit
    *  (the earliest task-id-citing commit AT OR AFTER this instant). */
   armedTs: string;
@@ -220,7 +223,13 @@ export function mineVerdictRows(stateDir: string, fsDeps?: LedgerGrepFsDeps,
     const verdictClass: VerdictClass =
       postedLine.capped === true ? "degraded-arm" : postedLine.floor_degraded === true ? "keyword-floor" : "full-pass";
     const reviewerModel = servedReviewerModel(postedLine);
-    rows.push({ taskId, headSha, armedTs, lane, verdictClass, ...(reviewerModel === undefined ? {} : { reviewerModel }) });
+    const pr = typeof postedLine.pr_url === "string"
+      ? /^https:\/\/github\.com\/[^/\s]+\/[^/\s]+\/pull\/([1-9]\d*)(?:[/?#]|$)/.exec(postedLine.pr_url)
+      : null;
+    rows.push({ taskId, headSha, armedTs, lane, verdictClass,
+      ...(pr ? { prNumber: Number(pr[1]) } : {}),
+      ...(reviewerModel === undefined ? {} : { reviewerModel }),
+    });
   }
   return { ledger, rows };
 }
@@ -391,12 +400,16 @@ const CLOCK_SKEW_SLACK_MS = 60 * 60 * 1000;
  * `index.commits`; candidates stay in dump order before the stable sort, so a tie on `ts`
  * resolves exactly as the per-commit scan did.
  */
-function locateMergeCommit(index: CommitIndex, taskId: string, armedTs: string): number | undefined {
+function locateMergeCommit(index: CommitIndex, taskId: string, armedTs: string, prNumber?: number): number | undefined {
   const floorMs = new Date(armedTs).getTime() - CLOCK_SKEW_SLACK_MS;
-  return index
+  const candidates = index
     .citing(taskId)
     .order.filter((i) => index.tsMs[i]! >= floorMs)
-    .sort((a, b) => index.commits[a]!.ts.localeCompare(index.commits[b]!.ts))[0];
+    .sort((a, b) => index.commits[a]!.ts.localeCompare(index.commits[b]!.ts));
+  const first = candidates[0];
+  if (prNumber === undefined || first === undefined) return first;
+  return candidates.find((i) => prNumberFromSquashSubject(index.commits[i]!.subject) === prNumber)
+    ?? (prNumberFromSquashSubject(index.commits[first]!.subject) === undefined ? first : undefined);
 }
 
 function shaNames(candidate: string, mergeSha: string): boolean {
@@ -796,10 +809,9 @@ export function recordedVerdictOutcomes(rawLines: Iterable<string>): Set<string>
 }
 
 /**
- * The outcome rows of every measurable verdict row: a row with a verdict class, a head and a merge
- * commit the read history can locate. It uses the same commit index, `locateMergeCommit`,
- * `wasReverted` and `hasFollowupFix` as {@link verdictCalibrationReport}, so the rows and the
- * report never disagree. Per head: `reverted` for a revert inside the window, `followup_fixed`
+ * Outcome rows require a verdict class, a head and a merge commit. When both PR numbers are
+ * readable, the merge must name the reviewed PR and only its latest pre-merge arm qualifies.
+ * Older history with a missing number uses the task join. Per head: `reverted` for a revert inside the window, `followup_fixed`
  * for a follow-up fix inside the window, and `clean` only when the merge is older than the window
  * at `now` and has neither. A pair in `recorded` gives no row, except that a fix naming the task
  * gives one after a row that said none did. A head with a recorded reverted or followup_fixed row
@@ -814,21 +826,35 @@ export function verdictOutcomeRows(
   const policy = opts.policy ?? ATTRIBUTION_POLICY;
   const nowMs = opts.now.getTime();
   const index = buildCommitIndex(parseGitEventDump(gitDump));
-  const heads = new Map<string, { taskId: string; mergeSha: string; kinds: Set<VerdictOutcomeKind>; named: boolean }>();
+  type MatchedArm = { taskId: string; headSha: string; merge: number; armedMs: number; samePr: boolean };
+  const matched: MatchedArm[] = [];
+  const latestByMerge = new Map<number, MatchedArm>();
   for (const row of verdictRows) {
     if (row.verdictClass === null || !row.headSha) continue;
-    const merge = locateMergeCommit(index, row.taskId, row.armedTs);
+    const merge = locateMergeCommit(index, row.taskId, row.armedTs, row.prNumber);
     if (merge === undefined) continue;
+    const samePr = row.prNumber !== undefined && prNumberFromSquashSubject(index.commits[merge]!.subject) === row.prNumber;
+    const armedMs = Date.parse(row.armedTs);
+    if (samePr && armedMs > index.tsMs[merge]!) continue;
+    const arm = { taskId: row.taskId, headSha: row.headSha, merge, armedMs, samePr };
+    matched.push(arm);
+    if (samePr && armedMs >= (latestByMerge.get(merge)?.armedMs ?? -Infinity)) latestByMerge.set(merge, arm);
+  }
+
+  const heads = new Map<string, { taskId: string; mergeSha: string; kinds: Set<VerdictOutcomeKind>; named: boolean }>();
+  for (const arm of matched) {
+    const { taskId, headSha, merge, samePr } = arm;
+    if (samePr && latestByMerge.get(merge) !== arm) continue;
     const kinds = new Set<VerdictOutcomeKind>();
-    if (wasReverted(index, merge, row.taskId, policy.windowDays)) kinds.add("reverted");
-    const fix = followupFixOf(index, merge, row.taskId, policy.windowDays);
+    if (wasReverted(index, merge, taskId, policy.windowDays)) kinds.add("reverted");
+    const fix = followupFixOf(index, merge, taskId, policy.windowDays);
     if (fix !== undefined) kinds.add("followup_fixed");
     if (kinds.size === 0 && nowMs > index.tsMs[merge]! + policy.windowDays * DAY_MS) kinds.add("clean");
-    const prior = heads.get(row.headSha);
+    const prior = heads.get(headSha);
     if (prior) {
       for (const kind of kinds) prior.kinds.add(kind);
       prior.named ||= fix === "names-task";
-    } else heads.set(row.headSha, { taskId: row.taskId, mergeSha: index.commits[merge]!.sha, kinds, named: fix === "names-task" });
+    } else heads.set(headSha, { taskId, mergeSha: index.commits[merge]!.sha, kinds, named: fix === "names-task" });
   }
   const out: VerdictOutcomeRow[] = [];
   for (const [head, { taskId, mergeSha, kinds, named }] of heads) {

@@ -40,6 +40,8 @@ export interface RunChildSpecOptions {
   pairedTrialHost?: "daemon";
   /** W1-T18702: why no worker is free for this build's comparison copies. An older reader ignores it. */
   comparisonHold?: string;
+  /** W1-T20385: green pull requests that waited for a review when the daemon let this build in. An older reader ignores it. */
+  reviewsWaiting?: number;
   /** Trusted orchestration input only; never worker options or public status. */
   selectedRegistryIntent?: SelectedRegistryIntent;
 }
@@ -224,6 +226,10 @@ function parseOptions(v: unknown): RunChildSpecOptions | undefined {
       if (typeof v[key] !== "boolean") return undefined;
       out[key] = v[key];
     }
+  }
+  if (v.reviewsWaiting !== undefined) {
+    if (typeof v.reviewsWaiting !== "number") return undefined;
+    out.reviewsWaiting = v.reviewsWaiting;
   }
   if (v.pairedTrialHost !== undefined) {
     if (v.pairedTrialHost !== "daemon") return undefined;
