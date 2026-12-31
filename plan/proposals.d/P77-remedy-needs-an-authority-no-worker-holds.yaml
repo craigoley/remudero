@@ -22,6 +22,7 @@
 # must release every rewrite by hand until the admission rules list its tasks.
 # R166: W1-T13399's fix round (#25730) could finish only after an operator withdrew one constraint and added a `replaces_pinned` entry to the task
 # record; no worker may do either.
+# R167: W1-T13424 (#25806) must put a ledger mismatch count in the PR body; its worker can read neither the live ledger nor edit that body.
 id: P77
 title: 'A gate whose remedy needs an authority no worker holds is a deadlock re-dispatch cannot clear'
 status: open
