@@ -24,7 +24,7 @@ printf 'Filesystem 1024-blocks Used Available Capacity Mounted\\n%s 100000000 %s
 
 function measure(
   overrides: Record<string, string> = {},
-  opts: { status?: number; inspect?: (dir: string) => void; state?: string } = {},
+  opts: { status?: number; inspect?: (dir: string) => void; state?: string; sizes?: string } = {},
 ): Record<string, string> {
   const dir = makeTempDir("heartbeat-consumers");
   try {
@@ -139,6 +139,7 @@ cat "$out"; rm -f "$out"; exit "$status"`);
     }
     writeFileSync(join(dir, "state-root/state/heartbeat-count.txt"), overrides.BEAT_N ?? "0");
     if (opts.state !== undefined) writeFileSync(join(dir, "state-root/state/consumer-probe.state"), opts.state);
+    if (opts.sizes !== undefined) writeFileSync(join(dir, "state-root/state/consumer-sizes.last"), opts.sizes);
     const result = spawnSync("bash", [script], {
       encoding: "utf8",
       timeout: 15_000,
@@ -329,7 +330,7 @@ test("a measuring beat skips the du walk while the consumers' disks have not mov
   assert.equal(quiet.beat.consumer_walk_state, "unchanged");
   assert.equal(quiet.walks, 0, "an unmoved disk must not be walked");
   assert.deepEqual(Object.keys(quiet.beat).filter((key) => /^consumer_.*_kb$/.test(key)), [],
-    "a skipped walk publishes no consumer sizes, never stale or zero ones");
+    "a skipped walk with no earlier sizes publishes none, never zero ones");
 });
 
 test("a measuring beat walks when the consumers' disks moved by more than their noise, or the backstop expired", () => {
@@ -441,3 +442,34 @@ test("the fixture's beat never walks a leftover in the host's real /tmp", (t) =>
   assert.equal(beat.consumer_walk_state, "walked");
 });
 
+// The branch holds one beat. Sizes that only the walking beat carried were gone five minutes later, so the
+// gardener, which looks every 30 minutes, last saw any on 2026-12-23 and named them on a page of 2026-12-31.
+const EARLIER_SIZES = "consumer_worktrees_kb=77\nconsumer_worktrees_device=/dev/data\nconsumer_measured_ts=2026-12-23T16:10:01Z\n";
+
+test("a beat that walks nothing repeats the last sizes with the time they were measured", () => {
+  const used = Number(walked({}).beat.consumer_walk_signature);
+  const unmoved = `walk_used_kb=${used}\nwalk_epoch=${beatNowS()}\nprev_used_kb=${used}\nnoise_kb=0\n`;
+  for (const [label, beatN, walkState] of [["between two measuring beats", "1", undefined], ["on a disk that did not move", "6", "unchanged"]] as const) {
+    const beat = measure({ PUBLISH: "1", BEAT_N: beatN }, { state: unmoved, sizes: EARLIER_SIZES });
+    assert.deepEqual([beat.consumer_worktrees_kb, beat.consumer_worktrees_device, beat.consumer_measured_ts],
+      ["77", "/dev/data", "2026-12-23T16:10:01Z"], label);
+    assert.equal(beat.consumer_walk_state, walkState, label);
+  }
+  const undated = measure({ PUBLISH: "1", BEAT_N: "1" }, { sizes: "consumer_worktrees_kb=77\n" });
+  assert.equal(undated.consumer_worktrees_kb, undefined, "sizes with no time are not repeated");
+});
+
+test("a walk's sizes replace the saved ones, and the next beat has them", () => {
+  measure({ PUBLISH: "1" }, { sizes: EARLIER_SIZES, inspect: (dir) => {
+    const early = readFileSync(join(dir, "published.1"), "utf8");
+    const final = readFileSync(join(dir, "published.2"), "utf8");
+    const beatTs = /^beat_ts=(.*)$/m.exec(final)![1];
+    assert.match(early, /^consumer_worktrees_kb=77$/m, "until the walk ends the beat has the earlier sizes");
+    assert.match(early, /^consumer_measured_ts=2026-12-23T16:10:01Z$/m);
+    const saved = readFileSync(join(dir, "state-root/state/consumer-sizes.last"), "utf8");
+    for (const text of [final, saved]) {
+      assert.deepEqual(text.match(/^consumer_worktrees_kb=.*$/gm), ["consumer_worktrees_kb=42000"]);
+      assert.deepEqual(text.match(/^consumer_measured_ts=.*$/gm), [`consumer_measured_ts=${beatTs}`]);
+    }
+  } });
+});

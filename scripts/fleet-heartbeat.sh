@@ -1033,6 +1033,12 @@ consumer_signature_kb() {
   done
   [ "$any" = 1 ] && printf '%s' "$total"
 }
+# A walk's sizes are kept here, and every beat publishes them again with the time they were measured. The branch
+# holds one beat, so sizes that only the walking beat carried were gone five minutes later: the gardener, which
+# looks every 30 minutes, last saw any on 2026-12-23 and named eight-day-old sizes on a low-disk page.
+CONSUMER_SIZES_FILE="${RMD_ROOT}/state/consumer-sizes.last"
+# Sizes with no time are not repeated: a reader would take them for new ones.
+last_consumer_sizes() { grep -q '^consumer_measured_ts=' "$CONSUMER_SIZES_FILE" 2>/dev/null || return 1; grep -E '^consumer_([a-z0-9_]+_(kb|device)|measured_ts)=' "$CONSUMER_SIZES_FILE" 2>/dev/null; }
 CONSUMER_PROBE=""
 if [ $((BEAT_N % CONSUMER_EVERY)) -eq 0 ]; then
   CONSUMER_NOW_S="$(date +%s)"
@@ -2842,6 +2848,9 @@ publish_beat() (
 # Liveness reaches the remote before any consumer walk; dry runs still print one complete payload.
 if [ "${RMD_HEARTBEAT_DRY_RUN:-}" != "1" ]; then
   EARLY_PAYLOAD="$PAYLOAD"
+  LAST_CONSUMER_SIZES="$(last_consumer_sizes)" || LAST_CONSUMER_SIZES=""
+  [ -z "$LAST_CONSUMER_SIZES" ] || EARLY_PAYLOAD="${EARLY_PAYLOAD}
+${LAST_CONSUMER_SIZES}"
   [ "$CONSUMER_PROBE" != walked ] || EARLY_PAYLOAD="${EARLY_PAYLOAD}
 consumer_walk_state=pending"
   publish_beat "$EARLY_PAYLOAD" || exit 1
@@ -2904,7 +2913,16 @@ if [ "$CONSUMER_PROBE" = "walked" ]; then
   consumer_kb_by_root tmp_leftovers ${TMP_LEFTOVER_PATHS[@]+"${TMP_LEFTOVER_PATHS[@]}"}
   consumer_kb hand_worktrees "${HOME}/rmd-work"
   WALK_USED_KB="$CONSUMER_USED_KB"; WALK_EPOCH="$CONSUMER_NOW_S"
+  CONSUMER_LINES="${CONSUMER_LINES}
+consumer_measured_ts=${NOW_ISO}"
+  if [ "${RMD_HEARTBEAT_DRY_RUN:-}" != "1" ]; then
+    mkdir -p "$(dirname "$CONSUMER_SIZES_FILE")" 2>/dev/null && printf '%s\n' "$CONSUMER_LINES" > "$CONSUMER_SIZES_FILE" 2>/dev/null
+  fi
   [ -z "$CONSUMER_WALK_CUT" ] || CONSUMER_PROBE="budget_exhausted"
+elif [ -n "$CONSUMER_PROBE" ]; then
+  CONSUMER_LINES="$(last_consumer_sizes)" || CONSUMER_LINES=""
+  [ -z "$CONSUMER_LINES" ] || CONSUMER_LINES="
+${CONSUMER_LINES}"
 fi
 if [ -n "$CONSUMER_PROBE" ]; then
   CONSUMER_LINES="${CONSUMER_LINES}
