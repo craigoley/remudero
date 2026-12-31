@@ -187,8 +187,8 @@ test("test/deployment-control.test.ts projects the fleet card and signs only its
   assert.equal((await request({})).status, 401);
   assert.equal((await request({ authorization: `Bearer ${writeToken}` })).status, 403);
   assert.equal((await request(auth)).status, 403);
-  const confirm = async () => {
-    const confirmed = await send("POST", "/v1/confirm", auth, JSON.stringify({ method: "POST", path, payload: body }));
+  const confirm = async (payload = body) => {
+    const confirmed = await send("POST", "/v1/confirm", auth, JSON.stringify({ method: "POST", path, payload }));
     assert.equal(confirmed.status, 200);
     const { nonce } = await confirmed.json() as { nonce: string };
     return { ...auth, "x-confirm-nonce": nonce };
@@ -199,6 +199,10 @@ test("test/deployment-control.test.ts projects the fleet card and signs only its
   assert.equal(existsSync(paths.request), false);
   const now = new Date();
   utimesSync(paths.beat, now, now);
+  const differentTarget = JSON.stringify({ ...target, digest: `sha256:${"0".repeat(64)}` });
+  const mismatched = await request(await confirm(differentTarget), differentTarget);
+  assert.equal(mismatched.status, 409);
+  assert.deepEqual(await mismatched.json(), { error: "deployment_not_ready", state: "ready", reason: null });
   assert.equal((await request(await confirm(), body + " ")).status, 403);
   const oversized = await request(await confirm(), body + " ".repeat(512));
   assert.equal(oversized.status, 413);
@@ -216,7 +220,9 @@ test("test/deployment-control.test.ts projects the fleet card and signs only its
   const message = ["rmd-deploy-request-v1", target.sha, target.digest, signed.nonce, signed.issued_at_ms, signed.expires_at_ms].join("\n");
   assert.equal(signed.signature, createHmac("sha256", key).update(message).digest("hex"));
   assert.equal((await request(headers)).status, 403);
-  assert.equal((await request(await confirm())).status, 409);
+  const pending = await request(await confirm());
+  assert.equal(pending.status, 409);
+  assert.deepEqual(await pending.json(), { error: "deployment_request_pending" });
   assert.deepEqual(readdirSync(paths.dir).sort(), ["readiness.json", "request.json", "supervisor.beat"]);
   assert.equal(existsSync(deploymentPaths(questionsRoot).request), false);
   assert.deepEqual(readdirSync(join(h.root, "state")), ["deployment"]);

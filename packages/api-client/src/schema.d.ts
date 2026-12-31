@@ -9782,11 +9782,13 @@ export interface paths {
           "400": Error;
           "401": Error;
           "403": HighTierRefusal;
-          "409": {
-            error: string;
-            state?: string;
-            reason?: string;
-          };
+          "409": ({
+            error: "deployment_not_ready";
+            state: "current" | "build_pending" | "ready" | "deploying" | "succeeded" | "failed" | "unknown";
+            reason: string | null;
+          }) | ({
+            error: "deployment_request_pending";
+          });
           "413": {
             error: "request_body_too_large";
             max_bytes: 512;
