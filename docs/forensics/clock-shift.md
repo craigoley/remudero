@@ -99,6 +99,9 @@ got a time a shift away from its number-form twin. The preload now moves each of
 - A `date` shim is placed first on `PATH`. It adds the shift only when no instant is named (`-d`, `-r`, `-s`, `-f`
   or a cluster holding one); the real `date` is baked in by absolute path, and `FK_SHIFT_DAYS` is read each time it
   runs, so a child that overrides or drops it moves with it.
+- Two suites read the shifted date through this shim with `date -u`:
+  `test/host-update-reclaim.test.ts` uses `realNowMs` for the `deploy/host-update.sh` clock, and
+  `test/fleet-heartbeat.test.ts` uses `fixtureClock`. The fleet-heartbeat suite cites the shim by path, not by task id.
 - A git child's own clock still does not move. A suite that commits and then compares the commit time with now sets
   `GIT_COMMITTER_DATE` from its own clock when it commits (the cadence suite does).
 

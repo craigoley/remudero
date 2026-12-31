@@ -36,7 +36,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { projectionAgesWithTheClock } from "./board.js";
+import { projectionAgesWithTheClock, savedRecentActivity } from "./board.js";
 import { systemClock, type Clock } from "./clock.js";
 import { tryEscalate, type EscalateDeps, type Escalation } from "./escalate.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP } from "./ledger-carry.js";
@@ -1064,8 +1064,8 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     };
     return taskRunSql;
   };
-  const sentinel: Row = {};
-  const rows: Row[] = [sentinel];
+  let sentinel: Row = {};
+  let rows: Row[] = [sentinel];
   const rowTsMs: number[] = [Number.NEGATIVE_INFINITY];
   /** Each kept row's order, its source-text length, and how many rules hold it (W1-T9436). */
   const kept = new Map<Row, KeptRow>();
@@ -1636,9 +1636,24 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   let savedPartial = false;
   let factsRevision: number | undefined;
   let rederiveAfterRefusal = false;
+  let rebuildPending = false;
+  let rowsDuringRebuild: ReadonlyArray<Row> | undefined;
+
+  function rebuildFold(): void {
+    const revision = watchBoardFacts(db, lease!);
+    // The Now view saves its recent feed in the same fold. Restore an empty feed before replaying any facts.
+    if (opts.resume!.code === savedRecentActivity.code()) opts.resume!.load(savedRecentActivity.create().state);
+    rowsDuringRebuild ??= rows;
+    sentinel = {};
+    rows = [sentinel];
+    resetFold();
+    factsRevision = revision;
+    rebuildPending = false;
+    rederiveAfterRefusal = true;
+  }
 
   function saveFold(): void {
-    if (foldCode === undefined || factsRevision === undefined || resetNeeded || lastSeq === 0
+    if (foldCode === undefined || factsRevision === undefined || rowsDuringRebuild !== undefined || resetNeeded || lastSeq === 0
       || (lastSeq === savedThrough && bulkOpen === savedPartial)) return;
     const startedAt = clock.now();
     compact();
@@ -1655,6 +1670,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       const bytes = writeBoardResume(db, lease!, foldCode, lastSeq, factsRevision, fold);
       if (bytes === undefined) {
         factsRevision = undefined;
+        rebuildPending = true;
         return log("read_model.board_save_failed", { through: lastSeq, error: "facts moved during the fold" });
       }
       savedThrough = lastSeq;
@@ -2428,11 +2444,14 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       const startedAt = clock.now();
       const readers = options.readerNowMs ?? startedAt;
       if (!resumeTried) resumeFold();
+      if (rebuildPending) rebuildFold();
       if (!keepAll && (readerNowMs === undefined || readers > readerNowMs)) {
         readerNowMs = readers;
         releasePastWindows();
       }
-      const { fresh: newRows, caughtUp } = ingestCurrent(chunkRows, startedAt + chunkMs);
+      // The revision check will refuse a rebuild crossed by a deletion. Keep that replay within the chunk budget.
+      const read = rowsDuringRebuild === undefined ? ingestCurrent : ingest;
+      const { fresh: newRows, caughtUp } = read(chunkRows, startedAt + chunkMs);
       if (!caughtUp) return { derived: false, deferred: false, caughtUp, newRows, rederived: [], reused: 0, full: false, elapsedMs: clock.now() - startedAt };
       const now = clock.now();
       const oracleDue = lastOracleAt === undefined ? false : now - lastOracleAt >= BOARD_ORACLE_INTERVAL_MS;
@@ -2495,6 +2514,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       const persistedAt = clock.now();
       pending = false;
       rederiveAfterRefusal = false;
+      rowsDuringRebuild = undefined;
       lastDeriveAt = now;
       crossRowsPending = 0;
       if (clockDue) lastClockAt = now;
@@ -2516,7 +2536,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       return result;
     },
     projections: () => new Map([...held].map(([id, h]) => [id, h.projection])),
-    rows: () => rows,
+    rows: () => rowsDuringRebuild ?? rows,
     index: (bound) => (fromRows ? buildLedgerIndex(bound) : storeIndex(bound)),
     internedStrings: () => strings?.size ?? 0,
     size: () => ({ rows: rows.length - 1, keptBytes }),
