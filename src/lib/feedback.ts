@@ -20,7 +20,7 @@ import { readOpsCheckoutAtMainSync, type OpsCheckoutFile, type OpsCheckoutQuery 
 import { planDestinationRepository, resolvePlanDestination, type PlanDestinationRepository, type PlanDestinationRepositoryRead } from "./plan-destination.js";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
-  landFeedback, landFeedbackStatusContent, planDestinationLandingOpts, queueFeedbackRecord, queuedFeedbackDir, readQueuedFeedbackRecords,
+  landFeedback, landFeedbackStatusContent, planDestinationLandingOpts, queueFeedbackLanding, queueFeedbackRecord, queuedFeedbackDir, readQueuedFeedbackRecords,
   type LandFeedbackOpts,
 } from "./feedback-landing.js";
 import type { JudgeMount, Mount, Mounts } from "./mounts.js";
@@ -88,6 +88,8 @@ export type FeedbackStatus = (typeof FEEDBACK_STATUSES)[number];
 
 /** One `plan/feedback/<id>.yaml` entry — the exact §7B schema shape. */
 export interface FeedbackEntry {
+  /** Ops review follow-ups name their repository. Null marks ordinary review follow-up routing. */
+  review_follow_up_repository?: string | null;
   id: string;
   ts: string;
   raw: string;
@@ -1049,25 +1051,35 @@ export interface StagedFeedbackCapture {
   error?: string;
 }
 
+interface StagedFeedbackCaptureOptions extends Omit<CaptureFeedbackOptions, "land"> {
+  reviewFollowUpRepository?: FeedbackEntry["review_follow_up_repository"];
+}
+
 /** W1-T9615: {@link captureFeedback} for a DAEMON-LOOP caller: written and upstreamed as before, then MOVED into W1-T5460's
  *  landing queue under `stateRoot` for the per-poll async sweep, so the sync plan-PR preflight never runs on the loop. A
  *  queued id is returned untouched. Unstaged (no `stateRoot`, or a failed move), the checkout copy waits for that sweep. */
-export function stageFeedbackCapture(root: string, stateRoot: string | undefined, opts: Omit<CaptureFeedbackOptions, "land">): StagedFeedbackCapture {
+export function stageFeedbackCapture(root: string, stateRoot: string | undefined, opts: StagedFeedbackCaptureOptions): StagedFeedbackCapture {
   return runStepsSync(stageFeedbackCaptureSteps(root, stateRoot, opts, SYNC_CAPTURE_IO));
 }
 
 /** W1-T13183: {@link stageFeedbackCapture} with its git and gh awaited: the landed-entry read and any upstream
  *  filing no longer hold the daemon loop. */
-export function stageFeedbackCaptureAsync(root: string, stateRoot: string | undefined, opts: Omit<CaptureFeedbackOptions, "land">): Promise<StagedFeedbackCapture> {
+export function stageFeedbackCaptureAsync(root: string, stateRoot: string | undefined, opts: StagedFeedbackCaptureOptions): Promise<StagedFeedbackCapture> {
   return runStepsAsync(stageFeedbackCaptureSteps(root, stateRoot, opts, ASYNC_CAPTURE_IO));
 }
 
 function* stageFeedbackCaptureSteps(
-  root: string, stateRoot: string | undefined, opts: Omit<CaptureFeedbackOptions, "land">, io: CaptureIo,
+  root: string, stateRoot: string | undefined, opts: StagedFeedbackCaptureOptions, io: CaptureIo,
 ): Steps<StagedFeedbackCapture> {
   const existing = yield* existingCaptureSteps(root, opts, stateRoot, true, io);
   if (existing) return { entry: existing, queued: false };
-  const entry = yield* upstreamCaptureSteps(root, writeCapture(root, opts), opts, capturePublication(opts), io);
+  if (typeof opts.reviewFollowUpRepository === "string") {
+    if (stateRoot === undefined) throw new FeedbackError("private review follow-ups require the landing queue");
+    const entry = buildCapture(root, opts, opts.reviewFollowUpRepository);
+    const staged = queueFeedbackLanding(stateRoot, feedbackEntryRepoPath(entry.id), stringifyYaml(entry));
+    return { entry, queued: staged.queued !== undefined, ...(staged.error === undefined ? {} : { error: staged.error }) };
+  }
+  const entry = yield* upstreamCaptureSteps(root, writeCapture(root, opts, opts.reviewFollowUpRepository), opts, capturePublication(opts), io);
   if (stateRoot === undefined) return { entry, queued: false };
   const staged = queueFeedbackRecord(root, feedbackEntryRepoPath(entry.id), stateRoot);
   return staged.queued ? { entry, queued: true } : { entry, queued: false, error: staged.error ?? "the record was not queued" };
@@ -1096,7 +1108,15 @@ function* existingCaptureSteps(
   return yield* readLandedFeedbackEntrySteps(root, opts.id, opts.upstream?.git ?? io.git(root), io);
 }
 
-function writeCapture(root: string, opts: CaptureFeedbackOptions): FeedbackEntry {
+function writeCapture(root: string, opts: CaptureFeedbackOptions, publicFollowUp?: null): FeedbackEntry {
+  const entry = buildCapture(root, opts, publicFollowUp);
+  mkdirSync(feedbackDir(root), { recursive: true });
+  writeFileSync(feedbackEntryPath(root, entry.id), stringifyYaml(entry));
+  observeFeedbackAdmission(entry, opts.admission, "capture");
+  return entry;
+}
+
+function buildCapture(root: string, opts: CaptureFeedbackOptions, repository?: string | null): FeedbackEntry {
   const raw = opts.raw.trim();
   if (!raw) throw new FeedbackError("feedback text must not be empty");
   const origin = opts.origin ?? "cli";
@@ -1107,14 +1127,14 @@ function writeCapture(root: string, opts: CaptureFeedbackOptions): FeedbackEntry
     );
   }
   const id = opts.id ?? generateFeedbackId();
-  mkdirSync(feedbackDir(root), { recursive: true });
   const attachments = resolveAttachments(root, id, opts.attachments ?? []);
   const contribution = opts.derivedFrom !== undefined
     ? inheritFeedbackLineage(opts.derivedFrom.entry, opts.derivedFrom.relayedBy)
     : opts.admission?.mode === "shadow" && opts.contribution !== undefined
       ? admitFeedbackContribution(opts.contribution, opts.admission) : null;
-  const entry: FeedbackEntry = {
+  return {
     id,
+    ...(repository === undefined ? {} : { review_follow_up_repository: repository }),
     ts: new Date().toISOString(),
     raw,
     attachments,
@@ -1130,9 +1150,6 @@ function writeCapture(root: string, opts: CaptureFeedbackOptions): FeedbackEntry
     ...(contribution === null ? {} : { contribution }),
     ...(opts.consoleCorrection === undefined ? {} : { console_correction: opts.consoleCorrection }),
   };
-  writeFileSync(feedbackEntryPath(root, id), stringifyYaml(entry));
-  observeFeedbackAdmission(entry, opts.admission, "capture");
-  return entry;
 }
 
 function capturePublication(opts: CaptureFeedbackOptions): FeedbackPublicationContext | undefined {

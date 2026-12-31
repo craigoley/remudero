@@ -42,7 +42,7 @@ import { releaseTaskIdReservationAsync, type ReservationReleaseOutcome } from ".
 import { reservationHolderBranch, taskIdReservationRef } from "./task-id-reservation.js";
 import { loadPlanFromYaml } from "./plan.js";
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
-import { planDestinationRepository, type PlanDestination, type PlanDestinationRepository, type PlanDestinationRepositoryRead } from "./plan-destination.js";
+import { planDestinationRepository, type PlanDestination, type PlanDestinationRepository } from "./plan-destination.js";
 import { PLAN_RECONCILE_LANDING_RECORD_LIMIT, planReconcilePrBody, planReconcileProofFor, planReconcileStatusCountProof } from "./plan-reconcile-batch.js";
 import { reconcileShardStatus, requeueShardStatusText } from "./plan-reconcile.js";
 import { readOpsCheckoutAtMainSync } from "./ops-checkout-at-main.js";
@@ -1302,6 +1302,7 @@ function* finishLanding(
   env: NodeJS.ProcessEnv,
   opts: LandFeedbackOpts,
   buildWithout?: (refused: readonly string[], reason: string) => Generator<LandingAsk, LandingTreeBuild, AskReply>,
+  verifyPublication?: (build: LandingTreeBuild) => Generator<LandingAsk, void, AskReply>,
 ): LandingSteps {
   const requestReview = opts.requestReview;
   // W1-T3561: fold a build's refusals onto a result — never onto the tree/files it names, so a
@@ -1369,6 +1370,7 @@ function* finishLanding(
   const carriedAlready = function* (b: LandingTreeBuild): Generator<LandingAsk, LandFeedbackResult | undefined, AskReply> {
     const carries = yield* branchCarries(net, kind, b);
     if (carries === undefined) return undefined;
+    if (verifyPublication) yield* verifyPublication(b);
     const { prUrl, error } = yield* ensurePrOpen(kind, net, yield* bodyOf(b), requestReview);
     const unchanged = carries === "change" ? { unchangedSinceMainMoved: true as const } : {};
     return withRefused({ landed: true, files: b.unlanded, prUrl, error, pushed: false, ...unchanged }, b);
@@ -1406,6 +1408,7 @@ function* finishLanding(
     }
     if (!verdict.ok) refusedPlanPrTrees.set(b.treeSha, verdict);
     refuseRedPlanPr(verdict, { lane, branch: kind.branch, log: opts.log });
+    if (verifyPublication) yield* verifyPublication(b);
     const lease = b.branchTipSha
       ? `--force-with-lease=refs/heads/${kind.branch}:${b.branchTipSha}`
       : `--force-with-lease=refs/heads/${kind.branch}:`;
@@ -1422,7 +1425,7 @@ function* finishLanding(
       if (buildWithout === undefined || named.length === 0) return withRefused({ landed: false, files: [], error: firstErr.message }, build);
       // Each turn sets at least one file aside, so this ends. The files stay queued and are tried again on the next pass.
       const rest = yield* buildWithout(named, firstErr.message);
-      return yield* finishLanding(kind, net, rest, rebuild, env, opts, buildWithout);
+      return yield* finishLanding(kind, net, rest, rebuild, env, opts, buildWithout, verifyPublication);
     }
     if (!lostLease(firstErr)) return withRefused({ landed: false, files: [], error: pushFailure(kind.branch, firstErr) }, build);
     // W1-T3560: rebuild ONCE against the new tip on lease loss; other push failures report themselves.
@@ -1521,6 +1524,7 @@ interface LandPendingOpts extends LandFeedbackOpts {
   ghAsync?: GhExecAsync;
   /** W1-T12203: the queued records this pass may drain; absent, all of them. */
   queueScope?: ReadonlySet<string>;
+  privateFeedbackStateDir?: string;
 }
 
 function landPending(root: string, kind: LandingKind, opts: LandPendingOpts): LandFeedbackResult {
@@ -1613,13 +1617,40 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
   });
 
   const net = landingNet(git, gh, opts);
+  const checkPrivate = (repository: string) => privateFeedbackRefusal(net, root, opts, repository);
 
   try {
+    const queued = queuedFeedbackSources(queueRoot, opts.queueScope);
+    const reviewBytes = new Map<string, string>();
+    let admitted: Array<[string, string]> = [];
+    const checked = new Map<string, string | undefined>();
+    const privateRoutes = new Map<string, string>();
+    for (const [rel, abs] of queued) {
+      if (!isReviewFollowUpPath(rel)) { admitted.push([rel, abs]); continue; }
+      const bytes = readFileIfExists(abs);
+      if (bytes === undefined) continue;
+      const route = reviewFollowUpRoute(bytes);
+      let reason: string | undefined;
+      if (route === undefined) {
+        // The same note on main proves its text already reached this repository.
+        if (!sameFollowUpNote(yield* blobAt(net, "origin/main", rel), bytes)) {
+          reason = "the queued review follow-up has no proven destination";
+        }
+      } else if (route !== null) {
+        const key = route.toLowerCase();
+        if (!checked.has(key)) checked.set(key, yield* checkPrivate(route));
+        reason = checked.get(key);
+      }
+      if (reason !== undefined) { setAside.push({ path: rel, reason }); continue; }
+      admitted.push([rel, abs]);
+      reviewBytes.set(rel, bytes);
+      if (typeof route === "string") privateRoutes.set(rel, route);
+    }
     // W1-T5672: with no dirty file under the owned dir and nothing queued, there is nothing to acknowledge,
     // stage or land, so the poll pays no network fetch. An unreadable scan is not "idle" — it takes the full path.
     let idle = false;
     try {
-      idle = (yield* listDirtyRelFiles(root, landing.ownedDir, net)).length === 0 && queuedFeedbackSources(queueRoot, opts.queueScope).length === 0;
+      idle = (yield* listDirtyRelFiles(root, landing.ownedDir, net)).length === 0 && admitted.length === 0;
     } catch {
       idle = false; // deliberate: an unreadable scan is not "idle", so the full path below reports it
     }
@@ -1630,11 +1661,31 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
     acknowledgement = yield* acknowledgeLandedQueueCopies(root, kind, net);
     // W1-T16839: after the copies main already holds are gone, so none of them blocks the move.
     if (opts.followMain) checkoutFollow = yield* followOriginMain(net);
-    if (queueRoot) keptForCheckout = yield* acknowledgeLandedFeedbackQueue(opts.servedRoot ?? root, queueRoot, net, opts.queueScope, setAside);
+    if (queueRoot) {
+      const acknowledgementSources: Array<[string, string]> = [];
+      const refusals = new Map<string, string | undefined>();
+      for (const source of admitted) {
+        const [rel] = source;
+        const repository = privateRoutes.get(rel);
+        if (repository !== undefined) {
+          const key = repository.toLowerCase();
+          if (!refusals.has(key)) refusals.set(key, yield* checkPrivate(repository));
+          const reason = refusals.get(key);
+          if (reason !== undefined) { setAside.push({ path: rel, reason }); continue; }
+        }
+        acknowledgementSources.push(source);
+      }
+      admitted = acknowledgementSources;
+      keptForCheckout = yield* acknowledgeLandedFeedbackQueue(opts.servedRoot ?? root, net, admitted, reviewBytes, setAside,
+        (rel) => {
+          const repository = privateRoutes.get(rel);
+          return repository === undefined || privateFeedbackConfigured(root, opts, repository);
+        });
+    }
     if (opts.companyClock) {
       const pending = [
         ...(yield* listDirtyRelFiles(root, kind.ownedDir, net)).map((rel): [string, string] => [rel, join(root, rel)]),
-        ...queuedFeedbackSources(queueRoot, opts.queueScope),
+        ...admitted.filter(([, abs]) => existsSync(abs)),
       ];
       const now = opts.companyClock.now();
       // W1-T18358: longer while the month's Actions minutes are on course to run over what is included.
@@ -1655,12 +1706,25 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
       const refused: FeedbackRefusal[] = [];
       const candidates: Array<[string, string]> = [
         ...(yield* listDirtyRelFiles(root, kind.ownedDir, net)).map((rel): [string, string] => [rel, join(root, rel)]),
-        ...queuedFeedbackSources(queueRoot, opts.queueScope),
+        ...admitted.filter(([, abs]) => existsSync(abs)),
       ];
       for (const [rel, abs] of candidates) {
         const refusal = refusedByPreflight.get(rel);
         if (refusal !== undefined) { refused.push({ path: rel, reason: refusal }); continue; }
-        const gateRefusal = destinationGateRefusal(opts, rel, readFileSync(abs, "utf8"));
+        const protectedBytes = abs === join(root, rel) ? undefined : reviewBytes.get(rel);
+        const bytes = readFileSync(abs, "utf8");
+        if (protectedBytes !== undefined && bytes !== protectedBytes) continue;
+        const route = protectedBytes === undefined ? undefined : reviewFollowUpRoute(protectedBytes);
+        if (typeof route === "string" && !privateFeedbackConfigured(root, opts, route)) {
+          refused.push({ path: rel, reason: "the bound private feedback destination is no longer eligible" });
+          continue;
+        }
+        // A legacy record may carry a new status for the note main already holds, and nothing else.
+        if (protectedBytes !== undefined && route === undefined) {
+          const onMain = yield* blobAt(net, mainRev, rel);
+          if (onMain === bytes || !sameFollowUpNote(onMain, bytes)) continue;
+        }
+        const gateRefusal = destinationGateRefusal(opts, rel, bytes);
         if (gateRefusal) { refused.push(gateRefusal); continue; }
         const localSha = (yield* net.git(["hash-object", abs])).trim();
         let mainBlob: string | null = null;
@@ -1676,12 +1740,13 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
           remoteSha = null; // not on origin/main at all yet
         }
         if (isFeedbackRecordPath(kind, rel)) {
-          const invalid = yield* validateEvidenceStage(net, root, rel, readFileSync(abs, "utf8"));
+          const invalid = yield* validateEvidenceStage(net, root, rel, bytes);
           if (invalid) { refused.push({ path: rel, reason: invalid }); continue; }
         }
         if (remoteSha === localSha) {
           if (env) {
             if (!sources.has(rel)) files.push(rel);
+            if (protectedBytes !== undefined) contents.set(rel, bytes);
             sources.set(rel, abs);
           }
           continue;
@@ -1693,7 +1758,7 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
           // Main can move between the acknowledgement above and a rebuild of this tree.
           const moved = mainBlob === null ? undefined : yield* movedSinceDecided(net, rel, abs, mainRev);
           if (moved !== undefined) { refused.push({ path: rel, reason: moved }); continue; }
-          const decision = yield* decideFeedbackStage(net, remoteSha, readFileSync(abs, "utf8"));
+          const decision = yield* decideFeedbackStage(net, remoteSha, bytes);
           if (decision.kind === "refuse") {
             refused.push({ path: rel, reason: decision.reason });
             continue;
@@ -1702,6 +1767,7 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
           if (decision.content !== undefined) contents.set(rel, decision.content);
           else contents.delete(rel);
         }
+        if (protectedBytes !== undefined && !contents.has(rel)) contents.set(rel, bytes);
         if (!sources.has(rel)) files.push(rel);
         sources.set(rel, abs); // a queued decision, listed last, wins over a disk copy of its path
       }
@@ -1748,7 +1814,14 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
       return yield* rebuild();
     };
 
-    return withAcknowledgement(yield* finishLanding(kind, net, initialBuild, rebuild, env, opts, buildWithout));
+    const verifyPublication = function* (build: LandingTreeBuild): Generator<LandingAsk, void, AskReply> {
+      // Preflight and lease retries can outlast a configuration or visibility change.
+      const repository = build.unlanded.map((rel) => privateRoutes.get(rel)).find((route) => route !== undefined);
+      if (repository === undefined) return;
+      const reason = yield* checkPrivate(repository);
+      if (reason !== undefined) throw new Error(reason);
+    };
+    return withAcknowledgement(yield* finishLanding(kind, net, initialBuild, rebuild, env, opts, buildWithout, verifyPublication));
   } catch (e) {
     return withAcknowledgement({ landed: false, files: [], error: String((e as Error)?.message ?? e) });
   } finally {
@@ -1800,7 +1873,7 @@ export function feedbackLandingSweepRungs(
   const { planDestinationStateDir, destinationOnlyFor, ...sweepOpts } = opts;
   const pass = (): Promise<LandFeedbackResult> => {
     if (destinationOnlyFor !== undefined) {
-      return sweepDestinationOnly(root, sweepOpts, planDestinationRepository(planDestinationStateDir), destinationOnlyFor);
+      return sweepDestinationOnly(root, sweepOpts, planDestinationStateDir, destinationOnlyFor);
     }
     return planDestinationStateDir === undefined
       ? sweepFeedbackLandingAsync(root, sweepOpts) : sweepWithPlanDestination(root, sweepOpts, planDestinationStateDir);
@@ -1876,21 +1949,24 @@ async function sweepWithPlanDestination(
   markSweep(opts);
   const toDestination = new Set<string>(findings), toPublic = new Set<string>();
   for (const rel of queued) {
-    ((await queuedRecordHome(root, named.checkoutDir, rel, kindOn)) === "destination" ? toDestination : toPublic).add(rel);
+    const destination = boundReviewFollowUp(opts.stateRoot, rel) ||
+      (await queuedRecordHome(root, named.checkoutDir, rel, kindOn)) === "destination";
+    (destination ? toDestination : toPublic).add(rel);
   }
   const result = await sweepFeedbackLandingAsync(root, { ...opts, queueScope: toPublic });
   if (!kindOn && toDestination.size === 0) return result;
-  await sweepPlanDestination(opts, named, toDestination);
+  await sweepPlanDestination(opts, named, toDestination, stateDir);
   return result;
 }
 
 async function sweepDestinationOnly(
   root: string,
   opts: SweepFeedbackLandingOpts,
-  named: PlanDestinationRepositoryRead,
+  stateDir: string | undefined,
   [target, publicRepository]: readonly [LandingRepository, LandingRepository],
 ): Promise<LandFeedbackResult> {
   const queued = opts.stateRoot === undefined ? [] : queuedFeedbackLandings(opts.stateRoot);
+  const named = planDestinationRepository(stateDir);
   const wait = (reason: string): LandFeedbackResult => {
     opts.log?.("feedback.landing_sweep", {
       landed: false, pushed: false, plan_destination: named.outcome, plan_destination_reason: reason, queue_waiting: queued.length,
@@ -1910,9 +1986,10 @@ async function sweepDestinationOnly(
   markSweep(opts);
   const scope = new Set<string>(queuedReviewFindings(opts.stateRoot));
   for (const rel of queued) {
-    if (await queuedRecordHome(root, named.checkoutDir, rel, true) === "destination") scope.add(rel);
+    if (boundReviewFollowUp(opts.stateRoot, rel) ||
+        await queuedRecordHome(root, named.checkoutDir, rel, true) === "destination") scope.add(rel);
   }
-  return sweepPlanDestination(opts, named, scope);
+  return sweepPlanDestination(opts, named, scope, stateDir);
 }
 
 const sweepMark = (stateRoot: string): string => join(feedbackPendingRoot(stateRoot), ".destination-swept");
@@ -1978,11 +2055,12 @@ function sweepPlanDestination(
   opts: Omit<SweepFeedbackLandingAsyncOpts, "planPrPreflight">,
   named: PlanDestinationRepository,
   queueScope: ReadonlySet<string>,
+  privateFeedbackStateDir: string | undefined,
 ): Promise<LandFeedbackResult> {
   const destination = planDestinationLandingOpts({ ...opts, servedRoot: named.checkoutDir, queueScope }, named);
   const log = destination.log;
   return sweepFeedbackLandingAsync(named.checkoutDir, {
-    ...destination, followMain: true, companyClock: opts.clock ?? systemClock, ...(log === undefined ? {} : { log: (step, extra) => log(step, { ...extra, plan_destination: "destination" }) }),
+    ...destination, privateFeedbackStateDir, followMain: true, companyClock: opts.clock ?? systemClock, ...(log === undefined ? {} : { log: (step, extra) => log(step, { ...extra, plan_destination: "destination" }) }),
   });
 }
 
@@ -1994,6 +2072,7 @@ export interface SweepFeedbackLandingAsyncOpts extends Omit<SweepFeedbackLanding
   followMain?: boolean;
   /** W1-T18368: set by the plan destination pass only. */
   companyClock?: Clock;
+  privateFeedbackStateDir?: string;
   /** W1-T5672: the awaited form of `git` for the network verbs (fetch, ls-remote, push); defaults to an injected `git`, else a real child process. */
   gitAsync?: GitExecAsync;
   /** W1-T5672: the awaited form of `gh`; defaults to an injected `gh`, else the paced async transport. */
@@ -2010,7 +2089,7 @@ export async function sweepFeedbackLandingAsync(root: string, opts: SweepFeedbac
 
 function sweepLandingSteps(
   root: string,
-  opts: Omit<SweepFeedbackLandingOpts, "planPrPreflight"> & { gitAsync?: GitExecAsync; ghAsync?: GhExecAsync; queueScope?: ReadonlySet<string>; followMain?: boolean; companyClock?: Clock },
+  opts: Omit<SweepFeedbackLandingOpts, "planPrPreflight"> & { gitAsync?: GitExecAsync; ghAsync?: GhExecAsync; queueScope?: ReadonlySet<string>; followMain?: boolean; companyClock?: Clock; privateFeedbackStateDir?: string },
 ): LandingSteps {
   const { log, ...landOpts } = { ...opts, planPrPreflight: undefined };
   const git = landOpts.git ?? defaultGit(root);
@@ -2663,7 +2742,7 @@ export function releaseQueuedFeedback(stateRoot: string, relPath: string, conten
 }
 
 /** W1-T5460: the request path's landing — the bytes, staged atomically outside the checkout. */
-function queueFeedbackLanding(stateRoot: string, relPath: string, content: string, basis?: string): LandFeedbackResult {
+export function queueFeedbackLanding(stateRoot: string, relPath: string, content: string, basis?: string): LandFeedbackResult {
   if (!QUEUED_FEEDBACK_RECORD.test(relPath)) return { landed: false, files: [], error: `refusing to queue ${relPath}: not a ${FEEDBACK_REL_DIR}/<id>.yaml record` };
   const abs = join(feedbackPendingRoot(stateRoot), relPath);
   const staging = `${abs}.${process.pid}.tmp`;
@@ -2755,6 +2834,73 @@ export function overlayQueuedFeedbackEntries<E extends { id: string; status: str
   return [...entries.map((entry) => overlayQueuedFeedback(entry, queued)), ...queueOnly];
 }
 
+function isReviewFollowUpPath(rel: string): boolean {
+  return rel.startsWith(`${FEEDBACK_REL_DIR}/review-follow-up-`);
+}
+
+function boundReviewFollowUp(stateRoot: string | undefined, rel: string): boolean {
+  if (stateRoot === undefined || !isReviewFollowUpPath(rel)) return false;
+  const bytes = readFileIfExists(join(feedbackPendingRoot(stateRoot), rel));
+  return bytes !== undefined && typeof reviewFollowUpRoute(bytes) === "string";
+}
+
+function reviewFollowUpRoute(bytes: string): string | null | undefined {
+  try {
+    const route: unknown = parseYaml(bytes)?.review_follow_up_repository;
+    return route === null || typeof route === "string" ? route : undefined;
+  } catch {
+    return undefined; // Unreadable provenance leaves the entry pending for recovery.
+  }
+}
+
+/** The fields `setFeedbackStatus` writes. Every other field is the note itself. */
+const FEEDBACK_STATUS_FIELDS: ReadonlySet<string> = new Set(["status", "proposal_pr", "summary", "answered_by", "settled_reason", "draft_outcome"]);
+
+/** Whether main's record and a queued one are the same note, differing at most in {@link FEEDBACK_STATUS_FIELDS}. */
+function sameFollowUpNote(onMain: string | undefined, queued: string): boolean {
+  if (onMain === undefined) return false;
+  if (onMain === queued) return true;
+  try {
+    const [main, mine] = [onMain, queued].map((bytes) => {
+      const record: unknown = parseYaml(bytes);
+      if (typeof record !== "object" || record === null || typeof (record as { raw?: unknown }).raw !== "string") return undefined;
+      return JSON.stringify(Object.entries(record).filter(([field]) => !FEEDBACK_STATUS_FIELDS.has(field)).sort(([a], [b]) => a < b ? -1 : 1));
+    });
+    return main !== undefined && main === mine;
+  } catch {
+    return false; // An unreadable record proves nothing, so the entry stays pending.
+  }
+}
+
+function privateFeedbackConfigured(root: string, opts: LandPendingOpts, repository: string): boolean {
+  const named = planDestinationRepository(opts.privateFeedbackStateDir);
+  return named.outcome === "named" && named.checkoutDir === root && planDestinationCheckoutPresent(root) &&
+    named.kinds.includes("feedback") && repoKey(named).toLowerCase() === repository.toLowerCase() &&
+    opts.targetRepository !== undefined && repoKey(opts.targetRepository).toLowerCase() === repository.toLowerCase();
+}
+
+function* privateFeedbackRefusal(net: LandingNet, root: string, opts: LandPendingOpts, repository: string): Generator<LandingAsk, string | undefined, AskReply> {
+  if (!privateFeedbackConfigured(root, opts, repository)) return "the bound private feedback destination is not eligible for this sweep";
+  // Verify both directions: an origin can have a different push URL, or more than one.
+  try {
+    for (const args of [["remote", "get-url", "--all", "origin"], ["remote", "get-url", "--push", "--all", "origin"]]) {
+      const url = (yield* net.git(args)).trim();
+      const match = /^(?:(?:https:\/\/|ssh:\/\/git@)github\.com\/|git@github\.com:)([^/\s]+\/[^/\s]+?)(?:\.git)?$/i.exec(url);
+      if (match?.[1].toLowerCase() !== repository.toLowerCase()) return "the checkout origin does not match the bound private feedback repository";
+    }
+    if ((yield* net.gh(["api", `repos/${repository}`, "--jq", ".private"], { fresh: true })).trim() === "true") {
+      return privateFeedbackConfigured(root, opts, repository) ? undefined : "the bound private feedback destination is no longer eligible";
+    }
+  } catch (error) {
+    // The transport error can contain the private repository name or remote URL.
+    const code = (error as { code?: unknown } | null)?.code;
+    return typeof code === "number"
+      ? `the bound feedback repository's privacy check failed (exit ${code})`
+      : "the bound feedback repository's privacy check did not complete";
+  }
+  return "the bound feedback repository could not be verified private";
+}
+
 function queuedFeedbackSources(stateRoot: string | undefined, scope?: ReadonlySet<string>): Array<[string, string]> {
   return stateRoot === undefined ? [] : [
     ...queuedFeedbackLandings(stateRoot).filter((rel) => scope === undefined || scope.has(rel)),
@@ -2803,17 +2949,31 @@ function firstLine(e: unknown): string {
 
 /** Drop a landed queued record only once the served checkout holds the upstream bytes. */
 function* acknowledgeLandedFeedbackQueue(
-  root: string, stateRoot: string, net: LandingNet, scope: ReadonlySet<string> | undefined, setAside: FeedbackRefusal[],
+  root: string, net: LandingNet, sources: Array<[string, string]>, reviewBytes: ReadonlyMap<string, string>, setAside: FeedbackRefusal[],
+  stillEligible: (rel: string) => boolean,
 ): Generator<LandingAsk, number, AskReply> {
   let keptForCheckout = 0;
-  for (const [rel, abs] of queuedFeedbackSources(stateRoot, scope)) {
+  for (const [rel, abs] of sources) {
+    const snapshot = reviewBytes.get(rel);
+    const stillCurrent = () => stillEligible(rel) && (snapshot === undefined || readFileIfExists(abs) === snapshot);
     try {
+      if (!stillCurrent()) continue;
       if (REVIEW_FINDINGS_FILE.test(rel)) {
         if ((yield* net.git(["rev-parse", `origin/main:${rel}`])).trim() === (yield* net.git(["hash-object", abs])).trim()) unlinkSync(abs);
         continue;
       }
+      const legacyOnMain = snapshot !== undefined && reviewFollowUpRoute(snapshot) === undefined ? yield* blobAt(net, "origin/main", rel) : null;
+      if (legacyOnMain !== null && (legacyOnMain === snapshot || !sameFollowUpNote(legacyOnMain, snapshot!))) {
+        if (legacyOnMain === snapshot &&
+            readFileIfExists(join(root, rel)) === snapshot && stillCurrent()) {
+          unlinkSync(abs);
+          rmSync(basisPath(abs), { force: true });
+        }
+        continue;
+      }
       const moved = yield* movedSinceDecided(net, rel, abs);
       if (moved !== undefined) {
+        if (!stillCurrent()) continue;
         // W1-T17973: kept for a person under a name the queue does not list; readers stop showing it over main's record.
         renameSync(abs, `${abs}.superseded`);
         rmSync(basisPath(abs), { force: true });
@@ -2821,14 +2981,14 @@ function* acknowledgeLandedFeedbackQueue(
         continue;
       }
       const remoteSha = (yield* net.git(["rev-parse", `origin/main:${rel}`])).trim();
-      const decision = yield* decideFeedbackStage(net, remoteSha, readFileSync(abs, "utf8"));
+      const decision = yield* decideFeedbackStage(net, remoteSha, snapshot ?? readFileSync(abs, "utf8"));
       if (decision.kind === "take-local") continue;
       if (decision.kind === "refuse") {
-        if (yield* landedAndMovedPast(net, root, rel, abs, remoteSha)) unlinkSync(abs);
+        if ((yield* landedAndMovedPast(net, root, rel, abs, remoteSha)) && stillCurrent()) unlinkSync(abs);
         continue;
       }
       keptForCheckout++;
-      if ((yield* net.git(["hash-object", join(root, rel)])).trim() !== remoteSha) continue;
+      if ((yield* net.git(["hash-object", join(root, rel)])).trim() !== remoteSha || !stillCurrent()) continue;
       unlinkSync(abs);
       rmSync(basisPath(abs), { force: true });
       keptForCheckout--;

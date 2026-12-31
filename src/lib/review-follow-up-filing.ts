@@ -14,7 +14,7 @@
 import { existsSync } from "node:fs";
 import { stringify as stringifyYaml } from "yaml";
 import { feedbackEntryPath, feedbackEntryRepoPath, readFeedbackEntry, stageFeedbackCaptureAsync } from "./feedback.js";
-import { landFeedbackStatusContent, readQueuedFeedbackRecords } from "./feedback-landing.js";
+import { queueFeedbackLanding, readQueuedFeedbackRecords } from "./feedback-landing.js";
 import type { ReviewFollowUp } from "./review.js";
 
 /** One review's follow-ups and where they came from. */
@@ -26,6 +26,7 @@ export interface ReviewFollowUpFilingInput {
   provider: string;
   model: string;
   followUps: ReadonlyArray<ReviewFollowUp>;
+  privateRepository?: string;
 }
 
 /** An entry as the filer sees it: its text and its triage status. */
@@ -38,8 +39,8 @@ export interface FiledFollowUpEntry {
  *  `rewrite` replaces a still-new entry's text. Each throws on a failure. */
 export interface ReviewFollowUpFilingPorts {
   read: (id: string) => FiledFollowUpEntry | undefined;
-  stage: (id: string, raw: string) => Promise<void>;
-  rewrite: (id: string, raw: string) => Promise<void>;
+  stage: (id: string, raw: string, repository?: string | null) => Promise<void>;
+  rewrite: (id: string, raw: string, repository?: string | null) => Promise<void>;
 }
 
 /** What one call did, per entry id. */
@@ -83,14 +84,14 @@ export async function fileReviewFollowUps(input: ReviewFollowUpFilingInput, port
     const id = reviewFollowUpEntryId(input.owner, input.repo, input.prNumber, criterion);
     const existing = ports.read(id);
     if (existing === undefined) {
-      await ports.stage(id, [header(input, criterion), "", ...clauses.map((c) => reviewFollowUpLine(input, c))].join("\n"));
+      await ports.stage(id, [header(input, criterion), "", ...clauses.map((c) => reviewFollowUpLine(input, c))].join("\n"), input.privateRepository ?? null);
       result.filed.push(id);
       continue;
     }
     if (existing.status !== "new") { result.triaged.push(id); continue; }
     const fresh = clauses.filter((c) => !existing.raw.includes(`: ${c}`));
     if (fresh.length === 0) { result.unchanged.push(id); continue; }
-    await ports.rewrite(id, [existing.raw.replace(/\n+$/, ""), ...fresh.map((c) => reviewFollowUpLine(input, c))].join("\n"));
+    await ports.rewrite(id, [existing.raw.replace(/\n+$/, ""), ...fresh.map((c) => reviewFollowUpLine(input, c))].join("\n"), input.privateRepository ?? null);
     result.updated.push(id);
   }
   return result;
@@ -98,26 +99,30 @@ export async function fileReviewFollowUps(input: ReviewFollowUpFilingInput, port
 
 /** The live seams: entries in `root`'s plan/feedback, staged and rewritten through `stateRoot`'s landing queue. */
 export function liveReviewFollowUpFilingPorts(root: string, stateRoot: string): ReviewFollowUpFilingPorts {
-  const current = (id: string): Record<string, unknown> | undefined => {
-    const queued = readQueuedFeedbackRecords(stateRoot).get(feedbackEntryRepoPath(id));
-    if (queued !== undefined) return queued;
-    return existsSync(feedbackEntryPath(root, id)) ? readFeedbackEntry(root, id) as unknown as Record<string, unknown> : undefined;
-  };
+  const queuedEntry = (id: string) => readQueuedFeedbackRecords(stateRoot).get(feedbackEntryRepoPath(id));
+  const checkoutEntry = (id: string) =>
+    existsSync(feedbackEntryPath(root, id)) ? readFeedbackEntry(root, id) : undefined;
   return {
     read: (id) => {
-      const entry = current(id);
+      const entry = queuedEntry(id) ?? checkoutEntry(id);
       return entry === undefined ? undefined : { raw: String(entry.raw ?? ""), status: String(entry.status ?? "") };
     },
-    stage: async (id, raw) => {
-      const staged = await stageFeedbackCaptureAsync(root, stateRoot, { raw, origin: "cli", id });
+    stage: async (id, raw, repository) => {
+      const staged = await stageFeedbackCaptureAsync(root, stateRoot, { raw, origin: "cli", id, reviewFollowUpRepository: repository });
       if (staged.error !== undefined) throw new Error(staged.error);
     },
-    rewrite: async (id, raw) => {
-      const entry = current(id);
+    rewrite: async (id, raw, repository) => {
+      const queued = queuedEntry(id);
+      const entry = queued ?? checkoutEntry(id);
       if (entry === undefined) throw new Error(`feedback entry ${id} vanished before its follow-up was added`);
       const relPath = feedbackEntryRepoPath(id);
-      const landed = landFeedbackStatusContent(root, relPath, stringifyYaml({ ...entry, raw }), { stateRoot });
-      if (!landed.landed && !(landed.queued ?? []).includes(relPath)) throw new Error(landed.error ?? `feedback landing did not queue ${id}`);
+      if (entry.review_follow_up_repository === null && typeof repository === "string") {
+        throw new Error("an ops clause cannot be added to a public review follow-up");
+      }
+      const binding = queued !== undefined || entry.review_follow_up_repository !== undefined || repository === undefined
+        ? {} : { review_follow_up_repository: repository };
+      const staged = queueFeedbackLanding(stateRoot, relPath, stringifyYaml({ ...entry, ...binding, raw }));
+      if (staged.queued === undefined) throw new Error(staged.error ?? `feedback landing did not queue ${id}`);
     },
   };
 }
