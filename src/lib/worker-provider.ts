@@ -2151,7 +2151,11 @@ export async function readCodexRuntime(
     onChildSpawned?: (exited: Promise<void>) => void;
   },
 ): Promise<CodexRuntimeResult> {
-  const spawn = deps.spawn ?? ((command, args, options) => spawnChild(command, args, { ...options, stdio: ["pipe", "pipe", "pipe"] }));
+  const spawn = deps.spawn ?? ((command, args, options) => {
+    const server = spawnChild(command, args, { ...options, stdio: ["pipe", "pipe", "pipe"] });
+    server.stdin.on("error", () => { /* Reason: EPIPE from an app-server that ended unread; its exit reports it. */ });
+    return server;
+  });
   const timeoutMs = deps.timeoutMs ?? 10_000;
   const monotonicNow = deps.monotonicNow ?? Date.now;
   let child: ChildProcessWithoutNullStreams;
