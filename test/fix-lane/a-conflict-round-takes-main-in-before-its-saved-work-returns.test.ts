@@ -132,6 +132,48 @@ test("a merge that cannot start still puts the saved work back and spends one st
   assert.equal(readFileSync(join(f.repo.dir, SAVED), "utf8"), lines("// base", "// from the earlier round"));
 });
 
+test("W1-T20253 criterion 1: the first refused merge start logs its row at strike 1", async (t) => {
+  const f = await fixture(t);
+  f.options.strikeCap = 1;
+  f.options.deps.startShellLessMergeConflictMerge = () => ({ started: false, reason: "fetch of origin main failed: offline" });
+  await runFixRung(f.options);
+  assert.equal(f.rows.find((row) => row.step === "fix.merge_start_failed")?.strike, 1);
+});
+
+test("W1-T20253 criterion 2: each refused merge start spends one strike and the outcome counts them all", async (t) => {
+  const f = await fixture(t);
+  f.options.strikeCap = 3;
+  f.options.deps.startShellLessMergeConflictMerge = () => ({ started: false, reason: "fetch of origin main failed: offline" });
+  const outcome = await runFixRung(f.options);
+  const refusedStarts = f.rows.filter((row) => row.step === "fix.merge_start_failed");
+  assert.ok(refusedStarts.length > 1, "the run exercises repeated refusals");
+  assert.deepEqual(refusedStarts.map((row) => row.strike), Array.from({ length: refusedStarts.length }, (_, i) => i + 1));
+  assert.equal(outcome.strikes, refusedStarts.length);
+  assert.equal(outcome.strikes, refusedStarts.at(-1)!.strike);
+});
+
+test("W1-T20253 criterion 3: a run of refused merge starts spawns no worker", async (t) => {
+  const f = await fixture(t);
+  f.options.strikeCap = 3;
+  f.options.deps.startShellLessMergeConflictMerge = () => ({ started: false, reason: "fetch of origin main failed: offline" });
+  const outcome = await runFixRung(f.options);
+  const refusedStarts = f.rows.filter((row) => row.step === "fix.merge_start_failed");
+  assert.ok(refusedStarts.length > 1, "the run exercises repeated refusals");
+  assert.equal(outcome.strikes, refusedStarts.length);
+  assert.equal(f.seen.length, 0);
+});
+
+test("W1-T20253 criterion 4: after refused merge starts the saved work is back in the tree", async (t) => {
+  const f = await fixture(t);
+  f.options.strikeCap = 3;
+  f.options.deps.startShellLessMergeConflictMerge = () => ({ started: false, reason: "fetch of origin main failed: offline" });
+  const outcome = await runFixRung(f.options);
+  const refusedStarts = f.rows.filter((row) => row.step === "fix.merge_start_failed");
+  assert.ok(refusedStarts.length > 1, "the run exercises repeated refusals");
+  assert.equal(outcome.strikes, refusedStarts.length);
+  assert.equal(readFileSync(join(f.repo.dir, SAVED), "utf8"), lines("// base", "// from the earlier round"));
+});
+
 test("a worker that holds its own git gets the saved work and no started merge", async (t) => {
   const f = await fixture(t, { harnessCommits: false });
   let starts = 0;
