@@ -346,7 +346,7 @@ function writeAtomic(path, text) {
  * is computed against it; `outDir` is only where the bytes land. The shared store builds into a private
  * directory laid out as `<root>/dist/child-entries`, so a copy materialized there resolves inside its tree.
  */
-export async function buildChildEntries({ root = SELF_ROOT, entries = childEntriesOf(root), workers = WORKER_ENTRIES, outDir = OUT_DIR, layoutDir = outDir } = {}) {
+export async function buildChildEntries({ root = SELF_ROOT, entries = childEntriesOf(root), workers = WORKER_ENTRIES, outDir = OUT_DIR, layoutDir = outDir, packages } = {}) {
   root = resolve(root);
   const esbuild = loadEsbuild(root);
   const bundleDir = resolve(root, outDir);
@@ -377,6 +377,7 @@ export async function buildChildEntries({ root = SELF_ROOT, entries = childEntri
       platform: "node",
       format: "esm",
       external: [...INSTALLED_PACKAGES],
+      ...(packages === undefined ? {} : { packages }),
       logLevel: "silent",
       banner: { js: bundleBanner({ worker }) },
       define: { "import.meta.url": "__rmd_module_url" },

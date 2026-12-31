@@ -150,16 +150,21 @@ function armMatchesCurrentMount(mounts: Mounts, arm: MountExplorationArm, curren
 function atOrBelowCurrentMount(mounts: Mounts, currentMount: Mount, model: string): boolean {
   const tier = mounts.tiers[model];
   const currentTier = mounts.tiers[currentMount.model];
-  if (tier === undefined || currentTier === undefined || tier > currentTier) return false;
   const ladder = mounts.capabilities?.ladder ?? {};
-  const rank = ladder[capabilityForClaudeModel(mounts, model) ?? ""];
+  const capability = capabilityForClaudeModel(mounts, model);
+  const rank = ladder[capability ?? ""];
   const currentRank = ladder[capabilityForClaudeModel(mounts, currentMount.model) ?? ""];
+  if (tier === undefined) {
+    // Concrete provider candidates need not be mount aliases in `tiers`; their declared capability bounds them.
+    return claudeCandidatesFor(mounts, capability).includes(model)
+      && rank !== undefined && currentRank !== undefined && rank <= currentRank;
+  }
+  if (currentTier === undefined || tier > currentTier) return false;
   return rank === undefined || currentRank === undefined || rank <= currentRank;
 }
 
 function expressArm(mounts: Mounts, currentMount: Mount, arm: MountExplorationArm): ExpressedArm | undefined {
   if (arm.provider === "claude") {
-    if (!(arm.servedModel in mounts.tiers)) return undefined;
     if (!atOrBelowCurrentMount(mounts, currentMount, arm.servedModel)) return undefined;
     return { arm, mount: { ...currentMount, model: arm.servedModel, effort: arm.effort } };
   }
