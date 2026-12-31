@@ -399,6 +399,13 @@ const topTier = cap > 0 ? Math.floor(Math.log2(cap)) + 1 : 0;
 function readHistory() {
   const boots = new Map();
   const shortCrashes = new Set();
+  // W1-T20358: each boot records how long the run before it lived, and rotation keeps those rows in the live ledger.
+  const kept = new Map();
+  // This run's own boot and two kept lifetimes tell a long run apart. A short one needs the older boots to count its streak.
+  const settled = () => {
+    const lifetimes = keptLifetimes(kept);
+    return lifetimes.length > 1 && boots.has(runId) && now - boots.get(runId) > medianOf(lifetimes);
+  };
   // Read the live tail first and then the newest rotations, within the ledger's 64 MiB archive read budget.
   let remaining = 64 * 1024 * 1024;
   function read(source) {
@@ -413,22 +420,30 @@ function readHistory() {
       if (fs.readSync(fd, bytes, 0, bytes.length, offset) !== bytes.length) {
         throw new Error('crash history changed during read');
       }
-      const data = compressed ? gunzipSync(bytes, { maxOutputLength: remaining }) : bytes;
+      let data = bytes;
+      try {
+        if (compressed) data = gunzipSync(bytes, { maxOutputLength: remaining });
+      } catch (error) {
+        // An archive that unpacks to more than what is left spends the budget; it is not unreadable.
+        if (error.code === 'ERR_BUFFER_TOO_LARGE') return false;
+        throw error;
+      }
       remaining -= data.length;
       const lines = data.toString('utf8').split('\n');
       // A byte tail can start partway through a record.
       for (let index = offset > 0 ? 1 : 0; index < lines.length; index++) {
         const line = lines[index];
-        if (!/"step"\s*:\s*"daemon\.(?:boot|crash_throttle)"/.test(line)) continue;
+        if (!/"step"\s*:\s*"daemon\.(?:boot|crash_throttle|crash\.abnormal_exit|clean_exit\.observed)"/.test(line)) continue;
         const row = JSON.parse(line);
         if (row.task_id !== 'DAEMON' || typeof row.run_id !== 'string') continue;
         const at = Date.parse(row.ts);
         if (!Number.isFinite(at)) throw new Error('invalid daemon timestamp');
         if (at > now) continue;
         if (row.step === 'daemon.boot') boots.set(row.run_id, at);
+        if (typeof row.prior_run_id === 'string' && Number.isFinite(row.lifetime_ms)) kept.set(row.prior_run_id, row);
         if (row.step === 'daemon.crash_throttle' && row.reason === 'short_lifetime') shortCrashes.add(row.run_id);
       }
-      return remaining > 0 && boots.size <= topTier;
+      return remaining > 0 && boots.size <= topTier && !settled();
     } finally {
       fs.closeSync(fd);
     }
@@ -446,18 +461,30 @@ function readHistory() {
     }
   }
   const ordered = [...boots].sort((a, b) => b[1] - a[1]);
-  return { boots: ordered.slice(0, topTier + 1), shortCrashes };
+  return { boots: ordered.slice(0, topTier + 1), shortCrashes, lifetimes: keptLifetimes(kept) };
 }
 
-let tier = topTier, recentCrashes = null, sleep = cap, reason = 'disabled';
+/** The newest kept lifetimes. An idle park (lifetimeRecordOf's two signs) says nothing about how long a busy run lives. */
+function keptLifetimes(kept) {
+  return [...kept.values()]
+    .filter((row) => row.clean_step !== 'daemon.idle_starved.enter' &&
+      !(row.exit_code === 78 && row.stop_detail === 'confirmed empty PR board and no task that can start'))
+    .sort((a, b) => Date.parse(b.ended_ts) - Date.parse(a.ended_ts)).slice(0, topTier).map((row) => row.lifetime_ms);
+}
+
+function medianOf(values) {
+  const sorted = [...values].sort((a, b) => a - b);
+  return (sorted[Math.floor(sorted.length / 2)] + sorted[Math.floor((sorted.length - 1) / 2)]) / 2;
+}
+
+let tier = topTier, recentCrashes = null, sleep = cap, reason = 'disabled', readError;
 if (cap > 0) {
   reason = 'insufficient_history';
   try {
-    const { boots, shortCrashes } = readHistory();
-    if (boots.length > 1 && boots[0][0] === runId) {
-      const lifetimes = boots.slice(1).map((boot, i) => boots[i][1] - boot[1]).sort((a, b) => a - b);
-      const middle = Math.floor(lifetimes.length / 2);
-      const median = (lifetimes[middle] + lifetimes[Math.floor((lifetimes.length - 1) / 2)]) / 2;
+    const { boots, shortCrashes, lifetimes } = readHistory();
+    const learned = lifetimes.length > 1;
+    if ((learned || boots.length > 1) && boots[0]?.[0] === runId) {
+      const median = medianOf(learned ? lifetimes : boots.slice(1).map((boot, i) => boots[i][1] - boot[1]));
       recentCrashes = 0;
       if (now - boots[0][1] > median) {
         tier = 0;
@@ -478,13 +505,14 @@ if (cap > 0) {
   } catch (error) {
     console.error(`rmd-entrypoint: could not read daemon crash history (${error.message})`);
     reason = 'unreadable_history';
+    readError = String(error.message).slice(0, 240);
   }
 }
 const step = 'daemon.crash_throttle';
 try {
   fs.appendFileSync(ledger, JSON.stringify({
     ts: new Date(now).toISOString(), run_id: runId, task_id: 'DAEMON', step,
-    tier, recent_crashes: recentCrashes, sleep_s: sleep, reason,
+    tier, recent_crashes: recentCrashes, sleep_s: sleep, reason, error: readError,
   }) + '\n');
 } catch (error) {
   console.error(`rmd-entrypoint: could not persist ${step} (${error.message})`);
