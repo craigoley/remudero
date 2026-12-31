@@ -3788,6 +3788,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     refusedTestScopeNote(refusedTests()),
     outdatedTestNote(outdatedTests),
     scopeCorrection?.note,
+    testSelectorRetryNote,
     untouchedInstrumentNote,
   ].filter(Boolean).join("\n\n") || undefined;
   // W1-T3579: share the dispatch-time contract revision between the probe and false-block producer.
@@ -3863,6 +3864,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   let needsDesignRefunds = 0;
   let needsDesignNote: string | undefined;
   let scopeCorrection: { paths: string[]; note: string } | undefined;
+  let testSelectorRetryNote: string | undefined;
   // W1-T17641: an instrument scope request whose round never edited the path is retried once with this note, not escalated.
   let untouchedInstrumentNote: string | undefined;
   /** Failing tests of this head that main holds and passes: this pull request broke them, or made them outdated. */
@@ -8405,6 +8407,19 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         finishScopeRound();
         return finish({ outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason, issueUrl });
       }
+      // A test selector identifies a check or census entry. It cannot be added to files.
+      if (testSelectorRetryNote === undefined && admitFixTests && !proofRepairRound && !fixResult.isError &&
+          !harnessCommitRefused && paths.every(isRepairableTestScopeSelector)) {
+        testSelectorRetryNote = `The last round requested scope for test selectors: ${paths.join(", ")}. ` +
+          "Use the failing check and its diagnostic to repair the underlying code or fixture within the existing scope. " +
+          "Keep the check and its assertions. If the diagnostic names a live origin/main read, use an isolated fixture repo. " +
+          "Save the repair and report FIX_OUTCOME: FIXED. If you still need scope, name the actual repo-relative files, without selectors.";
+        lastGateSnapshot = undefined;
+        deps.log("fix.scope_amendment", { outcome: "test-selector-retry", paths,
+          head_sha: priorHeadSha, pr_number: prNumber, round_id: roundId });
+        logFixDone(undefined, "test_selector_retry", undefined, { fix_outcome: "NOT_LANDED", worker_fix_outcome: "NEEDS_SCOPE" });
+        continue;
+      }
       let amendment: ScopeAmendmentOutcome;
       let scopeAsks = 0;
       // The paths the writer's latest answer covers. A dropped path was never put to it, so no answer speaks for it.
@@ -9549,6 +9564,12 @@ export async function fixCommand(
   }
   console.error(`### rmd fix — PR #${prNumber} is not fixable: ${reason}. No spawn.`);
   return 1;
+}
+
+function isRepairableTestScopeSelector(path: string): boolean {
+  const hostCensus = "test/host-capability-fixtures.test.ts#";
+  // The host census has its own fixture retry for DECLARED. Its live-tree Git finding names origin/main.
+  return path.startsWith(hostCensus) ? path === `${hostCensus}origin/main` : /^test\/.+\.[cm]?[jt]sx?#[^#]+$/.test(path);
 }
 
 /** W1-T17641: the note for the one retry of an instrument scope request whose round left the path unedited. */
