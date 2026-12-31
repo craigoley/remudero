@@ -691,11 +691,9 @@ function verifiedBlob(blobSha: string, bytes: Uint8Array): KeptBlob {
   return { text, bytes: bytes.length };
 }
 
-const refPath = (repo: string, branch: string): string => `${repo}/git/ref/heads/${encodeURIComponent(branch)}`;
-
 /** The commit a branch names now: one ref GET. `repo` is `repos/<owner>/<name>`. Throws a refusal on any failure. */
 export async function readBranchSha(api: OpsCatalogApi, repo: string, branch: string): Promise<string> {
-  const ref = rec(rec(await get(api, refPath(repo, branch))).object);
+  const ref = rec(rec(await get(api, `${repo}/git/ref/heads/${encodeURIComponent(branch)}`)).object);
   if (ref.type !== "commit") throw new Refusal("malformed");
   return sha(ref.sha);
 }
@@ -818,12 +816,6 @@ async function read(
   atStage("repository_identity");
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(target.repository)) throw new Refusal("unreadable");
   const repo = `repos/${target.repository}`;
-  // The newest accepted read says what this one will most likely ask for, so those GETs go out side by side. MEASURED
-  // 2026-12-31: one after another, about 2 s each, they were 14 s of a repair's start. The ref read below decides
-  // whether the commit is still that one, and the closing ref read still comes after everything else.
-  const last = stateDir === undefined || blobsOnly ? undefined : lastRead(stateDir, target.repository, io);
-  const ahead = new ReadsAhead(api);
-  if (last) ahead.send(refPath(repo, last.branch));
   const meta = rec(await get(api, repo));
   const repositoryId = meta.id;
   if (typeof repositoryId !== "number" || !Number.isSafeInteger(repositoryId) || repositoryId < 1
@@ -831,11 +823,16 @@ async function read(
     || typeof meta.default_branch !== "string" || !meta.default_branch) throw new Refusal("malformed");
   const branch = meta.default_branch;
   atStage("branch_ref");
-  let commit = await readBranchSha(ahead.take, repo, branch);
+  let commit = await readBranchSha(api, repo, branch);
   const blobFiles: BlobFiles | undefined = stateDir === undefined ? undefined : blobFilesOf(stateDir, repositoryId, blobsOnly);
   const packed: PackedBlobs = { loaded: false, singleFilesMs: 0 };
   let kept = emptyCache();
   if (treeCache?.current?.repositoryId === repositoryId) kept.trees = treeCache.current.trees;
+  // The newest accepted read says what this one will ask for when the commit is still the same, so those GETs go out
+  // side by side. MEASURED 2026-12-31: one after another, about 2 s each, a read's seven GETs were 14 s of a repair's
+  // start. Nothing is sent before the ref read answers, and the closing ref read still comes after everything else.
+  const last = stateDir === undefined || blobsOnly ? undefined : lastRead(stateDir, target.repository, io);
+  const ahead = new ReadsAhead(api);
   if (last?.binding.repositoryId === repositoryId && last.binding.commit === commit) {
     ahead.send(`${repo}/git/commits/${commit}`);
     for (const tree of [last.trees.root, last.trees.plan, last.binding.shardTreeSha]) {
@@ -1165,10 +1162,10 @@ interface KeptTrees { root: string; plan: string }
 const treesOfBinding = new WeakMap<OpsCatalogBinding, KeptTrees>();
 
 /** What the newest accepted read read, when its record names every tree. A wrong guess only costs GETs nothing takes. */
-function lastRead(stateDir: string, repository: string, io: OpsCatalogBoundsIo): { branch: string; binding: OpsCatalogBinding; trees: KeptTrees } | undefined {
+function lastRead(stateDir: string, repository: string, io: OpsCatalogBoundsIo): { binding: OpsCatalogBinding; trees: KeptTrees } | undefined {
   const { record } = readLastGoodRecord(opsCatalogLastGoodFile(stateDir, repository), opsCatalogHeapByteBound((io.heap ?? getHeapStatistics)()));
   if (record?.trees === undefined || record.repository !== repository.toLowerCase()) return undefined;
-  return { branch: record.binding.ref.slice("refs/heads/".length), binding: record.binding, trees: record.trees };
+  return { binding: record.binding, trees: record.trees };
 }
 
 /** The accepted binding and when it was accepted, written whole under a private temporary name and renamed. */

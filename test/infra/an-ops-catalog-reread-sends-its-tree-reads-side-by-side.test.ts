@@ -103,6 +103,7 @@ test("a record that names wrong trees or a renamed branch changes no answer", as
   const wrong = await ops.read();
   assert.deepEqual([wrong.snapshot.outcome, wrong.ids], ["ok", ["OPS-T1"]], "a GET that nothing takes fails unheard");
   assert.ok(wrong.sent.includes("/git/trees/ROOT") && wrong.sent.includes("/git/trees/PLAN"), "the trees the commit names are read");
+  assert.ok(wrong.sent.some((path) => path.includes("a".repeat(40))), "the kept trees are asked for beside the commit");
   ops.at.branch = "trunk";
   const renamed = await ops.read();
   assert.deepEqual([renamed.snapshot.binding?.ref, renamed.ids], ["refs/heads/trunk", ["OPS-T1"]]);
