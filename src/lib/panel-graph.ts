@@ -60,6 +60,7 @@ import {
   captureFeedback,
   expandFeedbackDraft,
   FEEDBACK_STATUSES,
+  feedbackEntryPath,
   feedbackEntryRepoPath,
   findFeedbackBySubmissionKey,
   listFeedback,
@@ -67,6 +68,8 @@ import {
   recentFeedbackFewShot,
   qualifyCanonicalGrillContinuation,
   setFeedbackStatus,
+  stageFeedbackCapture,
+  stageFeedbackStatus,
   validateFeedbackExpansion,
   validateDecisionSummary,
   type FeedbackEntry,
@@ -589,7 +592,7 @@ export function captureFeedbackReply(
   deps: Pick<PanelGraphDeps, "root" | "inboxRoot" | "feedbackLand">,
   input: FeedbackReplyInput,
   continuation?: CanonicalGrillContinuation,
-  capture: typeof captureFeedback = captureFeedback,
+  capture: typeof captureFeedback = (root, opts) => stageFeedbackCapture(root, deps.inboxRoot, opts).entry,
 ): { entry: FeedbackEntry; landingError?: string } {
   if (continuation !== undefined) {
     const id = input.replyTo;
@@ -622,11 +625,12 @@ export function captureFeedbackReply(
   });
   let landingError: string | undefined;
   try {
-    const staged = capture !== captureFeedback && queuedFeedbackLandings(deps.inboxRoot).includes(feedbackEntryRepoPath(entry.id)) ? { error: undefined }
+    // A staged capture has already left the checkout; the check below still proves that it reached the queue.
+    const staged = !existsSync(feedbackEntryPath(deps.root, entry.id)) ? { error: undefined }
       : queueFeedbackRecord(deps.root, feedbackEntryRepoPath(entry.id), deps.inboxRoot);
     const flipped = input.replyTo !== undefined && deps.feedbackLand ? [input.replyTo] : [];
     if (input.replyTo !== undefined) {
-      setFeedbackStatus(deps.root, input.replyTo, "answered", { answeredBy: entry.id,
+      stageFeedbackStatus(deps.root, input.replyTo, "answered", { answeredBy: entry.id,
         ...(continuation ? { canonicalBase: continuation.canonical } : {}), ...(deps.feedbackLand ? { land } : {}) });
     }
     const inQueue = new Set(queuedFeedbackLandings(deps.inboxRoot));
@@ -670,7 +674,7 @@ export function buildSubmitFeedbackRoute(deps: PanelGraphDeps): Route {
         }
       }
       const origin = bearerTokenId(req);
-      const { entry, landingError } = captureFeedbackReply(deps, { ...input, origin: "ui" });
+      const { entry, landingError } = captureFeedbackReply(deps, { ...input, origin: "ui" }, undefined, captureFeedback);
       appendPanelLedger(deps.ledgerPath, "panel.feedback_submitted", entry.id, origin, {
         origin_field: entry.origin,
         reply_to: input.replyTo ?? null,

@@ -12,7 +12,7 @@ import { escalate, ghIssueGateway, issueUrlRepository, operatorNotifyLogins, typ
 import { isPaused, isQuietHours, isStopped, pauseDetail, pauseFilePath, pendingPrActions, realSharedPauseGitDeps, requestPrAction, resumeFleet, sharedPauseRef, stopDetail, type FleetControlInfo } from "./fleet-control.js";
 import { defaultIsPidAlive } from "./drain-lock.js";
 import { defaultInContainer, writeAtomic } from "./fs-race-safe.js";
-import { ghExec } from "./github-transport.js";
+import { ghExec, ghTextAsync } from "./github-transport.js";
 import { SETTER_CLASSES, setterClassOf } from "./foreign-pause-detector.js";
 import { parseInflightLockInfo } from "./inflight-lock.js";
 import { appendLedger, ledgerRowActor, type LedgerActor } from "./ledger.js";
@@ -20,6 +20,7 @@ import { ledgerPathFor } from "./ledger-path.js";
 import { installPolicyPath } from "./policy.js";
 import { classifyRollupSupersession, readLiveLedgerRows } from "./sweep.js";
 import { isFastBurn, sreGovernorVerdict, verdictFor, governorIncidentFromLedgerRow, SRE_GOVERNOR_MEMORY_MS, type IncidentEvidence, type SreGovernorControls, type SreGovernorIncident, type SreGovernorTier, type SreGovernorVerdict } from "./sre-governor.js";
+import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 /**
  * lib/sre-runbooks.ts (W1-T4386) — a KNOWN failure with a KNOWN, REVERSIBLE fix no longer waits for
@@ -725,8 +726,7 @@ export function daemonSreRunbookHost(opts: {
   isInContainer?: () => boolean;
 }): SreRunbookHost {
   const repoArg = `${opts.owner}/${opts.repo}`;
-  const git = (args: string[]) => execFileSync("git", ["-C", opts.repoDir, ...args], { encoding: "utf8" }).trim();
-  const gh = (args: string[]) => ghExec(args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] });
+  const git = async (args: string[]) => (await hostWorktreeGitAsync(opts.repoDir, args)).trim();
   const failed = (checks: RollupCheck[]) => classifyRollupSupersession(checks).latest.filter((c) => c.conclusion === "FAILURE");
   return {
     forbiddenHold: {
@@ -771,28 +771,29 @@ export function daemonSreRunbookHost(opts: {
       dispatchHeld: () => isPaused(opts.root) || isStopped(opts.root) || isQuietHours(opts.root),
     },
     async failedCi(pr) {
-      const view = JSON.parse(gh(["pr", "view", String(pr), "--repo", repoArg, "--json", "headRefOid,statusCheckRollup"])) as { headRefOid?: string; statusCheckRollup?: RollupCheck[] };
+      const view = JSON.parse(await ghTextAsync(["pr", "view", String(pr), "--repo", repoArg, "--json", "headRefOid,statusCheckRollup"])) as { headRefOid?: string; statusCheckRollup?: RollupCheck[] };
       const red = failed(view.statusCheckRollup ?? []);
       const jobIds = red.map((c) => Number(/\/job\/(\d+)/.exec(c.detailsUrl ?? "")?.[1])).filter((n) => Number.isSafeInteger(n) && n > 0);
-      const main = JSON.parse(gh(["api", `repos/${repoArg}/commits/main/check-runs`, "--jq", "[.check_runs[] | {name, conclusion}]"])) as Array<{ name?: string; conclusion?: string }>;
+      const main = JSON.parse(await ghTextAsync(["api", `repos/${repoArg}/commits/main/check-runs`, "--jq", "[.check_runs[] | {name, conclusion}]"])) as Array<{ name?: string; conclusion?: string }>;
       const greenOnMain = new Set(main.filter((c) => c.conclusion === "success").map((c) => c.name));
       const unrelated = red.length > 0 && red.every((c) => greenOnMain.has(c.name));
       return { headSha: view.headRefOid ?? "unknown", unrelated, jobIds, observed: `red: ${red.map((c) => c.name).join(", ") || "none"}; green on main: ${unrelated}` };
     },
     // The job, never the run: a run-level rerun re-spends every green sibling job.
     async rerunJob(jobId) {
-      gh(["api", "-X", "POST", `repos/${repoArg}/actions/jobs/${jobId}/rerun`]);
+      await ghTextAsync(["api", "-X", "POST", `repos/${repoArg}/actions/jobs/${jobId}/rerun`]);
     },
     async checkout() {
-      git(["fetch", "--quiet", "origin", "main"]);
-      const clean = git(["status", "--porcelain"]) === "";
-      const behind = Number(git(["rev-list", "--count", "HEAD..origin/main"]));
+      await git(["fetch", "--quiet", "origin", "main"]);
+      const clean = await git(["status", "--porcelain"]) === "";
+      const behind = Number(await git(["rev-list", "--count", "HEAD..origin/main"]));
       const inflight = join(opts.root, "state", "inflight");
       const borrowed = existsSync(inflight) && readdirSync(inflight).some((f) => f.endsWith(".lock"));
       return { clean, behind, borrowed, observed: `clean=${clean} behind=${behind} borrowed=${borrowed}` };
     },
+    // This and the install hold the loop on purpose: a worker started between them would link packages half replaced.
     async fastForward() {
-      git(["merge", "--ff-only", "origin/main"]);
+      execFileSync("git", ["-C", opts.repoDir, "merge", "--ff-only", "origin/main"]);
     },
     async reinstall() {
       execFileSync("npm", ["ci"], { cwd: opts.repoDir, stdio: "ignore" });

@@ -814,7 +814,7 @@ import {
   realFeedbackExpander,
   resolveDecisionSummaryMount,
   resolveFeedbackExpansionMount,
-  setFeedbackStatus,
+  stageFeedbackStatus,
   stageFeedbackCapture,
   stageFeedbackCaptureAsync,
   FeedbackError,
@@ -1863,7 +1863,7 @@ import {
   parseHeadReflog,
   type HeadReflogEntry,
 } from "./lib/review-provider-provenance.js";
-import { decideAutoTriage, failedFireBackoff, feedbackClassOf, feedbackWaitingByClass, orderFeedbackByClass, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult, fetchFeedbackMains, withFollowUpBatch, recordFollowUpBatch, FOLLOW_UP_BATCH_ID } from "./lib/auto-triage.js";
+import { decideAutoTriage, failedFireBackoff, feedbackClassOf, feedbackWaitingByClass, orderFeedbackByClass, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult, fetchFeedbackMains, withFollowUpBatch, recordFollowUpBatch, FOLLOW_UP_BATCH_ID, alarmHadLastTurn, waitingAlarmIds } from "./lib/auto-triage.js";
 import { decideDispatchClaim, gitDispatchClaimReserver, gitDispatchClaimReserverAsync, gitClaimRunnerAsync, dispatchClaimRef, claimDropRefusal, renewDispatchClaim, DISPATCH_CLAIM_RENEW_INTERVAL_MS, type DispatchClaimRenewal, type DispatchClaimReserver, type DispatchClaimReserverAsync } from "./lib/dispatch-claim.js";
 import {
   checkGithubPosture,
@@ -2420,14 +2420,14 @@ function acceptedReviewAttemptId(value: unknown, prNumber?: number): string | un
     (prNumber === undefined || value.startsWith(`review-PR${prNumber}-`)) ? value : undefined;
 }
 
-export function reviewOptionFlags(opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "askedByFixPid">): string[] {
+export function reviewOptionFlags(opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "crossLabExclusion" | "noPassWhenChosen" | "askedByFixPid">): string[] {
   return reviewOptionFlagsFromModule(reviewCommandHost(), opts);
 }
 
 /** W1-T9727 — a fresh-tree review child is handed no start reading, so it takes its own (see {@link reviewCommand}). */
 export const JUDGE_AT_OWN_START_FLAG = "--judge-at-own-start";
 
-export function reviewOptionsFromFlags(rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "askedByFixPid"> {
+export function reviewOptionsFromFlags(rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "crossLabExclusion" | "noPassWhenChosen" | "askedByFixPid"> {
   return reviewOptionsFromFlagsFromModule(reviewCommandHost(), rest);
 }
 
@@ -11498,11 +11498,11 @@ export async function readDepReviewRequiredChecks(
   return depReviewRequiredSetFrom(await readRequiredStatusCheckContextsAsync(owner, repo, branch, readText), readDepReviewCiGateRequired(source));
 }
 
-/** W1-T9664: the real proposal capture. Staged, a record the queue refused throws, so the caller keeps the bot PR open. */
+/** W1-T9664: the real proposal capture. Staged, a record the queue refused throws, so the caller keeps the bot PR open.
+ *  Without a queue the checkout copy waits for the landing sweep; only the operator's verb lands it inline (W1-T9736). */
 function depReviewProposalCapture(landingStateRoot: string | undefined): NonNullable<DepReviewDeps["captureMigrationFeedback"]> {
   return ({ root, id, raw, submissionKey }) => {
     const opts = { id, raw, origin: "repair#dep-review" as const, submissionKey };
-    if (landingStateRoot === undefined) return captureFeedback(root, opts);
     const staged = stageFeedbackCapture(root, landingStateRoot, opts);
     if (staged.error !== undefined) throw new Error(`proposal ${staged.entry.id} was not staged: ${staged.error}`);
     return staged.entry;
@@ -20426,7 +20426,7 @@ function retroTriggerDecide(now: Date, ctx: RetroTriggerContext, shipped: Shippe
 // W1-T2694: declare a version next to each gated rung and bump it only for an operation change a ratifier should reread.
 // test/ratification-pin.test.ts checks RUNG_CONTRACT_VERSIONS against GATED_RUNGS.
 // Headroom exports a version for enumeration. Keep it outside ratificationPinCheck because refusing its throttle would widen dispatch.
-export const AUTO_TRIAGE_CONTRACT_VERSION = "v3-operator-feedback-class-order";
+export const AUTO_TRIAGE_CONTRACT_VERSION = "v4-alarms-and-reports-take-turns";
 export const MEASUREMENT_CADENCE_CONTRACT_VERSION = "v1";
 export const DIGEST_CADENCE_CONTRACT_VERSION = "v1";
 export const INTAKE_CADENCE_CONTRACT_VERSION = "v1";
@@ -20570,7 +20570,8 @@ export function buildAutoTriageDaemonHooks(deps: {
       // RECORD THE FIRE FIRST, deliberately. If triage throws or the process dies mid-run, the
       // marker has already advanced and the interval bound still holds — the failure costs one
       // skipped period rather than authorising an immediate, unbounded retry at ~$2.00 a time.
-      recordAutoTriageFire(autoTriageMarkerPath(configFor().root), deps.now?.() ?? new Date(), 24 * 60 * 60 * 1000);
+      const alarm = feedbackClassOf(feedbackId) === "incident" ? waitingAlarmIds(deps.feedbackRoot ?? repoRoot).has(feedbackId) : undefined;
+      recordAutoTriageFire(autoTriageMarkerPath(configFor().root), deps.now?.() ?? new Date(), 24 * 60 * 60 * 1000, alarm);
       await runTriage(feedbackId);
     },
   };
@@ -20697,12 +20698,15 @@ export async function autoTriageCheck(
   // (operator feedback ahead of machine-filed follow-ups), oldest first within a class.
   const repairs = repairFirst.filter((id) => repairFirst.indexOf(id) < candidates.indexOf(id));
   const batch = candidates.filter((id) => id === FOLLOW_UP_BATCH_ID);
-  const ordered = [...batch, ...repairs, ...orderFeedbackByClass(repairFirst.filter((id) => !repairs.includes(id) && !batch.includes(id)))];
+  const alarms = waitingAlarmIds(feedbackRoot);
+  const ordered = [...batch, ...repairs, ...orderFeedbackByClass(repairFirst.filter((id) => !repairs.includes(id) && !batch.includes(id)),
+    alarms, alarmHadLastTurn(inputs.marker))];
   const decision = decideAutoTriage({ ...passInputs, candidates: ordered, backedOffCandidates,
     ...(sweep === undefined ? {} : { heldCandidates: sweep }) });
   if (!decision.fire) return decision;
   const id = decision.feedbackId;
   const why = batch.includes(id) ? "a week has passed since the last batch of reviewer follow-ups; " : repairs.includes(id) ? "verified aged dependency repair precedes ordinary FIFO feedback; "
+    : alarms.has(id) ? "core's own alarms and ordinary reports take turns; "
     : ordered.indexOf(id) < candidates.indexOf(id) ? `${feedbackClassOf(id)} feedback precedes later classes; ` : "";
   return { ...decision, reason: `${why}${decision.reason}; waiting by class ${feedbackWaitingByClass(waiting)}` };
 }
@@ -33629,7 +33633,7 @@ async function landPrivateTriageStatus(root: string, queue: TriageLandingQueue, 
   opts: { proposalPr?: string; summary?: FeedbackEntry["summary"]; settledReason?: string; log: (step: string, extra?: Record<string, unknown>) => void }): Promise<LandFeedbackResult> {
   const home = triageFeedbackHome(root, feedbackId);
   if (home.destination === undefined) throw new Error("private triage status has no destination");
-  const updated = setFeedbackStatus(root, feedbackId, status, { ...opts, land: queue });
+  const updated = stageFeedbackStatus(root, feedbackId, status, { ...opts, land: queue });
   const content = readFileSync(join(queuedFeedbackDir(queue.stateRoot), `${feedbackId}.yaml`), "utf8");
   if (content !== stringifyYaml(updated)) throw new Error("feedback status queue does not hold the requested edit");
   // W1-T18966: a closed machine note waits there for the hourly shared pull request; anything else lands now.
@@ -33753,7 +33757,7 @@ async function landTriageStatusOutcome(i: {
   const landing = home.destination !== undefined
     ? await landPrivateTriageStatus(i.worktreePath, i.queue, feedbackId, decision.status, { settledReason, log })
     : await (() => {
-      setFeedbackStatus(i.worktreePath, feedbackId, decision.status, { settledReason });
+      stageFeedbackStatus(i.worktreePath, feedbackId, decision.status, { settledReason });
       const content = readFileSync(feedbackEntryPath(i.worktreePath, feedbackId), "utf8");
       return landFeedbackStatusContentAsync(i.worktreePath, feedbackEntryRepoPath(feedbackId), content, { log });
     })();
@@ -33840,7 +33844,7 @@ async function followUpBatchLocked(_rest: string[], opts: NonNullable<Parameters
     for (const { entry, reason } of sorted.close) {
       // W1-T17970: an entry still in the public repository of a split install gets no reason, which can name private records.
       const named = !splitInstall || triageFeedbackHome(cwd, entry.id).destination !== undefined;
-      setFeedbackStatus(cwd, entry.id, "rejected", { ...(named ? { settledReason: reason } : {}),
+      stageFeedbackStatus(cwd, entry.id, "rejected", { ...(named ? { settledReason: reason } : {}),
         land: { stateRoot: config.root, basis: feedbackRecordDigest(readFeedbackRecordText(cwd, entry.id)) } });
     }
     // Counted from the queue itself: the status write reports no failure, and a closure that was not saved stays new.
@@ -34398,7 +34402,7 @@ async function triageCommandLocked(
 
     // Harness-owned deterministic status write (never LLM-authored) — folded into the SAME diff
     // the worker produced, mirroring regenerateOrientation's post-worker deterministic commit.
-    setFeedbackStatus(worktreePath, feedbackId, decision.status);
+    stageFeedbackStatus(worktreePath, feedbackId, decision.status);
     const commitMessage = triageCommitMessage({ decision, feedbackId, taskId, grillIssueUrl });
     // W1-T1089: route through the SAME shared stage-and-commit function `rmd plan` uses
     // (applyPlanProposalCommit, lib/plan-architect.ts) rather than triage's own inline `git
@@ -34725,7 +34729,7 @@ async function publishTriageInPlanDestination(i: {
   await proposeFeedbackWithSummary(view.worktreePath, feedbackId, i.summarizeDeps);
   if (moved.length === 0) {
     const content = readFileSync(feedbackEntryPath(view.worktreePath, feedbackId), "utf8");
-    const landing = landFeedbackStatusContent(view.worktreePath, feedbackEntryRepoPath(feedbackId), content, { log });
+    const landing = await landFeedbackStatusContentAsync(view.worktreePath, feedbackEntryRepoPath(feedbackId), content, { log });
     if (!landing.landed) throw new Error("the feedback landing refused the status write");
     return { prUrls: [prUrl], taskPath, pushed };
   }
@@ -43191,9 +43195,11 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
         console.error(usageOf("dep-review"));
         return 2;
       }
-      /* c8 ignore next 2 -- dispatch glue enters GitHub-backed depReviewCommand; depReviewCommand has injectable tests */
+      /* c8 ignore next 4 -- dispatch glue enters GitHub-backed depReviewCommand; depReviewCommand has injectable tests */
       await loadHeavyVerb("dep-review");
-      return await depReviewCommand(arg, rest.slice(1));
+      return await depReviewCommand(arg, rest.slice(1), {
+        captureMigrationFeedback: ({ root, id, raw, submissionKey }) => captureFeedback(root, { id, raw, origin: "repair#dep-review", submissionKey }),
+      });
     },
   ],
   [

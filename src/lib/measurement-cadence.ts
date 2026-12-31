@@ -92,7 +92,7 @@ import {
   type WipeTestPairSubject,
   type WipeTestRunResult,
 } from "./wipe-test.js";
-import { collectCiFailureCorpus, type CiFailureCorpus, type CiFailureCorpusInput, type CiFailurePair } from "./ci-failure-corpus.js";
+import { collectCiFailureCorpus, MATRIX_SUFFIX_RE, type CiFailureCorpus, type CiFailureCorpusInput, type CiFailurePair } from "./ci-failure-corpus.js";
 import { loadPlan, loadPlanFromYaml, mergePlanBlobsQuarantiningDuplicates, PlanBlobCache, type Plan, type Task, type TaskRisk } from "./plan.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
@@ -118,7 +118,7 @@ import {
 import {
   classifyImprovementTier,
   fetchMergedCoverageArtifact,
-  injectCoverageImprovementTask,
+  stageCoverageImprovementTask,
   type FetchMergedCoverageArtifactDeps,
   type FetchMergedCoverageArtifactResult,
   type InjectCoverageImprovementDeps,
@@ -1216,7 +1216,7 @@ export function runCoverageImprovementCadence(opts: CoverageImprovementCadenceOp
     };
   }
 
-  const producer = opts.producer ?? injectCoverageImprovementTask;
+  const producer = opts.producer ?? stageCoverageImprovementTask;
   const produced = producer({
     root: opts.root,
     stateDir: opts.stateDir,
@@ -4207,7 +4207,9 @@ export function mintCiLearningShards(
   const blind = corpus.status === "unreadable";
   const already = new Set(alreadyFiledFindingIds);
   const heldGates = new Set(alreadyFiledFindingIds.map(ciLearningGateOf).filter((g): g is string => g !== undefined));
-  const recurred = recurredHeldGates(corpus, alreadyFiledFindingIds, filedLessons);
+  // `ci-shard (6/8)` is a share of the tests, not a cause: its reds have nothing in common to teach, and a drafted one takes
+  // a slot under the ceiling from a check that does name a cause.
+  const recurred = new Map([...recurredHeldGates(corpus, alreadyFiledFindingIds, filedLessons)].filter(([gate]) => !MATRIX_SUFFIX_RE.test(gate)));
   const reopened = new Map([...recurred].filter(([, fate]) => fate.reopen < CI_LEARNING_LADDER_REOPEN));
   const ladder: CiLessonLadderHandoff[] = [...recurred]
     .filter(([, fate]) => fate.reopen >= CI_LEARNING_LADDER_REOPEN)
@@ -4218,7 +4220,7 @@ export function mintCiLearningShards(
     .sort((a, b) => a.gate.localeCompare(b.gate));
 
   const ordered = corpus.pairs
-    .filter((p) => !p.collected)
+    .filter((p) => !p.collected && !MATRIX_SUFFIX_RE.test(p.gate))
     .filter((p) => heldGates.has(p.gate)
       ? p.pr > (reopened.get(p.gate)?.prior.watermarkPr ?? Infinity)
       : p.state === "repaired" && !already.has(ciLearningShardId(p)))

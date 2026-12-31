@@ -49,6 +49,25 @@ function executableDigest(text: string): string {
   return createHash("sha256").update(JSON.stringify(executableTokens(text))).digest("hex");
 }
 
+test("W1-T20410: comment compression preserves executable code", () => {
+  const source = readFileSync(join(REPO_ROOT, "src/lib/status.ts"), "utf8");
+  const before = compressionPinBase("src/lib/status.ts", import.meta.url);
+  if (before === undefined) return;
+  assert.ok(commentLines(source) < commentLines(before), "comment lines decrease from the PR base");
+  assertSameTokens(executableTokens(source), executableTokens(before), "executable tokens are unchanged");
+});
+
+test("W1-T20410: the compressed file keeps its executable tokens", () => {
+  const source = readFileSync(join(REPO_ROOT, "src/lib/status.ts"), "utf8");
+  const before = compressionPinBase("src/lib/status.ts", import.meta.url) ?? source;
+  const tokens = executableTokens(before);
+  assertSameTokens(executableTokens(source), tokens, "executable tokens are unchanged");
+  const mutated = source.replace(/^ {2}return ([^;\n]+);$/m, "  return [$1];");
+  assert.notEqual(mutated, source, "the control must change one statement");
+  assert.throws(() => assertSameTokens(executableTokens(mutated), tokens, "executable tokens are unchanged"),
+    /executable tokens are unchanged\nfirst difference at index \d+/);
+});
+
 test("W1-T10884: comment compression preserves executable code", () => {
   const source = readFileSync(join(REPO_ROOT, "src/lib/status.ts"), "utf8");
   const control = 'const re = /https?:\\/\\//; const s = `// ${name} /* text */`;';
