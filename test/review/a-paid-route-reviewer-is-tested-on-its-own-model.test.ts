@@ -6,7 +6,7 @@ import { mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { systemClock } from "#src/lib/clock.js";
-import type { Config } from "#src/lib/config.js";
+import type { Config, WorkerProviderId } from "#src/lib/config.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { resolveMount } from "#src/lib/mounts.js";
 import { reviewMounts } from "#src/lib/review-triage.js";
@@ -20,13 +20,14 @@ import { gitRepo } from "#test/helpers/git-repo.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { runReview } from "#test/helpers/run-task-test.js";
+import { reviewOptionFlags, reviewOptionsFromFlags, runReview } from "#test/helpers/run-task-test.js";
 
 const URL = "https://github.com/acme/remudero/pull/12";
 const LUNA = "gpt-6-luna";
 
 /** One shadow review whose reviewer mount is `provider`:`model`, on a day whose cash allowance is spent up to `spentUsd` of $10. */
-async function shadowReview(t: TestContext, mount: { provider: "cash" | "codex"; model: string }, spentUsd: number) {
+async function shadowReview(t: TestContext, mount: { provider: "cash" | "codex"; model: string }, spentUsd: number,
+  excludeProviders?: WorkerProviderId[]) {
   const repo = gitRepo({ scope: t, kind: "cash-pin" });
   mkdirSync(join(repo.dir, "src"));
   writeFileSync(join(repo.dir, "src/marker.ts"), "export const READY = true;\n");
@@ -65,6 +66,8 @@ async function shadowReview(t: TestContext, mount: { provider: "cash" | "codex";
     await runReview({ owner: "acme", repo: "remudero", prUrl: URL, report: "report",
       task: { id: "W1-T1", files: ["src/marker.ts"], acceptance: [{ claim: "ready", proof: "grep: READY in src/marker.ts" }], risk: "medium", budget_usd: 0.5 },
       settingsFile: join(REPO_ROOT, "settings", "worker.json"), config, requireSemanticReview: true, headCheckoutDir: repo.dir, ledgerPath: ledger.path, runId: "case",
+      ...(excludeProviders ? { excludeProviders } : {}),
+      reviewerQueryFn: () => { subscriptionRuns++; throw new Error("Claude Code was asked for the pinned model"); },
       reviewerMount: { ...resolveMount(reviewMounts(REPO_ROOT), "reviewer", "medium"), ...mount }, budgetUsd: 0.5, shadow: true,
       log: (step, fields = {}) => appendLedger(ledger.path, { run_id: "case", task_id: "W1-T1", step: reviewerShadowStep(step, true), ...fields }),
       say: () => {}, account: (result) => result, runtimeImageSha: null, readReviewReuseFacts: () => undefined, disarm: () => "not-armed", arm: () => "ledger-refused",
@@ -89,7 +92,7 @@ async function shadowReview(t: TestContext, mount: { provider: "cash" | "codex";
     process.env.PATH = previousPath;
   }
   const rows = readLedgerLines(ledger.path) as Array<Record<string, unknown>>;
-  return { cash, subscriptionRuns, result: cal.calibrationCaseResult({ headSha: head }, mount, rows, { code: 0 }) };
+  return { cash, subscriptionRuns, reviewerError: rows.find((row) => row.step === "shadow.review.reviewer.error")?.error, result: cal.calibrationCaseResult({ headSha: head }, mount, rows, { code: 0 }) };
 }
 
 test("a known-answer review of a paid-route reviewer runs that model with the paid route's tools and gives a verdict", async (t) => {
@@ -104,6 +107,29 @@ test("a known-answer review of a paid-route reviewer never moves to a subscripti
   const seen = await shadowReview(t, { provider: "cash", model: LUNA }, 9.99);
   assert.equal(seen.subscriptionRuns, 0);
   assert.deepEqual(seen.cash.map((c) => c.model), [LUNA]);
+});
+
+test("the exclusion a known-answer case passes leaves its own paid route open, so the pinned model runs", async (t) => {
+  let argv: string[] = [];
+  await cal.runCalibrationCase({ prUrl: URL, headSha: "a".repeat(40) } as cal.CalibrationCase, { provider: "cash", model: LUNA }, {
+    checkoutDir: "/unused", ownStartFlag: "--own", optionFlags: reviewOptionFlags, clock: systemClock, attemptId: "case",
+    spawnReview: async (_dir, args) => { argv = args; return 0; }, readAttemptRows: async () => [],
+  });
+  const excludeProviders = [...reviewOptionsFromFlags(argv).excludeProviders ?? []];
+  assert.deepEqual(excludeProviders, ["claude", "codex"]);
+  const seen = await shadowReview(t, { provider: "cash", model: LUNA }, 0.01, excludeProviders);
+  assert.equal(seen.subscriptionRuns, 0, "no subscription is asked for a paid-route model");
+  assert.deepEqual(seen.cash.map((c) => c.model), [LUNA]);
+  assert.deepEqual(seen.result, { verdict: "PASS", costUsd: 0.02 });
+});
+
+test("a pinned paid-route review whose own route is excluded stops with that reason and asks no other provider", async (t) => {
+  for (const spelling of ["cash", "openweight"] as const) {
+    const seen = await shadowReview(t, { provider: "cash", model: LUNA }, 0.01, ["claude", "codex", spelling]);
+    assert.deepEqual([seen.cash.length, seen.subscriptionRuns], [0, 0], `${spelling}: an excluded pin runs nowhere`);
+    assert.match(String(seen.reviewerError), /pinned to cash:gpt-6-luna.*excluded/);
+    assert.equal(seen.result.verdict, null);
+  }
 });
 
 test("a known-answer review of a Codex reviewer keeps its own tools and route", async (t) => {

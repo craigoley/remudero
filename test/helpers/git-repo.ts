@@ -216,25 +216,29 @@ export function originWithClone(cloneDir: string, opts: OriginWithCloneOpts = {}
     populate(origin, files, true);
     cloneInto(origin, cloneDir);
   } else {
-    const template = templateFor(JSON.stringify(["origin", files]), (dir) => {
-      const bare = join(dir, "origin");
-      mkdirSync(bare);
-      initialize(bare, true, "main", false);
-      populate(bare, files, false);
-      cloneInto(bare, join(dir, "clone"));
-    });
-    cpSync(join(template, "origin"), origin, copyOptions);
-    if (existsSync(cloneDir) || mkdirSync(cloneDir, { recursive: true }) === undefined) {
-      // Keep Git's handling of an existing destination, including an empty directory.
-      cloneInto(origin, cloneDir);
-    } else {
-      try {
+    let createdCloneRoot: string | undefined;
+    try {
+      const template = templateFor(JSON.stringify(["origin", files]), (dir) => {
+        const bare = join(dir, "origin");
+        mkdirSync(bare);
+        initialize(bare, true, "main", false);
+        populate(bare, files, false);
+        cloneInto(bare, join(dir, "clone"));
+      });
+      cpSync(join(template, "origin"), origin, copyOptions);
+      if (!existsSync(cloneDir)) createdCloneRoot = mkdirSync(cloneDir, { recursive: true });
+      if (createdCloneRoot !== undefined) {
         cpSync(join(template, "clone"), cloneDir, copyOptions);
         runGit(cloneDir, ["remote", "set-url", "origin", origin]);
-      } catch (error) {
-        rmSync(cloneDir, { recursive: true, force: true });
-        throw error;
       }
+    } catch (error) {
+      if (createdCloneRoot !== undefined) rmSync(createdCloneRoot, { recursive: true, force: true });
+      rmSync(origin, { recursive: true, force: true });
+      throw error;
+    }
+    if (createdCloneRoot === undefined) {
+      // Keep Git's handling of an existing destination, including an empty directory.
+      cloneInto(origin, cloneDir);
     }
   }
   return { origin: wrap(origin), clone: wrap(cloneDir) };
