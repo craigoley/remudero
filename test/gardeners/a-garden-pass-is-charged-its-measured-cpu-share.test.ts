@@ -19,8 +19,9 @@ function lane(load = { cores: 8, load1: 20 }) {
     started.push(name);
     holds.set(name, (cpuMs, elapsedMs) => {
       holds.delete(name);
-      now += elapsedMs;
-      if (cpuMs !== undefined) signal.onCpu?.({ cpuMs, descendantCpuMs: null });
+      // The figures below are per second of a pass that lasts a minute: a shorter one is averaged over a minute.
+      now += elapsedMs * 60;
+      if (cpuMs !== undefined) signal.onCpu?.({ cpuMs: cpuMs * 60, descendantCpuMs: null });
       resolve(0);
     });
   });
