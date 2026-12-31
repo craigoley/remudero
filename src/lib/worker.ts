@@ -2874,15 +2874,14 @@ export function workerExecutionForProvider(args: Pick<SpawnWorkerArgs,
 export { currentWorkerSpawnScope, runInWorkerSpawnScope, workerSpawnRetiredBy, WorkerSpawnRetiredError, type WorkerSpawnScope } from "./worker-provider.js";
 import { workerSpawnRetiredBy, WorkerSpawnRetiredError } from "./worker-provider.js";
 
-export async function spawnWorker(args: SpawnWorkerArgs): Promise<WorkerResult> {
+type WorkerMountRequest = Pick<SpawnWorkerArgs, "model" | "effort">;
+
+export async function spawnWorker(
+  args: SpawnWorkerArgs,
+  mountRequest: WorkerMountRequest = { model: args.model, effort: args.effort },
+): Promise<WorkerResult> {
   // W1-T13868: a wrapper may replace this call's result with its own error; the call's table keeps the result's model.
   forgetReturnedServedModel();
-  const result = await spawnWorkerUnobserved(args);
-  observeReturnedServedModel(result);
-  return result;
-}
-
-async function spawnWorkerUnobserved(args: SpawnWorkerArgs): Promise<WorkerResult> {
   const attemptId = randomUUID();
   let assignment: WorkerSelectionAssignment | undefined;
   const onSelectionAssignment = args.onSelectionAssignment;
@@ -2894,12 +2893,13 @@ async function spawnWorkerUnobserved(args: SpawnWorkerArgs): Promise<WorkerResul
       assignment = snapshot;
     },
   } : args;
-  const result = await spawnWorkerImpl({ ...spawnArgs, workerSpawnAttemptId: attemptId });
+  const result = await spawnWorkerImpl({ ...spawnArgs, workerSpawnAttemptId: attemptId }, mountRequest);
   result.executionEvidence = workerExecutionEvidence(attemptId, result, assignment);
+  observeReturnedServedModel(result);
   return result;
 }
 
-async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
+async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountRequest): Promise<WorkerResult> {
   const privateRegistry = runtimeInstanceRegistryPrivateFile();
   const selectedRealHome = privateRegistry === undefined ? undefined : process.env.HOME ?? homedir();
   if (privateRegistry !== undefined) {
@@ -3105,10 +3105,10 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     const pinned = routingPolicy.codexModelPreference;
     if (!tier || args.mountProvider || !providers.includes("codex") || config.workerProviders?.codexModel !== undefined ||
         config.workerProviders?.codexModels?.[tier] !== undefined ||
-        (pinned?.capability === tier && pinned.effort === (args.effort ?? "default"))) return undefined;
+        (pinned?.capability === tier && pinned.effort === (mountRequest.effort ?? "default"))) return undefined;
     const byEffort = capabilities?.codex[tier];
     return routeCodexModelTrial({ taskId: args.taskId, workerClass: workerClassOf(args),
-      row: (args.effort ? byEffort?.[args.effort] : undefined) ?? byEffort?.medium,
+      row: (mountRequest.effort ? byEffort?.[mountRequest.effort] : undefined) ?? byEffort?.medium,
       stateDir: join(config.root, "state"), trials: args.providerRouting?.codexModelTrials });
   };
   let codexArm = codexTrialFor(requestedCapability);
@@ -3202,20 +3202,20 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       const tier = codexCapability ?? requestedCapability;
       const arm = codexTrialFor(tier);
       return (args.providerRouting?.readCodex ?? readCodexCapacity)(config, {
-        requestedModel: args.model,
-        requestedEffort: args.effort,
+        requestedModel: mountRequest.model,
+        requestedEffort: mountRequest.effort,
         // W1-T13447: the task reaches the Codex model selection, which applies the Sol trial's arm itself, and a
         // preference says whether it is the operator's console policy or the fix learner's re-read.
         ...(args.taskId ? { taskId: args.taskId } : {}),
         // A preferred model stands the Sol and Terra trials aside, so the two never both move one task.
-        ...(arm ? { preferredModel: { capability: tier!, effort: args.effort ?? "default", model: arm.model } } : preferred ? { preferredModel: preferred,
+        ...(arm ? { preferredModel: { capability: tier!, effort: mountRequest.effort ?? "default", model: arm.model } } : preferred ? { preferredModel: preferred,
           preferenceSource: preferred === routingPolicy.codexModelPreference ? "operator" as const : "fix-learner" as const } : {}),
         ...(codexCapability ? { codexCapability } : {}),
         ...(codexCapability && economyFirst?.reason ? { economyReason: economyFirst.reason } : {}),
         ...(refusedModels.length > 0 ? { refusedModels } : {}),
         reservePercent,
         headroomTiming,
-        ...(args.model && capabilities ? { capabilities } : {}),
+        ...(mountRequest.model && capabilities ? { capabilities } : {}),
       });
     };
     let capacities = await Promise.all(
@@ -3306,7 +3306,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         else {
           const preferred = byPreference(capacities);
           const learning = await applyFixLearner({
-            args, learned, capacities, seed: routingDrawValue(keyed).seed, capability: requestedCapability, capabilities,
+            args: args.modelTrial ? { ...args, effort: mountRequest.effort } : args,
+            learned, capacities, seed: routingDrawValue(keyed).seed, capability: requestedCapability, capabilities,
             codexPreference: routingPolicy.codexModelPreference ?? args.codexTrial, reservePercent: routingPolicy.reservePercent, headroomTiming, readCodexFor,
             ...(preferred && !preferred.preferenceBypass ? { only: preferred.selection.provider } : {}),
           });
@@ -3374,7 +3375,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           economyFirst: undefined,
           ...(fallback.routingFallback ? { routingFallback: { ...fallback.routingFallback, headroomTiming } } : {}),
           mountProvider,
-        });
+        }, mountRequest);
       };
       if (error instanceof ProviderCapacityBlockedError && args.mountProvider === undefined && subscriptionOnly && !deferred) {
         const divertTools = args.cashTools ?? args.tools;
@@ -3491,6 +3492,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       publishProviderRoutingStatus({ ...statusBase, state: "blocked", capacities });
       throw error;
     }
+    if (selection.provider === "codex" && args.modelTrial) args = { ...args, ...mountRequest };
     publishProviderRoutingStatus({ ...statusBase, state: "selected", capacities, selection, preferenceBypass });
     console.error(
       JSON.stringify({
@@ -3634,6 +3636,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
     routedClaudePreferenceBypass = preferenceBypass;
   }
   if (args.mountProvider === "codex") {
+    if (args.modelTrial) args = { ...args, ...mountRequest };
     // No ProviderCapacity is read or fabricated on this path. The mount is the authority for
     // choosing Codex; capacity remains an auction-only concept.
     const named = args.model !== undefined && modelAllowed(args.model, config) &&
@@ -3685,7 +3688,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         return await spawnWorker({
           ...args,
           mountProvider: undefined,
-        });
+        }, mountRequest);
       } catch (error) {
         if (!(error instanceof ProviderCapacityBlockedError)) throw error;
       }
@@ -3757,7 +3760,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
             ...args,
             mountProvider: undefined,
             cashDeferred: deferral,
-          });
+          }, mountRequest);
         } catch (error) {
           if (!(error instanceof ProviderCapacityBlockedError)) throw error;
           console.error(JSON.stringify({ event: "worker.provider.cash_deferral_unserved", deployment: deferral.deployment,
@@ -3907,7 +3910,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
           signal: cashController.signal,
           cashSonnetEmergency: false,
           routingFallback: { rule: "cash-fallback", capacities: args.routingFallback?.capacities ?? [], headroomTiming },
-        });
+        }, mountRequest);
       }
       return result;
     } catch (error) {
