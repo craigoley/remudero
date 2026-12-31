@@ -28,6 +28,33 @@ function fixture(t:TestContext){
   rmSync(shim.dir,{recursive:true,force:true});rmSync(root,{recursive:true,force:true});});
  return Object.assign(shim,{root,ledger});
 }
+test('W1-T20188 refuses all four core merge writes after the judged head moves',async t=>{
+ const shim=fixture(t),sync=realArmDeps(()=>({root:shim.root} as Config)),asyncDeps=realArmDepsAsync(()=>({root:shim.root} as Config));
+ const judgedHead='c'.repeat(40);
+ await withLiveWritesAllowed(async()=>{
+  for(const method of ['armAuto','enqueue'] as const){
+   assert.throws(()=>sync[method]!(url,judgedHead),SecurityMergeRefused);
+   assert.equal(shim.calls().some(call=>call.startsWith('pr merge ')||call.includes('PUT')),false,`sync ${method} wrote after the judged head moved`);
+   await assert.rejects(async()=>await asyncDeps[method]!(url,judgedHead),SecurityMergeRefused);
+   assert.equal(shim.calls().some(call=>call.startsWith('pr merge ')||call.includes('PUT')),false,`async ${method} wrote after the judged head moved`);
+  }
+ });
+ assert.ok(shim.calls().some(call=>call.includes('/pulls/11468')),'positive control: admission read the live PR');
+});
+test('W1-T20188 pins all four core merge writes when the judged head matches',async t=>{
+ const shim=fixture(t),sync=realArmDeps(()=>({root:shim.root} as Config)),asyncDeps=realArmDepsAsync(()=>({root:shim.root} as Config));
+ await withLiveWritesAllowed(async()=>{
+  sync.armAuto(url,head);sync.enqueue!(url,head);
+  await asyncDeps.armAuto(url,head);await asyncDeps.enqueue!(url,head);
+ });
+ const writes=shim.calls().filter(call=>call.startsWith('pr merge ')||call.includes('PUT'));
+ assert.deepEqual(writes,[
+  `pr merge ${url} --auto --squash --match-head-commit ${head}`,
+  `pr merge ${url} --match-head-commit ${head}`,
+  `pr merge ${url} --auto --squash --match-head-commit ${head}`,
+  `pr merge ${url} --match-head-commit ${head}`,
+ ]);
+});
 test('default core merge effectors bind every actual arm, enqueue, worker and REST write to the verified head',async t=>{
  const shim=fixture(t),sync=realArmDeps(()=>({root:shim.root} as Config)),asyncDeps=realArmDepsAsync(()=>({root:shim.root} as Config));
  await withLiveWritesAllowed(async()=>{
