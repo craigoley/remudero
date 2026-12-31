@@ -4,7 +4,6 @@
   depends_on: [W1-T2841, W1-T2857, W1-T2858]
   type: implement
   verify: auto
-  dispatch_hold: true # waits for an operator decision: since #6647 the watchdog recycles onto a new image by itself
   principles: {tdd: strict}
   risk: high
   band_meaning: span
@@ -22,7 +21,10 @@
     - "src/lib/config-schema.ts"
   origin: "operator-session#automatic-build-to-approved-verified-deploy-2026-09-05"
   plan_refs: ["W1-T1010", "W1-T496", "W1-T1021", "W1-T2841", "W1-T2857", "W1-T2858"]
-  status: queued
+  status: blocked
+  retirement: withdrawn  # operator approved 2026-12-31: since #6647 the watchdog recycles onto a new image by itself
+  # Why retired: the task adds a button that approves each new image. The host already moves to a new image without one, and
+  # the ledger holds its deploy rows, so the button would add a manual step to a flow that needs none.
   attempts: 0
   rationale: |
     OBSERVED AT ORIGIN/MAIN 2026-09-05. W1-T2841 now starts `.github/workflows/acr-build.yml`
