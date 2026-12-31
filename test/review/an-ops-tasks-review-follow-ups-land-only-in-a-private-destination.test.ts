@@ -298,3 +298,32 @@ test("W1-T20175 ordinary feedback and public follow-ups keep their routing", asy
   assert.ok(h.pending().includes(unknown));
   h.untouched(h.ops);
 });
+
+test("W1-T20175 a queued note with no binding lands only as a new status for the note main holds", async (t) => {
+  const h = queueHost(t);
+  const closed = h.rel;
+  const edited = feedbackEntryRepoPath(reviewFollowUpEntryId("acme", "remudero", 42, 2));
+  const note = (id: string, raw: string, status: string) => `id: ${id}\nraw: ${raw}\nstatus: ${status}\n`;
+  const ops = h.ops.clone;
+  mkdirSync(join(ops.dir, "plan", "feedback"), { recursive: true });
+  for (const rel of [closed, edited]) writeFileSync(join(ops.dir, rel), note(rel, "the first text", "new"));
+  ops.git("add", "-A");
+  ops.git("commit", "--quiet", "-m", "chore: seed notes");
+  ops.git("push", "--quiet", "origin", "HEAD:main");
+  const queue = (rel: string, text: string) => landFeedbackStatusContent(ops.dir, rel, text, { stateRoot: h.stateRoot });
+  queue(closed, `${note(closed, "the first text", "rejected")}settled_reason: fixed on main\n`);
+  queue(edited, note(edited, "a synthetic private text", "rejected"));
+
+  await h.sweep("unscoped");
+  h.untouched(h.pub);
+  assert.deepEqual(h.pending().sort(), [closed, edited].sort(), "the public repository holds neither note");
+
+  await h.sweep();
+  assert.match(h.published(h.ops, closed), /status: rejected\nsettled_reason: fixed on main/);
+  assert.match(h.published(h.ops, edited), /the first text\nstatus: new/, "new text is not proven by the note's name");
+  assert.ok(h.pending().includes(edited));
+
+  h.ops.origin.git("update-ref", "refs/heads/main", LANDING_BRANCH);
+  await h.sweep();
+  assert.deepEqual(h.pending(), [edited], "the landed closure leaves the queue");
+});

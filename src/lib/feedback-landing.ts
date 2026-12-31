@@ -1632,8 +1632,8 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
       const route = reviewFollowUpRoute(bytes);
       let reason: string | undefined;
       if (route === undefined) {
-        // A matching upstream blob proves these exact bytes already reached this repository.
-        if ((yield* blobAt(net, "origin/main", rel)) !== bytes) {
+        // The same note on main proves its text already reached this repository.
+        if (!sameFollowUpNote(yield* blobAt(net, "origin/main", rel), bytes)) {
           reason = "the queued review follow-up has no proven destination";
         }
       } else if (route !== null) {
@@ -1719,8 +1719,11 @@ function* landPendingSteps(root: string, landing: LandingKind | DeferredLandingK
           refused.push({ path: rel, reason: "the bound private feedback destination is no longer eligible" });
           continue;
         }
-        // Legacy records are eligible only for acknowledgement of bytes already on upstream main.
-        if (protectedBytes !== undefined && route === undefined) continue;
+        // A legacy record may carry a new status for the note main already holds, and nothing else.
+        if (protectedBytes !== undefined && route === undefined) {
+          const onMain = yield* blobAt(net, mainRev, rel);
+          if (onMain === bytes || !sameFollowUpNote(onMain, bytes)) continue;
+        }
         const gateRefusal = destinationGateRefusal(opts, rel, bytes);
         if (gateRefusal) { refused.push(gateRefusal); continue; }
         const localSha = (yield* net.git(["hash-object", abs])).trim();
@@ -2850,6 +2853,25 @@ function reviewFollowUpRoute(bytes: string): string | null | undefined {
   }
 }
 
+/** The fields `setFeedbackStatus` writes. Every other field is the note itself. */
+const FEEDBACK_STATUS_FIELDS: ReadonlySet<string> = new Set(["status", "proposal_pr", "summary", "answered_by", "settled_reason", "draft_outcome"]);
+
+/** Whether main's record and a queued one are the same note, differing at most in {@link FEEDBACK_STATUS_FIELDS}. */
+function sameFollowUpNote(onMain: string | undefined, queued: string): boolean {
+  if (onMain === undefined) return false;
+  if (onMain === queued) return true;
+  try {
+    const [main, mine] = [onMain, queued].map((bytes) => {
+      const record: unknown = parseYaml(bytes);
+      if (typeof record !== "object" || record === null || typeof (record as { raw?: unknown }).raw !== "string") return undefined;
+      return JSON.stringify(Object.entries(record).filter(([field]) => !FEEDBACK_STATUS_FIELDS.has(field)).sort(([a], [b]) => a < b ? -1 : 1));
+    });
+    return main !== undefined && main === mine;
+  } catch {
+    return false; // An unreadable record proves nothing, so the entry stays pending.
+  }
+}
+
 function privateFeedbackConfigured(root: string, opts: LandPendingOpts, repository: string): boolean {
   const named = planDestinationRepository(opts.privateFeedbackStateDir);
   return named.outcome === "named" && named.checkoutDir === root && planDestinationCheckoutPresent(root) &&
@@ -2940,8 +2962,9 @@ function* acknowledgeLandedFeedbackQueue(
         if ((yield* net.git(["rev-parse", `origin/main:${rel}`])).trim() === (yield* net.git(["hash-object", abs])).trim()) unlinkSync(abs);
         continue;
       }
-      if (snapshot !== undefined && reviewFollowUpRoute(snapshot) === undefined) {
-        if ((yield* blobAt(net, "origin/main", rel)) === snapshot &&
+      const legacyOnMain = snapshot !== undefined && reviewFollowUpRoute(snapshot) === undefined ? yield* blobAt(net, "origin/main", rel) : null;
+      if (legacyOnMain !== null && (legacyOnMain === snapshot || !sameFollowUpNote(legacyOnMain, snapshot!))) {
+        if (legacyOnMain === snapshot &&
             readFileIfExists(join(root, rel)) === snapshot && stillCurrent()) {
           unlinkSync(abs);
           rmSync(basisPath(abs), { force: true });
