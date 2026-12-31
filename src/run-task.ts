@@ -814,7 +814,7 @@ import {
   realFeedbackExpander,
   resolveDecisionSummaryMount,
   resolveFeedbackExpansionMount,
-  setFeedbackStatus,
+  stageFeedbackStatus,
   stageFeedbackCapture,
   stageFeedbackCaptureAsync,
   FeedbackError,
@@ -11498,11 +11498,11 @@ export async function readDepReviewRequiredChecks(
   return depReviewRequiredSetFrom(await readRequiredStatusCheckContextsAsync(owner, repo, branch, readText), readDepReviewCiGateRequired(source));
 }
 
-/** W1-T9664: the real proposal capture. Staged, a record the queue refused throws, so the caller keeps the bot PR open. */
+/** W1-T9664: the real proposal capture. Staged, a record the queue refused throws, so the caller keeps the bot PR open.
+ *  Without a queue the checkout copy waits for the landing sweep; only the operator's verb lands it inline (W1-T9736). */
 function depReviewProposalCapture(landingStateRoot: string | undefined): NonNullable<DepReviewDeps["captureMigrationFeedback"]> {
   return ({ root, id, raw, submissionKey }) => {
     const opts = { id, raw, origin: "repair#dep-review" as const, submissionKey };
-    if (landingStateRoot === undefined) return captureFeedback(root, opts);
     const staged = stageFeedbackCapture(root, landingStateRoot, opts);
     if (staged.error !== undefined) throw new Error(`proposal ${staged.entry.id} was not staged: ${staged.error}`);
     return staged.entry;
@@ -33629,7 +33629,7 @@ async function landPrivateTriageStatus(root: string, queue: TriageLandingQueue, 
   opts: { proposalPr?: string; summary?: FeedbackEntry["summary"]; settledReason?: string; log: (step: string, extra?: Record<string, unknown>) => void }): Promise<LandFeedbackResult> {
   const home = triageFeedbackHome(root, feedbackId);
   if (home.destination === undefined) throw new Error("private triage status has no destination");
-  const updated = setFeedbackStatus(root, feedbackId, status, { ...opts, land: queue });
+  const updated = stageFeedbackStatus(root, feedbackId, status, { ...opts, land: queue });
   const content = readFileSync(join(queuedFeedbackDir(queue.stateRoot), `${feedbackId}.yaml`), "utf8");
   if (content !== stringifyYaml(updated)) throw new Error("feedback status queue does not hold the requested edit");
   // W1-T18966: a closed machine note waits there for the hourly shared pull request; anything else lands now.
@@ -33753,7 +33753,7 @@ async function landTriageStatusOutcome(i: {
   const landing = home.destination !== undefined
     ? await landPrivateTriageStatus(i.worktreePath, i.queue, feedbackId, decision.status, { settledReason, log })
     : await (() => {
-      setFeedbackStatus(i.worktreePath, feedbackId, decision.status, { settledReason });
+      stageFeedbackStatus(i.worktreePath, feedbackId, decision.status, { settledReason });
       const content = readFileSync(feedbackEntryPath(i.worktreePath, feedbackId), "utf8");
       return landFeedbackStatusContentAsync(i.worktreePath, feedbackEntryRepoPath(feedbackId), content, { log });
     })();
@@ -33840,7 +33840,7 @@ async function followUpBatchLocked(_rest: string[], opts: NonNullable<Parameters
     for (const { entry, reason } of sorted.close) {
       // W1-T17970: an entry still in the public repository of a split install gets no reason, which can name private records.
       const named = !splitInstall || triageFeedbackHome(cwd, entry.id).destination !== undefined;
-      setFeedbackStatus(cwd, entry.id, "rejected", { ...(named ? { settledReason: reason } : {}),
+      stageFeedbackStatus(cwd, entry.id, "rejected", { ...(named ? { settledReason: reason } : {}),
         land: { stateRoot: config.root, basis: feedbackRecordDigest(readFeedbackRecordText(cwd, entry.id)) } });
     }
     // Counted from the queue itself: the status write reports no failure, and a closure that was not saved stays new.
@@ -34398,7 +34398,7 @@ async function triageCommandLocked(
 
     // Harness-owned deterministic status write (never LLM-authored) — folded into the SAME diff
     // the worker produced, mirroring regenerateOrientation's post-worker deterministic commit.
-    setFeedbackStatus(worktreePath, feedbackId, decision.status);
+    stageFeedbackStatus(worktreePath, feedbackId, decision.status);
     const commitMessage = triageCommitMessage({ decision, feedbackId, taskId, grillIssueUrl });
     // W1-T1089: route through the SAME shared stage-and-commit function `rmd plan` uses
     // (applyPlanProposalCommit, lib/plan-architect.ts) rather than triage's own inline `git
@@ -34725,7 +34725,7 @@ async function publishTriageInPlanDestination(i: {
   await proposeFeedbackWithSummary(view.worktreePath, feedbackId, i.summarizeDeps);
   if (moved.length === 0) {
     const content = readFileSync(feedbackEntryPath(view.worktreePath, feedbackId), "utf8");
-    const landing = landFeedbackStatusContent(view.worktreePath, feedbackEntryRepoPath(feedbackId), content, { log });
+    const landing = await landFeedbackStatusContentAsync(view.worktreePath, feedbackEntryRepoPath(feedbackId), content, { log });
     if (!landing.landed) throw new Error("the feedback landing refused the status write");
     return { prUrls: [prUrl], taskPath, pushed };
   }
@@ -43191,9 +43191,11 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
         console.error(usageOf("dep-review"));
         return 2;
       }
-      /* c8 ignore next 2 -- dispatch glue enters GitHub-backed depReviewCommand; depReviewCommand has injectable tests */
+      /* c8 ignore next 4 -- dispatch glue enters GitHub-backed depReviewCommand; depReviewCommand has injectable tests */
       await loadHeavyVerb("dep-review");
-      return await depReviewCommand(arg, rest.slice(1));
+      return await depReviewCommand(arg, rest.slice(1), {
+        captureMigrationFeedback: ({ root, id, raw, submissionKey }) => captureFeedback(root, { id, raw, origin: "repair#dep-review", submissionKey }),
+      });
     },
   ],
   [

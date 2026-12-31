@@ -178,7 +178,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   openPrMintTexts: 1,
   originUrlAtCut: 1,
   pinnedConfigValue: 1,
-  planPrPreflightAtCommit: 1,
   planSafetyGitSync: 1,
   postReviewPending: 1,
   prepareDefuseTaskIds: 1,
@@ -236,14 +235,6 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   run: 1,
   runCoverageImprovementCadence: 1,
   runGhPrCreate: 1,
-  // daemonCommand > daemonCommandHost > buildAutoTriageDaemonHooks > triageCommand > triageCommandLocked
-  // > publishTriageInPlanDestination > landFeedbackStatusContent > landContent > syncPreflightOf
-  // > planPrPreflightAtCommit > planPrPreflight > defaultPreflightChecks > runInTree.
-  // Auto-triage takes this path when it files a new task in the plan destination for a public feedback
-  // entry and moves no public task edits. The inline status writer receives no queue stateRoot.
-  // The walk also follows buildIntakeRungsDaemonHooks > pollAlerts > setFeedbackStatus into the inline branch.
-  // The daemon's alert poll supplies a queue stateRoot, so that call queues its write at runtime.
-  runInTree: 1,
   runMachineFilingJudge: 1,
   runNpmScriptViaSpawn: 1,
   runPrewarmChannelsSync: 1,
@@ -914,9 +905,6 @@ test("W1-T9615: the SRE lane's daemon input reaches no synchronous plan-PR prefl
  *  triageCommandLocked), and the synchronous plan-PR preflight it ran on the loop until it awaited the async landing. */
 const TRIAGE_LANDING_SEEDS = ["landTriageStatusOutcome", "landPrivateTriageStatus"] as const;
 const TRIAGE_SYNC_PREFLIGHT = ["planPrPreflightAtCommit", "runInTree"] as const;
-/** `setFeedbackStatus` lands only when its `land` option
- *  has no `stateRoot`: landPrivateTriageStatus passes a `stateRoot` and landTriageStatusOutcome passes no `land`. */
-const TRIAGE_NO_LANDING_NAMES: ReadonlySet<string> = new Set(["setFeedbackStatus"]);
 
 /** The first path, as names, from `seed` to a name in `targets` that crosses none of `around`; undefined when none. */
 function pathAround(fns: Fn[], seed: string, targets: readonly string[], around: ReadonlySet<string>): string[] | undefined {
@@ -946,7 +934,7 @@ function pathAround(fns: Fn[], seed: string, targets: readonly string[], around:
 /** One refusal per seed whose walk reaches the synchronous plan-PR preflight, naming the seed and the path. */
 function triageLandingRefusals(fns: Fn[]): string[] {
   return TRIAGE_LANDING_SEEDS.flatMap((seed) => {
-    const path = pathAround(fns, seed, TRIAGE_SYNC_PREFLIGHT, TRIAGE_NO_LANDING_NAMES);
+    const path = pathAround(fns, seed, TRIAGE_SYNC_PREFLIGHT, new Set());
     return path === undefined ? [] : [`${seed} reaches the synchronous plan-PR preflight: ${path.join(" > ")}`];
   });
 }
@@ -956,12 +944,8 @@ test("W1-T12790 criterion 4: the triage status landing reaches no synchronous pl
   const daemon = loopReachable(fns, "daemonCommand");
   for (const seed of TRIAGE_LANDING_SEEDS) assert.ok(daemon.has(seed), `positive control: the daemon loop reaches ${seed}`);
   assert.deepEqual(triageLandingRefusals(fns), [], "a triage status landing runs the synchronous plan-PR preflight on the loop");
-  // Every name the walk goes around is still on a seed's walk: a name that left it must leave this list too.
-  const reached = new Set(TRIAGE_LANDING_SEEDS.flatMap((seed) => [...loopReachable(fns, seed)]));
-  for (const name of TRIAGE_NO_LANDING_NAMES) assert.ok(reached.has(name), `${name} is no longer on a seed's walk; delete it`);
-  // Positive control: the walk without those names does reach the preflight, so the check above cannot pass vacuously.
-  assert.ok(pathAround(fns, "landPrivateTriageStatus", TRIAGE_SYNC_PREFLIGHT, new Set()), "the walk sees the status writer's inline branch");
-  // Positive control: putting the synchronous landing call back fails with the seed's name.
+  // Positive control: the inline status writer still runs that preflight, and neither seed reaches it.
+  assert.ok(pathAround(fns, "setFeedbackStatus", TRIAGE_SYNC_PREFLIGHT, new Set()) !== undefined, "the walk sees the status writer's inline branch");
   for (const seed of TRIAGE_LANDING_SEEDS) {
     const reverted = fns.map((f) => (f.name === seed ? { ...f, body: `${f.body}\nlandFeedbackStatusContent(root, relPath, content, opts);` } : f));
     const found = triageLandingRefusals(reverted);
@@ -1065,9 +1049,7 @@ test("W1-T9736: the daemon landing callbacks reach the async sweep and preflight
   assert.ok(!landingReach.has("runInTree"), "the async landing reaches no synchronous in-tree runner");
 });
 
-test("W1-T9736: the daemon loop no longer reaches runInTree", {
-  todo: "Public auto-triage still calls landFeedbackStatusContent inline from publishTriageInPlanDestination.",
-}, () => {
+test("W1-T9736: the daemon loop no longer reaches runInTree", () => {
   const fns = loopCensusFunctions({ valueReferences: true });
   const reach = loopReachable(fns, "daemonCommand");
   if (reach.has("runInTree")) {

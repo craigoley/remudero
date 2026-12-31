@@ -649,7 +649,11 @@ export type InjectCoverageImprovementResult =
  * (W1-T470 design note). This function is inert until that verb is wired into
  * `.github/workflows/ci.yml`'s coverage job — a SEPARATE PR, per Rule 25 (see the module doc).
  */
-export const injectCoverageImprovementTask = (deps: InjectCoverageImprovementDeps): InjectCoverageImprovementResult => {
+export const injectCoverageImprovementTask = (deps: InjectCoverageImprovementDeps): InjectCoverageImprovementResult =>
+  stageCoverageImprovementTask(deps.capture === undefined && deps.landingStateRoot === undefined ? { ...deps, capture: captureFeedback } : deps);
+
+/** W1-T9736: {@link injectCoverageImprovementTask} for the daemon: its own capture is staged for the async sweep, never landed inline. */
+export const stageCoverageImprovementTask = (deps: InjectCoverageImprovementDeps): InjectCoverageImprovementResult => {
   const records = parseLcovFileRecords(deps.lcovText);
   const branchesPct = aggregateBranchesPct(records);
   const pass = deps.pass ?? DEFAULT_TIER_PASS_PCT;
@@ -685,8 +689,7 @@ export const injectCoverageImprovementTask = (deps: InjectCoverageImprovementDep
     return { action: "skipped-duplicate", branchesPct, signature };
   }
 
-  const capture = deps.capture ?? (deps.landingStateRoot === undefined ? captureFeedback
-    : (root: string, opts: CaptureFeedbackOptions) => stageFeedbackCapture(root, deps.landingStateRoot, opts).entry);
+  const capture = deps.capture ?? ((root: string, opts: CaptureFeedbackOptions) => stageFeedbackCapture(root, deps.landingStateRoot, opts).entry);
   const entry = capture(deps.root, {
     raw: remediating
       ? buildCoverageRemediationFeedback(files, { branchesPct, round, block })
