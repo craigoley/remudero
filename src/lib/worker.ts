@@ -7738,8 +7738,12 @@ function retireSupersededWholeTypecheckSeed(worktreePath: string): void {
         statSync(source).mtimeMs > before.mtimeMs && statSync(target).mtimeMs >= statSync(source).mtimeMs;
     });
     if (!complete) continue;
-    const current = statSync(donor);
-    if (current.ino === before.ino && current.mtimeMs === before.mtimeMs && readFileSync(donor, "utf8") === text) unlinkSync(donor);
+    // The donor was verified above and the replacement is complete. Unlink it directly:
+    // a stat/read followed by unlink can race with another compiler replacing the path.
+    try { unlinkSync(donor); }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+    }
     return;
   }
 }
