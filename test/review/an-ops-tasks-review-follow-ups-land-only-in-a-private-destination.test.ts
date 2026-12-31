@@ -9,9 +9,13 @@ import { join } from "node:path";
 import { test } from "node:test";
 
 import { fileFollowUpsAfterPost, opsFollowUpsWithheldReason, REVIEW_FOLLOW_UP_FILED_STEP, REVIEW_FOLLOW_UP_FILING_FAILED_STEP } from "#src/cli/commands/review.js";
-import { feedbackEntryPath, feedbackEntryRepoPath } from "#src/lib/feedback.js";
+import { feedbackEntryPath, feedbackEntryRepoPath, stageFeedbackCaptureAsync } from "#src/lib/feedback.js";
+import { fixedClock } from "#src/lib/clock.js";
+import { feedbackLandingSweepRungs, LANDING_BRANCH, landFeedbackStatusContent, queuedFeedbackLandings, readQueuedFeedbackRecords } from "#src/lib/feedback-landing.js";
+import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import { originWithClone } from "#test/helpers/git-repo.js";
 import { planDestinationPath } from "#src/lib/plan-destination.js";
-import { reviewFollowUpEntryId, type ReviewFollowUpFilingInput } from "#src/lib/review-follow-up-filing.js";
+import { fileReviewFollowUps, liveReviewFollowUpFilingPorts, reviewFollowUpEntryId, type ReviewFollowUpFilingInput } from "#src/lib/review-follow-up-filing.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const HEAD = "b".repeat(40);
@@ -127,10 +131,153 @@ test("W1-T15995 criterion 2: any other catalog files as before whatever the dest
     });
   }
 
-  await t.test("an ops task with a named destination taking feedback files, and the filer sees only the filing input", async (st) => {
+  await t.test("an ops task with a named destination taking feedback files, and the filer receives the checked repository", async (st) => {
     const r = recorder();
     await fileFollowUpsAfterPost(r.filer, { ...input(), catalog: "ops", opsWithheld: host(st, PRIVATE) }, r.log);
-    assert.deepEqual(r.filed, [input()], "catalog and the check never reach the filer");
+    assert.deepEqual(r.filed, [{ ...input(), privateRepository: "acme/ops" }]);
     assert.deepEqual(r.rows.map(([s]) => s), [REVIEW_FOLLOW_UP_FILED_STEP]);
   });
+});
+
+
+function queueHost(t: Parameters<typeof ownedFixtureDir>[0]) {
+  const { dir: stateRoot } = ownedFixtureDir(t, "ops-follow-up-queue");
+  const stateDir = join(stateRoot, "state");
+  const publicRoot = join(stateRoot, "public");
+  const opsRoot = join(stateRoot, "repos", "ops");
+  const otherRoot = join(stateRoot, "repos", "other");
+  mkdirSync(stateDir);
+  mkdirSync(join(stateRoot, "repos"));
+  const pub = originWithClone(publicRoot, { scope: t });
+  const ops = originWithClone(opsRoot, { scope: t });
+  const other = originWithClone(otherRoot, { scope: t });
+  // Keep GitHub identities on the remotes, but route both SSH git verbs to the owned bare fixtures.
+  const ssh = join(stateRoot, "fixture-ssh");
+  writeFileSync(ssh, `#!/bin/sh
+for arg do verb="$arg"; done
+case "$verb" in
+  "git-upload-pack 'acme/ops.git'") exec git-upload-pack "${ops.origin.dir}" ;;
+  "git-receive-pack 'acme/ops.git'") exec git-receive-pack "${ops.origin.dir}" ;;
+  "git-upload-pack 'acme/other.git'") exec git-upload-pack "${other.origin.dir}" ;;
+  "git-receive-pack 'acme/other.git'") exec git-receive-pack "${other.origin.dir}" ;;
+  *) exit 1 ;;
+esac
+`, { mode: 0o700 });
+  for (const [repo, name] of [[ops, "ops"], [other, "other"]] as const) {
+    repo.clone.git("remote", "set-url", "origin", `git@github.com:acme/${name}.git`);
+    repo.clone.git("config", "core.sshCommand", ssh);
+    // This clone's SSH command can only open the fixture's bare repositories.
+    repo.clone.git("config", "remote.origin.pushurl", `git@github.com:acme/${name}.git`);
+  }
+  const configure = (destination?: string) => {
+    if (destination === undefined) rmSync(planDestinationPath(stateDir), { force: true });
+    else writeFileSync(planDestinationPath(stateDir), destination);
+  };
+  configure(PRIVATE);
+  const r = recorder();
+  const file = async (clause = input().followUps[0]!.clause, catalog: "ops" | "public" = "ops") => {
+    await fileFollowUpsAfterPost(
+      (i) => fileReviewFollowUps(i, liveReviewFollowUpFilingPorts(publicRoot, stateRoot)),
+      { ...input(), followUps: [{ criterion: 2, clause, source: "fail-b" }], catalog,
+        opsWithheld: (ids) => opsFollowUpsWithheldReason(stateDir, publicRoot, ids) }, r.log,
+    );
+    assert.equal(r.rows.at(-1)?.[0], REVIEW_FOLLOW_UP_FILED_STEP);
+  };
+  const target = { owner: "acme", repo: "remudero" };
+  let visibility = "true";
+  const sweep = (mode: "configured" | "unscoped" | "destination-only" = "configured") => {
+    const opts = {
+      stateRoot, clock: fixedClock(Date.now() + 24 * 60 * 60_000), log: r.log,
+      ...(mode === "unscoped" ? {} : { planDestinationStateDir: stateDir }),
+      ...(mode === "destination-only" ? { destinationOnlyFor: [{ owner: "acme", repo: "other-target" }, target] as const } : {}),
+      targetRepository: target, sourceRepository: target,
+      planPrPreflight: () => ({ ok: true, failures: [], unreadable: [] }),
+      gh: (args: string[]) => {
+        if (args[0] === "api" && args[1] === "repos/acme/ops") return visibility;
+        if (args[0] === "pr" && args[1] === "list") return "[]";
+        if (args[0] === "pr" && args[1] === "create") return "https://github.com/acme/remudero/pull/77";
+        throw new Error(`unexpected GitHub call: ${args.join(" ")}`);
+      },
+    };
+    return withLiveWritesAllowed(() => feedbackLandingSweepRungs(publicRoot, opts).atBoot());
+  };
+  const rel = feedbackEntryRepoPath(ID);
+  const pending = () => queuedFeedbackLandings(stateRoot);
+  const record = () => readQueuedFeedbackRecords(stateRoot).get(rel);
+  const published = (repo: typeof pub, path = rel) => {
+    assert.equal(repo.origin.git("branch", "--list", LANDING_BRANCH), LANDING_BRANCH, JSON.stringify(r.rows.slice(-4)));
+    return repo.origin.git("show", `${LANDING_BRANCH}:${path}`);
+  };
+  const untouched = (repo: typeof pub) => assert.equal(repo.origin.git("branch", "--list", LANDING_BRANCH), "");
+  return { stateRoot, publicRoot, configure, file, sweep, pending, record, published, untouched, pub, ops, other,
+    rows: r.rows, rel, visibility: (value: string) => { visibility = value; } };
+}
+
+test("W1-T20175 queued ops follow-ups wait for their bound private repository", async (t) => {
+  const h = queueHost(t);
+  await h.file();
+  assert.equal(existsSync(feedbackEntryPath(h.publicRoot, ID)), false);
+  for (const [destination, mode] of [
+    [JSON.stringify({ repository: "acme/ops", kinds: ["task"] }), "destination-only"],
+    [JSON.stringify({ repository: "acme/ops", kinds: ["task"] }), "configured"],
+    [undefined, "configured"],
+    [JSON.stringify({ repository: "acme/other", kinds: ["feedback"] }), "configured"],
+    [PRIVATE, "unscoped"],
+  ] as const) {
+    h.configure(destination);
+    const before = h.rows.length;
+    await h.sweep(mode);
+    assert.deepEqual(h.pending(), [h.rel]);
+    for (const repo of [h.pub, h.ops, h.other]) h.untouched(repo);
+    assert.ok(h.rows.slice(before).some(([, extra]) => JSON.stringify(extra.refused)?.includes("bound private feedback destination")));
+  }
+  h.visibility("false");
+  await h.sweep("destination-only");
+  assert.deepEqual(h.pending(), [h.rel]);
+  h.untouched(h.ops);
+  h.visibility("true");
+  h.ops.clone.git("config", "remote.origin.pushurl", "git@github.com:acme/other.git");
+  await h.sweep("destination-only");
+  assert.deepEqual(h.pending(), [h.rel]);
+  h.untouched(h.other);
+  h.ops.clone.git("config", "remote.origin.pushurl", "git@github.com:acme/ops.git");
+  await h.sweep("destination-only");
+  assert.match(h.published(h.ops), /an empty list is not handled/);
+  // Simulate the PR merging. Only the private pass acknowledges the now-landed entry.
+  h.ops.origin.git("update-ref", "refs/heads/main", LANDING_BRANCH);
+  await h.sweep("unscoped");
+  assert.deepEqual(h.pending(), [h.rel]);
+  await h.sweep("destination-only");
+  assert.deepEqual(h.pending(), []);
+});
+
+test("W1-T20175 rewriting a queued ops follow-up preserves its private binding", async (t) => {
+  const h = queueHost(t);
+  await h.file();
+  h.configure(JSON.stringify({ repository: "acme/other", kinds: ["feedback"] }));
+  await h.file("a second synthetic clause");
+  assert.equal(h.record()?.review_follow_up_repository, "acme/ops");
+  await h.sweep("destination-only");
+  assert.deepEqual(h.pending(), [h.rel]);
+  h.untouched(h.other);
+  h.configure(PRIVATE);
+  await h.sweep();
+  const landed = h.published(h.ops);
+  assert.match(landed, /an empty list is not handled/);
+  assert.match(landed, /a second synthetic clause/);
+});
+
+test("W1-T20175 ordinary feedback and public follow-ups keep their routing", async (t) => {
+  const h = queueHost(t);
+  h.configure();
+  await h.file(undefined, "public");
+  const { entry } = await stageFeedbackCaptureAsync(h.publicRoot, h.stateRoot, { raw: "ordinary feedback", origin: "cli" });
+  const unknown = feedbackEntryRepoPath(reviewFollowUpEntryId("acme", "remudero", 42, 2));
+  assert.deepEqual(landFeedbackStatusContent(h.publicRoot, unknown, "status: new\nraw: catalog unknown\n", { stateRoot: h.stateRoot }).queued, [unknown]);
+  await h.sweep();
+  assert.match(h.published(h.pub, feedbackEntryRepoPath(entry.id)), /ordinary feedback/);
+  assert.match(h.published(h.pub), /an empty list is not handled/);
+  assert.equal(h.pub.origin.git("ls-tree", LANDING_BRANCH, "--", unknown), "");
+  assert.ok(h.pending().includes(unknown));
+  h.untouched(h.ops);
 });
