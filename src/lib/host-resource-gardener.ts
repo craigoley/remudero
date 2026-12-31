@@ -137,6 +137,8 @@ export interface HostSample {
   io?: Record<string, IoReading>;
   /** Per daemon container: its memory.high, ceiling and page-cache churn over the beat; only containers read. */
   memory?: Record<string, MemoryReading>;
+  /** Per container: its CPU over the beat, in percent of one core; only containers read. */
+  cpu?: Record<string, number>;
 }
 
 interface JanitorPhase {
@@ -225,6 +227,8 @@ export function sampleFromPayload(host: string, payload: Record<string, string>)
   put("swap_used_kb", digits(payload["swap_used_kb"]));
   put("swap_total_kb", digits(payload["swap_total_kb"]));
   put("inodes_free", digits(payload["root_fs_inodes_free"]));
+  put("load_5m", decimal(payload["host_load_5m"]));
+  put("cpu_count", digits(payload["host_cpu_count"]));
   const consumers: Record<string, number> = {};
   const consumerDevices: Record<string, string> = {};
   for (const [key, raw] of Object.entries(payload)) {
@@ -259,6 +263,7 @@ export function sampleFromPayload(host: string, payload: Record<string, string>)
   }
   const io = ioFromPayload(payload);
   const memory = memoryFromPayload(payload);
+  const cpu = cpuFromPayload(payload);
   return {
     host,
     beatTs: fixedClock(tsMs).iso(),
@@ -276,6 +281,7 @@ export function sampleFromPayload(host: string, payload: Record<string, string>)
     ...(Object.keys(janitorFleetDevices).length ? { janitorFleetDevices } : {}),
     ...(io ? { io } : {}),
     ...(memory ? { memory } : {}),
+    ...(cpu ? { cpu } : {}),
   };
 }
 
@@ -332,6 +338,13 @@ export function memoryFromPayload(payload: Record<string, string>): Record<strin
     out[c] = reading;
   }
   return Object.keys(out).length ? out : undefined;
+}
+
+/** `cpu_<container>_pct` of every container in `cpu_containers`; undefined when the beat published none. */
+function cpuFromPayload(payload: Record<string, string>): Record<string, number> | undefined {
+  const read = (payload["cpu_containers"] ?? "").split(",").filter((c) => /^[A-Za-z0-9._-]+$/.test(c))
+    .flatMap((c): [string, number][] => { const pct = digits(payload[`cpu_${c}_pct`]); return pct === undefined ? [] : [[c, pct]]; });
+  return read.length ? Object.fromEntries(read) : undefined;
 }
 
 export function samplesPath(stateDir: string): string {
@@ -934,6 +947,90 @@ export function swapLimitEvidenceText(f: SwapLimitFinding): string {
   ].join("\n");
 }
 
+// ── a host load that rises from day to day ───────────────────────────────────────────────────
+
+/**
+ * W1-T20372: OBSERVED 2026-12-31, the median 5-minute load of the 8-CPU host went from 18 (12-12) to 61, and no pass named it.
+ * Every CPU was in use from about 12-23 on, so the CPU loop (cpu-waste.ts), which compares CPU that was used, had nothing left
+ * to see rise: from there on a rise is a longer queue. Each day is compared with the calmest three days in a row that the
+ * samples still hold, and after a report with the reported load or the calmest days since, so one rise is one report.
+ * It changes no limit. Replayed over the hourly beats of 2026-12-12 to 12-31 it reports on 12-19, 12-23 and 12-31.
+ *
+ * BACKSTOP: a rise under this share of the calm level is an ordinary swing between days.
+ */
+export const LOAD_RISE_FACTOR = 1.25;
+/** BACKSTOP: the share of a day's beats that must lie above it. One busy day fills at most half of each of two days. */
+export const LOAD_RISE_SHARE = 0.6;
+/** BACKSTOP: fewer beats than this say nothing about a day. A pass runs at least hourly, so half a day is enough. */
+export const LOAD_DAY_MIN_POINTS = 12;
+const LOAD_CALM_DAYS = 3;
+const LOAD_SHOWN = 5;
+
+/** What a report leaves behind: when it was made, and the load it named. */
+export interface LoadReport { tsMs: number; load: number }
+
+export interface LoadRiseFinding {
+  host: string;
+  cores: number;
+  /** The calm level, and the median load of the newest day. */
+  level: number;
+  load: number;
+  tsMs: number;
+  /** Median load of each day that was read, oldest first; the newest day ends at the newest beat. */
+  days: number[];
+  /** The containers whose CPU moved most since the calm days, in percent of one core. */
+  moved: { container: string; before: number; now: number }[];
+}
+
+/** The rise of one host's load over its calm days, when it held for two days and more threads wait than the host has CPUs. */
+export function evaluateLoadRise(host: string, allSamples: readonly HostSample[], nowMs: number, last?: LoadReport): LoadRiseFinding | undefined {
+  const samples = allSamples.filter((s) => s.host === host).sort((a, b) => a.tsMs - b.tsMs);
+  const newest = samples.at(-1);
+  const cores = newest?.values["cpu_count"];
+  if (!newest || !cores || heartbeatStale(samples, nowMs)) return undefined;
+  const loadOf = (day: readonly HostSample[]): number => median(day.map((s) => s.values["load_5m"]!));
+  // Day 0 ends at the newest beat, so a day is always a whole one, whatever the hour.
+  const days: HostSample[][] = [];
+  for (const s of samples) if (s.values["load_5m"] !== undefined) (days[Math.floor((newest.tsMs - s.tsMs) / DAY_MS)] ??= []).push(s);
+  const read = (i: number): HostSample[] | undefined => (days[i]?.length ?? 0) >= LOAD_DAY_MIN_POINTS ? days[i] : undefined;
+  const today = read(0), before = read(1);
+  if (!today || !before) return undefined;
+  const reported = last !== undefined && last.tsMs >= newest.tsMs - SAMPLE_RETENTION_MS ? last : undefined;
+  let calm: { level: number; samples: HostSample[] } | undefined;
+  for (let i = 2; i + LOAD_CALM_DAYS <= days.length; i++) {
+    const three = Array.from({ length: LOAD_CALM_DAYS }, (_, k) => read(i + k));
+    if (three.some((day) => day === undefined)) continue;
+    const held = three.flatMap((day) => day!);
+    if (reported && held.some((s) => s.tsMs <= reported.tsMs)) continue;
+    const level = loadOf(held);
+    if (!calm || level < calm.level) calm = { level, samples: held };
+  }
+  const level = Math.min(calm?.level ?? Infinity, reported?.load ?? Infinity);
+  const bar = Math.max(level * LOAD_RISE_FACTOR, cores);
+  if (![today, before].every((day) => day.filter((s) => s.values["load_5m"]! > bar).length >= LOAD_RISE_SHARE * day.length)) return undefined;
+  const cpuOf = (day: readonly HostSample[], container: string): number => median(day.map((s) => s.cpu?.[container] ?? 0));
+  // Without calm days since the last report, the oldest day kept is what is left to compare with.
+  const compared = calm?.samples ?? days.findLast((_, i) => read(i) !== undefined)!;
+  const moved = [...new Set([...today, ...compared].flatMap((s) => Object.keys(s.cpu ?? {})))]
+    .map((container) => ({ container, before: cpuOf(compared, container), now: cpuOf(today, container) }))
+    .filter((m) => m.now !== m.before).sort((a, b) => Math.abs(b.now - b.before) - Math.abs(a.now - a.before)).slice(0, LOAD_SHOWN);
+  return { host, cores, level, load: loadOf(today), tsMs: newest.tsMs, moved,
+    days: days.flatMap((_, i) => read(i) ? [loadOf(read(i)!)] : []).reverse() };
+}
+
+export function loadRiseIncidentOrigin(host: string): string {
+  return `incident#${createHash("sha256").update(`host-load-rise:${host}`).digest("hex")}`;
+}
+
+export function loadRiseEvidenceText(f: LoadRiseFinding): string {
+  return [
+    `Host ${f.host}: its median 5-minute load is ${f.load.toFixed(0)} on ${f.cores} CPUs, ${(f.load / f.level).toFixed(1)} times the calm level of ${f.level.toFixed(0)}, and most of the last two days lay above ${LOAD_RISE_FACTOR} times that level. Median per day, oldest first: ${f.days.map((d) => d.toFixed(0)).join(", ")}.`,
+    ...(f.moved.length ? [`CPU that moved most since the calm days, in percent of one core: ${f.moved.map((m) => `${m.container} ${Math.round(m.before)} to ${Math.round(m.now)}`).join(", ")}.`] : []),
+    "A load above the number of CPUs is a queue. On a host whose CPUs are all in use, the CPU figures only show who got a larger share, not who queues.",
+    "First compare which work and which programs used the CPU of the largest container on a calm day and today (the daemon.container_cpu rows), and cut the work that grew at its source. A limit on how much runs at once is the operator's decision.",
+  ].join("\n");
+}
+
 // ── the pass ─────────────────────────────────────────────────────────────────────────────────
 
 export interface HeartbeatRead {
@@ -1018,6 +1115,8 @@ interface GardenState {
   janitorPasses: Record<string, string>;
   /** When each healthy disk page key was last read as having no open issue; see {@link closeRecoveredPages}. */
   pagesClear: Record<string, string>;
+  /** The newest load rise reported per host; see {@link evaluateLoadRise}. */
+  loadReports: Record<string, LoadReport>;
 }
 
 interface CloneGcEpisode {
@@ -1050,11 +1149,11 @@ export function hostResourceOffPath(stateDir: string): string {
 
 function readState(stateDir: string): GardenState {
   const path = hostResourceStatePath(stateDir);
-  const empty = { episodes: {}, filed: {}, acrLogin: {}, stateBackup: {}, cloneHealth: {}, janitorPasses: {}, pagesClear: {} };
+  const empty = { episodes: {}, filed: {}, acrLogin: {}, stateBackup: {}, cloneHealth: {}, janitorPasses: {}, pagesClear: {}, loadReports: {} };
   if (!existsSync(path)) return empty;
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as Partial<GardenState>;
-    return { episodes: parsed.episodes ?? {}, filed: parsed.filed ?? {}, acrLogin: parsed.acrLogin ?? {}, stateBackup: parsed.stateBackup ?? {}, cloneHealth: parsed.cloneHealth ?? {}, janitorPasses: parsed.janitorPasses ?? {}, pagesClear: parsed.pagesClear ?? {} };
+    return { episodes: parsed.episodes ?? {}, filed: parsed.filed ?? {}, acrLogin: parsed.acrLogin ?? {}, stateBackup: parsed.stateBackup ?? {}, cloneHealth: parsed.cloneHealth ?? {}, janitorPasses: parsed.janitorPasses ?? {}, pagesClear: parsed.pagesClear ?? {}, loadReports: parsed.loadReports ?? {} };
   } catch (error) {
     // A damaged state file resets episodes and pass cursors. Feedback and plan origins dedup handoffs.
     void error;
@@ -1772,6 +1871,17 @@ function* hostResourcePassSteps(ports: HostResourcePorts, closeRecovered = true)
       ports.handoff({ origin, id: `host-swap-${origin.slice("incident#".length, "incident#".length + 16)}`, raw: `host-swap-limit:${f.host}:${f.container}\n\n${swapLimitEvidenceText(f)}` });
     }
     episode.handedOff = clock.iso();
+  }
+  for (const host of [...new Set(all.map((s) => s.host))].sort()) {
+    const f = evaluateLoadRise(host, all, nowMs, state.loadReports[host]);
+    if (!f) continue;
+    state.loadReports[host] = { tsMs: f.tsMs, load: f.load };
+    ports.log(`${HOST_RESOURCE}.load_rise`, { host, cores: f.cores, load: Math.round(f.load * 10) / 10, level: Math.round(f.level * 10) / 10,
+      days: f.days.map((d) => Math.round(d * 10) / 10), moved: f.moved });
+    const origin = loadRiseIncidentOrigin(host);
+    if (ports.handoff && !(ports.openIncidentOrigins?.() ?? new Set<string>()).has(origin)) {
+      ports.handoff({ origin, id: `host-load-${origin.slice("incident#".length, "incident#".length + 16)}`, raw: `host-load-rise:${host}\n\n${loadRiseEvidenceText(f)}` });
+    }
   }
   for (const key of Object.keys(state.episodes)) {
     if (key.endsWith(":reserve") || key.endsWith(CLEANUP_EPISODE)) continue; // Only a measured recovery closes these episodes.

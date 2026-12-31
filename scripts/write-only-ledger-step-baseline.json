@@ -1405,6 +1405,7 @@
     "github_evidence.unavailable": "W1-T17177: records why none of a report task's pull request reads was answered; the worker is told in its prompt and nothing reads this receipt.",
     "head_write.deferred_review_in_flight": "W1-T15389: one evidence row when a push, update-branch or auto-merge arm waits because a live review holds the head it would replace; the write is simply not made, the caller's next pass retries it, so nothing re-reads the row.",
     "head_write.over_live_review": "W1-T15389: one evidence row when an operator's RMD_OVER_LIVE_REVIEW reason lets a head write go ahead over a live review hold; it records the override and its reason, and nothing re-reads the row.",
+    "host_resource.load_rise": "W1-T20372: names a host whose load rose from day to day; the handed-over finding carries the evidence, and the state file stops a second one.",
     "host_resource.swap_limit_full": "W1-T18927: names a container whose own swap limit stayed full; the handed-over finding carries the evidence, and the state file stops a second one.",
     "host_resource.swap_limit_recovered": "W1-T18927: closes the record of a swap limit that stayed full, so a day of rows shows how long it lasted.",
     "implement.docs_index_regeneration_failed": "W1-T16629: the harness could not regenerate docs/docs-index.json for a worker commit, so the commit lands without it and docs-index-check decides on the PR; this row names the generator failure for the operator and nothing reads it.",
