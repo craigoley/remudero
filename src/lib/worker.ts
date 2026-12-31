@@ -112,11 +112,14 @@ import {
 } from "./claude-model-health.js";
 import { claudeCandidatesFrom, loadMountsNamingUnknownKeys, mountsPath, resolveClaudeModelAlias, subscriptionOnlyModel, type CapabilityLadder, type Mount } from "./mounts.js";
 import {
+  effortExperimentArmForTask,
   experimentDrawSeed,
   experimentIntentionToTreat,
   experimentTaskIdentity,
   ROUTING_EXPERIMENTS,
   routingExperimentFor,
+  solEffortExperiment,
+  type EffortExperimentAssignment,
   type ExperimentIntentionToTreat,
 } from "./routing-experiments.js";
 import { codexTrialCostUsd, routeCodexModelTrial, routeModelTrial, type ModelTrial, type ModelTrialAssignment } from "./model-trial.js";
@@ -200,6 +203,7 @@ import {
   type StderrSink,
 } from "./worker-containment.js";
 import {
+  type CashRequestTokens,
   abandonProviderWindowMeasurement,
   beginProviderWindowMeasurement,
   claudeCapacityFromUsage,
@@ -298,6 +302,9 @@ export interface TokenUsage {
   output: number;
   cacheRead: number;
   cacheCreation: number;
+  /** W1-T20106: the part of these counts whose requests were billed at the model's long-context rate. Present, zeros
+   *  included, only on a cash run of a model whose rate depends on one request's size. */
+  longContext?: CashRequestTokens;
 }
 
 /** SDK 0.3.209 ModelUsage: map keys name models actually used, possibly different from the requested model. */
@@ -601,6 +608,8 @@ export interface WorkerSelectionAssignment {
     decision?: RoutingDecision;
     propensity?: RoutingPropensity;
     experiment?: ExperimentIntentionToTreat;
+    /** W1-T12150: the effort arm a Codex build on the current Sol ran under; absent outside the effort experiment. */
+    effort_experiment?: EffortExperimentAssignment;
     model_trial?: ModelTrialAssignment;
     model_trial_elsewhere?: ModelTrialAssignment; // the task's trial, on a call that went to another provider
   };
@@ -1984,6 +1993,8 @@ export function workerSelectionAssignment(
     capabilities?: CapabilityLadder;
     /** W1-T14200: the auction's clock and reset curve, so `considered` records the eligibility it used. */
     headroomTiming?: ProviderHeadroomTiming;
+    /** W1-T12150: the effort arm this assignment drew; its effort replaces the mount's. */
+    effortExperiment?: EffortExperimentAssignment;
   },
 ): WorkerSelectionAssignment {
   const selected = input.capacity;
@@ -2004,7 +2015,7 @@ export function workerSelectionAssignment(
     selected: {
       provider: input.provider,
       model: recordedModel,
-      effort: input.effort ?? selected?.effort ?? args.effort ?? DEFAULT_EFFORT_LABEL,
+      effort: input.effortExperiment?.assignedEffort ?? input.effort ?? selected?.effort ?? args.effort ?? DEFAULT_EFFORT_LABEL,
       ...(selected?.accountLabel ? { accountLabel: selected.accountLabel } : {}),
     },
     routing: {
@@ -2035,12 +2046,31 @@ export function workerSelectionAssignment(
           : decision.rule === "cash-trial" ? "assigned-by-cash-trial" : undefined,
       }),
       ...(experiment ? { experiment } : {}),
+      ...(input.effortExperiment ? { effort_experiment: input.effortExperiment } : {}),
       // Cash keeps one elsewhere, and the Claude trial's wins.
       ...(args.codexTrial ? { [input.provider === "codex" ? "model_trial" : "model_trial_elsewhere"]: args.codexTrial } : {}),
       ...(args.modelTrial ? { [input.provider === "claude" ? "model_trial" : "model_trial_elsewhere"]: args.modelTrial } : {}),
     },
     candidates: (input.capacities ?? (selected ? [selected] : [])).slice(0, 8).map(selectionCandidateSnapshot),
   };
+}
+
+/**
+ * W1-T12150: the effort arm of a Codex spawn, or undefined outside the effort experiment. Only build work (the implement
+ * class, never the disposable review sandbox) that the mount gives the current Sol at high effort joins. The current Sol is
+ * the first Sol of the Codex balanced high row of the table the router loaded; a table with no such row assigns nothing.
+ */
+function codexBuildEffortArm(
+  args: Pick<SpawnWorkerArgs, "taskId" | "workerClass" | "sandboxIntent" | "ruleLookup">,
+  route: { provider: WorkerProviderId; model?: string; effort?: string; capability?: CodexModelTier; capabilities?: CapabilityLadder },
+): EffortExperimentAssignment | undefined {
+  const row = route.capabilities?.codex.balanced?.high;
+  const currentSol = row === undefined ? undefined
+    : codexCandidatesForCapability(route.capabilities, "balanced", "high").find((model) => model.endsWith("-sol"));
+  const work = workerClassOf(args) === "implement" && args.sandboxIntent !== "disposable-review" ? "build" : "other";
+  return effortExperimentArmForTask(solEffortExperiment(currentSol), {
+    taskId: args.taskId, provider: route.provider, model: route.model, capability: route.capability, effort: route.effort, work,
+  });
 }
 
 /** W1-T10382: a credits-lane arm is never drawn beside subscription headroom, so it cannot enrol an experiment. */
@@ -3472,11 +3502,17 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
       if (args.providerRouting?.spawnCodex === undefined) {
         assertLiveSpawnAllowed(`spawnCodexWorker for task ${args.taskId ?? "<no taskId>"}`);
       }
+      // W1-T12150: a build in the effort experiment runs at its arm's effort; every other spawn keeps its mount's.
+      const effortExperiment = codexBuildEffortArm(args, { provider: "codex", model: selection.capacity.model,
+        effort: selection.capacity.effort ?? args.effort, capability: startsOnEconomy ? economyCapability : requestedCapability,
+        capabilities });
+      const codexCapacity = effortExperiment ? { ...selection.capacity, effort: effortExperiment.assignedEffort } : selection.capacity;
       // The ledger sink runs before any Codex worker home is materialized or capacity is charged.
       const selectionAssignmentId = emitWorkerSelectionAssignment(args, {
         provider: "codex",
         model: selection.capacity.model,
         effort: selection.capacity.effort,
+        effortExperiment,
         capacity: selection.capacity,
         capacities,
         mode: "multi-provider",
@@ -3497,7 +3533,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs): Promise<WorkerResult> {
         // process boundary while the worker's SHELL still read the operator's exported value from `$HOME/.bashrc`.
         materializeWorkerHome({ workerHome, realHome, platform: args.keychain?.platform });
         measurement = await beginSelectedCapacityMeasurement(args, config, selection, capabilities);
-        const result = await runCodex({ ...args, workerHome, zdotdir: workerZdotdir(config) }, config, selection.capacity);
+        const result = await runCodex({ ...args, workerHome, zdotdir: workerZdotdir(config) }, config, codexCapacity);
         // A trial arm is costed at its registered price: a new release has no price row, and a trial needs its cost.
         if (codexArm?.price && codexArm.model === selection.capacity.model && result.tokenUsageState === "observed") {
           result.notionalCostUsd = codexTrialCostUsd(codexArm.price, result.tokens);

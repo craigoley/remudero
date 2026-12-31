@@ -145,21 +145,24 @@ const NEWEST_STRETCH_MAX_HOURS = 2 * REPEATS_EVERY_HOURS;
 const ERROR_STILL_SEEN_HOURS = 2;
 
 /** W1-T18742: whether one daemon still ends that way: what its newest answer adds to the one before it on the same day.
- *  A stretch in which the step never ended (a parked or idle daemon) proves nothing, so the cause waits for a later one. */
-function heldOn(rows: readonly Row[], instance: string, cause: string, step: string): RepeatHeld | undefined {
-  const answers = rows.filter((r) => r.step === REPEATS_READ_STEP && r.answered === true && Array.isArray(r.endings) && String(r.instance) === instance)
+ *  A stretch in which the step never ended (a parked or idle daemon) proves nothing, so the cause waits for a later one.
+ *  `telling` passes over an incomplete answer that leaves the step out (W1-T19772). `until`: the end of the answered hours. */
+function heldOn(rows: readonly Row[], instance: string, cause: string, step: string, telling = false): { held?: RepeatHeld; until: number } {
+  const answers = rows.filter((r) => r.step === REPEATS_READ_STEP && r.answered === true && Array.isArray(r.endings) && String(r.instance) === instance &&
+    !(telling && r.incomplete === true && !endingsOf(r).some((e) => e.step === step)))
     .sort((a, b) => String(a.day).localeCompare(String(b.day)) || Number(a.through_hour) - Number(b.through_hour));
   const newest = answers.at(-1)!;
+  const until = coveredUntil(newest);
   if (!isAttemptEnd(step)) {
     const seen = endingsOf(newest).find((e) => e.step === step);
     // Below the limit so far in a new day: a later answer tells.
-    if (seen === undefined) return "no-newer-ends";
-    return Date.parse(`${seen.subject}:00:00Z`) >= Date.parse(String(newest.day)) + (Number(newest.through_hour) - ERROR_STILL_SEEN_HOURS) * HOUR_MS ? undefined : "stopped";
+    if (seen === undefined) return { held: "no-newer-ends", until };
+    return Date.parse(`${seen.subject}:00:00Z`) >= Date.parse(String(newest.day)) + (Number(newest.through_hour) - ERROR_STILL_SEEN_HOURS) * HOUR_MS ? { until } : { held: "stopped", until };
   }
   const before = answers.filter((r) => r.day === newest.day && Number(r.through_hour) < Number(newest.through_hour)).at(-1);
   const added = (count: (row: Row) => number): number => count(newest) - (before === undefined ? 0 : count(before));
-  if (added((r) => Number(r.through_hour)) > NEWEST_STRETCH_MAX_HOURS || added((r) => Number((r.ends as Row | undefined)?.[step] ?? 0)) <= 0) return "no-newer-ends";
-  return added((r) => endingsOf(r).find((e) => repeatCause(e.step, e.ending) === cause)?.rows ?? 0) > 0 ? undefined : "stopped";
+  if (added((r) => Number(r.through_hour)) > NEWEST_STRETCH_MAX_HOURS || added((r) => Number((r.ends as Row | undefined)?.[step] ?? 0)) <= 0) return { held: "no-newer-ends", until };
+  return added((r) => endingsOf(r).find((e) => repeatCause(e.step, e.ending) === cause)?.rows ?? 0) > 0 ? { until } : { held: "stopped", until };
 }
 
 /** Every cause that reached its limit, with every daemon's count of it: one at none beside one at many is the best clue. */
@@ -178,12 +181,13 @@ export function repeatFaults(rows: readonly Row[]): RepeatFault[] {
       fault.days.push({ instance: String(d.instance), day: String(d.day), ends: Number((d.ends as Row | undefined)?.[fault.step] ?? 0),
         rows: e?.rows ?? 0, most: e?.most ?? 0, subject: e?.subject ?? "" });
     }
-    const daemons = [...new Set(reached.map((d) => String(d.instance)))].map((instance) => ({ held: heldOn(rows, instance, fault.cause, fault.step),
-      until: Math.max(...days.filter((d) => String(d.instance) === instance).map(coveredUntil)) }));
+    const instances = [...new Set(reached.map((d) => String(d.instance)))];
+    const daemons = instances.map((instance) => heldOn(rows, instance, fault.cause, fault.step));
     // A parked daemon answers nothing newer, so what it last saw stays its last word. OBSERVED 2026-12-28: an error that a
     // merged fix had ended was filed again, because one daemon last answered an hour before the fix reached it. For an error
     // step, a daemon that still sees it counts only while no other daemon that had it answered for later hours without it.
-    const later = isAttemptEnd(fault.step) ? -Infinity : Math.max(-Infinity, ...daemons.filter((d) => d.held !== undefined).map((d) => d.until));
+    const later = isAttemptEnd(fault.step) ? -Infinity : Math.max(-Infinity,
+      ...instances.map((instance) => heldOn(rows, instance, fault.cause, fault.step, true)).filter((d) => d.held !== undefined).map((d) => d.until));
     const held = daemons.map((d) => d.held);
     if (!daemons.some((d) => d.held === undefined && d.until >= later)) fault.held = held.includes("stopped") && !held.includes("no-newer-ends") ? "stopped" : "no-newer-ends";
     fault.days.sort((a, b) => b.most - a.most || b.rows - a.rows || b.ends - a.ends || a.instance.localeCompare(b.instance));

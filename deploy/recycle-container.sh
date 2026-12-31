@@ -181,10 +181,12 @@ selected_registry_diagnostic_filter() {
     const line=text=>{
       const reason=/REFUSING -- selected registry unavailable \(([a-z_]+)\)[.]$/.exec(text)?.[1];
       const remedy=/^\s*Remedy: RMD_SELECTED_INSTANCE_REGISTRY=<host registry path> deploy\/recycle-container\.sh --instance ([a-zA-Z0-9_-]+|<instance>), or add --leave-selected-registry with no selection to leave it\.$/.exec(text);
+      const smoke=/^\s*(?:smoke-output\| )?WORKER-SMOKE (PASS|FAIL) ([A-Z][A-Z0-9_]{1,39})(?=[: ]|$)/.exec(text);
       if(remedy && caller==="recycle-container"){
         if(count++<64) process.stdout.write("Remedy: RMD_SELECTED_INSTANCE_REGISTRY=<host registry path> deploy/recycle-container.sh --instance "+remedy[1]+", or add --leave-selected-registry with no selection to leave it.\n");
       }
       else if(reason && reasons.has(reason)) emit("REFUSING -- selected registry unavailable ("+reason+").");
+      else if(smoke) emit("worker smoke verdict: "+smoke[1]+" "+smoke[2]);
       else if(text.includes("REFUSING")||text.includes("FAILED")) emit("selected lifecycle reported refusal/failure (private details withheld).");
       else if(text.includes("--dry-run")) emit("selected lifecycle dry-run; image capability and live effects NOT RUN.");
       else if(text.trim()) emit("selected lifecycle diagnostic (private details withheld).");

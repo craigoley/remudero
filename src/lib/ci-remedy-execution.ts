@@ -412,19 +412,22 @@ function findingNames(finding: readonly string[], path: string, title: string): 
   });
 }
 
+/** W1-T15067: what an `unread` report is about. `side` is set when git answered but that version of the test file does not
+ *  parse, and `start` is then the file's text at the round's start; without `side`, the diff or the file was not read. */
+export interface UnreadExpectation { cause: unknown; path?: string; side?: "start" | "round" | "main"; start?: string }
+
 /**
  * W1-T15064 INVARIANT a-round-never-rewrites-a-test-expectation-unasked: the refusal for a round that changed an
  * existing test's expected value in a test `answered` (the review finding it answers) does not name, or undefined.
  * W1-T17631: an old expectation in a file a `replaces_pinned` entry names, holding that entry's value as a whole token, is
  * named by the task itself and is not refused.
- * The round runs from `base` to `head`, or to the worktree. A diff or file that cannot be read reports to `unread`
- * and lets the round continue; W1-T15067 makes that fail closed. Each refused expectation is also added to `pins`.
+ * The round runs from `base` to `head`, or to the worktree. A diff or file that cannot be read reports to `unread`, with
+ * what was unread so the caller can refuse the round on it (W1-T15067). Each refused expectation is also added to `pins`.
  */
 export async function readExpectationRewriteRefusal(
   git: (args: string[]) => Promise<string>, worktree: string, base: string, head: "HEAD" | undefined, answered: unknown,
-  unread: (error: string) => void, replaced: readonly ReplacedPin[] = [], pins: ReplacedPin[] = [],
+  unread: (error: string, detail: UnreadExpectation) => void, replaced: readonly ReplacedPin[] = [], pins: ReplacedPin[] = [],
 ): Promise<string | undefined> {
-  const reason = (error: unknown) => { unread(String(error)); return undefined; };
   const finding = stringsIn(answered);
   try {
     const optional = (args: string[]) => git(args).then((out) => out.trim(), () => undefined /* deliberate: git exits 1 when the ref is absent */);
@@ -448,26 +451,40 @@ export async function readExpectationRewriteRefusal(
     for (const [from, path] of changed) {
       try {
         const afterSource = head ? await at(head, path) : await readFile(joinPath(worktree, path), "utf8");
-        const sources = [await at(base, from), await at(oldRef, from), await at(newRef, from)];
+        const [start, oldSource, newSource] = [await at(base, from), await at(oldRef, from), await at(newRef, from)];
         // Both sides of the comparison are read in one mode.
-        const mode = typeScriptReadMode([{ source: afterSource, path }, ...sources.map((source) => ({ source, path: from }))]);
-        const read = (source: string | undefined, file: string) => source === undefined ? [] : expectationsOf(source, file, mode);
-        const [before, oldMain, newMain] = sources.map((source) => read(source, from)) as [Expectation[], Expectation[], Expectation[]];
-        const gone = changedExpectations(before, read(afterSource, path), oldMain, newMain)
+        const mode = typeScriptReadMode([{ source: afterSource, path }, ...[start, oldSource, newSource].map((source) => ({ source, path: from }))]);
+        const read = (side: UnreadExpectation["side"], source: string | undefined, file: string): Expectation[] | undefined => {
+          try {
+            return source === undefined ? [] : expectationsOf(source, file, mode);
+          } catch (cause) {
+            // Preserve the parser failure in the unread detail for a fail-closed refusal.
+            unread(`${path}: ${String(cause)}`, { cause, path, side, start });
+            return undefined;
+          }
+        };
+        const before = read("start", start, from);
+        const after = before && read("round", afterSource, path);
+        if (before === undefined || after === undefined) continue;
+        const oldMain = read("main", oldSource, from);
+        const newMain = oldMain && read("main", newSource, from);
+        // An unparseable main version excuses nothing: the round is then compared with its own start alone.
+        const gone = changedExpectations(before, after, newMain ? oldMain ?? [] : [], newMain ?? [])
           .filter((one) => !findingNames(finding, from, one.title) && !findingNames(finding, path, one.title))
           // W1-T17631: a pinned value the task's replaces_pinned names in this file counts as named.
           .filter((one) => !replaced.some((pin) => replacedPinHeld(from, one.text, pin) || replacedPinHeld(path, one.text, pin)));
         refused.push(...gone.map((one) => `${from}: "${one.text}"`));
         pins.push(...gone.map((one) => ({ path: from, value: one.text })));
-      } catch (error) {
-        // An unreadable file is reported through `unread` and the round continues; W1-T15067 makes it fail closed.
-        reason(`${path}: ${String(error)}`);
+      } catch (cause) {
+        // Report each unreadable file so the caller can refuse the round with its read errors.
+        unread(`${path}: ${String(cause)}`, { cause, path });
       }
     }
     return refused.length === 0 ? undefined
       : `${EXPECTATION_REWRITE} the round changes a test's expected value the answered finding does not name at ${refused.join("; ")}`;
-  } catch (error) {
-    // An unreadable diff is reported through `unread` and the round continues; W1-T15067 makes it fail closed.
-    return reason(error);
+  } catch (cause) {
+    // The caller refuses an unreadable diff with the reason reported through `unread`.
+    unread(String(cause), { cause });
+    return undefined;
   }
 }

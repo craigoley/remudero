@@ -1149,16 +1149,24 @@ test("W1-T13991 criterion 2: red checks and failing reviews resume the round in 
 
 // ── the first red after a foreign push, against origin/main's wiring ────────────────────────
 
-const FOREIGN = "f00dfeedf00dfeedf00dfeedf00dfeedf00dfeed";
-const OWN_HEADS = ["11ddc2fe11ddc2fe11ddc2fe11ddc2fe11ddc2fe", "22eeda0022eeda0022eeda0022eeda0022eeda00"];
+const FOREIGN_REPO = gitRepo({ kind: "foreign-push-commits" });
+const INITIAL_HEAD = FOREIGN_REPO.git("rev-parse", "HEAD");
+FOREIGN_REPO.git("commit", "--allow-empty", "-qm", "fix(ci): first round");
+const FIRST_HEAD = FOREIGN_REPO.git("rev-parse", "HEAD");
+FOREIGN_REPO.git("commit", "--allow-empty", "-qm", "chore: human push");
+const FOREIGN = FOREIGN_REPO.git("rev-parse", "HEAD");
+FOREIGN_REPO.git("commit", "--allow-empty", "-qm", "fix(ci): second round");
+const OWN_HEADS = [FIRST_HEAD, FOREIGN_REPO.git("rev-parse", "HEAD")];
 const MOUNT: Mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 };
 
 /** One rung on a CI red: strike 1 pushes its own head, a human pushes FOREIGN during the first CI wait, and GitHub
  *  reads the required check red on FOREIGN. `wiring` is origin/main's plain claim, or the claim kept into the wait. */
 async function firstRedAfterForeignPush(t: TestContext, wiring: "origin-main" | "kept") {
   const root = scratch(t, `foreign-${wiring}`);
-  const repo = gitRepo({ kind: `w1t13991-foreign-${wiring}` });
+  const repo = gitRepo({ kind: `w1t13991-foreign-${wiring}`, cloneFrom: FOREIGN_REPO.dir });
   t.after(() => repo.cleanup());
+  repo.git("update-ref", "HEAD", INITIAL_HEAD);
+  repo.git("update-ref", "refs/remotes/origin/main", INITIAL_HEAD);
   const inflightDir = join(root, "inflight");
   const key = keyFor(BRANCH);
   let claims = 0;
@@ -1171,7 +1179,7 @@ async function firstRedAfterForeignPush(t: TestContext, wiring: "origin-main" | 
   const issues: string[] = [];
   let commits = 0;
   let spawns = 0;
-  const noReview: ReviewVerdict & { headSha: string; reviewerOutcome: string } = { state: "failure", headSha: "3179eb03",
+  const noReview: ReviewVerdict & { headSha: string; reviewerOutcome: string } = { state: "failure", headSha: INITIAL_HEAD,
     reviewerOutcome: "failure", testTheater: false, summary: "no review yet", floorDegraded: false, capped: false,
     keywordOnly: false, planOnly: false, criteria: [] };
   const outcome = await runFixRung({
@@ -1226,7 +1234,7 @@ test("W1-T13991 criterion 4: the first red after a foreign push behaves exactly 
   // origin/main on this path: no review ran, so no authorship guard is armed, nothing names the foreign head, and no
   // needs-human issue is opened for it; the rung strikes again on the red (and escalates only on exhaustion).
   assert.equal(main.issues.some((title) => /non-rung|branch moved/.test(title)), false);
-  assert.equal(main.spawns, 2);
+  assert.equal(main.spawns, 2, JSON.stringify(main));
   assert.equal(main.decisions.some((row) => /non-rung push/.test(String(row[2]))), false);
   assert.deepEqual(kept.outcome, main.outcome, "the rung's outcome is origin/main's");
   assert.deepEqual(kept.issues, main.issues, "no needs-human issue that origin/main would not open");

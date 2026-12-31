@@ -100,6 +100,7 @@ export const REGISTERED_GARDEN_NAMES = [
   "papercuts",
   // A Claude release the watch cleared is tried, adopted, rolled back and pruned from committed evidence.
   "model-adoption",
+  "docs",
 ] as const;
 
 export type RegisteredGardenName = (typeof REGISTERED_GARDEN_NAMES)[number];
@@ -390,7 +391,7 @@ export function gardenSchedule(name: RegisteredGardenName): GardenSchedule {
   if (name === "flow-remedy") return { intervalFor: sameInterval, minIntervalMs: HOST_RESOURCE_MIN_INTERVAL_MS, hourly: false };
   if (name === "overseer") return { intervalFor: (i) => Math.max(i, OVERSEER_MIN_INTERVAL_MS), minIntervalMs: 0, hourly: false };
   if (name === "scout") return { intervalFor: (i) => Math.max(i, SCOUT_MIN_INTERVAL_MS), minIntervalMs: 0, hourly: false };
-  if (name === "flow" || name === "fix-lane" || name === "papercuts") return { intervalFor: (i) => Math.max(i, FLOW_DUE_PROBE_INTERVAL_MS), minIntervalMs: 0, hourly: false };
+  if (name === "flow" || name === "fix-lane" || name === "papercuts" || name === "docs") return { intervalFor: (i) => Math.max(i, FLOW_DUE_PROBE_INTERVAL_MS), minIntervalMs: 0, hourly: false };
   if (name === "issue-revalidation") {
     return { intervalFor: (i) => Math.max(i, ISSUE_REVALIDATION_MIN_INTERVAL_MS), minIntervalMs: ISSUE_REVALIDATION_MIN_INTERVAL_MS, hourly: false };
   }

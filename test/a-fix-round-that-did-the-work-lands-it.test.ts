@@ -48,9 +48,9 @@ function worker(text: string, over: Partial<WorkerResult> = {}): WorkerResult {
   };
 }
 
-function failedReview(): ReviewVerdict & { headSha: string; reviewerOutcome: string } {
+function failedReview(headSha: string): ReviewVerdict & { headSha: string; reviewerOutcome: string } {
   const criterion: CriterionVerdict = { claim: "the fix lands", proof: "unit test: the fix lands", met: false, reason: "still blocked", proof_exec: "not_executable" };
-  return { state: "failure", criteria: [criterion], testTheater: false, summary: "blocked", floorDegraded: false, capped: false, keywordOnly: false, planOnly: false, headSha: "head-a", reviewerOutcome: "failure" };
+  return { state: "failure", criteria: [criterion], testTheater: false, summary: "blocked", floorDegraded: false, capped: false, keywordOnly: false, planOnly: false, headSha, reviewerOutcome: "failure" };
 }
 
 function issues(): IssueGateway {
@@ -63,20 +63,22 @@ function fixRung(opts: { root?: string; runId?: string; answer?: string; edits?:
   const lines: Array<{ step: string } & Record<string, unknown>> = [];
   const spawns: SpawnWorkerArgs[] = [];
   const reports: string[] = [];
+  const repo = gitRepo({ kind: "fix-worktree" });
+  const head = repo.git("rev-parse", "HEAD");
   const run = {
     taskId: "W1-T4450X",
     runId: opts.runId ?? "W1-T4450X-run",
     task: { id: "W1-T4450X", title: "the fix lands", files: ["src/run-task.ts"] },
     prUrl: "https://github.com/acme/remudero/pull/4450",
     branch: "run-W1-T4450X-1",
-    worktreePath: gitRepo({ kind: "fix-worktree" }).dir,
+    worktreePath: repo.dir,
     initialSessionId: "initial-session",
     mount: MOUNT,
     settingsFile: join(root, "settings.json"),
     config: { root, workerProviders: { harnessCommitsFix: true } } as Config,
     budgetUsd: 10,
     strikeCap: 1,
-    initialReview: failedReview(),
+    initialReview: failedReview(head),
     reviewBase: { owner: "acme", repo: "remudero", headCheckoutDir: root, reviewerMount: MOUNT },
     deps: {
       spawn: async (args: SpawnWorkerArgs) => {
@@ -84,9 +86,10 @@ function fixRung(opts: { root?: string; runId?: string; answer?: string; edits?:
         return spawns.length === 1 ? worker("REPORT\nthe edit is saved; checking one more thing") : worker(opts.answer ?? "COMMIT_MESSAGE: fix(ci): record the missing baseline row");
       },
       waitForCiGreen: async () => "green" as const,
-      runReview: async () => failedReview(),
+      runReview: async () => failedReview(head),
       fetchPrBody: async () => "REPORT",
       push: () => {},
+      readHeadShaForProvenance: () => repo.git("rev-parse", "HEAD"),
       issues: issues(),
       ledgerPath: join(root, "ledger.ndjson"),
       log: (step: string, extra?: Record<string, unknown>) => lines.push({ step, ...(extra ?? {}) }),
@@ -95,8 +98,11 @@ function fixRung(opts: { root?: string; runId?: string; answer?: string; edits?:
       worktreeHasUncommittedChanges: () => opts.edits ?? true,
       harnessCommitForShellLessWorker: (input: Parameters<typeof harnessCommitForShellLessWorker>[0]) => {
         reports.push(input.report);
-        // The real parse, over a fake commit: the line either is or is not in what the harness read.
-        return harnessCommitForShellLessWorker(input, { commit: () => ({ committed: true, sha: "new-head", undeclared: [] }), ahead: () => 1 });
+        // The line either is or is not in what the harness read before it commits.
+        return harnessCommitForShellLessWorker(input, { commit: () => {
+          repo.git("commit", "--allow-empty", "-qm", "fix(ci): repair the check");
+          return { committed: true, sha: repo.git("rev-parse", "HEAD"), undeclared: [] };
+        }, ahead: () => 1 });
       },
     },
   };

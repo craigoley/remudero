@@ -1017,6 +1017,10 @@ export function projectInitSteps(repository: string, payload: ProjectInitPayload
     apply("PATCH", target, payload.repositorySettings),
     `     gh api -X PUT ${target}/vulnerability-alerts\n     gh api -X PUT ${target}/automated-security-fixes`,
     `  2. ${filesWritten ? "Commit the written files to" : "Write the files listed above into"} a branch of ${repository} and open a PR gated by ci-gate + remudero-review.`,
+    ...(payload.configs["tsconfig.json"] === undefined ? [] : [
+      '     Before opening the PR, set the script that ci.yml runs: npm pkg set scripts.typecheck="tsc -p tsconfig.json --noEmit --declaration false"',
+      "     This checks types without declaration files; for a composite project, leave out --declaration false.",
+    ]),
     "  3. Once that PR is merged, arm branch protection (leave remudero-review out while the fleet only shadows the repository):",
     apply("PUT", `${target}/branches/main/protection`, payload.branchProtection),
     "  4. Points of the fleet standard that this stack does not meet by itself (docs/fleet-standard.md explains each one):",

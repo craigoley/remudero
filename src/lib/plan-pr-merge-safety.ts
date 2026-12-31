@@ -205,6 +205,7 @@ const PACKAGE_FILES: readonly string[] = ["package.json", "package-lock.json"];
  *  passed PR is not sent through CI again for it (the operator's decision, 2026-12-26). A limits file not named here still
  *  refreshes the branch. */
 export const MERGED_TREE_SUITES: ReadonlyMap<string, readonly string[]> = new Map([
+  ["scripts/carried-step-ends-baseline.json", ["test/ledger/every-step-the-live-log-keeps-says-when-its-rows-end.test.ts"]],
   ["scripts/bound-kind-baseline.json", ["test/bound-kind-declared.test.ts"]],
   ["scripts/census-precheck-parity-baseline.json", ["test/every-ci-census-is-asked-before-the-push.test.ts", "test/every-ci-script-ratchet-has-a-pre-push-verdict.test.ts"]],
   ["scripts/clock-signature-baseline.json", ["test/ci/gates/make-the-clock-signature-check-judge-growth-not-serialized-text.test.ts"]],
@@ -212,6 +213,35 @@ export const MERGED_TREE_SUITES: ReadonlyMap<string, readonly string[]> = new Ma
   ["scripts/fixture-copy-baseline.json", ["test/fixture-copy-census.test.ts"]],
   ["scripts/knowledge-budget-baseline.json", ["test/knowledge-budget-derivation.test.ts", "test/claude-md-rules-reach-their-scope.test.ts"]],
   ["scripts/plan-reader-catalog-baseline.json", ["test/rules/every-plan-reader-names-the-catalog-it-reads.test.ts"]],
+]);
+
+/** PRIMARY CONTROL: inventories limits files that keep the branch refresh and why no suite was selected; imposes no numerical bound. */
+export const LIMITS_FILES_THAT_REFRESH: ReadonlyMap<string, string> = new Map([
+  ["scripts/affected-reach-baseline.json", "Main changed this file, but no suite has been proved for it yet."],
+  ["scripts/assertion-discrimination-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/claude-md-budget-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/clock-sweep-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/comment-load-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/coverage-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/credential-reach-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/cycle-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/deps-interface-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/error-subclass-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/gh-transport-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/learnings-budget-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/mutation-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/openapi-route-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/promotion-ceilings-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/promotion-floors-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/proof-discrimination-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/rule-checks-wall-time-baseline.json", "No suite enforces this file yet."],
+  ["scripts/self-path-proof-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/source-size-baseline.json", "Main changed this file, but no suite has been proved for it yet."],
+  ["scripts/source-text-assertion-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/state-citation-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/task-id-existence-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/workflow-guard-mutation-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/write-only-ledger-step-baseline.json", "This file has its own gate on the merged tree under W1-T15505."],
 ]);
 
 /** The suites the merged-tree check owes main's changes to the limits files. */

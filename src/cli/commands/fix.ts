@@ -24,14 +24,14 @@ import { anchoredFindingDispositions, anchoredFixOutcome, decideFixOutcomeAction
   FIX_LEDGER_PATH_CAP, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE, undeclaredPathsLedgerFields } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead, publishedAdvanceDecision } from "../../lib/fix-round-base.js";
 import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
-import { ASSERTION_DROP, ASSERTION_TEST_FILE, readAssertionDropRefusal, type ReplacedPin } from "../../lib/fix-round-assertion-drop.js";
+import { acceptanceProofTargets, ASSERTION_DROP, ASSERTION_TEST_FILE, proofHeldAssertions, readAssertionDropRefusal, type ReplacedPin } from "../../lib/fix-round-assertion-drop.js";
 import { outdatedTestNote, PIN_REQUEST_STEP, PIN_REQUEST_TRIAL_END_MS, pinRequestJudgeInput, pinRequestKey, pinRequestRefusedBefore, pinsThatAdmit, rulePinRequest } from "../../lib/fix-pin-request.js";
 import { PROOF_ANCHOR_LOST, readProofAnchorRefusal } from "../../lib/fix-round-proof-anchor.js";
 import { INVARIANT_DROP, readInvariantDropRefusal } from "../../lib/fix-round-invariant-drop.js";
 import { typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypecheckPorts } from "../../lib/merge-probe.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
 import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
-import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
+import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, checksFailedAgainAfterRerun, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
 import { requireGhVersion, ghExec, ghJsonAsync } from "../../lib/github-transport.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
@@ -94,7 +94,8 @@ import { loadInjectableSkills, observeSkillSelection, renderSkillsPart, SKILL_FI
 import { SKILL_ARM_EPOCH, TASK_ARM_UNIT, taskArmWithheld } from "../../lib/task-arm.js";
 import { DEFAULT_KNOWLEDGE_BUDGET_CHARS } from "../../lib/learnings.js";
 import { resolveRepoLayout } from "../../lib/repo-layout.js";
-import { fixLearningsInjection, fixLearningsRoundsToGreen, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
+import { fixLearningsInjection, type FixLearningsRound } from "../../lib/fix-learnings-shadow.js";
+import { fixLearningsRoundsToGreen } from "../../lib/fix-rounds-to-green.js";
 import { FIX_HOLD_ENGAGED_STEP, FIX_HOLD_RELEASED_STEP, fixHoldFromLedger, describeHoldSetter, type PlanCriteriaAtHeadResult, recognizeChangesetClaims, acceptanceAuthorTimeCheck, acceptanceBlockRegion, extractTaskTrailerId, parseAcceptanceBlock, bodyProofSetDivergence, reviewLedgerKeyFor, UNFILED_RUN_SENTINEL, reviewInputDigest, reviewLedgerReasons, resolvePlanCriteriaAtHeadAsync, type CriterionVerdict } from "../../lib/review.js";
 import { repairedProofsAreSafeToPush, diagnoseUnrunnableProofs, renderBodyDefects } from "../../lib/body-repair.js";
 import { diffAnchor, removedLineAbsentCriterion } from "../../lib/main-repair-acceptance.js";
@@ -3689,6 +3690,26 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   const roundRows: Record<string, unknown>[] = [];
   let renameDodgeBaseSha: string | undefined;
   let preflightRefusedBaseSha: string | undefined;
+  const expectationRefusalAt = async (base: string, head: "HEAD" | undefined, evidence: FixEvidence | undefined,
+    pins: { replaced: readonly ReplacedPin[] | undefined; refused?: ReplacedPin[] }) => {
+    // W1-T15067 INVARIANT an-unread-expectation-diff-refuses: what the round changed but could not be read refuses it by name.
+    const unread: string[] = [];
+    const proofs = acceptanceProofTargets((opts.task.acceptance ?? []).flatMap(({ proof }) => typeof proof === "string" ? [proof] : []));
+    const refusal = await readExpectationRewriteRefusal(
+      (args) => hostWorktreeGitAsync(opts.worktreePath, args, { maxBuffer: 1 << 26 }), opts.worktreePath, base, head,
+      [evidence?.review?.unmetCriteria, evidence?.review?.findings, evidence?.actionableGateFailures, evidence?.proofDiscrimination],
+      (error, { cause, path, side, start }) => {
+        deps.log("fix.gate_read_error", { site: "rung.strike", read: "expectation_diff", error });
+        // The scope and push guards refuse a round whose worktree is gone, as they do for the assertion guard.
+        if (cause instanceof WorktreePointerRefusedError) return;
+        // A start that never parsed states no expectation to hold; an unparsed main was compared without its excuse.
+        if (side === "start" || side === "main") return;
+        // The proof-assertion guard owns a file that holds one of the task's proofs, and records that it does not parse.
+        if (side === "round" && path !== undefined && proofHeldAssertions(path, start ?? "", proofs).size > 0) return;
+        unread.push(error);
+      }, pins.replaced, pins.refused);
+    return unread.length > 0 ? `fix-round-expectation-unreadable: cannot read expectation diff: ${unread.join("; ")}` : refusal;
+  };
   const renameDodgeAt = async (base: string, head?: "HEAD", evidence?: FixEvidence, report?: string,
     pins: { replaced: readonly ReplacedPin[] | undefined; refused?: ReplacedPin[] } = { replaced: opts.task.replaces_pinned }) => {
     const deletion = await readTestDeletionRefusal(opts.worktreePath, base, head, evidence?.review, deps.say);
@@ -3699,10 +3720,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       (opts.task.acceptance ?? []).flatMap(({ proof }) => typeof proof === "string" ? [proof] : []), pins.replaced, pins.refused)
       ?? await readInvariantDropRefusal(opts.worktreePath, base, head)
       // W1-T15064: no round rewrites a test expectation unless the review finding it answers names that test.
-      ?? await readExpectationRewriteRefusal((args) => hostWorktreeGitAsync(opts.worktreePath, args, { maxBuffer: 1 << 26 }),
-        opts.worktreePath, base, head,
-        [evidence?.review?.unmetCriteria, evidence?.review?.findings, evidence?.actionableGateFailures, evidence?.proofDiscrimination],
-        (error) => deps.log("fix.gate_read_error", { site: "rung.strike", read: "expectation_diff", error }), pins.replaced, pins.refused)
+      ?? await expectationRefusalAt(base, head, evidence, pins)
       // W1-T16295: a round that stops matching a grep proof that matched at its start, without amending it, is refused.
       ?? await readProofAnchorRefusal(opts.worktreePath, base, head,
         (opts.task.acceptance ?? []).flatMap(({ proof }) => typeof proof === "string" ? [proof] : []), report);
@@ -4178,6 +4196,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
   // W1-T13378: read own verbs from the committed commands diff and their registration rows from the diff against HEAD.
   const prVerbGit = (args: string[]) => hostWorktreeGitAsync(opts.worktreePath, args, { maxBuffer: 1 << 26 });
   const ownVerbRows = async () => ownVerbRegistrationPaths(await withPrAddedVerbs(host.readRegistrationChanges(opts.worktreePath, VERB_REGISTRATION_PATHS), prVerbGit));
+  const startConflictMerge = () => (deps.startShellLessMergeConflictMerge ?? host.startShellLessMergeConflictMerge)(opts.worktreePath);
   const scopeWork = (paths: string[], amendmentNumber: number) => ({ root: opts.config.root,
     worktreePath: opts.worktreePath, taskId: opts.taskId, prNumber: prNumber!, amendmentNumber, paths });
   // W1-T2671: at most one base-gap read/update per invocation. A successful update ends it, since update-branch is
@@ -6239,6 +6258,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         currentMergeConflict ??= conflict;
         conflictRepairMainSha = admitted;
       }
+      // Git starts no merge over changed files, so a conflict round takes main in first and the saved work is replayed onto
+      // it. OBSERVED 2026-12-30: PR #25652 lost both strikes in 71 seconds to its own restored work. The round start below
+      // finds this merge, or reports why it did not start.
+      if (currentMergeConflict !== undefined && scopeMergeSha === undefined && host.fixRoundGitOwnership(opts.config).harnessCommits) {
+        startConflictMerge();
+      }
       let recovery: Record<string, unknown>;
       let restored: readonly string[] | undefined;
       try {
@@ -6490,6 +6515,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       repo: `${opts.reviewBase.owner}/${opts.reviewBase.repo}`, lane: "fix" }, deps.log);
     if (conversation === undefined && !noConversationReader) await readGateConversation();
     const fixSkillsPart = renderSkillsPart(fixSkillSelection.selected);
+    // OBSERVED 2026-12-25 to 12-30: 14 of 19 refuted FLAKE answers came after the sweep had re-run the same red check.
+    const failedAgain = refutedFlake ? [] : checksFailedAgainAfterRerun([...roundLedger], priorHeadSha, priorCiFailures ?? []);
     const crossJobFailures = refutedFlake ? [] : testsReproducedAcrossJobs(priorCiFailures ?? []);
     const fixLearnings = await fixLearningsInjection({ taskId: opts.taskId, config: opts.config,
       repo: opts.reviewBase.repo, failures: priorCiFailures ?? [], review: evidence.review,
@@ -6525,6 +6552,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(reproductionReview && reproduction && priorReproduction
         ? [renderFixReproductionRequired(priorReproduction.decision, reproductionReview)] : []),
       ...(refutedFlake ? [`this red reproduced on a rerun at ${priorHeadSha}; it is not a flake. Make a real fix; another FLAKE outcome will be recorded as a no-op without a rerun.`] : []),
+      ...(failedAgain.length > 0 ? [`Already re-run at ${priorHeadSha}, and failed again: ` +
+        `${failedAgain.map((failure) => JSON.stringify(failure.name)).join(", ")}. A FLAKE answer for that gets no other rerun and spends the strike. ` +
+        "Make a real fix, or answer NEEDS_SCOPE or BASE_RED." +
+        (failedAgain.some((failure) => failure.name === "flake-screen")
+          ? " flake-screen runs each test file this pull request adds several times, so a test that fails there only sometimes is this pull request's own defect." : "")] : []),
       ...(crossJobFailures.length > 0 ? [`Separate machines already reproduced these failed tests at ${priorHeadSha}: ` +
         crossJobFailures.map(({ test, file, checks }) =>
           `${JSON.stringify(test)} in ${JSON.stringify(file)} (jobs ${checks.map((check) => JSON.stringify(check)).join(", ")})`).join("; ") +
@@ -6635,7 +6667,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T4458 (i): the harness starts the merge a shell-less round cannot run, so the worker only
     // resolves the conflict markers it leaves.
     const merged = fixHarnessOwnsGit && currentMergeConflict !== undefined
-      ? (deps.startShellLessMergeConflictMerge ?? host.startShellLessMergeConflictMerge)(opts.worktreePath) : undefined;
+      ? startConflictMerge() : undefined;
     // #10787: main is already in the branch and a red is known — route to it: no strike, no refused round.
     const mergeUpToDateRed = merged?.reason === host.MERGE_UP_TO_DATE_REASON && noReviewYet && (currentCiFailures?.length ?? 0) > 0;
     // W1-T13990: a round whose merge did not start is told apart by its id (adaptive-wip.ts reads the marker).

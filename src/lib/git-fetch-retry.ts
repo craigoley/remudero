@@ -122,7 +122,8 @@ function isRefLockFailure(error: unknown): boolean {
   return REF_LOCK_FAILURE.test(`${String(e?.stderr ?? "")}\n${String(e?.message ?? error)}`);
 }
 
-function blockingSleep(ms: number): void {
+/** Pause between attempts in synchronous CLI Git operations. */
+export function blockingSleep(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
