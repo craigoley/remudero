@@ -322,7 +322,7 @@ class ReadsAhead {
   constructor(private readonly api: OpsCatalogApi) {}
   send(path: string): void {
     const answer = this.api(path);
-    answer.catch((error: unknown) => { void error; }); // The read that takes it meets the failure; with no taker it says nothing.
+    void Promise.allSettled([answer]); // The read that takes it meets the failure; with no taker it says nothing.
     this.sent.set(path, answer);
   }
   /** The api with those answers in place, unclassified: the taker's own {@link get} names a failure. */
