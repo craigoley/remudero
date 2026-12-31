@@ -8023,8 +8023,13 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       ...(pendingPass ? { limitAtMs: (dispatchLatchAtMs ?? passStartedAtMs) + freshnessMaxDrainWaitMs } : {}) };
     // With a hand-over started, a ready standby ends the pass wait at the latch's drain deadline. W1-T14824 (OPERATOR RULING 2026-11-25, "End it once the
     // standby is ready"): from the deadline itself, so a standby ready at or after it ends the wait.
-    const latchDeadline = exitLatch && (plannedExitDrain ?? exitLatch.deadline).deadlineMs;
-    if (pendingPass && handoffStart && latchDeadline !== undefined && latchDeadline < pass.limitAtMs!) pass.standbyLimitAtMs = latchDeadline;
+    // An idle restart closes no latch, so its drain deadline is derived here, from the exit; without one it waited for the pass up to its limit. A busy
+    // daemon's handover at a cycle top (plannedExitDrain, no latch) still lets its pass finish (W1-T15401).
+    if (pendingPass && handoffStart) {
+      const standbyFromMs = exitLatch ? (plannedExitDrain ?? exitLatch.deadline).deadlineMs
+        : dispatchLatchAtMs === undefined && !plannedExitDrain ? deriveLatchDrainDeadline(passStartedAtMs, freshnessMaxDrainWaitMs).deadlineMs : undefined;
+      if (standbyFromMs !== undefined && standbyFromMs < pass.limitAtMs!) pass.standbyLimitAtMs = standbyFromMs;
+    }
     const recordPass = () => {
       if (!pendingPass || freshnessPhases.pre_exit_pass !== undefined) return;
       freshnessPhases.pre_exit_pass = Math.max(0, daemonClock.now() - passStartedAtMs);
