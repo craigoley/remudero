@@ -1015,7 +1015,8 @@ export class GardenMintBudget {
     return this.path === undefined ? 3 * longest : Math.max(3 * longest, this.pollIntervalMs());
   }
   observe(elapsedMs: number, timedOut = false): void {
-    if (!(elapsedMs > 0)) return;
+    // Without a record a stopped reservation trains nothing (W1-T9703): this process is the only one to learn from it.
+    if (!(elapsedMs > 0) || (timedOut && this.path === undefined)) return;
     const recorded = this.path === undefined ? [] : readGardenMintDurations(this.path); // another gardener may have added to it
     this.durations = [...(recorded.length ? recorded : this.durations).slice(-31), { ms: elapsedMs, ...(timedOut ? { timed_out: true as const } : {}) }];
     if (this.path === undefined) return;

@@ -15182,8 +15182,9 @@ export function ciLearningTaskIdMinter(root: string, log?: (step: string, fields
   const held = new Map<string, string>();
   const gitAt = (args: string[], timeout: number) => spawnSync("git", args, { cwd: root, encoding: "utf8", timeout, killSignal: "SIGKILL" });
   // W1-T20239: a reservation that hit its limit needed at least the time it had used, so that counts for the next limit.
+  // A held loop can put its end long after the limit, and that wait was not the reservation's.
   const countTimeout = (error: unknown): void => {
-    if (error instanceof GardenMintTimedOutError) mintBudget.observe(error.elapsedMs, true);
+    if (error instanceof GardenMintTimedOutError) mintBudget.observe(Math.min(error.elapsedMs, error.boundMs), true);
   };
   const mintSync = (filingBranch?: string): string => {
     try {
