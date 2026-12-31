@@ -76,6 +76,8 @@ export interface GardenState<C extends string> {
   refusedActions?: Record<string, RefusedGardenAction>;
   /** W1-T14640: the actions of a refused landing of several, not yet told apart: the next drafts bisect them. */
   refusedSuspects?: { keys: string[]; at: string };
+  /** W1-T20367: since when each class has had something to do and landed nothing ({@link gardenTrialDue}). */
+  idleSince?: Partial<Record<C, string>>;
   /** W1-T12221: the last land's files wait for the shared landing PR of task files. No class acts while they
    *  wait; the landing PR that later carries them becomes `pending`. */
   waiting?: { paths: string[]; stateRoot: string; actionClass: C; baseline: Outcome; targets?: GardenTarget<C>[]; since: string };
@@ -1135,6 +1137,7 @@ function gardenStateFault(parsed: unknown): string | undefined {
   }
   if (declinedTargets !== undefined && (!Array.isArray(declinedTargets) || !declinedTargets.every(isDeclined))) return "`declinedTargets` is not a list of declined targets";
   if (parsed.pendingRecordedAt !== undefined && (typeof parsed.pendingRecordedAt !== "string" || !Number.isFinite(Date.parse(parsed.pendingRecordedAt)))) return "`pendingRecordedAt` is not a timestamp";
+  if (parsed.idleSince !== undefined && (!isRecord(parsed.idleSince) || !Object.values(parsed.idleSince).every((v) => typeof v === "string" && Number.isFinite(Date.parse(v))))) return "`idleSince` is not a timestamp per class";
   if (lastPass !== undefined && (!isRecord(lastPass) || typeof lastPass.fingerprint !== "string" || (lastPass.landed !== undefined && typeof lastPass.landed !== "string"))) return "`lastPass` is not a fingerprint";
   if (lastCheap !== undefined && typeof lastCheap !== "string") return "`lastCheap` is not a string";
   if (filingFailures !== undefined && (!isRecord(filingFailures) || !isCount(filingFailures.count) || typeof filingFailures.lastAt !== "string" || typeof filingFailures.reason !== "string")) return "`filingFailures` is malformed";
@@ -1246,6 +1249,30 @@ function metricOf<C extends string, I>(spec: { name: string; metric?: (inventory
 }
 
 /**
+ * How long a class may have something to do and land nothing before it gets one turn whatever its record says (W1-T20367).
+ * A class learns only from what it lands, so without this a run of debits would end its evidence, and with it the class.
+ */
+export const GARDEN_TRIAL_AFTER_MS = 3 * 24 * 3_600_000;
+
+/** The class that has waited longest past {@link GARDEN_TRIAL_AFTER_MS}, if any. A class judged by a decision is never due:
+ *  its debit is a person closing its PR, which is a no and not a poor measurement. */
+export function gardenTrialDue<C extends string>(
+  spec: Pick<GardenSpec<C, never, GardenAction<C>, GardenCheckout>, "classes" | "review" | "decision" | "measuredLater">, state: GardenState<C>, now: number): C | undefined {
+  const waited = (c: C) => now - Date.parse(state.idleSince?.[c] ?? "");
+  return spec.classes.filter((c) => (spec.measuredLater?.includes(c) || !judgedByDecision(spec, c)) && waited(c) >= GARDEN_TRIAL_AFTER_MS)
+    .sort((a, b) => waited(b) - waited(a))[0];
+}
+
+/** The waits after a pass that chose with no PR in flight. A class waits while it has something to do; landing ends its wait,
+ *  and a due class that could land nothing waits anew, so it does not call for a full read on every tick. */
+function idleAfter<C extends string>(state: GardenState<C>, candidates: readonly GardenAction<C>[], landed: C | undefined, trial: C | undefined, at: string): GardenState<C>["idleSince"] {
+  const idle: Partial<Record<C, string>> = {};
+  for (const { class: c } of candidates) idle[c] = (c === trial && landed === undefined ? undefined : state.idleSince?.[c]) ?? at;
+  if (landed !== undefined) delete idle[landed];
+  return idle;
+}
+
+/**
  * Every class draws from its record; of those that drew at least even odds, the ONE with the highest
  * draw and something to do acts this pass, so each outcome is credited to exactly one class. The
  * draws come before `candidates` is called, so both share one seeded sequence. W1-T15073: a candidate
@@ -1262,9 +1289,12 @@ export function planGarden<C extends string, A extends GardenAction<C>>(opts: {
   offered?: (classActions: A[]) => A[];
   /** Whether a class with candidates can act on its draw. */
   canAct?: (classActions: A[]) => boolean;
+  /** W1-T20367: a class due one turn whatever it draws. An urgent action still goes first. */
+  trial?: C;
 }): GardenPlan<C, A> {
   const draws = opts.classes.map((c) => ({ c, draw: opts.switchedOff?.(c) ? -1 : sampleBeta({ ...opts.state.classes[c], mean: 0 }, opts.rng) }));
-  const eligible = draws.filter((d) => d.draw >= 0.5).sort((a, b) => b.draw - a.draw).map((d) => d.c);
+  const due = (d: { c: C; draw: number }) => Number(d.c === opts.trial && d.draw >= 0);
+  const eligible = draws.filter((d) => d.draw >= 0.5 || due(d)).sort((a, b) => due(b) - due(a) || b.draw - a.draw).map((d) => d.c);
   const all = opts.candidates();
   // An urgent action preempts only while its draft would offer it, else its class takes the pass without it.
   const onOffer = (a: A): boolean => opts.offered?.(all.filter((b) => b.class === a.class)).includes(a) ?? true;
@@ -1700,7 +1730,9 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
     (!metricPending.mergeSeenAt || clock.now() - Date.parse(metricPending.mergeSeenAt) >= GARDEN_PENDING_RELEASE_MS);
   const decisionReleaseDue = state.pending && judgedByDecision(spec, state.pending.actionClass) && prState === "open" &&
     state.pendingRecordedAt !== undefined && clock.now() - Date.parse(state.pendingRecordedAt) >= GARDEN_DECISION_PENDING_RELEASE_MS;
-  if (state.lastCheap === cheap && !terminalMetric && !releaseDue && !decisionReleaseDue) return { ran: false };
+  // A wait ends on the clock too: a lost draw recorded these same inputs as seen.
+  const trial = state.pending || state.waiting ? undefined : gardenTrialDue(spec, state, clock.now());
+  if (state.lastCheap === cheap && !terminalMetric && !releaseDue && !decisionReleaseDue && trial === undefined) return { ran: false };
   // An inventory that threw over these same inputs throws again; it is retried on a growing wait, and at
   // once when an input changes.
   const failure = readGardenInventoryFailure(deps.stateDir, spec.name);
@@ -1752,7 +1784,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
     }
   }
   const trusted = state.pending !== undefined || state.waiting !== undefined || state.lastPass?.landed !== undefined || !spec.unfinished?.(inventory);
-  if (state.lastPass?.fingerprint === fingerprint && trusted) {
+  if (state.lastPass?.fingerprint === fingerprint && trusted && trial === undefined) {
     writeAtomic(statePath, JSON.stringify({ ...state, lastCheap: cheap }, null, 2) + "\n");
     return { ran: false };
   }
@@ -1767,6 +1799,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
         rng,
         candidates: () => (seen = spec.candidates(inventory, rng, state.declinedTargets ?? [], state.classes)),
         switchedOff: (c) => existsSync(join(deps.stateDir, `${spec.name.toUpperCase()}_OFF-${c}`)),
+        trial,
         preempt: spec.preempt,
         offered: (actions) => gardenOffered(actions, state, deps.repoRoot).offered,
         canAct: (actions) => {
@@ -1945,7 +1978,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
       return { ran: true, plan: drafted, scorecard };
     }
   }
-  deps.log(`${spec.name}.scorecard`, { ...scorecard, acting: drafted.acting, actions: drafted.actions.length, pr_url: prUrl ?? null, awaiting: state.pending?.prUrl ?? null, ...(waiting ? { waiting: waiting.paths } : {}) });
+  deps.log(`${spec.name}.scorecard`, { ...scorecard, acting: drafted.acting, actions: drafted.actions.length, pr_url: prUrl ?? null, awaiting: state.pending?.prUrl ?? null, ...(waiting ? { waiting: waiting.paths } : {}),
+    ...(trial !== undefined && acting === trial ? { trial } : {}), ...(seen !== undefined && acting === undefined ? { quiet: seen.length === 0 ? "nothing_to_do" : skippedRefusals.length > 0 ? "refused" : "lost_draw" } : {}) });
   if (prUrl || waiting) state = clearLandedActions(state, drafted.actions.filter((a) => !preflightRefused.includes(gardenActionKey(a))));
   // Only a class whose changes landed as a PR is judged, and only on its own metric from this moment.
   const baseline = (c: C): Outcome => (judgedByDecision(spec, c) ? { trials: 0, successes: 0 } : metricOf(spec, inventory, c));
@@ -1957,7 +1991,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   const pendingRecordedAt = prUrl && acting !== undefined ? (judgedByDecision(spec, acting) ? clock.iso() : undefined) : state.pendingRecordedAt;
   // W1-T14640: a pass that left a refused action out has not done its work: a change to that shard is read again.
   const lastPass = prUrl ? { fingerprint, landed: prUrl } : dropped.length > 0 || preflightRefused.length > 0 ? undefined : { fingerprint };
-  writeAtomic(statePath, JSON.stringify({ ...state, pending, pendingRecordedAt, waiting: waitingNow, lastCheap: cheap, lastPass, filingFailures: undefined }, null, 2) + "\n");
+  const idleSince = seen === undefined ? state.idleSince : idleAfter(state, seen, prUrl || waiting ? acting : undefined, trial, clock.iso());
+  writeAtomic(statePath, JSON.stringify({ ...state, idleSince, pending, pendingRecordedAt, waiting: waitingNow, lastCheap: cheap, lastPass, filingFailures: undefined }, null, 2) + "\n");
   return { ran: true, plan: drafted, prUrl, scorecard };
 }
 

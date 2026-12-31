@@ -871,6 +871,8 @@ export async function ledgerFileRangeDigests(
   let at = 0;
   const source = nodeCreateReadStream(path);
   const input: Readable = form === "gzip" ? source.pipe(createGunzip()) : source;
+  // W1-T20369: `pipe` passes no error on, so an archive that is gone by now has to end the read below.
+  if (input !== source) source.once("error", (error) => input.destroy(error));
   try {
     for await (const chunk of input as AsyncIterable<Buffer>) {
       ranges.forEach((range, index) => {
