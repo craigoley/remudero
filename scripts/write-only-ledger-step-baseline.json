@@ -1449,6 +1449,8 @@
     "plan.ops_trailers_unreadable": "W1-T16794: a diagnostic that the ops checkout's trailer history could not be read at the pin; the pass proposes no ops-repo completion and the next pass reads again, so nothing re-reads the row.",
     "plan.reconcile.reverted_requeue": "An audit row for each shard the plan reconcile re-queues after a revert or a remove-credit override; the landing PR and the projection carry the state, so nothing re-reads the row.",
     "plan.reservations_unreadable": "W1-T14642: a diagnostic that the reservation ref read failed; the gardener treats the reservations as unknown and the next pass reads again, so nothing re-reads the row.",
+    "plan_pr.lint_held": "W1-T11763: the record of a plan diff kept unpublished because no trusted lint could judge it: owner, base, candidate, reason and wake condition. The push is refused by the exit code and the preflight's answer, so an operator reads the row and no code decides on it.",
+    "plan_pr.lint_verdict": "W1-T11763: the audit row that ties one trusted plan lint verdict to its base, candidate and gate-root commits. A verdict is never reused, so nothing reads it back.",
     "plan_pr.preflight_refusal_reused": "W1-T16884: evidence-only; the host operator counts it to verify a refused plan preflight is answered from memory instead of re-run (no decision reads it).",
     "play_report.noted": "W1-T18667: which play of a game became a note, with each player's result; the saved note is the state the planner reads, and the row is its history.",
     "play_report.play_started": "W1-T18667: an audit row that a due look started the game's play workflow; the next play-report artifact is the evidence that anything reads.",

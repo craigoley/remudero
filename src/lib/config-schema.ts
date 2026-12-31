@@ -619,6 +619,7 @@ export const ENV_REGISTRY: readonly EnvRegistryEntry[] = [
   envEntry("RMD_GH_TOKEN_COPIED", "Set on an rmd child whose GH_TOKEN is a copy of its parent's: the child renews the copy, keeps it if it cannot, and drops this mark.", ["src/lib/cli-token-renewal.ts"]),
   envEntry("RMD_GH_TRANSPORT_FLOOR", "Selects advisory pacing, enforced refusal, or waiting for the GitHub transport cadence floor.", ["src/lib/github-transport.ts"]),
   envEntry("RMD_GITHUB_WEBHOOK_SECRET_FILE", "Names the file holding the GitHub webhook secret.", ["src/lib/github-event-wake.ts", "src/lib/serve.ts"]),
+  envEntry("RMD_GATE_STATE_ROOT", "Set by the host push leaf on the pre-push gate it starts: the state root whose ledger takes the gate's plan lint rows, since the gate's HOME is a throwaway one.", ["src/lib/git-push.ts"]),
   envEntry("RMD_HARNESS_HOOKS_DIR", "Replaces the harness's own hooks/ dir whose pre-push the host push leaf runs; daemon environment, never worker input.", ["src/lib/worktree-git.ts"]),
   envEntry("RMD_HEADROOM_ENABLED", "Overrides the headroom governor on or off for this process.", ["src/lib/config.ts"]),
   envEntry("RMD_IDLE_STARVED_SUPERVISED", "Enables supervised idle-starvation handling for a daemon targeting another repository without an explicit plan.", ["src/run-task.ts"]),

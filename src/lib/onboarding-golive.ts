@@ -9,6 +9,17 @@ import { LEDGER_FILENAME } from "./ledger-path.js";
 import { readLedgerUnionRecords } from "./ledger-union.js";
 import { LIVE_WRITE_SENTINEL_TOKEN, LiveWriteBlockedError } from "./live-write-guard.js";
 import { resolveRepoLayout, type RepoLayout } from "./repo-layout.js";
+import { overlayRegistryTarget } from "./instance-mode.js";
+
+export function overlayGoLiveTarget(repoRoot: string): RegistryWriteTarget | undefined {
+  try {
+    const target = overlayRegistryTarget(repoRoot);
+    return target === undefined ? undefined : selectedTarget(target);
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOTDIR") return undefined;
+    throw new GoLiveError("overlay_pointer_unreadable", 503);
+  }
+}
 
 export class GoLiveError extends RmdError {
   constructor(readonly code: string, readonly status: number, readonly receipt?: GoLiveReceipt | GoLivePartialReceipt) {

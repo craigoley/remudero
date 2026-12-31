@@ -262,7 +262,7 @@ import {
 import { operatorIdentityFromFile, type OperatorIdentityFileIo } from "./operator-identity-file.js";
 import { DEFAULT_HOST_INSTANCE_REGISTRY_PATH, InstanceRegistryError, parseInstanceRegistry, requirePrimaryInstance } from "./instance-registry.js";
 import { daemonInstallationRegistry, startProcessInstallationBudget } from "./installation-budget-start.js";
-import { GoLiveError, readShadowEvidence, requestGoLive, type GoLiveWiring } from "./onboarding-golive.js";
+import { GoLiveError, overlayGoLiveTarget, readShadowEvidence, requestGoLive, type GoLiveWiring } from "./onboarding-golive.js";
 import {
   INSTANCES_VIEW_NAME,
   legacyRegistryBody,
@@ -2167,10 +2167,12 @@ export function buildOnboardingGoLiveRoutes(deps: ServeDeps,
           const actor = verifiedActor(req);
           if (!actor) return sendJson(res, 403, { error: "verified_operator_required" });
           try {
-            const registryRepository = onboardingGoLive ? onboardingGoLive.registryRepository
+            const registryTarget = onboardingGoLive ? onboardingGoLive.registryTarget
+              : (deps.questionsRoot ? overlayGoLiveTarget(deps.questionsRoot) : undefined);
+            const registryRepository = registryTarget !== undefined ? onboardingGoLive?.registryRepository
               : deps.onboardingGoLive?.registryRepository ?? deps.assistantRepository ?? requirePrimaryInstance(registry).repo;
             const receipt = await requestGoLive({ instance: instance.name, actor }, {
-              ...(onboardingGoLive ?? deps.onboardingGoLive), registryRepository, stateDir, ledgerPath: deps.ledgerPath,
+              ...(onboardingGoLive ?? deps.onboardingGoLive), registryTarget, registryRepository, stateDir, ledgerPath: deps.ledgerPath,
             });
             sendJson(res, 202, receipt);
           } catch (cause) {
@@ -3882,6 +3884,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     return outcome;
   };
   const swapProbesRun = new Set<string>();
+  const swapProbeSettle = {};
   // W1-T17589: the supervisor's over-budget ask; the read-model child answers the same ask for its own threads.
   const profileGenerationThreads = createThreadProfileResponder("generation", (step, extra) => deps.log?.(step, extra));
   // W1-T14986: the supervisor's hook listener answers webhooks off this thread; this generation gives it its config
@@ -3899,7 +3902,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
       if (hookChannel && !stopHookConfigPush) stopHookConfigPush = startGithubHookConfigPush(hookChannel, () => githubHookConfigOf(deps), (step, extra) => deps.log?.(step, extra));
     },
     swapProbe: (request) => void runSwapProbe(request, { reader: routeAssembly.viewProbeReader(), heldKeys: (view) => heldViewKeys(readModel?.bodies, view),
-      ledgerPath: deps.ledgerPath, seen: swapProbesRun, log: deps.log }),
+      ledgerPath: deps.ledgerPath, seen: swapProbesRun, settle: swapProbeSettle, log: deps.log }),
     shed: () => analyticsCache.shed(),
     restore: (reason) => void analyticsCache.restore(reason),
     shedWorkers,

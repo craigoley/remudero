@@ -1113,6 +1113,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T1215: attribution for arms merged behind a refused verdict. W1-T16859: unreadable-guard receipts.
   "automerge.armed",
   "automerge.direct_merge_updated", // W1-T17015: OWN_FILES_REFRESH_BOUND's count; see OPEN_PR_RECEIPT_STEPS (ledger-carry.ts).
+  "automerge.plan_pr_mergeability_settled", // The plan arm learns its p90 wait from these samples after rotation.
   "automerge.clean_status_direct_merge", // W1-T17015: a merge that settles W1-T17010's own-file hold.
   OWN_FILES_LAP_STEP, // W1-T17010: the settled-lap sample the own-file hold's expiry reads.
   "automerge.arm_skipped",
@@ -1220,6 +1221,7 @@ export const AGE_SHED_LEDGER_STEPS: ReadonlyMap<string, string> = new Map([
   ["daemon.boot_phases", "restartCycleRow measures a restart from it; a missing row leaves the figure empty"],
   ["inbox.draft_account", "the heartbeat counts draft cost from it; it starts and stops no draft"],
   ["inbox.draft_shortlist_recall", "the heartbeat measures a shadow shortlist from it; it changes no draft"],
+  ["automerge.plan_pr_mergeability_settled", "old GitHub settle-time samples are historical; recent samples teach the plan arm"],
 ]);
 
 /** W1-T2244: one operator override of a risk-judge escalation. VERDICT and CONFIDENCE are copied at write

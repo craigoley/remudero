@@ -100,7 +100,7 @@ test("W1-T13370 criterion 3: invariant ceiling-and-reduction-hold, the oversized
   assert.match(declined.reason ?? "", /^no-reduction/);
   assert.deepEqual(snapshot(split), unchanged);
 
-  // A merged archive over the ceiling is still taken alone for repair, ahead of any day that could merge.
+  // W1-T13385: a merged archive over the ceiling is deferred, and the day that can merge does.
   const repair = stateDir(t);
   const oversized = archive(repair, "2026-10-30T23:59:59.000Z", OVERSIZED_ROW,
     Array.from({ length: 3 }, (_, i) => `2026-10-30T0${i}:00:00.000Z`));
@@ -109,6 +109,6 @@ test("W1-T13370 criterion 3: invariant ceiling-and-reduction-hold, the oversized
   }
   assert.ok(decompressed(repair, oversized) > CEILING);
   const report = pass(repair);
-  assert.equal(report.sizeSkippedCount, archives(repair).length - 1, JSON.stringify(report));
-  assert.match(report.reason ?? "", /^no-reduction/, "the repair split cannot reduce, so it is declined as before");
+  assert.equal(report.sizeSkippedCount, 1, JSON.stringify(report));
+  assert.equal(report.sourceCount, 5, "the oversized archive no longer stops the small rotations");
 });

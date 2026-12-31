@@ -8,6 +8,8 @@
 # W1-T17161's `unit test:` title resolves to no candidate file, and its second run ended no_pr.
 # R129: W1-T10667 and W1-T18202 ended `failed` at `openPullRequestChecked` because their proofs did not pass against
 # the merge base, each after a full implement run.
+# R166: W1-T20189's comment-count test (#25716) passes on the merge base too, so its review grades the proof as a regression guard only: a third
+# case with no non-regression form to write it in.
 id: P78
 title: 'The acceptance dialect lacks a non-regression form, an in-scope grep target and a resolvable unit-test title'
 status: open
