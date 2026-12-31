@@ -56,7 +56,7 @@ async function exercise(t: TestContext, pointer: boolean) {
     onboardingGoLive: { api, writeLedger: () => {}, readRows: async () => [1, 2, 3].map(n => ({
       step: "shadow.verdict", run_id: `run-${n}`, pr_url: `https://github.com/owner/app/pull/${n}`, review_verdict: "PASS", would: "would_merge",
     })) },
-  } as ServeDeps);
+  } as unknown as ServeDeps);
   const route = routes.find(route => route.method === "POST" && route.path === "/v1/i/app/go-live");
   assert.ok(route);
   assert.equal(route.scope, "write");
