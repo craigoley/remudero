@@ -80,13 +80,14 @@ test("W1-T20457 criterion 2: a computed import of a non-walking module adds no s
 
 test("W1-T20457 criterion 3: a literal relative import of a walking module still selects its suite", (t) => {
   const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}literal-walker-selects-`));
+  const walkerSpecifier = "../scripts/census-population-lister.mjs";
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(join(root, "scripts"));
   mkdirSync(join(root, "test"));
   writeFileSync(join(root, "scripts", "census-population-lister.mjs"),
     'export function listTestPopulation(root) { return execFileSync("git", ["-C", root, "ls-files", "test/"]).toString(); }');
   writeFileSync(join(root, "test", "walks-the-population.test.ts"),
-    'import { listTestPopulation } from "../scripts/census-population-lister.mjs";\n' +
+    `import { listTestPopulation } from "${walkerSpecifier}";\n` +
     'listTestPopulation(REPO_ROOT);');
 
   assert.ok(censusSuiteFiles(["test/changed.test.ts"], root).includes("test/walks-the-population.test.ts"));
