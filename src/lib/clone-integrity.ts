@@ -3,7 +3,7 @@ import { hostname } from "node:os";
 import { join } from "node:path";
 import { escalateAsync, NEEDS_HUMAN_LABEL, type AsyncIssueGateway } from "./escalate.js";
 import { parseInflightLockInfo } from "./inflight-lock.js";
-import { execFileLoopBounded } from "./loop-bounded-child.js";
+import { execFileRouted } from "./spawn-helper.js";
 import { BOOT_RECEIPT_DIR } from "./object-reaper.js";
 import { hostWorktreeGitAsync, hostWorktreeGitEnv, pinWorktreeGit, WorktreePointerRefusedError } from "./worktree-git.js";
 
@@ -79,7 +79,7 @@ async function runGit(dir: string, args: readonly string[], budgetMs: number): P
     const env = hostWorktreeGitEnv(pin, {
       LC_ALL: "C", GIT_NO_LAZY_FETCH: "1", GIT_NO_REPLACE_OBJECTS: "1", GIT_TERMINAL_PROMPT: "0",
     }, process.env, overrides);
-    const out = await execFileLoopBounded("git", ["--no-optional-locks", ...args], {
+    const out = await execFileRouted("git", ["--no-optional-locks", ...args], {
       encoding: "utf8", timeout: budgetMs, escalateAfterMs: 2_000, maxBuffer: 16 * 1024 * 1024,
       env,
     });
