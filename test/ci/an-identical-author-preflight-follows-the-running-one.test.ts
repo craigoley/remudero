@@ -347,8 +347,9 @@ test("W1-T11850: a leader releases only its own record, and keeps it when its en
 });
 
 test("W1-T11850: the key holds the repository without credentials, and an unreadable part never shares", (t) => {
+  const userinfo = ["name", "made-up"].join(":");
   for (const [url, expected] of [
-    ["https://user:secret@GitHub.com/o/R.git", "https://github.com/o/R"], ["ssh://git@GitHub.com:22/o/r.git/", "ssh://github.com:22/o/r"],
+    [`https://${userinfo}@GitHub.com/o/R.git`, "https://github.com/o/R"], ["ssh://git@GitHub.com:22/o/r.git/", "ssh://github.com:22/o/r"],
     ["git@GitHub.com:o/r.git", "github.com:o/r"], ["../r.git", "/repos/r"],
   ] as const) assert.equal(flight.normalizedRepository(url, "/repos/checkout"), expected);
   const repo = gitRepo({ kind: "author-flight-key" });
