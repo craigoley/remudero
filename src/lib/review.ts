@@ -11933,8 +11933,9 @@ export const ENTANGLEMENT_EXEMPT_INSTRUMENTS: ReadonlySet<string> = new Set([
   // W1-T941: knowledge-budget derivation record. No workflow job ratchets against it; read only by
   // DEFAULT_KNOWLEDGE_BUDGET_CHARS and test/knowledge-budget-derivation.test.ts.
   "scripts/knowledge-budget-baseline.json",
-  // W1-T2526: CI reads the source-size ledger, but raising it cannot make a failing falsifier pass.
-  // The gate rewrites a pre-raised entry, so the remedy needs this exemption (#3352).
+  // W1-T2526: source-size ledger. THIS ENTRY DOES NOT FIT THE REASON ABOVE: it IS read in CI. A SCORE FLOOR grades
+  // falsifiers; this ledger grades none, so raising an entry cannot make a failing test pass. Without this the
+  // gate is unsatisfiable (pre-raising is written back down). Why: #3352.
   "scripts/source-size-baseline.json",
   // W1-T2526: comment-line ledger, same ledger-not-floor reason; the ratchet script stays on the surface.
   "scripts/comment-load-baseline.json",
