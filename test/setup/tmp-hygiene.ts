@@ -34,6 +34,8 @@ import { isMainThread } from "node:worker_threads";
 // sentinel token, no App key). Every runner invocation already `--import`s this file, so it rides along.
 import { appendGitConfigEnv, DEAD_PUSH_ROOT, GH_CONFIG_DIR_PREFIX, GITHUB_PUSH_PREFIXES,
   reapDeadOwnerDirs, runsTestFilesInThisProcess, setupDirOwnerTag } from "./no-live-remote.js";
+// W1-T20397: before anything here can wait, so a program whose runner was killed ends at any point.
+import "./ends-with-its-runner.js";
 // #7598: pin TMPDIR to its real path before any fixture builds a temp path (macOS /var -> /private/var).
 import "./canonical-tmpdir.js";
 import { installReadMapFromEnv } from "./read-map.js";

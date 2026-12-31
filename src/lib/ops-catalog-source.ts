@@ -12,6 +12,7 @@ import { ghJsonAsync, createGhCallPacer, githubInstallationBudget, type GhCallPa
 import { isTestRunner } from "./live-write-guard.js";
 import { PlanError, parseTasksFromYaml, type Plan, type Task } from "./plan.js";
 import { execFileRouted } from "./spawn-helper.js";
+import { loadOpsBlobPack, opsBlobPackFile, writeOpsBlobPack, type OpsBlobPack } from "./ops-blob-pack.js";
 import { createPlanRevisionStore, type PlanRevisionStore } from "./plan-revision-store.js";
 
 /**
@@ -331,6 +332,7 @@ interface Pass {
   repositoryId: number;
   /** W1-T13970: this read's blob file cache, when it has a state dir. */
   blobFiles: BlobFiles | undefined;
+  packed: PackedBlobs;
   kept: ObjectCache;
   used: ObjectCache;
   counts: OpsCatalogCounts;
@@ -403,9 +405,17 @@ function keepBlob(api: OpsCatalogApi, repositoryId: number, blobSha: string, blo
  */
 interface BlobFiles {
   dir: string;
+  /** The same blobs in one file ({@link loadOpsBlobPack}), read before any of the single ones. */
+  pack: string;
   /** W1-T16868: a blobs-only read shares the store with the default read, so it never prunes it. */
   blobsOnly?: boolean;
 }
+
+/** What one read took from the pack, loaded at most once, and the time it then spent opening single files. */
+interface PackedBlobs { pack?: OpsBlobPack; loaded: boolean; singleFilesMs: number }
+
+const blobFilesOf = (stateDir: string, repositoryId: number, blobsOnly?: boolean): BlobFiles =>
+  ({ dir: opsCatalogBlobCacheDir(stateDir, repositoryId), pack: opsBlobPackFile(stateDir, repositoryId), ...(blobsOnly ? { blobsOnly } : {}) });
 
 export function opsCatalogBlobCacheDir(stateDir: string, repositoryId: number): string {
   return join(stateDir, "cache", "ops-blobs", String(repositoryId));
@@ -548,8 +558,45 @@ function checkBlobReads(api: OpsCatalogApi, pass: Pass, entries: readonly TreeEn
   const allowance = pass.limits.allowance();
   if (allowance === undefined) return;
   const needed = new Set(entries.filter((e) => knownBlobText(api, pass.repositoryId, e.sha) === undefined && !pass.kept.blobs.has(e.sha)
-    && !(pass.blobFiles && fs.existsSync(join(pass.blobFiles.dir, e.sha)))).map((e) => e.sha)).size;
+    && pass.packed.pack?.has(e.sha) !== true && !(pass.blobFiles && fs.existsSync(join(pass.blobFiles.dir, e.sha)))).map((e) => e.sha)).size;
   if (needed > allowance) throw new Refusal("unreadable", undefined, { reason: "blob_read_budget", observed: needed, allowed: allowance });
+}
+
+/** The pack's blob, once its bytes pass the checks a single file's pass; a wrong one is a miss. */
+function packedBlob(pass: Pass, blobSha: string): KeptBlob | undefined {
+  const bytes = pass.packed.pack?.bytesOf(blobSha);
+  if (bytes === undefined) return undefined;
+  try { return verifiedBlob(blobSha, bytes); }
+  catch (error) {
+    if (!(error instanceof Refusal)) throw error;
+    return undefined;
+  }
+}
+
+function singleFile(pass: Pass, files: BlobFiles, blobSha: string): KeptBlob | undefined {
+  const started = performance.now();
+  const blob = readBlobFile(files, blobSha, pass.limits.heapBytes);
+  if (blob) pass.packed.singleFilesMs += performance.now() - started;
+  return blob;
+}
+
+/** Load the pack when this process holds not all of `entries` in memory: a read that needs no file opens none. */
+async function loadPack(api: OpsCatalogApi, pass: Pass, entries: readonly TreeEntry[]): Promise<void> {
+  const { packed, blobFiles } = pass;
+  if (packed.loaded || !blobFiles) return;
+  if (entries.every((e) => knownBlobText(api, pass.repositoryId, e.sha) !== undefined || pass.kept.blobs.has(e.sha))) return;
+  packed.loaded = true;
+  packed.pack = await loadOpsBlobPack(blobFiles.pack, pass.limits.heapBytes);
+}
+
+/**
+ * After an accepted read: write the pack again when the single files it lacked took longer to open than it took to load,
+ * for a rewrite moves about the bytes the load moved. With no pack, one opened file is reason enough.
+ */
+async function keepPack(pass: Pass): Promise<void> {
+  const { packed, blobFiles } = pass;
+  if (!blobFiles || blobFiles.blobsOnly || packed.singleFilesMs <= (packed.pack?.loadMs ?? 0)) return;
+  await writeOpsBlobPack(blobFiles.pack, pass.used.blobs);
 }
 
 async function readBlob(api: OpsCatalogApi, repo: string, blobSha: string, pass: Pass): Promise<string> {
@@ -557,7 +604,7 @@ async function readBlob(api: OpsCatalogApi, repo: string, blobSha: string, pass:
   const known = knownBlobText(api, repositoryId, blobSha);
   const previous = pass.kept.blobs.get(blobSha);
   // W1-T13970: memory first, then the state-dir file, then GitHub. A file's blob joins the api's kept blobs.
-  const filed = known === undefined && previous === undefined && pass.blobFiles ? readBlobFile(pass.blobFiles, blobSha, pass.limits.heapBytes) : undefined;
+  const filed = known === undefined && previous === undefined && pass.blobFiles ? packedBlob(pass, blobSha) ?? singleFile(pass, pass.blobFiles, blobSha) : undefined;
   if (filed) keepBlob(api, repositoryId, blobSha, filed);
   const kept = known ?? previous ?? filed;
   if (kept) {
@@ -673,6 +720,7 @@ async function readPass(
     .sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0)) : [];
   if (!shardEntries.every(regular)) throw new Refusal("malformed");
   counts.shards = shardEntries.length;
+  await loadPack(api, pass, [monolith, ...shardEntries]);
   // W1-T14368: a catalog whose blob reads the GitHub budget cannot pay for is refused before a blob is fetched.
   checkBlobReads(api, pass, [monolith, ...shardEntries]);
   atStage("blob_verification");
@@ -754,7 +802,8 @@ async function read(
   const branch = meta.default_branch;
   atStage("branch_ref");
   let commit = await readBranchSha(api, repo, branch);
-  const blobFiles: BlobFiles | undefined = stateDir === undefined ? undefined : { dir: opsCatalogBlobCacheDir(stateDir, repositoryId), blobsOnly };
+  const blobFiles: BlobFiles | undefined = stateDir === undefined ? undefined : blobFilesOf(stateDir, repositoryId, blobsOnly);
+  const packed: PackedBlobs = { loaded: false, singleFilesMs: 0 };
   let kept = emptyCache();
   if (treeCache?.current?.repositoryId === repositoryId) kept.trees = treeCache.current.trees;
   const limits = readLimits(io);
@@ -763,7 +812,7 @@ async function read(
   // predecessor, the read refuses ref_moved.
   for (;;) {
     const pass: Pass = {
-      repositoryId, blobFiles, kept, used: emptyCache(), counts, fetched: 0, hits: 0, reusedPreviousPass: false, bound: false, limits,
+      repositoryId, blobFiles, packed, kept, used: emptyCache(), counts, fetched: 0, hits: 0, reusedPreviousPass: false, bound: false, limits,
     };
     counts.passes++;
     counts.treeEntries = 0;
@@ -792,7 +841,11 @@ async function read(
     }
     kept = pass.used;
     if (treeCache) treeCache.current = { repositoryId, trees: kept.trees };
-    if (named === commit) return adopt(api, store, pass, branch, commit, found, atStage);
+    if (named === commit) {
+      const accepted = adopt(api, store, pass, branch, commit, found, atStage);
+      await keepPack(pass);
+      return accepted;
+    }
     if (counts.passes > 1 && !pass.reusedPreviousPass) throw new Refusal("ref_moved");
     commit = named;
   }
@@ -1144,7 +1197,7 @@ export async function readLastGoodOpsCatalogSnapshot(
   if (!record) return { outcome: "none", reason: read.miss ?? "no_record" };
   if (record.repository !== target.repository.toLowerCase()) return { outcome: "none", reason: "record_malformed" };
   const { binding } = record;
-  const files: BlobFiles = { dir: opsCatalogBlobCacheDir(stateDir, binding.repositoryId) };
+  const files = blobFilesOf(stateDir, binding.repositoryId);
   const blobs: Array<{ label: string; text: string }> = [];
   let bytes = 0;
   for (const [label, blobSha] of [["tasks.yaml", binding.tasksYamlBlob], ...Object.entries(binding.shardBlobs).map(([n, s]) => [`tasks.d/${n}`, s])]) {
