@@ -2,7 +2,7 @@ import { existsSync, statSync } from "node:fs";
 import { clockFromMillisFn, type Clock } from "./clock.js";
 import { median } from "./fix-round-economics.js";
 import { LEDGER_ROTATION_LOCK_SUFFIX } from "./ledger-path.js";
-import { ledgerLivePath, readLedgerUnionRecords } from "./ledger-union.js";
+import { ledgerLineDigests, ledgerLivePath, readLedgerUnionRecords } from "./ledger-union.js";
 import { windowKind } from "./usage-telemetry.js";
 
 const HOUR_MS = 3_600_000;
@@ -247,11 +247,13 @@ const ASSIGNMENT_STEP = "worker.assignment";
 export type AssignmentHistoryRead = (stateDir: string, sinceMs: number) => Promise<ReadonlyArray<Row> | undefined>;
 
 /** Rotation keeps no `worker.assignment` row in the live file, so an assignment older than the last rotation is in an
- *  archive alone. Undefined when a rotation, the live file or the directory could not be read: unread is never clean. */
+ *  archive alone. Undefined when a rotation, the live file or the directory could not be read: unread is never clean.
+ *  The gate asks many times an hour over the same few archives, so each archive's rows are kept from its first read. */
 async function readAssignmentHistoryRows(stateDir: string, sinceMs: number): Promise<ReadonlyArray<Row> | undefined> {
   let complete = true;
   const unread = (): void => { complete = false; };
   const rows = await readLedgerUnionRecords(stateDir, { since: clockFromMillisFn(() => sinceMs).iso(), step: ASSIGNMENT_STEP,
+    rotationLines: ledgerLineDigests(stateDir, { holder: "assignment-history", version: "1", steps: [ASSIGNMENT_STEP] }),
     onUnreadArchive: unread, onUnreadLive: unread, onUnreadDirectory: unread });
   return complete ? rows : undefined;
 }
