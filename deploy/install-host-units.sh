@@ -25,6 +25,7 @@
 #   rmd-fleet-watchdog.*       crash recovery. `on-failure:5` is a COUNT, NOT A RATE. On 2026-09-05
 #                              six heap aborts exhausted it, docker stopped trying, and the fleet sat
 #                              dead for three hours while PRs piled up green and unreviewed.
+#   rmd-fleet-exit-watch.*    immediate crash recovery; the watchdog timer covers stream gaps.
 #   rmd-reap-stray.*           a leaked ad-hoc container spawned 158 nested daemons and held ~90% of
 #                              a core; load hit 9.5 and sshd could not complete a handshake.
 #   rmd-session-reaper.*       logind stopped finalising sessions on 2026-10-20 (3,000+ orphans
@@ -357,6 +358,7 @@ case "$CONTAINER_NAME" in *[!a-zA-Z0-9_.-]*|"") echo "install-host-units: FATAL 
 case "$SERVICE_UNIT_NAME" in *.service) : ;; *) echo "install-host-units: FATAL -- service_name must end in .service, got '${SERVICE_UNIT_NAME}'." >&2; exit 2 ;; esac
 case "$WATCHDOG_SERVICE_NAME" in *.service) : ;; *) echo "install-host-units: FATAL -- watchdog_service_name must end in .service, got '${WATCHDOG_SERVICE_NAME}'." >&2; exit 2 ;; esac
 case "$WATCHDOG_TIMER_NAME" in *.timer) : ;; *) echo "install-host-units: FATAL -- watchdog_timer_name must end in .timer, got '${WATCHDOG_TIMER_NAME}'." >&2; exit 2 ;; esac
+EXIT_WATCH_SERVICE_NAME="${SERVICE_UNIT_NAME%.service}-exit-watch.service"
 require_abs_path "launcher_path" "$LAUNCHER"
 require_abs_path "revival_log" "$REVIVAL_LOG"
 require_abs_path "claude_dir" "$CLAUDE_DIR"
@@ -1592,6 +1594,22 @@ render_registry_shadow_boundary() {
   printf 'registry_shadow_observe launcher "$INSTANCE_NAME" %q host "$STATE_DIR|%s"; ' "${github_repo:-}" "$CONTAINER_NAME"
 }
 
+render_exit_watch() {
+  printf 'FLEET_CONTAINER=%q\n' "$CONTAINER_NAME"
+  cat <<'EXIT_WATCH'
+# The stream holds no launcher lock; each event enters the same launcher as the timer.
+if [ "${1:-}" = --watch-exits ]; then
+  docker events --filter type=container --filter event=die --filter "container=$FLEET_CONTAINER" \
+    --format '{{.ID}} {{.Actor.Attributes.name}}' |
+    while read -r id name; do
+      [ "$name" = "$FLEET_CONTAINER" ] || continue
+      "$0" --exit-event "$id" || echo "rmd-relaunch: exit revival failed for $id; watchdog will retry." >&2
+    done
+  exit 0
+fi
+EXIT_WATCH
+}
+
 render_launcher() {
   cat <<EOF
 #!/usr/bin/env bash
@@ -1625,6 +1643,8 @@ if [ -n "\$INSTANCE_REGISTRY" ]; then POLICY_ENV=(RMD_RESOURCE_POLICY_REGISTRY="
 HOST_ALERT_INSTANCE=${CONTAINER_NAME}
 BOOT=0
 [ "\${1:-}" = "--boot" ] && BOOT=1
+
+$(render_exit_watch)
 
 $(render_host_tmpdir)
 
@@ -1900,6 +1920,22 @@ $(render_parked_tick)
 
 $(render_watchdog_deploy_deadline)
 
+# Serialize the timer, boot and exit-trigger paths before observing or replacing the daemon.
+exec 9>"${LAUNCHER}.lock"
+flock 9
+if [ "\${1:-}" = --exit-event ]; then
+  # Docker increments RestartCount before emitting die, even for its pending last retry.
+  # Only an exited container qualifies. Use the event ID so an old event cannot revive a replacement.
+  [ -n "\${2:-}" ] || exit 0
+  stopped="\$(docker ps --no-trunc -aq --filter "id=\$2" --filter status=exited \\
+    --filter "name=^\$FLEET_CONTAINER\$" 2>/dev/null)" || exit 0
+  [ "\$stopped" = "\$2" ] || exit 0
+  snapshot="\$(docker inspect "\$2" --format '{{.State.ExitCode}} {{.RestartCount}}' 2>/dev/null)" || exit 0
+  read -r exit_code restart_count extra <<< "\$snapshot"
+  [[ "\$exit_code" =~ ^[0-9]+\$ && "\$restart_count" =~ ^[0-9]+\$ ]] && [ -z "\$extra" ] || exit 0
+  [ "\$exit_code" -ne 0 ] && [ "\$restart_count" -ge 5 ] || exit 0
+fi
+
 # THE STOP LEVER OUTRANKS THIS SCRIPT, INCLUDING AT BOOT AND FROM THE WATCHDOG.
 $(render_registry_shadow_boundary)if [ -e "\$STATE_DIR/state/STOP" ]; then
   echo "rmd-relaunch: state/STOP present -- refusing to start. rm it to resume."
@@ -2158,7 +2194,7 @@ $(render_credential_mount)
 $(render_instance_name_env)
 
 # --restart=on-failure:5 IS DELIBERATE: exit 0 is a STOP and must not be undone. Reboot survival is
-# rmd-fleet.service; crash recovery past the budget is rmd-fleet-watchdog.timer.
+# rmd-fleet.service; the exit watcher revives past the budget, with the watchdog timer as backstop.
 # NODE_OPTIONS: without it V8 caps at ~2GB and the retro rung aborts at ~2046 MB on a 7.9GB host.
 # Its memory flags and GLIBC_TUNABLES (in the build args) are operator ruling 2026-10-19.
 $(render_registry_shadow_boundary)docker run -d --name ${CONTAINER_NAME} \\
@@ -2255,6 +2291,26 @@ Unit=${WATCHDOG_SERVICE_NAME}
 
 [Install]
 WantedBy=timers.target
+EOF
+}
+
+render_exit_watch_service() {
+  cat <<EOF
+[Unit]
+Description=Revive the Remudero daemon when docker exhausts its restarts
+Wants=docker.service
+After=docker.service
+RequiresMountsFor=/mnt/rmd /var/lib/containerd ${STATE_DIR}
+
+[Service]
+User=${SERVICE_USER}
+Group=${SERVICE_USER}
+ExecStart=${LAUNCHER} --watch-exits
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target
 EOF
 }
 
@@ -2420,6 +2476,7 @@ ${BIN_DIR}/rmd-resource-policy:render_resource_policy_lib:0755
 ${UNIT_DIR}/${SERVICE_UNIT_NAME}:render_fleet_service:0644
 ${UNIT_DIR}/${WATCHDOG_SERVICE_NAME}:render_watchdog_service:0644
 ${UNIT_DIR}/${WATCHDOG_TIMER_NAME}:render_watchdog_timer:0644
+${UNIT_DIR}/${EXIT_WATCH_SERVICE_NAME}:render_exit_watch_service:0644
 "
 if [ -z "$INSTANCE_NAME" ] || [ "$INSTANCE_NAME" = "core" ]; then
   UNITS="${UNITS}
@@ -3200,6 +3257,8 @@ if [ "$SYSTEMD_LIVE" = 1 ]; then
   fi
   ensure_enabled "${SERVICE_UNIT_NAME}"
   ensure_enabled "${WATCHDOG_TIMER_NAME}" now
+  ensure_enabled "${EXIT_WATCH_SERVICE_NAME}" now
+  echo "install-host-units: ${EXIT_WATCH_SERVICE_NAME} is enabled"
   if [ -z "$INSTANCE_NAME" ] || [ "$INSTANCE_NAME" = "core" ]; then
     ensure_enabled rmd-acr-login.timer now
     ensure_enabled rmd-reap-stray.timer now
