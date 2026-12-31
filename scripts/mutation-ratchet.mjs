@@ -24,6 +24,7 @@
 
 import { appendFileSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { hostname } from 'node:os';
 import { parseArgs } from 'node:util';
 import { dirname, join, posix } from 'node:path';
@@ -137,9 +138,9 @@ export function resolveMutateScope(candidatePaths, patterns) {
 }
 
 /**
- * Deterministically partition `files` into `ceil(files.length / cap)` round-robin groups (a true
- * partition: every group's union reproduces `files` exactly) and return the group for `nightIndex`.
- * Same inputs always return the same sample, rotating through every group as `nightIndex` advances.
+ * Hash each path into a stable night; round ceil(files.length / cap) up to a power of two.
+ * While that rotation length holds, other paths cannot move a file's night. Doubling splits groups.
+ * Groups form a true partition and may exceed cap: never trim away a file's only visit.
  * @param {readonly string[]} files
  * @param {number} cap
  * @param {number} nightIndex
@@ -151,9 +152,11 @@ export function sampleForNight(files, cap, nightIndex) {
     return { sample: [], groupCount: 0, groupIndex: 0 };
   }
   const safeCap = Math.max(1, cap);
-  const groupCount = Math.max(1, Math.ceil(sorted.length / safeCap));
+  const groupCount = 2 ** Math.ceil(Math.log2(Math.max(1, Math.ceil(sorted.length / safeCap))));
   const groupIndex = ((nightIndex % groupCount) + groupCount) % groupCount;
-  const sample = sorted.filter((_, i) => i % groupCount === groupIndex);
+  const sample = sorted.filter((path) =>
+    createHash('sha256').update(path).digest().readUInt32BE(0) % groupCount === groupIndex,
+  );
   return { sample, groupCount, groupIndex };
 }
 
@@ -804,7 +807,7 @@ function main(argv) {
   }
 
   // Nightly scope+sample mode (W1-T133): resolve the nightly mutate glob against a candidate file
-  // list and deterministically sample to the config's fileCap for --night-index, writing the
+  // list and select a path-hashed group sized around fileCap for --night-index, writing the
   // sample to $GITHUB_OUTPUT `mutate`. Always exits 0 -- it only decides scope.
   if (values['nightly-scope']) {
     if (!values.files) {
