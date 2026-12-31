@@ -12,6 +12,7 @@ import {
   createFullPreludeTimer, DEFAULT_SWEEP_POLICY, detachedActionInFlight, drainDetachedSweepActions, restartInterruptibleDetachedActionCount,
   runSweep, withFullSweepRepairAdmission, type OpenPrView, type SweepDeps,
 } from "#test/helpers/sweep-test.js";
+import { FOLD_DEBT_PULL_ERROR_STEP } from "#src/lib/fold-debt-pull.js";
 import { REFUSAL_AMENDMENT_STEP } from "#src/lib/refusal-amendment.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
@@ -108,4 +109,20 @@ test("a dry run and a caller that detaches nothing still wait for their upkeep",
   await runSweep([view], { ...h.deps, repairAdmissionSurface: "full" }, DEFAULT_SWEEP_POLICY);
   assert.equal(h.rows.some((r) => r.step === REFUSAL_AMENDMENT_STEP), true);
   assert.equal(detachedActionInFlight("pass-upkeep"), false);
+});
+
+test("a stage that fails is logged, and the stages after it still run", async (t) => {
+  const logged: string[] = [];
+  const h = harness(t, {
+    log: (step) => { logged.push(step); },
+    readFleetState: undefined,
+    reconcileMainRunGaps: async () => { throw new Error("no gap read"); },
+    pullFoldDebt: async () => { throw new Error("no fold debt"); },
+    draftRefusalAmendments: async () => { throw new Error("no amendment"); },
+  });
+  await h.pass();
+  await drainDetachedSweepActions();
+  assert.deepEqual(logged.filter((step) => /main_run_gap|fold_debt|refusal_amendment/.test(step)),
+    ["sweep.main_run_gap.error", FOLD_DEBT_PULL_ERROR_STEP, "sweep.refusal_amendment.error"]);
+  assert.deepEqual(h.calls, ["mutation_verdicts"]);
 });
