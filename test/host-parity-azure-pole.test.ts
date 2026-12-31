@@ -16,12 +16,12 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
-import { basename, dirname, join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { HOST_PARITY_BASELINE, diffHostParity, resolveHostPole } from "../src/lib/host-parity.js";
-import { HOST_CAUSED_SUITE_REDS } from "../src/lib/ci-parity.js";
+import { basename, join } from "node:path";
+import * as hostParity from "#src/lib/host-parity.js";
+import { HOST_CAUSED_SUITE_REDS } from "#src/lib/ci-parity.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const { HOST_PARITY_BASELINE, diffHostParity, resolveHostPole } = hostParity;
 
 // ── resolveHostPole, every branch, both directions ───────────────────────────────────────────
 
@@ -78,11 +78,41 @@ test("an azure run is diffed against azure's OWN declared set, not the mini's or
 });
 
 test("azure declares NOTHING today, and that is asserted rather than assumed", () => {
-  // 14 of the 16 measured failures are `jq` missing from the image — a dependency defect fixed in
-  // deploy/, not a divergence to bless — and the other 2 are the worker-containment flake this
-  // baseline's own doc refuses to declare. So the correct azure set is empty, and an entry
-  // appearing here later should be a deliberate act with a reason attached.
+  // Keep the pin until a complete current container measurement and isolated reruns justify
+  // replacing it. The historical jq fix and flakes do not establish today's failure set.
   assert.deepEqual(HOST_PARITY_BASELINE.filter((d) => d.pole === "azure"), []);
+});
+
+test("an image-dependency cause is absent from the azure baseline and is recorded as an image fix", () => {
+  assert.ok(hostParity.AZURE_PARITY_EXCLUSIONS, "historical image fixes must be recorded separately from declarations");
+  const imageFix = hostParity.AZURE_PARITY_EXCLUSIONS.imageFixes.find((entry) => entry.dependency === "jq");
+  assert.ok(imageFix, "the missing-jq episode must retain its IMAGE FIX disposition");
+  assert.equal(imageFix.disposition, "image-fix");
+  assert.equal(hostParity.AZURE_PARITY_EXCLUSIONS.measuredSha, "3a5c677");
+  assert.equal(imageFix.failures, 14);
+  assert.ok(imageFix.reason.trim().length > 0);
+  assert.equal(imageFix.fix, "deploy/Dockerfile installs jq and runs jq --version during the image build.");
+
+  const id = "test/ci-gate-dedupe.test.ts::ci-gate-dedupe: a SHA carrying a failed then a later successful run of the SAME required check name reads as SUCCESS (the #242 fixture)";
+  const diff = diffHostParity({ pole: "azure", observed: [id] });
+  assert.deepEqual(diff.undeclared, [id], "a recurrence must remain visible for an image fix");
+  assert.deepEqual(diff.declaredSeen, []);
+});
+
+test("the teardownProcessGroup flake is refused an azure declaration", () => {
+  assert.ok(hostParity.AZURE_PARITY_EXCLUSIONS, "known flakes must be recorded separately from declarations");
+  const flakes = hostParity.AZURE_PARITY_EXCLUSIONS.flakes;
+  assert.equal(flakes.length, 1);
+  const flake = flakes[0];
+  assert.equal(flake.disposition, "flake");
+  assert.ok(flake.reason.trim().length > 0);
+  assert.deepEqual(flake.tests, [
+    "test/worker-containment.test.ts::teardownProcessGroup: a detached worker's backgrounded child is reaped on the SUCCESS path",
+    "test/worker-containment.test.ts::teardownProcessGroup: a detached worker's backgrounded child is reaped on the ERROR path (a thrown run() never skips teardown)",
+  ]);
+  const diff = diffHostParity({ pole: "azure", observed: flake.tests });
+  assert.deepEqual(diff.undeclared, [...flake.tests].sort(), "neither member of the flake pair may be suppressed");
+  assert.deepEqual(diff.declaredSeen, []);
 });
 
 test("every declared entry still carries a pole the type admits, and a non-empty reason", () => {

@@ -58,19 +58,14 @@ export function normaliseTestPath(location: string): string {
  * `lint-plan --base`/`--all` byte-identity test) did not fire in that run at all, which is exactly
  * why they are absent here: a flake is not a divergence and must not be declared as one.
  *
- * THE `azure` POLE IS DECLARED EMPTY, AND THAT IS THE POINT RATHER THAN AN OMISSION. Its full glob
- * MEASURED 16 failures at `3a5c677` (6,656 tests), and not one of them belongs here:
- *   - 14 are `jq` being ABSENT FROM THE IMAGE. Each cites `jq: command not found` and exits 127.
- *     They are not host-dependent tests — the three `ci-gate-*` suites extract and run the REAL
- *     bash+jq script from `.github/workflows/ci-gate.yml` ("never re-typed here"), which correctly
- *     uses jq because it runs on `ubuntu-latest`. That is a MISSING DEPENDENCY IN A CONTAINER, the
- *     same class `deploy/Dockerfile` already bakes `procps`/`lsof` for, and it is fixed in the
- *     image rather than blessed here. Declaring them would mute a defect and then decay into the
- *     mute button this file's header warns about.
- *   - 2 are `teardownProcessGroup`, the `test/worker-containment` whole-suite flake this doc
- *     ALREADY names as a flake, on exactly the reasoning above: a flake is not a divergence.
- * So the honest first `azure` run reports 14 undeclared and heals to 0 when the image ships. That
- * is the instrument working: it is a report, not a gate, and it exits 0 either way.
+ * Azure remains UNBASELINED pending a complete current container run and isolated confirmations.
+ * The historical `3a5c677` run (6,656 tests, 16 failures) cannot establish today's divergence set:
+ * 14 failures were missing jq, which deploy/Dockerfile now installs and probes at build time;
+ * the remaining two were the teardownProcessGroup whole-suite flakes. Their dispositions are
+ * recorded in AZURE_PARITY_EXCLUSIONS below, separately from declarations. The jq episode is the
+ * IMAGE FIX precedent: declaring a missing dependency would mute a defect and then decay into
+ * the mute button this file's header warns about. A flake is not a divergence either.
+ * No current failure count, including zero, follows from those historical exclusions.
  *
  * WHAT WAS **NOT** A DIVERGENCE, recorded because a session got it wrong first: those runs also
  * printed `tls: failed to verify certificate: x509: ... api.github.com`, which reads exactly like a
@@ -110,6 +105,30 @@ export const HOST_PARITY_BASELINE: DeclaredDivergence[] = [
       "it runs `git show origin/main:src/run-task.ts`, and `.github/workflows/ci.yml` uses actions/checkout with NO fetch-depth, so that ref does not exist on a runner. DECLARED BY HAND: the ci pole has no machine-readable failure set (see readTapFailures' doc), so nothing populates this automatically.",
   },
 ];
+
+/** Historical exclusions, not declarations or a measurement of the current container. */
+export const AZURE_PARITY_EXCLUSIONS = {
+  measuredSha: "3a5c677",
+  imageFixes: [
+    {
+      dependency: "jq",
+      disposition: "image-fix",
+      failures: 14,
+      reason: "The ci-gate suites execute the workflow's bash+jq script; jq was absent from the container image, unlike ubuntu-latest.",
+      fix: "deploy/Dockerfile installs jq and runs jq --version during the image build.",
+    },
+  ],
+  flakes: [
+    {
+      disposition: "flake",
+      reason: "The worker-containment teardownProcessGroup pair is a known whole-suite flake, not an isolated host divergence.",
+      tests: [
+        "test/worker-containment.test.ts::teardownProcessGroup: a detached worker's backgrounded child is reaped on the SUCCESS path",
+        "test/worker-containment.test.ts::teardownProcessGroup: a detached worker's backgrounded child is reaped on the ERROR path (a thrown run() never skips teardown)",
+      ],
+    },
+  ],
+} as const;
 
 /** `test/<file>.test.ts::<title>` — the identity a divergence is tracked by. A bare title is not
  *  enough: several titles in this repo appear verbatim in more than one file (`THE OTHER
