@@ -9417,6 +9417,7 @@ components:
         cause:
           type: string
           enum: [body, judge, hello, poll]
+        servedFrom: {type: string, enum: [durable], description: The response was served from the console's durable store.}
         emittedAt: {type: string, format: date-time, description: The serve-clock time of the view event, when one caused the update.}
         transportMs: {type: number, description: View event emitted by serve to received by the browser.}
         fetchMs: {type: number, description: The refetch, browser to console route to core and back.}
