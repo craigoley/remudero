@@ -153,14 +153,21 @@ reads no file and no SQLite.
   become ready. Once an hour (`READ_MODEL_COMPARE_EVERY_MS`) an ended lane that holds a view set to `auto` or `shadow` and
   not ready starts again for that view only.
   - The wake builds only those views. It ends as soon as each key it built has been compared, and within three
-    minutes in any case (`READ_MODEL_COMPARE_AWAKE_MS`; a build under way finishes first). Its thread then exits and its
+    minutes in any case (`READ_MODEL_COMPARE_AWAKE_MS`; a build under way keeps its own limit below). Its thread then exits and its
     memory goes back.
   - It does not count as a read. A Console read that needs a view of the lane takes the lane over: the views it needs are built
     too, and the 10 minutes apply again.
   - A lane that already runs, for the pages somebody reads, is handed such a view once an hour as well (W1-T19222).
   - Each such view gets a wake of its own, one after the other, with its own three minutes: a slow view takes no time from the next (W1-T19830).
+  - A single heavy-lane build running longer than ten minutes (`READ_MODEL_HEAVY_BUILD_LIMIT_MS`) is ended with its thread.
+    `read_model.view_build_ended` names its view, instance when scoped, elapsed `ms`, and `retryInMs`. Its comparison turn ends
+    too, so the other views can go on. The limit counts the build's time, separately from the turn's time.
+    That unit waits an hour after the end before another comparison or saved-board rebuild; each further end doubles the
+    wait, up to one day. A read can start it during the wait. The last body and the old route answer meanwhile.
+    A heavy build that finishes after more than a minute logs `read_model.view_build_long_finished` with its view, instance
+    when scoped, and full elapsed `ms`, in addition to the watch's once-only `read_model.view_build_long` report.
   - `read_model.view_lane_restarted` with `reason: "comparison"` marks the wake. `read_model.view_lane_idle_ended` marks its end, with
-    `reason` (`compared` or `comparison time limit`), `awakeMs`, `keys`, `compared`, the thread's `cpuMs` and the largest heap seen,
+    `reason` (`compared`, `comparison time limit`, or `build time limit`), `awakeMs`, `keys`, `compared`, the thread's `cpuMs` and the largest heap seen,
     `peakHeapBytes`. `legacyMs` is how long computing the old side took, with `legacyUnfinished` when the wake ended first (W1-T19201).
   - The Workstreams comparison keeps the few rows that it uses of each ledger archive on disk, beside those of `GET /v1/operator-activity`,
     so the next wake opens only the archives that are new or changed.
