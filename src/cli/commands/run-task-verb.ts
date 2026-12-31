@@ -6655,7 +6655,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         if (pushRefusedForSecret(error)) keepUnpushedRunHead("restart_checkpoint", { cause: "secret-refused", built: atPreopen });
         return { taskId, runId, merged: false, costUsd, verdict: "no_pr" };
       }
-      const headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
+      const headSha = (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim();
       for (const row of freshnessYieldRows({ waitingOn, branch, headSha, undeclared, omittedScratch,
         ...(freshness ? { freshness: { oldSha: freshness.oldSha, newSha: freshness.newSha } } : { recycle }) })) {
         const fields = { ...row.fields, ...(atPreopen ? { resume_phase: "preopen" } : {}) };

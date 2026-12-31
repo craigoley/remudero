@@ -281,6 +281,7 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "lib/model-trial-reviews.ts:scoreTrialReviews", class: "union", steps: ["model_trial.review_pair"], through: "lib/model-trial.ts:recordModelTrialResults", reason: ARCHIVED },
   { reader: "lib/model-trial.ts:modelTrialPublication", class: "union", steps: ["model_trial.result"], reason: ARCHIVED },
   { reader: "lib/model-trial.ts:recordModelTrialResults", class: "union", steps: ["model_trial.result"], reason: ARCHIVED },
+  { reader: "lib/model-trial.ts:evaluateModelTrial", class: "union", steps: ["implement.handed_start"], reason: ARCHIVED },
   { reader: "lib/model-trial.ts:scoreTrialBuilds", class: "union", steps: ["model_trial.build_pair"], reason: ARCHIVED },
   { reader: "lib/non-worker-verdict.ts:workerAssignmentTracker", class: "no_writer", steps: ["run.phase"], reason: IN_HAND },
   { reader: "lib/non-worker-verdict.ts:workerAssignmentTracker", class: "union", steps: ["worker.assignment"], through: "lib/adaptive-wip.ts:readFixRoundUnionRows", reason: ARCHIVED },
