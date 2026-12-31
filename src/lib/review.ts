@@ -8001,6 +8001,14 @@ export type PriorReviewArchiveReader = (stateDir: string, afterRotation: string 
 /** W1-T15806: the shared reader a sweep binds around its review work, the way {@link reviewLaneCancellation} carries the abort. */
 export const priorReviewArchiveReader = new AsyncLocalStorage<PriorReviewArchiveReader>();
 
+/** W1-T20425: the kept rows both archive reads below share with {@link reviewerTailHistory}: its holder and its steps, so one review's
+ *  read of an archive answers all three. Without them each review of an old PR unpacked every archive since it opened, and a
+ *  read that compaction interrupted began again from the first archive. */
+const reviewHistoryLines = (stateDir: string): ReturnType<typeof ledgerLineDigests> => ledgerLineDigests(stateDir, {
+  holder: "reviewer-tail-history", version: "1",
+  steps: ["review.posted", "review.semantic_incomplete", "shadow.review.semantic_incomplete", "review.recorded"],
+});
+
 /** W1-T9681: newest matching `review.posted` row; live file first, then archives, bounded by `created_at` (W1-T11340: an unbounded read hung a review for hours). */
 export async function priorPostedReviewRow(
   ledgerPath: string,
@@ -8041,7 +8049,7 @@ export async function priorPostedReviewRow(
     }
   }
   for await (const row of openLedgerUnion(stateDir, {
-    step: "review.posted", dedupe: false, ...(signal ? { signal } : {}),
+    step: "review.posted", dedupe: false, rotationLines: reviewHistoryLines(stateDir), ...(signal ? { signal } : {}),
     // The live file was read above; a bounded read opens only the PR's own lifetime of rotations.
     ...(bounded ? { afterRotation: rotationBeforeTime(fileNames, createdAt!), includeLive: false } : {}),
   })) {
@@ -8369,8 +8377,9 @@ export async function priorHeadReviewRows(
     row.step === "review.posted" && row.state === "failure" && reviewRowNamesPr(row, taskId, prUrl) &&
     !(typeof row.ts === "string" && Date.parse(row.ts) < created);
   const signal = opts.signal ?? reviewLaneCancellation.getStore();
-  const archived = await readLedgerUnionRecords(dirname(ledgerPath), {
-    step: "review.posted", includeLive: false, signal, where: matches,
+  const stateDir = dirname(ledgerPath);
+  const archived = await readLedgerUnionRecords(stateDir, {
+    step: "review.posted", includeLive: false, signal, where: matches, rotationLines: reviewHistoryLines(stateDir),
     selectRotation: (entry) => !(Date.parse(rotationStampIso(basename(entry.path)) ?? "") < created),
   });
   return [...archived, ...liveRows.filter(matches)];
