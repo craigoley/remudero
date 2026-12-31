@@ -9,7 +9,7 @@ import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import { readLedgerUnionRecordsSync, type LedgerUnionRecordRead } from "#src/lib/ledger-union.js";
 import { reconcilePrRecoveries, type RecoveryObservation } from "#src/lib/pr-recovery-record.js";
 import { createPrRecoveryRecorder, prRecoveryRecorder } from "#src/lib/pr-recovery-recorder.js";
-import { buildSweepEffects, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
+import { buildSweepEffects, prRecoveryHistory, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import type { Config } from "#src/lib/config.js";
 import type { Plan } from "#src/lib/plan.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
@@ -191,14 +191,14 @@ test("W1-T20064 criterion 5: an incomplete history read records nothing and does
 
 test("recovery uses real archive history, survives rotation and deduplicates across recorder instances", async t => {
   const ledger = writeLedger([], { scope: t });
-  const first = createPrRecoveryRecorder(ledger.path);
+  const first = createPrRecoveryRecorder(ledger.path, prRecoveryHistory());
   first.observe([observation()]);
   await first.settled();
   assert.equal(recoveryRows(ledger.dir).length, 1);
   assert.equal(existsSync(join(ledger.dir, "pr-recovery.lock.sqlite")), true);
   assert.equal(rotateLedger(ledger.path, { ceilingBytes: 1, retainedSteps: new Set() }).rotated, true);
-  const second = createPrRecoveryRecorder(ledger.path);
-  const third = createPrRecoveryRecorder(ledger.path);
+  const second = createPrRecoveryRecorder(ledger.path, prRecoveryHistory());
+  const third = createPrRecoveryRecorder(ledger.path, prRecoveryHistory());
   second.observe([observation()]);
   third.observe([observation()]);
   await second.settled();
@@ -217,7 +217,7 @@ test("a busy recovery lock and a damaged history are retried without leaking rej
   const ledger = writeLedger([], { scope: t });
   const lock = new DatabaseSync(join(ledger.dir, "pr-recovery.lock.sqlite"));
   lock.exec("BEGIN IMMEDIATE");
-  const recorder = createPrRecoveryRecorder(ledger.path);
+  const recorder = createPrRecoveryRecorder(ledger.path, prRecoveryHistory());
   recorder.observe([observation()]);
   await recorder.settled();
   assert.equal(recoveryRows(ledger.dir).length, 0);
@@ -234,7 +234,7 @@ test("a busy recovery lock and a damaged history are retried without leaking rej
 
 test("issue births end their exact-head recovery and an absent pull request closes from terminal history", async t => {
   const ledger = writeLedger([], { scope: t });
-  const recorder = createPrRecoveryRecorder(ledger.path);
+  const recorder = createPrRecoveryRecorder(ledger.path, prRecoveryHistory());
   recorder.observe([observation()]);
   await recorder.settled();
   const prUrl = "https://github.com/owner/repo/pull/11";
@@ -277,7 +277,7 @@ test("unknown blockers retain records, a positive clearance resolves them, and m
   assert.deepEqual(reconcilePrRecoveries({ priorRows: [], observed: [{ ...open, head_sha: "short" }], nowMs }).transitions, []);
   const ledger = writeLedger([{ step: "pr.recovery.opened", key: "damaged" }], { scope: t });
   t.mock.method(console, "error", () => {});
-  const recorder = createPrRecoveryRecorder(ledger.path);
+  const recorder = createPrRecoveryRecorder(ledger.path, prRecoveryHistory());
   recorder.observe([open]);
   await recorder.settled();
   assert.equal(recoveryRows(ledger.dir).length, 1, "the damaged record is retained and no replacement is appended");
@@ -290,9 +290,9 @@ test("production effects share the process recorder and dry runs hand it no obse
     ciGateRequired: [], log: () => {} });
   assert.equal(effects().observePrRecoveries, effects().observePrRecoveries);
   await runSweep([waitingPr()], { ...sweepDeps(ledger.path, effects().observePrRecoveries!), dryRun: true });
-  await prRecoveryRecorder(ledger.path).settled();
+  await prRecoveryRecorder(ledger.path, prRecoveryHistory).settled();
   assert.equal(existsSync(join(ledger.dir, "pr-recovery.lock.sqlite")), false);
   await runSweep([waitingPr()], sweepDeps(ledger.path, effects().observePrRecoveries!));
-  await prRecoveryRecorder(ledger.path).settled();
+  await prRecoveryRecorder(ledger.path, prRecoveryHistory).settled();
   assert.equal(recoveryRows(ledger.dir).filter(row => row.step === "pr.recovery.opened").length, 1);
 });

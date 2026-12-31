@@ -614,6 +614,8 @@ jobs:
                 cat plan-reading-selector.log
                 echo "W1-T3191 fast-lane: candidate validation failed — taking the complete source-CI fallback."
                 CLASS="SOURCE"
+                # "full" passes the W1-T3207 skip below. The coverage lane skips these diffs, so no other job tests them.
+                TEST_ONLY_RUN="full"
               fi
             fi
             if [ "$CLASS" = "SOURCE" ] && [ -n "$SUITES" ]; then
