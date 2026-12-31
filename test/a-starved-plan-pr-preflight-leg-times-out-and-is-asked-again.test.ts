@@ -20,6 +20,10 @@ import { fileURLToPath } from "node:url";
 import { waitForProcessGroupExit } from "../src/lib/in-tree-budget.js";
 import * as emitter from "../src/lib/plan-pr-emitter.js";
 import { gitRepo, type GitRepo } from "./helpers/git-repo.js";
+import { usePassThroughProofSandbox } from "#test/helpers/pass-through-proof-sandbox.js";
+
+// W1-T11763: these fixtures run their own tree's lint script, which only a host with the proof sandbox does.
+usePassThroughProofSandbox();
 
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
 const GREEN = { status: 0, output: "" };

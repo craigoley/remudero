@@ -3235,7 +3235,11 @@ function* attemptPlanPrMergeSteps(
       return yield* mergeDirectAfterPreflightSteps(prUrl, deps, preflight.evidence, preflight.checked);
     });
     return observation === undefined ? result : { ...result,
-      directMergePreflight: { remedy: "retry-later", ...result.directMergePreflight, planPrMergeability: observation } };
+      directMergePreflight: {
+        ...result.directMergePreflight,
+        remedy: result.outcome === "direct-merged" ? "direct-merge" : result.directMergePreflight?.remedy ?? "retry-later",
+        planPrMergeability: observation,
+      } };
   }
   let head = priorHeadSha;
   let elapsedMs = 0;
