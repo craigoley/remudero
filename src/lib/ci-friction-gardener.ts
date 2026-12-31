@@ -2587,8 +2587,10 @@ export function ciFrictionRecordVerdict(contents: string, label: string): { ok: 
     const { tasks } = loadPlanFromYaml(contents, label);
     if (tasks.length !== 1) return { ok: false, reason: `drafted shard must contain exactly one task (found ${tasks.length})` };
     const lint = machineShardLint(tasks[0]!);
-    return lint.some(v => v.severity === "block")
-      ? { ok: false, reason: lint.map(v => `${v.severity}:${v.name}`).join(", ") }
+    // Only what refuses the record is named: a warning beside a block is not a cause of the refusal.
+    const blocks = lint.filter(v => v.severity === "block");
+    return blocks.length > 0
+      ? { ok: false, reason: blocks.map(v => `${v.severity}:${v.name}`).join(", ") }
       : { ok: true, reason: "" };
   } catch (e) {
     return { ok: false, reason: `unparseable: ${(e as Error).message}` };
