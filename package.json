@@ -76,6 +76,7 @@
     "proof-dialect": "node --import tsx scripts/generate-proof-dialect.mjs",
     "macro-skills": "node --import tsx scripts/generate-macro-skills.mjs",
     "macro-skills:check": "node --import tsx scripts/generate-macro-skills.mjs --check",
+    "macro-skills:codex": "node --import tsx scripts/generate-macro-skills.mjs --codex-home",
     "capability-snapshot": "node --import tsx scripts/generate-capability-snapshot.mjs",
     "capability-snapshot:check": "node --import tsx scripts/generate-capability-snapshot.mjs --check",
     "spike": "node --import tsx src/spike.ts",
