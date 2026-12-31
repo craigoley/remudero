@@ -841,6 +841,7 @@ export function judgePrompt(packs: readonly EvidencePack[], records: readonly Cl
     `Review cost: ${bound.reviewMinutesPerShard === null ? "unmeasured" : `${bound.reviewMinutesPerShard.toFixed(1)} min per shard (${bound.reviewCostSource})`}. Larger predicted changes are kept first when a pass must defer moves.`,
     "",
     'Answer with one JSON object containing a "moves" array. Use {"moves":[]} if no move is justified.',
+    "A move id must be copied from the top-level id of a JSON object under QUEUED TASKS in this prompt. IDs mentioned only in facts or allowed_outcomes.unblocks_tasks are evidence, not move targets. Do not invent IDs or target tasks omitted from this prompt; if none of the listed tasks merits a move, return {\"moves\":[]}.",
     "Each move needs the task's exact string id, numeric priority, nonempty one-line reason, evidence array of ref strings, numeric expected_cost_of_delay (at least 0), and an expected_outcome object.",
     `${START_WINDOW_INSTRUCTION} For unblocks_tasks, ends_incidents, and unsticks_prs, copy only justified values from the corresponding allowed_outcomes array on the same task, preserving their JSON types. Use [] for each field with no justified values.`,
     "",
