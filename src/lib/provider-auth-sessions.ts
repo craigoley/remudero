@@ -489,6 +489,10 @@ export class ProviderAuthSessionStore {
       finishChild(record, "failed", "The new Codex sign-in could not read its account.");
       return;
     }
+    if (account.label === "unknown") {
+      finishChild(record, "failed", "The new Codex sign-in did not provide an account email.");
+      return;
+    }
     record.child = undefined;
     record.codexAccountLabel = account.label;
     try {
