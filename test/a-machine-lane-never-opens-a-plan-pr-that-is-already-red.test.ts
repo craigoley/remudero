@@ -31,6 +31,10 @@ import type { AddressInfo } from "node:net";
 import { gitRepo } from "./helpers/git-repo.js";
 // @ts-expect-error -- test executes the untyped executable module directly.
 import { classifyUnreadableOpenPrSurface } from "../scripts/task-id-existence-check.mjs";
+import { usePassThroughProofSandbox } from "#test/helpers/pass-through-proof-sandbox.js";
+
+// W1-T11763: these fixtures run their own tree's lint script, which only a host with the proof sandbox does.
+usePassThroughProofSandbox();
 
 // Namespace imports, so this file LOADS at a base that lacks these symbols and each test fails there by name — the
 // proof then discriminates instead of reading "discrimination unknown" off a module-load error.
@@ -216,6 +220,8 @@ test("the emitter loads in a source-only sandbox and reports the absent lint scr
     delete env.NODE_TEST_CONTEXT;
     const child = spawnSync(process.execPath, ["--import", "tsx", "--input-type=module", "--eval", `
       import { planPrPreflight, renderAcceptanceBlock } from './src/lib/plan-pr-emitter.ts';
+      import { setProofSandboxForTests } from './src/lib/review.ts';
+      setProofSandboxForTests({ mode: 'bwrap', binary: 'unused' });
       console.log(JSON.stringify({
         block: renderAcceptanceBlock([{ claim: 'filed', proof: 'grep: id in shard.yaml' }]),
         result: planPrPreflight({ cwd: process.cwd(), title: 'chore(plan): file a task', body: '' })
