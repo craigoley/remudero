@@ -20206,6 +20206,10 @@ function fleetWithheldStageIntervals(rows: ReadonlyArray<Record<string, unknown>
   return held;
 }
 
+/** The run-boundary step the stall clock reads from the archive reader; rotation already keeps it for rendering, and
+ *  a named constant states that this read is not a decision row to retain (DECISION_RELEVANT_LEDGER_STEPS is not widened). */
+const STAGE_STALL_RUN_START_STEP = "daemon.start";
+
 function stageStallInstanceHold(row: Readonly<Record<string, unknown>>): boolean {
   return row.step === "daemon.boot_held" ||
     ((row.step === "daemon.admission_held" || row.step === "daemon.sweep_light.held") &&
@@ -20225,7 +20229,7 @@ function stageStallEvidence(rows: Array<Record<string, unknown>>): Array<Record<
     if (typeof row.run_id !== "string" || !row.run_id.startsWith("DAEMON-") || !Number.isFinite(Date.parse(String(row.ts)))) continue;
     const prior = last.get(row.run_id);
     if (!prior || Date.parse(String(prior.ts)) <= Date.parse(String(row.ts))) last.set(row.run_id, row);
-    if (row.step === "daemon.start" || stageStallInstanceHold(row) || stageStallUnheld(row)) evidence.add(row);
+    if (row.step === STAGE_STALL_RUN_START_STEP || stageStallInstanceHold(row) || stageStallUnheld(row)) evidence.add(row);
   }
   return [...new Set([...evidence, ...last.values()])];
 }
@@ -20261,7 +20265,7 @@ function stageStallExcludedMs(rows: ReadonlyArray<Record<string, unknown>>, stag
       }
     }
     if (held !== undefined) kinds.instance_held.push([held, end]);
-    nextStart = run.find(({ row }) => row.step === "daemon.start")?.at ?? nextStart;
+    nextStart = run.find(({ row }) => row.step === STAGE_STALL_RUN_START_STEP)?.at ?? nextStart;
   }
   const covered: StageInterval[] = [];
   const excluded = { pr_withheld: 0, instance_down: 0, instance_held: 0 };

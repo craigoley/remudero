@@ -796,7 +796,6 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "daemon_selfrestart_for_freshness",
   "daemon.admission_held", // reportStuckStage also reads PAUSE/STOP holds through the stage's lifetime.
   "daemon.sweep_light.held", // reportStuckStage reads PAUSE/STOP rows; isStageStallHold filters other refusals.
-  "daemon.start", // reportStuckStage reads run boundaries; the existing render window still applies, with an archive fallback.
   "daemon.detached_action_abandoned", // restartCycleRow uses the bounded age after admission cancellation removes the wait row.
   "daemon.blocked_on_loaded_code", // W1-T15462: restartCycleRow sums its intervals into blocked_on_loaded_code_ms.
   "daemon.restart_cycle",
