@@ -3,7 +3,18 @@ import { test } from "node:test";
 
 import { isDependencyDeclarationPath, offendingFiles } from "#src/lib/dep-review.js";
 // @ts-expect-error The executable gate is an .mjs module outside tsconfig.
-import { evaluateHeadIdentityGate } from "#scripts/head-identity-gate.mjs";
+import { evaluateHeadIdentityGate, isDependencyDeclarationPath as isHeadDependencyDeclarationPath } from "#scripts/head-identity-gate.mjs";
+
+test("dependency review and the head gate agree on the existing declaration boundary", () => {
+  for (const path of ["deploy/package.json", "deploy/package-lock.json", "deploy/Dockerfile", ".nvmrc", "package.json", "packages/api-client/package.json"]) {
+    assert.equal(isDependencyDeclarationPath(path), true, path);
+    assert.equal(isHeadDependencyDeclarationPath(path), true, path);
+  }
+  for (const path of ["deploy/edge-heal.sh", "deploy/entrypoint.sh", "deploy/other/Dockerfile", "test/fixtures/onboard/repo/package.json"]) {
+    assert.equal(isDependencyDeclarationPath(path), false, path);
+    assert.equal(isHeadDependencyDeclarationPath(path), false, path);
+  }
+});
 
 test("W1-T10845 criterion 2: test/review/a-cloudflared-pin-bump-is-a-dependency-only-pr.test.ts admits only the cloudflared pin bump", () => {
   const pin = "deploy/cloudflared/Dockerfile";

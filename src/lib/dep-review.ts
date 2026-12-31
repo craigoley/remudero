@@ -458,9 +458,24 @@ export function overallSemverLevel(title: string, body: string): SemverLevel {
 
 // ── Diff confinement: manifest/lockfile allowlist ───────────────────────
 
-import { isDependencyDeclarationPath } from "./head-shapes.js";
-// The shared allowlist includes deploy/cloudflared/Dockerfile; deploy scripts remain outside it.
-export { declaredWorkspaceGlobs, isDependencyDeclarationPath, isManifestPath } from "./head-shapes.js";
+import { isManifestPath } from "./head-shapes.js";
+export { declaredWorkspaceGlobs, isManifestPath } from "./head-shapes.js";
+
+// Keep the pin explicit here and in the lightweight head gate's declarations.
+const DEPLOY_DEPENDENCY_DECLARATIONS = new Set([
+  "deploy/package.json",
+  "deploy/package-lock.json",
+  "deploy/Dockerfile",
+  "deploy/cloudflared/Dockerfile",
+  ".nvmrc",
+]);
+
+export function isDependencyDeclarationPath(
+  path: string,
+  readRootManifest: () => string = () => readFileSync("package.json", "utf8"),
+): boolean {
+  return DEPLOY_DEPENDENCY_DECLARATIONS.has(path) || isManifestPath(path, readRootManifest);
+}
 
 /**
  * Changed file paths out of a unified diff, deduped. A plain modification shows
