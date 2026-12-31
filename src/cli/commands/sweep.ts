@@ -35,7 +35,7 @@ import { riskJudgePlanContextDigestFor } from "../../lib/risk-judge.js";
 import { findTaskInCatalogs, opsFixTaskContextDigest } from "../../lib/task-lookup.js";
 import { verdictToCarryOver, type CurrentReviewContract } from "../../lib/review-evidence-record.js";
 import { usesUntaskedReviewMetadata } from "../../lib/untasked-review.js";
-import { armIfVerdictPermitsAsync, fixRebaseMergeFactsFromRest, ghUpdateBranch, logArmAttribution, mergedHeadDeps, mergeTargetFromPrUrl, readHeadShaRest } from "../../lib/arm-auto-merge.js";
+import { armIfVerdictPermitsAsync, fixRebaseMergeFactsFromRest, ghUpdateBranch, logArmAttribution, mergedHeadDeps, mergeTargetFromPrUrl, readHeadShaRest, verdictArmDeps } from "../../lib/arm-auto-merge.js";
 import { reviewLedgerLegibilityFields, fetchPrLifecycle, fetchPrLifecycleAsync, postReviewPending, postReviewStatusGuarded } from "../../lib/review.js";
 import { applyMergeProbeEvidence, defaultMergeProbeGit, mergedHeadTypechecks, probeHeadAgainstMain, probeOpenPrMerges, type MergeProbeGit } from "../../lib/merge-probe.js";
 import { registerMergedTreeTypecheck } from "../../lib/merged-head-check.js";
@@ -428,10 +428,13 @@ export function buildSweepEffects(
     const armKeptPass = async (kept: ReviewVerdict): Promise<void> => {
       if (kept.state !== "success") return;
       try {
-        await armIfVerdictPermitsAsync(kept, { ...reviewedHeadArmContext({ owner: deps.owner, repo: deps.repo, prUrl: pr.prUrl,
+        const ctx = { ...reviewedHeadArmContext({ owner: deps.owner, repo: deps.repo, prUrl: pr.prUrl,
           taskId: reviewLedgerKeyFor(pr.taskId, pr.prNumber), headSha: pr.headSha, ledgerPath: deps.ledgerPath, headRefName: pr.headRefName,
-          log: deps.log, runId: reuseRunId, reviewAttemptId, repoMode: deps.repoMode }), isDraft: pr.isDraft },
-        deps.armImpl === undefined ? {} : { arm: (prUrl, taskId) => deps.armImpl!(prUrl, taskId) });
+          log: deps.log, runId: reuseRunId, reviewAttemptId, repoMode: deps.repoMode }), isDraft: pr.isDraft };
+        // The pass's own arm gets what the default one has. Without this review's run ids its branch update waited on this
+        // review's own hold: 13 of the 23 `automerge.direct_merge_update_failed` rows in the week to 2026-12-23 (W1-T18298).
+        await armIfVerdictPermitsAsync(kept, ctx, deps.armImpl === undefined ? {} : { arm: (prUrl, taskId) =>
+          deps.armImpl!(prUrl, taskId, { ...verdictArmDeps(ctx), requireSweepLedger: true }, pr.isDraft) });
       } catch (error) {
         const reason = String((error as Error)?.message ?? error);
         logArmAttribution(deps.log, "arm-error-ignored", pr.prUrl, reviewLedgerKeyFor(pr.taskId, pr.prNumber), "review", { reason, error: reason, head_sha: pr.headSha });
