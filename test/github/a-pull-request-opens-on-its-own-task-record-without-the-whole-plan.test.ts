@@ -24,7 +24,7 @@ function committed(t: TestContext, files: Record<string, string>) {
   repo.git("add", "-A");
   repo.git("commit", "-q", "-m", "chore: plan");
   let loads = 0;
-  const read = (id: string) => filedTaskRecord(id, repo.dir, (path) => { loads += 1; return loadPlan(path); });
+  const read = (id: string) => filedTaskRecord(id, repo.dir, (task, root) => { loads += 1; return loadPlan(join(root, TASKS)).byId.get(task); });
   return { dir: repo.dir, read, loads: () => loads, planFile: join(repo.dir, TASKS) };
 }
 

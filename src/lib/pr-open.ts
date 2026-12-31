@@ -932,16 +932,16 @@ const holdsPlanRecords = (path: string): boolean => path === PLAN_FILE || (dirna
  * answer alone (no committed plan, a file git cannot read or the schema refuses, one id in two records) goes to the full load,
  * which then answers or refuses in its own words.
  */
-export async function filedTaskRecord(taskId: string, repoRoot: string, load: typeof loadPlan = loadPlan): Promise<Task | undefined> {
+export async function filedTaskRecord(taskId: string, repoRoot: string, fullLoad = taskInWholePlan): Promise<Task | undefined> {
   try {
     const found = await recordsAtHead(taskId, repoRoot);
     if (found !== undefined && found.length < 2) return found[0];
   } catch (error) { void error; /* the full load reads the same record from the files and names what is wrong with it */ }
-  return taskInWholePlan(taskId, repoRoot, load);
+  return fullLoad(taskId, repoRoot);
 }
 
-const taskInWholePlan = (taskId: string, repoRoot: string, load: typeof loadPlan = loadPlan): Task | undefined =>
-  load(join(repoRoot, PLAN_FILE)).tasks.find((candidate) => candidate.id === taskId);
+const taskInWholePlan = (taskId: string, repoRoot: string): Task | undefined =>
+  loadPlan(join(repoRoot, PLAN_FILE)).tasks.find((candidate) => candidate.id === taskId);
 
 /** Answers the task's record as it was read, or throws what that read threw, so each caller refuses in its own order. */
 type FiledTaskReader = () => Task | undefined;
