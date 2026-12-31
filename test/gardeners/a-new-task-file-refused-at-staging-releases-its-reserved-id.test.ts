@@ -227,7 +227,8 @@ test("W1-T12456 criterion 2: a failed holder search for a preflight-refused new 
       w.verdicts.set(id, RED);
       let searches = 0;
       w.options.gitAsync = async (args, opts) => {
-        if (args[0] === "grep") {
+        // W1-T20373: the listing (-L) that proves a "no match" is answered by the real git.
+        if (args[0] === "grep" && args[1] !== "-L") {
           searches++;
           throw Object.assign(new Error(name), error);
         }

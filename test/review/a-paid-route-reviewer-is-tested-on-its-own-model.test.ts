@@ -9,9 +9,12 @@ import { systemClock } from "#src/lib/clock.js";
 import type { Config, WorkerProviderId } from "#src/lib/config.js";
 import { appendLedger } from "#src/lib/ledger.js";
 import { resolveMount } from "#src/lib/mounts.js";
+import { requiredSemanticDecisionDigest } from "#src/lib/required-semantic-review.js";
+import { reviewDecisionDigest } from "#src/lib/review.js";
 import { reviewMounts } from "#src/lib/review-triage.js";
 import * as cal from "#src/lib/reviewer-calibration.js";
 import { reviewerShadowStep } from "#src/lib/reviewer-health.js";
+import { shadowJudgeSampled } from "#src/lib/shadow-judge.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { openWeightAllowancePath, type ProviderCapacity } from "#src/lib/worker-provider.js";
 import { cashCanServeToolSurface, createClaudeExecutableCache, spawnWorker, type WorkerResult } from "#src/lib/worker.js";
@@ -24,6 +27,17 @@ import { reviewOptionFlags, reviewOptionsFromFlags, runReview } from "#test/help
 
 const URL = "https://github.com/acme/remudero/pull/12";
 const LUNA = "gpt-6-luna";
+const DIFF = "diff --git a/src/marker.ts b/src/marker.ts\n--- /dev/null\n+++ b/src/marker.ts\n@@ -0,0 +1 @@\n+export const READY = true;\n";
+const TASK = { id: "W1-T1", files: ["src/marker.ts"], acceptance: [{ claim: "ready", proof: "grep: READY in src/marker.ts" }], risk: "medium" as const, budget_usd: 0.5 };
+
+const drawsComparingReviewer = (headSha: string, report: string): boolean => shadowJudgeSampled(`review:${URL}:${headSha}:${requiredSemanticDecisionDigest(
+  reviewDecisionDigest({ headSha, diff: DIFF, report, body: report, acceptance: TASK.acceptance, declaredFiles: TASK.files }), true)}`);
+
+/** A report that draws no second, comparing reviewer: 1 review in 20 does, by a hash of the head, and each run commits a new head. */
+function reportFor(headSha: string): string {
+  for (let n = 0; n < 1000; n++) if (!drawsComparingReviewer(headSha, `report ${n}`)) return `report ${n}`;
+  return assert.fail("no fixture report avoided the comparing reviewer");
+}
 
 /** One shadow review whose reviewer mount is `provider`:`model`, on a day whose cash allowance is spent up to `spentUsd` of $10. */
 async function shadowReview(t: TestContext, mount: { provider: "cash" | "codex"; model: string }, spentUsd: number,
@@ -34,6 +48,7 @@ async function shadowReview(t: TestContext, mount: { provider: "cash" | "codex";
   repo.git("add", "src/marker.ts");
   repo.git("commit", "-qm", "reviewed source");
   const head = repo.git("rev-parse", "HEAD");
+  const report = reportFor(head);
   const root = ownedFixtureDir(t, "cash-pin-root").dir;
   const config = {
     root, installRoot: REPO_ROOT, claudeBin: "/unused", workerHomeRoot: join(root, "worker-home"), dailyCapUsd: { normal: 10, squeezed: 10 },
@@ -55,16 +70,14 @@ async function shadowReview(t: TestContext, mount: { provider: "cash" | "codex";
   });
   const idle = (provider: "claude" | "codex"): ProviderCapacity => ({ provider, readable: true, windows: [{ name: "weekly", usedPercent: 10 }],
     ...(provider === "codex" ? { model: "gpt-6-sol", effort: "high" } : {}) });
-  const diff = "diff --git a/src/marker.ts b/src/marker.ts\n--- /dev/null\n+++ b/src/marker.ts\n@@ -0,0 +1 @@\n+export const READY = true;\n";
   const shim = ghShim([
-    { when: "pulls/12", stdout: JSON.stringify({ number: 12, state: "open", body: "report", head: { ref: "fixture", sha: head }, html_url: URL }) },
-    { when: "pr diff", stdout: diff }, { when: "/statuses?", stdout: "[[]]" }, { when: "api", stdout: "{}" },
+    { when: "pulls/12", stdout: JSON.stringify({ number: 12, state: "open", body: report, head: { ref: "fixture", sha: head }, html_url: URL }) },
+    { when: "pr diff", stdout: DIFF }, { when: "/statuses?", stdout: "[[]]" }, { when: "api", stdout: "{}" },
   ], { parent: ownedFixtureDir(t, "cash-pin-gh").dir });
   const previousPath = process.env.PATH;
   process.env.PATH = `${shim.dir}:${previousPath ?? ""}`;
   try {
-    await runReview({ owner: "acme", repo: "remudero", prUrl: URL, report: "report",
-      task: { id: "W1-T1", files: ["src/marker.ts"], acceptance: [{ claim: "ready", proof: "grep: READY in src/marker.ts" }], risk: "medium", budget_usd: 0.5 },
+    await runReview({ owner: "acme", repo: "remudero", prUrl: URL, report, task: TASK,
       settingsFile: join(REPO_ROOT, "settings", "worker.json"), config, requireSemanticReview: true, headCheckoutDir: repo.dir, ledgerPath: ledger.path, runId: "case",
       ...(excludeProviders ? { excludeProviders } : {}),
       reviewerQueryFn: () => { subscriptionRuns++; throw new Error("Claude Code was asked for the pinned model"); },
@@ -92,8 +105,15 @@ async function shadowReview(t: TestContext, mount: { provider: "cash" | "codex";
     process.env.PATH = previousPath;
   }
   const rows = readLedgerLines(ledger.path) as Array<Record<string, unknown>>;
+  assert.deepEqual(rows.filter((row) => String(row.step).includes("shadow_judge.")), [], "no comparing reviewer ran beside the one under test");
   return { cash, subscriptionRuns, reviewerError: rows.find((row) => row.step === "shadow.review.reviewer.error")?.error, result: cal.calibrationCaseResult({ headSha: head }, mount, rows, { code: 0 }) };
 }
+
+test("no commit id makes these cases draw a second, comparing reviewer", () => {
+  const heads = Array.from({ length: 400 }, (_, n) => n.toString(16).padStart(40, "0"));
+  assert.ok(heads.some((head) => drawsComparingReviewer(head, "report")), "control: with one fixed report, some commit ids do");
+  assert.deepEqual(heads.filter((head) => drawsComparingReviewer(head, reportFor(head))), []);
+});
 
 test("a known-answer review of a paid-route reviewer runs that model with the paid route's tools and gives a verdict", async (t) => {
   const seen = await shadowReview(t, { provider: "cash", model: LUNA }, 0.01);

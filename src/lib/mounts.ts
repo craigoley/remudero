@@ -241,8 +241,20 @@ export interface CapabilityLadder {
    * and only while the preferred provider has headroom. Absent means no role has a preference.
    */
   rolePreference?: Partial<Record<RoutingRole, "claude" | "codex">>;
+  /** W1-T20385: capability -> the share of its builds that leave {@link providerPreference} for the headroom auction. */
+  preferenceCohort?: Record<string, PreferenceCohort>;
   /** Capabilities that run ONLY on a subscription: never cash, never API-key billing. */
   subscriptionOnly?: string[];
+}
+
+/** W1-T20385: a fixed sample of builds whose capability preference stands aside while the other subscription has room to spare. */
+export interface PreferenceCohort {
+  /** Names the sample: a new id draws new tasks. */
+  id: string;
+  /** The share of tasks in the sample, from 0 (none) to 1. */
+  share: number;
+  /** What the other subscription must have left in every window, in percent, so that its reviews keep their room. */
+  reviewReservePercent: number;
 }
 
 /** W1-T12172: the worker roles the router can tell apart at a spawn. A role outside this list cannot hold a preference. */
@@ -667,7 +679,7 @@ function enforceTierInvariant(m: Mounts, thinkingDefault?: string): void {
 
 /** Every key {@link parseCapabilities} reads under `capabilities`. It types that function's `raw`, so reading a key missing here does not compile. */
 const CAPABILITY_KEYS = [
-  "ladder", "claude", "claude_candidates", "claude_alias_lead", "codex", "cash", "openweight", "provider_preference", "role_preference", "subscription_only",
+  "ladder", "claude", "claude_candidates", "claude_alias_lead", "codex", "cash", "openweight", "provider_preference", "preference_cohort", "role_preference", "subscription_only",
 ] as const;
 
 /**
@@ -836,6 +848,21 @@ function parseCapabilities(
     }
   }
 
+  let preferenceCohort: Record<string, PreferenceCohort> | undefined;
+  if (raw.preference_cohort !== undefined) {
+    if (!isObject(raw.preference_cohort)) throw new MountsError("'capabilities.preference_cohort' must be a mapping of capability -> cohort.");
+    preferenceCohort = {};
+    for (const [capability, row] of Object.entries(raw.preference_cohort)) {
+      const at = `'capabilities.preference_cohort.${capability}'`;
+      if (!(capability in ladder)) throw new MountsError(`${at} names a capability the ladder does not declare.`);
+      const { id, share, review_reserve_percent: reserve } = isObject(row) ? row : {};
+      if (typeof id !== "string" || id === "") throw new MountsError(`${at} needs an id.`);
+      if (typeof share !== "number" || !(share >= 0 && share <= 1)) throw new MountsError(`${at} needs a share from 0 to 1.`);
+      if (typeof reserve !== "number" || !(reserve >= 0 && reserve < 100)) throw new MountsError(`${at} needs a review_reserve_percent from 0 to under 100.`);
+      preferenceCohort[capability] = { id, share, reviewReservePercent: reserve };
+    }
+  }
+
   let rolePreference: Partial<Record<RoutingRole, "claude" | "codex">> | undefined;
   if (raw.role_preference !== undefined) {
     if (!isObject(raw.role_preference)) {
@@ -878,6 +905,7 @@ function parseCapabilities(
     codex,
     ...(cash ? { cash, openweight: cash } : {}),
     ...(providerPreference ? { providerPreference } : {}),
+    ...(preferenceCohort ? { preferenceCohort } : {}),
     ...(rolePreference ? { rolePreference } : {}),
     ...(subscriptionOnly ? { subscriptionOnly } : {}),
   };

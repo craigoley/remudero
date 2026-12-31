@@ -34,7 +34,7 @@ export const HOST_VIEW_NAME = "host";
 export const HOST_VIEW_VERSION = 1;
 /** The probe cadence (design §1.1: "probe every 60 s"); `host-probe:` is judged stale after three of them. */
 export const HOST_PROBE_INTERVAL_MS = 60_000;
-/** The home instance's probe source: its as-of is the instant the view read the host's files. */
+/** The home instance's probe source: its as-of is the instant before the view reads the host's files. */
 const HOST_PROBE_SOURCE = "host-probe:core";
 /**
  * W1-T18535: the source `gauges` and `selfMeasurement` are read from, as of the newest reading in the body. Every
@@ -237,7 +237,7 @@ export function createHostView(opts: HostViewOptions): {
           parts,
           ...(diskFreeBytes !== undefined ? { diskFreeBytes } : {}),
           sources: [
-            { name: `host-probe:${instance}`, asOf: clock.iso(), state: "fresh" },
+            { name: `host-probe:${instance}`, asOf: readingsAsOf, state: "fresh" },
             { name: `account:${instance}`, asOf: usage.usageAsOf ?? null, ...(usage.usageUnknownReason ? { state: "stale", reason: `account usage ${usage.usageUnknownReason}` } : { state: "fresh" }) },
             opts.ledgerSource(home.state, now),
           ],

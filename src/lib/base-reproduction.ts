@@ -8,6 +8,8 @@ export interface BaseProbeFile {
   duration_ms: number;
   cached: boolean;
   reason?: string;
+  /** The failing tests the probe ran by name. Absent: it ran the whole file. A pass answers only for these tests. */
+  tests?: string[];
 }
 export type BaseProbeResult = readonly BaseProbeFile[] & { setup_error?: string; reason?: string };
 export const BASE_REPRODUCTION_MAX_FILES = 64; // PRIMARY CONTROL: bound probe work and row size.
@@ -126,17 +128,42 @@ export function failingRuleSuitesFromCiFailures(failures: readonly Failure[]): s
   return [...new Set(suites.map((suite) => posix.normalize(suite)).filter((suite) => /^test\/.+\.test\.ts$/.test(suite)))];
 }
 
+/** A checkout-relative `.test.ts` path out of any path that holds one. */
+function probedTestFile(path: string): string | undefined {
+  const start = path.search(/(?:^|\/)test\//);
+  if (start < 0) return undefined;
+  const file = posix.normalize(path.slice(start).replace(/^\//, ""));
+  // W1-T7848: the probe runs only `.test.ts` suites, so any other path would grade the whole set unrunnable.
+  return file.startsWith("test/") && file.endsWith(".test.ts") ? file : undefined;
+}
+
+/** The failing tests CI's own log names in each file, so main can be asked about those tests alone. A file is left out when a
+ *  failure that names it carries no location, or is the file itself failing to load: its failing tests are then not all known. */
+export function failingTestTitles(failures: readonly Failure[]): Map<string, string[]> {
+  const titles = new Map<string, Set<string>>();
+  const unnamed: string[] = [];
+  for (const { logTail } of failures) for (const failure of topLevelTapFailures(logTail)) {
+    const file = failure.location === undefined ? undefined
+      : probedTestFile(failure.location.replace(/^file:\/\//, "").replaceAll("\\", "/"));
+    if (file === undefined || failure.test === "" || failure.test.endsWith(".test.ts")) unnamed.push(failure.lines.join("\n"));
+    else titles.set(file, (titles.get(file) ?? new Set()).add(failure.test.replace(/\\([\\#])/g, "$1")));
+  }
+  return new Map([...titles].filter(([file]) => !unnamed.some((text) => text.includes(file)))
+    .map(([file, names]) => [file, [...names].sort()]));
+}
+
+/** Whether a recorded probe answers for these failures: a whole-file run and any failure do, and a pass of named tests does
+ *  only while every failing test of the file is among them. */
+export function probeAnswers(probe: BaseProbeFile, titles: ReadonlyMap<string, readonly string[]>): boolean {
+  if (probe.tests === undefined || probe.outcome !== "passes") return true;
+  return titles.get(probe.file)?.every((title) => probe.tests!.includes(title)) === true;
+}
+
 export function baseReproductionFiles(failures: readonly Failure[]): string[] {
   const named = failingRuleSuitesFromCiFailures(failures);
   // A rule-checks red whose log names its failed suites probes only those; one without the line keeps today's read.
   const read = named.length === 0 ? failures : failures.filter((failure) => failure.name !== RULE_CHECKS_CHECK);
-  const files = failingTestFilesFromCiFailures(read).flatMap((path) => {
-    const start = path.search(/(?:^|\/)test\//);
-    if (start < 0) return [];
-    const file = posix.normalize(path.slice(start).replace(/^\//, ""));
-    // W1-T7848: the probe runs only `.test.ts` suites, so any other path would grade the whole set unrunnable.
-    return file.startsWith("test/") && file.endsWith(".test.ts") ? [file] : [];
-  });
+  const files = failingTestFilesFromCiFailures(read).flatMap((path) => probedTestFile(path) ?? []);
   return [...new Set([...named, ...files])];
 }
 
@@ -156,6 +183,22 @@ export function probeCacheKey(mainSha: string, file: string): string {
   return `${mainSha}:${file}`;
 }
 
+/** Keeps a probe for later readers. A pass of named tests never replaces a whole-file answer, which says more, and adds its
+ *  tests to an earlier pass of others at the same main. */
+export function rememberProbe(cache: Map<string, BaseProbeFile>, mainSha: string, probe: BaseProbeFile): void {
+  const key = probeCacheKey(mainSha, probe.file);
+  const held = cache.get(key);
+  if (probe.tests === undefined || probe.outcome !== "passes" || held === undefined || held.outcome === "unrunnable") cache.set(key, probe);
+  else if (held.tests !== undefined && held.outcome === "passes") cache.set(key, { ...probe, tests: [...new Set([...held.tests, ...probe.tests])].sort() });
+}
+
+/** The recorded probes that answer for one pull request's failures. */
+export function probesFor(cache: ReadonlyMap<string, BaseProbeFile>, failures: readonly Failure[]): ReadonlyMap<string, BaseProbeFile> {
+  if (![...cache.values()].some((probe) => probe.tests !== undefined)) return cache;
+  const titles = failingTestTitles(failures);
+  return new Map([...cache].filter(([, probe]) => probeAnswers(probe, titles)));
+}
+
 export function probeCacheFromLedger(lines: readonly Row[]): Map<string, BaseProbeFile> {
   const cache = new Map<string, BaseProbeFile>();
   for (const line of lines) {
@@ -163,9 +206,10 @@ export function probeCacheFromLedger(lines: readonly Row[]): Map<string, BasePro
         typeof line.setup_error === "string") continue;
     for (const probe of line.files) {
       if (!probe || typeof probe.file !== "string" || !["fails", "passes", "absent", "unrunnable"].includes(probe.outcome)) continue;
-      cache.set(probeCacheKey(line.main_sha, probe.file), {
+      rememberProbe(cache, line.main_sha, {
         file: probe.file, outcome: probe.outcome, duration_ms: typeof probe.duration_ms === "number" ? probe.duration_ms : 0,
         cached: true, ...(typeof probe.reason === "string" ? { reason: boundedBaseProbeReason(probe.reason) } : {}),
+        ...(Array.isArray(probe.tests) ? { tests: probe.tests.map(String) } : {}),
       });
     }
   }

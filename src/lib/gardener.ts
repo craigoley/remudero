@@ -76,6 +76,8 @@ export interface GardenState<C extends string> {
   refusedActions?: Record<string, RefusedGardenAction>;
   /** W1-T14640: the actions of a refused landing of several, not yet told apart: the next drafts bisect them. */
   refusedSuspects?: { keys: string[]; at: string };
+  /** W1-T20367: since when each class has had something to do and landed nothing ({@link gardenTrialDue}). */
+  idleSince?: Partial<Record<C, string>>;
   /** W1-T12221: the last land's files wait for the shared landing PR of task files. No class acts while they
    *  wait; the landing PR that later carries them becomes `pending`. */
   waiting?: { paths: string[]; stateRoot: string; actionClass: C; baseline: Outcome; targets?: GardenTarget<C>[]; since: string };
@@ -750,22 +752,40 @@ function gardenActionShard(target: string, paths: readonly string[]): string | u
 }
 
 /** W1-T14640: what a refused action's record is matched on: its shard's bytes in the planning checkout, or itself. */
-function refusedActionBlob(repoRoot: string, action: GardenAction<string>, path: string | undefined): string {
+function refusedActionBlob(repoRoot: string, action: GardenAction<string> | undefined, path: string | undefined): string {
   const h = createHash("sha256");
   if (path === undefined) h.update(`action\0${JSON.stringify(action)}`);
   else h.update(`shard\0${path}\0${existsSync(join(repoRoot, path)) ? readFileSync(join(repoRoot, path), "utf8") : "\u0001absent"}`);
   return h.digest("hex");
 }
 
+/** How long a refused new record is left out before it is tried again (W1-T20379). A refused edit is tried again once its shard
+ *  changes, but a record that was never filed has no shard to change, while the drafter, the check or the plan may have. */
+export const GARDEN_REFUSAL_RETRY_MS = 3 * 24 * 3_600_000;
+
+/** Whether a refusal still holds back `action`, or with none any filing under its key that has a shard of its own. */
+const refusalHolds = (r: RefusedGardenAction | undefined, action: GardenAction<string> | undefined, repoRoot: string, now: number): r is RefusedGardenAction =>
+  r !== undefined && r.blob === refusedActionBlob(repoRoot, action, r.path) &&
+  !(r.path !== undefined && !existsSync(join(repoRoot, r.path)) && now - Date.parse(r.at) >= GARDEN_REFUSAL_RETRY_MS);
+
+/** W1-T20379: when the filing for `origin` was refused, while that refusal still holds it back. A garden that offers one finding a
+ *  pass asks this, so it goes on to its next finding. An unreadable state fails the pass, as it does everywhere else. */
+export function gardenRefusedAt(deps: Pick<GardenerDeps, "stateDir" | "repoRoot" | "clock">, name: string): (origin: string) => string | undefined {
+  const records = readGardenState(gardenStatePath(deps.stateDir, name), []).refusedActions ?? {};
+  const now = (deps.clock ?? systemClock).now();
+  return (origin) => {
+    const r = records[origin];
+    // A record with no shard is matched on the whole action, and its redraft is judged by its bytes.
+    return r?.path !== undefined && refusalHolds(r, undefined, deps.repoRoot, now) ? r.at : undefined;
+  };
+}
+
 /** W1-T14640: of one class's actions, those on offer to a draft. An action a refused landing was attributed to is
  *  left out while its record matches — except a lone action with no shard of its own, whose redraft the byte guard
  *  judges as before. */
-function gardenOffered<C extends string, A extends GardenAction<C>>(actions: A[], state: GardenState<C>, repoRoot: string): { offered: A[]; dropped: string[] } {
+function gardenOffered<C extends string, A extends GardenAction<C>>(actions: A[], state: GardenState<C>, repoRoot: string, now: number): { offered: A[]; dropped: string[] } {
   const records = state.refusedActions ?? {};
-  const refused = (a: A): boolean => {
-    const r = records[gardenActionKey(a)];
-    return r !== undefined && r.blob === refusedActionBlob(repoRoot, a, r.path);
-  };
+  const refused = (a: A): boolean => refusalHolds(records[gardenActionKey(a)], a, repoRoot, now);
   const open = actions.filter((a) => !refused(a));
   const lone = open.length === 0 && actions.length === 1 && records[gardenActionKey(actions[0]!)]!.path === undefined;
   return lone ? { offered: actions, dropped: [] } : { offered: open, dropped: actions.filter(refused).map(gardenActionKey) };
@@ -773,8 +793,8 @@ function gardenOffered<C extends string, A extends GardenAction<C>>(actions: A[]
 
 /** W1-T14640: the actions a pass drafts: those on offer, or while a refused landing's actions are suspects, the first
  *  half of the suspects still on offer (log2(n) drafts). */
-function gardenDraft<C extends string, A extends GardenAction<C>>(plan: GardenPlan<C, A>, state: GardenState<C>, repoRoot: string): { plan: GardenPlan<C, A>; dropped: string[]; bisecting: boolean } {
-  const { offered, dropped } = gardenOffered(plan.actions, state, repoRoot);
+function gardenDraft<C extends string, A extends GardenAction<C>>(plan: GardenPlan<C, A>, state: GardenState<C>, repoRoot: string, now: number): { plan: GardenPlan<C, A>; dropped: string[]; bisecting: boolean } {
+  const { offered, dropped } = gardenOffered(plan.actions, state, repoRoot, now);
   const suspects = new Set(state.refusedSuspects?.keys ?? []);
   const suspected = offered.filter((a) => suspects.has(gardenActionKey(a)));
   const actions = suspected.length > 0 ? suspected.slice(0, Math.ceil(suspected.length / 2)) : offered;
@@ -1063,6 +1083,9 @@ export interface GardenSpec<C extends string, I, A extends GardenAction<C>, W ex
   metric?: (inventory: I, actionClass: C) => Outcome;
   /** Every action any class could take now. Called after the class draws, with the same rng and class records. */
   candidates: (inventory: I, rng: () => number, declined?: readonly DeclinedGardenTarget<string>[], classes?: Readonly<GardenState<C>["classes"]>) => A[];
+  /** W1-T20379: the origins a garden of one finding a pass left out because their filing was refused ({@link gardenRefusedAt}). They
+   *  are still in the inventory, so their records and their ids are kept. */
+  setAside?: (inventory: I) => readonly string[];
   /** W1-T15073: an action that cannot wait on a draw (a deadline, not a preference). When a candidate
    *  satisfies it, that candidate's class acts this pass whatever the classes drew. */
   preempt?: (action: A) => boolean;
@@ -1135,6 +1158,7 @@ function gardenStateFault(parsed: unknown): string | undefined {
   }
   if (declinedTargets !== undefined && (!Array.isArray(declinedTargets) || !declinedTargets.every(isDeclined))) return "`declinedTargets` is not a list of declined targets";
   if (parsed.pendingRecordedAt !== undefined && (typeof parsed.pendingRecordedAt !== "string" || !Number.isFinite(Date.parse(parsed.pendingRecordedAt)))) return "`pendingRecordedAt` is not a timestamp";
+  if (parsed.idleSince !== undefined && (!isRecord(parsed.idleSince) || !Object.values(parsed.idleSince).every((v) => typeof v === "string" && Number.isFinite(Date.parse(v))))) return "`idleSince` is not a timestamp per class";
   if (lastPass !== undefined && (!isRecord(lastPass) || typeof lastPass.fingerprint !== "string" || (lastPass.landed !== undefined && typeof lastPass.landed !== "string"))) return "`lastPass` is not a fingerprint";
   if (lastCheap !== undefined && typeof lastCheap !== "string") return "`lastCheap` is not a string";
   if (filingFailures !== undefined && (!isRecord(filingFailures) || !isCount(filingFailures.count) || typeof filingFailures.lastAt !== "string" || typeof filingFailures.reason !== "string")) return "`filingFailures` is malformed";
@@ -1246,6 +1270,30 @@ function metricOf<C extends string, I>(spec: { name: string; metric?: (inventory
 }
 
 /**
+ * How long a class may have something to do and land nothing before it gets one turn whatever its record says (W1-T20367).
+ * A class learns only from what it lands, so without this a run of debits would end its evidence, and with it the class.
+ */
+export const GARDEN_TRIAL_AFTER_MS = 3 * 24 * 3_600_000;
+
+/** The class that has waited longest past {@link GARDEN_TRIAL_AFTER_MS}, if any. A class judged by a decision is never due:
+ *  its debit is a person closing its PR, which is a no and not a poor measurement. */
+export function gardenTrialDue<C extends string>(
+  spec: Pick<GardenSpec<C, never, GardenAction<C>, GardenCheckout>, "classes" | "review" | "decision" | "measuredLater">, state: GardenState<C>, now: number): C | undefined {
+  const waited = (c: C) => now - Date.parse(state.idleSince?.[c] ?? "");
+  return spec.classes.filter((c) => (spec.measuredLater?.includes(c) || !judgedByDecision(spec, c)) && waited(c) >= GARDEN_TRIAL_AFTER_MS)
+    .sort((a, b) => waited(b) - waited(a))[0];
+}
+
+/** The waits after a pass that chose with no PR in flight. A class waits while it has something to do; landing ends its wait,
+ *  and a due class that could land nothing waits anew, so it does not call for a full read on every tick. */
+function idleAfter<C extends string>(state: GardenState<C>, candidates: readonly GardenAction<C>[], landed: C | undefined, trial: C | undefined, at: string): GardenState<C>["idleSince"] {
+  const idle: Partial<Record<C, string>> = {};
+  for (const { class: c } of candidates) idle[c] = (c === trial && landed === undefined ? undefined : state.idleSince?.[c]) ?? at;
+  if (landed !== undefined) delete idle[landed];
+  return idle;
+}
+
+/**
  * Every class draws from its record; of those that drew at least even odds, the ONE with the highest
  * draw and something to do acts this pass, so each outcome is credited to exactly one class. The
  * draws come before `candidates` is called, so both share one seeded sequence. W1-T15073: a candidate
@@ -1262,9 +1310,12 @@ export function planGarden<C extends string, A extends GardenAction<C>>(opts: {
   offered?: (classActions: A[]) => A[];
   /** Whether a class with candidates can act on its draw. */
   canAct?: (classActions: A[]) => boolean;
+  /** W1-T20367: a class due one turn whatever it draws. An urgent action still goes first. */
+  trial?: C;
 }): GardenPlan<C, A> {
   const draws = opts.classes.map((c) => ({ c, draw: opts.switchedOff?.(c) ? -1 : sampleBeta({ ...opts.state.classes[c], mean: 0 }, opts.rng) }));
-  const eligible = draws.filter((d) => d.draw >= 0.5).sort((a, b) => b.draw - a.draw).map((d) => d.c);
+  const due = (d: { c: C; draw: number }) => Number(d.c === opts.trial && d.draw >= 0);
+  const eligible = draws.filter((d) => d.draw >= 0.5 || due(d)).sort((a, b) => due(b) - due(a) || b.draw - a.draw).map((d) => d.c);
   const all = opts.candidates();
   // An urgent action preempts only while its draft would offer it, else its class takes the pass without it.
   const onOffer = (a: A): boolean => opts.offered?.(all.filter((b) => b.class === a.class)).includes(a) ?? true;
@@ -1700,7 +1751,9 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
     (!metricPending.mergeSeenAt || clock.now() - Date.parse(metricPending.mergeSeenAt) >= GARDEN_PENDING_RELEASE_MS);
   const decisionReleaseDue = state.pending && judgedByDecision(spec, state.pending.actionClass) && prState === "open" &&
     state.pendingRecordedAt !== undefined && clock.now() - Date.parse(state.pendingRecordedAt) >= GARDEN_DECISION_PENDING_RELEASE_MS;
-  if (state.lastCheap === cheap && !terminalMetric && !releaseDue && !decisionReleaseDue) return { ran: false };
+  // A wait ends on the clock too: a lost draw recorded these same inputs as seen.
+  const trial = state.pending || state.waiting ? undefined : gardenTrialDue(spec, state, clock.now());
+  if (state.lastCheap === cheap && !terminalMetric && !releaseDue && !decisionReleaseDue && trial === undefined) return { ran: false };
   // An inventory that threw over these same inputs throws again; it is retried on a growing wait, and at
   // once when an input changes.
   const failure = readGardenInventoryFailure(deps.stateDir, spec.name);
@@ -1752,7 +1805,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
     }
   }
   const trusted = state.pending !== undefined || state.waiting !== undefined || state.lastPass?.landed !== undefined || !spec.unfinished?.(inventory);
-  if (state.lastPass?.fingerprint === fingerprint && trusted) {
+  if (state.lastPass?.fingerprint === fingerprint && trusted && trial === undefined) {
     writeAtomic(statePath, JSON.stringify({ ...state, lastCheap: cheap }, null, 2) + "\n");
     return { ran: false };
   }
@@ -1767,11 +1820,12 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
         rng,
         candidates: () => (seen = spec.candidates(inventory, rng, state.declinedTargets ?? [], state.classes)),
         switchedOff: (c) => existsSync(join(deps.stateDir, `${spec.name.toUpperCase()}_OFF-${c}`)),
+        trial,
         preempt: spec.preempt,
-        offered: (actions) => gardenOffered(actions, state, deps.repoRoot).offered,
+        offered: (actions) => gardenOffered(actions, state, deps.repoRoot, clock.now()).offered,
         canAct: (actions) => {
           if (state.refusedActions === undefined) return true;
-          const { offered, dropped } = gardenOffered(actions, state, deps.repoRoot);
+          const { offered, dropped } = gardenOffered(actions, state, deps.repoRoot, clock.now());
           if (offered.length > 0) return true;
           skippedRefusals.push(...dropped);
           return false;
@@ -1779,7 +1833,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
       });
   // W1-T12834: a refused finding no candidate names any longer has left the inventory, and its id goes back.
   const findingIds = state.refusedFindingIds ?? {};
-  const gone = seen === undefined ? [] : Object.keys(findingIds).filter((key) => !seen!.some((a) => gardenFindingKey(a) === key));
+  const aside = spec.setAside?.(inventory) ?? [];
+  const gone = seen === undefined ? [] : Object.keys(findingIds).filter((key) => !aside.includes(key) && !seen!.some((a) => gardenFindingKey(a) === key));
   if (gone.length > 0) {
     yield* step(() => giveBackFindingIds(spec.name, gone.map((key) => findingIds[key]!.id), `${spec.name} gardener: the finding left the inventory`, async));
     deps.log(`${spec.name}.finding_ids_released`, { findings: gone, ids: gone.map((key) => findingIds[key]!.id) });
@@ -1789,7 +1844,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   }
   // W1-T14640: a refused action or suspect no candidate names any longer has left the inventory.
   if (seen !== undefined && (state.refusedActions !== undefined || state.refusedSuspects !== undefined)) {
-    const live = new Set(seen.map(gardenActionKey));
+    const live = new Set([...seen.map(gardenActionKey), ...aside]);
     const records = Object.fromEntries(Object.entries(state.refusedActions ?? {}).filter(([key]) => live.has(key)));
     const suspects = (state.refusedSuspects?.keys ?? []).filter((key) => live.has(key));
     const pruned: GardenState<C> = { ...state, refusedActions: Object.keys(records).length > 0 ? records : undefined,
@@ -1800,7 +1855,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
     }
   }
   // W1-T14640: one refused action no longer wedges the class: it is left out, and a refused batch is bisected.
-  const draft = gardenDraft(plan, state, deps.repoRoot);
+  const draft = gardenDraft(plan, state, deps.repoRoot, clock.now());
   const drafted = draft.plan;
   const dropped = [...skippedRefusals, ...draft.dropped];
   if (dropped.length > 0) deps.log(`${spec.name}.garden_refused_actions_dropped`, { actions: dropped });
@@ -1945,7 +2000,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
       return { ran: true, plan: drafted, scorecard };
     }
   }
-  deps.log(`${spec.name}.scorecard`, { ...scorecard, acting: drafted.acting, actions: drafted.actions.length, pr_url: prUrl ?? null, awaiting: state.pending?.prUrl ?? null, ...(waiting ? { waiting: waiting.paths } : {}) });
+  deps.log(`${spec.name}.scorecard`, { ...scorecard, acting: drafted.acting, actions: drafted.actions.length, pr_url: prUrl ?? null, awaiting: state.pending?.prUrl ?? null, ...(waiting ? { waiting: waiting.paths } : {}),
+    ...(trial !== undefined && acting === trial ? { trial } : {}), ...(seen !== undefined && acting === undefined ? { quiet: seen.length === 0 ? "nothing_to_do" : skippedRefusals.length > 0 ? "refused" : "lost_draw" } : {}) });
   if (prUrl || waiting) state = clearLandedActions(state, drafted.actions.filter((a) => !preflightRefused.includes(gardenActionKey(a))));
   // Only a class whose changes landed as a PR is judged, and only on its own metric from this moment.
   const baseline = (c: C): Outcome => (judgedByDecision(spec, c) ? { trials: 0, successes: 0 } : metricOf(spec, inventory, c));
@@ -1957,7 +2013,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   const pendingRecordedAt = prUrl && acting !== undefined ? (judgedByDecision(spec, acting) ? clock.iso() : undefined) : state.pendingRecordedAt;
   // W1-T14640: a pass that left a refused action out has not done its work: a change to that shard is read again.
   const lastPass = prUrl ? { fingerprint, landed: prUrl } : dropped.length > 0 || preflightRefused.length > 0 ? undefined : { fingerprint };
-  writeAtomic(statePath, JSON.stringify({ ...state, pending, pendingRecordedAt, waiting: waitingNow, lastCheap: cheap, lastPass, filingFailures: undefined }, null, 2) + "\n");
+  const idleSince = seen === undefined ? state.idleSince : idleAfter(state, seen, prUrl || waiting ? acting : undefined, trial, clock.iso());
+  writeAtomic(statePath, JSON.stringify({ ...state, idleSince, pending, pendingRecordedAt, waiting: waitingNow, lastCheap: cheap, lastPass, filingFailures: undefined }, null, 2) + "\n");
   return { ran: true, plan: drafted, prUrl, scorecard };
 }
 
