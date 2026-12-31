@@ -17,7 +17,7 @@ import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { readLedgerLines } from "./status.js";
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
 import { StringDecoder } from "node:string_decoder";
-import { baseProbeSetupFailure, baseReproductionFiles, boundedBaseProbeReason, probeCacheFromLedger, probeCacheKey, type BaseProbeFile, type BaseProbeOutcome, type BaseProbeResult } from "./base-reproduction.js";
+import { baseProbeSetupFailure, baseReproductionFiles, boundedBaseProbeReason, probeCacheFromLedger, probeCacheKey, probesFor, type BaseProbeFile, type BaseProbeOutcome, type BaseProbeResult } from "./base-reproduction.js";
 import { selectAffectedSuitesInTurns, type AffectedSuitesInput } from "./affected-suites.js";
 import { judgeFixProgress, type FixProgressInput, type FixProgressJudge, type FixProgressVerdict } from "./fix-progress-judge.js";
 import {
@@ -3130,7 +3130,7 @@ export function buildMainHealthRung(
         inherited.testFiles.some((file) => redFilesAtHead.includes(file));
       if (redChecksAtHead.length > 0 && currentRedStillNamesInheritedFiles) continue;
       const { testFiles, mergeBases } = inherited;
-      const cachedProbes = probes ??= probeCacheFromLedger(lines);
+      const cachedProbes = probes ??= new Map(probesFor(probeCacheFromLedger(lines), []));
       const laterThanRed = async (tip: string) => (await Promise.all(mergeBases.map((base) => descendsFrom(tip, base)))).every(Boolean);
       const key = `inherited:${record.offendingSha}`;
       const local = headReproductionAt(sha, key);

@@ -151,11 +151,12 @@ export function stageRawCoverageFile(file, staged, { link = linkSync, copy = cop
   }
 }
 
-/** Render the same LCOV fields as Node's built-in lcov reporter (identical in 22.22.3 and 24.21.0) after raw-range merging. */
+/** Render Node-compatible LCOV after raw-range merging, omitting branches without a valid source line. */
 export function renderCoverageSummary(summary) {
   const output = ['TN:'];
   for (const file of summary.files) {
-    output.push(`SF:${relative(summary.workingDirectory, file.path)}`);
+    const source = relative(summary.workingDirectory, file.path);
+    output.push(`SF:${source}`);
     let functionHits = '';
     for (let index = 0; index < file.functions.length; index += 1) {
       const func = file.functions[index];
@@ -165,11 +166,20 @@ export function renderCoverageSummary(summary) {
     }
     if (functionHits) output.push(...functionHits.trimEnd().split('\n'));
     output.push(`FNF:${file.totalFunctionCount}`, `FNH:${file.coveredFunctionCount}`);
+    let omittedBranches = 0;
     for (let index = 0; index < file.branches.length; index += 1) {
       const branch = file.branches[index];
+      if (!Number.isInteger(branch.line) || branch.line < 1) {
+        omittedBranches += 1;
+        continue;
+      }
       output.push(`BRDA:${branch.line},${index},0,${branch.count}`);
     }
-    output.push(`BRF:${file.totalBranchCount}`, `BRH:${file.coveredBranchCount}`);
+    if (omittedBranches > 0) {
+      console.error(`coverage-merge-ratchet: ${source}: branches omitted for invalid source lines: ${omittedBranches}`);
+    }
+    // Node counts a range with no mapped lines as covered, even if its hit count is zero.
+    output.push(`BRF:${file.totalBranchCount - omittedBranches}`, `BRH:${file.coveredBranchCount - omittedBranches}`);
     for (const line of [...file.lines].sort((left, right) => left.line - right.line)) {
       output.push(`DA:${line.line},${line.count}`);
     }

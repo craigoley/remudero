@@ -10,7 +10,7 @@ import type { Escalation } from "./escalate.js";
 import { rowPrNumber } from "./fix-progress-judge.js";
 import { compareWithUntouched, measureRemedy, prHoursMetric, REMEDY_WIDENED_BEFORE_WINDOW_MS, runBranchTaskId, type HoursCharge, type UntouchedComparison } from "./remedy-effect.js";
 import { slug } from "./feedback-docket.js";
-import { prepareGardenTaskIds, gardenLedgerBucket, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
+import { prepareGardenTaskIds, gardenRefusedAt, gardenLedgerBucket, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec } from "./gardener.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
 import { PR_TERMINAL_STEP } from "./ledger-carry.js";
 import { createHash } from "node:crypto";
@@ -53,7 +53,8 @@ export interface Inventory {
   /** W1-T18370: what one of this ladder's fixes costs, the fixes behind that number and the days of rows it was read over. */
   costFloor?: { minutes: number; remedies: number; days: number };
   /** `below_cost`: the blocker costs less than a fix, so it is neither drafted nor escalated. */
-  next?: FlowAction; ladder: Array<{ cause: string; state: string; rung: number; effect?: RemedyEffect; reason?: string }>;
+  /** `refused`: its filing was refused a short while ago, so the ladder went on to the next blocker. */
+  next?: FlowAction; ladder: Array<{ cause: string; state: string; rung: number; effect?: RemedyEffect; reason?: string; origin?: string }>;
   /** W1-T19791: this ladder's filed remedies by the cause each aims at, for {@link ladderResults}. */
   remedies?: { taskId: string; key: string; mergedAt?: string }[];
   /** W1-T19791: cost older than this ladder prices, which only {@link ladderResults} counts. */
@@ -63,6 +64,8 @@ export interface Inventory {
 }
 /** W1-T12548: why the ladder cannot file this draft in this pass, or undefined when it can. */
 export type LadderFileable = (action: FlowAction) => string | undefined;
+/** W1-T20379: when the filing under this origin was refused, while the refusal holds; undefined when it may be filed. */
+export type LadderRefusedAt = (origin: string) => string | undefined;
 export interface FlowGardenSources {
   owner: string; repo: string;
   mintTaskId: GardenTaskIdMinter;
@@ -600,10 +603,10 @@ export function markEligibility(episodes: Episode[], now: number): Map<string, n
 }
 
 function inventoryOf(records: readonly LedgerRecord[], tasks: readonly (CiFrictionRemedyTask & CiFrictionMergedPr)[], outcomes: ReadonlyMap<number, PrOutcome>,
-  now: number, fileable?: LadderFileable): Inventory {
+  now: number, fileable?: LadderFileable, refusedAt?: LadderRefusedAt): Inventory {
   const episodes = episodesOf(records, outcomes, now, true);
   const thresholds = markEligibility(episodes, now);
-  return ladderOf(FLOW_LADDER, episodes, records, tasks, now, thresholds, fileable);
+  return ladderOf(FLOW_LADDER, episodes, records, tasks, now, thresholds, fileable, refusedAt);
 }
 
 /** What an episode puts up for a remedy: all of an eligible episode, else only the charges a CI-lesson hand-off names
@@ -710,7 +713,7 @@ export function ladderResults(charges: readonly (HoursCharge & { hours?: number 
  * ends after that retirement; from then the cause drafts at the next rung, as a debit does.
  */
 export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonly LedgerRecord[], tasks: readonly (CiFrictionRemedyTask & CiFrictionMergedPr & RetirementDated)[],
-  now: number, thresholds: ReadonlyMap<string, number> = new Map(), fileable?: LadderFileable): Inventory {
+  now: number, thresholds: ReadonlyMap<string, number> = new Map(), fileable?: LadderFileable, refusedAt?: LadderRefusedAt): Inventory {
   const charges = episodes.flatMap(e => e.charges);
   const priced = priceEpisodes(episodes, now);
   const eligible = episodes.flatMap(eligibleSlice);
@@ -786,6 +789,11 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
     if (state === "draft" && rung >= (kind.shadowAdmission ? 2 : CI_FRICTION_ESCALATE_RUNG)) state = "escalate";
     if (state === "draft" && rules?.question !== undefined) state = "escalate";
     if ((state === "draft" || state === "escalate") && costs?.below(price.key)) state = "below_cost";
+    const refused = state === "draft" ? refusedAt?.(origin) : undefined;
+    if (refused !== undefined) {
+      ladder.push({ cause: price.key, state: "refused", rung, effect, origin, reason: `its filing was refused at ${refused}` });
+      continue;
+    }
     const causeEpisodes = !next && (state === "draft" || state === "escalate") ? eligible.filter(e => e.key === price.key) : undefined;
     const action: FlowAction | undefined = causeEpisodes ? {
       class: "draft", target: origin, origin, rung, price, prior,
@@ -938,8 +946,8 @@ export interface LadderSpecInput {
   kind: LadderKind;
   sources: Pick<FlowGardenSources, "mintTaskId" | "ownerSearch" | "draftShard" | "escalate">;
   /** W1-T12548: `ladderGardenSpec` passes the `fileable` check a ladder hands to {@link ladderOf}. */
-  inventory: (fileable?: LadderFileable) => Inventory;
-  inventoryAsync?: (fileable?: LadderFileable) => Promise<Inventory>;
+  inventory: (fileable: LadderFileable, refusedAt: LadderRefusedAt) => Inventory;
+  inventoryAsync?: (fileable: LadderFileable, refusedAt: LadderRefusedAt) => Promise<Inventory>;
   /** The pacing bucket the cheap fingerprint carries; the flow ladder re-reads hourly, the fix-lane ladder daily. */
   bucket?: (clock: Clock) => number;
   /** Called once per pass with the scorecard the pass is about to log (the fix-lane garden writes its report here). */
@@ -989,11 +997,12 @@ export function ladderGardenSpec(deps: GardenerDeps, input: LadderSpecInput): Ga
       }).join("|");
       return `${head}:${bucket(clock)}:${archives}`;
     },
-    inventory: () => logSkips(input.inventory(fileable)),
-    ...(inventoryAsync ? { inventoryAsync: async () => logSkips(await inventoryAsync(fileable)) } : {}),
+    inventory: () => logSkips(input.inventory(fileable, gardenRefusedAt(deps, kind.name))),
+    ...(inventoryAsync ? { inventoryAsync: async () => logSkips(await inventoryAsync(fileable, gardenRefusedAt(deps, kind.name))) } : {}),
     unfinished: inv => inv.next !== undefined,
     fingerprint: inv => `${inv.candidates.map(p => `${p.key}:${p.hours}`).join(",")}|${inv.next?.origin ?? ""}`,
     candidates: inv => inv.next ? [inv.next] : [],
+    setAside: inv => inv.ladder.flatMap(rung => rung.state === "refused" ? [rung.origin!] : []),
     scorecard: inv => {
       const outside = outsideCauses(deps.stateDir);
       const results = [...ladderResults([...inv.charges, ...(inv.earlierCharges ?? [])], inv.remedies ?? [], clock.now(), (key, taskId) => spansLeftOut(outside, affects => classifiedOrigin(kind, affects)?.key === key, taskId)), ...inv.ruledResults ?? []];
@@ -1153,22 +1162,22 @@ export function flowGardenSpec(deps: GardenerDeps, sources: FlowGardenSources): 
     const prs = [...new Set(episodesOf(records, new Map(), clock.now()).filter(e => e.outcome === "open").map(e => e.pr))];
     return { records, tasks: plan.tasks, prs };
   };
-  const inventory = (fileable?: LadderFileable): Inventory => {
+  const inventory = (fileable: LadderFileable, refusedAt: LadderRefusedAt): Inventory => {
     if (!sources.prOutcomes) throw new Error("flow PR outcomes require asynchronous inventory or an injected reader");
     const { records, tasks, prs } = readInputs();
-    return inventoryOf(records, tasks, sources.prOutcomes(prs), clock.now(), fileable);
+    return inventoryOf(records, tasks, sources.prOutcomes(prs), clock.now(), fileable, refusedAt);
   };
   const admission = sources.admission;
   const enabled = admission?.settings?.mode === "shadow" && admission.settings.disposition === "shadow";
   const ops = ladderOpsReader(deps, FLOW_LADDER, sources);
   const spec = ladderGardenSpec(deps, {
     kind: FLOW_LADDER, sources,
-    inventory: fileable => ops.needed() ? ops.unavailable("ops-async-read-required") : inventory(fileable),
-    inventoryAsync: async fileable => {
+    inventory: (fileable, refusedAt) => ops.needed() ? ops.unavailable("ops-async-read-required") : inventory(fileable, refusedAt),
+    inventoryAsync: async (fileable, refusedAt) => {
       const { opsPlan, plan: opsRead } = await ops.read() ?? {};
       const { records: rows, tasks: planned, prs } = readInputs(opsPlan, opsRead);
       const outcomes = sources.prOutcomes ? sources.prOutcomes(prs) : await readOutcomes(prs, sources);
-      const ordinary = inventoryOf(rows, planned, outcomes, clock.now(), fileable);
+      const ordinary = inventoryOf(rows, planned, outcomes, clock.now(), fileable, refusedAt);
       if (!enabled) return ordinary;
       try {
         const report = await observeAdmissionFlow(deps, admission);
