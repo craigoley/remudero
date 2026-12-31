@@ -1,5 +1,7 @@
 - **Treat a new `.ts` file's `DA:<line>,0` on a doc comment or `interface` body as exempt. Never
-  reorder a file to dodge it.**
+  reorder a file to dodge it.** `--experimental-test-coverage` really does stamp those records across a new
+  file's leading and trailing source lines (a source-map preamble/epilogue artifact), so a raw lcov
+  read shows an interface's property lines as uncovered. **`diff-coverage` does not count them.**
   `isNonExecutableLine` carves out blank lines, `//` lines and block-comment furniture, saying why in
   its own doc — *"a new file's leading comment block gets `DA:<line>,0` records too, so the gate would
   false-block every file that opens with a doc comment"* — and `computeTypeOnlyRanges` (W1-T171)
