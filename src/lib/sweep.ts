@@ -20324,11 +20324,14 @@ function watchWithheldFixProgressJudge(judge: FixProgressJudge | undefined):
 }
 
 const FLEET_PAUSE_REFUSAL = /PAUSE held on |cannot reach origin|origin.*unreadable/;
+const FIX_CHILD_PAUSE_REFUSAL = "fix dispatch refused: worker admission is held: PAUSE: ";
 
 function dispatchFailureCause(row: Record<string, unknown>): string {
   const reason = String(row.owner_recovery_reason ?? row.error ?? row.reason ?? "unreadable dispatch failure");
   // W1-T19128: a start dropped before its worker began is a pause or a retired daemon, not a failed round, so it goes once no pause is read.
   if (FLEET_PAUSE_REFUSAL.test(reason) || row.reason === "admission-abandoned") return "fleet-held";
+  if (reason.startsWith(FIX_CHILD_PAUSE_REFUSAL) &&
+      isRecyclePauseDetail(reason.slice(FIX_CHILD_PAUSE_REFUSAL.length))) return "fleet-held";
   // A verified preservation does not prove that a failed index reset has cleared.
   if (isOwnerClaimDecline(row) && reason === "owner_stale_dirty_reset_failed") return `reset:${reason}`;
   // This failure has no separate cause probe: a worktree liveness check cannot establish that the untracked preservation operation will succeed on retry.
