@@ -1134,9 +1134,16 @@ async function regenerateStaleApiClient(cwd: string, result: PreopenGateResult, 
  * an answer that measured nothing never replaces the failure the first run saw.
  */
 export async function runPreopenGate(worktreePath: string, deps: PreopenGateOptions = {}): Promise<PreopenGateResult> {
-  const first = await runPreopenGateOnce(worktreePath, deps);
+  // Read here, once: both runs are judged by the same history, and the loop pays for one read.
+  let rows: readonly Record<string, unknown>[];
+  try {
+    rows = deps.history?.readRows() ?? [];
+  } catch (error) {
+    return { kind: "unmeasured", reason: `pre-open gate admission failed: ${String(error)}`, durationMs: 0 };
+  }
+  const first = await runPreopenGateOnce(worktreePath, deps, rows);
   if (!(await regenerateStaleApiClient(worktreePath, first, deps.signal))) return first;
-  const second = await runPreopenGateOnce(worktreePath, deps);
+  const second = await runPreopenGateOnce(worktreePath, deps, rows);
   const answer = second.kind === "pass" || second.kind === "fail" ? second : first;
   return { ...answer, durationMs: first.durationMs + second.durationMs, regenerated: [API_CLIENT_OUTPUT] };
 }
@@ -1145,16 +1152,14 @@ export async function runPreopenGate(worktreePath: string, deps: PreopenGateOpti
  * Run the fast gate in a build's worktree and classify the result. Pass and fail are the child's exit status
  * (0 and 1) as the harness observed it; any other status, a deadline kill or a missing sandbox is unmeasured.
  */
-async function runPreopenGateOnce(worktreePath: string, deps: PreopenGateOptions): Promise<PreopenGateResult> {
+async function runPreopenGateOnce(worktreePath: string, deps: PreopenGateOptions, rows: readonly Record<string, unknown>[]): Promise<PreopenGateResult> {
   const clock = deps.clock ?? systemClock;
   const now = () => clock.now();
   const startedAt = now();
   let health: PreopenGateHealth;
   let lease: InflightLockHandle | undefined;
-  let rows: readonly Record<string, unknown>[] = [];
   try {
     const stateDir = deps.history?.stateDir;
-    rows = deps.history?.readRows() ?? [];
     health = preopenGateHealth(rows, startedAt);
     if (health.state === "unhealthy" && stateDir) {
       try {
