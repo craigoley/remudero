@@ -51,9 +51,9 @@ function sub(call: Call): string {
   return call.argv[i] ?? "";
 }
 
-// The probe directly shifts only this process's clocks, including the file clock (W1-T6035).
-// Read `date -u` as the heartbeat subprocess does so both use the same clock, including when
-// the probe supplies a `date` shim (W1-T17723). Keep milliseconds like appendLedger does.
+// The probe directly shifts only this process's clocks, including its stat results (W1-T6035).
+// Read `date -u` through PATH as the heartbeat subprocess does, so both pick up the probe's
+// `date` shim when present (W1-T17723). Keep milliseconds like appendLedger does.
 function fixtureClock(): (msAgo: number) => string {
   const now = Date.parse(
     childProcess.execFileSync("date", ["-u", "+%Y-%m-%dT%H:%M:%S.000Z"], { encoding: "utf8" }).trim(),

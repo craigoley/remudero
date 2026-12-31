@@ -465,8 +465,8 @@ function daemonFixtureHome(): { home: string; root: string; planPath: string } {
   const planPath = join(home, "tasks.yaml");
   writeFileSync(planPath, "[]\n"); // an explicit --plan skips the git self-sync entirely
   // The daemon's boot-time `sweepStaleTempDirs` can reap this `rmd-` home by mtime before
-  // `checkCostGovernor` reads the seeded ledger. The probe now shifts the file clock (W1-T6035).
-  // Stamp the home after setup to pin its age to the injected clock when the sweep runs.
+  // `checkCostGovernor` reads the seeded ledger. The probe now shifts the file clock through
+  // Node's stat APIs (W1-T6035). Re-stamp the home after setup to pin its age to the injected clock.
   const now = new Date();
   utimesSync(home, now, now);
   return { home, root, planPath };

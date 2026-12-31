@@ -8319,8 +8319,8 @@ test("daemonCommand: builds the real daemon deps (sweep + sweepLight wiring) the
   const planPath = join(home, "tasks.yaml");
   writeFileSync(planPath, "[]\n"); // an empty plan; STOP returns before it is ever scheduled
   // The daemon's boot-time `sweepStaleTempDirs` can reap this `rmd-` home by mtime before
-  // `daemonCommand` checks the STOP file. The probe now shifts the file clock (W1-T6035).
-  // Stamp the home after setup to pin its age to the injected clock when the sweep runs.
+  // `daemonCommand` checks the STOP file. The probe now shifts the file clock through
+  // Node's stat APIs (W1-T6035). Re-stamp the home after setup to pin its age to the injected clock.
   utimesSync(home, new Date(), new Date());
   process.env.HOME = home;
   try {

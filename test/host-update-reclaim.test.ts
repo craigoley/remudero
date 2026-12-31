@@ -635,10 +635,10 @@ function printWithPaths(stateDir: string, credDir: string, scriptPath = SCRIPT, 
   return { out: r.stdout ?? "", status: r.status ?? -1 };
 }
 
-// The probe directly shifts only this process's clocks, including the file clock (W1-T6035).
-// `deploy/host-update.sh` gets its own time from `date`. Use the same command so the fixture and
-// script agree, including when the probe supplies a `date` shim (W1-T17723). Read it for each
-// fixture so a long coverage shard cannot age a module-load timestamp.
+// The probe directly shifts only this process's clocks, including its stat results (W1-T6035).
+// `deploy/host-update.sh` gets its time from `date` on PATH. Use the same command so both pick up
+// the probe's `date` shim when present (W1-T17723). Read it for each fixture to avoid using a
+// module-load timestamp that may age during a long coverage shard.
 function realNowMs(): number {
   return Number(spawnSync("date", ["-u", "+%s"]).stdout.toString().trim()) * 1000;
 }
