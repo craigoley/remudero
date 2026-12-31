@@ -2778,10 +2778,15 @@ export const CODEX_REROUTE_RE = /^model rerouted: (\S+) -> (\S+) \(/;
 /** Maximum retained reroutes. */
 const CODEX_REROUTES_KEPT = 64;
 
-/** Latest server reroute target, or a named gap. */
-export function codexServedModel(reroutes: readonly string[]): { servedModel: string | null; servedModelReason?: string } {
-  const latest = reroutes.at(-1);
-  return latest === undefined ? { servedModel: null, servedModelReason: CODEX_SERVED_MODEL_REASON } : { servedModel: latest };
+type CodexModelObservation = { model: string; turn: number };
+
+/** Latest model named in the selected turn. String lists already describe a single turn. */
+export function codexServedModel(reroutes: readonly string[]): ObservedServedModel;
+export function codexServedModel(reroutes: readonly CodexModelObservation[], finalTurn: number): ObservedServedModel;
+export function codexServedModel(reroutes: readonly (string | CodexModelObservation)[], finalTurn?: number): ObservedServedModel {
+  const latest = reroutes.findLast(entry => typeof entry === "string" || entry.turn === finalTurn);
+  const model = typeof latest === "string" ? latest : latest?.model;
+  return model === undefined ? { servedModel: null, servedModelReason: CODEX_SERVED_MODEL_REASON } : { servedModel: model };
 }
 
 /** Where the Codex served model was named. */
@@ -2851,13 +2856,14 @@ export function codexSessionFileModel(text: string): string | undefined {
   return latest;
 }
 
-/** Resolve the served model from a reroute first, then the thread's session file. */
-export function codexAttemptServedModel(reroutes: readonly string[], home: string,
+/** Use the session file when the stream supplied no model names at all. */
+export function codexAttemptServedModel(stream: ObservedServedModel | undefined, home: string,
   threadId: string): { servedModel: string | null; servedModelReason?: string; servedModelSource?: CodexServedModelSource } {
-  const stream = codexServedModel(reroutes);
-  if (stream.servedModel !== null) return { ...stream, servedModelSource: "codex-exec-stream" };
+  if (stream !== undefined) {
+    return stream.servedModel === null ? stream : { ...stream, servedModelSource: "codex-exec-stream" };
+  }
   const found = codexSessionFilePath(home, threadId);
-  if (found.state === "absent") return stream;
+  if (found.state === "absent") return { servedModel: null, servedModelReason: CODEX_SERVED_MODEL_REASON };
   const tail = found.state === "found" ? readBoundedFileTail(found.path, CODEX_SESSION_FILE_MAX_BYTES) : undefined;
   if (tail === undefined || (tail.state !== "complete" && tail.state !== "truncated")) {
     return { servedModel: null, servedModelReason: CODEX_SESSION_SERVED_MODEL_REASONS.unreadable };
@@ -3398,14 +3404,15 @@ export class CodexJsonlAccumulator {
   private readonly blockStreamUnit: boolean[] = [];
   private readonly errorStreamUnit: boolean[] = [];
   private spillStart = 0;
-  private readonly reroutes: string[] = [];
-  /** W1-T13868: the served model the lines read so far named, for an attempt that ends before `finish()`. */
-  observedServedModel(): { servedModel: string | null; servedModelReason?: string } { return codexServedModel(this.reroutes); }
+  private readonly reroutes: CodexModelObservation[] = [];
+  /** Served model evidence from the latest turn read, including before `finish()`. */
+  observedServedModel(): ObservedServedModel { return codexServedModel(this.reroutes, this.numTurns); }
   /** W1-T13868: record a model the stream named. Past the bound the newest name replaces the last kept one, so the
    *  model that served the final turn is never dropped for an earlier one. */
   private observeModel(model: string): void {
-    if (this.reroutes.length < CODEX_REROUTES_KEPT) this.reroutes.push(model);
-    else this.reroutes[CODEX_REROUTES_KEPT - 1] = model;
+    const observation = { model, turn: this.numTurns };
+    if (this.reroutes.length < CODEX_REROUTES_KEPT) this.reroutes.push(observation);
+    else this.reroutes[CODEX_REROUTES_KEPT - 1] = observation;
   }
   private input = 0;
   private output = 0;
@@ -3556,7 +3563,7 @@ export class CodexJsonlAccumulator {
           : { state: "complete" },
       retention: { textTruncated: this.lastBlockTruncated, blocksTruncated: this.lastBlockTruncated || this.retainedTruncated },
       ...(this.usageRefusal ? { usageRefusal: this.usageRefusal } : {}),
-      ...(this.reroutes.length > 0 ? { reroutes: [...this.reroutes] } : {}),
+      ...(this.reroutes.length > 0 ? { reroutes: this.reroutes.map(({ model }) => model) } : {}),
       ...(this.droppedBytes > 0 || this.spilledBytes > 0 ? { outputTruncation: {
         limitBytes: CODEX_WORKER_STDOUT_MAX_BYTES,
         retainedBytes: this.retainedBytes(),
@@ -3762,7 +3769,7 @@ export class CodexJsonlAccumulator {
       if (to !== undefined) this.observeModel(to);
     }
     // W1-T13868: codex 0.152.0 streams no model id on any event, but an event that does carry one (a later CLI, a
-    // proxy) names the model that served it, in stream order with the reroutes: the latest name is recorded.
+    // proxy) names the model that served it, in stream order with the current turn's reroutes.
     const eventModel = cashResponseModel(event.model);
     if (eventModel !== undefined) this.observeModel(eventModel);
     if (event.type === "turn.completed") {
@@ -8202,7 +8209,7 @@ async function spawnCodexWorkerInPrivateTemp(
     lineageEnd = isError ? "interrupted" : "stream-ended";
     const model = selection?.model ?? config.workerProviders?.codexModel ?? "codex-default";
     const notionalCostUsd = parsed.tokenUsageState === "observed" ? codexNotionalCostUsd(model, parsed.tokens) : undefined;
-    const served = codexServedModel(parsed.reroutes ?? []);
+    const served = stdout.observedServedModel();
     const fixtureSpawn = args.fixtureSpawn ?? (args.containment?.spawn !== undefined);
     const capabilityContract = buildWorkerCapabilityContract("codex", {
       resume: privateProfile === undefined && codexCanResume(args), compactionConfigured: false,
@@ -8255,8 +8262,9 @@ async function spawnCodexWorkerInPrivateTemp(
       tokens: parsed.tokens,
       tokenUsageState: parsed.tokenUsageState,
       modelUsage: {},
-      // W1-T12151: the stream's reroute, else the session file codex wrote for the thread, else null and why.
-      ...codexAttemptServedModel(parsed.reroutes ?? [], codexHome(config), parsed.sessionId || args.resumeSessionId || ""),
+      // W1-T12151: fall back to the session file only when the stream named no model in any turn.
+      ...codexAttemptServedModel(parsed.reroutes === undefined ? undefined : served,
+        codexHome(config), parsed.sessionId || args.resumeSessionId || ""),
       compactionEvents: [],
       compactionFailures: [],
       compactionConfigured: false,
