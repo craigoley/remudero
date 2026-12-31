@@ -710,8 +710,9 @@ export function waitingStarts(): ReadonlyArray<Readonly<Waiter>> {
 
 /** W1-T18797: who to tell that the work running here has begun to wait for memory. A light pass runs each action inside
  *  one and stops awaiting an action that tells it (W1-T9780). The default back-off tells it, so a start made anywhere
- *  under the action does, a run child's included: until 2026-12-24 only an in-process worker's did. */
-export const memoryWaitScope = new AsyncLocalStorage<{ onMemoryWait: () => void }>();
+ *  under the action does, a run child's included: until 2026-12-24 only an in-process worker's did. It is told again when
+ *  the wait is over, so nothing calls the work that follows a wait. */
+export const memoryWaitScope = new AsyncLocalStorage<{ onMemoryWait: () => void; onMemoryWaitOver?: () => void }>();
 
 function defaultAdmissionPorts(): AdmissionPorts {
   return {
@@ -758,7 +759,9 @@ export async function awaitMemoryAdmission(
   request: AdmissionRequest,
   overrides: Partial<AdmissionPorts> = {},
 ): Promise<AdmissionOutcome> {
-  return admissionLoop(request, { ...defaultAdmissionPorts(), ...overrides });
+  const outcome = await admissionLoop(request, { ...defaultAdmissionPorts(), ...overrides });
+  memoryWaitScope.getStore()?.onMemoryWaitOver?.();
+  return outcome;
 }
 
 /** Shared prerequisite ONLY: no launcher uses this entry and no policy mode is promoted here. */

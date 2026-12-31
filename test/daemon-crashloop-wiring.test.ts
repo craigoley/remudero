@@ -37,18 +37,9 @@ function fixtureHome(): { home: string; root: string; planPath: string } {
   mkdirSync(join(root, "state"), { recursive: true });
   const planPath = join(home, "tasks.yaml");
   writeFileSync(planPath, "[]\n"); // an explicit --plan skips the git self-sync entirely
-  // `home` starts with RMD_TMP_PREFIX ("rmd-"), the exact prefix daemonCommand's OWN real
-  // boot-time `sweepStaleTempDirs` (lib/tmp.ts) reaps anything under os.tmpdir() matching, by
-  // AGE (`now() - mtimeMs > maxAgeMs`, default 24h). Every mkdirSync/writeFileSync above this
-  // line updates `home`'s own mtime to the REAL OS clock (mtimes are not shiftable, same
-  // mechanism CLOCK_ARTIFACTS' prune-liveness/serve.glance entries cite) — under clock-sweep's
-  // future shift that real mtime reads as ancient, so the daemon's own real housekeeping sweep
-  // deletes this fixture (ledger, seeded boots, everything under `root`) before the test's own
-  // `daemonCommand` call ever reaches `crashLoopCheck`. Stamping `home`'s mtime from the
-  // (possibly shifted) injected clock — LAST, after every write under it, so a later
-  // mkdirSync/writeFileSync cannot silently reset it back to the real OS time — keeps this
-  // fixture's own age reading consistent with `Date.now()` regardless of shift, the same "stamp
-  // from the injected clock" remedy #2250 established for ledger `ts` fields.
+  // The daemon's boot-time `sweepStaleTempDirs` can reap this `rmd-` home by mtime before
+  // `crashLoopCheck` reads the seeded boots. The probe now shifts the file clock through
+  // Node's stat APIs (W1-T6035). Re-stamp the home after setup to pin its age to the injected clock.
   const now = new Date();
   utimesSync(home, now, now);
   return { home, root, planPath };

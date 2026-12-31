@@ -23,6 +23,7 @@ interface Currency { current: boolean; reason: string }
 interface BuildModule {
   OUT_DIR: string;
   MANIFEST_NAME: string;
+  CHILD_ENTRIES: readonly { name: string; source: string }[];
   buildChildEntries(opts: { root: string; entries: { name: string; source: string }[] }): Promise<Manifest>;
   sourceHash(root: string): string;
   childEntryIsCurrent(root: string, name: string): Currency;
@@ -95,19 +96,21 @@ test("W1-T7729: a child-entry build that cannot produce a bundle exits nonzero",
   }
 });
 
-test("W1-T8775: the build CLI run under plain node writes every declared bundle with its digest and a manifest", () => {
+test("W1-T8775: the build CLI run under plain node writes every declared bundle with its digest and a manifest", async () => {
+  const { CHILD_ENTRIES } = await loadBuild();
   const root = makeTree();
   try {
     // The CLI builds the declared CHILD_ENTRIES, so the fixture supplies every source.
-    writeFileSync(join(root, "src", "run-task.ts"), 'export const runTask: string = "run-task";\nconsole.log(runTask);\n');
-    writeFileSync(join(root, "src", "check-proof-main.ts"), 'export const checkProof: string = "check-proof-main";\nconsole.log(checkProof);\n');
-    writeFileSync(join(root, "src", "run-child-main.ts"), 'export const runChild: string = "run-child";\nconsole.log(runChild);\n');
+    for (const { name, source } of CHILD_ENTRIES) {
+      mkdirSync(dirname(join(root, source)), { recursive: true });
+      writeFileSync(join(root, source), `export const entry: string = ${JSON.stringify(name)};\nconsole.log(entry);\n`);
+    }
     const r = spawnSync(process.execPath, [SCRIPT, "--root", root], { encoding: "utf8" });
     assert.equal(r.status, 0, `expected exit 0, got ${r.status}\n${r.stdout}\n${r.stderr}`);
     const manifest = JSON.parse(readFileSync(join(root, "dist", "child-entries", "manifest.json"), "utf8")) as Manifest & {
       entries: (ManifestEntry & { sha256: string })[];
     };
-    assert.deepEqual(manifest.entries.map((e) => e.name), ["run-task", "check-proof-main", "run-child"]);
+    assert.deepEqual(manifest.entries.map((e) => e.name), CHILD_ENTRIES.map((e) => e.name));
     for (const e of manifest.entries) {
       const bytes = readFileSync(join(root, "dist", "child-entries", e.bundle));
       assert.ok(bytes.length > 0, `${e.name} bundle is empty`);
@@ -118,7 +121,8 @@ test("W1-T8775: the build CLI run under plain node writes every declared bundle 
     assert.match(r.stdout, new RegExp(`source hash ${manifest.sourceHash}`));
     const check = spawnSync(process.execPath, [SCRIPT, "--root", root, "--check"], { encoding: "utf8" });
     assert.equal(check.status, 0, `${check.stdout}\n${check.stderr}`);
-    assert.match(check.stdout, /run-task: current\ncheck-proof-main: current\nrun-child: current/);
+    const checkLines = CHILD_ENTRIES.map((e) => `${e.name}: current`).join("\n");
+    assert.ok(check.stdout.includes(checkLines), `--check must report every declared entry in order:\n${check.stdout}`);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

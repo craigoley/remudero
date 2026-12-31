@@ -11,7 +11,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { buildMainHealthRung, MAIN_HEALTH_RUN_HISTORY_TTL_MS } from "../src/lib/main-health-rung.js";
+import { buildMainHealthRung, MAIN_HEALTH_RUN_HISTORY_TTL_MS, type MainHealthRung } from "#src/lib/main-health-rung.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 
 const HEAD = "a".repeat(40);
@@ -38,7 +38,7 @@ interface Harness {
   historyReads: number;
   jobsReads: number;
   rows: Record<string, unknown>[];
-  rung: () => Promise<void>;
+  rung: MainHealthRung;
   /** Advance the injected clock past `freshMs` and observe once. */
   observe: (advanceMs?: number) => Promise<Record<string, unknown>>;
   cleanup: () => void;
