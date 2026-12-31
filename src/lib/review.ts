@@ -1166,10 +1166,8 @@ export function headFileReader(headCheckoutDir: string | undefined): HeadFileRea
   };
 }
 
-// ── Whitelisted proof execution (W1-T65/P15; grammar widened W1-T72) ── Only these execute: a test FILE via `node
-// --test --import tsx`; a fenced `grep ...`; `grep: <pattern> in <path>` (path required, W1-T219); `unit test:
-// <file-or-name>`. INVARIANT: execFile only, never a shell. Legacy shapes refuse `; & \ $ < >`; house dialects do
-// not (W1-T128) and refuse only `..` traversal or globbed grep targets.
+// Proofs use execFile without a shell (W1-T65/P15, W1-T72): test file, fenced grep, grep with a path (W1-T219), or unit test by file or name.
+// Legacy forms reject shell metacharacters. House dialects allow them but reject traversal and globbed grep targets (W1-T128).
 
 /** A proof shape the floor is willing to mechanically execute. */
 export interface WhitelistedProof {
@@ -1513,9 +1511,8 @@ function parseDialectGrep(body: string, readTargetKind?: GrepProofTargetReader, 
   // A `grep:` with no `in <path>` is refused (W1-T219, R-13(iii)): a repo-wide search let one incidental match
   // certify a criterion, and `executed_pass` overrides coverage (W1-T65/#100).
   if (path === undefined) return null;
-  // The grep target runs with cwd at the PR-head checkout, so an escaping target is a host-filesystem match
-  // oracle. This line refuses only the textual escapes (`..`, absolute); symlink escapes (R-18) are refused by
-  // {@link assertGrepTargetsInsideCheckout}.
+  // Escaping the PR checkout lets grep probe host files. Reject absolute paths and traversal here.
+  // {@link assertGrepTargetsInsideCheckout} rejects symlink escapes (R-18).
   if (path.includes("..")) return null;
   if (isAbsolute(path)) return null;
   // No shell here (execFile) ⇒ no glob expansion: a literal '*' target can never resolve to a real file and would
@@ -2199,10 +2196,9 @@ export function buildProofEnv(parent: NodeJS.ProcessEnv = process.env): NodeJS.P
   return child;
 }
 
-// ── W1-T6124: a review proof runs sandboxed, without the daemon's credentials ── A proof is the PR's own code.
-// Every platform gets a throwaway HOME plus env allowlist; Linux adds bubblewrap (like worker-provider.ts
-// `openWeightCheckSandboxArgv`; deploy/Dockerfile REQ 8) protecting ~/.gitconfig, state and the App key. No
-// network; loopback works inside the namespace.
+// W1-T6124: isolate PR code with a temporary HOME and an env allowlist.
+// Linux bubblewrap protects git config, state, and the App key (openWeightCheckSandboxArgv, deploy/Dockerfile REQ 8).
+// The Linux network namespace permits loopback only.
 
 /** The Linux runner a proof child starts under (W1-T6124). */
 export const PROOF_SANDBOX_BINARY = "bwrap";
@@ -3190,10 +3186,8 @@ async function attemptInstallAsync(exec: typeof execFileAsync, cwd: string, plan
   }
 }
 
-/** `npm ci` a fresh checkout once before its first proof; a linked `node_modules` is never reinstalled (that
- * clears the shared target). `exec` is injectable and last (W1-T3266) so the timeout bound is testable.
- * W1-T13974: unconfigured, a proof priming uses {@link REVIEWER_PROOF_SEED_STORE} and writes
- * review.proof_install. */
+/** Prime fresh checkouts once. Reinstalling linked dependencies would clear the shared target.
+ * Inject exec last to test the timeout (W1-T3266). By default, use {@link REVIEWER_PROOF_SEED_STORE} and write review.proof_install (W1-T13974). */
 export function ensureDeps(
   cwd: string,
   exec: typeof execFileSync = execFileSync,
@@ -4143,10 +4137,9 @@ export function execWhitelistedProof(
   deps: ProofExecutionDeps = {},
 ): ReturnType<ProofExecutor> {
   if (whitelisted.fileState) throw new Error("Tracked-file checks require the asynchronous proof executor");
-  // The real proof executor: no shell, per-proof timeout; `"pass"`, `"fail"`, or a throw (`exec_error`).
-  // Name-filtered proofs never use the exit code (W1-T178; test/serve.find.test.ts), see {@link
-  // nameFilteredOutcome}, and narrow to candidate files here since parsing has no `cwd` (W1-T227). Vitest
-  // (W1-T3525) has its own classifier and skips node's narrowing.
+  // Execute without a shell, with a per-proof timeout. Throws become exec_error.
+  // Node narrows named proofs here because parsing lacks cwd (W1-T227). Vitest classifies separately (W1-T3525).
+  // {@link nameFilteredOutcome} ignores exit codes (W1-T178, test/serve.find.test.ts).
   const vitestNameFiltered = whitelisted.nameFiltered === true && whitelisted.runner === "vitest";
   let args = (deps.preparedArgs ?? whitelisted.args) as readonly string[];
   let preflightFiles: readonly string[] | undefined =
@@ -4300,9 +4293,8 @@ export function execWhitelistedProof(
     // A pure-path proof whose every `not ok` names the file itself never executed (W1-T1077); an absent file falls
     // through to `"fail"`.
     if (whitelisted.kind === "test" && !whitelisted.nameFiltered) {
-      // An incomplete run is not a failing one (W1-T2740): no summary means unfinished; read before the
-      // wrapper-name classifier. Raising `proofTimeoutMs` only moves the problem. TRAP: #3719
-      // test/retro-marker-atomic.test.ts posted `executed_fail`.
+      // Classify missing summaries as unfinished before checking the wrapper name (W1-T2740).
+      // Raising proofTimeoutMs only delays the trap (#3719, test/retro-marker-atomic.test.ts posted executed_fail).
       const incompleteRun = pureTestIncompleteRunResultCount(stdout);
       if (incompleteRun !== undefined) throw new PureProofIncompleteRunError(incompleteRun);
       const wrapperName = pureTestNeverExecutedWrapperName(stdout);
@@ -4995,9 +4987,8 @@ export function preexistingProofHits(
   return classifyBaseProofOutcome(whitelisted, exec, baseCwd, baseUnreadablePaths, baseIsCheckout, addedTestFiles) === "stale";
 }
 
-/** Verdict one criterion. Relaxation (operator, 2026-09-29): a `grep:` proof that failed only on how it was
- * written (escapes, backticks, wrapped text) loses its override if the literal text is at head, absent at base,
- * and not the proof's own line (W1-T3208). See #5917-#7226; countable via {@link PROOF_FORM_ADVISORY}. */
+/** Drop a grep override for a form error (escapes, backticks, wrapping) only if the literal is new at head, outside its proof line.
+ * W1-T3208 (operator, 2026-09-29; #5917-#7226). Count it via {@link PROOF_FORM_ADVISORY}. */
 export const PROOF_FORM_ADVISORY = "ADVISORY proof-form corrected";
 const PROOF_FORM_MIN_NEEDLE = 8;
 
@@ -5346,9 +5337,8 @@ export function judgeCriterion(
             }
           } else if (outcome === "no-match") {
             failureTail = whitelisted.failureTail;
-            // Zero tests matched: a prose paraphrase ({@link readsAsScenarioNarrative}) or test theater
-            // (W1-T161/#349), told apart by shape. W1-T4003: plan-only grep forward reference, bound to
-            // `grepForwardReferenceTarget` so implementation heads fail closed.
+            // With zero matches, proof shape distinguishes paraphrase ({@link readsAsScenarioNarrative}) from test theater (W1-T161/#349).
+            // W1-T4003: grepForwardReferenceTarget binds plan-only forward references so implementation heads fail closed.
             if (grepForwardReferenceTarget !== undefined) {
               proofExec = "not_yet_built";
               proofSkip = "forward-reference";
@@ -5784,9 +5774,8 @@ export function noClaimIsAboutChangeset(rest: string): boolean {
 const SELF_REFERENTIAL_CLAIM_RE =
   /\b(?:this|these|it|the)(?:\s+(?:pr|diff|changeset|changes|change|commit|patch|revert))?\s+(?:is|are|was|were)\s+[*_`]*$/i;
 
-/** Exported so test/a-described-rule-is-not-a-claim.test.ts drives both arms (W1-T2317 ratchet). W1-T3061: a
- * subordinator before the clause states a rule, not a claim (#4450, #4457). Enumerated, never inferred; cancels
- * only {@link SELF_REFERENTIAL_CLAIM_RE}'s arm. */
+/** Enumerated subordinators cancel only {@link SELF_REFERENTIAL_CLAIM_RE}'s arm (W1-T3061, #4450, #4457).
+ * test/a-described-rule-is-not-a-claim.test.ts drives both arms (W1-T2317). */
 export const CONDITIONAL_CLAUSE_RE =
   /\b(?:unless|if|when|whenever|provided|only\s+when)\s+(?:this|these|it|the)(?:\s+(?:pr|diff|changeset|changes|change|commit|patch|revert))?\s+(?:is|are|was|were)\s+[*_`]*$/i;
 
@@ -5824,9 +5813,8 @@ function shorthandIsAboutChangeset(report: string, index: number, length: number
   const rest = report.slice(index + length);
   const before = report.slice(0, index);
   if (/\bnon-$/i.test(before)) return false;
-  // Is a `plan-only`/`data-only` claim about the changeset? Inline-quote guard first and once (W1-T2534, W1-T2549,
-  // #3422). Label form (`data-only: no code.`, #1025) is a claim; closing delimiters don't end it
-  // (test/review-absence-anchor-delimiter.test.ts, test/changeset-shorthand-anchor.test.ts).
+  // Check inline quotes once up front (W1-T2534, W1-T2549, #3422). A label claims scope even with closing delimiters (#1025).
+  // See test/review-absence-anchor-delimiter.test.ts and test/changeset-shorthand-anchor.test.ts.
   if (/^[*_`'")\]\s]*:/.test(rest)) {
     // W1-T2679: ...and unless the shorthand is a sibling in a parenthesised enumeration of state names, where the
     // closing bracket belongs to the list rather than to a label span.
@@ -6022,9 +6010,8 @@ function shipsUnwiredIds(report: string): string[] {
   return [...report.matchAll(SHIPS_UNWIRED_RE)].map((m) => m[1].replace(/[.,;:)"'`]+$/, ""));
 }
 
-/** Scope-exempt generated artifacts (W1-T2650): one hand-enumerated set of exact paths shared by the push/fix
- * scope guard ({@link "../run-task.js".scopeGuardOutOfScopeFiles}) and {@link scopeViolationFiles}. Not a
- * relaxation. TRAP: source-size-ratchet's own remedy was flagged out of scope. */
+/** Exact generated paths shared by {@link "../run-task.js".scopeGuardOutOfScopeFiles} and {@link scopeViolationFiles}.
+ * W1-T2650: the scope guard had rejected the source-size ratchet's remedy. */
 export const SCOPE_EXEMPT_GENERATED_ARTIFACTS: ReadonlySet<string> = new Set([
   // W1-T2650: the ledger source-size-ratchet prints as the remedy for its own breach.
   "scripts/source-size-baseline.json",
@@ -6964,9 +6951,8 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
     observations: () => records.map(record => ({ ...record, args: [...record.args] })) });
 }
 
-// W1-T14195: a mover removal may omit criteria and trailer (#20072) only if the public `plan-move-...-<epochMs>`
-// head deletes exactly what the receipts name and the ops half proves every receipt.
-// This prefix mirrors plan-task-move.ts's MOVED_TO_TRAILER without importing it (cycle).
+// W1-T14195 (#20072): a public plan-move head can omit criteria and trailer only if its deletions match the receipts and ops proves each one.
+// This prefix mirrors plan-task-move.ts's MOVED_TO_TRAILER to avoid an import cycle.
 export const MOVER_RECEIPT_PREFIX = "Remudero-Moved-To:";
 const MOVER_RECEIPT_LINE = /^Remudero-Moved-To: ([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)@([0-9a-f]{40}) (\S+) path=(plan\/tasks\.d\/[^\s/]+\.yaml) blob=([0-9a-f]{40})$/;
 /** The head-ref prefix of every mover pull request (plan-task-move.ts MOVE_BRANCH_PREFIX; a test keeps the two in step). */
@@ -9137,9 +9123,8 @@ export function describeHoldSetter(hold: Pick<AutomergeHold, "by" | "actor">): s
   return `${hold.by} (human ${actor.os_user} on ${where})`;
 }
 
-/** Current merge hold for `prNumber` over the whole ledger (see {@link AutomergeHold}):
- * `hold_engaged`/`hold_released` with trusted `authority` (`actor: "operator"` alone is forgeable); no
- * `pr_number` = fleet-wide. Read by sweep.ts `alreadyDone` and run-task.ts `attemptArm`. */
+/** Fold hold_engaged/hold_released rows with trusted authority across the ledger. Actor alone is forgeable. No pr_number means fleet-wide.
+ * See {@link AutomergeHold}. Callers: sweep.ts alreadyDone and run-task.ts attemptArm. */
 export function automergeHoldFromLedger(
   lines: ReadonlyArray<Record<string, unknown>>,
   prNumber: number,
@@ -9230,9 +9215,8 @@ export function reviewFailureClass(
   return "test_theater";
 }
 
-/** What was and wasn't observed, for the `review.posted` line, so it carries every input {@link
- * decideAutoMergeArm} needs (`plan_only` included). W1-T304 failure fields are audit-only; W1-T305 counts are
- * unconditional (418 of 821 code heads executed nothing and posted success). */
+/** Record every {@link decideAutoMergeArm} input on review.posted, including plan_only.
+ * W1-T304 failure fields are audit-only. W1-T305 counts always matter because code heads can succeed without executing proofs. */
 export function reviewLedgerLegibilityFields(
   verdict: Pick<ReviewVerdict, "capped" | "keywordOnly" | "planOnly"> &
     Partial<
@@ -10748,9 +10732,8 @@ export const PR_AUTHORING_PATHS: readonly PrAuthoringPathCoverage[] = [
   },
 ];
 
-// ── Reviewer rubric (MASTER-PLAN §5 layer 2, advisory; rule 3B) ── Pure diff-scoped predicates: one concern, all
-// callers audited, test theater, refactor honesty, docs awareness (§12A, W1-T30), troubleshooting coverage
-// (W1-T50), and `satisfied_by` only in plan-only human PRs (rule 15).
+// Reviewer rubric (MASTER-PLAN §5 layer 2, rule 3B): advisory predicates over the diff.
+// Docs and troubleshooting follow §12A, W1-T30 and W1-T50. Only plan-only human PRs can use satisfied_by (rule 15).
 
 /** The stable key of one rubric judgment item (used in verdicts + summaries). */
 export type RubricKey =
@@ -11241,10 +11224,9 @@ const BASE_READ_RETRY_PHASE = "base-read-retry";
 /** How often a wait looks at the load: a 1-minute average says little new any sooner. */
 const BASE_READ_LOAD_CHECK_MS = 60_000;
 
-/** W1-T11154: retry {@link ReviewGitTimeout} with waits based on the timed-out attempt, doubling per retry
- * and ending early when load falls. Start within the median review duration, or retry once without history.
- * Cancellation or exhausted budget rethrows the last timeout. Retry waits maintain the heartbeat. A stale or
- * expired claim may transfer to another run, so verdict posting rechecks ownership. */
+/** Retry {@link ReviewGitTimeout} with doubling waits tied to the attempt. Falling load ends waits early.
+ * Start within the median review duration, or retry once without history. Cancellation or budget exhaustion rethrows the last timeout.
+ * Keep heartbeats during waits. Posting rechecks ownership because stale or expired claims can transfer (W1-T11154). */
 async function retryTimedOutBaseRead<T>(read: () => Promise<T>, headRef: string | undefined, ports: Partial<BaseReadRetryPorts>): Promise<T> {
   const { clock, sleep, load1, medianReviewMs, record } = { ...BASE_READ_RETRY_DEFAULTS, ...ports };
   const signal = reviewLaneCancellation.getStore(), beat = runningReviewBeat.getStore(), firstAt = clock.now();
@@ -11323,9 +11305,8 @@ function changedFiles(lines: DiffLine[]): string[] {
   return [...files];
 }
 
-/** ONE CONCERN: two or more product/test stems smells multi-concern. TRAP (W1-T2823): claim-named test files made
- * it fire on 83.7% of commits, so {@link COMPANION_PATH_CLASSES} (W1-T2547) fold in only if nothing else
- * survives. */
+/** Multiple product/test stems suggest multiple concerns. Claim-named tests inflated that signal (W1-T2823).
+ * Use {@link COMPANION_PATH_CLASSES} (W1-T2547) only when no other stem survives. */
 export function checkOneConcern(
   diff: string,
   companionClasses: ReadonlyArray<CompanionPathClass> = COMPANION_PATH_CLASSES,
@@ -11597,10 +11578,9 @@ export function checkRefactorHonesty(diff: string, report?: string): RubricItemR
 
 // ── Item 5: DOCS AWARENESS (§12A anti-rot mechanism, W1-T30) ───────────────
 
-/** User-visible surface (§12A; TRAP W1-T212). Below it, the measurement-instrument surface (W1-T297, rule 25):
- * paths that change what CI measures; {@link USER_VISIBLE_SURFACE_RE} and {@link detectInstrumentEntanglement}
- * derive from it. Hand-enumerated (W1-T402 missed eleven); test/instrument-surface-completeness.test.ts and
- * {@link INSTRUMENT_SURFACE_EXCLUSIONS} cross-check. */
+/** User-visible paths (§12A, W1-T212), followed by CI measurement paths (W1-T297, rule 25).
+ * These lists drive {@link USER_VISIBLE_SURFACE_RE} and {@link detectInstrumentEntanglement}.
+ * W1-T402 missed paths. test/instrument-surface-completeness.test.ts and {@link INSTRUMENT_SURFACE_EXCLUSIONS} cross-check. */
 export const INSTRUMENT_SURFACE: readonly string[] = [
   "^scripts/code-health-provenance\\.mjs$",
   "^plan/credit-overrides\\.yaml$",
@@ -11866,9 +11846,8 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
   "tsconfig.json": "the TS strict-mode config the Typecheck step compiles against — widening deferred, see above",
 };
 
-/** ENFORCEMENT DATA (W1-T427): `plan/**` files the gates obey, mapped to what each enforces; a plan-only
- * carve-out must not cover them ({@link ReviewVerdict.planOnly}). Exact paths;
- * test/enforcement-data-carveout.test.ts catches new ones. */
+/** Exact paths to plan data gates enforce, outside {@link ReviewVerdict.planOnly}'s carve-out (W1-T427).
+ * test/enforcement-data-carveout.test.ts catches new paths. */
 export const ENFORCEMENT_DATA: Readonly<Record<string, string>> = {
   "plan/claims.yaml":
     "the falsifiable self-checks scripts/claims-check.mjs runs on every PR — blunting an assertion " +
@@ -11943,20 +11922,16 @@ export const ENTANGLEMENT_EXEMPT_INSTRUMENTS: ReadonlySet<string> = new Set([
   // W1-T941: knowledge-budget derivation record. No workflow job ratchets against it; read only by
   // DEFAULT_KNOWLEDGE_BUDGET_CHARS and test/knowledge-budget-derivation.test.ts.
   "scripts/knowledge-budget-baseline.json",
-  // W1-T2526: source-size ledger. THIS ENTRY DOES NOT FIT THE REASON ABOVE: it IS read in CI. A SCORE FLOOR grades
-  // falsifiers; this ledger grades none, so raising an entry cannot make a failing test pass. Without this the
-  // gate is unsatisfiable (pre-raising is written back down). Why: #3352.
+  // W1-T2526: CI reads the source-size ledger, but raising a row cannot hide a failing test.
+  // A guarded row would block growth because CI writes a pre-raised row back down (#3352).
   "scripts/source-size-baseline.json",
   // W1-T2526: comment-line ledger, same ledger-not-floor reason; the ratchet script stays on the surface.
   "scripts/comment-load-baseline.json",
   // W1-T2897: legacy-clock-shape ledger (ceilings; the legacy literals are not spelled here or the census counts
   // them). Unsatisfiable otherwise: its falsifiers read the measured tree.
   "scripts/clock-signature-baseline.json",
-  // W1-T2891: Stryker PR-gate config, unsatisfiable otherwise (R-42: `commandRunner.command` must name suites that
-  // don't exist yet). The floor (`scorePct` in mutation-baseline.json) stays guarded. Narrowing `mutate` is
-  // refused by test/mutation-ratchet.test.ts, padding `command` by
-  // test/mutation-trigger-covers-its-own-command.test.ts (#4951). TRAP: those assertions are load-bearing for this
-  // exemption.
+  // W1-T2891/R-42: Stryker config must name suites before they exist. Keep scorePct in mutation-baseline.json guarded.
+  // test/mutation-ratchet.test.ts guards narrowing mutate. test/mutation-trigger-covers-its-own-command.test.ts guards command padding (#4951).
   "stryker.conf.json",
   // W1-T2891: the list of test paths that command runs, ledger-shaped; R-42 couples it to the entry above.
     "scripts/mutation-relevant-paths.json",
@@ -12035,9 +12010,8 @@ export function srcChangeIsExecutable(diff: string, file: string): boolean {
   return !sawChangedLine;
 }
 
-// ── W1-T2521: census-gate introducing-commit carve-out ── A new `scripts/*-ratchet.mjs` and its ci-parity
-// registration must land together (#3331, #3335), and a new script has no prior version to mis-grade. Both halves
-// new in this diff; affects only the verdict, not evidence; path-only callers get none.
+// W1-T2521: new census scripts and ci-parity registrations must land together (#3331, #3335). No prior script can mis-grade this diff.
+// Both must be new. This verdict-only carve-out requires a diff to verify additions.
 
 /** The path a census gate's registration lives at (#3331/#3335's own shared root cause). */
 const CENSUS_REGISTRATION_PATH = "src/lib/ci-parity.ts";
@@ -12629,9 +12603,8 @@ function parsedInstrumentChange(base: { value: unknown }, head: { value: unknown
   return unaccountable || !sawTightening ? "undetermined" : "tightening";
 }
 
-/** Instrument isolation (W1-T297, rule 25): true when the diff has both an {@link INSTRUMENT_SURFACE} path and a
- * product `src/` path ({@link isProductPath}). Instrument-only with tests/docs is fine. {@link
- * ENTANGLEMENT_EXEMPT_INSTRUMENTS} is subtracted first. */
+/** Instrument isolation flags {@link INSTRUMENT_SURFACE} paths mixed with {@link isProductPath} paths (W1-T297, rule 25).
+ * Subtract {@link ENTANGLEMENT_EXEMPT_INSTRUMENTS} first. Instrument changes may include tests or docs. */
 export function detectInstrumentEntanglement(
   diffFiles: string[],
   diff?: string,
@@ -12651,9 +12624,8 @@ export function detectInstrumentEntanglement(
   const instrumentPaths = surfacePaths.filter(
     (f) => !srcSurfaceAsProduct.has(f) && !ENTANGLEMENT_EXEMPT_INSTRUMENTS.has(f),
   );
-  // A surface path under `src/` is not product (#1863: the exemption was otherwise inexpressible), except when it
-  // is the only executable src half beside a non-src instrument. The src half must be executable when `diff` is
-  // given. Why: #2884.
+  // A src instrument usually cannot count as product (#1863). Count it if it is the only executable src path beside a non-src instrument.
+  // With a diff, require executable changes on the src side (#2884).
   const srcPaths = diffFiles.filter(
     (f) =>
       isProductPath(f) &&
@@ -12689,9 +12661,8 @@ export function detectInstrumentEntanglement(
   ]);
   const effectiveInstrumentPaths = subtracted.size === 0 ? instrumentPaths : instrumentPaths.filter((f) => !subtracted.has(f));
   const subtractedSrc = new Set(registration.srcs);
-  // W1-T3272: no src-side strip of CENSUS_REGISTRATION_PATH; it emptied the src half and let a weakened on-surface
-  // instrument ride along. Instrument-side carve-outs settle legitimate cases (identical results across 23
-  // suites).
+  // Keep CENSUS_REGISTRATION_PATH on the src side. Stripping it let a weakened on-surface instrument ride along (W1-T3272).
+  // Use the instrument-side exemptions for legitimate cases.
   const pathOnlyRegistrySrcs =
     diff === undefined &&
     instrumentPaths.length > 0 &&
@@ -13223,9 +13194,8 @@ function ghErrorText(e: unknown): string {
   return [asString(err?.stderr), asString(err?.stdout), message].filter(Boolean).join("\n");
 }
 
-/** Post a commit status with bounded retry. {@link REVIEWER_TOKEN_ENV} overrides `GH_TOKEN` (W1-T203). Transient
- * errors ({@link classifyFailure}) back off up to {@link POST_REVIEW_STATUS_MAX_ATTEMPTS}; others throw at once.
- * {@link postReviewStatusGuarded} handles ledger-and-continue (#283, W1-T135). */
+/** Back off on transient {@link classifyFailure} errors up to {@link POST_REVIEW_STATUS_MAX_ATTEMPTS}. Throw other errors.
+ * {@link REVIEWER_TOKEN_ENV} overrides GH_TOKEN (W1-T203). {@link postReviewStatusGuarded} records failures and continues (#283, W1-T135). */
 export async function postReviewStatus(
   opts: {
     owner: string;
@@ -13285,11 +13255,9 @@ export async function postReviewStatus(
   }
 }
 
-// ── W1-T228: the status channel is last-write-wins ── (PR 449: seven writes in a day.) One post site, {@link
-// postReviewStatusGuarded}, enforces: (i) precedence, unexecuted never overwrites executed for a sha ({@link
-// decideReviewStatusPost}); (ii) no writes to merged/closed PRs; (iii) per-task O_EXCL mutex ({@link
-// acquireReviewStatusLock}); (iv) throws become ledgered `review.post_failed` (W1-T135); (v) subject freshness
-// (W1-T2793). Read after the lock (TOCTOU).
+// W1-T228: last status wins (#449). Read after the per-task O_EXCL lock ({@link acquireReviewStatusLock}).
+// {@link postReviewStatusGuarded} requires an open PR and a fresh subject (W1-T2793). Post failures become review.post_failed (W1-T135).
+// {@link decideReviewStatusPost} protects executed evidence from an unexecuted verdict for the same SHA.
 
 /** Did any proof execute on this sha? Keyword-only and CAPPED are `no_evidence`; evidence outranks absence one way. */
 export type ReviewEvidenceStrength = "executed" | "no_evidence";
@@ -13969,9 +13937,8 @@ export interface ReviewStatusLockHandle {
   release(): void;
 }
 
-/** Per-task review-status mutex (atomic O_EXCL, like {@link import("./drain-lock.js").acquireDrainLock}/{@link
- * import("./inflight-lock.js").acquireInflightLock}); stale locks reclaimed by {@link reclaimStaleLock} on
- * identity (W1-T289). Waits and retries up to `timeoutMs`. */
+/** Per-task atomic O_EXCL mutex, like acquireDrainLock and acquireInflightLock. Retry up to timeoutMs.
+ * {@link reclaimStaleLock} checks identity before reclaiming (W1-T289). */
 export async function acquireReviewStatusLock(
   lockPath: string,
   opts: AcquireReviewStatusLockOpts = {},
@@ -14646,9 +14613,8 @@ async function publishTaskHold(opts: PostReviewStatusGuardedOpts, verdict: Revie
   return { ...result, effectiveState: "pending", effectiveVerdict: held, taskHold: refusal, reason: result.reason ?? refusal };
 }
 
-/** W1-T14902 (an-unread-hold-holds): an unread catalog yields pending only, through the same lock, {@link
- * publishReviewStatusLocked} and {@link decideReviewStatusPost}, carrying the posted verdict's evidence class
- * like {@link publishTaskHold}. */
+/** W1-T14902: unread catalog yields pending with the verdict's evidence class, as in {@link publishTaskHold}.
+ * Use the same lock, {@link publishReviewStatusLocked} and {@link decideReviewStatusPost}. */
 export async function postUnreadTaskHoldGuarded(
   opts: Omit<PostReviewStatusGuardedOpts, "state" | "evidence" | "verdict" | "reviewDecisionDigest"> & { refusal: string },
 ): Promise<PostReviewStatusGuardedResult> {
@@ -15317,9 +15283,8 @@ export async function drainReviewOutbox(opts: DrainReviewOutboxOpts): Promise<Re
 
 // ── W1-T913: post remudero-review=pending at DETECTION, before judging ──────
 
-/** Reclaim pending claims after this TTL (see {@link postReviewPending}). #5672: a dead run's claim stood 2h.
- * Widest task 14 criteria x `proofTimeoutMs` 180s = 42m, above serial proof time and below 2h. See
- * plan/policy.yaml "THE 30000 REGRESSION". */
+/** {@link postReviewPending} uses this TTL (#5672: a dead claim stood two hours).
+ * Budget for 14 serial proofs at proofTimeoutMs of 180s (42m). See plan/policy.yaml "THE 30000 REGRESSION". */
 export const REVIEW_LOCK_TTL_MS = 14 * 180_000;
 /** W1-T18701: how often a review that posts under a person's login renews its claim on GitHub ({@link renewReviewClaimOnGitHub}).
  *  Its heartbeat rows stay on its own machine, so the age of its status is all another machine can see. */
@@ -15695,9 +15660,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
   if (priorPending && priorPending.headSha === opts.sha) {
     const claimedAtMs = Date.parse(priorPending.postedAt);
     const ageMs = Number.isNaN(claimedAtMs) ? undefined : (opts.clock ?? systemClock).now() - claimedAtMs;
-    // Fail toward holding: an unreadable age counts as fresh (else two reviewers). Past TTL a fresh beat still
-    // holds; only a dead owner releases.
-    // W1-T15805: a run that wrote its own ending row (it threw after claiming) is as gone as a dead pid, however young.
+    // Treat an unreadable age or a fresh heartbeat past TTL as held to avoid duplicate reviewers.
+    // A dead owner or a run with an ending row releases the claim (W1-T15805).
     ownerThrew = ageMs !== undefined && priorPending.runId !== opts.runId &&
       reviewRunThrew(lines, priorPending.runId, opts.sha, { prUrl: opts.prUrl, reviewInputDigest: opts.reviewInputDigest });
     if (priorPending.headHold === true && priorPending.runId !== opts.runId && !ownerThrew) {
@@ -15890,9 +15854,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
   return result;
 }
 
-// ── W1-T3646: a repair lease names its holder on the head sha ── The repair half of a PR had no claim, so lanes
-// wrote the same remedy twice (#5684/#5673/#5697-#5704). Like the review lock's shape, but an advisory lease, not
-// a mutex; W1-T3647 supplies its TTL.
+// W1-T3646: a head-scoped advisory repair lease keeps lanes from repeating the same remedy (#5684/#5673/#5697-#5704).
+// W1-T3647 sets the TTL.
 
 /** Status context for a repair lease: distinct from {@link REVIEW_CONTEXT} and never a required check. */
 export const REPAIR_LEASE_CONTEXT = "remudero-repair-lease";
