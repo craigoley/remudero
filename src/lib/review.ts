@@ -1513,9 +1513,8 @@ function parseDialectGrep(body: string, readTargetKind?: GrepProofTargetReader, 
   // A `grep:` with no `in <path>` is refused (W1-T219, R-13(iii)): a repo-wide search let one incidental match
   // certify a criterion, and `executed_pass` overrides coverage (W1-T65/#100).
   if (path === undefined) return null;
-  // The grep target runs with cwd at the PR-head checkout, so an escaping target is a host-filesystem match
-  // oracle. This line refuses only the textual escapes (`..`, absolute); symlink escapes (R-18) are refused by
-  // {@link assertGrepTargetsInsideCheckout}.
+  // Reject `..` and absolute targets to keep grep inside the PR checkout. {@link assertGrepTargetsInsideCheckout}
+  // catches symlink escapes (R-18) that could expose matches on the host.
   if (path.includes("..")) return null;
   if (isAbsolute(path)) return null;
   // No shell here (execFile) ⇒ no glob expansion: a literal '*' target can never resolve to a real file and would
@@ -2199,10 +2198,9 @@ export function buildProofEnv(parent: NodeJS.ProcessEnv = process.env): NodeJS.P
   return child;
 }
 
-// ── W1-T6124: a review proof runs sandboxed, without the daemon's credentials ── A proof is the PR's own code.
-// Every platform gets a throwaway HOME plus env allowlist; Linux adds bubblewrap (like worker-provider.ts
-// `openWeightCheckSandboxArgv`; deploy/Dockerfile REQ 8) protecting ~/.gitconfig, state and the App key. No
-// network; loopback works inside the namespace.
+// W1-T6124: PR code runs with a throwaway HOME and an env allowlist. Linux bubblewrap also protects ~/.gitconfig,
+// state and the App key and limits networking to namespace loopback. See worker-provider.ts
+// `openWeightCheckSandboxArgv` and deploy/Dockerfile REQ 8.
 
 /** The Linux runner a proof child starts under (W1-T6124). */
 export const PROOF_SANDBOX_BINARY = "bwrap";
@@ -3190,10 +3188,9 @@ async function attemptInstallAsync(exec: typeof execFileAsync, cwd: string, plan
   }
 }
 
-/** `npm ci` a fresh checkout once before its first proof; a linked `node_modules` is never reinstalled (that
- * clears the shared target). `exec` is injectable and last (W1-T3266) so the timeout bound is testable.
- * W1-T13974: unconfigured, a proof priming uses {@link REVIEWER_PROOF_SEED_STORE} and writes
- * review.proof_install. */
+/** Install once before the first proof. Skip linked `node_modules` to protect its shared target.
+ * Inject `exec` last to test the timeout (W1-T3266). Default priming uses {@link REVIEWER_PROOF_SEED_STORE}
+ * and writes `review.proof_install` (W1-T13974). */
 export function ensureDeps(
   cwd: string,
   exec: typeof execFileSync = execFileSync,
@@ -4143,10 +4140,9 @@ export function execWhitelistedProof(
   deps: ProofExecutionDeps = {},
 ): ReturnType<ProofExecutor> {
   if (whitelisted.fileState) throw new Error("Tracked-file checks require the asynchronous proof executor");
-  // The real proof executor: no shell, per-proof timeout; `"pass"`, `"fail"`, or a throw (`exec_error`).
-  // Name-filtered proofs never use the exit code (W1-T178; test/serve.find.test.ts), see {@link
-  // nameFilteredOutcome}, and narrow to candidate files here since parsing has no `cwd` (W1-T227). Vitest
-  // (W1-T3525) has its own classifier and skips node's narrowing.
+  // Run without a shell. Each proof has a timeout and returns pass or fail, or throws (exec_error).
+  // {@link nameFilteredOutcome} ignores exit codes (W1-T178, test/serve.find.test.ts). Resolve candidates here
+  // because parsing lacks a cwd (W1-T227). Vitest classifies separately and skips Node's narrowing (W1-T3525).
   const vitestNameFiltered = whitelisted.nameFiltered === true && whitelisted.runner === "vitest";
   let args = (deps.preparedArgs ?? whitelisted.args) as readonly string[];
   let preflightFiles: readonly string[] | undefined =
@@ -4300,9 +4296,8 @@ export function execWhitelistedProof(
     // A pure-path proof whose every `not ok` names the file itself never executed (W1-T1077); an absent file falls
     // through to `"fail"`.
     if (whitelisted.kind === "test" && !whitelisted.nameFiltered) {
-      // An incomplete run is not a failing one (W1-T2740): no summary means unfinished; read before the
-      // wrapper-name classifier. Raising `proofTimeoutMs` only moves the problem. TRAP: #3719
-      // test/retro-marker-atomic.test.ts posted `executed_fail`.
+      // Check for a missing summary before wrapper names. #3719 misread unfinished test/retro-marker-atomic.test.ts
+      // as `executed_fail` (W1-T2740). Raising `proofTimeoutMs` only delays the misclassification.
       const incompleteRun = pureTestIncompleteRunResultCount(stdout);
       if (incompleteRun !== undefined) throw new PureProofIncompleteRunError(incompleteRun);
       const wrapperName = pureTestNeverExecutedWrapperName(stdout);
@@ -6964,9 +6959,8 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
     observations: () => records.map(record => ({ ...record, args: [...record.args] })) });
 }
 
-// W1-T14195: a mover removal may omit criteria and trailer (#20072) only if the public `plan-move-...-<epochMs>`
-// head deletes exactly what the receipts name and the ops half proves every receipt.
-// This prefix mirrors plan-task-move.ts's MOVED_TO_TRAILER without importing it (cycle).
+// W1-T14195 (#20072): waive criteria and trailer only when the public `plan-move-...-<epochMs>` head deletes exactly
+// what the ops half proves by receipt. Mirror MOVED_TO_TRAILER in plan-task-move.ts to avoid an import cycle.
 export const MOVER_RECEIPT_PREFIX = "Remudero-Moved-To:";
 const MOVER_RECEIPT_LINE = /^Remudero-Moved-To: ([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)@([0-9a-f]{40}) (\S+) path=(plan\/tasks\.d\/[^\s/]+\.yaml) blob=([0-9a-f]{40})$/;
 /** The head-ref prefix of every mover pull request (plan-task-move.ts MOVE_BRANCH_PREFIX; a test keeps the two in step). */
@@ -9137,9 +9131,8 @@ export function describeHoldSetter(hold: Pick<AutomergeHold, "by" | "actor">): s
   return `${hold.by} (human ${actor.os_user} on ${where})`;
 }
 
-/** Current merge hold for `prNumber` over the whole ledger (see {@link AutomergeHold}):
- * `hold_engaged`/`hold_released` with trusted `authority` (`actor: "operator"` alone is forgeable); no
- * `pr_number` = fleet-wide. Read by sweep.ts `alreadyDone` and run-task.ts `attemptArm`. */
+/** Read trusted `hold_engaged`/`hold_released` across the ledger for {@link AutomergeHold}. `actor: "operator"` is forgeable.
+ * Missing `pr_number` means fleet-wide. Readers are sweep.ts `alreadyDone` and run-task.ts `attemptArm`. */
 export function automergeHoldFromLedger(
   lines: ReadonlyArray<Record<string, unknown>>,
   prNumber: number,
@@ -9230,9 +9223,8 @@ export function reviewFailureClass(
   return "test_theater";
 }
 
-/** What was and wasn't observed, for the `review.posted` line, so it carries every input {@link
- * decideAutoMergeArm} needs (`plan_only` included). W1-T304 failure fields are audit-only; W1-T305 counts are
- * unconditional (418 of 821 code heads executed nothing and posted success). */
+/** Put every {@link decideAutoMergeArm} input, including `plan_only`, on `review.posted`. W1-T304 failure fields
+ * serve audit only. Always record counts (W1-T305 found 418 of 821 code heads passed without running a proof). */
 export function reviewLedgerLegibilityFields(
   verdict: Pick<ReviewVerdict, "capped" | "keywordOnly" | "planOnly"> &
     Partial<
@@ -11323,9 +11315,8 @@ function changedFiles(lines: DiffLine[]): string[] {
   return [...files];
 }
 
-/** ONE CONCERN: two or more product/test stems smells multi-concern. TRAP (W1-T2823): claim-named test files made
- * it fire on 83.7% of commits, so {@link COMPANION_PATH_CLASSES} (W1-T2547) fold in only if nothing else
- * survives. */
+/** Flag two or more product/test stems. Claim-named tests tripped this on 83.7% of commits (W1-T2823).
+ * Count {@link COMPANION_PATH_CLASSES} only when no other stems survive (W1-T2547). */
 export function checkOneConcern(
   diff: string,
   companionClasses: ReadonlyArray<CompanionPathClass> = COMPANION_PATH_CLASSES,
@@ -11866,9 +11857,8 @@ export const INSTRUMENT_SURFACE_EXCLUSIONS: Readonly<Record<string, string>> = {
   "tsconfig.json": "the TS strict-mode config the Typecheck step compiles against — widening deferred, see above",
 };
 
-/** ENFORCEMENT DATA (W1-T427): `plan/**` files the gates obey, mapped to what each enforces; a plan-only
- * carve-out must not cover them ({@link ReviewVerdict.planOnly}). Exact paths;
- * test/enforcement-data-carveout.test.ts catches new ones. */
+/** Exact `plan/**` paths that enforce gates and defeat {@link ReviewVerdict.planOnly} (W1-T427).
+ * test/enforcement-data-carveout.test.ts catches additions. */
 export const ENFORCEMENT_DATA: Readonly<Record<string, string>> = {
   "plan/claims.yaml":
     "the falsifiable self-checks scripts/claims-check.mjs runs on every PR — blunting an assertion " +
@@ -11943,20 +11933,17 @@ export const ENTANGLEMENT_EXEMPT_INSTRUMENTS: ReadonlySet<string> = new Set([
   // W1-T941: knowledge-budget derivation record. No workflow job ratchets against it; read only by
   // DEFAULT_KNOWLEDGE_BUDGET_CHARS and test/knowledge-budget-derivation.test.ts.
   "scripts/knowledge-budget-baseline.json",
-  // W1-T2526: source-size ledger. THIS ENTRY DOES NOT FIT THE REASON ABOVE: it IS read in CI. A SCORE FLOOR grades
-  // falsifiers; this ledger grades none, so raising an entry cannot make a failing test pass. Without this the
-  // gate is unsatisfiable (pre-raising is written back down). Why: #3352.
+  // W1-T2526: CI reads the source-size ledger, but raising it cannot make a failing falsifier pass.
+  // The gate rewrites a pre-raised entry, so the remedy needs this exemption (#3352).
   "scripts/source-size-baseline.json",
   // W1-T2526: comment-line ledger, same ledger-not-floor reason; the ratchet script stays on the surface.
   "scripts/comment-load-baseline.json",
   // W1-T2897: legacy-clock-shape ledger (ceilings; the legacy literals are not spelled here or the census counts
   // them). Unsatisfiable otherwise: its falsifiers read the measured tree.
   "scripts/clock-signature-baseline.json",
-  // W1-T2891: Stryker PR-gate config, unsatisfiable otherwise (R-42: `commandRunner.command` must name suites that
-  // don't exist yet). The floor (`scorePct` in mutation-baseline.json) stays guarded. Narrowing `mutate` is
-  // refused by test/mutation-ratchet.test.ts, padding `command` by
-  // test/mutation-trigger-covers-its-own-command.test.ts (#4951). TRAP: those assertions are load-bearing for this
-  // exemption.
+  // W1-T2891 (R-42): `commandRunner.command` must name suites before they exist. The `scorePct` floor in
+  // mutation-baseline.json stays guarded. This exemption relies on test/mutation-ratchet.test.ts to refuse
+  // narrowing `mutate` and test/mutation-trigger-covers-its-own-command.test.ts to refuse padding `command` (#4951).
   "stryker.conf.json",
   // W1-T2891: the list of test paths that command runs, ledger-shaped; R-42 couples it to the entry above.
     "scripts/mutation-relevant-paths.json",
@@ -12651,9 +12638,8 @@ export function detectInstrumentEntanglement(
   const instrumentPaths = surfacePaths.filter(
     (f) => !srcSurfaceAsProduct.has(f) && !ENTANGLEMENT_EXEMPT_INSTRUMENTS.has(f),
   );
-  // A surface path under `src/` is not product (#1863: the exemption was otherwise inexpressible), except when it
-  // is the only executable src half beside a non-src instrument. The src half must be executable when `diff` is
-  // given. Why: #2884.
+  // Count a surface path in `src/` as product only when it supplies the sole src half beside a non-src instrument
+  // (#1863, #2884). If a diff is available, require an executable src change.
   const srcPaths = diffFiles.filter(
     (f) =>
       isProductPath(f) &&
@@ -12689,9 +12675,8 @@ export function detectInstrumentEntanglement(
   ]);
   const effectiveInstrumentPaths = subtracted.size === 0 ? instrumentPaths : instrumentPaths.filter((f) => !subtracted.has(f));
   const subtractedSrc = new Set(registration.srcs);
-  // W1-T3272: no src-side strip of CENSUS_REGISTRATION_PATH; it emptied the src half and let a weakened on-surface
-  // instrument ride along. Instrument-side carve-outs settle legitimate cases (identical results across 23
-  // suites).
+  // W1-T3272: keep CENSUS_REGISTRATION_PATH on the src side. Stripping it let weakened instruments through.
+  // Instrument-side carve-outs handle legitimate cases (same results across 23 suites).
   const pathOnlyRegistrySrcs =
     diff === undefined &&
     instrumentPaths.length > 0 &&
@@ -14646,9 +14631,8 @@ async function publishTaskHold(opts: PostReviewStatusGuardedOpts, verdict: Revie
   return { ...result, effectiveState: "pending", effectiveVerdict: held, taskHold: refusal, reason: result.reason ?? refusal };
 }
 
-/** W1-T14902 (an-unread-hold-holds): an unread catalog yields pending only, through the same lock, {@link
- * publishReviewStatusLocked} and {@link decideReviewStatusPost}, carrying the posted verdict's evidence class
- * like {@link publishTaskHold}. */
+/** W1-T14902 (an-unread-hold-holds): an unread catalog yields pending via the shared lock,
+ * {@link publishReviewStatusLocked} and {@link decideReviewStatusPost}. Carry the verdict's evidence class as in {@link publishTaskHold}. */
 export async function postUnreadTaskHoldGuarded(
   opts: Omit<PostReviewStatusGuardedOpts, "state" | "evidence" | "verdict" | "reviewDecisionDigest"> & { refusal: string },
 ): Promise<PostReviewStatusGuardedResult> {
@@ -15317,9 +15301,8 @@ export async function drainReviewOutbox(opts: DrainReviewOutboxOpts): Promise<Re
 
 // ── W1-T913: post remudero-review=pending at DETECTION, before judging ──────
 
-/** Reclaim pending claims after this TTL (see {@link postReviewPending}). #5672: a dead run's claim stood 2h.
- * Widest task 14 criteria x `proofTimeoutMs` 180s = 42m, above serial proof time and below 2h. See
- * plan/policy.yaml "THE 30000 REGRESSION". */
+/** Reclaim dead pending claims before the 2h stall in #5672. Allow serial proofs 14 x `proofTimeoutMs` (42m).
+ * See {@link postReviewPending} and plan/policy.yaml "THE 30000 REGRESSION". */
 export const REVIEW_LOCK_TTL_MS = 14 * 180_000;
 /** W1-T18701: how often a review that posts under a person's login renews its claim on GitHub ({@link renewReviewClaimOnGitHub}).
  *  Its heartbeat rows stay on its own machine, so the age of its status is all another machine can see. */
@@ -15695,9 +15678,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
   if (priorPending && priorPending.headSha === opts.sha) {
     const claimedAtMs = Date.parse(priorPending.postedAt);
     const ageMs = Number.isNaN(claimedAtMs) ? undefined : (opts.clock ?? systemClock).now() - claimedAtMs;
-    // Fail toward holding: an unreadable age counts as fresh (else two reviewers). Past TTL a fresh beat still
-    // holds; only a dead owner releases.
-    // W1-T15805: a run that wrote its own ending row (it threw after claiming) is as gone as a dead pid, however young.
+    // Hold on unreadable age to avoid two reviewers. A fresh heartbeat holds past TTL.
+    // A dead PID or a run's own ending row releases the claim regardless of age (W1-T15805).
     ownerThrew = ageMs !== undefined && priorPending.runId !== opts.runId &&
       reviewRunThrew(lines, priorPending.runId, opts.sha, { prUrl: opts.prUrl, reviewInputDigest: opts.reviewInputDigest });
     if (priorPending.headHold === true && priorPending.runId !== opts.runId && !ownerThrew) {
@@ -15890,9 +15872,8 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
   return result;
 }
 
-// ── W1-T3646: a repair lease names its holder on the head sha ── The repair half of a PR had no claim, so lanes
-// wrote the same remedy twice (#5684/#5673/#5697-#5704). Like the review lock's shape, but an advisory lease, not
-// a mutex; W1-T3647 supplies its TTL.
+// W1-T3646: an advisory lease names the repair holder on the head SHA to prevent duplicate fixes
+// (#5684/#5673/#5697-#5704). W1-T3647 supplies its TTL.
 
 /** Status context for a repair lease: distinct from {@link REVIEW_CONTEXT} and never a required check. */
 export const REPAIR_LEASE_CONTEXT = "remudero-repair-lease";
