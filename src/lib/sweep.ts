@@ -20324,11 +20324,14 @@ function watchWithheldFixProgressJudge(judge: FixProgressJudge | undefined):
 }
 
 const FLEET_PAUSE_REFUSAL = /PAUSE held on |cannot reach origin|origin.*unreadable/;
+const FIX_CHILD_PAUSE_REFUSAL = "fix dispatch refused: worker admission is held: PAUSE: ";
 
 function dispatchFailureCause(row: Record<string, unknown>): string {
   const reason = String(row.owner_recovery_reason ?? row.error ?? row.reason ?? "unreadable dispatch failure");
   // W1-T19128: a start dropped before its worker began is a pause or a retired daemon, not a failed round, so it goes once no pause is read.
   if (FLEET_PAUSE_REFUSAL.test(reason) || row.reason === "admission-abandoned") return "fleet-held";
+  if (reason.startsWith(FIX_CHILD_PAUSE_REFUSAL) &&
+      isRecyclePauseDetail(reason.slice(FIX_CHILD_PAUSE_REFUSAL.length))) return "fleet-held";
   // A verified preservation does not prove that a failed index reset has cleared.
   if (isOwnerClaimDecline(row) && reason === "owner_stale_dirty_reset_failed") return `reset:${reason}`;
   // This failure has no separate cause probe: a worktree liveness check cannot establish that the untracked preservation operation will succeed on retry.
@@ -31392,6 +31395,7 @@ async function runSweepPinned(
     }
     let hosted: FixChildLaunch | undefined;
     let flowHold: string | undefined;
+    let recycleHold: string | undefined;
     let launched = false;
     try {
       // W1-T13440: while the run child waits for admission this pass holds the key; record who holds it, and ledger it once.
@@ -31416,7 +31420,13 @@ async function runSweepPinned(
       const slot = heldAdmission?.flowSlot;
       const launchHostedFix = () => host.spawnFix!({ pr: { prNumber: pr.prNumber, headSha: pr.headSha, taskId: escalationTaskIdFor(pr) },
         fixKey: claim.fixKey, envelope, onPending,
-        beforeLaunch: slot && (async published => flowHold = await slot.start(() => sweepFlowLaunchHold(deps, policy, "fix", published))),
+        beforeLaunch: async published => {
+          flowHold = slot === undefined ? undefined : await slot.start(() => sweepFlowLaunchHold(deps, policy, "fix", published));
+          if (flowHold !== undefined) return flowHold;
+          // Engine pinning and the flow-slot wait can outlast the run host's first PAUSE check.
+          const detail = recyclePauseDetail(dirname(dirname(deps.ledgerPath)));
+          if (detail !== undefined) return recycleHold = `worker admission is held: PAUSE: ${detail}`;
+        },
         reviewInFlight: () => {
           const checked = readReviewAtFixDispatch(pr, deps.ledgerPath, undefined, true);
           envelope.evidence.reviewInFlight = checked;
@@ -31477,9 +31487,9 @@ async function runSweepPinned(
         run_id: deps.runId, task_id: escalationTaskIdFor(pr), step: "sweep.fix.dispatch_failed",
         pr_number: pr.prNumber, head_sha: pr.headSha, dedupe_key: dedupeKey,
         reason: hosted.reason, admission_run_id: hosted.runId, admission_waited_ms: hosted.waitedMs,
-        error: "fix child admission abandoned; no worker spawned",
+        error: recycleHold ?? "fix child admission abandoned; no worker spawned",
       });
-      return true;
+      return recycleHold ?? true;
     }
     // Release this pass's claim (its capacity too), then let the registry hold the same key at once: no await between the two.
     claim.release();

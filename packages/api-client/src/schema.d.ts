@@ -3809,6 +3809,8 @@ export interface components {
       /** The view key; empty for an unkeyed view. */
       key: string;
       cause: "body" | "judge" | "hello" | "poll";
+      /** The response was served from the console's durable store. */
+      servedFrom?: "durable";
       /** The serve-clock time of the view event */
       emittedAt?: string;
       /** View event emitted by serve to received by the browser. */
