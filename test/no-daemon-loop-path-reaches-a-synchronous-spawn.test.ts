@@ -1059,6 +1059,26 @@ test("W1-T9736: the daemon loop no longer reaches runInTree", () => {
   assert.ok(!Object.hasOwn(SYNC_SPAWN_LOOP_BASELINE, "runInTree"), "delete the unreachable runInTree row");
 });
 
+/** W1-T9736: the other rows this rule removes, each with the name through which the identifier walk still reaches it. */
+const VALUE_WALK_LOST_ROWS = {
+  defaultReadRemoteHeadSha: "sweepStrandedReviewWorktrees",
+  gardenCheckout: "buildRegisteredGarden",
+  planPrPreflightAtCommit: "syncPreflightOf",
+} as const;
+
+test("W1-T9736: every other row that leaves the census lost a named path, and no value reference to it remains", () => {
+  const byText = loopCensusFunctions();
+  const byValue = loopCensusFunctions({ valueReferences: true });
+  const textReach = loopReachable(byText, "daemonCommand");
+  const valueReach = loopReachable(byValue, "daemonCommand");
+  for (const [row, via] of Object.entries(VALUE_WALK_LOST_ROWS)) {
+    assert.ok((population(byText).get(row) ?? 0) > 0, `${row} still spawns synchronously, so losing its row matters`);
+    assert.ok(textReach.has(via) && byText.some((fn) => fn.name === via && namesIn(fn).includes(row)), `the identifier walk reaches ${row} through ${via}`);
+    assert.ok(!valueReach.has(row), `the daemon loop reaches ${row} by value`);
+    assert.ok(!Object.hasOwn(SYNC_SPAWN_LOOP_BASELINE, row), `${row} holds no row`);
+  }
+});
+
 /** Rows the loop "reached" only through a word in a string or a comment (drainCommand is named in daemonCommand's comments). */
 const TEXT_ONLY_ROWS = ["imessageChannel", "listRuleSuites", "readPushedRunBranchesOutput", "readRunBranchClosedPrsOutput"] as const;
 
