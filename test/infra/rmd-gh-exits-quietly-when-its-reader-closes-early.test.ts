@@ -5,6 +5,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { ghCommand } from "#src/lib/gh-read-broker.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const stdout = "broker answer\n".repeat(100_000);
@@ -76,4 +77,13 @@ test("W1-T10770: an open reader receives every byte and the read's exit code", {
   assert.equal(result.code, 7);
   assert.equal(result.signal, null);
   assert.deepEqual(result.counts, { reads: 1, direct: 0 });
+});
+
+test("W1-T10770: an accepted synchronous stderr write resolves without a callback", { timeout: 2_000 }, async (t) => {
+  const before = process.stderr.listenerCount("error");
+  const stderr = t.mock.method(process.stderr, "write", () => true);
+  assert.equal(await ghCommand([], {}, () => 99, undefined, undefined, undefined), 2);
+  assert.equal(stderr.mock.callCount(), 1);
+  assert.match(String(stderr.mock.calls[0]?.arguments[0]), /^usage: rmd gh/);
+  assert.equal(process.stderr.listenerCount("error"), before);
 });

@@ -1859,13 +1859,18 @@ async function writeGhCommandOutput(stream: "stdout" | "stderr", text: string): 
       if (error.code !== "EPIPE" && error.code !== "ERR_STREAM_DESTROYED") throw error;
     };
     target.on("error", onError);
-    target.write(text, () => {
+    let finishing = false;
+    const finish = () => {
+      if (finishing) return;
+      finishing = true;
       // Node emits a write error after its callback; keep the listener through that event.
       setImmediate(() => {
         target.removeListener("error", onError);
         resolve();
       });
-    });
+    };
+    // An accepted write needs no drain wait, including writers that complete synchronously.
+    if (target.write(text, finish)) finish();
   });
 }
 
