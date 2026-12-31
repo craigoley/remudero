@@ -2189,6 +2189,20 @@ function opsScopeRefusal(taskId: string, scope: OpsMergeBaseScope | undefined, d
   return scope?.outcome === "found" && (scope.files?.length ?? 0) > 0 ? gateCanonicalScopeRefusal(taskId, scope, diffPaths, false) : undefined;
 }
 
+/** W1-T20451: the task's files on ops main, read now. A kept snapshot or an unreadable record answers nothing. */
+async function opsFilesOnMainNow(taskId: string, configRoot: string | undefined, api: OpsCatalogApi | undefined): Promise<readonly string[] | undefined> {
+  if (configRoot === undefined) return undefined;
+  const stateDir = join(configRoot, "state");
+  const lookUp = () => findTaskInCatalogs(taskId, { byId: new Map(), stateDir, api, opsRead: { stateDir } });
+  try {
+    let found = await lookUp();
+    if (found.outcome === "unreadable" && found.reason === "ops-ref_moved") found = await lookUp();
+    return found.outcome === "found" && found.catalog === "ops" && found.lastGood === undefined ? found.task.files : undefined;
+  } catch {
+    return undefined; // the error can carry private catalog details, and an unread record corrects nothing
+  }
+}
+
 /** W1-T18401: use the merge-base record unless it refuses a path and the current ops main record admits the whole diff. The PR branch cannot supply the ops record. */
 function boundingOpsScope(taskId: string, atMergeBase: OpsMergeBaseScope | undefined, currentFiles: readonly string[] | undefined,
   diffPaths: readonly string[]): { scope: OpsMergeBaseScope | undefined; corrected: string[] } {
@@ -2338,7 +2352,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   platform?: NodeJS.Platform;
   /** W1-T14974: the ops catalog api the merge-base scope read takes. Omitted, the shared reader's default api. */
   opsCatalogApi?: OpsCatalogApi;
-  /** W1-T18401: `task` is the record this command just read from ops main, not a kept snapshot or a run's older copy. */
+  /** W1-T18401: `task` is the record this command just read from ops main, not a kept snapshot or a run's older copy.
+   *  W1-T20451: false says that read was refused. Omitted, as by a repair, a refused diff reads the record itself. */
   opsRecordIsCurrent?: boolean;
 }): Promise<ReviewRunResult> {
   // W1-T15030: mark this process as live throughout the claimed span so a quiet run is not reclaimed.
@@ -2556,8 +2571,11 @@ export async function runReview(host: ReviewCommandHost, args: {
     : await decisionStep("ops-scope", () => opsScopeAtPrMergeBase(task.id, headSha, args.headCheckoutDir, args.config?.root, args.opsCatalogApi));
   // If the task was filed after the merge base, its current ops record supplies scope. An unreadable read remains unenforced.
   const absentAtMergeBase = opsScopeAtMergeBase?.outcome === "absent" && (task.files?.length ?? 0) > 0;
+  const currentFiles = args.opsRecordIsCurrent === true ? task.files
+    : args.opsRecordIsCurrent === undefined && !absentAtMergeBase && opsScopeRefusal(task.id, opsScopeAtMergeBase, diffPaths) !== undefined
+      ? await decisionStep("ops-scope-now", () => opsFilesOnMainNow(task.id, args.config?.root, args.opsCatalogApi)) : undefined;
   const { scope: opsScope, corrected } = absentAtMergeBase ? { scope: { outcome: "found" as const, files: task.files }, corrected: [] }
-    : boundingOpsScope(task.id, opsScopeAtMergeBase, args.opsRecordIsCurrent === true ? task.files : undefined, diffPaths);
+    : boundingOpsScope(task.id, opsScopeAtMergeBase, currentFiles, diffPaths);
   if (corrected.length > 0) say(`rmd review: ${task.id} its diff is bounded by the corrected record on ops main, which now declares ${corrected.join(", ")}`);
   if (absentAtMergeBase) say(`rmd review: ${task.id} ops record absent at the merge base: its diff is bounded by the record this review judges`);
   if (opsScope !== undefined && opsScope.outcome !== "found") say(`rmd review: ${task.id} scope unenforced: ops record ${opsScope.outcome} at the merge base`);
