@@ -2420,14 +2420,14 @@ function acceptedReviewAttemptId(value: unknown, prNumber?: number): string | un
     (prNumber === undefined || value.startsWith(`review-PR${prNumber}-`)) ? value : undefined;
 }
 
-export function reviewOptionFlags(opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "askedByFixPid">): string[] {
+export function reviewOptionFlags(opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "crossLabExclusion" | "noPassWhenChosen" | "askedByFixPid">): string[] {
   return reviewOptionFlagsFromModule(reviewCommandHost(), opts);
 }
 
 /** W1-T9727 — a fresh-tree review child is handed no start reading, so it takes its own (see {@link reviewCommand}). */
 export const JUDGE_AT_OWN_START_FLAG = "--judge-at-own-start";
 
-export function reviewOptionsFromFlags(rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "askedByFixPid"> {
+export function reviewOptionsFromFlags(rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "crossLabExclusion" | "noPassWhenChosen" | "askedByFixPid"> {
   return reviewOptionsFromFlagsFromModule(reviewCommandHost(), rest);
 }
 
