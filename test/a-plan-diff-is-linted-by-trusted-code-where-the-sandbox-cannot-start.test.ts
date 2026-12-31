@@ -371,6 +371,12 @@ test("W1-T11763: a plan change with no lint in either tree is absent, not held",
   assert.equal((await push.trustedPlanLintOverCandidate({ tree: repo.dir, gateRoot: REPO_ROOT, probe }, neverRun)).kind, "not_needed");
   const unreadable = ownedFixtureDir(t, "t11763-unreadable-no-plan-lint").dir;
   assert.equal((await push.trustedPlanLintOverCandidate({ tree: unreadable, gateRoot: REPO_ROOT, probe }, neverRun)).kind, "not_needed");
+
+  // A scripts/ that is there and cannot be listed (a link to itself) does not prove the lint is absent.
+  symlinkSync("scripts", join(unreadable, "scripts"));
+  const held = await push.trustedPlanLintOverCandidate({ tree: unreadable, gateRoot: REPO_ROOT, probe }, neverRun);
+  assert.equal(held.kind, "held");
+  assert.match(held.evidence.reason ?? "", /could not be read/);
 });
 
 test("W1-T11763: MASTER-PLAN.md alone is plan data and starts the trusted lint", async (t) => {

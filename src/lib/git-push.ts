@@ -1199,8 +1199,9 @@ function hasPlanLintOnDisk(tree: string): boolean {
   if (existsSync(join(tree, LINTER_PATH))) return true;
   try {
     return readdirSync(join(tree, "scripts")).some((name) => isLintScript(`scripts/${name}`));
-  } catch {
-    return false;
+  } catch (error) {
+    // Only a missing scripts/ folder proves there is no lint. One that cannot be read may hold one, so the push is held.
+    return !["ENOENT", "ENOTDIR"].includes(String((error as NodeJS.ErrnoException).code));
   }
 }
 /** The line the lint prints when it has judged the tasks; an exit code without it is no verdict. */
