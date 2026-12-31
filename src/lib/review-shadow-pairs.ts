@@ -22,7 +22,7 @@ import { randomUUID } from "node:crypto";
 import { dirname } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
 import { isWorkerProviderId, type Config } from "./config.js";
-import { WORKER_PROVIDER_IDS, type WorkerProviderId } from "./config-schema.js";
+import { otherWorkerProviders, type WorkerProviderId } from "./config-schema.js";
 import { appendLedger } from "./ledger.js";
 import { createLedgerRotationMemo, readLedgerUnionRecordsMemoized, type LedgerRotationMemo } from "./ledger-union.js";
 import { ghJsonAsync } from "./github-transport.js";
@@ -616,7 +616,7 @@ export function liveShadowPairPorts(w: { config: Config; ledgerPath: string; own
       if (prNumber === undefined) return { verdict: null, criteria: null, costUsd: null, reason: `the pull request URL ${live.prUrl} names no number` };
       const sinceIso = systemClock.iso();
       const code = await w.reviewCommand(String(prNumber), shadowReviewArgs(w.repo, model, live.headSha), {
-        executionMode: "semantic", reviewAttemptId: attemptId, excludeProviders: WORKER_PROVIDER_IDS.filter((p) => p !== model.provider),
+        executionMode: "semantic", reviewAttemptId: attemptId, excludeProviders: otherWorkerProviders(model.provider),
       });
       const rows = await readCalibrationAttemptRows(stateDir, attemptId, sinceIso);
       const failure = rows.findLast((r) => r.step === SHADOW_REVIEWER_ERROR_STEP)?.error;

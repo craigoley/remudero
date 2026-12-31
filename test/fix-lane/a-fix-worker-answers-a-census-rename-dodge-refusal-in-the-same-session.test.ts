@@ -7,7 +7,7 @@
  * @not-a-rule-suite: it drives one fix round against fake workers and walks no tracked population.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, writeFileSync } from "node:fs";
+import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Config } from "#src/lib/config.js";
@@ -54,18 +54,30 @@ async function fixRung(t: TestContext, kind: "harness" | "worker", after: string
   const resumed: Array<string | undefined> = [];
   const pushes: string[] = [];
   const harnessCommits: string[] = [];
+  const account = t.mock.fn((result: WorkerResult) => result);
   await runFixRung({
     taskId: TASK, runId: "invariant-drop-run", task: { id: TASK, title: "answer the finding", files: [SOURCE] },
     prUrl: "https://github.com/craigoley/remudero/pull/21339", branch, worktreePath: repo.dir,
     initialSessionId: "initial", mount: MOUNT, settingsFile: join(repo.dir, "settings.json"),
     config: { root: repo.dir, workerProviders: { harnessCommitsFix: kind === "harness" } } as Config,
-    budgetUsd: 10, strikeCap: 2, initialReview: review(base, false),
+    budgetUsd: 10, strikeCap: answer === "not-started" ? 1 : 2, initialReview: review(base, false),
     reviewBase: { owner: "craigoley", repo: "remudero", headCheckoutDir: repo.dir, reviewerMount: MOUNT },
     deps: {
       spawn: async (args: SpawnWorkerArgs) => {
         prompts.push(String(args.prompt));
         resumed.push(args.resumeSessionId);
         if (prompts.length === 2 && answer instanceof Error) throw answer;
+        if (prompts.length === 2 && answer === "not-started") {
+          // Make any accidental re-check see a tree that would clear the refusal.
+          put(SOURCE, KEPT);
+          return {
+            notStarted: "admission-abandoned", subtype: "admission_abandoned", admissionSinceMs: Date.now(),
+            sessionId: "", costUsd: 1, numTurns: 0,
+            text: "", blocks: [], stderr: "", isError: false, apiError: false, permissionDenials: [], childEnvKeys: [],
+            model: MOUNT.model, effort: MOUNT.effort, tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
+            modelUsage: {}, compactionEvents: [], qualitySuspect: false,
+          } satisfies WorkerResult;
+        }
         const text = prompts.length === 1 ? after : prompts.length === 2 && typeof answer === "string" ? answer : undefined;
         if (text !== undefined) {
           put(SOURCE, text);
@@ -94,7 +106,7 @@ async function fixRung(t: TestContext, kind: "harness" | "worker", after: string
       ledgerPath: join(repo.dir, "ledger.ndjson"),
       ledgerLines: () => rows,
       log: (step: string, extra?: Record<string, unknown>) => rows.push({ step, task_id: TASK, run_id: "invariant-drop-run", ts: new Date().toISOString(), ...extra }),
-      say: () => {}, account: (result: WorkerResult) => result,
+      say: () => {}, account,
       harnessCommitForShellLessWorker: (
         input: Parameters<RunTaskCommandHost["harnessCommitForShellLessWorker"]>[0],
       ) => harnessCommitForShellLessWorker(input, {
@@ -110,7 +122,7 @@ async function fixRung(t: TestContext, kind: "harness" | "worker", after: string
       }),
     },
   });
-  return { rows, prompts, resumed, pushes, harnessCommits };
+  return { rows, prompts, resumed, pushes, harnessCommits, account, source: readFileSync(join(repo.dir, SOURCE), "utf8") };
 }
 
 
@@ -145,4 +157,24 @@ test("W1-T15498 criterion 2: a second refusal in the same session ends the round
   // A change that is not refused takes no extra turn and lands as before.
   const kept = await fixRung(t, "harness", KEPT);
   assert.deepEqual([kept.prompts.length, kept.pushes.length, turnRows(kept).length], [1, 1, 0]);
+});
+
+test("W1-T20344 criterion 1: a rename-repair turn that never starts adds no cost to the round", async (t) => {
+  const run = await fixRung(t, "harness", DROPPED, "not-started");
+  assert.deepEqual(run.rows.filter((row) => row.step === "fix.done").map((row) => row.cost_usd), [1]);
+  assert.equal(run.account.mock.callCount(), 1, "only the original worker result is accounted for");
+});
+
+test("W1-T20344 criterion 2: a rename-repair turn that never starts does not re-run the rename check", async (t) => {
+  const run = await fixRung(t, "harness", DROPPED, "not-started");
+  assert.deepEqual(run.resumed, ["initial", "refused-round-session"]);
+  assert.equal(run.source, KEPT);
+  assert.deepEqual(turnRows(run).map((row) => [row.outcome, row.refusal]), [["still_refused", refusal]]);
+});
+
+test("W1-T20344 criterion 3: a refusal left by a rename-repair turn that never starts still ends the round with no push", async (t) => {
+  const run = await fixRung(t, "harness", DROPPED, "not-started");
+  assert.deepEqual(run.rows.filter((row) => row.step === "fix.commit_refused").map((row) => row.reason), [refusal]);
+  assert.deepEqual(run.pushes, []);
+  assert.deepEqual(run.harnessCommits, []);
 });
