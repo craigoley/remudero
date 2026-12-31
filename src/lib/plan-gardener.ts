@@ -16,7 +16,7 @@ import { preflightOnUnmovedRecords } from "./plan-reconcile-batch.js";
 import { planStateAgreement, type PlanStateAgreement } from "./plan-state-agreement.js";
 import { planTextTaskIds } from "./plan-text-scan.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { loadCreditStore } from "./status.js";
+import { isInFlightCatalogMove, loadCreditStore } from "./status.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 /**
@@ -67,6 +67,8 @@ export interface PlanOpsCatalog {
   /** W1-T16794: task id → the newest commit reachable from the pin that carries its Remudero-Task trailer and changes a
    *  path outside plan/; absent when the history was not read. */
   landed?: ReadonlyMap<string, string>;
+  /** W1-T20260: ids whose move from the public catalog is under way. `tasks` leaves them out, so each is read once, as its public copy. */
+  moving?: ReadonlySet<string>;
 }
 
 /** W1-T14642: what reading the ops catalog answered. `off`: none is configured, so the public plan is the whole
@@ -215,9 +217,13 @@ export function planInventory(
   const upstreamIds = upstream === undefined ? [] : upstream.taskIds;
   const ops = opsRead.outcome === "ok" ? opsRead : undefined;
   const all = [...plan.tasks, ...(ops?.tasks ?? [])];
-  const open = all.filter((t) => t.status === "queued" && !t.retirement && !credited[t.id] && !inMain.has(t.id));
+  // W1-T20260: neither copy of a moving record is offered for an edit until its public one is gone.
+  const moving = ops?.moving ?? new Set<string>();
+  const open = all.filter((t) => t.status === "queued" && !t.retirement && !credited[t.id] && !inMain.has(t.id) && !moving.has(t.id));
+  const shards = planShards(repoRoot);
+  for (const id of moving) shards.delete(id);
   return {
-    open, all, shards: planShards(repoRoot),
+    open, all, shards,
     ...(ops ? { ops: { pin: ops.pin, tasks: ops.tasks, shards: ops.shards, sources: ops.sources,
       ...(ops.blobs === undefined ? {} : { blobs: ops.blobs }),
       ...(ops.repo === undefined ? {} : { repo: ops.repo }), ...(ops.landed === undefined ? {} : { landed: ops.landed }) } } : {}),
@@ -813,15 +819,19 @@ export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): Plan
     const snapshot = await readOpsCatalogSnapshotAsync({ repository: `${destination.owner}/${destination.repo}` }, o.api);
     if (snapshot.outcome !== "ok" || !snapshot.plan || !snapshot.binding) return { outcome: "unavailable", reason: `ops-${snapshot.outcome}` };
     const publicPlan = loadPlan(resolveRepoLayout(o.repoRoot).planMonolith);
-    // One id held by both catalogs is ambiguous: neither copy can be edited by id.
-    if (snapshot.plan.tasks.some((t) => publicPlan.byId.has(t.id))) return { outcome: "unavailable", reason: "ops-duplicate_task_id" };
+    // One id held by both catalogs is ambiguous: neither copy can be edited by id. A record the mover is still moving
+    // (W1-T14827) is not: only its own edits wait.
+    const shared = snapshot.plan.tasks.filter((t) => publicPlan.byId.has(t.id));
+    if (shared.some((t) => !isInFlightCatalogMove(publicPlan.byId.get(t.id)!, t))) return { outcome: "unavailable", reason: "ops-duplicate_task_id" };
+    const moving = new Set(shared.map((t) => t.id));
+    const tasks = snapshot.plan.tasks.filter((t) => !moving.has(t.id));
     const pin = snapshot.binding.commit;
     const shards = new Map<string, string>();
     let sources: Map<string, string>;
     try {
       // The records' bytes are read at the pin, so the checkout must hold it, exactly as the ops status reconcile requires.
       await assertOpsCheckoutAtPin(destination.checkoutDir, pin);
-      const records = snapshot.plan.tasks.flatMap((task) =>
+      const records = tasks.flatMap((task) =>
         task.sourcePath && /^tasks\.d\/[^/]+\.ya?ml$/.test(task.sourcePath) ? [{ id: task.id, path: `plan/${task.sourcePath}` }] : []);
       sources = await readOpsRecordsAtPin(destination.checkoutDir, pin, records.map((r) => r.path));
       for (const { id, path } of records) {
@@ -842,7 +852,7 @@ export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): Plan
     }
     const shardDir = relative(destination.checkoutDir, join(resolveRepoLayout(destination.checkoutDir).planDir, "tasks.d"));
     const blobs = new Map(Object.entries(snapshot.binding.shardBlobs).map(([name, blob]) => [join(shardDir, name), blob]));
-    return { outcome: "ok", pin, tasks: snapshot.plan.tasks, shards, sources, blobs, repo: destination.repo, ...(landed ? { landed } : {}) };
+    return { outcome: "ok", pin, tasks, shards, sources, blobs, repo: destination.repo, ...(landed ? { landed } : {}), ...(moving.size > 0 ? { moving } : {}) };
   };
   const land = (inputs: readonly TaskFileInput[], pin: string): void => {
     const destination = planDestinationRepository(o.stateDir);
