@@ -190,6 +190,13 @@ export function mainFailingTestFiles(lines: readonly Row[]): Set<string> {
   return files;
 }
 
+/** The newest main commit whose own required checks all finished green, from the newest health row alone: the live log keeps
+ *  one, and it names that commit even while main's head is still being judged. Main's push run runs every test. */
+export function mainCiGreenSha(lines: readonly Row[]): string | undefined {
+  const newest = lines.findLast((line) => line.step === "main.health.observed");
+  return newest?.ci_state === "green" && typeof newest.ci_sha === "string" ? newest.ci_sha : undefined;
+}
+
 /** The probe ran this file and stopped it at its time limit. Any other unrunnable outcome says nothing about the file. */
 const PROBE_TIMED_OUT = /^LoopBoundedChildTimeout\b/;
 const probeTimedOut = (probe: BaseProbeFile) => probe.outcome === "unrunnable" && typeof probe.reason === "string" && PROBE_TIMED_OUT.test(probe.reason);
