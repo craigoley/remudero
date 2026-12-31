@@ -216,50 +216,42 @@ export function selectLedgerCompactionSources(
     measured.set(entry.path, bytes);
     return bytes;
   };
-  // Repair a legacy oversized merged output before steady new rotations can starve it forever.
-  // Once repaired, smaller pieces no longer qualify and normal rotation-first scheduling resumes.
-  const repair = decompressedSizeOf
-    ? eligible.find((entry) => merged.has(entry.path) && measure(entry) > maxArchiveBytes)
-    : undefined;
-  const candidates = repair ? [repair, ...eligible.filter((entry) => entry.path !== repair.path)]
-    : rotations.length > 0 ? rotations : eligible;
+  const oversizedMerged = decompressedSizeOf
+    ? eligible.filter((entry) => merged.has(entry.path) && measure(entry) > maxArchiveBytes)
+    : [];
+  const candidates = rotations.length > 0 ? rotations : eligible;
   const dayOf = (entry: LedgerCorpusEntry): string => compactionStamp(basename(entry.path))!.slice(0, 10);
   const dayCounts = new Map<string, number>();
   for (const entry of candidates) dayCounts.set(dayOf(entry), (dayCounts.get(dayOf(entry)) ?? 0) + 1);
   // Keep oldest-first order within each tier, without letting singleton days starve mergeable days.
-  const preferred = repair ? candidates : [
+  const preferred = [
     ...candidates.filter((entry) => dayCounts.get(dayOf(entry))! > 1),
     ...candidates.filter((entry) => dayCounts.get(dayOf(entry)) === 1),
   ];
-  const sourceLimit = repair ? Math.min(cap, 2) : rotations.length > 0 ? cap : Math.min(cap, 2);
+  const sourceLimit = rotations.length > 0 ? cap : Math.min(cap, 2);
   const window = preferred.slice(0, sourceLimit);
   if (!decompressedSizeOf) return { sources: window, eligibleCount: eligible.length, unparseableAge };
 
   const sources: LedgerCorpusEntry[] = [];
   let selectedBytes = 0;
-  let sizeSkippedCount = 0;
-  let oversizedOnlySource = false;
+  let sizeSkippedCount = rotations.length > 0 ? oversizedMerged.length : 0;
   for (let index = 0; index < window.length; index += 1) {
     const entry = window[index]!;
     const bytes = measure(entry);
-    if (sources.length === 0 && bytes > maxArchiveBytes) {
-      // A legacy oversized archive is admitted alone so this pass can re-split it; it is never
-      // combined with another source, and the write boundary below still caps every replacement.
-      sources.push(entry);
-      oversizedOnlySource = true;
-      sizeSkippedCount = repair ? eligible.length - 1 : window.length - index - 1;
-      break;
+    if (bytes > maxArchiveBytes) {
+      sizeSkippedCount += 1;
+      continue;
     }
     if (selectedBytes + bytes > maxArchiveBytes) {
       // Preserve the preferred candidate prefix. The remaining candidates are deferred, not silently
       // merged into an output whose next read would exceed the measured budget.
-      sizeSkippedCount = window.length - index;
+      sizeSkippedCount += window.length - index;
       break;
     }
     sources.push(entry);
     selectedBytes += bytes;
   }
-  if (!repair && !oversizedOnlySource && sources.length < 2) {
+  if (sources.length < 2) {
     // W1-T13370: the walk above stops at the first overflow, so a large head archive that never pairs left one source,
     // declined as no-reduction on every pass. Outputs are per UTC day, so pack each day within the ceiling, skipping
     // overflows, and take the day that merges the most sources (ties: the oldest).
@@ -283,7 +275,7 @@ export function selectLedgerCompactionSources(
     }
     // No day packs two: keep the walk's answer, so the command declines it as before.
   }
-  if (sizeSkippedCount > 0 && !oversizedOnlySource && sources.length === 1 && isArchivePart(sources[0]!.path)) {
+  if (sizeSkippedCount > 0 && sources.length === 1 && isArchivePart(sources[0]!.path)) {
     // A part emitted below is already deduped and under the ceiling. If its sibling cannot fit in
     // this pass, re-reading/re-writing this lone part cannot make progress; defer the whole prefix.
     sources.length = 0;
@@ -658,7 +650,8 @@ function compactWindow({ mode, olderThanDays, maxSources, maxArchiveBytes, state
     // unsplit base names.
     result = { ...result, archiveName: staged.at(-1)!.name, archiveNames: staged.map((entry) => entry.name) };
   }
-  let reason: string | undefined;
+  let reason: string | undefined = selection.sources.length === 0 && selection.sizeSkippedCount
+    ? "no-reduction — no source pair fits the decompressed archive ceiling" : undefined;
   if (staged.length > 0 && staged.length >= selection.sources.length) {
     reason = `no-reduction — ${selection.sources.length} source archive(s) would produce ${staged.length} archive(s)`;
     // compactRotations has partitioned the rows; these are the actual outputs, including byte splits.
@@ -667,12 +660,10 @@ function compactWindow({ mode, olderThanDays, maxSources, maxArchiveBytes, state
     result = { sourceCount: 0, rowsWritten: 0, duplicatesCollapsed: 0, archiveName: "", archiveNames: [] };
   }
   let pricing: RewritePricing | undefined = fs.listDigestHolders ? { retiredBytes: 0, rereadBytes: 0, digestHolders: 0 } : undefined;
-  // The oversized-archive repair (one source over the ceiling, re-split) is never priced: it exists to bound a read.
-  const repair = selection.sources.length === 1 && sourceBytes > maxArchiveBytes;
   // W1-T17060: over the archive bound a rewrite retires archives the bound exists to remove; it is priced and reported,
   // never declined. W1-T16873's decline alone stopped every pass from 2026-12-14 while the count grew ~100 a day.
   const overArchiveBound = archiveCount > LEDGER_COMPACTION_ARCHIVE_BOUND;
-  if (pricing && staged.length > 0 && !repair) {
+  if (pricing && staged.length > 0) {
     pricing = priceRewrite(fs, stateDir, selection.sources, sourceBytes, staged);
     if (overArchiveBound) pricing = { ...pricing, archiveCount };
     else if (pricing.rereadBytes > 0 && pricing.retiredBytes <= pricing.rereadBytes) {
@@ -700,7 +691,7 @@ function compactWindow({ mode, olderThanDays, maxSources, maxArchiveBytes, state
       `rmd ledger-compact: skipped ${selection.unparseableAge.length} rotation(s) whose filename age is unreadable`,
     );
   }
-  if (selection.sizeSkippedCount && selection.sizeSkippedCount > 0) {
+  if (selection.sources.length > 0 && selection.sizeSkippedCount && selection.sizeSkippedCount > 0) {
     log(
       `rmd ledger-compact: deferred ${selection.sizeSkippedCount} eligible rotation(s) at the ${maxArchiveBytes}-byte decompressed archive ceiling`,
     );
