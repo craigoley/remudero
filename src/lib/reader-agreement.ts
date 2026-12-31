@@ -127,12 +127,11 @@ function keepFigureSteps(scan: WindowScan): (line: string) => boolean {
   };
 }
 
-/** A later pass: the lines naming one of `tokens`, `names` (when given) or the window's newest-`ts` line. */
-function keepNamed(scan: WindowScan, tokens: string[], names?: (line: string) => boolean): (line: string) => boolean {
-  const named = holdsAnyOf(tokens);
+/** A later pass: the lines `named` accepts, or the window's newest-`ts` line. */
+function keepNamed(scan: WindowScan, named: (line: string) => boolean): (line: string) => boolean {
   return line => {
     scan.scanned++;
-    return line === scan.newestLine || named(line) || names?.(line) === true;
+    return line === scan.newestLine || named(line);
   };
 }
 
@@ -310,7 +309,7 @@ async function boardFigures(options: ReaderAgreementOptions, stats: ReaderStats)
   heldBy("independent", options.ledgerPath).expect(halted.map(token));
   let dispatchStreaks: Record<string, number> = {};
   if (halted.length > 0) {
-    const rows = await read(halted.map(token), keepNamed(scan, halted.map(token)));
+    const rows = await read(halted.map(token), keepNamed(scan, holdsAnyOf(halted.map(token))));
     stats.kept += rows.length;
     if (!rows.present || rows.torn) throw new Error("board ledger is missing or contains malformed rows");
     const index = buildLedgerIndex(rows);
@@ -397,7 +396,27 @@ export function independentQueueGateway(owner: string, repo: string): GitHub {
 
 /** What decides whether the projection calls a task merged: the steps it reads by step, and a correction, which can
  *  refuse a credit. A merged task's status is final, so none of its other rows is read. */
-const CREDIT_STEP_TOKENS = [...PROJECTION_STEP_READS, "correction.provenance"].map(token);
+const CREDIT_STEPS: ReadonlySet<unknown> = new Set([...PROJECTION_STEP_READS, "correction.provenance"]);
+
+/** W1-T20441: the lines the projection can look up: a row's own step is one of {@link CREDIT_STEPS}, or its `task_id` or
+ *  `task` is one of `tasks`. A line that only mentions one, such as a gardener's report that lists causes and tasks, answers
+ *  no lookup. OBSERVED 2026-12-31: such lines were 449 of the 566 MiB the count held at once, 300 of them in 520 reports.
+ *  A line that names nothing is never parsed, and one that is no row is kept, so the read still refuses it. */
+export function projectionLines(tasks: Plan["tasks"]): (line: string) => boolean {
+  const mentions = holdsAnyOf([...CREDIT_STEPS].map(step => token(String(step))));
+  const names = namesPlanTask({ tasks });
+  const ids: ReadonlySet<unknown> = new Set(tasks.map(task => task.id));
+  return line => {
+    if (!mentions(line) && !names(line)) return false;
+    try {
+      const row = JSON.parse(line) as Row | null;
+      return !row || typeof row !== "object" || Array.isArray(row) || CREDIT_STEPS.has(row.step) || ids.has(row.task_id) || ids.has(row.task);
+    } catch {
+      // deliberate: a kept line that does not parse makes the read throw, as it did before this filter.
+      return true;
+    }
+  };
+}
 
 /** By ledger, the tasks that the saved credit names and a projection still left unmerged (an override, a revert). */
 const refusedCredits = new Map<string, Set<string>>();
@@ -406,7 +425,7 @@ const refusedCredits = new Map<string, Set<string>>();
  *  window. One whose credit the projection refuses has its rows read too, now and by every later check. */
 async function projectedQueueCount(
   plan: Plan, ledgerPath: string, github: GitHub,
-  readNaming: (names: (line: string) => boolean) => Promise<Row[]>,
+  readKept: (keep: (line: string) => boolean) => Promise<Row[]>,
 ): Promise<number> {
   const refused = refusedCredits.get(ledgerPath) ?? new Set<string>();
   refusedCredits.set(ledgerPath, refused);
@@ -414,7 +433,7 @@ async function projectedQueueCount(
   const credited = new Set(plan.tasks.map(task => task.id)
     .filter(id => !refused.has(id) && (saved[id]?.trailer ?? saved[id]?.["head-branch"]) !== undefined));
   for (;;) {
-    const rows = await readNaming(namesPlanTask({ tasks: plan.tasks.filter(task => !credited.has(task.id)) }));
+    const rows = await readKept(projectionLines(plan.tasks.filter(task => !credited.has(task.id))));
     const projections = projectPlan(plan, { ledgerPath, readLedger: () => rows, github, writeCreditStore: () => {} });
     if (github.readFailed?.()) throw new Error("independent queue projection is unavailable");
     const unmerged = [...credited].filter(id => projections.get(id)?.merged !== true);
@@ -454,7 +473,7 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
   };
   const steps = await readRows(keepFigureSteps(scan), FIGURE_STEP_TOKENS);
   const halted = haltedTasks(steps);
-  const rows = halted.length > 0 ? await readRows(keepNamed(scan, halted.map(token)), halted.map(token)) : [];
+  const rows = halted.length > 0 ? await readRows(keepNamed(scan, holdsAnyOf(halted.map(token))), halted.map(token)) : [];
   const dispatchStreaks = Object.fromEntries(halted.map(id => [id, independentStreak(rows, id)]));
   const healthyDeploys: Record<string, string> = {};
   const deploys = steps.filter(row => row.step === "deploy.ok" && typeof row.ts === "string")
@@ -478,7 +497,7 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
     // W1-T6246: a cross-check never waits on GitHub. Until the off-loop walk has fresh facts the figure is absent.
     if (github.factsStale?.() !== false) return { dispatchStreaks, healthyDeploys, openPrCount, queuedTaskCount };
     queuedTaskCount = await projectedQueueCount(options.plan, options.ledgerPath, github,
-      names => readRows(keepNamed(scan, CREDIT_STEP_TOKENS, names)));
+      keep => readRows(keepNamed(scan, keep)));
   }
   return { dispatchStreaks, healthyDeploys, openPrCount, queuedTaskCount };
 }
