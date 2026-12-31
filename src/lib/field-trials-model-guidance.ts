@@ -150,12 +150,30 @@ export const RANKING_RE = /\b(?:best|worst|beats?|winners?|outperform(?:s|ed|ing
 export const INTERNAL_RE = new RegExp(["RMD_", "mounts", "\\.yaml", "W1-T", "PORTAL-T", "ladder", "auction", "propensity", "prompt",
   ...INTERNAL_LANE_NAMES.map((lane) => `\\b${lane.replaceAll("-", "[-_ ]")}\\b`)].join("|"), "i");
 
+/**
+ * PINNED CONTRACT (model-guidance-v1): the site's own refused words (its lib/model-guidance.ts). It finds them anywhere in a
+ * text, also inside another word, and then refuses the whole release. A word it adds later costs one card: see siteAccepted
+ * in field-trials-site-import.ts.
+ */
+export const SITE_RANKING_WORDS = ["best", "worst", "beats", "winner", "outperforms", "faster than", "cheaper than", "better than",
+  "worse than", "#1"] as const;
+export const SITE_INTERNAL_WORDS = ["rmd_", "mounts", ".yaml", "w1-t", "portal-t", "run-task", "inbox-draft", "risk-judge", "ci-judge",
+  "escalation", "verify-human", "triage-judge", "ladder", "auction", "propensity", "prompt"] as const;
+
+/** The word that {@link lintPublicCopy} refuses a text for, or undefined. */
+export function refusedPublicWord(value: string): { reason: "ranking-word" | "internal-token"; word: string } | undefined {
+  const text = value.toLowerCase().replace(/\s+/g, " ");
+  const ranking = SITE_RANKING_WORDS.find((word) => text.includes(word)) ?? RANKING_RE.exec(value)?.[0];
+  if (ranking !== undefined) return { reason: "ranking-word", word: ranking };
+  const internal = SITE_INTERNAL_WORDS.find((word) => text.includes(word)) ?? INTERNAL_RE.exec(value)?.[0];
+  return internal === undefined ? undefined : { reason: "internal-token", word: internal };
+}
+
 /** Why a public string may not be published, or null. A display name may hold digits, because model names carry versions. */
 export function lintPublicCopy(value: string, kind: "text" | "display-name" = "text"): string | null {
   if (value.trim() === "" || /\p{Cc}/u.test(value)) return "empty-or-control-character";
   if (kind === "text" ? /\p{N}/u.test(value) : value.includes("%")) return kind === "text" ? "digit" : "percent";
-  if (RANKING_RE.test(value)) return "ranking-word";
-  return INTERNAL_RE.test(value) ? "internal-token" : null;
+  return refusedPublicWord(value)?.reason ?? null;
 }
 
 /** A copy object of the contract's shape, or null; its words are judged by {@link lintPublicCopy}. */
@@ -365,9 +383,15 @@ export async function buildModelGuidance(input: ModelGuidanceInput): Promise<Mod
       continue;
     }
     const text = copyOf(drafted);
+    const strings = text === null ? [] : [name.vendor, text.role, ...text.cautions];
     const fault = text === null ? "copy-shape" : lintPublicCopy(name.displayName, "display-name")
-      ?? [name.vendor, text.role, ...text.cautions].map((value) => lintPublicCopy(value) ?? (withheldModel(value) ? "withheld-model" : null)).find((reason) => reason !== null);
-    if (text === null || fault) { withhold(`copy-lint: ${fault}`); continue; }
+      ?? strings.map((value) => lintPublicCopy(value) ?? (withheldModel(value) ? "withheld-model" : null)).find((reason) => reason !== null);
+    if (text === null || fault) {
+      // The word goes to the private refresh row only, so that nobody has to guess it.
+      const word = [name.displayName, ...strings].map(refusedPublicWord).find((refused) => refused?.reason === fault)?.word;
+      withhold(`copy-lint: ${fault}${word === undefined ? "" : ` (${word})`}`);
+      continue;
+    }
     copy.push({ modelId, copy: carried ? "carried" : "redrafted" });
     models.push({ modelId, displayName: name.displayName, vendor: name.vendor, status: card.status, role: text.role, suitedCategories: card.suitedCategories,
       guardrails: card.guardrails, cautions: text.cautions, cells: card.cells, suppressedCells: card.suppressedCells,
@@ -394,7 +418,8 @@ Return one JSON object and nothing else: {"role": "one sentence, at most 120 cha
 
 Rules:
 - Use only the facts below. Plain words, active voice.
-- No digits. No ranking or comparison of any kind. Do not name the model, the vendor, any tool, any file or any internal process.`;
+- No digits. No ranking or comparison of any kind. Do not name the model, the vendor, any tool, any file or any internal process.
+- Never write any of these, also not inside another word: ${["best", "worst", "winner", "top", "escalation", "ladder", "auction", "prompt"].join(", ")}. For work that moves to a stronger model, write "a second attempt".`;
 
 /**
  * The production drafter, on the inbox-draft row's cheap cash mount and the summaries' worker lane, with no tools. A process
