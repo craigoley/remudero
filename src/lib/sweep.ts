@@ -451,7 +451,7 @@ import {
   prReferentFromIssueText,
   type EscalateDeps,
 } from "./escalate.js";
-import { triageEscalation, type EscalationTriageMode, type TriageEvidence, type TriageAction } from "./escalation-triage.js";
+import { triageEscalation, type EscalationTriageMode, type TriageEvidence, type TriageAction, type TriageOutcome } from "./escalation-triage.js";
 import {
   CODEQL_CHECK_NAME,
   SECURITY_MERGE_POLICY_CONTEXT,
@@ -528,6 +528,7 @@ import {
   taskAwaitsAmendment,
   openerPagedNobody,
   unwrittenStaleProofEscalation,
+  verifiedProofProposal,
   type RefusalAmendmentResult,
   type RefusalCandidate,
 } from "./refusal-amendment.js";
@@ -43896,6 +43897,26 @@ export function buildStaleEscalationRejudgePrompt(c: StaleEscalationRejudgeCandi
   ].join("\n");
 }
 
+/** The PR opener records a verified replacement before filing a proof refusal for a retained build. */
+async function admitRejudgeProofAmendment(
+  escalation: Escalation, ledgerPath: string, triaged: TriageOutcome,
+): Promise<TriageOutcome> {
+  if (triaged.kind !== "auto_resolve" || triaged.action !== "plan_amendment_pr" ||
+      escalation.runId === undefined || escalation.headSha === undefined) return triaged;
+  try {
+    const history = await ledgerRowsFor(dirname(ledgerPath), {
+      taskIds: [escalation.taskId], steps: [STALE_PROOF_AMENDMENT_STEP],
+    }, { refuseIncomplete: true });
+    if (!history.ok) {
+      return { kind: "deliver", decidedBy: "rule", reason: `proof amendment history is unreadable (${history.unread.join(", ")})` };
+    }
+    if (verifiedProofProposal(history.rows, escalation.taskId, escalation.headSha)) return triaged;
+    return { kind: "deliver", decidedBy: "rule", reason: "the refused build has no verified replacement proof" };
+  } catch (err) {
+    return { kind: "deliver", decidedBy: "rule", reason: `proof amendment history is unreadable (${String(err)})` };
+  }
+}
+
 /** Re-judge eligible OPEN escalations with time-supplied evidence. Demote-only: "demote" relabels via `deps.demote`; anything else (deliver, exempt class, judge
  * throw/timeout/unparseable) stays open and needs-human, fail-open like {@link judgeEscalation}. Bounded per cycle and keyed so unchanged state spawns nothing. */
 export async function runStaleEscalationRejudge(
@@ -43972,9 +43993,12 @@ export async function runStaleEscalationRejudge(
     }
     // Preserve the original producer receipt before shadow/act triage replaces the verdict.
     const judgeReceipt = escalationJudgeReceiptFields(verdict);
-    const triaged = evidenceError !== undefined
+    let triaged: TriageOutcome = evidenceError !== undefined
       ? { kind: "deliver" as const, decidedBy: "default" as const, reason: verdict.reason }
       : triageEscalation(c.escalation, evidence, verdict);
+    if (!deps.dryRun && deps.triage?.mode === "act" && deps.triage.autoResolve && triaged.kind === "auto_resolve") {
+      triaged = await admitRejudgeProofAmendment(c.escalation, deps.ledgerPath, triaged);
+    }
     if (!deps.dryRun && deps.triage) {
       appendLine(deps.ledgerPath, {
         run_id: deps.runId, task_id: c.escalation.taskId, step: "escalation.triaged",
