@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import { mkdtempSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
+import { mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -13,16 +13,18 @@ import type { Mount } from "../src/lib/mounts.js";
 import type { ReviewVerdict } from "../src/lib/review.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
-// Built at load: each round mocks `execFileSync`, which the fixture needs to run git.
-const FIXTURE_CHECKOUT = gitRepo({ kind: "fix-worktree" }).dir;
+const FIXTURE_REPO = gitRepo({ kind: "fix-worktree" });
+const FIXTURE_CHECKOUT = FIXTURE_REPO.dir;
+const HEAD = FIXTURE_REPO.git("rev-parse", "HEAD");
+FIXTURE_REPO.git("commit", "--allow-empty", "-qm", "fix(ci): repair the check");
+const NEW_HEAD = FIXTURE_REPO.git("rev-parse", "HEAD");
 
 async function fixRound(t: TestContext, options: {
   report?: string; edits?: boolean; ahead?: number; refusal?: string; ci?: boolean;
   provider?: WorkerResult["provider"]; answer?: string; legacy?: boolean;
 } = {}) {
   t.mock.method(childProcess, "execFileSync", (_command: string, args: string[]) => {
-    if (args.includes("rev-parse")) return "head-a";
-    // W1-T6148: the host git leaf vets the pinned config first; an empty listing admits the call.
+    if (args.includes("rev-parse")) return HEAD;
     if (args.includes("--show-scope")) return "";
     throw new Error("test: subprocess reads unavailable");
   });
@@ -37,7 +39,7 @@ async function fixRound(t: TestContext, options: {
     state: "failure", criteria: [{ claim: "repair the check", proof: "unit test: repair the check", met: false,
       reason: "still failing", proof_exec: "not_executable" }],
     testTheater: false, summary: "still failing", floorDegraded: false, capped: false,
-    keywordOnly: false, planOnly: false, headSha: "head-a", reviewerOutcome: "failure",
+    keywordOnly: false, planOnly: false, headSha: HEAD, reviewerOutcome: "failure",
   };
   const worker = (text: string): WorkerResult => ({
     provider: options.legacy ? undefined : options.provider ?? "codex", sessionId: "writer-session", costUsd: 0, numTurns: 1,
@@ -65,7 +67,7 @@ async function fixRound(t: TestContext, options: {
       fetchPrBody: async () => "REPORT", push: () => {},
       issues: { create: () => "https://github.com/acme/remudero/issues/1", listOpen: () => [], comment: () => {} } as IssueGateway,
       ledgerPath: join(root, "ledger.ndjson"), log: (step, extra) => rows.push({ step, ...(extra ?? {}) }),
-      readHeadShaForProvenance: () => "head-a",
+      readHeadShaForProvenance: () => HEAD,
       say: () => {}, account: (result) => result, commitsAhead: () => options.ahead ?? 0,
       worktreeHasUncommittedChanges: () => options.edits ?? true,
       harnessCommitForShellLessWorker: (input) => harnessCommitForShellLessWorker(input, {
@@ -74,7 +76,7 @@ async function fixRound(t: TestContext, options: {
           messages.push(message);
           return options.refusal
             ? { committed: false, reason: options.refusal, undeclared: ["outside.ts"] }
-            : { committed: true, sha: "new-head", undeclared: [] };
+            : { committed: true, sha: NEW_HEAD, undeclared: [] };
         },
         ahead: () => 1,
       }),

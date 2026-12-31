@@ -10,7 +10,10 @@ import { listRuleSuites } from "../src/lib/ci-parity.ts";
 import { lowPriorityCommand, pressureWidth, readHostPressure } from "../src/lib/test-slot.ts";
 import { repoSnapshot } from "../test/helpers/repo-snapshot.ts";
 import { isMainModule } from "./lib/argv.mjs";
+import { AUTHOR_RULES_ANSWERED_ENV } from "./lib/author-rule-owner.mjs";
+import { git } from "./lib/git.mjs";
 import { recordRuleSuiteReads, ruleSuiteShadowLine } from "./record-rule-suite-reads.mjs";
+import { judgedNodeTestArgs } from "./pure-test-pool.mjs";
 import { balanceFilesByDuration, boundedNodeTestArgs, loadManifest, medianMeasuredDurationMs, weightedDurationMs } from "./test-tier-manifest.mjs";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
@@ -23,7 +26,18 @@ export function ruleSuites(repoRoot = root) {
 const suiteArgs = (suite, repoRoot) => boundedNodeTestArgs(["--test", "--test-reporter=spec", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts", suite], repoRoot);
 /** One suite's child, started under `nice` (and `ionice` where it exists) so concurrent preflights yield the cores
  *  (W1-T11939); the wrapper execs the same pid, so the exit status and signals are the suite's own. */
-export const suiteCommand = (suite, repoRoot) => lowPriorityCommand(process.execPath, suiteArgs(suite, repoRoot));
+export const suiteCommand = (suite, repoRoot, judge) => lowPriorityCommand(process.execPath,
+  judge ? judgedNodeTestArgs(suiteArgs(suite, repoRoot), judge) : suiteArgs(suite, repoRoot));
+
+/** W1-T10948: the line a plain `--run` prints in place of a second run, when the author's static tiers already ran
+ *  the suites on this very head. An answer for another head, or any other argument, answers nothing. */
+export function authorTiersAnswer(argv, { env = process.env, repoRoot = root } = {}) {
+  const answer = /^([0-9a-f]{40}):(ok|over-capacity)$/.exec(env[AUTHOR_RULES_ANSWERED_ENV] ?? "");
+  if (!answer || argv.length !== 1 || argv[0] !== "--run") return undefined;
+  if (git(["rev-parse", "HEAD"], { cwd: repoRoot }).stdout?.trim() !== answer[1]) return undefined;
+  return `rule-checks: answered by the author preflight's static-rule-tiers step at ${answer[1]} (${answer[2]}); not run again` +
+    (answer[2] === "ok" ? "" : " - NOT a pass: the suites that step did not start are left to CI");
+}
 
 /** Record one suite's outcome; `true` when it failed. */
 function reportSuite(suite, result) {
@@ -377,5 +391,7 @@ export function main(argv, run, concurrency = ruleSuiteConcurrency(), runConcurr
 if (isMainModule(import.meta.url)) {
   const args = process.argv.slice(2);
   const childShard = process.send && args[0] === "--run" && args[1] === "--shard" && /^[1-9]\d*\/[1-9]\d*$/.test(args[2]);
-  process.exitCode = await (childShard ? runShardChild() : main(args));
+  const answered = childShard ? undefined : authorTiersAnswer(args);
+  if (answered !== undefined) console.log(answered);
+  else process.exitCode = await (childShard ? runShardChild() : main(args));
 }

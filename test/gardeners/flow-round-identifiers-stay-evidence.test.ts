@@ -25,7 +25,8 @@ test("a flow round identifier remains evidence without becoming a second accepta
   assert.equal(task.risk, "low");
   assert.equal(task.verify, "human");
   assert.equal(task.acceptance![0]!.claim, `${withoutRound} is cleared by its owner without manual intervention`);
-  assert.deepEqual(lintTask(task).violations, []);
+  // W1-T14168: the drafted preservation criterion is a guard, so the one finding is the warn about its PR body.
+  assert.deepEqual(lintTask(task).violations.map((v) => `${v.severity}:${v.check}`), ["warn:guard-review-rests-on-body"]);
   assert.equal(machineShardFilingRefusal(text, "plan/tasks.d/W1-T99999-flow-own-red-fix-needs-design-at-this-exact-head.yaml", {
     pathExists: path => path === "src/lib/sweep.ts", pathExistsAtBase: path => path === "src/lib/sweep.ts",
   }), undefined);

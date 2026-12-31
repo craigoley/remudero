@@ -38,6 +38,8 @@ import { readBoundedJsonFile } from './lib/coverage-disk-profile.mjs';
 import { scanRepo as scanCoverageBlanking } from './coverage-session-blanking-check.mjs';
 import { authorPushEligibility, failingTestsFromTap, preexistingReds, PUSH_STAGES } from './lib/author-push-eligibility.mjs';
 import { authorTaskHoldLine, readTaskHoldInChild } from './lib/author-task-hold.mjs';
+import { CENSUS_PARTIAL_LABEL, readCensusDeferred } from './lib/census-parent-budget.mjs';
+import { AUTHOR_RULES_ANSWERED_ENV, ruleTiersVerdict, STATIC_TIER_COUNT, STATIC_TIER_MAX_MS } from './lib/author-rule-owner.mjs';
 export { authorPushEligibility, failingTestsFromTap, preexistingReds } from './lib/author-push-eligibility.mjs';
 
 /** The exit status of a run whose selection the host cannot carry: distinct from pass (0) and fail (1). */
@@ -425,8 +427,10 @@ export const CENSUS_FULL_PASS_SKIPPED_LINE = 'census-precheck: full pass SKIPPED
 /** W1-T12511 — the author's census step runs the census COUNTS only: the census suites and the instrument-surface
  *  child are left to the required ci.yml jobs authorCiSplit names. When a job it names cannot be confirmed in
  *  ci.yml (`countsOnly` false), the step keeps the W1-T11940 full pass, skipped only when no census read changed. */
-export function authorCensusPrecheckArgs(root, baseSha, countsOnly = true) {
-  return [join(root, 'scripts/census-precheck.mjs'), '--base', baseSha, countsOnly ? '--counts-only' : '--skip-when-unread'];
+export function authorCensusPrecheckArgs(root, baseSha, countsOnly = true, parentBudgetMs = undefined) {
+  return [join(root, 'scripts/census-precheck.mjs'), '--base', baseSha, countsOnly ? '--counts-only' : '--skip-when-unread',
+    // W1-T10948: the full pass is told when this step will be stopped, so it defers a suite rather than lose the run.
+    ...(countsOnly || parentBudgetMs === undefined ? [] : ['--parent-budget-ms', String(parentBudgetMs)])];
 }
 
 /** The receipt line naming each check the author path left to CI, and the job and required check that run it. */
@@ -448,6 +452,16 @@ export function censusTimeBoundOnly(result) {
   const lines = String(result.stderr ?? '').split('\n');
   return lines.some((line) => line.startsWith(CENSUS_TIME_BOUND_LINE)) &&
     !lines.some((line) => /^census-precheck: (?:.* NOT MEASURED - |could not measure)/.test(line));
+}
+
+/** W1-T10948: the suites a census run did not start, when that is the only thing it left unmeasured (a suite stopped
+ *  at its own time bound may stand beside them, as {@link censusTimeBoundOnly} allows). Undefined for any other result. */
+export function censusDeferredSuites(result) {
+  if (result.status !== 2 || result.signal || result.error || result.outputComplete === false) return undefined;
+  const lines = String(result.stderr ?? '').split('\n');
+  if (!lines.some((line) => line.startsWith(`census-precheck: ${CENSUS_PARTIAL_LABEL} - `)) ||
+      lines.some((line) => /^census-precheck: (?:.* NOT MEASURED - |could not measure)/.test(line))) return undefined;
+  return readCensusDeferred(result.stdout)?.map((row) => row.file);
 }
 
 export function authorEnvironment(parent) {
@@ -543,14 +557,16 @@ export function authorVerdictRow(receipt, { exitCode = null, headRef, refusalCla
   const ran = (name) => steps.some((step) => step.name === name || (name === 'affected-tests' && step.name === 'affected-tests-subset'));
   const failed = steps.find((step) => step.ok !== true);
   const censusTimeBound = steps.some((step) => step.name === 'census-precheck' && step.notMeasured === 'time-bound');
+  const deferredStep = steps.find((step) => step.notMeasured === 'over-capacity');
   const atSite = refusalClass !== undefined;
   const firstStep = outcome === 'passed' ? null : failed?.name ?? refusalStage ?? PUSH_STAGES.find((name) => !ran(name))
-    ?? (atSite ? 'receipt' : censusTimeBound ? 'census-precheck' : 'affected-tests');
+    ?? (atSite ? 'receipt' : deferredStep ? deferredStep.name : censusTimeBound ? 'census-precheck' : 'affected-tests');
   const gateClass = ['census-precheck', 'static-preflight'].includes(failed?.name) ? failed.name : undefined;
   const reasons = Array.isArray(capacityReasons) ? capacityReasons.map(String) : [];
   const derivedClass = gateClass ?? (outcome === 'failed' ? (failed?.name === 'lint-plan-fast' ? 'lint-plan' : 'other')
     : reasons.length > 0 ? capacityRefusalClass(reasons)
       : atSite ? (AUTHOR_REFUSAL_CLASSES.includes(refusalClass) ? refusalClass : 'other')
+        : deferredStep ? (deferredStep.name === 'census-precheck' ? 'census-precheck' : 'static-preflight')
         : ran('affected-tests') && censusTimeBound ? 'census-time-bound' : receipt.verdict === 'over-capacity' ? 'affected-tests' : 'other');
   const classed = outcome === 'refused' || (outcome === 'failed' && !ran('affected-tests'));
   const branch = typeof headRef === 'function' ? headRef() : headRef;
@@ -1374,9 +1390,16 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
     { mode: 0o600, flag: 'wx', flush: true });
     renameSync(path + '.next', path);
   };
+  /** How long a step may run: its own bound, or what the deadline leaves when that is less. */
+  const stepLimitMs = (phaseMaxMs) => deadline === undefined ? phaseMaxMs :
+    Math.min(phaseMaxMs, Math.max(1, deadline - Date.now() - AUTHOR_SHUTDOWN_RESERVE_MS));
+  /** W1-T10948: what an over-capacity step did not start. It keeps the run from ever ending `passed`. */
+  const recordDeferred = (step, suites) => {
+    (receipt.deferredWork ??= []).push({ step, suites, checkedBy: 'CI' });
+    console.log(`${step}: PARTIAL (over capacity) — not started: ${suites.join(', ')}; CI runs them`);
+  };
   const runStep = (name, args, file = process.execPath, childEnvironment = {}, phaseMaxMs = AUTHOR_STEP_RUNTIME_MS, heartbeat = undefined, cwd = root) => {
-    const runtimeLimitMs = deadline === undefined ? phaseMaxMs :
-      Math.min(phaseMaxMs, Math.max(1, deadline - Date.now() - AUTHOR_SHUTDOWN_RESERVE_MS));
+    const runtimeLimitMs = stepLimitMs(phaseMaxMs);
     progress({ name, outputLimitBytes: AUTHOR_OUTPUT_LIMIT_BYTES, runtimeLimitMs });
     const logs = { stdoutPath: join(diagnosticsRoot, `${name}.stdout.log`),
       stderrPath: join(diagnosticsRoot, `${name}.stderr.log`) };
@@ -1671,18 +1694,21 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       console.log(leftToCiLine(ciSplit.leftToCi));
       for (const { job, reason } of ciSplit.kept) console.log(`kept on the author path: ${job} — ${reason}`);
       const censusReused = Boolean(reuseStage('census-precheck'));
-      const census = censusReused ? { status: 0 } : runStep('census-precheck', authorCensusPrecheckArgs(root, receipt.baseSha, ciSplit.censusCountsOnly));
+      const census = censusReused ? { status: 0 } : runStep('census-precheck', authorCensusPrecheckArgs(root, receipt.baseSha, ciSplit.censusCountsOnly,
+        stepLimitMs(AUTHOR_STEP_RUNTIME_MS)));
       receipt.censusFullPass = censusReused ? previous.censusFullPass ?? { skipped: false } : censusFullPassNote(census);
       if (receipt.censusFullPass.skipped) console.log(`census full pass SKIPPED - ${receipt.censusFullPass.reliedOn}`);
       const censusTimeBound = censusTimeBoundOnly(census);
-      const censusOk = (census.status === 0 || censusTimeBound) && !census.signal && !census.error;
+      const censusDeferred = censusDeferredSuites(census);
+      const censusOk = (census.status === 0 || censusTimeBound || censusDeferred !== undefined) && !census.signal && !census.error;
       const failedSuite = !censusOk && /^  census-suite: (test\/.+?) fails — /m.exec(census.stderr ?? '')?.[1];
-      if (!censusReused) report('census-precheck', census, censusOk, censusTimeBound ? { notMeasured: 'time-bound' }
+      if (!censusReused) report('census-precheck', census, censusOk, censusDeferred ? { notMeasured: 'over-capacity' } : censusTimeBound ? { notMeasured: 'time-bound' }
         : failedSuite ? { failedCheck: failedSuite } : {});
+      if (censusDeferred) recordDeferred('census-precheck', censusDeferred);
       if (censusTimeBound) {
         receipt.censusNotMeasured = { reason: 'time-bound', checkedBy: 'CI' };
         console.log('census suites NOT MEASURED (time bound) — CI runs them');
-      } else if (census.status === 2 || census.signal || census.error || census.status === null) {
+      } else if (!censusDeferred && (census.status === 2 || census.signal || census.error || census.status === null)) {
         throw new Error('census precheck could not measure the author tree; expensive validation was not started');
       }
       if (censusOk) {
@@ -1792,6 +1818,10 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
             if (!decision.fits) throw new Error(`runtime deadline does not fit admitted ${decision.workers}-worker pool: need ${decision.requiredMs}ms, have ${decision.availableMs}ms; expensive phase not started`);
           };
           admitRuntime('before-static', undefined, priced);
+          // W1-T10948: rule-checks this run could not leave to CI goes first, in its own bounded tiers. A tree without
+          // the tiers' script keeps them inside static-preflight.
+          const ruleTiers = ciSplit.staticSteps.some((step) => step.runner === 'rule-checks') && existsSync(join(root, 'scripts/author-static-phase.mjs'));
+          let rulesAnswer = ruleTiers && reuseStage('static-rule-tiers') ? 'ok' : undefined;
           // W1-T12166: a reused static stage takes no host capacity and no static admission.
           const staticReused = Boolean(reuseStage('static-preflight'));
           const staticCapacity = staticReused ? undefined : admitHost('static-preflight', { selection: admittedWorkload(measuredAs), workers: 1 });
@@ -1804,7 +1834,22 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
           let lintOk = true;
           try {
             if (!staticAdmission.executionAllowed) throw refusal('static-wait-bound', `author static stage NOT_RUN (${staticAdmission.note})`);
-            if (!staticReused) {
+            if (ruleTiers && rulesAnswer === undefined) {
+              const tiersMs = STATIC_TIER_COUNT * STATIC_TIER_MAX_MS;
+              ensureDiagnostics();
+              const receiptPath = join(diagnosticsRoot, 'static-rule-tiers.json');
+              const command = lowPriorityCommand(process.execPath, ['--import', 'tsx', join(root, 'scripts/author-static-phase.mjs'),
+                '--head', receipt.headSha, '--receipt', receiptPath,
+                '--budget-ms', String(Math.max(1, Math.min(tiersMs, stepLimitMs(Infinity) - AUTHOR_SHUTDOWN_RESERVE_MS)))]);
+              const result = runStep('static-rule-tiers', command.args, command.file, staticAdmission.childEnvironment ?? {}, tiersMs + AUTHOR_SHUTDOWN_RESERVE_MS);
+              let tiers;
+              try { tiers = JSON.parse(readFileSync(receiptPath, 'utf8')); } catch (error) { console.error(`static-rule-tiers: receipt unreadable: ${error.message}`); }
+              const { ok, deferred, ...tierVerdict } = ruleTiersVerdict(result, tiers, receipt.headSha);
+              rulesAnswer = !ok ? 'failed' : deferred ? 'over-capacity' : 'ok';
+              report('static-rule-tiers', result, ok, tierVerdict);
+              if (deferred) recordDeferred('static-rule-tiers', deferred);
+            }
+            if (!staticReused && rulesAnswer !== 'failed') {
               // A per-run summary cannot name a check from an earlier run if the child exits before writing it.
               ensureDiagnostics();
               const staticSummaryPath = join(diagnosticsRoot, 'static-summary.json');
@@ -1812,7 +1857,9 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
               const staticCommand = lowPriorityCommand(process.execPath, ['--import', 'tsx',
                 join(root, 'src/run-task.ts'), 'preflight', '--from', receipt.baseSha,
                 '--summary-file', staticSummaryPath]);
-              const censusAnswer = { RMD_AUTHOR_CENSUS_ANSWERED: `${receipt.headSha}:${censusTimeBound ? 'time-bound' : 'ok'}` };
+              // The reader knows two outcomes; `time-bound` is the one that says suites were not measured.
+              const censusAnswer = { RMD_AUTHOR_CENSUS_ANSWERED: `${receipt.headSha}:${censusTimeBound || censusDeferred ? 'time-bound' : 'ok'}`,
+                [AUTHOR_RULES_ANSWERED_ENV]: rulesAnswer ? `${receipt.headSha}:${rulesAnswer}` : '' };
               const staticResult = runStep('static-preflight', staticCommand.args, staticCommand.file, { ...declaredHeadRefEnvironment(receipt.publicationIdentity, values['head-ref']),
                 ...(staticAdmission.childEnvironment ?? {}), ...censusAnswer }, AUTHOR_STEP_RUNTIME_MS);
               staticOk = staticResult.status === 0 && !staticResult.signal && !staticResult.error;
@@ -2009,7 +2056,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
               }
             }
           } else {
-            const gate = staticOk ? 'lint-plan-fast' : 'static-preflight';
+            const gate = staticOk ? 'lint-plan-fast' : rulesAnswer === 'failed' ? 'static-rule-tiers' : 'static-preflight';
             cancelSuites(`${gate} did not succeed`);
             receipt.affectedTestsNotRunReason = `${gate} did not succeed; see its native outcome`;
             console.log(`affected-tests: NOT RUN — ${gate} did not succeed; selected floor retained in the receipt`);
@@ -2028,7 +2075,7 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
     }
     // An over-capacity run is never green: its tests were skipped, or only the subset that fits ran.
     receipt.verdict = values['dry-run'] ? 'not-run' : !receipt.steps.every((step) => step.ok) ? 'failed'
-      : ['over-capacity', 'bounded-fallback'].includes(receipt.selection) ? 'over-capacity' : 'passed';
+      : receipt.deferredWork || ['over-capacity', 'bounded-fallback'].includes(receipt.selection) ? 'over-capacity' : 'passed';
   } catch (error) {
     const macCapacity = error instanceof MacAuthorCapacityRefusal;
     const suiteCapacity = error.suiteCapacity;
