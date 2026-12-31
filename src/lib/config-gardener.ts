@@ -406,6 +406,7 @@ export function capDerivation(rows: Array<Record<string, unknown>>, weights: Rec
  *  inside a run is listed, and (W1-T5526) prices it from its worker rows only; `aggregateCacheHitTotals`
  *  folds every tokened call row. */
 export const CONFIG_GARDEN_LEDGER_STEPS: readonly string[] = [
+  "automerge.plan_pr_mergeability_settled",
   // gatherRuns, by name, and its pr_url fallback.
   ...GATHER_RUNS_LEDGER_STEPS,
   // capDerivation: the knowledge-budget pressure, and the cache-hit mix's call rows.
