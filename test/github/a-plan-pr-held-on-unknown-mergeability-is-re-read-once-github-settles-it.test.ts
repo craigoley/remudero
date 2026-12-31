@@ -78,6 +78,48 @@ describe("test/github/a-plan-pr-held-on-unknown-mergeability-is-re-read-once-git
     });
   }
 
+  test("W1-T20303 criterion 1: a learned wait that settles cleanly merges with the direct-merge remedy and its wait fields", async (t) => {
+    const time = clock(t);
+    const rows: Rows = [];
+    observeSettle(time, rows, 21_000);
+    const clean = scenario(time, rows, { settleRead: 7 });
+    const merged = clean.record(await arm.attemptArmAsync(PR, clean.deps, HEAD));
+    assert.equal(merged.outcome, "direct-merged");
+    assert.deepEqual(clean.writes, ["merge"]);
+    assert.equal(merged.directMergePreflight?.remedy, "direct-merge");
+    assert.deepEqual(merged.directMergePreflight?.planPrMergeability,
+      { waitMs: 21_000, waitSource: "p90", settleMs: 20_000, behindBy: 0 });
+
+    // GitHub can report the PR merged when a branch update loses the race to a merge.
+    const behind = scenario(time, rows, { settleRead: 7, state: "behind", behindBy: 2, green: true });
+    let updateAttempted = false;
+    behind.deps.updateBranch = () => {
+      updateAttempted = true;
+      return { ok: false };
+    };
+    behind.deps.isMerged = () => updateAttempted;
+    const confirmed = behind.record(await arm.attemptArmAsync(PR, behind.deps, HEAD));
+    assert.equal(confirmed.outcome, "direct-merged");
+    assert.equal(confirmed.directMergePreflight?.mergedBeforeUpdate, true);
+    assert.deepEqual(confirmed.directMergePreflight?.planPrMergeability,
+      { waitMs: 21_000, waitSource: "p90", settleMs: 20_000, behindBy: 2 });
+    assert.equal(confirmed.directMergePreflight?.remedy, "direct-merge");
+  });
+
+  test("W1-T20303 criterion 2: a still-unknown head after its learned wait stays held with remedy mergeability-unknown and its wait measurement", (t) => {
+    const time = clock(t);
+    const rows: Rows = [];
+    observeSettle(time, rows, 21_000);
+    const unknown = scenario(time, rows);
+    const startedAt = time.now;
+    const held = unknown.run();
+    assert.equal(held.outcome, "plan-pr-held");
+    assert.equal(held.directMergePreflight?.remedy, "mergeability-unknown");
+    assert.deepEqual(held.directMergePreflight?.planPrMergeability, { waitMs: 21_000, waitSource: "p90" });
+    assert.equal(time.now - startedAt, 21_000);
+    assert.deepEqual(unknown.writes, []);
+  });
+
   test("W1-T11165 criterion 2: fallback reads ledger their measured settle time and behind_by, and the next arm learns their p90", (t) => {
     const time = clock(t);
     const rows: Rows = [];
