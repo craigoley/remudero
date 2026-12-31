@@ -267,6 +267,23 @@ test("W1-T20175 rewriting a queued ops follow-up preserves its private binding",
   assert.match(landed, /a second synthetic clause/);
 });
 
+test("W1-T20175 the live filer rejects an ops clause for a queued public follow-up", async (t) => {
+  const h = queueHost(t);
+  await h.file(undefined, "public");
+  const publicEntry = h.record();
+  assert.equal(publicEntry?.review_follow_up_repository, null);
+
+  await assert.rejects(
+    fileReviewFollowUps({
+      ...input(),
+      privateRepository: "acme/ops",
+      followUps: [{ criterion: 2, clause: "a private synthetic clause", source: "fail-b" }],
+    }, liveReviewFollowUpFilingPorts(h.publicRoot, h.stateRoot)),
+    { message: "an ops clause cannot be added to a public review follow-up" },
+  );
+  assert.deepEqual(h.record(), publicEntry);
+});
+
 test("W1-T20175 ordinary feedback and public follow-ups keep their routing", async (t) => {
   const h = queueHost(t);
   h.configure();
