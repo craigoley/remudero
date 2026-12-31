@@ -106,10 +106,11 @@ export function scoutCauseKey(step: string, reason: string): string {
   return words === "" ? step : `${step}#${slug(words, 40).replace(/-+$/, "")}`;
 }
 
-const scoutStep = (key: string): string => key.split("#", 1)[0]!;
+/** The ledger step a scout origin's name reads: the name itself, or the part before the cause. */
+export const scoutStep = (key: string): string => key.split("#", 1)[0]!;
 const rowReason = (row: Record<string, unknown>): string =>
   [row.reason, row.error, row.last_error].find((value): value is string => typeof value === "string" && value.trim() !== "") ?? "";
-const rowMatchesCause = (row: Record<string, unknown>, key: string): boolean =>
+export const rowMatchesCause = (row: Record<string, unknown>, key: string): boolean =>
   row.step === scoutStep(key) && (!key.includes("#") || scoutCauseKey(scoutStep(key), rowReason(row)) === key);
 
 export function isFailureShapedStep(step: string): boolean {
@@ -611,8 +612,11 @@ export function scoutCoveredSteps(plan: PlanInventory, merged: ReadonlyMap<strin
   for (const task of plan.all) {
     const next = task.retirement === undefined ? undefined : task.superseded_by;
     if (!covers(task.id) && !(next !== undefined && !retired.has(next) && covers(next))) continue;
-    for (const step of backlogCitedSteps(task)) covered.add(step);
-    if (typeof task.origin === "string" && task.origin.startsWith("scout:")) covered.add(task.origin.slice("scout:".length));
+    const own = typeof task.origin === "string" && task.origin.startsWith("scout:") ? task.origin.slice("scout:".length) : undefined;
+    // A filing for one cause names its step in its text too, and must leave the step's other causes open.
+    const oneCauseOf = own?.includes("#") ? scoutStep(own) : undefined;
+    for (const step of backlogCitedSteps(task)) if (step !== oneCauseOf) covered.add(step);
+    if (own !== undefined) covered.add(own);
   }
   // A scout filing that was withdrawn, with no successor named, answers its step for the window: a person read it and
   // found no work in it. OBSERVED 2026-12-28: the risk judge's own escalation row was filed again five hours after its
@@ -627,6 +631,11 @@ export function scoutCoveredSteps(plan: PlanInventory, merged: ReadonlyMap<strin
   }
   return covered;
 }
+
+/** Whether a symptom has a task: one for its cause, or one that names its whole step. MEASURED 2026-12-30: when a step's
+ *  causes were first told apart, the tasks that name a whole step stopped covering them, and one pass proposed 52 filings, not 1. */
+const isCovered = (symptom: ScoutSymptom, covered: ReadonlySet<string>): boolean =>
+  covered.has(symptom.step) || (symptom.cause !== undefined && covered.has(symptom.cause));
 
 /** Survival of every scout-filed task: credit when its symptom's rows fell after the merge, debit when they held or grew. */
 export function scoutSurvival(
@@ -801,7 +810,7 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
     const total = repeat.days.reduce((sum, day) => sum + day.rows, 0);
     return { step: repeat.cause, older: 0, newer: total, total, files: [], reasons: [], repeat };
   }));
-  const uncovered = symptoms.filter((s) => !covered.has(s.cause ?? s.step)).sort((a, b) => b.total - a.total || a.step.localeCompare(b.step));
+  const uncovered = symptoms.filter((s) => !isCovered(s, covered)).sort((a, b) => b.total - a.total || a.step.localeCompare(b.step));
   const budget = Math.max(0, Math.floor(sources.mergedLastDay()));
   const unprioritized = plan.open.filter((t) => t.priority === undefined).length;
   const unprioritizedShare = plan.open.length === 0 ? 0 : unprioritized / plan.open.length;
@@ -833,7 +842,7 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
       draft: { id: task.id, path: plan.shards.get(task.id)!, files: task.files ?? [] },
       symptom: { step, ...(cause.includes("#") ? { cause } : {}), older: 0, newer: 0, total: 0, files: task.files ?? [], reasons: [] } });
   }
-  return { rederive, testOnlyDrafts: left, symptoms, covered: symptoms.filter((s) => covered.has(s.cause ?? s.step)).map((s) => s.cause ?? s.step), uncovered, repeats, selected, budget, openQueue: plan.open.length, unprioritizedShare, blocked, tracked };
+  return { rederive, testOnlyDrafts: left, symptoms, covered: symptoms.filter((s) => isCovered(s, covered)).map((s) => s.cause ?? s.step), uncovered, repeats, selected, budget, openQueue: plan.open.length, unprioritizedShare, blocked, tracked };
 }
 
 const scoutStem = (step: string): string => `scout-${slug(step, 60).replace(/-+$/, "")}`;

@@ -40,7 +40,7 @@ import { projectionAgesWithTheClock } from "./board.js";
 import { systemClock, type Clock } from "./clock.js";
 import { tryEscalate, type EscalateDeps, type Escalation } from "./escalate.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP } from "./ledger-carry.js";
-import { BOARD_RESUME_SAVE_ROWS, readBoardResume, savedBoardCode, writeBoardResume } from "./board-resume.js";
+import { BOARD_RESUME_SAVE_ROWS, readBoardResume, savedBoardCode, watchBoardFacts, writeBoardResume, type RemovedBoardFact } from "./board-resume.js";
 import { factAliasReady, runWorkerRow } from "./ledger-projector.js";
 import type { Plan, Task } from "./plan.js";
 import { withWriteTransaction, type ReadModelDb, type ReadModelLease, type ReadModelStatement } from "./read-model-db.js";
@@ -926,8 +926,9 @@ interface BoardFold {
   rules: RuleRows[];
   activityFallbacks: Array<Map<string, ActivityCandidate>>;
   numbers: {
-    factCount: number; lastSeq: number; keptBytes: number; crossCount: number; crossSeq: number; filingCount: number; filingSeq: number;
+    factCount: number; keptBytes: number; crossCount: number; crossSeq: number; filingCount: number; filingSeq: number;
     activitySeq: number; workerSeq: number; latestTsMs: number; latestParsedTsMs?: number; readerNowMs?: number;
+    latestFactSeq?: number; latestParsedFactSeq?: number; sentinelFactSeq?: number;
   };
   crossSteps: Map<string, { count: number; seq: number }>;
   reviewedHeads: Map<string, { count: number; seq: number }>;
@@ -940,6 +941,7 @@ interface BoardFold {
   taskActivitySeq: Map<string, number>;
   taskWorkerSeq: Map<string, number>;
   lastDisposition: Map<number, { ord: Ord; disposition: unknown }>;
+  bulk?: { outOfOrder: boolean; newestFactMs: Map<string, number> };
   extra: unknown;
 }
 
@@ -1104,6 +1106,9 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   let workerSql: ReadModelStatement | undefined;
   /** The newest parseable `ts` among every row the board ingested: `orphanedRunIds`'s ledger clock. */
   let latestParsedTsMs: number | undefined;
+  let latestFactSeq: number | undefined;
+  let latestParsedFactSeq: number | undefined;
+  let sentinelFactSeq: number | undefined;
   /** Per PR, the newest `sweep.disposed` row's order and disposition: the repeat judgement's state. */
   const lastDisposition = new Map<number, { ord: Ord; disposition: unknown }>();
   /** Per rule, the rows it holds by key; per windowed rule, the window each key belongs to. */
@@ -1164,9 +1169,19 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   let lastOracleAt: number | undefined;
   let pending = false;
 
-  const noteParsedTs = (ts: unknown): void => {
+  const noteParsedTs = (ts: unknown, seq?: number): void => {
     const ms = typeof ts === "string" ? Date.parse(ts) : Number.NaN;
-    if (Number.isFinite(ms) && (latestParsedTsMs === undefined || ms > latestParsedTsMs)) latestParsedTsMs = ms;
+    if (Number.isFinite(ms) && (latestParsedTsMs === undefined || ms > latestParsedTsMs)) {
+      latestParsedTsMs = ms;
+      latestParsedFactSeq = seq;
+    }
+  };
+
+  const noteLatestTs = (tsMs: number, seq?: number): void => {
+    if (tsMs > latestTsMs) {
+      latestTsMs = tsMs;
+      latestFactSeq = seq;
+    }
   };
 
   const fieldsByStep = new Map<unknown, ReadonlySet<string>>();
@@ -1320,7 +1335,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   function standIn(standing: Map<string, Row>, key: string, whole: Row, ord: Ord, bytes: number): boolean {
     const row = keepAll ? whole : readerRow(whole, fieldsOf(whole.step));
     noteParsedTs(row.ts);
-    latestTsMs = Math.max(latestTsMs, ord[0]);
+    noteLatestTs(ord[0]);
     if (offer(row, ord, { standIn: true, repeat: false }) === 0) return false;
     if (keepAll) kept.set(row, { ord, bytes: 0, holds: 1 });
     kept.get(row)!.standIn = { key, worker: standing === workerRows };
@@ -1468,16 +1483,17 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       if (BOARD_UNREAD_STEPS.has(String(r.step))) {
         if (tsMs > latestTsMs) {
           sentinel.ts = String(r.ts);
-          noteParsedTs(sentinel.ts);
+          sentinelFactSeq = seq;
+          noteParsedTs(sentinel.ts, seq);
           touched();
         }
-        latestTsMs = Math.max(latestTsMs, tsMs);
+        noteLatestTs(tsMs, seq);
         continue;
       }
       const body = String(r.body);
       const row = withoutUnreadFields(JSON.parse(body) as Row);
-      noteParsedTs(row.ts);
-      latestTsMs = Math.max(latestTsMs, tsMs);
+      noteParsedTs(row.ts, seq);
+      noteLatestTs(tsMs, seq);
       if (onIngest && seq > feedAfter) ingested.push(row);
       // W1-T9604: a row of a cached step, or a plan-only row, extends the cache from this read; no index reads it again.
       const step = String(r.step);
@@ -1575,7 +1591,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       activityRows, workerRows, taskActivitySeq, taskWorkerSeq, lastDisposition]) map.clear();
     factCount = lastSeq = keptBytes = crossCount = crossSeq = filingCount = filingSeq = 0;
     activitySeq = workerSeq = latestTsMs = savedThrough = 0;
-    latestParsedTsMs = undefined;
+    latestParsedTsMs = latestFactSeq = latestParsedFactSeq = sentinelFactSeq = undefined;
     bulkOpen = bulkOutOfOrder = false;
     bulkNewestFactMs = new Map();
     pending = true;
@@ -1605,20 +1621,32 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   const foldCode = opts.resume && lease && !keepAll ? resumableCode(opts.resume.code) : undefined;
   let resumeTried = foldCode === undefined;
   let savedThrough = 0;
+  let savedPartial = false;
+  let factsRevision: number | undefined;
+  let rederiveAfterRefusal = false;
 
   function saveFold(): void {
-    if (foldCode === undefined || bulkOpen || lastSeq === 0 || lastSeq === savedThrough) return;
+    if (foldCode === undefined || factsRevision === undefined || resetNeeded || lastSeq === 0
+      || (lastSeq === savedThrough && bulkOpen === savedPartial)) return;
     const startedAt = clock.now();
+    compact();
     const fold: BoardFold = {
       rows, rowTsMs, kept, repeats: rows.map((row) => SWEEP_REPEATS.get(row)), rules: ruleState.map(({ one, all, runs }) => ({ one, all, runs })),
       activityFallbacks,
-      numbers: { factCount, lastSeq, keptBytes, crossCount, crossSeq, filingCount, filingSeq, activitySeq, workerSeq, latestTsMs, latestParsedTsMs, readerNowMs },
+      numbers: { factCount, keptBytes, crossCount, crossSeq, filingCount, filingSeq, activitySeq, workerSeq,
+        latestTsMs, latestParsedTsMs, latestFactSeq, latestParsedFactSeq, sentinelFactSeq, readerNowMs },
       crossSteps, reviewedHeads, filingUrls, taskCount, taskSeq, lastRunStartMs, activityRows, workerRows, taskActivitySeq, taskWorkerSeq, lastDisposition,
+      ...(bulkOpen && bulkNewestFactMs ? { bulk: { outOfOrder: bulkOutOfOrder, newestFactMs: bulkNewestFactMs } } : {}),
       extra: opts.resume!.save(),
     };
     try {
-      const bytes = writeBoardResume(db, lease!, foldCode, lastSeq, fold);
+      const bytes = writeBoardResume(db, lease!, foldCode, lastSeq, factsRevision, fold);
+      if (bytes === undefined) {
+        factsRevision = undefined;
+        return log("read_model.board_save_failed", { through: lastSeq, error: "facts moved during the fold" });
+      }
       savedThrough = lastSeq;
+      savedPartial = bulkOpen;
       log("read_model.board_saved", { through: lastSeq, rows: rows.length - 1, bytes, ms: clock.now() - startedAt });
     } catch (error) {
       // The board on screen does not depend on this: the next one reads more rows, and the row says why.
@@ -1626,13 +1654,49 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     }
   }
 
+  function usesRemovedFact(fold: BoardFold, removed: readonly RemovedBoardFact[]): boolean {
+    if (removed.length === 0) return false;
+    const seqs = new Set(removed.map(({ seq }) => seq));
+    const { latestFactSeq, latestParsedFactSeq, sentinelFactSeq } = fold.numbers;
+    if (removed.some(({ seq }) => seq === latestFactSeq || seq === latestParsedFactSeq || seq === sentinelFactSeq)) return true;
+    for (const { ord } of fold.kept.values()) if (ord[1] === 0 && seqs.has(ord[2])) return true;
+    for (const fallback of fold.activityFallbacks) {
+      for (const { ord } of fallback.values()) if (seqs.has(ord[2])) return true;
+    }
+    return removed.some(({ step, taskId, body }) => {
+      if (BOARD_UNREAD_STEPS.has(step)) return false;
+      const row = JSON.parse(body) as Row;
+      // Each named fact contributes to the task's stamp even after its row is dropped. The store's task index uses
+      // the projected column as well. A cross-task fact can likewise contribute to an answer without a kept row.
+      const dirt = boardDirtForRow(row, rules);
+      if (taskId !== null || dirt.all || dirt.tasks.length > 0 || BOARD_CROSS_TASK_STEPS.has(step)
+        || (PLAN_ONLY_STEPS.has(step) && row.plan_only === true)) return true;
+      // An earlier disposition can decide a later row's repeat, and a PR filing can supply the feed's run-to-PR link.
+      return (row.step === "sweep.disposed" && typeof row.pr_number === "number")
+        || (onIngest !== undefined && row.step === "pr.opened" && typeof row.run_id === "string" && typeof row.pr_url === "string");
+    });
+  }
+
   /** Takes over the saved fold before the first row is read; without a usable one the first load reads in full, as before. */
   function resumeFold(): void {
     resumeTried = true;
     const startedAt = clock.now();
+    try {
+      factsRevision = watchBoardFacts(db, lease!);
+    } catch (error) {
+      log("read_model.board_not_resumed", { reason: "unreadable", error: (error as Error).message });
+      return;
+    }
     const read = readBoardResume(db, foldCode!);
-    if (!read.ok) return log("read_model.board_not_resumed", { reason: read.reason, ...(read.error ? { error: read.error } : {}) });
+    if (!read.ok) {
+      rederiveAfterRefusal = read.reason === "facts_moved";
+      return log("read_model.board_not_resumed", { reason: read.reason, ...(read.error ? { error: read.error } : {}) });
+    }
     const fold = read.state as BoardFold;
+    if (usesRemovedFact(fold, read.removed)) {
+      rederiveAfterRefusal = true;
+      return log("read_model.board_not_resumed", { reason: "facts_moved" });
+    }
     for (const [at, row] of fold.rows.entries()) {
       if (at === 0) {
         Object.assign(sentinel, row);
@@ -1651,7 +1715,10 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     into(kept, fold.kept);
     for (const [at, fallback] of fold.activityFallbacks.entries()) into(activityFallbacks[at]!, fallback);
     for (const [at, { one, all, runs }] of fold.rules.entries()) Object.assign(ruleState[at]!, { one, all, runs });
-    ({ factCount, lastSeq, keptBytes, crossCount, crossSeq, filingCount, filingSeq, activitySeq, workerSeq, latestTsMs, latestParsedTsMs, readerNowMs } = fold.numbers);
+    ({ factCount, keptBytes, crossCount, crossSeq, filingCount, filingSeq, activitySeq, workerSeq,
+      latestTsMs, latestParsedTsMs, latestFactSeq, latestParsedFactSeq, sentinelFactSeq, readerNowMs } = fold.numbers);
+    factCount -= read.removed.length;
+    lastSeq = read.through;
     into(crossSteps, fold.crossSteps);
     into(reviewedHeads, fold.reviewedHeads);
     for (const url of fold.filingUrls) filingUrls.add(url);
@@ -1664,9 +1731,11 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     into(taskWorkerSeq, fold.taskWorkerSeq);
     into(lastDisposition, fold.lastDisposition);
     opts.resume!.load(fold.extra);
-    // The run tables are read past their saved seqs from here on, so a later run row asks the store.
-    bulkNewestFactMs = undefined;
-    savedThrough = lastSeq;
+    bulkOpen = savedPartial = fold.bulk !== undefined;
+    bulkOutOfOrder = fold.bulk?.outOfOrder ?? false;
+    bulkNewestFactMs = fold.bulk?.newestFactMs;
+    // A healed prefix is saved again at the end of the load, clearing the deletion record.
+    savedThrough = read.removed.length === 0 ? lastSeq : 0;
     pending = true;
     touched();
     log("read_model.board_resumed", { through: lastSeq, rows: rows.length - 1, ms: clock.now() - startedAt });
@@ -2383,7 +2452,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       const rederived: string[] = [];
       const reuse = (task: Task): StatusProjection | undefined => {
         const h = held.get(task.id);
-        const stale = !h || h.stamp !== stamps.get(task.id) || ledgerClockDue.has(task.id) || githubStale.has(task.id)
+        const stale = rederiveAfterRefusal || !h || h.stamp !== stamps.get(task.id) || ledgerClockDue.has(task.id) || githubStale.has(task.id)
           || (clockDue && (projectionAgesWithTheClock(h.projection) || h.projection.independentFailureBlocked === true));
         if (!stale) return h.projection;
         rederived.push(task.id);
@@ -2413,6 +2482,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       persist(changed, removed);
       const persistedAt = clock.now();
       pending = false;
+      rederiveAfterRefusal = false;
       lastDeriveAt = now;
       crossRowsPending = 0;
       if (clockDue) lastClockAt = now;
@@ -2427,7 +2497,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       }
       if (oracleDue) result.oracle = oracleWith(plan, credit, overrides, stampOf);
       const audited = clock.now();
-      if (savedThrough === 0 || lastSeq - savedThrough >= BOARD_RESUME_SAVE_ROWS) saveFold();
+      if (savedPartial || savedThrough === 0 || lastSeq - savedThrough >= BOARD_RESUME_SAVE_ROWS) saveFold();
       result.elapsedMs = clock.now() - startedAt;
       result.phases = { ingest: ingestedAt - startedAt, derive: derivedAt - ingestedAt, persist: persistedAt - derivedAt,
         ...(oracleDue ? { oracle: audited - persistedAt } : {}) };

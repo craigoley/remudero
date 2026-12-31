@@ -1496,6 +1496,8 @@ export interface DirectMergePreflightEvidence extends RatchetUpdateWithheldEvide
   /** W1-T17930 — the check of this head's merge with main, asked when it judges every refresh cause ({@link onlyOwnFilesRefresh}). */
   mergedHead?: MergedHeadJudgement;
   mergeabilityUnknownElapsedMs?: number;
+  /** The wait used for an unknown plan PR, and the observation that teaches later arms. */
+  planPrMergeability?: { waitMs: number; waitSource: "p90" | "fallback"; settleMs?: number; behindBy?: number };
   /** W1-T5748 — why a behind plan PR was safe to merge as-is. */
   planMergeSafe?: PlanMergeSafeBasis;
   /** W1-T5748 — why it was not, when it was refreshed or escalated instead. */
@@ -3120,6 +3122,15 @@ export function heldPlanPrFromLedger(
 /** BACKSTOP: re-read only while GitHub has not computed plan-PR mergeability. */
 export const PLAN_PR_UNKNOWN_MAX_REREADS = 3;
 
+/** Nearest-rank p90 of observed plan-PR settle times; absence keeps the existing retries. */
+export function measuredPlanPrSettleWait(ledgerLines: ReadonlyArray<Record<string, unknown>>): number | undefined {
+  const samples = ledgerLines.filter((row) => row.step === "automerge.plan_pr_mergeability_settled")
+    .map((row) => row.settle_ms)
+    .filter((ms): ms is number => typeof ms === "number" && Number.isFinite(ms) && ms >= 0)
+    .sort((a, b) => a - b);
+  return samples[Math.ceil(samples.length * 0.9) - 1];
+}
+
 /** BACKSTOP: a head still unknown after ten minutes needs an operator, not another silent hold. */
 export const PLAN_PR_UNKNOWN_HOLD_BOUND_MS = 10 * 60_000;
 
@@ -3159,15 +3170,35 @@ function* attemptPlanPrMergeSteps(
 ): Steps<ArmAttemptResult> {
   let facts: ArmMergeFacts = {};
   let error: string | undefined;
+  let observation: DirectMergePreflightEvidence["planPrMergeability"];
   if (!deps.readMergeFacts || !deps.updateBranch) {
     error = "no merge-facts or update-branch seam is wired, so a behind head could not be refreshed";
   } else {
     try {
       const readMergeFacts = deps.readMergeFacts;
       facts = yield* step(() => readMergeFacts(prUrl));
-      for (let retry = 0; retry < PLAN_PR_UNKNOWN_MAX_REREADS && planPrMergeabilityUnknown(facts); retry++) {
-        yield* step(() => (deps.sleep ?? deps.sleepSync)?.(REST_MERGE_UNSETTLED_RETRY_INTERVAL_MS));
-        facts = yield* step(() => readMergeFacts(prUrl, ASK_GITHUB));
+      if (planPrMergeabilityUnknown(facts)) {
+        const startedAt = systemClock.now();
+        const learnedWait = measuredPlanPrSettleWait(deps.ledgerLines?.() ?? []);
+        observation = { waitMs: learnedWait ?? PLAN_PR_UNKNOWN_MAX_REREADS * REST_MERGE_UNSETTLED_RETRY_INTERVAL_MS,
+          waitSource: learnedWait === undefined ? "fallback" : "p90" };
+        let waitedMs = 0;
+        let intervalMs = REST_MERGE_UNSETTLED_RETRY_INTERVAL_MS;
+        for (let retry = 0; planPrMergeabilityUnknown(facts); retry++) {
+          let sleepMs = REST_MERGE_UNSETTLED_RETRY_INTERVAL_MS;
+          if (retry >= PLAN_PR_UNKNOWN_MAX_REREADS) {
+            if (learnedWait === undefined || waitedMs >= learnedWait) break;
+            sleepMs = Math.min(intervalMs, learnedWait - waitedMs);
+            intervalMs *= 2;
+          }
+          yield* step(() => (deps.sleep ?? deps.sleepSync)?.(sleepMs));
+          waitedMs += sleepMs;
+          facts = yield* step(() => readMergeFacts(prUrl, ASK_GITHUB));
+        }
+        if (!planPrMergeabilityUnknown(facts)) {
+          observation.settleMs = systemClock.now() - startedAt;
+          observation.behindBy = facts.behindBy;
+        }
       }
     } catch (e) {
       // held, and the read failure rides on the result and the say line below.
@@ -3194,7 +3225,7 @@ function* attemptPlanPrMergeSteps(
   if (error === undefined && !unknown && (facts.mergeableState === "clean" || facts.mergeableState === "behind" ||
     facts.mergeableState === "unstable" || facts.mergeableState === "has_hooks" || greenBlocked)) {
     const fresh = facts;
-    return yield* admittedDirectMergeSteps(prUrl, priorHeadSha, deps, function* () {
+    const result = yield* admittedDirectMergeSteps(prUrl, priorHeadSha, deps, function* () {
       const preflight = yield* directMergePreflightSteps(
         prUrl,
         { ...deps, readMergeFacts: () => fresh, readPlanTouch: () => planTouch },
@@ -3203,6 +3234,8 @@ function* attemptPlanPrMergeSteps(
       if (!preflight.proceed) return preflight.result;
       return yield* mergeDirectAfterPreflightSteps(prUrl, deps, preflight.evidence, preflight.checked);
     });
+    return observation === undefined ? result : { ...result,
+      directMergePreflight: { remedy: "retry-later", ...result.directMergePreflight, planPrMergeability: observation } };
   }
   let head = priorHeadSha;
   let elapsedMs = 0;
@@ -3221,6 +3254,7 @@ function* attemptPlanPrMergeSteps(
       return {
         outcome: "direct-merge-preflight-refused",
         directMergePreflight: {
+          ...(observation !== undefined ? { planPrMergeability: observation } : {}),
           priorHeadSha: head, mergeable: facts.mergeable, mergeableState: facts.mergeableState,
           planTouch, remedy: "operator", reason: "plan_pr_mergeability_unknown_already_escalated",
           mergeabilityUnknownElapsedMs: elapsedMs,
@@ -3235,6 +3269,7 @@ function* attemptPlanPrMergeSteps(
       return {
         outcome: "direct-merge-preflight-refused",
         directMergePreflight: {
+          ...(observation !== undefined ? { planPrMergeability: observation } : {}),
           priorHeadSha: head, mergeable: facts.mergeable, mergeableState: facts.mergeableState,
           planTouch, remedy: "operator", reason: "plan_pr_mergeability_unknown_bound",
           mergeabilityUnknownElapsedMs: elapsedMs,
@@ -3249,6 +3284,7 @@ function* attemptPlanPrMergeSteps(
   return {
     outcome: "plan-pr-held",
     directMergePreflight: {
+      ...(observation !== undefined ? { planPrMergeability: observation } : {}),
       ...(facts.behindBy !== undefined ? { behindBy: facts.behindBy } : {}),
       ...(facts.mergeable !== undefined ? { mergeable: facts.mergeable } : {}),
       ...(facts.mergeableState !== undefined ? { mergeableState: facts.mergeableState } : {}),
@@ -3566,6 +3602,9 @@ export function logArmAttribution(
         ...(directMergePreflight.planTouch !== undefined ? { plan_touch: directMergePreflight.planTouch } : {}),
         ...(directMergePreflight.mergeableState !== undefined ? { mergeable_state: directMergePreflight.mergeableState } : {}),
         ...(directMergePreflight.mergeabilityUnknownElapsedMs !== undefined ? { mergeability_unknown_elapsed_ms: directMergePreflight.mergeabilityUnknownElapsedMs } : {}),
+        ...(directMergePreflight.planPrMergeability !== undefined ? {
+          mergeability_wait_ms: directMergePreflight.planPrMergeability.waitMs,
+          mergeability_wait_source: directMergePreflight.planPrMergeability.waitSource } : {}),
         ...(directMergePreflight.planMergeSafe !== undefined ? { plan_pr_merge_safe: directMergePreflight.planMergeSafe } : {}),
         ...(directMergePreflight.planMergeUnsafe !== undefined ? { plan_merge_unsafe: directMergePreflight.planMergeUnsafe } : {}),
         ...(directMergePreflight.gitStderr !== undefined ? { git_stderr: directMergePreflight.gitStderr } : {}),
@@ -3584,6 +3623,12 @@ export function logArmAttribution(
         ...(directMergePreflight.mergedHead !== undefined ? { merged_head_check: mergedHeadLedgerFields(directMergePreflight.mergedHead) } : {}),
       }
     : {};
+  const observation = directMergePreflight?.planPrMergeability;
+  if (observation?.settleMs !== undefined) {
+    log("automerge.plan_pr_mergeability_settled", { task_id: taskId, pr_number: prNumber, lane,
+      prior_head_sha: directMergePreflight?.priorHeadSha ?? extra.head_sha, settle_ms: observation.settleMs,
+      behind_by: observation.behindBy, mergeability_wait_ms: observation.waitMs, mergeability_wait_source: observation.waitSource });
+  }
   // W1-T13698: the sweep's own ledger step, written for every lane that reaches this one attribution site.
   if (outcome === "shadow-refused") {
     log("automerge.shadow_refused", { task_id: taskId, pr_number: prNumber, pr_url: prUrl, lane, reason: "shadow instance cannot arm or merge" });

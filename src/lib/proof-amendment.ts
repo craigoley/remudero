@@ -657,6 +657,7 @@ export interface ScopeAmendmentRequest {
   readonly refusedTests?: readonly string[];
   /** The older assertions the filing judge let a repair replace (fix-pin-request.ts); the amendment adds them to `replaces_pinned`. */
   readonly replacesPinned?: readonly ReplacedPin[];
+  readonly lostAmendmentNumber?: number;
   /** W1-T18795: a build has no pull request to read, so it names its own work: the repository, a checkout of it, and a
    *  commit that holds the requested files too ({@link buildScopeSourceCommit}). */
   readonly buildSource?: { readonly repo: string; readonly dir: string; readonly sha: string };
@@ -839,7 +840,8 @@ function prepareScopeRequest(request: ScopeAmendmentRequest, deps: Pick<ProofAme
   const pins = request.replacesPinned ?? [];
   const digest = createHash("sha256").update([...paths, ...(pins.length > 0 ? ["", JSON.stringify(pins)] : [])].join("\0")).digest("hex").slice(0, 20);
   const key = build ? `scope:${request.taskId}:build:${request.headRef}:${digest}` : `scope:${request.taskId}:${request.prNumber}:${digest}`;
-  const existing = deps.lookupIdentity(key);
+  const recorded = deps.lookupIdentity(key);
+  const existing = recorded?.amendmentNumber === request.lostAmendmentNumber ? undefined : recorded;
   if (existing?.merged && !build) {
     return { kind: "amendment_merged", amendmentNumber: existing.amendmentNumber };
   }
@@ -1215,6 +1217,25 @@ export interface OpsScopeAmendmentIo {
   readTargetPr?: GhApiFetcher;
   /** W1-T17918: told of the record before and after an amendment that returned it to the judge. */
   amended?: (before: Task, after: Task, amendmentUrl: string) => void;
+}
+
+export async function opsScopeRequestMissing(taskId: string, paths: readonly string[], pins: readonly ReplacedPin[],
+  sourcePath: string | undefined, ports: OpsScopeAmendmentIo,
+): Promise<{ missing: boolean; reason?: string }> {
+  try {
+    const at = ports.destination();
+    if (at.outcome !== "named") return { missing: false, reason: "reason" in at ? at.reason : "no plan destination" };
+    const shard = await ports.readRecord(at, sourcePath);
+    const task = shard && parseTasksFromYaml(shard.text, shard.path).find(task => task.id === taskId);
+    if (!task) return { missing: false, reason: "record absent at ops main" };
+    const files = task.files;
+    if (!Array.isArray(files)) return { missing: false, reason: "files unreadable at ops main" };
+    const heldPins = task.replaces_pinned ?? [];
+    return { missing: !paths.every(path => files.includes(path)) ||
+      !pins.every(pin => heldPins.some(held => held.path === pin.path && held.value === pin.value)) };
+  } catch (error) {
+    return { missing: false, reason: String(error) };
+  }
 }
 
 export async function requestOpsScopeAmendment(request: ScopeAmendmentRequest, sourcePath: string | undefined,

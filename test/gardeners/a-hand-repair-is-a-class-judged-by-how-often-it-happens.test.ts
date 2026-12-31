@@ -9,7 +9,7 @@ import { FIX_LANE_LADDER, FIXLANE_REPORT_FILE, fixLaneGardenSpec, fixLaneInvento
 import { draftShard, type FlowAction, type Inventory, type LadderResult } from "#src/lib/flow-remedy-gardener.js";
 import type { GardenerDeps } from "#src/lib/gardener.js";
 import { countHandRepairs, HAND_REPAIR_BOOK_FILE, handChangeOf, handRepairKey, handRepairResults, handRepairRules, judgeHandRepairRemedy, laneBefore,
-  readHandRepairBook, touchedClasses, type HandRepairBook, type HandRepairDay } from "#src/lib/hand-repairs.js";
+  readHandRepairBook, repairsWithOneCause, touchedClasses, type HandRepairBook, type HandRepairDay } from "#src/lib/hand-repairs.js";
 import { qualifyingHandFixClasses } from "#src/lib/measurement-cadence.js";
 import type { LedgerRecord } from "#src/lib/retro.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -246,14 +246,39 @@ function garden(t: TestContext, over: Partial<FixLaneSources> = {}) {
   return { root, logs, spec };
 }
 
+/** Hand pushes to three merged pull requests: one more than {@link garden} holds. */
+const threeRepairs = (): InterventionRead => readOf([push(10, -30, SHA("a")), push(11, -29, SHA("b")), push(12, -28.5, SHA("c"))], [[10, -28], [11, -28], [12, -28]]);
+
 test("W1-T19795: a pass drafts one remedy for the costliest class, and reports how often people repaired by hand", async (t) => {
-  const { root, logs, spec } = garden(t);
+  const { root, logs, spec } = garden(t, { interventions: () => threeRepairs() });
   const inv = await spec.inventoryAsync!();
   assert.equal(inv.next?.origin, `fix-lane:${OLDER}`);
   spec.scorecard(inv, { actions: [] } as never);
-  assert.deepEqual(readHandRepairBook(root).days[iso(-28).slice(0, 10)], { merged: 3, repaired: { [OLDER]: 2 } });
-  assert.deepEqual(logs.find(l => l.step === "fixlane.hand_repairs")?.fields, { day: iso(-28).slice(0, 10), merged: 3, repaired: { [OLDER]: 2 } });
-  assert.match(readFileSync(join(root, FIXLANE_REPORT_FILE), "utf8"), /\| 2026-11-29 \| 3 \| an older test 2 \|/);
+  assert.deepEqual(readHandRepairBook(root).days[iso(-28).slice(0, 10)], { merged: 3, repaired: { [OLDER]: 3 } });
+  assert.deepEqual(logs.find(l => l.step === "fixlane.hand_repairs")?.fields, { day: iso(-28).slice(0, 10), merged: 3, repaired: { [OLDER]: 3 } });
+  assert.match(readFileSync(join(root, FIXLANE_REPORT_FILE), "utf8"), /\| 2026-11-29 \| 3 \| an older test 3 \|/);
+});
+
+test("a hand-repair class is filed only on repairs of one shared file, and skipped with its reason otherwise", async (t) => {
+  const skipReason = async (over: Partial<FixLaneSources>) => {
+    const { logs, spec } = garden(t, over);
+    const inv = await spec.inventoryAsync!();
+    assert.equal(inv.next, undefined);
+    assert.equal(inv.ladder[0]!.state, "skipped");
+    assert.equal((inv as FixLaneInventory).interventions.total, inv.charges.length, "the repairs are still counted");
+    return String(logs.find(l => l.step === "fix-lane.cause_skipped")?.fields?.reason);
+  };
+  const none = /no test, list or document was repaired by hand in 3 pull requests/;
+  assert.match(await skipReason({}), none, "one file in two pull requests is no cause yet");
+  assert.match(await skipReason({ interventions: () => threeRepairs(), commitFiles: async oid => [{ path: `test/${oid[0]}.test.ts`, status: "modified" }] }), none,
+    "three repairs of three files share nothing");
+  assert.match(await skipReason({ interventions: () => threeRepairs(), commitFiles: async () => [{ path: PATHS.own, status: "modified" }] }), none,
+    "every change touches the largest modules, so repairing one names no cause");
+
+  const charge = (pr: number, files?: string[]) => ({ pr, key: LIST, start: NOW, end: NOW, hours: 4, reason: "", owner: "fix-lane", ...(files ? { files } : {}) });
+  const shared = [charge(1, ["docs/index.json"]), charge(2, ["docs/index.json", "docs/a.md"]), charge(3, ["docs/index.json"])];
+  assert.deepEqual(repairsWithOneCause([charge(4, ["docs/b.md"]), ...shared, charge(5)]), { charges: shared }, "the task cites only the repairs that share the file");
+  assert.ok("none" in repairsWithOneCause([shared[0]!, shared[1]!, charge(2, ["docs/index.json"])]), "two pushes to one pull request count once");
 });
 
 test("W1-T19795: a merged remedy of a hand-repair class is judged by the rate, and never by its share of hours", async (t) => {

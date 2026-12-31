@@ -1,4 +1,4 @@
-- **File a plan task from the OPERATOR CHECKOUT — a session that cannot reserve mints on hope.**
+- **File a plan task from the operator checkout. A session that cannot reserve mints on hope.**
   `rmd next-task-id` claims an id when it pushes `refs/rmd-id/<id>`. The push is the claim, so two
   minters at the same time cannot get the same number (W1-T3091 made reserving the default). Where
   the push cannot land, `--no-reserve` still prints an id, but that id is a floor, not a claim. The
