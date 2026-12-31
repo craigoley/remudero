@@ -1481,14 +1481,33 @@ export function configureEscalationTriage(factory: typeof productionTriage): voi
   productionTriage = factory;
 }
 
-/** Pull a PR reference out of free text — a full `/pull/<n>` URL, or a bare `PR #<n>`/`PR <n>` — and
- *  return the number. Every current `escalate()` caller embeds one in `summary` or `detail`, so
- *  dedup needs no new field: the CONTENT already carries it. `undefined` means no PR is named, and
- *  those never participate in dedup. */
-function extractPrRef(text: string): string | undefined {
-  return (
-    /\/pull\/(\d+)\b/.exec(text)?.[1] ?? /\bPR\s*#(\d+)\b/i.exec(text)?.[1] ?? /\bPR\s+(\d+)\b/i.exec(text)?.[1]
-  );
+/** Prefer the producer's summary; only unquoted detail can supply a missing PR referent.
+ * Quoted diagnostics include Markdown fences, blockquotes, code spans and feedback envelopes. */
+function extractPrRef(summary: string, detail: string): string | undefined {
+  const scan = (text: string): string | undefined =>
+    /\/pull\/(\d+)\b/.exec(text)?.[1] ?? /\bPR\s*#(\d+)\b/i.exec(text)?.[1] ?? /\bPR\s+(\d+)\b/i.exec(text)?.[1];
+  const own = scan(summary);
+  if (own !== undefined) return own;
+  let fence: string | undefined;
+  let boundary: string | undefined;
+  const unquoted = detail.split("\n").filter(line => {
+    const trimmed = line.trim();
+    if (boundary !== undefined) {
+      if (trimmed === `</untrusted_external_data boundary="${boundary}">`) boundary = undefined;
+      return false;
+    }
+    if (fence !== undefined) {
+      if (trimmed[0] === fence[0] && trimmed.length >= fence.length && [...trimmed].every(char => char === fence![0])) fence = undefined;
+      return false;
+    }
+    if (trimmed.startsWith(">")) return false;
+    const opening = /^(`{3,}|~{3,})/.exec(trimmed);
+    if (opening) { fence = opening[1]; return false; }
+    const external = /^<untrusted_external_data source="[^"]*" boundary="([^"]*)">$/.exec(trimmed);
+    if (external) { boundary = external[1]; return false; }
+    return true;
+  }).join("\n");
+  return scan(unquoted.replace(/(?<!`)(`+)(?!`)[\s\S]*?(?<!`)\1(?!`)/g, " "));
 }
 
 /** W1-T1103 (iii): can the written taskId name a retirable referent? Reject empty/whitespace
@@ -1506,7 +1525,7 @@ function isKnownBrokenTaskId(taskId: string): boolean {
  *  SAME `extractPrRef` scan dedup runs and the `PR-<n>` shape run-task.ts already resolves. */
 function resolvedTaskId(e: Escalation): string | undefined {
   if (!isKnownBrokenTaskId(e.taskId)) return e.taskId;
-  const prRef = extractPrRef(`${e.summary}\n${e.detail}`);
+  const prRef = extractPrRef(e.summary, e.detail);
   return prRef ? `PR-${prRef}` : undefined;
 }
 
@@ -1644,12 +1663,12 @@ function candidatePrRef(title: string | undefined, body: string): string | undef
     if (typeof summary === "string" && taskId && issueClass) {
       const key = { summary, taskId, class: issueClass as EscalationClass };
       if (title !== unboundedEscalationTitle(key) && title === escalationIssueTitle(key)
-          && line === fullEscalationSummaryLine(key)) return extractPrRef(`${summary}\n${body}`);
+          && line === fullEscalationSummaryLine(key)) return extractPrRef(summary, body);
     }
   }
   // A clipped numeric token is not an identity when its full producer metadata is unavailable.
   if (/(?:\/pull\/|\bPR\s*#?\s*)\d+…$/i.test(title ?? "")) return undefined;
-  return extractPrRef(`${title ?? ""}\n${body}`);
+  return extractPrRef(title ?? "", body);
 }
 
 function matchesHeadDimension(e: EscalationDedupKey, candidate: string | undefined, title: string | undefined, body: string): boolean {
@@ -1768,7 +1787,7 @@ function normalizeCandidateBody(body: string): string {
  *  {@link findDuplicateEscalation} and {@link lookupDuplicateEscalation} both apply to whatever
  *  `listOpen` returned, so a change to the matching rule can never drift between the two callers. */
 export function matchDuplicateEscalation(e: EscalationDedupKey, open: OpenIssue[]): OpenIssue | undefined {
-  const prRef = extractPrRef(`${e.summary}\n${e.detail}`);
+  const prRef = extractPrRef(e.summary, e.detail);
   return open.find((issue) => {
     const body = normalizeCandidateBody(escalationBodyInLegacyOrder(issue.body ?? ""));
     const taskId = TASK_LINE_RE.exec(body)?.[1];
@@ -1857,7 +1876,7 @@ function recordUnreadableDedup(e: Escalation, error: unknown, deps: Pick<Escalat
  *  W1-T13218: with a gateway that can list and edit comments, the observation is ROLLING — the first
  *  match of a UTC day posts one comment, and every later match that day edits it in place. */
 function* recordDuplicateEscalation(e: Escalation, dup: OpenIssue, deps: EscalateDeps<AsyncIssueGateway>): Steps<string> {
-  const prRef = extractPrRef(`${e.summary}\n${e.detail}`);
+  const prRef = extractPrRef(e.summary, e.detail);
   const observedHead = e.headDedup === "independent" && e.headSha ? `, observed head ${e.headSha}` : "";
   const observedKey = prRef
     ? `task ${e.taskId}, PR #${prRef}${observedHead}`
@@ -2093,7 +2112,7 @@ function recordThreadMessage(e: Escalation, deps: Pick<EscalateDeps, "threadStor
   if (!deps.threadStorePath) return;
   try {
     appendThreadMessage(
-      { taskId: e.taskId, class: e.class, cause: e.cause, prRef: extractPrRef(`${e.summary}\n${e.detail}`) },
+      { taskId: e.taskId, class: e.class, cause: e.cause, prRef: extractPrRef(e.summary, e.detail) },
       "escalation",
       `${e.summary}\n\n${e.detail}`,
       { threadStorePath: deps.threadStorePath },
@@ -2289,7 +2308,7 @@ const escalationsInFlight = new Map<string, Promise<string>>();
 
 function escalationInFlightKey(e: Escalation, deps: Pick<EscalateDeps<AsyncIssueGateway>, "ledgerPath" | "heldNotice">): string {
   return JSON.stringify([
-    deps.ledgerPath, e.taskId, e.class, extractPrRef(`${e.summary}\n${e.detail}`) ?? null, e.headSha ?? null,
+    deps.ledgerPath, e.taskId, e.class, extractPrRef(e.summary, e.detail) ?? null, e.headSha ?? null,
     e.headDedup ?? null, e.cause ?? null, e.contractRevision ?? null, e.summary, deps.heldNotice !== undefined,
   ]);
 }
@@ -2373,7 +2392,7 @@ function* raiseEscalation(resolved: Escalation, deps: EscalateDeps<AsyncIssueGat
     messageCheck,
   });
   // W1-T4659: a new issue for a NEW head retires whichever older-head issue(s) it just superseded.
-  const prRef = extractPrRef(`${resolved.summary}\n${resolved.detail}`);
+  const prRef = extractPrRef(resolved.summary, resolved.detail);
   if (prRef) yield* closeSupersededEscalations(resolved, prRef, dedup.open, url, deps);
   if (route.pending?.cfg.observe && deps.issues.closeWithComment) {
     try {
