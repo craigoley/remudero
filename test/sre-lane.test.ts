@@ -12,11 +12,15 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 
+import { stringify } from "yaml";
+import { waitingAlarmIds } from "#src/lib/auto-triage.js";
+import { INVARIANT_INCIDENT_KIND, INVARIANT_INCIDENT_SOURCE, INVARIANT_TEMPLATE_IDS } from "#src/lib/incident-invariants.js";
 import { listFeedback } from "../src/lib/feedback.js";
 import { overlayQueuedFeedbackEntries } from "../src/lib/feedback-landing.js";
 import {
   INCIDENT_TEMPLATE_CATALOG,
   incidentTemplateCatalogProblems,
+  incidentTemplateFingerprint,
   laneOwnedIncidentTemplateId,
   renderIncidentPublication,
   resolveIncidentTemplate,
@@ -350,4 +354,25 @@ test("W1-T13131: the catalog, resolver and publication policies refuse what they
   assert.ok(body.includes("https://github.com/o/r/pull/1") && !body.includes("http://x/pull/2"));
   assert.ok(renderIncidentPublication({ ...facts, sources: ["console"], suspectPrs: [] }).includes("Source(s): withheld"));
   assert.throws(() => renderIncidentPublication({ ...facts, fingerprint: "not-hex" }), /not publishable/);
+});
+
+test("W1-T20429: every alarm rule's published report is read as an alarm, and a report of a single event is not", () => {
+  const at = "2026-12-31T19:00:00.000Z", root = tmpRoot();
+  mkdirSync(join(root, "plan", "feedback"), { recursive: true });
+  const file = (id: string, text: string) =>
+    writeFileSync(join(root, "plan", "feedback", `${id}.yaml`), stringify({ id, ts: at, status: "new", raw_text: text }));
+  const published = (templateId: string, kind: string, source: string) => {
+    const resolved = resolveIncidentTemplate({ templateId, kind, source });
+    assert.ok(resolved.ok, templateId);
+    return renderIncidentPublication({ template: resolved.template, fingerprint: incidentTemplateFingerprint(resolved.template, kind), kind,
+      sources: [source], firstSeenMs: Date.parse(at), lastSeenMs: Date.parse(at), count: 1, burnPerHour: 1, deployShas: [], suspectPrs: [] });
+  };
+  const rules = Object.keys(INVARIANT_TEMPLATE_IDS);
+  assert.ok(rules.length > 10);
+  for (const rule of rules) {
+    file(`incident-${rule}`, published(INVARIANT_TEMPLATE_IDS[rule]!, INVARIANT_INCIDENT_KIND, INVARIANT_INCIDENT_SOURCE));
+  }
+  file("incident-single", "Incident 0123: report template sre-lane.intervention\nClassification: sre-lane.intervention");
+  file("fb-1797000000000-abcdef", "Classification: invariant.quoted-by-an-operator");
+  assert.deepEqual([...waitingAlarmIds(root)].sort(), rules.map((rule) => `incident-${rule}`).sort());
 });

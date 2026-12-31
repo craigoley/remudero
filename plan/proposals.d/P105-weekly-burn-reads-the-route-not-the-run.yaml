@@ -20,6 +20,8 @@
 # runs, sonnet 84, 20 unresolved and no GPT row.
 # R166: of 328 implement verdict rows in G-17's table, 294 name a GPT model, 31 a Claude model and 3 none, while the burn table prints opus 99
 # runs, sonnet 74, 27 unresolved and no GPT row.
+# R167: of 347 implement verdict rows in G-17's table, 312 name a GPT model, 33 a Claude model and 2 none, while the burn table prints opus 95
+# runs, sonnet 76, haiku 1, 29 unresolved and no GPT row.
 id: P105
 title: 'The weekly-burn table names the model the mount table would route, not the model that ran'
 status: open

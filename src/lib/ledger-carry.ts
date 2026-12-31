@@ -45,6 +45,9 @@ export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, u
   ["dispatch.cost_of_delay.ready", () => ""],
   ["dispatch.cost_of_delay.fallback", () => ""],
   ["plan.move.stand_down", (row: Record<string, unknown>) => String(row.reason)],
+  // W1-T9824: planFilingFileReadCost takes a repository's newest row that timed a read, so a pass that read nothing never replaces it.
+  ["sweep.plan_filing_file_bound", (row: Record<string, unknown>) =>
+    `${String(row.repository)} ${(row.read_timing as { reads?: unknown } | undefined)?.reads === 0 ? "idle" : "timed"}`],
   // W1-T20049: the refresh pacing takes the newest admission and the newest one that asked GitHub for a refresh, which its
   // entries' outcomes tell, so the newest row of each set of outcomes answers both.
   ["sweep.base_red.refresh_admission", (row: Record<string, unknown>) => outcomeSet(row.admitted)],

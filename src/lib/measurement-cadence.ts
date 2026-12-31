@@ -118,7 +118,7 @@ import {
 import {
   classifyImprovementTier,
   fetchMergedCoverageArtifact,
-  injectCoverageImprovementTask,
+  stageCoverageImprovementTask,
   type FetchMergedCoverageArtifactDeps,
   type FetchMergedCoverageArtifactResult,
   type InjectCoverageImprovementDeps,
@@ -1216,7 +1216,7 @@ export function runCoverageImprovementCadence(opts: CoverageImprovementCadenceOp
     };
   }
 
-  const producer = opts.producer ?? injectCoverageImprovementTask;
+  const producer = opts.producer ?? stageCoverageImprovementTask;
   const produced = producer({
     root: opts.root,
     stateDir: opts.stateDir,

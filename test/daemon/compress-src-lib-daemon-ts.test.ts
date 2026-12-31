@@ -302,3 +302,31 @@ test("W1-T19870: the compressed file keeps its executable tokens", () => {
   assert.throws(() => assertSameTokens(executableTokens(`${source}\nvoid 0;\n`), tokens, "planted statement"),
     assert.AssertionError);
 });
+
+test("W1-T20399: comment compression preserves executable code", (t) => {
+  const sourcePath = "src/lib/daemon.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  const previous = countCommentLines(before, sourcePath).comments;
+  const comments = countCommentLines(source, sourcePath).comments;
+  t.diagnostic(`comment lines: ${previous} -> ${comments}`);
+  assert.ok(comments > 0 && comments < previous, "comment lines decrease from the pre-compression source");
+  assertSameTokens(executableTokens(source), executableTokens(before), "executable tokens survive compression");
+  assert.equal(executableDigest(source), executableDigest(before), "non-comment code lines match");
+  assert.equal(emittedDigest(source), emittedDigest(before), "emitted JavaScript and ASI match");
+});
+
+test("W1-T20399: the compressed file keeps its executable tokens", () => {
+  const sourcePath = "src/lib/daemon.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  assert.ok(countCommentLines(source, sourcePath).comments < countCommentLines(before, sourcePath).comments,
+    "the token comparison covers a compressed source");
+  const tokens = executableTokens(before);
+  assertSameTokens(executableTokens(source), tokens, "executable tokens match the pre-compression source");
+  const changed = source.replace("DEFAULT_POLL_INTERVAL_MS = 60_000", "DEFAULT_POLL_INTERVAL_MS = 30_000");
+  assert.throws(() => assertSameTokens(executableTokens(changed), tokens, "changed poll interval"),
+    { name: "AssertionError", message: /changed poll interval/ });
+});
