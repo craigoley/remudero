@@ -2111,6 +2111,9 @@ export function escalatedCiFrictionOrigins(records: readonly LedgerRecord[]): st
 /** How long an escalated cause must rank outside the top LADDER_DEPTH, on every pass, before its issue closes. */
 export const CI_FRICTION_RELEASE_AFTER_MS = 7 * 24 * 60 * 60 * 1000;
 
+/** BACKSTOP: cap migration of old hand-fix pages; ordinary releases remain uncapped. */
+export const CI_FRICTION_MAX_RELEASES_PER_PASS = 5;
+
 /** One comment on an escalation issue, as the release step reads it. */
 export interface CiFrictionIssueComment {
   authorLogin: string;
@@ -2271,6 +2274,14 @@ export function releaseCiFrictionEscalations(input: {
     }
     const issueUrl = input.records.filter((r) => r.step === "ci-friction.remedy_escalated" && typeof r.origin === "string" && origins.includes(r.origin) &&
       typeof r.issue_url === "string" && CI_FRICTION_ISSUE_URL_RE.test(r.issue_url)).at(-1)?.issue_url as string | undefined;
+    if (cause.startsWith("hand_fix:")) {
+      due.push({ cause, origins, rank, minutes, since: fixedClock(input.nowMs).iso(), ...(issueUrl ? { issueUrl } : {}),
+        citation: `${cause} is an observation in the scorecard's hand_fix_observations list, not an escalation mechanism.`,
+        belowCost: { closing: "Hand-fixed files, their pull requests and priced minutes stay in the scorecard's hand_fix_observations list; hand fixes no longer escalate.",
+          acknowledging: "Hand fixes are now reported in the scorecard's hand_fix_observations list." } });
+      outcomes.push({ cause, origins, decision: "due" });
+      continue;
+    }
     if (ciFrictionBelowCost(cause, input.costFloor)) {
       const { minutes: fix, remedies, causes } = input.costFloor!;
       const days = CI_FRICTION_PAYBACK_MS / (24 * 3_600_000);
@@ -2320,7 +2331,12 @@ export function releaseCiFrictionEscalations(input: {
 export async function closeCiFrictionReleases(due: readonly CiFrictionDueRelease[], issues: CiFrictionEscalationIssues,
   log: (step: string, extra?: Record<string, unknown>) => void, fresh?: () => Promise<unknown>): Promise<string[]> {
   const released: string[] = [];
+  let handFixReleases = 0;
   for (const d of due) {
+    if (d.cause.startsWith("hand_fix:") && handFixReleases >= CI_FRICTION_MAX_RELEASES_PER_PASS) {
+      releaseKept(log, d, "the hand-fix release cap was reached for this pass");
+      continue;
+    }
     let issueUrl = d.issueUrl;
     if (issueUrl === undefined && issues.findOpen) {
       await fresh?.();
@@ -2374,6 +2390,7 @@ export async function closeCiFrictionReleases(due: readonly CiFrictionDueRelease
       issue_url: issueUrl ?? null, citation: d.citation, ...(issueUrl === undefined ? { reason: issues.findOpen
         ? "looked up the escalation task key; no open issue found" : "no escalation row recorded an issue URL; nothing to close" } : {}) });
     released.push(d.cause);
+    if (d.cause.startsWith("hand_fix:")) handFixReleases++;
   }
   return released;
 }
@@ -2647,7 +2664,7 @@ export interface CiFrictionCauseLine {
   minutes: number;
   /** `below_cost`: the cause costs less than one of this gardener's own fixes ({@link ciFrictionRemedyCostFloor}). */
   /** `reported`: a file that merge conflicts cost time on, and that no fix is filed for. */
-  state: CiFrictionCauseState["state"] | "reported" | "escalated" | "below_cost";
+  state: CiFrictionCauseState["state"] | "reported" | "escalated" | "below_cost" | "observed";
   rung?: number;
   task?: string;
   effect?: string;
@@ -2666,6 +2683,7 @@ export interface CiFrictionInventory {
   rounds: CiFrictionRound[];
   degraded?: string;
   handFixState?: { state: "observed" | "unmeasured"; count: number };
+  handFixObservations?: Array<{ file: string; prs: number[]; minutes: number }>;
   /** Legacy field kept for the overseer's filing receipts: the cause (and rung) this pass acts on. */
   untracked?: CiFrictionCausePrice;
   /** Checks whose declared workflow owner could not be resolved, and why; each resolved to no owner. */
@@ -2899,6 +2917,10 @@ export function ciFrictionLadder(input: {
     const key = ciFrictionCauseKey(price.cause);
     const line: CiFrictionCauseLine = { cause: key, minutes: price.minutes, state: "draft" };
     if (rank < LADDER_DEPTH) ladder.push(line);
+    if (price.cause.kind === "hand_fix") {
+      line.state = "observed";
+      continue;
+    }
     const conflict = price.cause.kind === "conflict";
     if (conflict && !conflictRemedyFile(price.cause.name)) {
       line.state = "reported";
@@ -2935,15 +2957,7 @@ export function ciFrictionLadder(input: {
     // W1-T17720: a page is released once its cause leaves the top LADDER_DEPTH, so a cause below it that needs a person
     // is passed over. Paging it would only reopen the page the release just closed.
     const pagesAPerson = rank < LADDER_DEPTH;
-    if (!pagesAPerson && (price.cause.kind === "hand_fix" || s.state === "escalate")) continue;
-    // File overlap is an observation to diagnose, never authority to invent an implementation remedy.
-    if (price.cause.kind === "hand_fix") {
-      line.state = held ? "escalated" : "escalate";
-      if (!held) next = { price, origin, rung: s.rung, decision: { kind: "escalate",
-        why: "Manual file-change signals do not identify a failure mechanism; preserve these observations and establish a bounded diagnosis before implementation.",
-        prior: s.prior, holdReason: "no-owner" } };
-      continue;
-    }
+    if (!pagesAPerson && s.state === "escalate") continue;
     if (s.state === "escalate") {
       next = { price, origin, rung: s.rung, decision: { kind: "escalate", why: `${s.rung - 1} remedy rung(s) did not move ${key}`, prior: s.prior, holdReason: "ladder-exhausted" } };
       continue;
@@ -3085,6 +3099,11 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
       priceCiFrictionCauses(ledgerRounds, gateFireRates, clock.now()), ownerSearch, gateFireRates)];
     const pricingNow = clock.now();
     const priced = priceCiFrictionCauses(rounds, gateFireRates, pricingNow);
+    const handFixObservations = [...new Set(hand?.fixes.flatMap(fix => fix.files) ?? [])].sort().map(file => ({
+      file,
+      prs: [...new Set(hand!.fixes.filter(fix => fix.files.includes(file)).map(fix => fix.pr))].sort((a, b) => a - b),
+      minutes: priced.find(price => price.cause.kind === "hand_fix" && price.cause.name === file)?.minutes ?? 0,
+    }));
     const coverageShards = ciCoverageShardBreakdown(priced, rounds, gateFireRates, pricingNow);
     const remedyCost = ciFrictionRemedyCostFloor(records, plan.tasks);
     const costFloor = remedyCost && { ...remedyCost, causes: ciFrictionPaybackMinutes(rounds, gateFireRates, pricingNow, records) };
@@ -3117,7 +3136,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
     if (workflowGaps.length > 0) deps.log("ci-friction.workflow_ownership_unresolved", { gaps: workflowGaps });
     const registrations = plan.tasks.flatMap((task) => task.preventionSource && !("state" in task.preventionSource) ? [task.preventionSource] : []).slice(0, 32);
     const preventionSources = { registrations, unavailable: plan.tasks.length - registrations.length };
-    return { priced, rounds, ladder, ...(costFloor ? { costFloor } : {}), preventionSources, ...(coverageShards.length > 0 ? { coverageShards } : {}), ...(workflowGaps.length > 0 ? { workflowGaps } : {}), ...(hand ? { handFixState: { state: hand.state, count: hand.fixes.length } } : {}), ...(next ? { next, untracked: next.price } : {}), ...(plan.degraded ? { degraded: plan.degraded } : {}) };
+    return { priced, rounds, ladder, handFixObservations, ...(costFloor ? { costFloor } : {}), preventionSources, ...(coverageShards.length > 0 ? { coverageShards } : {}), ...(workflowGaps.length > 0 ? { workflowGaps } : {}), ...(hand ? { handFixState: { state: hand.state, count: hand.fixes.length } } : {}), ...(next ? { next, untracked: next.price } : {}), ...(plan.degraded ? { degraded: plan.degraded } : {}) };
   }
   const spec: GardenSpec<CiFrictionGardenClass, CiFrictionInventory, CiFrictionGardenAction, GardenCheckout> = {
     name: "ci-friction",
@@ -3164,7 +3183,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
       // A change inside a priced family can leave its total unchanged and still warrant a fresh scorecard.
       const shards = inv.coverageShards?.map(({ cause, legs }) => ({ cause, legs }));
       const shardStamp = shards ? `|${createHash("sha256").update(JSON.stringify(shards)).digest("hex")}` : "";
-      return `${prices}|${inv.next?.origin ?? ""}${shardStamp}`;
+      return `${prices}|${inv.next?.origin ?? ""}${shardStamp}|${JSON.stringify(inv.handFixObservations ?? [])}`;
     },
     candidates: (inv) => draftCandidates(inv),
     scorecard: (inv, plan) => {
@@ -3188,6 +3207,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
         conflict_files: conflicts.slice(0, CONFLICT_FILES_REPORTED).map((p) => ({ file: p.cause.name, minutes: p.minutes, rounds: p.rounds, prs: p.prs, fileable: conflictRemedyFile(p.cause.name) })),
         conflict_files_total: conflicts.length,
         hand_fixes: inv.handFixState ?? { state: "unmeasured", count: null },
+        hand_fix_observations: inv.handFixObservations ?? [],
         priced: inv.priced,
         ...(inv.costFloor ? { cost_floor: inv.costFloor } : {}),
         ...(inv.coverageShards ? { coverage_shards: inv.coverageShards } : {}),

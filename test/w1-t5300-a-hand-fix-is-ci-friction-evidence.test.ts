@@ -208,9 +208,7 @@ test("manual file-change signals require a mechanism before implementation is dr
   const observations = ciFrictionHandFixRounds([fix, { ...fix, pr: 10 }], rounds, priceCiFrictionCauses(rounds), search);
   const input = { tasks: [], receipts: new Set<string>(), escalated: new Set<string>(), ownerSearch: search, nowMs: clock.now() };
   const manual = ciFrictionLadder({ ...input, priced: priceCiFrictionCauses(observations), rounds: observations });
-  assert.equal(manual.next?.decision.kind, "escalate");
-  assert.match(manual.next?.decision.kind === "escalate" ? manual.next.decision.why : "", /manual.*mechanism/i);
-  assert.equal(manual.ladder[0]?.state, "escalate");
+  assert.deepEqual([manual.next, manual.ladder[0]?.state], [undefined, "observed"]);
   const known = ciFrictionLadder({ ...input, priced: priceCiFrictionCauses(rounds), rounds });
   assert.equal(known.next?.decision.kind, "draft", "a separately evidenced ordinary cause still follows its existing remedy route");
   const held = ciFrictionLadder({ ...input, priced: priceCiFrictionCauses(observations), rounds: observations,
