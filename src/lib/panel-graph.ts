@@ -60,6 +60,7 @@ import {
   captureFeedback,
   expandFeedbackDraft,
   FEEDBACK_STATUSES,
+  feedbackEntryPath,
   feedbackEntryRepoPath,
   findFeedbackBySubmissionKey,
   listFeedback,
@@ -624,7 +625,8 @@ export function captureFeedbackReply(
   });
   let landingError: string | undefined;
   try {
-    const staged = queuedFeedbackLandings(deps.inboxRoot).includes(feedbackEntryRepoPath(entry.id)) ? { error: undefined }
+    // A staged capture has already left the checkout; the check below still proves that it reached the queue.
+    const staged = !existsSync(feedbackEntryPath(deps.root, entry.id)) ? { error: undefined }
       : queueFeedbackRecord(deps.root, feedbackEntryRepoPath(entry.id), deps.inboxRoot);
     const flipped = input.replyTo !== undefined && deps.feedbackLand ? [input.replyTo] : [];
     if (input.replyTo !== undefined) {
