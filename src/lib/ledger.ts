@@ -794,7 +794,9 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "daemon.freshness_exit",
   "daemon.freshness_decision", // restartCycleRow joins the decision and material-change time across lifetimes.
   "daemon_selfrestart_for_freshness",
-  "daemon.admission_held",
+  "daemon.admission_held", // reportStuckStage also reads PAUSE/STOP holds through the stage's lifetime.
+  "daemon.sweep_light.held", // reportStuckStage reads PAUSE/STOP rows; isStageStallHold filters other refusals.
+  "daemon.start", // reportStuckStage reads run boundaries; the existing render window still applies, with an archive fallback.
   "daemon.detached_action_abandoned", // restartCycleRow uses the bounded age after admission cancellation removes the wait row.
   "daemon.blocked_on_loaded_code", // W1-T15462: restartCycleRow sums its intervals into blocked_on_loaded_code_ms.
   "daemon.restart_cycle",
@@ -1277,8 +1279,18 @@ function isHealthOrDeployStep(step: string): boolean {
   return step === "daemon.boot" || step === "daemon.boot_held" || HEALTH_RELEVANT_LEDGER_STEP_PREFIXES.some((prefix) => step.startsWith(prefix));
 }
 
+/** reportStuckStage in sweep.ts excludes these fleet holds; other admission refusals keep their existing retention. */
+function isStageStallHold(parsed: ParsedLedgerLine): boolean {
+  return parsed.step === "daemon.boot_held" ||
+    ((parsed.step === "daemon.admission_held" || parsed.step === "daemon.sweep_light.held") &&
+      (parsed.json?.control === "PAUSE" || parsed.json?.control === "STOP" ||
+        /(?:^|[ :])(?:PAUSE|STOP)(?:[ :]|$)/.test(String(parsed.json?.detail ?? ""))));
+}
+
 /** W1-T19726: when the rows of a carried step leave the live log; undefined when no rule but the newest-N cap ends them. */
 export function retainedStepEnd(step: string): CarriedStepEnd | undefined {
+  // The stage clock reads archived holds after the live step's newest-N cap drops them.
+  if (step === "daemon.sweep_light.held") return "count";
   return carriedStepEnd(step, (s) => s === RISK_RECORDED_STEP || AGE_SHED_LEDGER_STEPS.has(s) || isHealthOrDeployStep(s) || (isRenderRelevantStep(s) && !isModelAttributionStep(s)));
 }
 
@@ -2316,10 +2328,11 @@ function rotateLedgerLocked(
   for (const parsed of originalOrder) {
     if (
       parsed.step && parsed.step !== OPS_CATALOG_HOLD_STEP &&
+      (parsed.step !== "daemon.sweep_light.held" || isStageStallHold(parsed)) &&
       // A pick without a measured wait must not evict one from the bounded restart history.
       (parsed.step !== DISPATCH_PICK_SCORED_STEP ||
         (parsed.tsMs !== undefined && isDispatchPickWait(parsed.json?.ready_wait_ms))) &&
-      (retention.retained.has(parsed.step) ||
+      (retention.retained.has(parsed.step) || isStageStallHold(parsed) ||
         isChildAdmissionYield(parsed) ||
         isModelAttributionStep(parsed.step) ||
         isHealthOrDeployStep(parsed.step) ||
@@ -2359,6 +2372,7 @@ function rotateLedgerLocked(
 
   candidates = candidates.filter((p) => {
     if (!p.step) return true;
+    if (isStageStallHold(p)) return true;
     if (isModelAttributionStep(p.step)) return true;
     if (p === newestBootLine || restartBoundaryBoots.has(p)) return true;
     const isHealth = isHealthOrDeployStep(p.step);
