@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { appendFileSync } from "node:fs";
+import { appendFileSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { BOARD_RUN_ACTIVITY_STEP, createBoardProjection, type BoardProjection, type Row } from "#src/lib/board-projection.js";
@@ -39,6 +39,14 @@ function fixture(t: TestContext) {
     },
     deleteFact(seq: number) {
       assert.equal(db.prepare("DELETE FROM fact WHERE seq = ?").run(seq).changes, 1);
+    },
+    deleteSourceRow(source: Row) {
+      assert.ok(source.step === "sweep.disposed" || source.step === "worker.tool_lineage");
+      const lines = readFileSync(ledgerPath, "utf8").trimEnd().split("\n");
+      const remaining = lines.filter((line) => line !== JSON.stringify(source));
+      assert.equal(remaining.length, lines.length - 1, "exactly one source line is removed");
+      writeFileSync(ledgerPath, remaining.join("\n") + "\n");
+      assert.ok(projector.tick().liveRestarted, "the projector re-reads the shortened source");
     },
     parity(extended: BoardProjection) {
       assert.ok(extended.update({ force: true }).caughtUp);
@@ -153,4 +161,66 @@ test("W1-T14054 criterion 4: seeded fact, activity, repeat and deletion sequence
     }
     f.parity(extended);
   }
+});
+
+test("W1-T20225 criterion 1: deleting a sweep or activity source row restores cold-load parity", async (t) => {
+  for (const source of [sweep("newer", 20), activity("newer", 20)]) {
+    await t.test(String(source.step), (t) => {
+      const f = fixture(t);
+      f.append(fact("anchor", 1), activity("older", 10), source);
+      const extended = f.board();
+      const before = source.step === "sweep.disposed" ? [] : [[TASK, "newer", time(20)]];
+      assert.deepEqual(f.parity(extended), before);
+      const facts = f.db.prepare("SELECT * FROM fact ORDER BY seq").all();
+      f.deleteSourceRow(source);
+      assert.deepEqual(f.db.prepare("SELECT * FROM fact ORDER BY seq").all(), facts, "source deletion leaves the fact table alone");
+      // A source rewrite retains already projected rows; the incremental board must agree with a cold read of that store.
+      assert.deepEqual(f.parity(extended), before);
+      f.append(activity("older", 30));
+      assert.deepEqual(f.parity(extended), [[TASK, "older", time(30)]]);
+    });
+  }
+});
+
+test("W1-T20225 criterion 2: restoring after the reset retry limit converges to cold-load parity", (t) => {
+  const f = fixture(t);
+  const sources = [sweep("newer", 5), activity("newer", 25)];
+  f.append(fact("anchor", 1), fact("older", 10), activity("older", 15), ...sources);
+  const seqs = f.db.prepare("SELECT seq FROM fact ORDER BY seq").all();
+  assert.equal(seqs.length, 3);
+  let replay = false;
+  let replayReads = 0;
+  const watched: ReadModelDb = {
+    ...f.db,
+    prepare(sql, options) {
+      const statement = f.db.prepare(sql, options);
+      if (!sql.startsWith("SELECT seq, ts, ts_ms, step, body FROM fact WHERE seq >")) return statement;
+      return {
+        ...statement,
+        *iterate(...args) {
+          yield* statement.iterate(...args);
+          if (replay && args[0] === 0) {
+            const source = sources[replayReads++];
+            if (source) f.deleteSourceRow(source);
+          }
+        },
+      };
+    },
+  };
+  const extended = f.board(watched);
+  assert.deepEqual(f.parity(extended), [[TASK, "newer", time(25)]]);
+  f.deleteFact(Number(seqs[1]!.seq));
+  const facts = f.db.prepare("SELECT * FROM fact ORDER BY seq").all();
+  replay = true;
+  const exhausted = extended.update({ force: true });
+  assert.equal(replayReads, 2, "both reset replays were invalidated by a source deletion");
+  assert.equal(exhausted.caughtUp, false, "the reset retry limit was exhausted");
+  assert.equal(exhausted.derived, false, "an unstable replay is not derived");
+  f.append(...sources);
+  assert.deepEqual(f.db.prepare("SELECT * FROM fact ORDER BY seq").all(), facts, "restoring the sources leaves fact count and sequence unchanged");
+  assert.deepEqual(f.parity(extended), [[TASK, "newer", time(25)]]);
+  assert.equal(replayReads, 3, "the pending reset is retried even though the fact state already matches");
+  const fresh = f.board();
+  assert.ok(fresh.update({ force: true }).caughtUp);
+  assert.deepEqual(extended.rows(), fresh.rows(), "the restored fold converges in all retained rows");
 });
