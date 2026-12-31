@@ -274,6 +274,7 @@ function command(file: string, args: string[], opts: ChildOptions = {}): Promise
     });
     child.stderr?.on("data", (chunk: Buffer) => { if (stderr.length < 100) stderr.push(chunk); });
     child.on("error", (error) => { failure ??= error; });
+    child.stdin?.on("error", () => { /* Reason: the child ended first; its close reports it. */ });
     child.on("close", (code, signal) => {
       cancelDeadline();
       cancelEscalation?.();
