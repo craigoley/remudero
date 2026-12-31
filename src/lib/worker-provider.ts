@@ -298,8 +298,7 @@ interface CodexWorkerResult {
   tokens: { input: number; output: number; cacheRead: number; cacheCreation: number };
   tokenUsageState: "observed" | "partial" | "unavailable";
   modelUsage: Record<string, never>;
-  /** W1-T13868: the model codex says the server rerouted every turn to, else `null` beside a named reason
-   * (see {@link codexServedModel}). Never the `--model` request echoed back. */
+  /** Model Codex reported for the final turn, with a session-file fallback when the stream named no model. */
   servedModel?: string | null;
   servedModelReason?: string;
   /** Source of {@link servedModel}; absent beside a null. */

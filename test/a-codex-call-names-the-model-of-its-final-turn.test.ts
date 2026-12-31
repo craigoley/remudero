@@ -77,12 +77,21 @@ test("W1-T14208 criterion 1: an unnamed final turn does not inherit an earlier r
 
 test("W1-T14208 criterion 2: the final turn supplies its own reroute and one-turn attribution still works", async () => {
   const last = "gpt-5.3-codex";
-  assert.equal((await runCodex([...turn(reroute(terra)), ...turn(reroute(last))])).servedModel, last);
+  const bothRerouted = [...turn(reroute(terra)), ...turn(reroute(last))];
+  const finalRerouted = await runCodex(bothRerouted);
+  assert.equal(finalRerouted.servedModel, last);
+  assert.equal(finalRerouted.servedModelSource, "codex-exec-stream");
+  const finalUnnamed = await runCodex([...bothRerouted, ...turn()]);
+  assert.equal(finalUnnamed.servedModel, unnamed.servedModel);
+  assert.equal(finalUnnamed.servedModelReason, unnamed.servedModelReason);
   assert.equal((await runCodex([...turn(), ...turn(reroute(last))])).servedModel, last);
   assert.equal((await runCodex(turn(reroute(terra)))).servedModel, terra);
   const plain = await runCodex(turn());
   assert.equal(plain.servedModel, unnamed.servedModel);
   assert.equal(plain.servedModelReason, unnamed.servedModelReason);
+  const sessionNamed = await runCodex(turn(), requested);
+  assert.equal(sessionNamed.servedModel, requested);
+  assert.equal(sessionNamed.servedModelSource, "codex-session-file");
 });
 
 test("W1-T14208 criterion 3: an interrupted attempt only names a model observed in the current turn", () => {
