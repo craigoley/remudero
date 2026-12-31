@@ -271,6 +271,7 @@ function valueReferenceText(source: string): string {
       if (typeOnly) omitted.add(node);
       else identifiers.push(node);
     }
+    if (node.type === "PrivateName") omitted.add(node);
     if ((node.type === "MemberExpression" || node.type === "SuperPropExpression") && node.property?.type === "Identifier") {
       omitted.add(node.property);
     }

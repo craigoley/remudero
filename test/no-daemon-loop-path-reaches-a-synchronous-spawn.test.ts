@@ -241,6 +241,7 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   // > planPrPreflightAtCommit > planPrPreflight > defaultPreflightChecks > runInTree.
   // Auto-triage takes this path when it files a new task in the plan destination for a public feedback
   // entry and moves no public task edits. The inline status writer receives no queue stateRoot.
+  // The walk also follows setFeedbackStatus into this chain, including callers that pass a queue stateRoot.
   runInTree: 1,
   runMachineFilingJudge: 1,
   runNpmScriptViaSpawn: 1,
@@ -1006,12 +1007,14 @@ test("W1-T9736: a property sharing a sync function name is not loop reach", () =
   for (const body of [
     "await deps.syncThing();",
     "deps?.syncThing?.();",
+    "class Deps { #syncThing() {} call() { this.#syncThing(); } }",
     "const opts = { syncThing: runAsync };",
     'const opts = { "syncThing": runAsync };',
     'deps["syncThing"]();',
     "interface Deps { syncThing?: () => void }",
     "function caller(deps: { syncThing?: () => void }) { deps.syncThing?.(); }",
     "type Result = ReturnType<typeof syncThing>;",
+    "const callback = runAsync satisfies typeof syncThing;",
     'const label = "réécriture"; deps.syncThing();',
     "const { syncThing } = opts; syncThing();",
     "const { run: syncThing = runAsync } = opts; syncThing();",
@@ -1029,6 +1032,7 @@ test("W1-T9736: a value-position name and a bare call still reach", () => {
   for (const body of [
     "const opts = { fallback: syncThing };",
     'const opts = { "fallback": syncThing };',
+    "const opts = { syncThing: syncThing };",
     "const opts = { syncThing };",
     "syncThing();",
     "const run = deps.syncThing ?? syncThing;",
@@ -1055,6 +1059,9 @@ test("W1-T9736: the daemon landing callbacks reach the async sweep and preflight
   const names = namesIn(land);
   assert.ok(names.includes("planPrPreflightAtCommitAsync"), "the async preflight is the fallback value");
   assert.ok(!names.includes("planPrPreflight"), "the injected preflight is a locally bound option");
+  const landingReach = loopReachable(fns, land.name);
+  assert.ok(landingReach.has("runInTreeAsync"), "the async landing reaches the awaited in-tree runner");
+  assert.ok(!landingReach.has("runInTree"), "the async landing reaches no synchronous in-tree runner");
 });
 
 /** Rows the loop "reached" only through a word in a string or a comment (drainCommand is named in daemonCommand's comments). */
