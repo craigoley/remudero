@@ -2083,6 +2083,8 @@ export interface DaemonDeps {
     restartAwaitsRun?: () => Extract<DaemonFreshness, { stale: true }> | undefined;
     /** W1-T18702: why no worker is free for this build's comparison copies. Absent, they may start. */
     comparisonHold?: string;
+    /** W1-T20385: green pull requests that wait for a review now; absent when no reading is current. */
+    reviewsWaiting?: number;
   }) => Promise<RunResult>;
   /** W1-T343: laneDispatchBudget's open-PR count uses checkQueueGovernor's closure at two or more lanes; absent bounds only by laneCount. */
   openPrCount?: () => number;
@@ -12311,7 +12313,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       if (expedited) settleExpeditePastWip(id, lane, () => boundRunId);
       return lane;
       // Preserve the current worker-boundary handoff; a reservation never preempts it.
-      function launchLane(): Promise<RunResult> { return deps.runOne(id, { onRunCreated: bindRun, restartAwaitsRun, comparisonHold: holdComparisonBuilds(task, inFlightTasks), onChild: (child) => {
+      function launchLane(): Promise<RunResult> { return deps.runOne(id, { onRunCreated: bindRun, restartAwaitsRun, comparisonHold: holdComparisonBuilds(task, inFlightTasks), reviewsWaiting: greenHeadsWaitingForReview(daemonClock.now(), pollIntervalMs), onChild: (child) => {
         bindRun(child.runId);
         childMode = true;
         children.set(child.runId, { ...child, taskId: id });

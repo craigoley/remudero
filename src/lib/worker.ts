@@ -274,7 +274,7 @@ import {
   policyForCapability,
   providerHeadroomTiming,
   selectWorkerProviderForPolicy,
-  type CapabilityPreferenceStandAside,
+  type RoutedCapabilityPreference,
   type EffectiveProviderRoutingPolicy,
   type ProviderRoutingPreference,
   type ReviewerRiskPreference,
@@ -604,7 +604,7 @@ export interface WorkerSelectionAssignment {
     preferenceBypass?: { provider: WorkerProviderId; reason: string };
     /** Present when the requested capability's declared preference governed an automatic auction. W1-T14298:
      * `stoodAside` names why it returned the spawn to the headroom auction instead. */
-    capabilityPreference?: { capability: string; provider: WorkerProviderId; stoodAside?: CapabilityPreferenceStandAside };
+    capabilityPreference?: RoutedCapabilityPreference;
     /** W1-T12172: present when the worker role's declared preference governed an automatic auction. */
     rolePreference?: { role: string; provider: WorkerProviderId };
     /** WHY: the rule that fired, what it weighed, and each subscription's headroom at that moment. */
@@ -1309,6 +1309,8 @@ export interface SpawnWorkerArgs {
   readWorkerAdmissionHold?: typeof workerAdmissionHold;
   /** Observe a fix spawn withheld by a fresh fleet hold; omitted, the row is written to stderr. */
   logWorkerSpawnWithheld?: (row: Record<string, unknown>) => void;
+  /** W1-T20385: green pull requests that waited for a review when this build was let in; undefined when nobody could tell. */
+  reviewsWaiting?: number;
   /** Enables the implement lane's read-only rule lookup, with a ledger sink for every call. */
   ruleLookup?: {
     onPulled: WorkerRulePulledSink;
@@ -1990,7 +1992,7 @@ export function workerSelectionAssignment(
     exclusion_unhonoured?: { reason: "no-eligible-alternative"; excludedProviders: WorkerProviderId[] };
     selection?: ProviderSelection;
     preferenceBypass?: { provider: WorkerProviderId; reason: string };
-    capabilityPreference?: { capability: string; provider: WorkerProviderId; stoodAside?: CapabilityPreferenceStandAside };
+    capabilityPreference?: RoutedCapabilityPreference;
     rolePreference?: { role: string; provider: WorkerProviderId };
     /** Further models the provider's own ladder held in reserve (the cash walk's alternatives). */
     alternatives?: readonly string[];
@@ -3287,6 +3289,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
             ...args.reviewerPreference },
           // W1-T14298: use this decision's capacities, exclusions and W1-T14200's clock and curve.
           { capacities, timing: headroomTiming, ...(args.excludeProviders ? { excludeProviders: args.excludeProviders } : {}) },
+          { cohorts: capabilities?.preferenceCohort, buildTaskId: workerClassOf(args) === "implement" ? args.taskId : undefined, reviewsWaiting: args.reviewsWaiting,
+            ...(args.continuation?.provider === undefined ? {} : { continues: args.continuation.provider }) },
         );
       routedCapabilityPreference = auction.capabilityPreference;
       routedRolePreference = auction.rolePreference;
