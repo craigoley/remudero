@@ -4,7 +4,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { mergePlanBlobs } from "#src/lib/plan.js";
 import {
-  lightPassHeadContractRefresh, runSweepLightPass, withSweepTaskReaders, type OpenPrView, type SweepDeps,
+  lightPassHeadContractRefresh, runSweepLightPass, SCOPE_EXCEEDED_GATE_REFUSAL, withSweepTaskReaders, type OpenPrView, type SweepDeps,
 } from "#src/lib/sweep.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
@@ -126,4 +126,31 @@ test("W1-T19765: a repair that waits does not hold the refresh another head need
   await f.pass([pr, other]);
   assert.ok(f.dispatched.includes(pr.prNumber));
   assert.deepEqual(f.updates, [other.prNumber]);
+});
+
+test("W1-T20393: the round that asked has had no turn when its own dispatch row follows its request", async (t) => {
+  const own = { step: "fix.dispatch", task_id: pr.taskId, head_sha: pr.headSha, pr_number: pr.prNumber, mode: "ci-log" };
+  const asked = [...parkedOpsRound().filter((row) => row.step !== "fix.dispatch")];
+  const waiting = fixture(t);
+  [...asked, { ...own, round_id: `DAEMON-1-fix:1:${NOW - 20 * 60_000}` }].forEach(waiting.append);
+  await waiting.pass([pr]);
+  assert.deepEqual([waiting.dispatched, waiting.updates], [[pr.prNumber], []]);
+  const served = fixture(t);
+  [...asked, { ...own, round_id: `DAEMON-2-fix:1:${NOW - 60_000}` }].forEach(served.append);
+  await served.pass([pr]);
+  assert.deepEqual([served.dispatched, served.updates], [[], [pr.prNumber]]);
+});
+
+test("W1-T20393: a failed review is repaired with the approved files too, unless it refuses only the scope main now declares", async (t) => {
+  const reviewed = (reason: string): OpenPrView => ({ ...pr, checksState: "green", ciFailures: [], reviewState: "failure",
+    unmetCriteria: [{ claim: "The fixture is updated", proof: "grep: fixture in src/fixture.ts", proof_exec: "not_executable", met: false, reason }] });
+  const repaired = fixture(t);
+  parkedOpsRound().forEach(repaired.append);
+  await repaired.pass([reviewed("the fixture does not hold the new line")]);
+  assert.deepEqual([repaired.dispatched, repaired.updates], [[pr.prNumber], []]);
+  const scopeOnly = fixture(t);
+  parkedOpsRound().forEach(scopeOnly.append);
+  const capability = await scopeOnly.select([reviewed(`${SCOPE_EXCEEDED_GATE_REFUSAL}: src/extra.ts`)]);
+  assert.equal(capability.opsAmendmentRepairFor, undefined);
+  assert.notEqual(capability.headContractOpsScopeRefreshFor, undefined);
 });

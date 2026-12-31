@@ -15,6 +15,8 @@
 # Distinct from P54 (a window moves between readings): here the reading cannot move, because nothing is filed where it looks.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
 # identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R167: none of the 105 ships has a record in the public catalog, and the open src stock reads 857 for a fourth cycle. W1-T68, which failed this
+# cycle, does have a public record, so a few public tasks are still dispatched.
 id: P107
 title: 'The retro''s plan rungs read the public catalog, which holds none of the tasks being shipped'
 status: open

@@ -274,7 +274,7 @@ import {
   policyForCapability,
   providerHeadroomTiming,
   selectWorkerProviderForPolicy,
-  type CapabilityPreferenceStandAside,
+  type RoutedCapabilityPreference,
   type EffectiveProviderRoutingPolicy,
   type ProviderRoutingPreference,
   type ReviewerRiskPreference,
@@ -604,7 +604,7 @@ export interface WorkerSelectionAssignment {
     preferenceBypass?: { provider: WorkerProviderId; reason: string };
     /** Present when the requested capability's declared preference governed an automatic auction. W1-T14298:
      * `stoodAside` names why it returned the spawn to the headroom auction instead. */
-    capabilityPreference?: { capability: string; provider: WorkerProviderId; stoodAside?: CapabilityPreferenceStandAside };
+    capabilityPreference?: RoutedCapabilityPreference;
     /** W1-T12172: present when the worker role's declared preference governed an automatic auction. */
     rolePreference?: { role: string; provider: WorkerProviderId };
     /** WHY: the rule that fired, what it weighed, and each subscription's headroom at that moment. */
@@ -791,11 +791,9 @@ export function workerEvidenceFields(r: WorkerResult): {
   };
 }
 
-/** Shared worker/brain-plane per-call telemetry prevents lane drift; verdict is CALL-, not RUN-level.
- * Keep interpretation on one row: quality_suspect/compaction_events establish trust;
- * compaction_configured/compaction_failures distinguish DISABLED, NEVER-NEEDED and FAILED;
- * max_turns records the cap; stderr_excerpt requires r.isError. Always emit served_model,
- * null when unknown; unreportable models never fail runs (W1-T6, W1-T36, W1-T2245, W1-T303, W1-T238, W1-T2572). */
+/** Shared worker/brain-plane telemetry keeps the verdict per call (W1-T6, W1-T36, W1-T2245).
+ * Compaction fields distinguish disabled, unneeded and failed. Keep max_turns and emit stderr_excerpt on error.
+ * Always emit served_model, using null when unknown (W1-T303, W1-T238, W1-T2572). */
 export function workerLedgerFields(r: WorkerResult): {
   execution_attempt_id?: string;
   eligible_providers?: string[];
@@ -1192,11 +1190,9 @@ export function workerKeychainGrantApps(claudeBin: string): string[] {
   return [claudeBin, "/usr/bin/security"];
 }
 
-/** The Anthropic account identity active on this host — an `accountUuid`/`emailAddress` NAME read fresh, never cached, and
- * forwarded to `ensureWorkerKeychain`'s `accountId` so an account switch is detected. TRAP: do NOT use the keychain item's
- * own `acct` attribute — account-usage.ts measured it to be the OS username, identical across a switch. A private
- * re-implementation rather than an import, because account-usage.ts depends on panel-actions.ts, which depends on this file.
- * Fails soft (W1-T265). */
+/** Read accountUuid/emailAddress fresh so ensureWorkerKeychain detects Anthropic account switches.
+ * The keychain acct is the OS username across switches. Keep this read local to avoid the
+ * account-usage.ts → panel-actions.ts → worker.ts cycle. Read failures are soft (W1-T265). */
 export function resolveActiveAccountId(path: string = join(homedir(), ".claude.json")): string | undefined {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as {
@@ -1309,6 +1305,8 @@ export interface SpawnWorkerArgs {
   readWorkerAdmissionHold?: typeof workerAdmissionHold;
   /** Observe a fix spawn withheld by a fresh fleet hold; omitted, the row is written to stderr. */
   logWorkerSpawnWithheld?: (row: Record<string, unknown>) => void;
+  /** W1-T20385: green pull requests that waited for a review when this build was let in; undefined when nobody could tell. */
+  reviewsWaiting?: number;
   /** Enables the implement lane's read-only rule lookup, with a ledger sink for every call. */
   ruleLookup?: {
     onPulled: WorkerRulePulledSink;
@@ -1338,11 +1336,7 @@ export interface SpawnWorkerArgs {
   /** Extra env vars merged into the allowlisted child env (never ANTHROPIC_*). */
   env?: Record<string, string>;
   model?: string;
-  /**
-   * A validated mount's explicit provider affinity. This deliberately bypasses the capacity
-   * auction; a pay-per-token provider has no subscription window and must never be admitted by
-   * invented capacity telemetry.
-   */
+  /** Validated mount affinity bypasses the capacity auction. Pay-per-token routes have no subscription window. */
   mountProvider?: WorkerProviderId;
   /** Providers to skip while an eligible alternative remains; else the route stands and names the unhonoured exclusion. */
   excludeProviders?: readonly WorkerProviderId[];
@@ -1990,7 +1984,7 @@ export function workerSelectionAssignment(
     exclusion_unhonoured?: { reason: "no-eligible-alternative"; excludedProviders: WorkerProviderId[] };
     selection?: ProviderSelection;
     preferenceBypass?: { provider: WorkerProviderId; reason: string };
-    capabilityPreference?: { capability: string; provider: WorkerProviderId; stoodAside?: CapabilityPreferenceStandAside };
+    capabilityPreference?: RoutedCapabilityPreference;
     rolePreference?: { role: string; provider: WorkerProviderId };
     /** Further models the provider's own ladder held in reserve (the cash walk's alternatives). */
     alternatives?: readonly string[];
@@ -2063,11 +2057,8 @@ export function workerSelectionAssignment(
   };
 }
 
-/**
- * W1-T12150: the effort arm of a Codex spawn, or undefined outside the effort experiment. Only build work (the implement
- * class, never the disposable review sandbox) that the mount gives the current Sol at high effort joins. The current Sol is
- * the first Sol of the Codex balanced high row of the table the router loaded; a table with no such row assigns nothing.
- */
+/** W1-T12150: admit only implement builds mounted to the current Sol at high effort.
+ * Use the first Sol in the loaded Codex balanced high row. Without that row there is no arm. */
 function codexBuildEffortArm(
   args: Pick<SpawnWorkerArgs, "taskId" | "workerClass" | "sandboxIntent" | "ruleLookup">,
   route: { provider: WorkerProviderId; model?: string; effort?: string; capability?: CodexModelTier; capabilities?: CapabilityLadder },
@@ -2449,11 +2440,8 @@ function capabilityTableSearchPaths(cwd: string, installRoot = INSTALL_ROOT): st
   return [...new Set([cwd, installRoot])].map((root) => mountsPath(root));
 }
 
-/**
- * W1-T18467: a checkout's table can hold a rule this code does not know, as a pull request that adds one does. Its other
- * rules may depend on that one, so the install root's table answers instead. With no install root table that loads, the
- * checkout's answers without the unknown rule: an unknown key never stops a spawn.
- */
+/** W1-T18467: an unknown checkout rule may affect its other rules. Prefer the install table
+ * if it loads. Otherwise use the known checkout rules and allow the spawn. */
 export function resolveWorkerCapabilities(cwd: string, installRoot?: string): CapabilityLadder | undefined {
   let newerThanCode: CapabilityLadder | undefined;
   const [checkoutTable, installTable] = capabilityTableSearchPaths(cwd, installRoot);
@@ -3287,6 +3275,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
             ...args.reviewerPreference },
           // W1-T14298: use this decision's capacities, exclusions and W1-T14200's clock and curve.
           { capacities, timing: headroomTiming, ...(args.excludeProviders ? { excludeProviders: args.excludeProviders } : {}) },
+          { cohorts: capabilities?.preferenceCohort, buildTaskId: workerClassOf(args) === "implement" ? args.taskId : undefined, reviewsWaiting: args.reviewsWaiting,
+            ...(args.continuation?.provider === undefined ? {} : { continues: args.continuation.provider }) },
         );
       routedCapabilityPreference = auction.capabilityPreference;
       routedRolePreference = auction.rolePreference;
@@ -4602,13 +4592,9 @@ export function openUsageProbeSession(
   };
 }
 
-/** The 3-value worker activity vocabulary, and no more:
- *  - `working` — assistant TEXT is arriving.
- *  - `tool-executing` — a `tool_use` block has been seen with no later message yet.
- *  - `quiet` — no message of ANY kind for longer than the quiet floor.
- * Pinned at three because a fourth would have to be re-rendered by every consumer. Not a ledgered value on its own: a run
- * with no `worker.state` row is UNKNOWN, never defaulted to `working` (the W1-T130 cannot-observe polarity), and that is
- * `undefined` rather than a fourth string (W1-T942). */
+/** Worker activity: working on assistant text, tool-executing after tool_use until the next message,
+ * and quiet after the idle floor. Consumers render exactly these three values. No worker.state row
+ * means undefined (unknown), per W1-T130 and W1-T942. */
 export type WorkerState = "working" | "tool-executing" | "quiet";
 
 /** One classified SDK stream event, as {@link collectWorkerResult}'s `streamObserver` sees it. `"working"`/`"tool-executing"`
@@ -4893,11 +4879,8 @@ export interface WorkerAbandonmentEvidence {
   lastStateMs?: number;
 }
 
-/** Thrown by {@link spawnWorker} when the clock-bound watchdog trips: the stream produced no activity for longer than
- * `args.clockBound.boundMs`, so the `AbortController` aborted and the iterator settled with an error rather than a result
- * envelope. Carries the {@link WorkerAbandonmentEvidence} run-task.ts needs to write a terminal verdict without re-deriving
- * this judgment; `cause` keeps the raw error reachable. A named, duck-typeable `reasonClass`, never a bare string match
- * against `.message` (W1-T1045). */
+/** Watchdog abort after clockBound inactivity. The reasonClass lets run-task.ts recognize it,
+ * WorkerAbandonmentEvidence supplies its verdict, and cause retains the iterator error (W1-T1045). */
 export class WorkerAbandonedError extends Error {
   readonly reasonClass = "worker_abandoned" as const;
   readonly evidence: WorkerAbandonmentEvidence;
@@ -4917,12 +4900,9 @@ export class WorkerAbandonedError extends Error {
  * `WORKER_STATE_POLL_MS`: a real timer, tiny relative to what it watches. */
 const WORKER_CLOCK_BOUND_POLL_MS = 5_000;
 
-/** THE CLOCK-BOUND WATCHDOG. Pure and independently testable, mirroring `buildWorkerStateSensor`'s observer/poll split one
- * layer down, inside the file that holds the live stream. Reuses {@link WorkerStateTracker}'s elapsed-since-last-activity
- * math: a tracker with `quietFloorMs: boundMs` turns `"quiet"` exactly when this must trip, and it is PRIVATE to this
- * watchdog so the three thresholds stay decoupled. `observer` resets the idle clock on every event, heartbeats included;
- * `start(onTrip)` seeds it with a synthetic heartbeat so a stream yielding ZERO events still trips at `boundMs` — never
- * earlier, never never — and fires exactly once. `now`/`pollMs` are injectable (W1-T1045). */
+/** Idle watchdog with a private WorkerStateTracker so other activity thresholds stay independent.
+ * Every event resets the clock. A synthetic heartbeat at start lets an empty stream trip at boundMs.
+ * The watchdog fires once. Tests inject now and pollMs (W1-T1045). */
 export function createWorkerClockBoundWatchdog(opts: {
   boundMs: number;
   now?: () => number;
@@ -5020,12 +5000,9 @@ function sealProviderExchange(binding: ProviderExchangeBindingV1, detail: Omit<P
 /** W1-T15943: the SDK's own wording when it replaces a process's exit error with the error result it already saw. */
 const SDK_ERROR_RESULT_PREFIX = "Claude Code returned an error result:";
 
-/** Reduce the SDK message stream into a {@link WorkerResult}. Split out of spawnWorker so the error-envelope behaviour is
- * unit-testable without a real worker. TRAP (SDK 0.3.209, the WS-1 root cause): the SDK YIELDS the `type:"result"` envelope
- * for an error subtype — carrying `num_turns` and `total_cost_usd` — and only THEN throws, so letting that throw escape loses
- * the run's cost and a failed run looks FREE in the ledger. Invariant: once an envelope is seen the trailing throw is
- * swallowed and it is returned with `isError = true`; a throw with NO envelope is a genuine transport failure and is
- * re-raised. */
+/** Collect the SDK stream separately so tests can drive error envelopes. SDK 0.3.209 can yield
+ * a result with num_turns and total_cost_usd before throwing (WS-1). Keep that envelope with
+ * isError set so failed runs retain their cost. Without an envelope, rethrow the transport error. */
 export async function collectWorkerResult(
   messages: AsyncIterable<unknown>,
   opts: {
@@ -6205,11 +6182,8 @@ function installRootDir(): string {
   return join(fileURLToPath(new URL(".", import.meta.url)), "..", "..");
 }
 
-/**
- * W1-T14754 — the headroom curve a worker's routing decision judges with, from this install's own plan/policy.yaml: the
- * checkout the daemon loads its curve from. `config.root` is the state root, which holds no plan/, so every decision
- * fell back to the default curve and a reviewed curve edit never reached a worker.
- */
+/** W1-T14754: use the installed plan/policy.yaml headroom curve, like the daemon.
+ * Reading from config.root (the state root) made every decision fall back to the default. */
 export function workerHeadroomTiming(nowMs: number, loadCurve?: () => HeadroomPolicy, root: string = installRootDir()): ProviderHeadroomTiming {
   return loadCurve ? providerHeadroomTiming(nowMs, root, loadCurve) : providerHeadroomTiming(nowMs, root);
 }
@@ -6395,12 +6369,10 @@ function readPackageName(dir: string): PackageNameRead {
   }
 }
 
-/** The implement lane's pre-link check (W1-T4193), for a worktree and an install of the SAME package whose install inputs
- * differ. W1-T7813: the shared checkout cannot be refreshed while a running worker borrows it, so on 2026-12-24 one changed script
- * in package.json refused 14 builds until a retrospective ended. An install that holds the locked packages is still linked, and any
- * other worktree gets the set keyed by its own lock file, returned here; {@link WorktreeNodeModulesRefusedError} is left for a set
- * that cannot be installed. A cross-package link (a satellite on core's install root) and an unreadable name are ledgered and left
- * to today's link; a package-less side changes nothing. */
+/** Pre-link check for the same package with different install inputs (W1-T4193, W1-T7813).
+ * Reuse an install with the locked packages or use the worktree's lockfile set. Throw
+ * WorktreeNodeModulesRefusedError if that set cannot be installed. Cross-package or unreadable
+ * names are recorded in the ledger and use the existing link path. A package-less side changes nothing. */
 function samePackageNodeModulesSource(repoDir: string, worktreePath: string, deps: WorktreeAddDepsArg): string | undefined {
   const log = deps.log;
   const source = (deps.resolveSource ?? resolveNodeModulesSource)(repoDir);
@@ -6896,11 +6868,9 @@ export function matchTreePackages(repoDir: string, worktreePath: string, opts: (
   }
 }
 
-/** Is `glob` a workspace pattern this repo's workspace-linking is willing to read? Only a normalized relative path
- * (`apps/dashboard`) or that SAME shape with exactly one trailing wildcard segment (`apps/*`) qualifies — never an absolute
- * path, a `..` segment anywhere, a bare/embedded `*` mid-segment, or a recursive glob (`apps/**`). This is the boundary the
- * design calls out by name: the source is untrusted `package.json` content, and the only filesystem read a workspace value
- * can ever cause is one `readdir` of the literal parent segment before the wildcard — never an arbitrary walk (W1-T4003). */
+/** Accept normalized relative workspace paths or a single trailing wildcard segment
+ * (e.g. apps/*). Reject absolute paths, '..' segments and all other wildcard shapes.
+ * An untrusted package.json can cause one readdir of the literal wildcard parent (W1-T4003). */
 export function isSafeWorkspaceGlob(glob: string): boolean {
   if (typeof glob !== "string" || glob.length === 0) return false;
   if (glob.startsWith("/") || glob.startsWith("~")) return false;
@@ -6971,11 +6941,8 @@ function resolveWorkspaceGlobs(repoDir: string, deps: WorkspaceGlobOptions = {})
   return { safe: [...safe].sort(), unsafe };
 }
 
-/** The workspace-relative directories `repoDir`'s OWN `package.json#workspaces` declares, expanded one level and filtered to
- * paths {@link isSafeWorkspaceGlob} accepts -- an unsafe entry is silently absent from this list (see
- * {@link linkWorkspaceNodeModules} for where it is instead surfaced as a named `"unsafe-path"` outcome). Best-effort: an
- * absent or unparsable `package.json` yields no workspaces rather than throwing, matching every other best-effort read in
- * this file (W1-T4003). */
+/** Expand declared workspaces one level through isSafeWorkspaceGlob (W1-T4003).
+ * Missing or malformed package.json yields none. linkWorkspaceNodeModules reports rejected paths. */
 export function deriveWorkspacePaths(
   repoDir: string,
   deps: WorkspaceGlobOptions = {},
@@ -7017,14 +6984,10 @@ export function workspaceNodeModulesIncomplete(results: WorkspaceNodeModulesResu
   return results.some((r) => r.outcome !== "linked" && r.outcome !== "no-source");
 }
 
-/** The sibling {@link linkWorktreeNodeModules} lacks: that one link is ROOT-only, but this fleet's npm layout can leave a
- * workspace's own dependency nested under ITS directory (`apps/dashboard/node_modules`) rather than hoisted to root --
- * MEASURED: `@vitejs/plugin-react` lives only there in this repo's real install, so a worktree with just the root link
- * resolves the root CLI but not that plugin, and a worker can fail before its diff is ever evaluated. For each of `repoDir`'s
- * declared workspaces that exists in BOTH `repoDir` and `worktreePath` and carries its own nested `node_modules` in
- * `repoDir`, symlink `<worktreePath>/<workspace>/node_modules -> <repoDir>/<workspace>/node_modules` -- and ONLY when that
- * destination is free. Same invariant as the root link: a SYMLINK, never an install, and every outcome a RETURN VALUE, never
- * a throw (W1-T4003; see also W1-T2312, the outage `npm ci` in a worker worktree caused). */
+/** Link nested workspace node_modules alongside the root link (W1-T4003, W1-T2312).
+ * The root alone missed @vitejs/plugin-react when npm kept it under apps/dashboard.
+ * Link only declared workspaces present on both sides with a nested source and a free destination.
+ * Report each outcome as a value and keep dependencies symlinked. */
 export function linkWorkspaceNodeModules(
   repoDir: string,
   worktreePath: string,
@@ -7074,11 +7037,9 @@ export function linkWorkspaceNodeModules(
   return results;
 }
 
-/** Make git ignore the `node_modules` link above, whether or not the checked-out `.gitignore` covers it. WITHOUT THIS the link
- * is untracked and the out-of-scope push guard refuses the whole branch — and relying on the checked-out repo's own
- * `.gitignore` is exactly the assumption that failed, since `worktreeAdd` serves any repo. MEASURED (git 2.x): a linked
- * worktree honours the COMMON dir's `info/exclude` and IGNORES its own admin one, so that is where this writes. Idempotent
- * and best-effort (W1-T142). */
+/** Ignore the dependency link through the common Git directory's info/exclude (W1-T142).
+ * Git 2.x ignores a linked worktree's admin exclude. Relying on the target repo's .gitignore
+ * exposed the untracked link to the push guard. This write is idempotent and best-effort. */
 export function excludeNodeModulesFromGit(
   worktreePath: string,
   deps: {
@@ -7114,11 +7075,8 @@ export function excludeNodeModulesFromGit(
   }
 }
 
-/** Thrown by {@link assertWorktreeBaseCurrent}, and so by `worktreeAdd`, when the base a worktree was just created from
- * differs from an independently-observed remote head. Named so run-task.ts can return `blocked_stale_base` rather than crash.
- * The message names what was OBSERVED, "behind", never a cause it cannot see: the scope guard used to assert a "forged
- * merge-base" for a diff shape a merely-stale base produces identically, and by then the distinguishing evidence is gone
- * (W1-T405). */
+/** assertWorktreeBaseCurrent reports an observed stale base to run-task.ts as blocked_stale_base.
+ * Report “behind” because the diff alone cannot establish a forged merge base (W1-T405). */
 export class WorktreeBaseStaleError extends Error {
   constructor(
     public readonly base: string,
@@ -7219,12 +7177,8 @@ export function assertWorktreeBaseCurrent(
   return { remoteHead, behind: 0 };
 }
 
-/** How many CONSECUTIVE `worktree.add` lines with an UNREADABLE `remote_head` turn "the check could not run this once" into a
- * DEGRADED POSTURE worth naming, rather than continuing indefinitely exactly as though the guard were still running. A NAMED
- * CONSTANT, NOT YET POLICY DATA: `plan/policy.yaml` is its eventual home, but adding a field means editing policy.ts's schema
- * too. 3 matches `fixStrikeCap`'s three-strikes order of magnitude. BACKSTOP, not the primary control — it decides nothing
- * while {@link assertWorktreeBaseCurrent}'s fail-open branch works, and exists only for what that handles SILENTLY and
- * indefinitely, which reads exactly like a guard that is passing (W1-T2626, W1-T1266). */
+/** BACKSTOP: three consecutive worktree.add rows with unreadable remote_head expose persistent
+ * degradation in the fail-open base check. The threshold follows fixStrikeCap (W1-T2626, W1-T1266). */
 export const WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND = 3;
 
 /** {@link detectWorktreeBaseUncheckableStreak}'s verdict. */
@@ -7239,11 +7193,8 @@ export interface WorktreeBaseUncheckableStreakVerdict {
   oldestTs?: string;
 }
 
-/** Is the worktree-base currency check DEGRADED — has its remote-head read failed N times running with no intervening readable
- * creation? Pure over ledger lines, oldest-first, in the current-run-only shape {@link detectPostReviewStall} established: a
- * readable head resets the count. READS `worktree.add` LINES ONLY, and every ledgered creation emits exactly one while a
- * refusal emits none, so `remote_head` on that line tells a real sha from the literal "unreadable". ORTHOGONAL TO STALENESS:
- * a `worktree.stale_base` refusal neither resets nor extends the run (W1-T2626 design note (iii)). */
+/** Count unreadable remote_head values in current-run worktree.add rows, oldest first.
+ * A readable head resets the streak. worktree.stale_base refusals leave it intact (W1-T2626). */
 export function detectWorktreeBaseUncheckableStreak(
   lines: ReadonlyArray<Record<string, unknown>>,
   threshold: number = WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND,
@@ -7280,12 +7231,9 @@ function defaultRevListCanonicalBehind(repoDir: string, ref: string): string {
   });
 }
 
-/** Measure how many commits the CANONICAL CHECKOUT's `HEAD` sits behind `origin/<ref>` — the deps source every worker
- * worktree's `node_modules` is symlinked to — read at the moment that link is made, so its staleness becomes OBSERVED rather
- * than assumed. MEASURE, NEVER REPAIR: the only subprocess is `git rev-list --count`, never a package manager, because an
- * install emptying the shared `node_modules` under a live daemon is the outage class the symlink discipline prevents. No new
- * fetch either — every `worktreeAdd` call site fetches first. BEST-EFFORT: anything unreadable degrades to `"unknown"`, since
- * a staleness measurement that broke dispatch would be worse than the drift (W1-T2618). */
+/** Read canonical checkout drift at dependency-link time with git rev-list --count (W1-T2618).
+ * worktreeAdd callers already fetch. Report unreadable drift as "unknown" and let dispatch proceed.
+ * Installing here previously emptied the daemon's shared node_modules. */
 export function measureCanonicalCheckoutDrift(
   repoDir: string,
   ref: string,
@@ -7530,11 +7478,8 @@ function defaultCountBehind(repoDir: string, base: string, remoteHead: string): 
   }
 }
 
-/** Enable Git's split worktree config format before the first per-worktree write. This is a
- * one-time repository migration, not worker preparation: once true, every credential and hook
- * write below lands in that worktree's `config.worktree` and no subsequent spawn touches the
- * shared `.git/config`. A failure stays loud, because silently falling back to `--local` would
- * reintroduce the shared-lock race this guard exists to remove. */
+/** Enable split worktree config before per-worktree writes. Credentials and hooks then land
+ * in config.worktree. Surface migration failure to avoid reviving the shared .git/config lock race. */
 function ensureWorktreeConfigEnabled(repoDir: string): void {
   try {
     const enabled = execFileSync("git", ["-C", repoDir, "config", "--local", "--get", "extensions.worktreeConfig"], {
@@ -8007,12 +7952,9 @@ function localBranchExists(repoDir: string, branch: string): boolean {
   }
 }
 
-/** Pick a `run-<runId>` worktree branch name ACTUALLY FREE in `repoDir` right now, falling back to a numbered suffix. A run id
- * can be asked for twice because a rung built once at daemon boot closes over that string and re-invokes on every poll, and
- * `worktreeAdd`'s `-b` correctly refuses an existing branch — the refusal that stops two lanes sharing a checkout — so
- * without this the second call died forever. A LEFTOVER BRANCH IS THE COMMON CASE: `git worktree remove` never deletes the
- * branch it was checked out on. NEVER FORCES OR REUSES, and THE RUN ID ITSELF IS NEVER TOUCHED, so ledger attribution is
- * unchanged (W1-T2493; docs/forensics/worker.md). */
+/** Pick a free run-<runId> branch, adding a suffix on collision (W1-T2493, docs/forensics/worker.md).
+ * Repeated polls reuse the run ID and git worktree remove leaves branches behind.
+ * Keep Git's no-reuse guard and preserve the run ID for ledger attribution. */
 export function uniqueRunBranch(repoDir: string, runId: string, reserved: ReadonlySet<string> = new Set()): string {
   // W1-T5284: `reserved` names branches an add still in flight in THIS process has picked but not
   // yet created — the sync add closed that window by blocking; an awaited add holds it explicitly.
@@ -8149,11 +8091,8 @@ export function runLockRecord(
 }
 
 export function writeRunLock(worktreePath: string, info: RunLockInfo): void {
-  // ATOMIC OVERWRITE: write to a sibling temp file, then rename() into place. rename(2) swaps the entry atomically on POSIX, so a reader
-  // sees complete old or complete new content and never a torn intermediate. The temp name embeds pid and timestamp so racing writers never
-  // clobber each other, and this uses the default `fs` import (see the import header) so the write is a spy-able property lookup. Why: a
-  // direct write let the prune process read a partial file, whose parse failure returned the same `null` as "no lock at all", so a live run
-  // read as debris and its worktree was force-removed (W1-T208).
+  // Rename a unique sibling temp file for atomic replacement. A partial read looked like an
+  // absent lock and let prune remove a live worktree (W1-T208). Use the default fs import for spies.
   const target = runLockPath(worktreePath);
   const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
   fs.writeFileSync(tmp, JSON.stringify(info, null, 2));
@@ -8338,11 +8277,8 @@ export interface PruneOpts {
   configLock?: ConfigLockReclaimOpts;
 }
 
-// ── Stale `.git/config.lock` reclaimer ────────────────────────────────────
-//
-// A lock left by a killed process fails every subsequent `git worktree add`, which writes into `.git/config`. TRAP: reapStaleWorktrees'
-// widowed-lock pass cannot see it — that pass asks whether the directory a lock is named after is gone, and a config lock is paired with no
-// directory at all. This plugs into pruneStaleRuns, which every prune-then-add call site already runs first (W1-T1036).
+// A killed Git process can leave .git/config.lock and block every worktree add (W1-T1036).
+// It names no directory, so the widowed-lock pass misses it. Reclaim through pruneStaleRuns.
 
 /** Grace window (ms) below which a zero-byte `.git/config.lock` is presumed to be a process still between `open()` and
  * `write()`. A `git config` write takes single-digit milliseconds, so this is orders of magnitude of headroom while still
@@ -8400,12 +8336,8 @@ export interface ConfigLockReclaimOpts {
   unlink?: typeof unlinkSync;
 }
 
-/** THE PREDICATE, AND IT FAILS CLOSED. All three rungs must hold before a `.git/config.lock` is reclaimable:
- *   1. AGE — older than `graceMs`.
- *   2. NO LIVE GIT PROCESS — the probe ran AND found none.
- *   3. THE PROBE RAN — an unrunnable probe is not evidence of staleness and KEEPS the lock.
- * IT MAY NOT BE LOOSENED TOWARD RECLAMATION: clearing a live lock corrupts `.git/config`, while keeping a dead one costs
- * minutes (W1-T1036 design (i)/(ii)). */
+/** Reclaim a config lock only past graceMs after a successful probe finds no live Git process.
+ * Failed probes keep it. Clearing a live lock can corrupt .git/config (W1-T1036 design (i)/(ii)). */
 export function isConfigLockStale(lockPath: string, opts: ConfigLockReclaimOpts = {}): boolean {
   const now = opts.now ?? (() => Date.now());
   const graceMs = opts.graceMs ?? DEFAULT_CONFIG_LOCK_GRACE_MS;
@@ -8664,12 +8596,9 @@ export type WorktreeKeepReason =
   | "inflight-lock"
   | "work-undecidable";
 
-/** The newest mtime anywhere under `dir`, and whether the walk could be trusted. TRAP: a DIRECTORY's mtime advances only when
- * an entry is added to or removed from THAT directory, never when a nested file is modified, so age-gating on the root's own
- * mtime read a value frozen at checkout and the gate degraded to "reap unconditionally". BOUNDED: `.git` and `node_modules`
- * are never descended into and the walk stops at {@link ACTIVITY_WALK_ENTRY_CAP}. `complete: false` means DO NOT TRUST
- * `mtimeMs` — treat it as unknown-and-keep, because a partial max is the value that destroys live work (W1-T378, W1-T350;
- * docs/forensics/worker.md). */
+/** Find the newest mtime in the tree. Editing a nested file leaves the root directory mtime unchanged.
+ * Skip .git and node_modules and honor ACTIVITY_WALK_ENTRY_CAP. Keep the tree if complete is false,
+ * since a partial maximum can hide active work (W1-T378, W1-T350, docs/forensics/worker.md). */
 export function newestActivityMs(dir: string, opts: ActivityWalkOpts = {}): TreeActivity {
   return settleReapStepsNow(activityWalk(dir, opts, {
     mtimes: (paths) => paths.map((path) => {
@@ -8832,11 +8761,8 @@ export interface WorktreeReapOpts {
   onEnumerationError?: (error: unknown) => void;
 }
 
-/** Boot-rung {@link WorktreeReapOpts.isPidAlive}: identify the lock writer, not just a live pid.
- * TRAP: {@link defaultIsPidAlive} sees this container's reset pid namespace; an unrelated reused
- * pid kept 3.0 GB forever. Reuse {@link isHolderStale} with `pid`/`startedAt` ({@link HolderIdentity}),
- * omitting `host` so changing container hostnames cannot affect identity. Keep `RunLockInfo`
- * host-free; injectable `deps` drives pid reuse (W1-T406, W1-T396, W1-T368). */
+/** Match the lock writer with isHolderStale using pid and startedAt. A reused container PID
+ * kept stale work (W1-T406, W1-T396, W1-T368). Keep RunLockInfo host-free for hostname changes. */
 export function worktreeLockIsPidAlive(
   pid: number,
   info: RunLockInfo,
@@ -8894,12 +8820,9 @@ function canonicalIdentity(
   }
 }
 
-/** Cross-reference `entryPath` with `git worktree list --porcelain` in its OWN resolved repoDir.
- * W1-T2950 — COMPARE BY INODE IDENTITY, NEVER BY BYTE STRING: macOS `/var/folders/...` may register
- * as `/private/var/folders/...`; missing it skipped `branchIsLiveUpstream` and destroyed an open-PR lane.
- * Canonical paths are equality keys only; removals and ledger rows retain original paths.
- * A CANONICALIZATION FAILURE IS NOT EVIDENCE OF ANYTHING: return `undecidable`, never `unregistered`
- * or a raw-string fallback. Ambiguous evidence keeps (W1-T378/W1-T381). */
+/** Match this worktree in its repo's git worktree list by identity. macOS /private aliases
+ * once bypassed branchIsLiveUpstream (W1-T2950). Keep original paths in removals and ledger rows.
+ * Failed canonicalization is undecidable and keeps the tree (W1-T378/W1-T381). */
 function* resolveWorktreeRegistration(
   entryPath: string,
   realpath: (p: string) => string,
@@ -8927,11 +8850,9 @@ export type WorktreeRemovalPlan =
   | { kind: "rm-only"; repoDir?: string }
   | { kind: "keep" };
 
-/** Decide {@link WorktreeRemovalPlan} from entryPath's own .git before deletion (docs/forensics/worker.md).
- * Registered linked trees need git-remove: rm-only strands admin records and blocks branch reuse.
- * Missing/directory .git, or an absent/unregistered parent, permits rm-only; repoDir lets the caller prune idempotently.
- * Unreadable/unparseable .git keeps the tree. Reuse the caller's registration lookup so the live-branch gate
- * cannot disagree (the 2026-07-31 destruction). */
+/** Plan removal from the entry's own .git (docs/forensics/worker.md). Registered trees need
+ * git-remove to clear admin records. Missing/directory .git or no registration permits rm-only.
+ * Keep unreadable .git and reuse the live-branch gate's lookup (2026-07-31). */
 export function planWorktreeRemoval(
   entryPath: string,
   registration: WorktreeRegistration | null,
@@ -9196,11 +9117,8 @@ function* worktreeReapPass(
     const lockRead = readRunLock(entryPath);
     if (lockRead.kind !== "live") return { confirmedDead: false, foreign: false };
     if (isPidAlive(lockRead.info.pid, lockRead.info)) return { keep: "live-pid", confirmedDead: false, foreign: false };
-    // The lock's OWN pid, confirmed dead by the predicate just used, outranks the activity probe: an mtime records THAT a
-    // write happened, never WHO made it. Same staleness shape drain-lock.ts's `reclaimStaleLock` uses (W1-T381).
-    // W1-T14319: "confirmed dead" needs the lock's pid to be probeable HERE — written in this reaper's own pid namespace. A
-    // sibling container sharing the worktrees root has its own namespace, so its live pid reads absent from here; such a
-    // lock (or a pre-W1-T14319 lock naming no namespace) is a FOREIGN holder, never a dead one.
+    // A confirmed-dead lock writer outranks mtimes (W1-T381). Only probe a PID in this
+    // namespace. Missing or foreign namespace evidence can hide a live sibling (W1-T14319).
     const confirmedDead = ownPidNs !== undefined && lockRead.info.pidNs === ownPidNs;
     return { confirmedDead, foreign: !confirmedDead };
   };
@@ -9344,11 +9262,8 @@ function* worktreeReapPass(
   return { reaped, reapedLocks, kept, keptReasons };
 }
 
-/** The worktree-reap RUNG: resolve `config`'s worktreesDir, run {@link reapStaleWorktreesAsync}, ledger the outcome. Shared by `rmd
- * sweep` and the daemon's per-poll hook so both run the EXACT same rung. When a caller also knows
- * the canonical repository, it runs the config-lock backstop on the same cadence. The two guards
- * are isolated: a malformed worktrees root must not suppress config-lock reclamation, and vice
- * versa. */
+/** Run the same worktree reaper for sweep and the daemon and record its outcome in the ledger.
+ * With a canonical repo, also run config-lock cleanup on that cadence. Either guard can proceed if the other fails. */
 export async function runWorktreeReapRung(
   config: Config,
   log: (step: string, extra?: Record<string, unknown>) => void,
@@ -9661,12 +9576,9 @@ function defaultLaneListGit(args: string[], cwd: string): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 1 << 24 });
 }
 
-// Orphaned worker-process reaper (W1-T3629): reclaim processes missed by worktree, container and lock cleanup.
-// Unowned claude/npm workers retained memory until a VM restart on 2026-09-16.
-// Require both age and no live run.lock pid naming the parent; live lanes stay protected regardless of age.
-// Age-only removal destroyed a healthy 65-turn run (W1-T208); implement.high can legitimately exceed two hours.
-// Mirror doctor.ts's HUNG_WORKER_AGE_S and four WorkerProcess fields (#2251, judgeLaneLessWorkers).
-// Importing doctor.ts closes its existing chain back to worker.ts, violating no-circular (W1-T2895).
+// Reclaim aged worker processes without a live run.lock claim (W1-T3629, 2026-09-16).
+// Age alone destroyed a healthy 65-turn run (W1-T208). Mirror doctor.ts's HUNG_WORKER_AGE_S
+// and WorkerProcess fields (#2251, judgeLaneLessWorkers) without closing its import cycle (W1-T2895).
 
 /** #2251's own derivation, mirrored here (not imported — see the note above this section). */
 export const HUNG_WORKER_AGE_S = 7200;
@@ -9719,12 +9631,8 @@ export interface WorkerReapOpts {
   /** Age bound (s) below which a worker is protected regardless of orphanhood. Default {@link
    *  HUNG_WORKER_AGE_S} (#2251, reused not re-derived). */
   ageBoundS?: number;
-  /** Resolve the {@link RunLockRead} for the run.lock that names `ppid` as ITS OWN pid — i.e.
-   *  whether some run currently claims this worker as its child. Linking a worker to its owning run
-   *  needs a cross-reference (ppid against every registered worktree's run.lock), not a direct pid
-   *  match, so this is required rather than defaulted: the real cross-reference is the cadence
-   *  caller's to wire from {@link listRegisteredWorktrees} and {@link readRunLock}, not a scan this
-   *  pure decision should assume the shape of. */
+  /** Resolve the run.lock whose pid matches the worker's ppid. The caller wires the lookup
+   * through listRegisteredWorktrees and readRunLock so this decision stays pure. */
   ownerLockForPpid: (ppid: number) => RunLockRead;
   /** Injectable liveness probe for a `live` owner lock's pid (tests). Defaults to {@link
    *  defaultIsPidAlive}. */
@@ -9743,12 +9651,8 @@ export interface WorkerReapOpts {
   dryRun?: boolean;
 }
 
-/**
- * Reap every ORPHANED worker process past the age bound: not claimed by any live run's lock, and
- * older than `ageBoundS`. Both conditions are required — orphanhood alone would repeat W1-T208's
- * age-alone defect on a process instead of a worktree, and age alone would leave the 2026-09-16
- * outage's `npm ci` running for as long as the host stays up.
- */
+/** Reap only unclaimed worker processes past ageBoundS. Both guards prevent a repeat of
+ * W1-T208 and the lingering workers from the 2026-09-16 outage. */
 export function reapOrphanedWorkerProcesses(
   processes: readonly WorkerProcess[],
   opts: WorkerReapOpts,

@@ -3,6 +3,7 @@ import { parse, type AnyNode } from "acorn";
 import { ghJsonAsync } from "./github-transport.js";
 import { classifyInstrumentChange, INSTRUMENT_SURFACE } from "./review.js";
 import { isSelfServeBaseline, type SelfServeRoundOutcome } from "./baseline-self-serve.js";
+import { tokensEqualWithoutComments } from "./self-sync.js";
 import { isVerbRegistrationPath, ownVerbRegistrationPaths, withPrAddedVerbs, type RegistrationChange } from "./sweep.js";
 
 export type PrConversation = { body: string; instructions: string[] } | { unreadable: string };
@@ -25,6 +26,25 @@ const NEVER_DECLARED_GRANT = /(?:^|\/)(?:osv-scanner\.toml|\.semgrepignore|\.git
  *  A run-unfiled PR's files are its own diff, so callers pass none for it. */
 export function declaredGateGrants(files: readonly string[] | undefined): string[] {
   return (files ?? []).filter(path => isGateJudgedPath(path) && !NEVER_DECLARED_GRANT.test(path));
+}
+
+/** W1-T20416: protected files whose comments a filed task's round may edit when the task declares the file. */
+const COMMENT_EDIT_FILES: ReadonlySet<string> = new Set(["src/lib/review.ts"]);
+
+/** W1-T20416: the declared files in which a filed task's round may change comments and nothing else. A run-unfiled PR's
+ *  files are its own diff, so callers pass none for it. */
+export function declaredCommentGrants(files: readonly string[] | undefined): string[] {
+  return (files ?? []).filter(path => COMMENT_EDIT_FILES.has(path));
+}
+
+/** Comments that a compiler, a coverage gate or a scanner obeys. Adding or moving one changes what is checked. */
+const COMMENT_SWITCH = /@ts-|diff-cov|(?:c8|v8|istanbul|node:coverage)\s+(?:ignore|disable|enable)|nosem|codeql|lgtm|gitleaks|eslint|biome-ignore|sourceMappingURL|\/\/\/\s*</i;
+
+/** True when the edit leaves every code token as it was and adds no line that holds a comment switch. A text the token
+ *  scan cannot read to its end is never equal, so the gate still refuses it. */
+function changesOnlyComments(change: FileChange): boolean {
+  return !change.added.some(line => COMMENT_SWITCH.test(line)) &&
+    tokensEqualWithoutComments(change.before.join("\n"), change.after.join("\n"));
 }
 
 export async function readPrConversation(prUrl: string, gh = ghJsonAsync): Promise<PrConversation> {
@@ -175,6 +195,8 @@ export async function gateLooseningRefusal(input: {
   git: (worktree: string, args: string[]) => Promise<string>;
   conversation: () => Promise<PrConversation>;
   grantedPaths: () => Promise<readonly string[]>;
+  /** W1-T20416: files in which this round may change comments only, from {@link declaredCommentGrants}. */
+  commentGrants?: readonly string[];
   /** Told why a push was left unjudged: its candidate is no commit in a readable checkout. */
   unjudged?: (why: string) => void;
   /** The harness's own merge of main this round: protected paths it staged from that exact main sha. */
@@ -266,6 +288,7 @@ export async function gateLooseningRefusal(input: {
   if (keys.length > 0) return { ...refusal("census-map-key-added", [...new Set(keys.map(entry => entry.file))], " and key"),
     keys: keys.map(({ file, key }) => `${file}#${key}`) };
   const keyGrantedFiles = new Set(additions.map(entry => entry.file));
-  const ungranted = blocked.filter(change => !granted.includes(change.file) && !keyGrantedFiles.has(change.file));
+  const ungranted = blocked.filter(change => !granted.includes(change.file) && !keyGrantedFiles.has(change.file) &&
+    !(input.commentGrants?.includes(change.file) && changesOnlyComments(change)));
   return ungranted.length > 0 ? refusal("gate-loosening", ungranted.map(change => change.file)) : undefined;
 }
