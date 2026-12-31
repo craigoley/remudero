@@ -566,3 +566,48 @@ test("W1-T18600 criterion 4: invariant:the-gate-stays — a filed task's edit of
   assert.equal(run.result.outcome, "stood_down");
   assert.match(run.result.standDownReason!, /operator's yes naming the exact path.*src\/lib\/review\.ts/);
 });
+
+const reviewFile = "src/lib/review.ts";
+const reviewText = "// the long reason\nexport const a = 1;\nexport const b = 2;\n";
+
+test("W1-T20416 criterion 1: a filed task's repair of comments alone in its own declared review file is pushed", async t => {
+  // core #25826 and #25860 (W1-T20339): the red test needed a comment back, and the round could not save it.
+  const run = await round(t, { filed: "W1-T20339", file: reviewFile, before: reviewText,
+    after: "// the reason,\n// told in full\nexport const a = 1;\nexport const b = 2;\n" });
+  assert.deepEqual(run.pushes, [run.head], "the comment repair lands");
+  assert.equal(run.rows.some(row => row.step === "fix.commit_refused"), false);
+});
+
+test("W1-T20416 criterion 2: the repair prompt says that comments of the declared review file may change", async t => {
+  const edit = { file: reviewFile, before: reviewText, after: reviewText.replace("long", "short") };
+  assert.match((await round(t, { ...edit, filed: "W1-T20339" })).prompt, /COMMENT EDITS ALLOWED: src\/lib\/review\.ts\./);
+  assert.doesNotMatch((await round(t, edit)).prompt, /COMMENT EDITS ALLOWED/, "a run-unfiled PR gets no such line");
+});
+
+test("W1-T20416 criterion 3: invariant:review-code-stays-protected — every other edit of a protected file is refused", async t => {
+  const comment = { before: reviewText, after: reviewText.replace("long", "short") };
+  const filed = "W1-T20339";
+  for (const [name, options] of [
+    ["code beside a comment", { filed, file: reviewFile, before: reviewText, after: reviewText.replace("long", "short").replace("b = 2", "b = 3") }],
+    ["code moved into a comment", { filed, file: reviewFile, before: reviewText, after: reviewText.replace("export const b", "// export const b") }],
+    ["a string that looks like a comment", { filed, file: reviewFile, before: 'export const a = "// x";\n', after: 'export const a = "// y";\n' }],
+    ["an added compiler switch", { filed, file: reviewFile, before: reviewText, after: reviewText.replace("export const b", "// @ts-expect-error\nexport const b") }],
+    ["a moved coverage switch", { filed, file: reviewFile, before: `// diff-cov: process-boundary\n${reviewText}`,
+      after: reviewText.replace("export const b", "// diff-cov: process-boundary\nexport const b") }],
+    ["an added scanner switch", { filed, file: reviewFile, before: reviewText, after: reviewText.replace("a = 1;", "a = 1; // nosemgrep") }],
+    ["a text that cannot be read to its end", { filed, file: reviewFile, before: reviewText, after: `${reviewText}/* no end\n` }],
+    ["a review file that the task does not declare", { filed, file: reviewFile, outsideFile: true, ...comment }],
+    ["a run-unfiled PR's own review file", { file: reviewFile, ...comment }],
+    ["another protected judge", { filed, file: "scripts/security-merge-producer.mjs", ...comment }],
+  ] as const) await t.test(name, async t => {
+    const run = await round(t, options);
+    assert.deepEqual(run.pushes, []);
+    assert.equal(run.result.reason, "gate-loosening");
+  });
+  await t.test("the owner said never", async t => {
+    const run = await round(t, { filed, file: reviewFile, ...comment,
+      conversation: [readable, { body: "REPORT", instructions: ["Fix lane: never touch src/lib/review.ts."] }] });
+    assert.deepEqual(run.pushes, []);
+    assert.equal(run.result.reason, "owner-refusal");
+  });
+});

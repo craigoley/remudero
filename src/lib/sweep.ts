@@ -13736,16 +13736,28 @@ function opsScopeAmendmentRevision(
  *  That merge costs one CI run, so a wait of about one run loses no more than it would have. */
 const OPS_AMENDMENT_REPAIR_WAIT_MS = 30 * 60_000;
 
+/** The time the round of a `fix.dispatch` row began, which its round id ends in. The row itself is written when the worker is done. */
+const FIX_DISPATCH_ROUND_START = /:(\d{13})$/;
+
 /** W1-T19765: whether the repair itself is owed the approved files at this head. A red that merging main alone cannot cure
  *  is repaired in the push that takes main in (the fix rung merges it), so CI runs once and not twice. Only the round that
- *  follows the ask: a later one at this head already had its turn, and a row with no readable time proves no recent ask. */
+ *  follows the ask: a later one at this head already had its turn, and a row with no readable time proves no recent ask.
+ *  W1-T20393: a failed review is such a red too, unless it refuses only the scope that main now declares. And the round that
+ *  asked had no turn yet: its own `fix.dispatch` row can follow its ask, because that row is written when the round ends. */
 function opsAmendmentRepairOwed(lines: readonly Record<string, unknown>[], pr: OpenPrView, nowMs: number): boolean {
-  if (pr.checksState !== "red" || !isBlockedCi(pr)) return false;
+  const reviewRed = pr.reviewState === "failure" && pr.unmetCriteria.some(criterion => !criterion.met &&
+    !String(criterion.reason).startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`));
+  if (!reviewRed && (pr.checksState !== "red" || !isBlockedCi(pr))) return false;
   const atHead = (row: Record<string, unknown>) => row.task_id === pr.taskId && row.head_sha === pr.headSha;
   const asked = lines.findLastIndex(row => row.step === "fix.scope_amendment" && row.catalog === "ops" &&
     row.outcome === "created" && atHead(row));
-  const age = nowMs - Date.parse(String(lines[asked]?.ts));
-  return age < OPS_AMENDMENT_REPAIR_WAIT_MS && !lines.slice(asked + 1).some(row => row.step === "fix.dispatch" && atHead(row));
+  const askedAt = Date.parse(String(lines[asked]?.ts));
+  const startedAfterAsk = (row: Record<string, unknown>) => {
+    const start = FIX_DISPATCH_ROUND_START.exec(String(row.round_id));
+    return start === null || Number(start[1]) > askedAt;
+  };
+  return nowMs - askedAt < OPS_AMENDMENT_REPAIR_WAIT_MS &&
+    !lines.slice(asked + 1).some(row => row.step === "fix.dispatch" && atHead(row) && startedAfterAsk(row));
 }
 
 /** W1-T16835: the paths a failing review's merge-base scope refusal cites, when every one is already declared in the
@@ -38581,23 +38593,27 @@ export const FIX_ROUND_REFRESH_HOLD_STEP = "sweep.update_branch.skipped_fix_roun
 
 /** W1-T16666: a live fix round's branch is not updated under it. True when {@link fixRoundHoldsBranch} reads a live round: no update-branch call and no
  * `sweep.update_branch.attempted` row, since moving the head wastes the round (core 22018, 22088). One {@link FIX_ROUND_REFRESH_HOLD_STEP} row per PR and head names
- * the round. A dead or unprobeable claim refreshes as before. */
+ * the round. A dead or unprobeable claim refreshes as before.
+ * W1-T20393: a repair that is owed files its task was just granted holds the branch as well ({@link opsAmendmentRepairOwed}, for at most half an hour). It takes main in
+ * itself, and a head moved before it starts refuses it and costs a CI run (core 25721, 2026-12-31: 34 minutes). */
 function refreshHeldByFixRound(
-  deps: Pick<SweepDeps, "fixRoundHoldsBranch" | "ledgerPath" | "runId" | "readLedger">,
+  deps: Pick<SweepDeps, "fixRoundHoldsBranch" | "ledgerPath" | "runId" | "readLedger" | "now">,
   pr: OpenPrView,
   target: ArmedStalledPr,
   lines: ReadonlyArray<Record<string, unknown>>,
   appendLine: (path: string, row: LedgerLine) => void,
   extra: Record<string, unknown> = {},
 ): boolean {
-  if (deps.fixRoundHoldsBranch?.(pr, lines) !== true) return false;
+  const live = deps.fixRoundHoldsBranch?.(pr, lines) === true;
+  const nowMs = deps.now?.() ?? systemClock.now();
+  if (!live && !opsAmendmentRepairOwed(lines, pr, nowMs)) return false;
   // `lines` is the pass snapshot. An earlier refresh path in this same pass may already have appended the row, so dedupe against the ledger as it stands now.
   lines = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
   if (lines.some((l) => l.step === FIX_ROUND_REFRESH_HOLD_STEP &&
     l.pr_number === target.prNumber && l.head_sha === target.headSha)) {
     return true;
   }
-  const round = newestFixRoundRunId(lines, target);
+  const round = live ? newestFixRoundRunId(lines, target) : undefined;
   // No `pr_url`: the row is keyed by pr_number + head_sha, and a priced-row census would claim it.
   appendLine(deps.ledgerPath, {
     run_id: deps.runId, task_id: target.taskId ?? "SWEEP", step: FIX_ROUND_REFRESH_HOLD_STEP,
@@ -38607,7 +38623,8 @@ function refreshHeldByFixRound(
     ...(target.matchingBaseFiles === undefined ? {} : { matching_base_files: target.matchingBaseFiles }),
     ...(target.matchingTestFiles === undefined ? {} : { matching_test_files: target.matchingTestFiles }),
     ...(round === undefined ? {} : { fix_round_run_id: round }),
-    reason: `a live fix round${round === undefined ? "" : ` (${round})`} holds this branch; the refresh waits for it to end`,
+    reason: live ? `a live fix round${round === undefined ? "" : ` (${round})`} holds this branch; the refresh waits for it to end`
+      : "a repair is owed the files its task was just granted and takes main in itself; the refresh waits for it to start",
     ...extra,
   });
   return true;

@@ -218,3 +218,31 @@ test("W1-T16666 criterion 2: with no live round the sweep refreshes as before, a
       [FIX_ROUND_REFRESH_HOLD_STEP, "sweep.update_branch.attempted", "sweep.update_branch.updated"], site);
   }
 });
+
+test("W1-T20393 a refresh waits for the repair that a granted file request is owed, and is taken when that repair had its turn", async (t) => {
+  const asked = (more: Row = {}): Row => ({ ts: new Date(NOW - 9 * 60_000).toISOString(), run_id: ROUND, task_id: TASK, step: "fix.scope_amendment",
+    pr_number: PR, head_sha: HEAD, catalog: "ops", outcome: "created", paths: ["test/fix.test.ts"], ...more });
+  const redPr: OpenPrView = { ...behindPr().pr, checksState: "red", reviewState: "none", autoMergeArmed: true,
+    ciFailures: [{ name: "ci-shard (4/16)", logTail: "" }], redRequiredChecks: ["ci-shard (4/16)"] };
+  const run = (w: ReturnType<typeof world>) => runArmedRatchetRejudge([redPr], {
+    ...w.deps, readMainTip: () => "main-2", readMergedRatchets: async () => ({ ...CROSSING, mainSha: "main-2" }) });
+  const held = world(t, { claim: false });
+  held.rows.push(asked());
+  await run(held);
+  await run(held);
+  assert.deepEqual([held.updated, steps(held.rows)], [[], [FIX_ROUND_REFRESH_HOLD_STEP]]);
+  const row = refreshRows(held.rows)[0]!;
+  assert.match(String(row.reason), /owed the files its task was just granted/);
+  assert.equal(row.fix_round_run_id, undefined, "the round that asked has ended, so no live round is named");
+  // The repair starts at this head: its turn is taken, so a refresh is free again.
+  held.rows.push({ ...DISPATCH, round_id: `${ROUND}:1:${NOW - 60_000}`, ts: new Date(NOW).toISOString() });
+  await run(held);
+  assert.deepEqual(held.updated.map((u) => u.headSha), [HEAD]);
+  for (const [why, more] of [["half an hour is over", { ts: new Date(NOW - 31 * 60_000).toISOString() }], ["another head asked", { head_sha: "0".repeat(40) }],
+    ["the request was refused", { outcome: "refused" }]] as const) {
+    const free = world(t, { claim: false });
+    free.rows.push(asked(more));
+    await run(free);
+    assert.deepEqual(free.updated.map((u) => u.headSha), [HEAD], why);
+  }
+});

@@ -3,7 +3,7 @@ import { readFileSync, writeFileSync } from "node:fs";
 import { gunzipSync } from "node:zlib";
 import { test } from "node:test";
 import {
-  LEDGER_CORE_TARGET_SHARE, ledgerCarriedPrefixPath, rotateLedger,
+  LEDGER_CORE_SHED_SHARE, LEDGER_CORE_TARGET_SHARE, LEDGER_ROTATION_BACKSTOP_MULTIPLIER, ledgerCarriedPrefixPath, rotateLedger,
 } from "#src/lib/ledger.js";
 import { draftAccountRow } from "#src/lib/draft-account.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
@@ -23,7 +23,7 @@ test("W1-T19986: ledger.rotation_core_over_target no longer recurs", async (t) =
     const rows = [...accounts, decision];
     const initialBytes = Buffer.byteLength(rows.map(row => JSON.stringify(row) + "\n").join(""));
     const ceilingBytes = Math.ceil(initialBytes / 0.95);
-    assert.ok(initialBytes > ceilingBytes * LEDGER_CORE_TARGET_SHARE && initialBytes < ceilingBytes);
+    assert.ok(initialBytes > ceilingBytes * LEDGER_CORE_SHED_SHARE && initialBytes < ceilingBytes);
     const refusal = { ts: now.toISOString(), step: "parked_pr.remedy", run_id: "refusal", task_id: "W1-T1",
       pr_number: 1, head_sha: "a".repeat(40), cause: "stall:ci", remedy: "close-and-rebuild", outcome: "refused",
       refusal_checks: ["lint-plan"], text: "diagnosis ".repeat(200) };
@@ -39,7 +39,7 @@ test("W1-T19986: ledger.rotation_core_over_target no longer recurs", async (t) =
       assert.equal(result.rotated, true);
       const live = readFileSync(fx.path, "utf8").trim().split("\n").map(line => JSON.parse(line));
       const sidecar = JSON.parse(readFileSync(ledgerCarriedPrefixPath(fx.path), "utf8"));
-      assert.ok(sidecar.bytes < ceilingBytes * LEDGER_CORE_TARGET_SHARE);
+      assert.ok(sidecar.bytes < ceilingBytes * LEDGER_CORE_SHED_SHARE);
       assert.equal(live.some(row => row.step === "ledger.rotation_core_over_target"), false);
       assert.deepEqual(live.find(row => row.step === "verdict"), decision);
       assert.equal(live.some(row => row.run_id === "refusal"), false, "a receipt too large for the spare budget cannot refill the core");
@@ -61,24 +61,26 @@ test("W1-T19986: the symptom is still recorded when its failure occurs", (t) => 
     ts: now.toISOString(), run_id: `run-${i}`, task_id: `W1-T${i}`, step: "run.start",
   }));
   const rowBytes = Buffer.byteLength(rows.map(row => JSON.stringify(row) + "\n").join(""));
-  for (const ceilingBytes of [4096, Math.ceil(rowBytes / 0.95)]) {
+  // Over the limit in force, then under a busy ledger's limit but over its target.
+  for (const [ceilingBytes, limitBytes, rateBytesPerHour] of [
+    [4096, 4096, 0],
+    [Math.ceil(rowBytes / 0.85 / LEDGER_ROTATION_BACKSTOP_MULTIPLIER), Math.ceil(rowBytes / 0.85 / LEDGER_ROTATION_BACKSTOP_MULTIPLIER) * LEDGER_ROTATION_BACKSTOP_MULTIPLIER, rowBytes * 10],
+  ] as const) {
     const fx = writeLedger(rows, { scope: t });
-    assert.equal(rotateLedger(fx.path, { ceilingBytes, now: () => now }).rotated, ceilingBytes < rowBytes);
-    // Trigger rotation with an archive-only row when the protected core is between target and ceiling.
-    if (ceilingBytes >= rowBytes) {
-      fx.append([{ step: "cli.invoked", args: "x".repeat(ceilingBytes) }]);
-      assert.equal(rotateLedger(fx.path, { ceilingBytes, now: () => now }).rotated, true);
-    }
+    if (rateBytesPerHour > 0) writeFileSync(ledgerCarriedPrefixPath(fx.path), JSON.stringify({ rateBytesPerHour }));
+    // An archive-only row takes the file past the limit, so it rotates.
+    fx.append([{ step: "cli.invoked", args: "x".repeat(rowBytes) }]);
+    assert.equal(rotateLedger(fx.path, { ceilingBytes, smoothingWindowMs: 0, now: () => now }).rotated, true);
     const live = readFileSync(fx.path, "utf8").trim().split("\n").map(line => JSON.parse(line));
     for (const row of rows) assert.ok(live.some(found => found.run_id === row.run_id));
     const alarm = live.find(row => row.step === "ledger.rotation_core_over_target");
     const sidecar = JSON.parse(readFileSync(ledgerCarriedPrefixPath(fx.path), "utf8"));
     const { core } = sidecar;
-    assert.ok(core.core_bytes > ceilingBytes * LEDGER_CORE_TARGET_SHARE);
+    assert.ok(core.core_bytes > limitBytes * LEDGER_CORE_TARGET_SHARE);
     assert.equal(alarm.core_bytes, core.core_bytes);
-    assert.equal(alarm.ceiling_bytes, ceilingBytes);
+    assert.equal(alarm.ceiling_bytes, limitBytes);
     assert.equal(alarm.target_share, LEDGER_CORE_TARGET_SHARE);
     assert.deepEqual(alarm.bytes_by_end, core.bytes_by_end);
-    if (rowBytes < ceilingBytes) assert.equal(sidecar.protectedOverLimit, undefined, "the alarm alone must not raise the live limit");
+    if (rowBytes < limitBytes) assert.equal(sidecar.protectedOverLimit, undefined, "the alarm alone must not raise the live limit");
   }
 });

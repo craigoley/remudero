@@ -396,6 +396,7 @@ const now = Date.now();
 // Start at the smallest exact halving of the cap that still buys at least a second.
 const topTier = cap > 0 ? Math.floor(Math.log2(cap)) + 1 : 0;
 
+let archivesRead = 0;
 function readHistory() {
   const boots = new Map();
   const shortCrashes = new Set();
@@ -457,6 +458,7 @@ function readHistory() {
     const bootDay = currentBoot === undefined ? undefined : new Date(currentBoot).toISOString().slice(0, 10);
     const crossing = bootDay === undefined ? -1 : archives.findIndex((name) => name.split('T', 1)[0] > `ledger.${bootDay}`);
     for (let i = crossing < 0 ? archives.length - 1 : crossing; i >= 0; i--) {
+      archivesRead++;
       if (!read(join(dir, archives[i]))) break;
     }
   }
@@ -512,7 +514,7 @@ const step = 'daemon.crash_throttle';
 try {
   fs.appendFileSync(ledger, JSON.stringify({
     ts: new Date(now).toISOString(), run_id: runId, task_id: 'DAEMON', step,
-    tier, recent_crashes: recentCrashes, sleep_s: sleep, reason, error: readError,
+    tier, recent_crashes: recentCrashes, sleep_s: sleep, reason, archives_read: archivesRead, error: readError,
   }) + '\n');
 } catch (error) {
   console.error(`rmd-entrypoint: could not persist ${step} (${error.message})`);

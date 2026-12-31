@@ -628,7 +628,8 @@ export function evaluateShadowMemory(inputs: ShadowInputs, policy: HostMemoryBud
       }
       widen("uncertain-entry", known ? 0 : margin, `${entry.id} ${entry.holdReason ?? "unverified"}`);
     }
-    if (entry.walkComplete === false) widen("incomplete-walk", margin, entry.id);
+    // W1-T20450: one missed listing is one unknown. An uncertain entry has paid its full margin for it above.
+    if (entry.walkComplete === false) widen("incomplete-walk", entry.status === "uncertain" ? 0 : margin, entry.id);
   }
   const uncertain = named.get("uncertain-entry");
   if (uncertain) uncertain.marginMib += Math.min(orphanMib, orphanMargins);

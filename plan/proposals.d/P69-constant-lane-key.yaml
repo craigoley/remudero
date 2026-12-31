@@ -32,6 +32,8 @@
 # RETRO-1798624640897) are refused against #18670.
 # R166: R165's plan-sync #25684 merged 2026-12-30T19:13Z in no ship list, and four retro runs (RETRO-1798624640897, RETRO-1798651032746,
 # RETRO-1798654660982, RETRO-1798674284483) are refused against #18670.
+# R167: R166's plan-sync #25757 merged 2026-12-31T06:05Z in no ship list, and five retro runs (RETRO-1798651032746, RETRO-1798654660982,
+# RETRO-1798674284483, RETRO-1798691056453, RETRO-1798715081652) are refused against #18670.
 id: P69
 title: 'A lane whose runs share one task key cannot be credited, and the retro lane is that lane'
 status: open

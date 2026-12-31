@@ -686,6 +686,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "sweep.owner_merge_wait.escalated", // escalateOwnerMergeWait dedups delivered owner notifications per PR and head.
   "sweep.blocker_cleared", // W1-T15382: each blocker class's SLO deadline is the p95 of these cleared dwell episodes.
   "sweep.blocker_open", // W1-T15382: an episode still open when rotation pruned its polls, so a later end can close it.
+  "sweep.plan_filing_file_bound", // planFilingFileReadCost needs hydration timings after rotation to learn the next read budget.
   "auto_triage.fired", // W1-T15095: failedFireBackoff pairs daemon fire rows with terminal errors to count one fire once.
   "auto_triage.run_failed", // W1-T9853: failedFireBackoff derives the per-entry retry from these rows.
   "retro_triggered", // W1-T9119: the retro cadence reader learns the persistent-deferral interval from these rows.
@@ -1395,7 +1396,8 @@ export const REVIEW_POSTED_RETAINED_ROWS = 140; // W1-T5517 PRIMARY CONTROL: 200
 export const SWEEP_DISPOSED_RECENT_WINDOW_MS = 24 * 3_600_000; // W1-T5517: every sweep.disposed row inside it carries
 export const SWEEP_DISPOSED_STANDING_WINDOW_MS = 7 * 24 * 3_600_000; // W1-T5517: dueRepairFilings' default window
 const LEDGER_SHED_TARGET_SHARE = 0.9; // a full file is cut to this share of its limit, so the next append does not refill it
-export const LEDGER_CORE_TARGET_SHARE = 0.9; // W1-T5517: the carried core's declared share of the fixed ceiling
+export const LEDGER_CORE_SHED_SHARE = 0.9; // W1-T5517: droppable history is cut to this share of the fixed ceiling
+export const LEDGER_CORE_TARGET_SHARE = 0.8; // of the largest limit a rotation allows; LEDGER_SHED_TARGET_SHARE of it is the alarm's
 const SWEEP_REPAIR_DISPOSITIONS: ReadonlySet<unknown> = new Set(["blocked-fixable", "blocked-ambiguous", "stale", "conflicted"]);
 
 /** Minimal fs surface {@link ledgerExceedsRotationCeiling} and {@link rotateLedger} need,
@@ -2566,7 +2568,7 @@ function rotateLedgerLocked(
   // W1-T19707: at the backstop no hour of room is left, so the droppable rows go once the target is passed.
   const atBackstop = ceilingBytes >= fixedCeilingBytes * LEDGER_ROTATION_BACKSTOP_MULTIPLIER;
   const needsConvergence = keptBytes + tailBytes >= (atBackstop ? targetBytes : ceilingBytes);
-  const coreTargetBytes = Math.floor(fixedCeilingBytes * LEDGER_CORE_TARGET_SHARE);
+  const coreTargetBytes = Math.floor(fixedCeilingBytes * LEDGER_CORE_SHED_SHARE);
   const shedTargetBytes = Math.min(targetBytes, coreTargetBytes);
   // Safe-to-shed history must leave room at the core target even when measured writes raise the live ceiling.
   if (keptBytes >= coreTargetBytes || needsConvergence) {
@@ -2656,8 +2658,10 @@ function rotateLedgerLocked(
     const end = retainedStepEnd(step) ?? "undeclared";
     endBytes[end] = (endBytes[end] ?? 0) + bytes;
   }
-  const coreShare = Number((coreBytes.length / fixedCeilingBytes).toFixed(4));
-  const coreRecord = { core_bytes: coreBytes.length, ceiling_bytes: fixedCeilingBytes, core_share: coreShare, target_share: LEDGER_CORE_TARGET_SHARE,
+  // W1-T5517's note measured against the 4 MiB the limit no longer is, so it came with every rotation and could not be met.
+  const coreLimitBytes = protectedOverLimit ? ceilingBytes : fixedCeilingBytes * LEDGER_ROTATION_BACKSTOP_MULTIPLIER;
+  const coreShare = Number((coreBytes.length / coreLimitBytes).toFixed(4));
+  const coreRecord = { core_bytes: coreBytes.length, ceiling_bytes: coreLimitBytes, core_share: coreShare, target_share: LEDGER_CORE_TARGET_SHARE,
     heaviest_steps: [...stepBytes].sort((a, b) => b[1] - a[1]).slice(0, 5), bytes_by_end: endBytes };
   const recarriedCount = recarry.rows.filter((p) => keptCandidates.includes(p)).length;
   const noteContent =
