@@ -9642,6 +9642,8 @@
     The test compiles every src/**/*.ts file once with noUnusedLocals set in memory, by the withEntryProject pattern of
     test/ci/the-two-entry-files-declare-no-unused-local.test.ts, with one unused import planted in one file. That import must be the
     only finding, so the same compile shows that the check works and that src/ is clean. No source file and no tsconfig.json changes.
+    scripts/census-precheck.mjs gets the row that every suite in test/rules/ needs.
+    NO-INVARIANTS: one new test and its row in the precheck list; no shipped behavior changes.
   acceptance:
     - claim: "A lasting test checks every file under src/ for unused locals"
       proof: 'grep: test("W1-T68 criterion 1: no file under src declares an unused local under noUnusedLocals" in test/rules/no-source-file-declares-an-unused-local.test.ts'
@@ -9656,6 +9658,7 @@
   origin: feedback#fb-1784732687221-3be743
   plan_refs: ["§5"]
   files:
+    - scripts/census-precheck.mjs
     - test/rules/no-source-file-declares-an-unused-local.test.ts
   status: queued
   attempts: 0
