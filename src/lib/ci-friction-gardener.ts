@@ -2723,6 +2723,17 @@ export type CiFrictionStage = typeof CI_FRICTION_STAGES[number];
 /** How many of the costliest causes the ladder reports and the pass considers. */
 const LADDER_DEPTH = 8;
 
+/** Keep one price beyond the ladder so the overseer can find a growing cause when the whole ladder is settled. */
+export function ciFrictionScorecardPrices(priced: readonly CiFrictionCausePrice[]) {
+  const pricedMinutes = priced.reduce((sum, price) => sum + price.minutes, 0);
+  return {
+    causes: priced.length,
+    total_minutes: Math.round(pricedMinutes * 10) / 10,
+    priced: priced.slice(0, LADDER_DEPTH + 1),
+    priced_minutes: pricedMinutes,
+  };
+}
+
 /** What building one remedy costs, in the unit causes are priced in. */
 export interface CiFrictionCostFloor {
   /** The median PR minutes a merged remedy's pull request spent open. */
@@ -3209,8 +3220,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
         prevention_sources: inv.preventionSources?.registrations ?? [],
         prevention_source_unavailable: inv.preventionSources?.unavailable ?? null,
         prevention_source_scope: "owning-file-build-not-runtime-or-efficacy",
-        causes: inv.priced.length,
-        total_minutes: Math.round(inv.priced.reduce((s, p) => s + p.minutes, 0) * 10) / 10,
+        ...ciFrictionScorecardPrices(inv.priced),
         // The receipt key: the cause and, above rung 1, its rung — `landedCiFrictionOrigins` reads it back.
         untracked: inv.next ? inv.next.origin.slice("ci-friction:".length) : null,
         next: inv.next ? { origin: inv.next.origin, rung: inv.next.rung, decision: inv.next.decision.kind } : null,
@@ -3220,7 +3230,6 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
         conflict_files_total: conflicts.length,
         hand_fixes: inv.handFixState ?? { state: "unmeasured", count: null },
         hand_fix_observations: inv.handFixObservations ?? [],
-        priced: inv.priced,
         ...(inv.costFloor ? { cost_floor: inv.costFloor } : {}),
         ...(inv.coverageShards ? { coverage_shards: inv.coverageShards } : {}),
         ...(inv.workflowGaps ? { workflow_ownership_unresolved: inv.workflowGaps } : {}),
