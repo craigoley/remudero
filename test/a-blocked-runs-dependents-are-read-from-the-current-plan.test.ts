@@ -35,7 +35,7 @@ async function failureAcrossReload(before: Edges, after: Edges, verdict: RunResu
     const summary = await runDaemon(loadPlan(file), {
       ...hostIndependentDaemonDeps(),
       refreshMerged: () => (id) => merged.has(id),
-      isOpenPr: (id) => reloaded && id === "A" ? "https://github.com/o/r/pull/1" : undefined,
+      isOpenPr: (id) => reloaded && id === "A" ? 1 : undefined,
       isCreditIndeterminate: () => false,
       checkStop: () => waits >= 10 || rows.some((row) => row.step === "daemon.block.parked" || row.step === "dispatch.blocked_independent")
         ? "block classified" : undefined,
