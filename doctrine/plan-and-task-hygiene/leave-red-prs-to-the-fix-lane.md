@@ -1,5 +1,4 @@
-- **Leave a red fleet PR to the fix lane while a round is due or in flight — hand pushes out-race it
-  and hide its defects.**
+- **Leave a red fleet PR to the fix lane while a round is due or in flight — hand pushes out-race it**
   **OBSERVED 2026-10-10 ON #10671.** The fix-progress judge ruled `change-approach` at 16:55Z, in round 4,
   on comment-load-ratchet reds that census-precheck had refused. Between 16:36Z and 18:13Z six commits
   landed on the branch under the operator's git identity (cao825 / Craig Oley) rather than

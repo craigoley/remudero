@@ -1,3 +1,2 @@
-- **A CONFLICTING PR registers ZERO check runs. `total: 0` reads as "still queued" but means
-  `mergeable_state: dirty` — check mergeability before waiting on CI.** *(#1399 — a full CI cycle
+- **Before you wait on CI, check mergeability: a conflicting PR registers zero check runs, so** *(#1399 — a full CI cycle
   spent waiting on checks that were never going to start)*

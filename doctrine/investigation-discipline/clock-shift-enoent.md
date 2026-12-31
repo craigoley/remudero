@@ -1,5 +1,4 @@
-- **A clock-shifted run failing ENOENT on its own fixture is the boot temp sweep, not a time bomb —
-  use a private TMPDIR.**
+- **A clock-shifted run failing ENOENT on its own fixture is the boot temp sweep, not a time bomb —**
   `daemonCommand`'s boot rung ends in `sweepStaleTempDirs({ maxAgeMs: policy.values.sweep.tmpMaxAgeMs })`.
   The sweep deletes every `rmd-*` directory (`RMD_TMP_PREFIX`) under `tmpdir()` that is older than 24 h
   (`DEFAULT_TEMP_SWEEP_MAX_AGE_MS`). It measures age as `Date.now()` minus each directory's REAL mtime.

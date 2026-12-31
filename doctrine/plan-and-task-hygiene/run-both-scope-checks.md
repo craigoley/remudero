@@ -1,6 +1,7 @@
-- **Before building a filed task, check `git ls-remote origin 'refs/rmd-dispatch/<id>' 'refs/heads/run-<id>-*'`
-  (claimed?), merged PRs for an exact `^Remudero-Task: <id>$` trailer, never commit subjects, and
-  `git log origin/main --since=<filing> -- <its files:>`: a `PR-<n>` hand fix leaves the task uncredited.**
+- **Before you build a filed task, check
+`git ls-remote origin 'refs/rmd-dispatch/<id>' 'refs/heads/run-<id>-*'` for a claim, merged PRs
+for an exact `^Remudero-Task: <id>$` trailer (never commit subjects), and
+`git log origin/main --since=<filing> -- <its files:>`. A `PR-<n>` hand fix leaves the task**
   A DISPATCH CLAIM PRECEDES THE BRANCH: the fleet takes `refs/rmd-dispatch/<id>` before any spend
   (`dispatchClaimRef`, `src/lib/dispatch-claim.ts`, W1-T1268 #2668), and that namespace is invisible
   to `git ls-remote --heads`, so a run that has claimed but not yet pushed reads as free to the

@@ -1,5 +1,4 @@
-- **A `unit test:` title is matched as a LITERAL substring after escaping — the OPPOSITE of a
-  `grep:` pattern, which is a BASIC REGEX.** `parseTestTarget` (`src/lib/review.ts`) compiles a
+- **Treat a `unit test:` title as a literal substring, matched after escaping. A `grep:` pattern is** `parseTestTarget` (`src/lib/review.ts`) compiles a
   bare title to `--test-name-pattern escapeRegExp(trimmed)`, so `.` `(` `)` `[` `]` and every other
   regex metacharacter match only THEMSELVES and never act as a wildcard, group, or class. A title
   where `.` stands in for punctuation you didn't want to type verbatim resolves to ZERO real tests

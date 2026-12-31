@@ -1,5 +1,4 @@
-- **THE BLOCK MUST PARSE BEFORE ANY PROOF IN IT CAN RUN — check GITHUB'S STORED BODY with
-  `rmd check-acceptance`, never your local file.** `parseAcceptanceBlock` (`src/lib/review.ts`)
+- **No proof in a block can run until the block parses. Check GitHub's stored body with** `parseAcceptanceBlock` (`src/lib/review.ts`)
   resolves criteria ONLY from BULLETS — `ACCEPTANCE_BULLET_RE` accepts `-`, `*`, `1.`/`1)` — so a
   bare unbulleted `claim:` line matches NOTHING and the review lands *"FAIL — no acceptance criteria
   to judge (fail closed)"* on a PR whose checks are ALL GREEN. #1721 shipped 8 pairs and measured

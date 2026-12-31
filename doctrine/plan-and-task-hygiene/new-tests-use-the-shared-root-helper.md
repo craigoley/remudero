@@ -1,5 +1,4 @@
-- **New tests compute the repository root with `REPO_ROOT` or `repoRoot()` from
-  `#test/helpers/repo-root.js`, never from their own location.** The existing W1-T9863 census in
+- **New tests compute the repository root with `REPO_ROOT` or `repoRoot()` from** The existing W1-T9863 census in
   `test/every-test-finds-the-repo-root-through-one-helper.test.ts` rejects a new own-folder root
   and net growth of that population. A correctly placed nested test has a different depth;
   `new URL("..", import.meta.url)` does not identify the repository independently of its caller.

@@ -1,6 +1,5 @@
-- **Derive "which tasks are merged" from merged PRs' `Remudero-Task:` trailer UNIONED with their
-  `run-<taskId>-*` branch, and a PR's merge state from the API — never ledger verdict lines, a
-  shard's `status:` or main's log.**
+- **Derive "which tasks are merged" from merged PRs' `Remudero-Task:` trailer unioned with their
+`run-<taskId>-*` branch, and a PR's merge state from the API. Never use ledger verdict lines, a**
   **A PR's own merge state comes from the API** (`gh pr view <n> --json state,mergedAt`, or REST
   `pulls/<n>`), never from a grep of main's log: the squash subject is the PR title at merge, and a
   PR number also appears in the subjects of later PRs that cite it. On 2026-10-16 a session called

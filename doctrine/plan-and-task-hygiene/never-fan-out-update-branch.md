@@ -1,5 +1,6 @@
-- **Never fan out update-branch after a main fix: protection is non-strict, and each refresh re-runs
-  CI and voids the review.**
+- **Take the cheap candidate beside a costly one, and name what the costly one now waits for.** → doctrine/plan-and-task-hygiene/take-the-cheap-candidate.md
+- **Never fan out update-branch after a main fix: protection is non-strict, and each refresh re-runs** → doctrine/plan-and-task-hygiene/take-the-cheap-candidate.md
+- **Never fan out update-branch after a main fix: protection is non-strict, and each refresh re-runs**
   Main's branch protection is NOT strict (`requiresStrictStatusChecks: false`; the required contexts
   are `remudero-review` and `ci-gate`). GitHub never needs a branch to be up to date before it merges.
   A refresh buys nothing unless the PR's red is base-red and main has since been fixed.

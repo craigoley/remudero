@@ -1,5 +1,4 @@
-- **(f) THE TWO SIDES OF A COMPARISON MUST COUNT THE SAME UNITS — `ls` COUNTS A DIRECTORY AS ONE
-  ENTRY.** A naive `git ls-tree` vs `ls` tally read 114 vs 111 on an equal tree, because the tree
+- **(f) Make the two sides of a comparison count the same units: `ls` counts a directory as one** A naive `git ls-tree` vs `ls` tally read 114 vs 111 on an equal tree, because the tree
   side listed files recursively while `ls` collapsed each directory to one row. And ls-tree
   pathspecs do not glob like the shell: `git ls-tree HEAD -- '*.md'` returns ZERO at a root that
   holds ten `.md` files — a query-shape zero the mismatch then "confirms". The check: filter BOTH

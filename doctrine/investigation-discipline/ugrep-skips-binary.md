@@ -1,6 +1,4 @@
-- **(b) THE `grep` IN THIS HARNESS IS A ugrep WRAPPER WITH `-I` (ignore-binary) INJECTED, so a file
-  holding ONE NUL byte is skipped entirely — no output, exit 1, indistinguishable from real
-  absence.** **The tool is still blind**, so any UNTRACKED file reads as absent, and **BARE `rg` IS BLIND TOO**
+- **(b) The `grep` in this harness is a ugrep wrapper with `-I` (ignore-binary) injected. It skips a**
   (`rg -l` empty, `rg -la` fine) — "use grep -a or rg" is NOT the rule. `/usr/bin/grep` is
   unaffected, which is why it hid for months. Use `grep -ar`, `rg -la` or `git grep` for ANY sweep
   deciding a `files:` list, a violation count or a scope audit. Never carry a count; run

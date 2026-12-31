@@ -1,5 +1,4 @@
-- **Before believing "task X is next", confirm the frontier with the repo's own selector —
-  `runnableCandidates(plan, isMerged, n)` — not the task a brief or retro names**, and feed it the
+- **Before believing "task X is next", confirm the frontier with the repo's own selector —**, and feed it the
   trailer-built merged set above. W1-T169 was rank 23 behind three unmet deps, not the head. A
   refused task is re-selected and re-refused every tick, silently, so **fix proofs in BULK**: five
   separate PRs rewrote them one at a time. **NAME THE QUERY, NEVER ITS ANSWER — no count of this
