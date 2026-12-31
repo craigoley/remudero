@@ -114,6 +114,7 @@ import { deriveTaskClass, implementRouteClass } from "../../lib/task-class.js";
 import { decideLunaBuildCanary, LUNA_BUILD_CANARY_ID } from "../../lib/luna-build-canary.js";
 import { decideKimiBuildCanary, kimiBuildCanarySpawnFields } from "../../lib/kimi-build-canary.js";
 import { learnedJudgeForHead } from "../../lib/risk-judge-exam-run.js";
+import { measurementForJudges, type MeasurementHarvest } from "../../lib/build-measurement.js";
 import { buildRiskJudgePrompt, readRiskPolicy, realRiskJudge, resolveRiskJudgeRoleMount, riskJudgeDiffInputBudget, riskJudgePlanContext, riskJudgePlanContextDigest, riskJudgeSpendCollector, runRiskJudge, type RiskJudgeChangeView, type RiskJudgeInput, type RiskJudgeVerdict, withoutRiskJudgePatches } from "../../lib/risk-judge.js";
 import { captureSettledRiskInput, recordRiskReplayPair } from "../../lib/judge-replay-settled-corpus.js";
 import { pullRequestHeadFiles } from "../../lib/pull-request-head-files.js";
@@ -595,6 +596,7 @@ export interface RunTaskCommandHost {
     runId?: string;
     worktreePath?: string;
     seen?: Set<string>;
+    measurement?: MeasurementHarvest;
   }) => void;
   readonly commitsAhead: (worktreePath: string, base: string) => number;
   readonly sha256Hex: (s: string) => string;
@@ -6647,6 +6649,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     };
     // Intake reads the original report. Diagnostic views omit papercut prose.
     const fullText = (r: WorkerResult) => withoutPapercutDeclarations(workerTranscript(r));
+    const measurementOf = (worker: WorkerResult): MeasurementHarvest => ({ stateDir: dirname(ledgerPath), taskId, worker });
     // A build keeps working while the recycle still waits for a fix round or a review. A CI wait never asks this.
     const recycleCallsBuildIn = () => recycleStepAsideDetail(config.root, opts.externalWaitRecycle);
     // W1-T7697: retain disk work before releasing a lane; a failed checkpoint is never a handoff.
@@ -7187,7 +7190,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const blocked = parseExternalDataUnreachable(fullText(impl));
       if (!blocked) return undefined;
       const fetchCommand = scrubGitCredentialText(blocked.fetchCommand);
-      harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say });
+      harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say, measurement: measurementOf(impl) });
       const keptHead = keptHeadOfFailedRun();
       let headSha: string | undefined;
       let headRefError: string | undefined;
@@ -7480,7 +7483,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const stopForScope = async (
       { companions, amendment }: NonNullable<Awaited<ReturnType<typeof askScopeForLeftOutImports>>>, headSha: string, why: string,
     ): Promise<RunResult> => {
-      harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say });
+      harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say, measurement: measurementOf(impl) });
       const paths = companions.map((c) => c.path);
       const amendmentUrl = "amendmentUrl" in amendment ? amendment.amendmentUrl : "";
       const recoveryPath = await saveBuildScopeRecovery({ root: config.root, taskId, branch, worktreePath,
@@ -7531,7 +7534,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     if (!prUrl && commitCount === 0) {
       // W1-T412 harvests follow-ups even for an empty diff. The PR-open path harvests with a URL.
-      harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say });
+      harvestFollowupsFromReport(fullText(impl), { label: "implement", runId, log, say, measurement: measurementOf(impl) });
       // W1-T272 checks the board for verified ALREADY_SATISFIED credit before returning `no_pr`.
       const claim = parseAlreadySatisfied(fullText(impl));
       // W1-T2370 retries unavailable reads here, keeping retry policy outside the resolver.
@@ -7919,7 +7922,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // The implement worker's own optional '## Follow-ups' section (§2 OUTPUT CONTRACT,
     // outputContractLines in lib/compaction.ts).
-    harvestFollowupsFromReport(fullText(impl), { label: "implement", prUrl, runId, log, say });
+    harvestFollowupsFromReport(fullText(impl), { label: "implement", prUrl, runId, log, say, measurement: measurementOf(impl) });
 
     // ── REVIEW GATE (W1-T1D). Post remudero-review to the judged head after CI passes, before arming.
     // Non-green CI gives blocked_ci. A failed required review gives blocked_review.
@@ -8306,11 +8309,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
 
     // ── RISK JUDGE (P34(b), MASTER-PLAN §4B/§9, W1-T248): assess the actual candidate change.
     // Use the cheapest configured mount, resolved fresh from mounts.yaml (W1-T5).
+    const measurement = measurementForJudges(dirname(ledgerPath), task);
     const riskJudgeInput: RiskJudgeInput = {
       change: { description: `${task.title} — ${prUrl}`, files: task.files },
       gatesState: { review_state: review.state, review_capped: review.capped, ci, arm_decision: armDecision.reason },
       planContext: { ...riskJudgePlanContext(task.id, task) },
       planContextDigest: riskJudgePlanContextDigest(task),
+      ...(measurement === undefined ? {} : { measurement }),
       prNumber: prNumberFromRef(prUrl),
       headSha: review.headSha,
     };
