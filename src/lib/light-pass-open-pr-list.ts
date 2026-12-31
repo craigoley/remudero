@@ -193,9 +193,8 @@ export function mergeAtListHead(listHeads: ReadonlyMap<number, string>, ledgerPa
 
 /** A pass on a last good list: a PR whose act-time head cannot be read stands down instead of acting on the old list. */
 export function headReadOrStandDown(read: SweepDeps["readLiveState"] | undefined): NonNullable<SweepDeps["readLiveStateAtAct"]> {
-  return async (pr: OpenPrView, fresh?: true) => {
-    // Review reclamation also uses this guard, but only acting callers pass `true`.
-    const live = await (fresh === true ? withActTimeHeadReads(() => read?.(pr, true)) : read?.(pr, true));
+  return async (pr: OpenPrView) => {
+    const live = await withActTimeHeadReads(() => read?.(pr, true));
     if (live?.ok !== true || live.headSha === undefined) {
       throw new Error(`act-time head of PR #${pr.prNumber} is unreadable on the last good open-PR list — standing down`);
     }

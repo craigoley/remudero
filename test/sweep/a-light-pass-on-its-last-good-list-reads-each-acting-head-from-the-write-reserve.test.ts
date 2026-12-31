@@ -178,7 +178,6 @@ test("W1-T12888 criterion 3: ordinary list, tick, head and worker reads still st
   await assert.rejects(ghJsonAsync(openPrsRestArgs("o", f.repo)), GhPaceFloorStandDownError);
   await assert.rejects(ghJsonAsync(checkRunsRestArgs("o", f.repo, HEAD)), GhPaceFloorStandDownError);
   await assert.rejects(withActTimeHeadReads(() => ghJsonAsync(["api", `${repoEndpoint}/issues`])), GhPaceFloorStandDownError);
-  await assert.rejects(async () => headReadOrStandDown(f.effects.readLiveState)(f.pr), /unreadable/);
   await scoped;
   assert.deepEqual(f.shim.calls(), [`${args.join(" ")} -i`]);
 
@@ -208,6 +207,33 @@ test("W1-T12888 criterion 3: ordinary list, tick, head and worker reads still st
   } finally {
     await worker.terminate();
   }
+});
+
+test("W1-T20315 criterion 1: a reclamation head read uses the act-time reserve scope", async (t) => {
+  const f = fixture(t);
+  f.budget.record(f.reading(RESERVE_REMAINING));
+  await assert.rejects(ghJsonAsync(["api", f.endpoint], undefined, undefined, { fresh: true }), GhPaceFloorStandDownError);
+
+  const read = headReadOrStandDown(f.effects.readLiveState);
+  const live = await read(f.pr);
+  assert.equal(live.ok, true);
+  assert.equal(live.headSha, HEAD);
+  assert.deepEqual(f.shim.calls(), [`api ${f.endpoint} -i`]);
+});
+
+test("W1-T20315 criterion 2: guarded reads force revalidation and stand down on unreadable heads", async (t) => {
+  const f = fixture(t);
+  f.budget.record(f.reading(RESERVE_REMAINING));
+  f.shim.addRoute({ when: f.endpoint, stdout: f.response({ ...f.pull, head: {} }) });
+  const read = headReadOrStandDown((pr, fresh) => {
+    assert.equal(fresh, true);
+    return ghLiveStateAsync(pr.prUrl, fresh);
+  });
+
+  await assert.rejects(async () => read(f.pr), /unreadable.*standing down/);
+  await assert.rejects(async () => read(f.pr, true), /unreadable.*standing down/);
+  const headCall = `api ${f.endpoint} -i`;
+  assert.deepEqual(f.shim.calls(), [headCall, headCall]);
 });
 
 test("W1-T12888 criterion 4: reserve claims count on the shared budget and stop at the pacer floor", async (t) => {
