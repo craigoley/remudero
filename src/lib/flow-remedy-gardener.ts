@@ -28,7 +28,8 @@ import { ADMISSION_FLOW_STEP, observeAdmissionFlow, type AdmissionFlowInput, typ
 import { feedbackContentDigest } from "./contributor-admission.js";
 
 export interface PrOutcome { state: "open" | "closed" | "merged"; at?: string; mergedBy?: string }
-export interface Charge { pr: number; key: string; start: number; end: number; hours: number; reason: string; owner: string; handedOff?: boolean }
+export interface Charge { pr: number; key: string; start: number; end: number; hours: number; reason: string; owner: string; handedOff?: boolean;
+  /** The files a hand repair changed. */ files?: readonly string[] }
 type EligibilityArm = "unowned" | "failed" | "past p90" | "open own-red" | "CI hand-off";
 const FLOW_ROUND_STEPS = new Set(["fix.dispatch", "sweep.review_admitted", "review.posted"]);
 
@@ -80,6 +81,8 @@ export interface CauseRules {
   ownerFile?: (rung: number) => string | undefined;
   /** Why this cause is a question for the operator, never a task. */
   question?: string;
+  /** The charges that name one cause a single change could remove, or why there are none. Only those are filed. */
+  sharedCause?: (charges: readonly Charge[]) => { charges: Charge[] } | { none: string };
   /** What the remedy's builder does first, and what the remedy may not do. */
   task: string;
   /** How its effect is measured, in place of the share of PR-hours. */
@@ -790,7 +793,9 @@ export function ladderOf(kind: LadderKind, episodes: Episode[], records: readonl
       ...(ordinaryFlow ? { eligibilityCounts: flowEligibilityCounts(causeEpisodes) } : {}),
       population: candidates.map(p => p.hours), reason: `${price.key} cost ${price.hours.toFixed(2)} PR-hours; owner ${price.owners.join(", ")}`,
       ...(state === "escalate" ? { escalation: rules?.question ?? unverifiable ?? `${rung - 1} remedy rungs did not reduce the share of PR-hours` } : {}) } : undefined;
-    const skipped = action && state === "draft" ? fileable?.(action) : undefined;
+    const shared = action && state === "draft" ? rules?.sharedCause?.(action.charges) : undefined;
+    if (action && shared && "charges" in shared) action.charges = shared.charges;
+    const skipped = shared && "none" in shared ? shared.none : action && state === "draft" ? fileable?.(action) : undefined;
     ladder.push({ cause: price.key, state: skipped === undefined ? state : "skipped", rung, effect, ...(skipped === undefined ? {} : { reason: skipped }) });
     if (action && skipped === undefined) next = action;
   }

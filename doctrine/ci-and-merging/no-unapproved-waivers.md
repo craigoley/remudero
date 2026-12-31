@@ -1,5 +1,5 @@
-- **Never add an advisory ignore, scanner exclusion or gate loosening without the operator's explicit
-  yes; read ALL comments on another session's PR before pushing to it.**
+- **Never add an advisory ignore, scanner exclusion or gate loosening without the operator's
+  explicit yes. Before you push to another session's PR, read all its comments.**
   A red security or policy gate is the operator's call, not the author's. An advisory ignore, a
   scanner exclusion, a lint exemption, a skipped rule or a raised limit each turns a red into a green
   without fixing what the gate measures, so each needs the operator's explicit yes on the PR or in the

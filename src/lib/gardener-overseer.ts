@@ -1,3 +1,4 @@
+import { isQueueJudgeEffectId, QUEUE_JUDGE_NAME } from "./queue-judge-gardener.js";
 import { QUIET_FAILURE_LINE, quietFailureEscalation, quietFailureText, readQuietFailures } from "./gardener-quiet-failures.js";
 import { existsSync, lstatSync, readFileSync, readdirSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -894,7 +895,7 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
   }
   for (const [name, effects] of handoffs) {
     const receipt = receipts.get(name)!;
-    if (effects.some((e) => !state.verdicts.some((v) => v.gardener === name && v.id === e.id) &&
+    if (effects.some((e) => !(name === QUEUE_JUDGE_NAME && isQueueJudgeEffectId(e.id)) && !state.verdicts.some((v) => v.gardener === name && v.id === e.id) &&
       !receipt.folded.has(e.id) && (e.sequence === undefined || e.sequence > receipt.through))) {
       throw new OverseerReceiptUnavailableError(gardenStatePath(deps.stateDir, name));
     }
@@ -1234,8 +1235,11 @@ export function runGardenerOverseer(deps: GardenerOverseerPorts): OverseerPass {
     const pending = state.verdicts.filter((v) => v.gardener === name && (v.sequence ?? 0) > receipt.through && !receipt.folded.has(v.id))
       .slice(0, 200).map((v): GardenEffect => ({ id: v.id, actionClass: v.actionClass, verdict: v.verdict, kind: v.kind, at: v.at, sequence: v.sequence }));
     const existing = readGardenEffects(path);
-    if (pending.length > 0) {
-      if (JSON.stringify(existing) !== JSON.stringify(pending)) writeGardenEffects(path, pending);
+    const own = name === QUEUE_JUDGE_NAME ? existing.filter((e) => isQueueJudgeEffectId(e.id)) : [];
+    // The consumer requires a wholly sequenced or wholly unsequenced batch. Keep our outbox until the judge folds its own batch.
+    const delivery = own.length > 0 ? own : pending;
+    if (delivery.length > 0) {
+      if (JSON.stringify(existing) !== JSON.stringify(delivery)) writeGardenEffects(path, delivery);
     } else if (existing.length > 0) rmSync(path);
   }
 

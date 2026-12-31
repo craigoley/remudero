@@ -1,4 +1,4 @@
-- **A bound that fires on a HEALTHY condition is this repo's recurring defect — before tuning the
+- **A bound that fires on a healthy condition is this repo's recurring defect. Before you tune the
   number, check the population it is meant to separate has ever been observed.** Three instances:
   ci-gate's wait cap sized under the real check wall-clock, a deploy ceiling consumed by a dry-run
   that delivered nothing, and a check-wait bound where 21 of 21 booked PRs later merged.

@@ -15,7 +15,6 @@ import {
 import { gardenLedgerDigests, medianMs, type GardenLedgerReadStats } from "./gardener-runtime.js";
 import { readMainHistory, type MainCommit } from "./main-history.js";
 import { readIncidentLifecycleStore, type IncidentLifecycleRecord } from "./incident-lifecycle.js";
-import { JudgeWorkerFailedError } from "./issue-revalidation-garden.js";
 import type { CapabilityLadder, Mount } from "./mounts.js";
 import { OPENWEIGHT_CONTEXT_WINDOWS, OPENWEIGHT_MAX_COMPLETION_TOKENS, openWeightEffectiveWindow, selectOpenWeightModel } from "./worker-provider.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
@@ -734,7 +733,11 @@ export function scorePrediction(p: Row, ctx: ScoreContext): ScoredOutcome | unde
   return { ...base, verdict: escalations.length + stuck.length + incidents.length === 0 ? "hit" : "miss", observed: { escalations, stuck_prs: stuck, incidents, resolved } };
 }
 
-export const effectIdFor = (o: Pick<ScoredOutcome, "task_id" | "prediction_ts">): string => `queue-judge:effect:${o.task_id}:${o.prediction_ts}`;
+const OWN_EFFECT_PREFIX = "queue-judge:effect:";
+
+export const isQueueJudgeEffectId = (id: string): boolean => id.startsWith(OWN_EFFECT_PREFIX);
+
+export const effectIdFor = (o: Pick<ScoredOutcome, "task_id" | "prediction_ts">): string => `${OWN_EFFECT_PREFIX}${o.task_id}:${o.prediction_ts}`;
 
 /** Deliver a scored hit or miss to the class's Beta record through the gardener's effects file. The overseer
  *  owns sequenced receipts in that file; this producer's are unsequenced, so it never mixes into a sequenced prefix. */
@@ -999,7 +1002,7 @@ export async function queueJudgeInventory(sources: QueueJudgeSources, deps: Pick
     try {
       answer = await sources.judgeText(prompt);
     } catch (e) {
-      deps.log(UNAVAILABLE_STEP, { reason: `judge spawn failed: ${String((e as Error)?.message ?? e)}`, ...(e instanceof JudgeWorkerFailedError ? { worker_subtype: e.subtype } : {}) });
+      deps.log(UNAVAILABLE_STEP, { reason: `judge spawn failed: ${String((e as Error)?.message ?? e)}`, ...(e instanceof RmdError && e.name === "JudgeWorkerFailedError" ? { worker_subtype: e.details?.subtype } : {}) });
       throw new QueueJudgeUnavailableError(`judge spawn failed: ${String((e as Error)?.message ?? e)}`);
     }
     const reading = readQueueJudgeAnswer(answer);

@@ -33,8 +33,8 @@ function daemon(stateDir: string, share?: number) {
     signal.admitted?.();
     started.push(name);
     if (share === undefined) return void releases.push(() => resolve(0));
-    now += 1_000;
-    signal.onCpu?.({ cpuMs: share * 1_000, descendantCpuMs: null });
+    now += 60_000;
+    signal.onCpu?.({ cpuMs: share * 60_000, descendantCpuMs: null });
     resolve(0);
   });
   const run = cpuShareGardenPassSpawn(pass, { load: () => LOADED, nowMs: () => now, stateDir, log: (step, extra) => rows.push({ step, ...extra }) });

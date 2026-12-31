@@ -1,4 +1,4 @@
-import { ledgerRowsFor } from "./ledger-union.js";
+import { ledgerLineDigests, ledgerRowsFor } from "./ledger-union.js";
 import { threadName } from "./thread-names.js";
 import { leftBehindReason } from "./left-behind-work.js";
 import { MODEL_HOST_DEFAULT } from "./secret-boundary.js";
@@ -6,6 +6,7 @@ import { recordCashAccounting, validCashIdentity, cashIdentityMatches, cashEndpo
 import { assertCurrentCanaryPilotReservation, assertCurrentCanaryPilotSettlement,
   reserveCurrentCanaryPilotRequest, settleCurrentCanaryPilotRequest } from "./model-canary-pilot-budget.js";
 import { setTimeout as abortableDelay } from "node:timers/promises";
+import type { RoutingExperimentResult } from "./routing-experiment-result.js";
 import { recordCashRequestEffort, type CashRequestEffortCount } from "./cash-request-effort.js";
 import {
   createWorkerToolLineage, observeWorkerToolLineage, type ReviewerCommandKindCounts, type WorkerToolLineageOptions,
@@ -60,7 +61,7 @@ import { aliasRewriteFields, rewriteAddedTestImports, type AddedTestAliasRewrite
 import { readFileIfExists, writeAtomic } from "./fs-race-safe.js";
 import { seedOf } from "./knowledge-value.js";
 import { CODEX_BALANCED_TREATMENT_MODEL, codexExperimentArmForTask, intentionToTreatRow, latchCodexBalancedGuardrail,
-  experimentArmForTask, experimentDrawSeed, readSolModelExperiment, routingDrawValue, solModelSeatExclusion,
+  experimentArmForTask, experimentDrawSeed, readSolModelExperiment, ROUTING_EXPERIMENTS, routingDrawValue, solModelSeatExclusion,
   SOL_MODEL_ARMS, type RoutingDrawKey, type RoutingDrawSeed, type SolModelExclusion, type SolModelTrialDecision } from "./routing-experiments.js";
 export { routingDrawSeed, routingDrawValue, type RoutingDrawKey, type RoutingDrawSeed } from "./routing-experiments.js";
 import { withFleetCashAllowanceLock } from "./cash-allowance-lock.js";
@@ -751,6 +752,8 @@ export interface RoutingDraw {
 export interface ProviderMixing {
   epsilon: number;
   multipliers: Partial<Record<WorkerProviderId, number>>;
+  /** W1-T12148: each provider's measured advantage on this spawn's pipeline, on top of `multipliers`. Set for the shadow only. */
+  pipelineValue?: Partial<Record<WorkerProviderId, number>>;
 }
 
 function resolveRoutingDraw(source: number | RoutingDrawSeed): { value: number; seed: string; key?: RoutingDrawKey; order?: readonly WorkerProviderId[] } {
@@ -866,7 +869,7 @@ function mixedProbabilities(
   const fallback = known.length > 0 ? known.reduce((sum, value) => sum + value, 0) / known.length : 1;
   const raw = eligible.map((item) => {
     const multiplier = mixing.multipliers[item.provider];
-    return item.allocationWeight * (positive(multiplier) ? multiplier : fallback);
+    return item.allocationWeight * (positive(multiplier) ? multiplier : fallback) * (mixing.pipelineValue?.[item.provider] ?? 1);
   });
   const rawTotal = raw.reduce((sum, value) => sum + value, 0);
   const epsilon = Math.min(Math.max(mixing.epsilon, 0), 1);
@@ -875,6 +878,107 @@ function mixedProbabilities(
     const learned = raw[index] / rawTotal;
     return { headroom, learned, final: (1 - epsilon) * learned + epsilon * headroom };
   });
+}
+
+/** The pipelines a routing experiment measures: the keys of each arm's `pipelines` on its result row. */
+export type RoutingPipeline = keyof RoutingExperimentResult["differences"];
+
+/** W1-T12148: each provider's rate on one pipeline over the mean of the rates, and the result row it came from. */
+export interface PipelineValueAdvantage {
+  multipliers: Partial<Record<WorkerProviderId, number>>;
+  /** `null` when no row could be used: every multiplier is then 1, and `reason` says why. */
+  result: { run_id: string; experiment_id: string; day: string; ts: string; capability: string; effort: string } | null;
+  reason?: "no-pipeline" | "no-concluded-result" | "ledger-unread";
+}
+
+/** The `routing.pipeline_value_shadow` record of an assignment. It changes no routing. */
+export interface PipelineValueShadow extends PipelineValueAdvantage {
+  pipeline: RoutingPipeline | null;
+  /** The provider the auction would have picked with each weight multiplied. */
+  provider: WorkerProviderId;
+  probabilities: { auction: RoutingDraw["probabilities"]; shadow: RoutingDraw["probabilities"] };
+  differs: boolean;
+}
+
+/**
+ * The advantage the newest concluded `routing.experiment.result` row gives each provider on `pipeline`. A review's rate
+ * counts FAILED reviews, so its complement is the measure there. A decided result is written again every day, so
+ * several experiments share the newest day: the spawn's own capability and effort then come first.
+ */
+export function pipelineValueAdvantage(rows: readonly Record<string, unknown>[], pipeline: RoutingPipeline,
+  cell: { capability?: string; effort?: string } = {}): PipelineValueAdvantage {
+  const usable = rows.flatMap((row) => {
+    const result = row.result as Partial<RoutingExperimentResult> | null | undefined;
+    const experiment = ROUTING_EXPERIMENTS.find((candidate) => candidate.id === row.experiment_id);
+    if (row.step !== "routing.experiment.result" || result?.status !== "concluded" || !experiment || !Array.isArray(result.arms)) return [];
+    const rates = Object.entries(experiment.arms).map(([provider, label]) => {
+      const rate = result.arms!.find((arm) => arm?.arm === label)?.pipelines?.[pipeline]?.rate;
+      const measured = typeof rate === "number" && rate >= 0 && rate <= 1;
+      return { provider: provider as WorkerProviderId, rate: !measured ? NaN : pipeline === "review" ? 1 - rate : rate };
+    });
+    const mean = rates.reduce((sum, entry) => sum + entry.rate, 0) / rates.length;
+    if (!(mean > 0)) return []; // An arm with no rate, or no success in either arm, shows no advantage.
+    const { capability, effort } = experiment;
+    return [{
+      ownCell: Number(capability === cell.capability && effort === cell.effort),
+      multipliers: Object.fromEntries(rates.map((entry) => [entry.provider, entry.rate / mean])),
+      result: { run_id: String(row.run_id), experiment_id: experiment.id, day: String(row.day), ts: String(row.ts), capability, effort },
+    }];
+  });
+  const [newest] = usable.sort((a, b) => b.result.day.localeCompare(a.result.day) || b.ownCell - a.ownCell || b.result.ts.localeCompare(a.result.ts));
+  return newest ? { multipliers: newest.multipliers, result: newest.result } : { multipliers: {}, result: null, reason: "no-concluded-result" };
+}
+
+/** Results are written once a UTC day, so a process reads them again at most hourly. */
+const PIPELINE_VALUE_CACHE_MS = 3_600_000;
+/** A decided result is written again every day; a week allows for a measurement pass that did not run. */
+const PIPELINE_VALUE_WINDOW_MS = 7 * 86_400_000;
+const pipelineValueReads = new Map<string, { atMs: number; rows: Promise<Array<Record<string, unknown>> | undefined> }>();
+
+/** The last week's result rows, or undefined when a file that exists could not be read: it may hold the newest one. */
+async function readPipelineValueRows(stateDir: string, nowMs: number): Promise<Array<Record<string, unknown>> | undefined> {
+  const steps = ["routing.experiment.result"];
+  try {
+    const { rows, unread } = await ledgerRowsFor(stateDir, { steps, since: fixedClock(nowMs - PIPELINE_VALUE_WINDOW_MS).iso() },
+      { rotationLines: ledgerLineDigests(stateDir, { holder: "worker-provider.pipeline-value", version: "1", steps }) });
+    const missed = unread.filter((path) => existsSync(path));
+    if (missed.length === 0) return rows;
+    console.error(JSON.stringify({ event: "worker.pipeline_value_unread", unread: missed }));
+  } catch (error) {
+    console.error(JSON.stringify({ event: "worker.pipeline_value_unread", reason: String((error as Error)?.message ?? error).slice(0, 300) }));
+  }
+  return undefined;
+}
+
+/** {@link pipelineValueAdvantage} from the ledger. It never throws: a shadow must not cost a spawn. */
+export async function readPipelineValueAdvantage(stateDir: string, pipeline: RoutingPipeline | null,
+  cell: { capability?: string; effort?: string }, nowMs: number): Promise<PipelineValueAdvantage> {
+  if (pipeline === null) return { multipliers: {}, result: null, reason: "no-pipeline" };
+  let read = pipelineValueReads.get(stateDir);
+  if (!read || Math.abs(nowMs - read.atMs) >= PIPELINE_VALUE_CACHE_MS) {
+    read = { atMs: nowMs, rows: readPipelineValueRows(stateDir, nowMs) };
+    pipelineValueReads.set(stateDir, read);
+  }
+  const rows = await read.rows;
+  if (rows) return pipelineValueAdvantage(rows, pipeline, cell);
+  if (pipelineValueReads.get(stateDir) === read) pipelineValueReads.delete(stateDir);
+  return { multipliers: {}, result: null, reason: "ledger-unread" };
+}
+
+/**
+ * W1-T12148: the selection {@link selectWorkerProvider} would make with each weight multiplied by the provider's
+ * measured advantage. `mixing` is the auction's own, when the fix learner shaped it. With no result it is the same call.
+ */
+export function pipelineValueShadowSelection(
+  capacities: ProviderCapacity[],
+  reservePercent: number,
+  draw: number | RoutingDrawSeed,
+  advantage: PipelineValueAdvantage,
+  timing?: ProviderHeadroomTiming,
+  mixing?: ProviderMixing,
+): ProviderSelection {
+  const valued = advantage.result ? { ...(mixing ?? { epsilon: 0, multipliers: {} }), pipelineValue: advantage.multipliers } : mixing;
+  return selectWorkerProvider(capacities, reservePercent, draw, valued, timing);
 }
 
 /**
