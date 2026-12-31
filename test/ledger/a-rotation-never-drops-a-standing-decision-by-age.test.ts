@@ -84,8 +84,8 @@ test("protected rows that alone fill the file are kept and reported with room le
 test("the list of droppable steps holds only retained steps, each with its reason", () => {
   // A step joins this list only with the reader checked: losing its rows may not loosen a decision.
   assert.deepEqual([...ledger.AGE_SHED_LEDGER_STEPS.keys()].sort(), [
-    "daemon.boot_phases", "daemon.freshness_decision", "implement.preopen_gate", "inbox.draft_account",
-    "inbox.draft_shortlist_recall", "review.unwired_advisory",
+    "automerge.plan_pr_mergeability_settled", "daemon.boot_phases", "daemon.freshness_decision",
+    "implement.preopen_gate", "inbox.draft_account", "inbox.draft_shortlist_recall", "review.unwired_advisory",
   ]);
   for (const [step, reason] of ledger.AGE_SHED_LEDGER_STEPS) {
     assert.ok(ledger.DECISION_RELEVANT_LEDGER_STEPS.has(step), step);
