@@ -206,13 +206,13 @@ test("a rebuild of a new instance creates its file and a non-core instance needs
 
 test("switch writes the file atomically and appends a read_model.switch row", (t) => {
   const stateDir = scratch(t, "read-model-cli-switch");
-  assert.deepEqual(readReadModelSwitches(stateDir), { projector: "on", views: {} }, "no file means everything on");
+  assert.deepEqual(readReadModelSwitches(stateDir), { projector: "on", views: {} }, "no file means no view overrides");
   assert.equal(run(stateDir, ["switch", "now", "shadow"]).code, 0);
   assert.equal(run(stateDir, ["switch", "projector", "off"]).code, 0);
   assert.deepEqual(JSON.parse(readFileSync(readModelSwitchesPath(stateDir), "utf8")), { projector: "off", views: { now: "shadow" } });
   assert.deepEqual(readdirSync(join(stateDir, "read-model")), ["switches.json"], "no staging file is left behind");
   const rows = rowsOf(stateDir, READ_MODEL_SWITCH_STEP);
-  assert.deepEqual(rows.map((r) => [r.target, r.previous, r.mode]), [["now", "serve", "shadow"], ["projector", "on", "off"]]);
+  assert.deepEqual(rows.map((r) => [r.target, r.previous, r.mode]), [["now", "off", "shadow"], ["projector", "on", "off"]]);
   assert.ok(typeof rows[0]!.actor === "string", "the row names its actor");
 
   assert.equal(run(stateDir, ["switch", "projector", "shadow"]).code, 2);
@@ -221,6 +221,31 @@ test("switch writes the file atomically and appends a read_model.switch row", (t
   const broken = run(stateDir, ["switch", "now", "off"]);
   assert.equal(broken.code, 1);
   assert.match(broken.err.join(), /is unreadable/);
+});
+
+test("W1-T18499 criterion 1: a view that starts dark switches from off", (t) => {
+  const stateDir = scratch(t, "read-model-cli-dark-view");
+  assert.deepEqual(run(stateDir, ["switch", "host", "shadow"]), {
+    code: 0, out: ["read-model switch host: off -> shadow"], err: [],
+  });
+  assert.deepEqual(rowsOf(stateDir, READ_MODEL_SWITCH_STEP).map((row) => row.previous), ["off"]);
+});
+
+test("W1-T18499 criterion 2: a view served by default switches from serve", (t) => {
+  const stateDir = scratch(t, "read-model-cli-served-view");
+  assert.deepEqual(run(stateDir, ["switch", "agent", "shadow"]), {
+    code: 0, out: ["read-model switch agent: serve -> shadow"], err: [],
+  });
+  assert.deepEqual(rowsOf(stateDir, READ_MODEL_SWITCH_STEP).map((row) => row.previous), ["serve"]);
+});
+
+test("W1-T18499 criterion 3: a view with a switch entry keeps its label", (t) => {
+  const stateDir = scratch(t, "read-model-cli-set-view");
+  assert.equal(run(stateDir, ["switch", "agent", "auto"]).code, 0);
+  assert.deepEqual(run(stateDir, ["switch", "agent", "off"]), {
+    code: 0, out: ["read-model switch agent: auto -> off"], err: [],
+  });
+  assert.deepEqual(rowsOf(stateDir, READ_MODEL_SWITCH_STEP).at(-1)?.previous, "auto");
 });
 
 test("status reports lag counts quarantine size lease and the last check per instance", (t) => {

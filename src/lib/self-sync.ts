@@ -1,5 +1,5 @@
 import { execFile, execFileSync, spawn } from "node:child_process";
-import { closeSync, existsSync, openSync, realpathSync, unlinkSync, writeFileSync } from "node:fs";
+import { closeSync, existsSync, openSync, realpathSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { constants as osConstants, hostname } from "node:os";
 import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -400,7 +400,9 @@ function assessCliAdvance(
   return merge();
 }
 
-function staleSelfSyncHolder(raw: string): boolean {
+export const SELF_SYNC_LOCK_GRACE_MS = 2000;
+
+function staleSelfSyncHolder(raw: string, lockPath: string): boolean {
   try {
     const holder = JSON.parse(raw);
     return Number.isSafeInteger(holder?.pid) && holder.pid > 0 &&
@@ -408,7 +410,14 @@ function staleSelfSyncHolder(raw: string): boolean {
       isHolderStale(holder, { isPidAlive: defaultIsPidAlive });
   } catch (err) {
     // A contender can observe the exclusive file before its owner writes the holder.
-    if (err instanceof SyntaxError) return false;
+    if (err instanceof SyntaxError) {
+      try {
+        return systemClock.now() - statSync(lockPath).mtimeMs > SELF_SYNC_LOCK_GRACE_MS;
+      } catch (statError) {
+        if ((statError as NodeJS.ErrnoException).code === "ENOENT") return false;
+        throw statError;
+      }
+    }
     throw err;
   }
 }
@@ -421,7 +430,7 @@ function claimSelfSyncLock(lockPath: string, wait: () => boolean): void {
       fd = openSync(lockPath, "wx", 0o600);
     } catch (err) {
       if ((err as NodeJS.ErrnoException).code !== "EEXIST") throw err;
-      reclaimStaleLock(lockPath, { parseHolder: raw => raw, isStale: staleSelfSyncHolder });
+      reclaimStaleLock(lockPath, { parseHolder: raw => raw, isStale: raw => staleSelfSyncHolder(raw, lockPath) });
       continue;
     }
     try {
