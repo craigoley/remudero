@@ -861,7 +861,7 @@ export function realArmDeps(
     },
     armAuto: (prUrl, expectedHead) => {
       assertLiveWriteAllowed("gh-pr-merge", `arming auto-merge on ${prUrl}`);
-      const head = securityMergeHead(prUrl, readSecurity) ?? expectedHead;
+      const head = securityMergeHead(prUrl, readSecurity, expectedHead) ?? expectedHead;
       const write = () => {
         assertConfiguredMergeUnheld(prUrl, loadConfigImpl);
         return runGh(["pr", "merge", prUrl, "--auto", "--squash", ...(head ? ["--match-head-commit", head] : [])], {
@@ -905,7 +905,7 @@ export function realArmDeps(
     mergeQueue: (prUrl) => runStepsSync(cachedMergeQueueSteps(prUrl, ghJson)),
     enqueue: (prUrl, expectedHead) => {
       assertLiveWriteAllowed("gh-pr-merge", `adding ${prUrl} to the merge queue`);
-      const head = securityMergeHead(prUrl, readSecurity) ?? expectedHead;
+      const head = securityMergeHead(prUrl, readSecurity, expectedHead) ?? expectedHead;
       const write = () => {
         assertConfiguredMergeUnheld(prUrl, loadConfigImpl);
         return runGh(["pr", "merge", prUrl, ...(head ? ["--match-head-commit", head] : [])], { encoding: "utf8", stdio: "pipe" });
@@ -986,7 +986,7 @@ export function realArmDepsAsync(loadConfigImpl: typeof loadConfig = loadConfig,
     sleep: async (ms) => { if (ms > 0) await delay(ms); },
     armAuto: async (prUrl, expectedHead) => {
       assertLiveWriteAllowed("gh-pr-merge", `arming auto-merge on ${prUrl}`);
-      const head = await securityMergeHeadAsync(prUrl) ?? expectedHead;
+      const head = await securityMergeHeadAsync(prUrl, undefined, expectedHead) ?? expectedHead;
       await observeSelectedMode(qualification, "arm", () => {
         assertConfiguredMergeUnheld(prUrl, loadConfigImpl);
         return ghTextAsync(["pr", "merge", prUrl, "--auto", "--squash", ...(head ? ["--match-head-commit", head] : [])]);
@@ -1009,7 +1009,7 @@ export function realArmDepsAsync(loadConfigImpl: typeof loadConfig = loadConfig,
     ...(isTestRunner() ? {} : mergedHeadDeps(loadConfigImpl)),
     enqueue: async (prUrl, expectedHead) => {
       assertLiveWriteAllowed("gh-pr-merge", `adding ${prUrl} to the merge queue`);
-      const head = await securityMergeHeadAsync(prUrl) ?? expectedHead;
+      const head = await securityMergeHeadAsync(prUrl, undefined, expectedHead) ?? expectedHead;
       await observeSelectedMode(qualification, "queue", () => {
         assertConfiguredMergeUnheld(prUrl, loadConfigImpl);
         return ghTextAsync(["pr", "merge", prUrl, ...(head ? ["--match-head-commit", head] : [])]);
