@@ -111,6 +111,11 @@
 # presence is printed. The operator mints it ONCE (this script never generates or prints it):
 #   umask 077; openssl rand -hex 32 > ~/.config/remudero/incident-ingest-token
 # and gives the same value to the console's and site's Vercel env as RMD_INCIDENT_INGEST_TOKEN.
+#
+# W1-T2867: THE DEPLOYMENT CAPABILITY KEY. Serve signs an operator-confirmed recycle request with it and
+# deploy/deployment-supervisor.sh verifies that signature. MOUNTED INTO THIS CONTAINER ONLY, read-only: the
+# daemon shares the state directory the request lands in, so without the key it cannot forge one.
+# deploy/install-deployment-supervisor.sh --install mints it; absent, the console's action stays disabled.
 set -euo pipefail
 
 registry_shadow_observe() { :; }
@@ -185,6 +190,7 @@ OPERATOR_IDENTITY_FILE="${RMD_OPERATOR_IDENTITY_FILE:-${HOME:-/root}/.config/rem
 OPERATOR_IDENTITY_MOUNT_DEST="/home/node/.rmd-operator-identity.json"
 INGEST_TOKEN_PATH="${RMD_INCIDENT_INGEST_TOKEN_PATH:-${HOME:-/root}/.config/remudero/incident-ingest-token}"
 INGEST_TOKEN_MOUNT_DEST="/home/node/.rmd-incident-ingest-token"
+DEPLOY_CAPABILITY_KEY_MOUNT_DEST="/home/node/.rmd-deployment-capability.key"
 # W1-T2778: one file, never the daemon's whole credential directory. The host-side source is
 # resolved after GH_APP_* capture because a captured value names the daemon container's namespace.
 APP_PRIVATE_KEY_MOUNT_DEST="/home/node/.rmd-github-app-private-key.pem"
@@ -893,6 +899,16 @@ else
   echo "  Not a refusal. Mint it once with the command in this script's header, or set RMD_INCIDENT_INGEST_TOKEN_PATH." >&2
 fi
 
+# ── 4g. DEPLOYMENT CAPABILITY KEY (W1-T2867) — as 4e: mounted when present, presence only printed ──
+DEPLOY_CAPABILITY_ARGS=()
+DEPLOY_CAPABILITY_KEY_PATH="${RMD_DEPLOY_CAPABILITY_KEY_PATH:-${HOME:-/root}/.config/remudero/deployment-capability-${INSTANCE_NAME:-core}.key}"
+if [ -f "${DEPLOY_CAPABILITY_KEY_PATH}" ]; then
+  DEPLOY_CAPABILITY_ARGS=(-v "${DEPLOY_CAPABILITY_KEY_PATH}:${DEPLOY_CAPABILITY_KEY_MOUNT_DEST}:ro" -e "RMD_DEPLOY_CAPABILITY_KEY_FILE=${DEPLOY_CAPABILITY_KEY_MOUNT_DEST}")
+  echo "serve-container: deployment capability key ${DEPLOY_CAPABILITY_KEY_PATH} -> ${DEPLOY_CAPABILITY_KEY_MOUNT_DEST} (read-only, content never printed)"
+else
+  echo "serve-container: NOTE — no deployment capability key at ${DEPLOY_CAPABILITY_KEY_PATH}; the console's deployment action stays disabled." >&2
+fi
+
 # ── 5. AN EXISTING CONTAINER IS NEVER SILENTLY REPLACED ─────────────────────────────────────────
 # Replacing the console is a deliberate act: it is frequently the only surface an operator has on a
 # fleet they are away from, and this script is also the natural thing to re-run "just to check".
@@ -1062,6 +1078,7 @@ RUN_ARGS=(
   "${SERVE_HOOK_PORT_ARGS[@]+"${SERVE_HOOK_PORT_ARGS[@]}"}"
   "${OPERATOR_IDENTITY_ARGS[@]+"${OPERATOR_IDENTITY_ARGS[@]}"}"
   "${INGEST_TOKEN_ARGS[@]+"${INGEST_TOKEN_ARGS[@]}"}"
+  "${DEPLOY_CAPABILITY_ARGS[@]+"${DEPLOY_CAPABILITY_ARGS[@]}"}"
   "${SERVE_GENS_ARGS[@]+"${SERVE_GENS_ARGS[@]}"}"
   "${SCRATCH_ARGS[@]+"${SCRATCH_ARGS[@]}"}"
 )

@@ -1,15 +1,16 @@
 import assert from "node:assert/strict";
 import { createHash, generateKeyPairSync, sign } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { AddressInfo } from "node:net";
 import { declaredConsoleRoutes } from "#test/helpers/declared-routes.js";
 import { buildServeServer, type ServeDeps } from "#src/lib/serve.js";
 import { OPERATOR_SESSION_HEADER } from "#src/lib/service.js";
 import type { IssueCloser } from "#src/lib/panel-actions.js";
 import { drainNowFilePath, kickFilePath, pauseFilePath, pendingPrActions, quietHoursFilePath, stopFilePath } from "#src/lib/fleet-control.js";
+import { deploymentPaths } from "#src/lib/deployment-control.js";
 import type { Plan } from "#src/lib/plan.js";
 import type { GitHub } from "#src/lib/status.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
@@ -337,6 +338,7 @@ const COVERED: ReadonlySet<string> = new Set([
   "POST /v1/products/evaluation",
   "POST /v1/control/assistant-action",
   "POST /v1/control/stop",
+  "POST /v1/deployment/request",
   "POST /v1/control/resume",
   "POST /v1/control/pause",
   "POST /v1/quiet-hours",
@@ -387,7 +389,11 @@ function planOf(): Plan {
  * difference is the whole instrument: a misrooted route writes into the other one and every
  * assertion below notices.
  */
-async function withProductionServer<T>(fn: (h: Harness) => Promise<T>, operator = false, stepUp = false): Promise<T> {
+async function withProductionServer<T>(
+  fn: (h: Harness) => Promise<T>,
+  operator = false,
+  stepUp = false,
+): Promise<T> {
   const fleetRoot = mkdtempSync(join(tmpdir(), "rmd-wiring-fleet-"));
   const questionsRoot = mkdtempSync(join(tmpdir(), "rmd-wiring-questions-"));
   const ledgerRoot = mkdtempSync(join(tmpdir(), "rmd-wiring-ledger-"));
@@ -443,11 +449,12 @@ async function withProductionServer<T>(fn: (h: Harness) => Promise<T>, operator 
 
   const server = buildServeServer(deps);
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
-  const port = (server.address() as AddressInfo).port;
+  const port = (server.address() as AddressInfo | null)?.port;
   try {
     return await fn({ deps, base: `http://127.0.0.1:${port}`, fleetRoot, questionsRoot, ledgerPath, closed, operatorSession });
   } finally {
-    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+    await new Promise<void>((resolve, reject) => server.close(error =>
+      error ? reject(error) : resolve()));
     for (const root of [fleetRoot, questionsRoot, ledgerRoot]) rmSync(root, { recursive: true, force: true });
   }
 }
@@ -512,6 +519,7 @@ test("W1-T10772: accepted guidance survives a serving generation switch", async 
 
 /** HIGH-tier routes also need the server-issued second factor — confirm, then replay with it. */
 const HIGH_TIER = new Set([
+  "/v1/deployment/request",
   "/v1/manual/approve",
   "/v1/drain/kick",
   "/v1/drain/run",
@@ -847,6 +855,27 @@ test("GET /v1/control/assistant-action/discovery is served over the fleet root's
     assert.ok(!existsSync(join(h.questionsRoot, "state", "assistant-control-actions")), "the served route reads the fleet root's store only");
     assert.equal(ledgerSteps(h.ledgerPath).filter((row) => row.step === "panel.pause_requested").length, 1, "discovery dispatched nothing");
   }, true);
+});
+
+test("POST /v1/deployment/request reads deployment readiness under fleetControlRoot", async () => {
+  await withProductionServer(async (h) => {
+    const fleet = deploymentPaths(h.fleetRoot);
+    mkdirSync(fleet.dir);
+    writeFileSync(fleet.beat, "");
+    writeFileSync(fleet.readiness, JSON.stringify({
+      version: 1, state: "build_pending", actionable: false, reason: "tag-not-published",
+    }));
+
+    const response = await post(h.base, "/v1/deployment/request", {
+      sha: "a".repeat(40), digest: `sha256:${"b".repeat(64)}`,
+    });
+    assert.equal(response.status, 409);
+    assert.deepEqual(await response.json(), {
+      error: "deployment_not_ready", state: "build_pending", reason: "tag-not-published",
+    });
+    assert.equal(existsSync(fleet.request), false);
+    assert.equal(existsSync(deploymentPaths(h.questionsRoot).request), false);
+  });
 });
 
 test("POST /v1/control/stop writes the stop flag under fleetControlRoot, not questionsRoot", async () => {

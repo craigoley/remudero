@@ -105,6 +105,7 @@ import { buildRecentRoute, buildStatusRoute, buildStatusStream, createBoardSnaps
 import { BOARD_PROJECTION_IDLE_INTERVAL_MS } from "./board-worker.js";
 import { buildBatchedGithub, type GhFailureReason, type GitHub } from "./status.js";
 import { fleetRuntimeHealthTelemetry, readFleetRuntimeHealth, type FleetRuntimeHealth } from "./fleet-runtime-health.js";
+import { buildDeploymentRequestRoute, deploymentCard, readDeploymentReadiness } from "./deployment-control.js";
 import { buildInstanceGatewayRoutes, CORE_INSTANCE, DEFAULT_INSTANCE_STATE_BASE, instanceStateRoot, livenessInstances, watchInstanceLiveness, type InstanceGatewayOptions } from "./instance-gateway.js";
 import { createReadModelWorker, READ_MODEL_VIEWS, versionsReadViews, type ReadModelInstance, type ReadModelWorkerHandle, type ReadModelWorkerOptions } from "./read-model-worker.js";
 import { createRetirementReadTracker, CONSOLE_CACHED_READ_PATHS, ROUTE_READS_STEP, buildRouteReadsRoute, createRouteReadRollup, type RouteReadRollup } from "./route-read-rollup.js";
@@ -870,6 +871,35 @@ function runtimeHealthFor(deps: ServeDeps, nowMs: number): FleetRuntimeHealth {
   return inject ? inject(deps.fleetControlRoot, nowMs) : readFleetRuntimeHealth(deps.fleetControlRoot, nowMs);
 }
 
+/** Live deployment state belongs to the delivered status, including warm and restored snapshots. */
+function withDeploymentCard(route: Route, deps: ServeDeps): Route {
+  return {
+    ...route,
+    handler: async (req, res, ctx) => {
+      // Negotiate the complete representation once the live card has been added.
+      const statusRequest = Object.create(req) as typeof req;
+      statusRequest.headers = { ...req.headers, "if-none-match": undefined, "accept-encoding": undefined };
+      const buffer = new RouteResponseBuffer();
+      await route.handler(statusRequest, buffer as unknown as import("node:http").ServerResponse, ctx);
+      const nowMs = systemClock.now();
+      const snapshot = buffer.buffered(nowMs);
+      if (snapshot.status !== 200 || !/application\/json/i.test(snapshot.headers["content-type"] ?? "")) {
+        res.writeHead(snapshot.status, snapshot.headers);
+        res.end(snapshot.body);
+        return;
+      }
+      const { staleness, ...status } = JSON.parse(snapshot.body) as { staleness: ConsoleResponseStaleness };
+      const deployment = deploymentCard(deps.fleetControlRoot, readDeploymentReadiness(deps.fleetControlRoot, nowMs), runtimeHealthFor(deps, nowMs));
+      const body = JSON.stringify({ ...status, deployment });
+      const headers = snapshot.headers;
+      const etag = headers.etag ? snapshotEtag(body) : undefined;
+      delete headers["content-length"];
+      delete headers.etag;
+      writeBufferedResponse(req, res, { ...snapshot, body, etag, jsonObject: true }, staleness);
+    },
+  };
+}
+
 /** W1-T2858: `GET /v1/status` gains `fleetRuntimeHealth`, the host heartbeat's runtime-contract verdict
  *  (`healthy` | `drift` | `unknown`): one local file read, no Docker or GitHub. */
 export function withFleetRuntimeHealth(route: Route, read: (nowMs: number) => FleetRuntimeHealth): Route {
@@ -981,14 +1011,19 @@ export function boundConsoleReadRoute(
 ): Route {
   if (route.method !== "GET" || route.scope !== "read" || !CONSOLE_CACHED_READ_PATHS.has(route.path)) return route;
   const fallbackBody = (staleness: ConsoleResponseStaleness) => fallbackBodyForCachedRead(route.path, deps, staleness);
+  const status = route.path === "/v1/status";
+  const deliver = (handler: Route["handler"]): Route => {
+    const cached = { ...route, handler };
+    return status && options.instance === undefined ? withDeploymentCard(cached, deps) : cached;
+  };
   // W1-T5175: a drop rebuilds the cache WITHOUT restoring from disk what the drop just shed.
   const cache = (afterDrop: boolean) =>
     createConsoleSnapshotCache(route, { ...options, ...(afterDrop ? { store: withoutRestore(options.store) } : {}), budgetMs, fallbackBody,
-      ...(route.path === "/v1/status" ? { sharedBody: statusBodyWithoutReader } : {}) }).handler;
-  if (!memory) return { ...route, handler: cache(false) };
+      ...(status ? { sharedBody: statusBodyWithoutReader } : {}) }).handler;
+  if (!memory) return deliver(cache(false));
   const droppable = droppableRouteCache(`legacy-cache:${memory.scope}:${route.path}`, LEGACY_CACHE_VIEWS[route.path], cache);
   memory.registry.add(droppable.holder);
-  return { ...route, handler: droppable.handler };
+  return deliver(droppable.handler);
 }
 
 /** W1-T7390: reuse an instance's fresh view before entering the legacy cache or ledger fold. */
@@ -3180,6 +3215,8 @@ function assembleServeRoutes(
       ledgerPath: deps.ledgerPath,
       now: deps.providerRouting?.now,
     }),
+    // W1-T2867: records an operator's signed recycle request; deploy/deployment-supervisor.sh acts on it.
+    buildDeploymentRequestRoute(deps.fleetControlRoot),
     buildControlStatusRoute(controlStatusDeps),
     buildPauseRoute(fleetControlDeps),
     buildResumeRoute(fleetControlDeps),

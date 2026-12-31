@@ -1184,9 +1184,46 @@ export interface components {
         state: "running" | "stalled" | "unreadable";
       };
       fleetRuntimeHealth?: FleetRuntimeHealth;
+      deployment?: DeploymentCard;
       /** W1-T5373: the needs-you composite's decision count, spliced by src/lib/serve.ts's `withStatusNeedsYou` through the shared `consumeHumanGateCounts`; the same number the nav badge's `inbox.decisions` and the composite's `needsYou` report. Never derived from `counts.blocked`. */
       needsYou?: HumanGateCountSummary;
       staleness?: ConsoleResponseStaleness;
+    };
+    DeploymentTarget: {
+      sha: string;
+      digest: string;
+    };
+    /** Host-published daemon image readiness and the operator confirmation action. */
+    DeploymentCard: {
+      title: string;
+      state: "current" | "build_pending" | "ready" | "deploying" | "succeeded" | "failed" | "unknown";
+      reason?: string;
+      sha?: string;
+      digest?: string;
+      observedAt?: string;
+      nextCheckAt?: string;
+      runtimeAlert?: {
+        severity: "critical";
+        title: string;
+        detail: string;
+        remedy: string;
+      };
+      action: {
+        enabled: boolean;
+        method: "POST";
+        path: string;
+        /** Use these exact bytes as the confirmation payload and subsequent request body. */
+        payload?: string;
+        confirm?: string;
+        disabledReason?: string;
+      };
+      lastReceipt?: {
+        outcome: "succeeded" | "failed" | "refused";
+        finishedAt: string;
+        sha?: string;
+        digest?: string;
+        reason?: string;
+      };
     };
     /** W1-T2858: the host heartbeat's runtime-contract verdict (src/lib/fleet-runtime-health.ts), read from shared state and spliced by src/lib/serve.ts's `withFleetRuntimeHealth`. `unknown` (with `reason`) is a missing, malformed, future-version, stale or unmeasured snapshot -- never a healthy reading. Carries destinations and reason codes only: no host paths, credential or config contents. */
     FleetRuntimeHealth: {
@@ -9731,6 +9768,33 @@ export interface paths {
           "401": Error;
           "403": Error;
           "404": Error;
+        };
+    };
+  };
+  "/v1/deployment/request": {
+    post: {
+      responses: {
+          "202": {
+            ok: boolean;
+            requested: DeploymentTarget;
+            expiresAt: string;
+          };
+          "400": Error;
+          "401": Error;
+          "403": HighTierRefusal;
+          "409": {
+            error: string;
+            state?: string;
+            reason?: string;
+          };
+          "413": {
+            error: "request_body_too_large";
+            max_bytes: 512;
+          };
+          "503": {
+            error: string;
+            reason: string;
+          };
         };
     };
   };
