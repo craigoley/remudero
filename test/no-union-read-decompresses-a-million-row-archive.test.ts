@@ -180,7 +180,7 @@ test("a legacy oversized merged archive is left intact when its selected split c
   assert.ok(rotationNames.every((name) => memory.files.has(joinPath(STATE_DIR, name))), "ordinary rotations remain for later passes");
 });
 
-test("an oversized prior archive part remains selectable for re-splitting beside a sibling", () => {
+test("an oversized prior archive part is deferred beside a sibling", () => {
   const firstName = compactedArchiveName("2026-08-01T08:00:00.000Z").replace(
     ".ndjson.gz",
     "-part-000001.ndjson.gz",
@@ -211,10 +211,10 @@ test("an oversized prior archive part remains selectable for re-splitting beside
 
   assert.deepEqual(
     selection.sources.map((entry) => entry.path),
-    [joinPath(STATE_DIR, firstName)],
-    "an over-ceiling part must be selected alone so this pass can split it again",
+    [],
+    "a split of an over-ceiling part never lowers the count, so no pass takes it (W1-T13385)",
   );
-  assert.equal(selection.sizeSkippedCount, 1, "only the sibling is deferred while the oversized part is repaired");
+  assert.equal(selection.sizeSkippedCount, 2, "the oversized part and its unpaired sibling are both deferred");
 });
 
 test("invalid decompressed-size measurements refuse source selection", () => {
@@ -315,6 +315,8 @@ test("an unrepresentable single row refuses before replacing or removing its sou
   const tooWide = JSON.stringify({ ts: "2026-08-01T00:00:00.000Z", step: "run.start", run_id: "WIDE", task_id: "T", padding: "x".repeat(TEST_LIMIT) });
   const name = compactedArchiveName("2026-08-01T00:00:00.000Z");
   const memory = memoryFs({ [joinPath(STATE_DIR, name)]: gzipRows([tooWide]) });
+  // The trailer states a small size, so the pass still takes the archive; a stated size over the ceiling only defers it.
+  memory.fs.gzipTrailerSizeOf = () => 1;
   const before = memory.files.get(joinPath(STATE_DIR, name))!.toString("base64");
 
   const result = run(memory, TEST_LIMIT);

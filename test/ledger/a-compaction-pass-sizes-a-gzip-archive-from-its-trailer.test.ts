@@ -160,8 +160,8 @@ test("W1-T13414 criterion 2: both writers record the inflated length and an over
   }
   assert.equal(repair.code, 0, repair.errors.join("\n"));
   assert.equal(repair.report?.eligibleCount, 5);
-  assert.equal(repair.report.sizeSkippedCount, 4, "the oversized merged archive is selected alone");
-  assert.equal(oversizedInflations, 1, "the repair inflates the archive only to read its rows");
+  assert.equal(repair.report.sizeSkippedCount, 1, "only the oversized merged archive is deferred");
+  assert.equal(oversizedInflations, 0, "its trailer is enough: a deferred archive is never inflated");
 });
 
 test("W1-T13414 criterion 3: a wrong trailer is reported and the pass writes only bounded archives with all the rows", t => {
@@ -193,7 +193,8 @@ test("W1-T13414 criterion 3: a selected cut gzip is named and compaction leaves 
   const name = compactedArchiveName(at);
   const cut = gzipSync(row(at, "cut")).subarray(0, -2);
   writeFileSync(join(dir, name), cut);
-  const { code, errors } = pass(dir, 1024);
+  // The cut moves the trailer, so it reads as a huge size: a lower ceiling would only defer the archive (W1-T13385).
+  const { code, errors } = pass(dir, 0xffff_ffff);
   assert.equal(code, 1);
   assert.ok(errors.some(line => line.includes(name) && line.includes("inflated size unavailable")
     && line.includes(`trailer ${cut.readUInt32LE(cut.length - 4)} bytes`)), errors.join("\n"));
