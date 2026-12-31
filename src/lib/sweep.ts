@@ -183,7 +183,7 @@ import { sameHost } from "./host-identity.js";
 import { fileDigestsOnThread } from "./file-digests.js";
 import { reclaimStaleLock, realWriteAtomicIo, writeAtomic } from "./fs-race-safe.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "./poll-interval.js";
-import { appendLedger, appendLedgerWhole, isRealStrike, type LedgerLine, MAX_RETAINED_LINES_PER_STEP, REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
+import { appendLedger, appendLedgerWhole, deriveLedgerActor, isRealStrike, type LedgerLine, MAX_RETAINED_LINES_PER_STEP, REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
 import { LEDGER_SECURITY_PRODUCER_LOCK_SUFFIX } from "./ledger-path.js";
 import { appendOperatorNote, loadOperatorNoteRows, loadOperatorNotesForTask, operatorNoteStore, type OperatorNoteEntry } from "./operator-notes.js";
 import {
@@ -44292,6 +44292,8 @@ export function createEscalationTriageHistoryReader(
     return buf;
   };
   const union = createIncrementalLedgerUnion({ ...identity, rawPattern, packBy: slice.packBy, strictFileIdentity: slice.strictFileIdentity,
+    // A run child asks about its own pull request and ends; the daemon asks about every open one for as long as it runs.
+    keepOnlyAsked: () => deriveLedgerActor() === "run_child",
     verifyRotationContents: slice.verifyCurrentRotationContents,
     // The next pass then loads every rotation off the loop again, rather than leaving the union to read them on it.
     onForget: () => {

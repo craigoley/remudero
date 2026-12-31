@@ -3112,6 +3112,8 @@ interface IncrementalUnionState {
   /** W1-T18941: the texts of every row above, and how many rows left since they were started. */
   texts: KeptTexts;
   leftRows: number;
+  /** With `keepOnlyAsked`: the keys whose rows the parts above hold. They hold no other row that has a key. */
+  ownKeys?: ReadonlySet<string>;
   /** Rotation path to the strict stat key at which this reader last hashed its bytes and found them unchanged. */
   verified?: Map<string, string>;
 }
@@ -3166,6 +3168,10 @@ export function createIncrementalLedgerUnion(
     /** W1-T19044: the keys a caller can ask for a row by (`onlyKeys`). Each rotation's rows are then kept compressed, and
      *  a read opens only the rotations that hold an asked key. Rows without a key stay open and go to every caller. */
     packBy?: RowKeys;
+    /** With `packBy`: whether this process asks about one or two subjects and then ends. Packing a rotation costs more than the
+     *  rows of those subjects take, so only the rows that a caller asked for are kept, open. A key not asked for before reads the
+     *  rotations again. */
+    keepOnlyAsked?: () => boolean;
     /** Runs as the union forgets, so that an owner that tracks what the union holds starts over with it. Returns the
      *  milliseconds the owner spent loading for the union since the last time. */
     onForget?: () => number },
@@ -3223,7 +3229,12 @@ export function createIncrementalLedgerUnion(
     // `stepMatches` still decides. A line not framed as `{...}` is parsed too, so `torn` matches a whole read.
     const candidate = new RegExp([...steps.map((name) => JSON.stringify(name).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")), "^[^{]", "[^}]$"].join("|"));
     const stateKey = JSON.stringify([stateDir, steps, refuseIncomplete === true, requireArchives === true, rotationWindowMs ?? null, minRotations ?? null]);
-    const state: IncrementalUnionState = states.get(stateKey) ?? { rotations: new Map(), texts: createKeptTexts(), leftRows: 0 };
+    // The keys whose rows alone are kept, unpacked: every key asked for so far. Undefined where rotations are packed.
+    let state: IncrementalUnionState = states.get(stateKey) ?? { rotations: new Map(), texts: createKeptTexts(), leftRows: 0 };
+    const ownKeys = opts.packBy === undefined || onlyKeys === undefined || opts.keepOnlyAsked?.() !== true ? undefined
+      : new Set([...(state.ownKeys ?? []), ...onlyKeys]);
+    if (ownKeys?.size !== state.ownKeys?.size) state = { rotations: new Map(), texts: createKeptTexts(), leftRows: 0, ownKeys };
+    const packBy = ownKeys === undefined ? opts.packBy : undefined;
     const finish = (result: LedgerUnionRecordRead): LedgerUnionRecordRead => {
       if (result.ok && opts.verifyRotationContents) {
         // Check the source bytes after cache lookup. A successful read can still return corrupt gzip.
@@ -3317,21 +3328,22 @@ export function createIncrementalLedgerUnion(
     let digests: ReturnType<typeof ledgerRotationDigests> | undefined;
     const kept = new Map<string, IncrementalReadPart & { key: string }>();
     const keep = (path: string, key: string, read: LedgerRotationRecords): LedgerRotationRecords => {
-      const part = packedPart(read, opts.packBy);
+      const part = packedPart(ownOf(read), packBy);
       kept.set(path, { ...part, key, size: partSize(part.read, undefined, false, part.packed) });
       return askedOf(read);
     };
-    const isAsked = (row: Record<string, unknown>): boolean => {
-      const own = opts.packBy?.(row) ?? [];
-      return own.length === 0 || own.some((key) => onlyKeys?.has(key));
-    };
-    const askedOf = (read: LedgerRotationRecords): LedgerRotationRecords =>
-      asked === null ? read : { ...read, rows: read.rows.filter(isAsked) };
+    const rowsOf = (read: LedgerRotationRecords, wanted: ReadonlySet<string> | undefined): LedgerRotationRecords => ({ ...read, rows: read.rows.filter((row) => {
+      const keys = opts.packBy?.(row) ?? [];
+      return keys.length === 0 || keys.some((key) => wanted?.has(key));
+    }) });
+    const askedOf = (read: LedgerRotationRecords): LedgerRotationRecords => asked === null ? read : rowsOf(read, onlyKeys);
+    const ownOf = (read: LedgerRotationRecords): LedgerRotationRecords => ownKeys === undefined ? read : rowsOf(read, ownKeys);
     // The rows opened for this answer share their texts with each other only, and leave with it.
     const opened = createKeptTexts();
     const openedSize: MemoSize = { entries: 0, approx_bytes: 0 };
     const given = (part: IncrementalReadPart): LedgerRotationRecords => {
       const { read, packed } = part;
+      if (ownKeys !== undefined) return askedOf(read);
       if (packed === undefined || (asked !== null && !asked.some((key) => packed.keys.has(key)))) return read;
       const own = askedOf({ ...read, rows: everyRow(part) });
       openedSize.approx_bytes += opened.share(own.rows);
@@ -3392,17 +3404,17 @@ export function createIncrementalLedgerUnion(
       if (base === undefined) state.leftRows += openLiveRows(previous);
       const body = base ? buf.subarray(base.anchor.length) : buf;
       const complete = body.subarray(0, body.lastIndexOf(0x0a) + 1);
-      const added = scan(complete);
+      const added = ownOf(scan(complete));
       const pieces = base ? [...base.pieces] : [];
       let whole = added;
-      if (opts.packBy !== undefined) {
+      if (packBy !== undefined) {
         whole = { ...added, rows: [] };
         const newest = pieces.at(-1);
         const isShort = newest !== undefined && (newest.packed?.rows ?? newest.read.rows.length) < LIVE_PIECE_ROWS;
         const short = isShort && added.rows.length > 0 ? pieces.pop() : undefined;
         state.leftRows += short?.read.rows.length ?? 0;
         const rows = [...(short === undefined ? [] : everyRow(short)), ...added.rows];
-        const piece = packedPart({ rows, torn: 0, tornLines: [] }, opts.packBy);
+        const piece = packedPart({ rows, torn: 0, tornLines: [] }, packBy);
         if (rows.length > 0) pieces.push({ ...piece, size: partSize(piece.read, undefined, false, piece.packed) });
       }
       const read: LedgerRotationRecords = base
