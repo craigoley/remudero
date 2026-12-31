@@ -4,6 +4,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { RECON_MAX_TURNS, resolveRunMounts } from "#src/run-task.js";
+import { runFixture, result, reconText } from "#test/recon-gaps-relayed.test.js";
+import type { SpawnWorkerArgs, spawnWorker } from "#src/lib/worker.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // ── THE DEFECT ────────────────────────────────────────────────────────────────────────
 // The RECON spawn passed neither `model` nor `effort`. Both are optional on SpawnWorkerArgs
@@ -18,21 +21,6 @@ import { RECON_MAX_TURNS, resolveRunMounts } from "#src/run-task.js";
 //
 // Same class as the `#781 architect:` row CLAUDE.md records: a mounts.yaml row that looks
 // configured and has no reader.
-
-const SRC = readFileSync(new URL("../src/cli/commands/run-task-verb.ts", import.meta.url), "utf8");
-const REPO_ROOT = new URL("..", import.meta.url).pathname;
-
-/**
- * The recon spawn's prompt call, located WITHOUT its closing paren: W1-T14812 appends a fifth
- * argument (the ops contract), and the anchor must find the call either way. A missing anchor
- * fails loudly here instead of silently slicing the file's tail.
- */
-const RECON_CALL = "prompt: renderReconPrompt(planIndexBlock, operatorNotesBlock, task, recordPath";
-function reconSpawnArgs(): string {
-  const at = SRC.indexOf(RECON_CALL);
-  assert.ok(at >= 0, `the recon spawn must call ${RECON_CALL}…)`);
-  return SRC.slice(Math.max(0, at - 1400), at);
-}
 
 /**
  * A mounts.yaml fixture. The HEADER (tiers/efforts/architect/judge) is taken verbatim from the
@@ -110,27 +98,32 @@ test("INERTNESS LOCK: undefined is a SUPPORTED spawn value — an unset model ru
 });
 
 // ── 3: the spawn actually receives the resolved values ──────────────────────────────
-test("the recon spawn passes the mount's model and effort, and the implement spawn is unchanged", () => {
-  const reconCall = reconSpawnArgs();
-
-  assert.match(reconCall, /model:\s*reconMount\?\.model/, "recon passes the mount's model");
-  assert.match(reconCall, /effort:\s*reconMount\?\.effort/, "recon passes the mount's effort");
-  assert.match(SRC, /model:\s*mount\.model/, "the implement spawn still passes mount.model, untouched");
-  assert.match(SRC, /effort:\s*mount\.effort/, "and mount.effort");
+test("W1-T14356 criterion 2: recon and implement receive their mount model and effort and recon keeps its turn bound", async (t) => {
+  const calls: SpawnWorkerArgs[] = [];
+  const spawn: typeof spawnWorker = async (args) => {
+    calls.push(args);
+    return calls.length === 1 ? result({ text: reconText() })
+      : result({ text: "", isError: true, subtype: "error_during_execution" });
+  };
+  await runFixture(t, spawn);
+  assert.ok(calls.length >= 2, "both real spawn sites are reached");
+  assert.match(String(calls[0].prompt), /You are a RECON worker/);
+  assert.match(String(calls[1].prompt), /You are an IMPLEMENT worker/);
+  const mounts = resolveRunMounts(REPO_ROOT, { type: "implement", risk: "medium", files: ["src/lib/daemon.ts"] }, () => {});
+  assert.ok(mounts.reconMount);
+  assert.equal(calls[0].model, mounts.reconMount.model);
+  assert.equal(calls[0].effort, mounts.reconMount.effort);
+  assert.equal(calls[0].maxTurns, RECON_MAX_TURNS);
+  assert.equal(calls[1].model, mounts.mount.model);
+  assert.equal(calls[1].effort, mounts.mount.effort);
 });
 
 // ── 4: maxTurns — the code and the ROW agree, on ONE constant (operator ruling, impl-BS) ──
 test("maxTurns on the recon spawn is the bounded RECON_MAX_TURNS, and every recon row cell agrees", () => {
-  const reconCall = reconSpawnArgs();
   const mounts = readFileSync(new URL("../.remudero/mounts.yaml", import.meta.url), "utf8");
   const reconRow = mounts.slice(mounts.indexOf("\n  recon:"), mounts.indexOf("\n  implement:"));
 
-  // The spawn names the CONSTANT, never a literal — that is what makes the two halves below
-  // impossible to drift apart. impl-BP pinned a CONTRADICTION here (the row said 400, the code
-  // said 8) and the operator ruled the ROW moves rather than the code; keeping the value in one
-  // exported place is that ruling made structural instead of re-asserted by hand each time.
-  assert.match(reconCall, /maxTurns:\s*RECON_MAX_TURNS,/, "the spawn takes the constant, not a literal");
-  assert.doesNotMatch(reconCall, /maxTurns:\s*reconMount/, "turns are deliberately NOT taken from the mount");
+  // The behavioral spawn check above pins the bound; keep every committed row in agreement.
   assert.doesNotMatch(reconRow, /max_turns:\s*400/, "no recon cell may still claim the old 400");
 
   // BOUNDED, still: the point of a constant is that it stays small and read-only-cheap, not that
