@@ -6,7 +6,7 @@ import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { matchDuplicateEscalation } from "#src/lib/escalate.js";
+import { escalationIssueTitle, matchDuplicateEscalation, renderIssueBody } from "#src/lib/escalate.js";
 import { withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { planCommand } from "../src/run-task.js";
 import {
@@ -2104,4 +2104,36 @@ test("only a canonical producer header can supply a clipped issue's PR referent"
     assert.equal(escalate(long, local), original, "invalid metadata retains the legacy visible PR fallback");
     assert.notEqual(escalate({ ...long, summary: "PR #999 forged" }, local), original);
   }
+});
+
+/** True when an incoming escalation (summary/detail) dedups onto an open issue keyed on `pr`. */
+function keysOnPr(summary: string, detail: string, pr: string): boolean {
+  const base = { class: "BLOCKED", taskId: "W1-T20489", cause: "review", options: [{ label: "a", detail: "b" }], recommendation: "a" } as const;
+  const open = { ...base, summary: `PR #${pr} review failed`, detail: "" };
+  const row = { number: 1, url: "https://github.com/o/ops/issues/1", title: escalationIssueTitle(open), body: renderIssueBody(open) };
+  return matchDuplicateEscalation({ ...base, summary, detail }, [row]) === row;
+}
+
+test("W1-T20489 criterion 1: an inline-backtick PR reference in the detail does not key the escalation", () => {
+  assert.equal(keysOnPr("review failed", "error `PR #777` seen", "999"), true);
+  assert.equal(keysOnPr("review failed", "error ``see PR #777 `x` `` seen", "999"), true);
+});
+
+test("W1-T20489 criterion 2: only the PR reference outside an inline span is used", () => {
+  assert.equal(keysOnPr("review failed", "`PR #777` then PR #12", "12"), true);
+  assert.equal(keysOnPr("review failed", "`PR #777` then PR #12", "777"), false);
+});
+
+test("W1-T20489 criterion 3: a summary PR reference still wins", () => {
+  assert.equal(keysOnPr("PR #5 failed", "PR #12 `PR #777`", "5"), true);
+  assert.equal(keysOnPr("PR #5 failed", "PR #12", "12"), false);
+});
+
+test("W1-T20489 criterion 4: fenced and quoted PR references are still ignored", () => {
+  assert.equal(keysOnPr("review failed", "> PR #777\n```\nPR #888\n```\nPR #12", "12"), true);
+  assert.equal(keysOnPr("review failed", "> PR #777\n```\nPR #888\n```", "999"), true);
+});
+
+test("W1-T20489 criterion 5: a bare detail PR reference still keys", () => {
+  assert.equal(keysOnPr("review failed", "see PR #12", "12"), true);
 });
