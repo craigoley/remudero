@@ -14,7 +14,7 @@
 import { existsSync } from "node:fs";
 import { stringify as stringifyYaml } from "yaml";
 import { feedbackEntryPath, feedbackEntryRepoPath, readFeedbackEntry, stageFeedbackCaptureAsync } from "./feedback.js";
-import { landFeedbackStatusContent, readQueuedFeedbackRecords } from "./feedback-landing.js";
+import { queueFeedbackLanding, readQueuedFeedbackRecords } from "./feedback-landing.js";
 import type { ReviewFollowUp } from "./review.js";
 
 /** One review's follow-ups and where they came from. */
@@ -121,8 +121,8 @@ export function liveReviewFollowUpFilingPorts(root: string, stateRoot: string): 
       }
       const binding = queued !== undefined || entry.review_follow_up_repository !== undefined || repository === undefined
         ? {} : { review_follow_up_repository: repository };
-      const landed = landFeedbackStatusContent(root, relPath, stringifyYaml({ ...entry, ...binding, raw }), { stateRoot });
-      if (!landed.landed && !(landed.queued ?? []).includes(relPath)) throw new Error(landed.error ?? `feedback landing did not queue ${id}`);
+      const staged = queueFeedbackLanding(stateRoot, relPath, stringifyYaml({ ...entry, ...binding, raw }));
+      if (staged.queued === undefined) throw new Error(staged.error ?? `feedback landing did not queue ${id}`);
     },
   };
 }

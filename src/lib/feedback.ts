@@ -20,7 +20,7 @@ import { readOpsCheckoutAtMainSync, type OpsCheckoutFile, type OpsCheckoutQuery 
 import { planDestinationRepository, resolvePlanDestination, type PlanDestinationRepository, type PlanDestinationRepositoryRead } from "./plan-destination.js";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
-  landFeedback, landFeedbackStatusContent, planDestinationLandingOpts, queueFeedbackRecord, queuedFeedbackDir, readQueuedFeedbackRecords,
+  landFeedback, landFeedbackStatusContent, planDestinationLandingOpts, queueFeedbackLanding, queueFeedbackRecord, queuedFeedbackDir, readQueuedFeedbackRecords,
   type LandFeedbackOpts,
 } from "./feedback-landing.js";
 import type { JudgeMount, Mount, Mounts } from "./mounts.js";
@@ -1076,7 +1076,7 @@ function* stageFeedbackCaptureSteps(
   if (typeof opts.reviewFollowUpRepository === "string") {
     if (stateRoot === undefined) throw new FeedbackError("private review follow-ups require the landing queue");
     const entry = buildCapture(root, opts, opts.reviewFollowUpRepository);
-    const staged = landFeedbackStatusContent(root, feedbackEntryRepoPath(entry.id), stringifyYaml(entry), { stateRoot });
+    const staged = queueFeedbackLanding(stateRoot, feedbackEntryRepoPath(entry.id), stringifyYaml(entry));
     return { entry, queued: staged.queued !== undefined, ...(staged.error === undefined ? {} : { error: staged.error }) };
   }
   const entry = yield* upstreamCaptureSteps(root, writeCapture(root, opts, opts.reviewFollowUpRepository), opts, capturePublication(opts), io);

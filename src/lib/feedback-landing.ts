@@ -2739,7 +2739,7 @@ export function releaseQueuedFeedback(stateRoot: string, relPath: string, conten
 }
 
 /** W1-T5460: the request path's landing — the bytes, staged atomically outside the checkout. */
-function queueFeedbackLanding(stateRoot: string, relPath: string, content: string, basis?: string): LandFeedbackResult {
+export function queueFeedbackLanding(stateRoot: string, relPath: string, content: string, basis?: string): LandFeedbackResult {
   if (!QUEUED_FEEDBACK_RECORD.test(relPath)) return { landed: false, files: [], error: `refusing to queue ${relPath}: not a ${FEEDBACK_REL_DIR}/<id>.yaml record` };
   const abs = join(feedbackPendingRoot(stateRoot), relPath);
   const staging = `${abs}.${process.pid}.tmp`;
