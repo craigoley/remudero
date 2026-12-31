@@ -534,13 +534,27 @@ function longest(entries: Map<string, StallFoldEntry>, n: number): StallFoldEntr
 }
 
 export function summarizeStallFold(fold: StallFold, n = LOOP_STALL_TOP_FRAMES): StallSummary {
-  const groups: { stack: { key: string; frame: StallFrameRef }[]; us: number }[] = [];
-  for (const chain of [...(fold.chains?.values() ?? [])].sort((a, b) => b.stack.length - a.stack.length)) {
-    const group = groups.find(g => chain.stack.every((ref, i) => g.stack[i]?.key === ref.key));
+  type Group = { stack: { key: string; frame: StallFrameRef }[]; us: number };
+  // Order by stack key sequence, never by the fold's insertion order, so the fold order cannot change the result.
+  const byKeys = (a: Group["stack"], b: Group["stack"]): number => {
+    for (let i = 0; i < Math.min(a.length, b.length); i++) {
+      if (a[i]!.key !== b[i]!.key) return a[i]!.key < b[i]!.key ? -1 : 1;
+    }
+    return a.length - b.length;
+  };
+  const groups: Group[] = [];
+  const visited = [...(fold.chains?.values() ?? [])]
+    .sort((a, b) => b.stack.length - a.stack.length || byKeys(a.stack, b.stack));
+  for (const chain of visited) {
+    let group: Group | undefined;
+    for (const g of groups) {
+      if (!chain.stack.every((ref, i) => g.stack[i]?.key === ref.key)) continue;
+      if (group === undefined || g.us > group.us || (g.us === group.us && byKeys(g.stack, group.stack) < 0)) group = g;
+    }
     if (group) group.us += chain.us;
     else groups.push({ stack: chain.stack, us: chain.us });
   }
-  const selected = groups.sort((a, b) => b.us - a.us).slice(0, n);
+  const selected = groups.sort((a, b) => b.us - a.us || byKeys(a.stack, b.stack)).slice(0, n);
   const unexplainedUs = Math.max(0, fold.profiledUs - selected.reduce((sum, c) => sum + c.us, 0));
   const chainMs = apportionMs([...selected.map(c => c.us), unexplainedUs], fold.profiledUs);
   return {
