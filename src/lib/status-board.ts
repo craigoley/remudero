@@ -3146,7 +3146,12 @@ function renderCacheHitBlock(c: CacheHitSection): string[] {
   const overallFigure =
     overallRatio === undefined ? `UNKNOWN (coverage ${overallCoveragePct}%)` : `${(overallRatio * 100).toFixed(1)}% (coverage ${overallCoveragePct}%)`;
   out.push(`overall : ${overallFigure}`);
-  out.push(`by run  : ${renderCacheHitGrains(c.totals.byRun)}`);
+  const runs = Object.entries(c.totals.byRun)
+    .map(([id, grain]) => ({ id, grain, startedAt: Number(id.match(/-(\d+)$/)?.[1] ?? -1) }))
+    .sort((a, b) => b.startedAt - a.startedAt || a.id.localeCompare(b.id));
+  const shownRuns = runs.slice(0, 10).map(({ id, grain }) => `${id}=${formatCacheHitFigure(grain)}`).join(", ");
+  const omittedRuns = runs.length - 10;
+  out.push(`by run  : ${shownRuns}${omittedRuns > 0 ? `, and ${omittedRuns} more` : ""}`);
   out.push(`by class: ${renderCacheHitGrains(c.totals.byClass)}`);
   return out;
 }

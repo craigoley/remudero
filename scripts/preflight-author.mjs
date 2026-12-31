@@ -737,6 +737,9 @@ function stoppedAtStageOrAdmission(previous) {
   if (typeof previous.error !== 'string' || !Array.isArray(steps) || steps.length === 0) return false;
   if (previous.verdict === 'over-capacity') {
     const capacity = previous.hostCapacity?.at(-1);
+    if (previous.testSlot?.outcome === 'over_capacity' && capacity?.stage === 'suites') {
+      return capacity.state === 'not-run' && previous.capacityInconclusive === true;
+    }
     return capacity?.state === 'not-run' && typeof capacity.stage === 'string' &&
       previous.error.startsWith(`Mac author capacity NOT_RUN before ${capacity.stage}: `);
   }
@@ -1754,6 +1757,11 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
           receipt.testSlot = { outcome: slot.outcome, concurrency: slot.concurrency, waitedMs: slot.waitedMs, note: slot.note,
             cpuObservation: slot.cpuObservation };
           receipt.suiteQueue = { ...receipt.suiteQueue, outcome: 'admitted', waitedMs: Date.now() - (staticEndedAt ?? waitStartedAt) };
+          if (slot.outcome === 'over_capacity') {
+            throw Object.assign(refusal('test-slot-wait-bound', slot.note.replace(/^NOT_RUN: /, '')), {
+              suiteCapacity: { stage: 'suites', state: 'not-run', waitedMs: slot.waitedMs, cpuObservation: slot.cpuObservation },
+            });
+          }
           if (!testSlotExecutionAllowed(slot)) throw refusal('test-slot-wait-bound', `author preflight NOT_RUN (${slot.note})`);
           // Bind head/tree, dependencies, the slot's owner nonce and every allocation before work starts.
           requireNativeContext('start');
@@ -2022,8 +2030,11 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
     receipt.verdict = values['dry-run'] ? 'not-run' : !receipt.steps.every((step) => step.ok) ? 'failed'
       : ['over-capacity', 'bounded-fallback'].includes(receipt.selection) ? 'over-capacity' : 'passed';
   } catch (error) {
-    receipt.verdict = error instanceof MacAuthorCapacityRefusal ? 'over-capacity' : 'refused';
-    refusedAt = { refusalClass: error.refusalClass ?? 'other', ...(error instanceof MacAuthorCapacityRefusal
+    const macCapacity = error instanceof MacAuthorCapacityRefusal;
+    const suiteCapacity = error.suiteCapacity;
+    const overCapacity = macCapacity || Boolean(suiteCapacity);
+    receipt.verdict = overCapacity ? 'over-capacity' : 'refused';
+    refusedAt = { refusalClass: error.refusalClass ?? 'other', ...(macCapacity
       ? { refusalStage: error.stage, capacityReasons: error.admission?.reasons } : {}) };
     // A failed early precheck exits before the normal end-of-run provenance read. Record it here so a
     // later same-input retry can reuse only the measured prefix when the dependency donor stayed stable.
@@ -2034,14 +2045,19 @@ export function main(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap =
       }
     }
     let refusalLines = [];
-    if (error instanceof MacAuthorCapacityRefusal) {
+    if (macCapacity) {
       const { summary, lines } = macAuthorRefusalReport(error.stage, error.admission);
       (receipt.hostCapacity ??= []).push({stage: error.stage, ...error.admission, ...summary});
       receipt.affectedTestsNotRunReason = error.message;
       refusalLines = lines;
     }
+    if (suiteCapacity) {
+      (receipt.hostCapacity ??= []).push(suiteCapacity);
+      receipt.affectedTestsNotRunReason = `NOT_RUN: ${error.message}`;
+      receipt.capacityInconclusive = true;
+    }
     receipt.error = error.message;
-    console.error(`author preflight ${error instanceof MacAuthorCapacityRefusal ? 'NOT_RUN' : 'REFUSED'}: ${error.message}`);
+    console.error(`author preflight ${overCapacity ? 'NOT_RUN' : 'REFUSED'}: ${error.message}`);
     for (const line of refusalLines) console.error(line);
   }
   // W1-T11914: the one place a caller reads "may I push?"; derived from the verdict just set, never an input to it.

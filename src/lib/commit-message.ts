@@ -283,6 +283,39 @@ export const CONVENTIONAL_RULE_COVERAGE: RuleCoverageEntry[] = [
   },
 ];
 
+/** A task id in brackets at the end of a subject: ` (W1-T157)` or ` [W1-T157]`. */
+const TRAILING_TASK_ID = /\s+(?:\([A-Z][A-Z0-9]*-T\d+[A-Za-z]?\)|\[[A-Z][A-Z0-9]*-T\d+[A-Za-z]?\])$/;
+
+/**
+ * Where a trailing clause starts: a comma, a semicolon, a spaced dash, or "because" or "when".
+ * A bare "so" is often an adverb ("do so", "so far"), so it breaks only after a comma.
+ */
+const CLAUSE_BREAK = /,\s|;\s|\s[—–-]\s|\s(?=(?:because|when)\s)/g;
+
+/**
+ * W1-T12040: fit `text` within `budget` characters as a whole sentence. Drop trailing clauses
+ * (docs/plain-language.md: never cut a subject short) and keep the longest leading clause that
+ * fits. Only when the first clause alone is too long, cut at a word and append an ellipsis.
+ */
+function shortenToClause(text: string, budget: number): { head: string; overflow: string } {
+  let best = 0;
+  for (const m of text.matchAll(CLAUSE_BREAK)) {
+    const end = text.slice(0, m.index).trimEnd().length;
+    if (end > 0 && end <= budget) best = m.index;
+  }
+  if (best > 0) {
+    return {
+      head: text.slice(0, best).trimEnd(),
+      overflow: text.slice(best).replace(/^[\s,;—–-]+/, "").trim(),
+    };
+  }
+  const room = budget - ELLIPSIS.length;
+  // Break on a word boundary so the header never ends mid-word.
+  let cut = text.lastIndexOf(" ", room);
+  if (cut <= 0) cut = room;
+  return { head: `${text.slice(0, cut).trimEnd()}${ELLIPSIS}`, overflow: text.slice(cut).trim() };
+}
+
 export interface ShapedMessage {
   /** The full message: header, blank line, then the wrapped body (if any). */
   message: string;
@@ -323,12 +356,13 @@ export function shapeCommitMessage(
     header = `${cleanPrefix} ${cleanSubject}`;
   } else {
     trimmed = true;
-    const budget = room - ELLIPSIS.length;
-    // Break on a word boundary so the header never ends mid-word.
-    let cut = cleanSubject.lastIndexOf(" ", budget);
-    if (cut <= 0) cut = budget;
-    header = `${cleanPrefix} ${cleanSubject.slice(0, cut).trimEnd()}${ELLIPSIS}`;
-    overflow = cleanSubject.slice(cut).trim();
+    // W1-T12040: a trailing task id is machine-read, so it is kept exactly and never cut.
+    const id = TRAILING_TASK_ID.exec(cleanSubject);
+    const keep = id && room - id[0].length > ELLIPSIS.length ? id[0] : "";
+    const text = cleanSubject.slice(0, cleanSubject.length - keep.length);
+    const fitted = shortenToClause(text, room - keep.length);
+    header = `${cleanPrefix} ${fitted.head}${keep}`;
+    overflow = fitted.overflow;
   }
 
   const bodyParts: string[] = [];

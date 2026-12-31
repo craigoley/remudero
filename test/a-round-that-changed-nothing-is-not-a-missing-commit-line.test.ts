@@ -23,13 +23,14 @@ import type { ReviewVerdict } from "#src/lib/review.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 // Built at load: each round mocks `execFileSync`, which the fixture needs to run git.
-const FIXTURE_CHECKOUT = gitRepo({ kind: "fix-worktree" }).dir;
+const FIXTURE_REPO = gitRepo({ kind: "fix-worktree" });
+const FIXTURE_CHECKOUT = FIXTURE_REPO.dir;
 
 const CHANGED_NOTHING = "the worker changed nothing";
 const MISSING_LINE = "no anchored COMMIT_MESSAGE line in the report";
 const NO_LINE_REPORT = "REPORT\nI looked at the task and stopped.";
 const TASK = "W1-T0001X";
-const HEAD = "head-a";
+const HEAD = FIXTURE_REPO.git("rev-parse", "HEAD").trim();
 
 type Row = { step: string } & Record<string, unknown>;
 

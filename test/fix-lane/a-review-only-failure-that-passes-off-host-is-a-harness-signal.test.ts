@@ -13,12 +13,20 @@ import { HOSTED_TEST_FILE_RE, hostedTestFileEvidence, readHostedFixProofResults,
   type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
 import { buildFixProgressInput, judgeFixProgress, parseFixProgressVerdict, resolveFixProgress,
   reviewerProofFailures, reviewLoadFromCapacity, type FixProgressHostedProofResult } from "#src/lib/fix-progress-judge.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 
 const CLAIM = "the real owner cli completes";
 const FILE = "test/fix-lane/real-owner.test.ts";
 const PROOF = `unit test: ${FILE}`;
 const OUTPUT = "not ok 1 - real owner cli\nError: timed out after 92000ms";
-const HEAD = "current-head";
+const FIXTURE_REPO = gitRepo({ kind: "off-host-commits" });
+mkdirSync(join(FIXTURE_REPO.dir, "test/fix-lane"), { recursive: true });
+writeFileSync(join(FIXTURE_REPO.dir, FILE), `import { test } from 'node:test';\nimport assert from 'node:assert/strict';\ntest('real owner cli', () => assert.equal(false, false));\n`);
+FIXTURE_REPO.git("add", FILE);
+FIXTURE_REPO.git("commit", "-qm", "seed proof");
+const PRIOR = FIXTURE_REPO.git("rev-parse", "HEAD");
+FIXTURE_REPO.git("commit", "--allow-empty", "-qm", "fix(owner): repair owner");
+const HEAD = FIXTURE_REPO.git("rev-parse", "HEAD");
 // No production producer writes a per-criterion load (W1-T11132 will); the sweep's review.capacity reading is the one.
 const criterion: CriterionVerdict = { claim: CLAIM, proof: PROOF, met: false, reason: "review sandbox timeout",
   proof_exec: "executed_fail", proofFailureOutput: OUTPUT };
@@ -78,7 +86,10 @@ function hostedFixture(over: { sha?: string; conclusion?: string; log?: string; 
 }
 
 function workerFixture() {
-  const root = mkdtempSync(join(tmpdir(), "rmd-off-host-"));
+  const repo = gitRepo({ kind: "off-host", cloneFrom: FIXTURE_REPO.dir });
+  const root = repo.dir;
+  repo.git("update-ref", "HEAD", PRIOR);
+  repo.git("update-ref", "refs/remotes/origin/main", PRIOR);
   mkdirSync(join(root, "test/fix-lane"), { recursive: true });
   mkdirSync(join(root, "test/setup"), { recursive: true });
   writeFileSync(join(root, "test/setup/tmp-hygiene.ts"), "");
@@ -94,7 +105,7 @@ function workerFixture() {
       const argv = args[1].filter((arg, i, all) => arg !== "tsx" && !(arg === "--import" && all[i + 1] === "tsx"));
       return workerAcceptanceProofSpawner(args[0], argv, args[2], args[3]);
     } };
-  return { root, io, writeProof, spawns: () => spawns, cleanup: () => rmSync(root, { recursive: true, force: true }) };
+  return { root, repo, io, writeProof, spawns: () => spawns, cleanup: () => rmSync(root, { recursive: true, force: true }) };
 }
 
 function facts() {
@@ -243,7 +254,7 @@ describe("test/fix-lane/a-review-only-failure-that-passes-off-host-is-a-harness-
       prUrl: "https://github.com/o/r/pull/15532", branch: "run-W1-T11133-1", worktreePath: f.root,
       initialSessionId: "session", mount, settingsFile: "settings/worker.json", budgetUsd: 1, strikeCap: 10,
       config: { root: f.root, workerProviders: { harnessCommitsFix: true } } as never,
-      initialReview: review("old-head"), progressDecision: { verdict: "continue", reason: "first round" },
+      initialReview: review(PRIOR), progressDecision: { verdict: "continue", reason: "first round" },
       reviewBase: { owner: "o", repo: "r", headCheckoutDir: f.root, reviewerMount: mount },
       workerProofIo: f.io,
       hostedProofReader: (headSha, proofs) => readHostedFixProofResults({ owner: "o", repo: "r", headSha, proofs }, hosted.io),
@@ -257,7 +268,10 @@ describe("test/fix-lane/a-review-only-failure-that-passes-off-host-is-a-harness-
             childEnvKeys: [], model: "sonnet", effort: "medium", tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
             modelUsage: {}, compactionEvents: [], qualitySuspect: false };
         },
-        harnessCommitForShellLessWorker: input => { input.onCommit?.(HEAD); return 1; },
+        harnessCommitForShellLessWorker: input => {
+          f.repo.git("update-ref", "HEAD", HEAD);
+          input.onCommit?.(HEAD); return 1;
+        },
         commitsAhead: () => 0, worktreeHasUncommittedChanges: () => true,
         readRoundCommits: () => [{ sha: HEAD, subject: "fix(owner): repair owner", changedFiles: 1 }],
         push: () => ({ fixRoundPushedHead: HEAD }), readRemoteBranchHead: async () => HEAD,
