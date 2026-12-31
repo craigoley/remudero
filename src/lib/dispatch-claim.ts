@@ -3,7 +3,7 @@ import { existsSync, readFileSync } from "node:fs";
 import { hostname, uptime } from "node:os";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { sameHost } from "./host-identity.js";
-import { ledgerLivePath, ledgerRotationEntries, readLedgerUnionRecords, realLedgerFs, rotationStampIso, type LedgerGrepFsDeps } from "./ledger-union.js";
+import { ledgerLineDigests, ledgerLivePath, ledgerRotationEntries, readLedgerUnionRecords, realLedgerFs, rotationStampIso, type LedgerGrepFsDeps } from "./ledger-union.js";
 import { DISPATCH_VALUE_WINDOW_MS } from "./dispatch-value.js";
 import { classifyPushFailure } from "./task-id-reservation.js";
 import { assertClaimRefPushAllowed, assertClaimRefPushAllowedAsync } from "./live-write-guard.js";
@@ -1322,6 +1322,10 @@ export const DISPATCH_CLAIM_RENEW_INTERVAL_MS = 5 * 60_000;
 /** The ledger steps the silence judge reads: claim mints and verdicts for W, its own report for once-only. */
 export const CLAIM_SILENCE_LEDGER_STEPS: readonly string[] = ["dispatch.claim", "verdict", "dispatch.claim_unrenewed"];
 
+/** Each archive's silence rows, kept on disk so that a new process does not read the archive again. */
+const claimSilenceArchives = (stateDir: string) =>
+  ledgerLineDigests(stateDir, { holder: "claim-silence", version: "1", steps: CLAIM_SILENCE_LEDGER_STEPS });
+
 /** W is the p90 of this instance's claim-to-verdict durations; `samples` 0 means there is no W. */
 export interface ClaimSilenceWindow {
   readonly windowMs?: number;
@@ -1474,7 +1478,8 @@ export async function reclaimSilentDispatchClaim(
   deps: ClaimSilenceJudgeInputs,
 ): Promise<ClaimSilenceJudgement> {
   const nowMs = (deps.clock ?? systemClock).now();
-  const readRows = deps.readRows ?? ((since: string) => readLedgerUnionRecords(deps.stateDir, { since, step: CLAIM_SILENCE_LEDGER_STEPS }));
+  const readRows = deps.readRows ?? ((since: string) => readLedgerUnionRecords(deps.stateDir, { since, step: CLAIM_SILENCE_LEDGER_STEPS,
+    rotationLines: claimSilenceArchives(deps.stateDir) }));
   const rows = await readRows(fixedClock(nowMs - DISPATCH_VALUE_WINDOW_MS).iso());
   const window = claimSilenceWindow(rows);
   const readable = window.samples > 0 || deps.hostProbe !== undefined || leftBehindClaims.has(taskId);
@@ -1541,7 +1546,8 @@ export async function sweepSilentDispatchClaims(
   deps: ClaimSilenceJudgeInputs & { skip?: ReadonlySet<string> },
 ): Promise<Array<ClaimSilenceJudgement & { taskId: string }>> {
   if (!listing.ok) return [];
-  const read = deps.readRows ?? ((since: string) => readLedgerUnionRecords(deps.stateDir, { since, step: CLAIM_SILENCE_LEDGER_STEPS }));
+  const read = deps.readRows ?? ((since: string) => readLedgerUnionRecords(deps.stateDir, { since, step: CLAIM_SILENCE_LEDGER_STEPS,
+    rotationLines: claimSilenceArchives(deps.stateDir) }));
   let rows: Promise<Array<Record<string, unknown>>> | undefined;
   const once = (since: string) => (rows ??= read(since));
   const judged: Array<ClaimSilenceJudgement & { taskId: string }> = [];
