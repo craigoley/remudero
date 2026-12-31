@@ -16,6 +16,7 @@ import { gitRepo, type GitRepo } from "./helpers/git-repo.js";
 
 const runTaskSrc = readFileSync(fileURLToPath(new URL("../src/cli/commands/run-task-verb.ts", import.meta.url)), "utf8");
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
+const PLAN_PORCELAIN_BEFORE = execFileSync("git", ["-C", REPO_ROOT, "status", "--porcelain", "--", "plan/"], { encoding: "utf8" });
 
 // ── §5C Layer A pre-dispatch guard is WIRED into the run path (W1-T20c) ───────
 
@@ -736,12 +737,71 @@ test("the wiring probe shard lands outside the live plan tree", () => {
 // naming that exact path and nothing else.
 const CONCURRENT_FEEDBACK_WRITE = /^\?\? plan\/feedback\//;
 
-test("the plan tree is unchanged after the suite runs", () => {
-  const dirt = execFileSync("git", ["-C", REPO_ROOT, "status", "--porcelain", "--", "plan/"], { encoding: "utf8" })
-    .split("\n")
+function planPorcelainPaths(porcelain: string): string[] {
+  return porcelain.split("\n")
     .filter(Boolean)
-    .filter((line) => !CONCURRENT_FEEDBACK_WRITE.test(line));
-  assert.equal(dirt.join("\n"), "", `this suite must leave plan/ byte-identical; saw:\n${dirt.join("\n")}`);
+    .filter((line) => !CONCURRENT_FEEDBACK_WRITE.test(line))
+    .map((line) => {
+      const path = line.slice(3);
+      // Rename and copy records show the source before the destination.
+      return /[RC]/.test(line.slice(0, 2))
+        ? path.replace(/^(?:"(?:[^"\\]|\\.)*"|[^"]*?) -> /, "")
+        : path;
+    });
+}
+
+function classifyPlanPorcelainDelta(before: string, after: string):
+  | { status: "clean" }
+  | { status: "pre_existing" | "introduced"; paths: string[]; message: string } {
+  const afterPaths = planPorcelainPaths(after);
+  if (afterPaths.length === 0) return { status: "clean" };
+
+  const beforePaths = new Set(planPorcelainPaths(before));
+  const introducedPaths = afterPaths.filter((path) => !beforePaths.has(path));
+  if (introducedPaths.length > 0) {
+    return {
+      status: "introduced",
+      paths: introducedPaths,
+      message: `This suite's run left new plan dirt behind\n${introducedPaths.join("\n")}`,
+    };
+  }
+  return {
+    status: "pre_existing",
+    paths: afterPaths,
+    message: `This plan dirt predates this suite and was already present at startup (not a regression in this file)\n${afterPaths.join("\n")}`,
+  };
+}
+
+test("a before-snapshot identical to after classifies as pre-existing dirt", () => {
+  const path = "plan/tasks.d/inherited.yaml";
+  const snapshot = `?? ${path}\n`;
+  assert.deepEqual(classifyPlanPorcelainDelta(snapshot, snapshot), {
+    status: "pre_existing",
+    paths: [path],
+    message: `This plan dirt predates this suite and was already present at startup (not a regression in this file)\n${path}`,
+  });
+});
+
+test("a path present only in the after snapshot classifies as suite-introduced dirt", () => {
+  const inherited = "plan/tasks.d/inherited.yaml";
+  const introduced = "plan/tasks.d/introduced.yaml";
+  const before = `R  "plan/tasks.d/old -> name.yaml" -> ${inherited}\n`;
+  const after = ` M ${inherited}\n?? ${introduced}\n`;
+  assert.deepEqual(classifyPlanPorcelainDelta(before, after), {
+    status: "introduced",
+    paths: [introduced],
+    message: `This suite's run left new plan dirt behind\n${introduced}`,
+  });
+});
+
+test("two empty snapshots classify clean with no finding", () => {
+  assert.deepEqual(classifyPlanPorcelainDelta("", ""), { status: "clean" });
+});
+
+test("the plan tree is unchanged after the suite runs", () => {
+  const after = execFileSync("git", ["-C", REPO_ROOT, "status", "--porcelain", "--", "plan/"], { encoding: "utf8" });
+  const result = classifyPlanPorcelainDelta(PLAN_PORCELAIN_BEFORE, after);
+  if (result.status !== "clean") assert.fail(result.message);
 });
 
 test("the concurrent-writer exclusion cannot hide anything this suite could leave behind", () => {
