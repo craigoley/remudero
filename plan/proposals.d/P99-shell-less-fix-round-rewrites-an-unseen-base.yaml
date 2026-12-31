@@ -19,6 +19,8 @@
 # name, worktree location and proof root be compared with it.
 # R165: W1-T13760's fix round (#25654) rebuilt a reverted line without seeing the original, and asks that
 # test/workspace-retirement-safety.test.ts be compared with the merge base before the revert is relied on.
+# R166: W1-T12042's fix round (#25709) edited doctrine bodies with no shell and asks that the byte-identical test be run after merge. R166 ran
+# test/the-doctrine-index-points-at-every-body.test.ts on the merged base and it passes, so no body changed unseen this time.
 id: P99
 title: 'A shell-less fix round rewrites a test whose base text it cannot read, so an assertion it drops is invisible to it'
 status: open
