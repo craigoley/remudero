@@ -31,6 +31,9 @@
 # R167: five more tasks need a file or a pinned test outside their scope. W1-T9736 (#25812) must convert landing producers in src/run-task.ts,
 # src/lib/feedback.ts and src/lib/ops.ts; W1-T11775 (#25841) needs src/lib/ledger.ts so that test/ledger-rotation.test.ts passes unchanged;
 # W1-T12119 (#25818) and W1-T13659 (#25816) each need test paths admitted; W1-T14208 (#25805) had to change an assertion its criterion 2 froze.
+# R168: seven tasks need a file outside their scope. W1-T20260 (#25865) needs src/lib/plan-gardener.ts, W1-T20339 (#25860) src/lib/review.ts, W1-T9824
+# (#25867) src/lib/ledger.ts, W1-T16021 src/lib/judge-shadow.ts, W1-T11753 the callers of an awaited read, and W1-T13761 a runbook with four test files.
+# W1-T19029 (#25905) needs test/gardeners/a-same-price-codex-release-is-adopted-without-a-person.test.ts, because its fixture needs the same repair.
 id: P63
 title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open
