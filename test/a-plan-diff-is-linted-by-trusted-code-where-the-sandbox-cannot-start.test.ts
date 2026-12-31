@@ -8,7 +8,7 @@
  */
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, symlinkSync, writeFileSync } from "node:fs";
+import { chmodSync, copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { delimiter, dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
@@ -233,6 +233,26 @@ for (const [name, reason, arrange] of [
       ["plan_pr.lint_held", "held", f.branch, f.base, head, f.gateSha]);
     assert.match(String(row!.reason), reason);
     assert.equal(row!.wake, push.PLAN_LINT_WAKE);
+  });
+}
+
+for (const [name, gitPush, reason] of [
+  ["no git-push.ts", undefined, /plan lint HELD this push: no loader or src\/lib\/git-push\.ts under/],
+  ["a git-push.ts without the trusted lint", "export {};\n", /plan lint HELD this push: this gate root has no trusted plan lint/],
+] as const) {
+  test(`W1-T11763: a gate root with ${name} holds a plan change and lets another push go`, async (t) => {
+    const f = fixture(t);
+    const module = join(f.gate.dir, "src/lib/git-push.ts");
+    if (gitPush === undefined) rmSync(module);
+    else writeFileSync(module, gitPush);
+    const other = f.commit({ "src/x.ts": "export {};\n" }, "feat: a source change");
+    const free = await pushThroughLeaf(f.wt);
+    assert.equal(free.error, undefined, free.stderr);
+    f.commit({ "plan/tasks.d/W9-T1-x.yaml": CLEAN });
+    const { stderr, error } = await pushThroughLeaf(f.wt);
+    assert.match(String((error as Error | undefined)?.message), /refused this push \(exit 3\)/, stderr);
+    assert.match(stderr, reason);
+    assert.equal(f.published(), other, "the plan change stays unpublished");
   });
 }
 

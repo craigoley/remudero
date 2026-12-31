@@ -756,8 +756,9 @@ fi
 # the candidate carries. A push with no plan/ or MASTER-PLAN.md change starts none of it.
 plan_lint_held=0
 if [ "$own_tree" -eq 0 ]; then
+  # The case pattern needs its opening parenthesis: without it bash 3.2 (macOS) ends the substitution there.
   plan_lint_shas="$(printf '%s\n' "$push_lines" | while read -r _local_ref local_sha remote_ref _remote_sha; do
-    case "$remote_ref" in refs/heads/*) [ "$local_sha" = "$zero_sha" ] || printf '%s ' "$local_sha" ;; esac
+    case "$remote_ref" in (refs/heads/*) [ "$local_sha" = "$zero_sha" ] || printf '%s ' "$local_sha" ;; esac
   done)"
   [ -n "$push_lines" ] || plan_lint_shas="HEAD"
   plan_lint_needed=0
@@ -772,8 +773,8 @@ if [ "$own_tree" -eq 0 ]; then
       const gateRoot = process.env.RMD_GATE_ROOT;
       import(pathToFileURL(gateRoot + "/src/lib/git-push.ts").href).then(async (p) => {
         if (typeof p.prePushPlanLint === "function") process.exit(await p.prePushPlanLint(process.env.RMD_PREPUSH_LINES, { gateRoot }));
-        console.error("pre-push: plan lint — this gate root has no trusted plan lint: skipped, NOT passed");
-        process.exit(0);
+        console.error("pre-push: plan lint HELD this push: this gate root has no trusted plan lint");
+        process.exit(3);
       }).catch((e) => { console.error("pre-push: plan lint HELD this push: the gate root\x27s lint could not start: " + (e.message ?? e)); process.exit(3); });
     '
     rc=$?
@@ -783,7 +784,8 @@ if [ "$own_tree" -eq 0 ]; then
       plan_lint_held=1
     fi
   else
-    echo "pre-push: plan lint — no loader or src/lib/git-push.ts under $gate_root: skipped, NOT passed" >&2
+    echo "pre-push: plan lint HELD this push: no loader or src/lib/git-push.ts under $gate_root" >&2
+    plan_lint_held=1
   fi
 fi
 # END trusted plan lint
