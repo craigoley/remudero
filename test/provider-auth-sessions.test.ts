@@ -4,6 +4,7 @@ import fs, { mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { realWriteAtomicIo } from "#src/lib/fs-race-safe.js";
 import {
   buildProviderAuthRoutes,
   providerAuthSessionId,
@@ -38,17 +39,17 @@ class FakeChild extends EventEmitter {
 }
 
 /** The login's app-server is `child`. The account read starts another, which answers for the staged sign-in at once. */
-function accountReader(): FakeChild {
+function accountReader(email: string | null = "codex.person@example.test"): FakeChild {
   const reader = new FakeChild();
   reader.stdin.write = (value: string) => {
     const { id } = JSON.parse(value) as { id?: number };
-    if (id !== undefined) queueMicrotask(() => emit(reader, { id, result: { account: { type: "chatgpt", email: null }, userId: "user-1" } }));
+    if (id !== undefined) queueMicrotask(() => emit(reader, { id, result: { account: { type: "chatgpt", email }, userId: "user-1" } }));
     return true;
   };
   return reader;
 }
 
-function codexStore(t: TestContext, over: Partial<ConstructorParameters<typeof ProviderAuthSessionStore>[0]> = {}) {
+function codexStore(t: TestContext, over: Partial<ConstructorParameters<typeof ProviderAuthSessionStore>[0]> = {}, email?: string | null) {
   const child = new FakeChild();
   const home = realHome(t);
   let spawned = 0;
@@ -56,7 +57,7 @@ function codexStore(t: TestContext, over: Partial<ConstructorParameters<typeof P
     profiles: [{ id: "codex-personal", provider: "codex", label: "Codex personal", credentialHome: "/srv/credentials/codex-personal" }],
     randomId: () => "session_opaque_123456789",
     resolveCodexBin: () => "/usr/local/bin/codex",
-    spawn: (() => (spawned++ === 0 ? child : accountReader())) as unknown as NonNullable<ProviderAuthSessionDeps["spawn"]>,
+    spawn: (() => (spawned++ === 0 ? child : accountReader(email))) as unknown as NonNullable<ProviderAuthSessionDeps["spawn"]>,
     claudeRealHome: home,
     receiptPollMs: 5,
     ...over,
@@ -70,7 +71,7 @@ function codexStore(t: TestContext, over: Partial<ConstructorParameters<typeof P
     writeFileSync(join(staging, request.replace(/request$/, "receipt")), JSON.stringify({ outcome: "installed" }));
     await turn();
   };
-  return { store, child, receipt };
+  return { store, child, receipt, staging: join(home, ".claude", "fleet-auth") };
 }
 
 function emit(child: FakeChild, value: unknown): void {
@@ -120,6 +121,24 @@ test("provider auth projection redacts tokens paths transcripts and raw provider
   assert.doesNotMatch(JSON.stringify(store.read(started.sessionId)), /credentialHome|\/srv\/credentials|authUrl.*token/);
 });
 
+test("W1-T20325 criterion 1: a Codex account with no email is refused before any install request is written", async (t) => {
+  const { store, child, staging } = codexStore(t, {}, null);
+  const writes = t.mock.method(realWriteAtomicIo, "writeFileSync");
+  const started = await store.start({ provider: "codex", profileId: "codex-personal" });
+  t.after(() => { store.cancel(started.sessionId); });
+  emit(child, { id: 1, result: {} });
+  emit(child, loginStarted("login-no-email"));
+  emit(child, completed("login-no-email"));
+  await turn();
+  assert.deepEqual(writes.mock.calls.filter(({ arguments: [path] }) => path.includes(".request")), [], "no install request was written, even temporarily");
+  const refused = store.read(started.sessionId)!;
+  assert.equal(refused.state, "failed");
+  assert.equal(refused.reason, "The new Codex sign-in did not provide an account email.");
+  assert.equal(refused.accountLabel, undefined);
+  assert.equal(child.killed, true);
+  assert.deepEqual(readdirSync(staging), [], "no install request or staged sign-in remains");
+});
+
 test("Codex auth completion requires the matching app-server login notification", async (t) => {
   const { store, child, receipt } = codexStore(t);
   const started = await store.start({ provider: "codex", profileId: "codex-personal" });
@@ -130,6 +149,20 @@ test("Codex auth completion requires the matching app-server login notification"
   emit(child, completed("login-matching"));
   await receipt();
   assert.equal(store.read(started.sessionId)?.state, "complete");
+});
+
+test("W1-T20325 criterion 2: an emailed Codex account still completes with its redacted label after the receipt", async (t) => {
+  const { store, child, receipt } = codexStore(t);
+  const started = await store.start({ provider: "codex", profileId: "codex-personal" });
+  emit(child, { id: 1, result: {} });
+  emit(child, loginStarted("login-labelled"));
+  emit(child, completed("login-labelled"));
+  await turn();
+  assert.equal(store.read(started.sessionId)?.state, "awaiting_browser");
+  assert.equal(store.read(started.sessionId)?.accountLabel, undefined);
+  await receipt();
+  assert.equal(store.read(started.sessionId)?.state, "complete");
+  assert.equal(store.read(started.sessionId)?.accountLabel, "co***on@example.test");
 });
 
 // W1-T10380 superseded W1-T3960's `unsupported` Claude answer; the full Claude flow is proved in
