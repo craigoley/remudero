@@ -10,12 +10,13 @@ import { tryEscalate, type EscalateDeps, type Escalation } from "./escalate.js";
 import { REPEATED_REFUSAL_PHRASE } from "./escalation-triage.js";
 import { GIT_FETCH_KILL_GRACE_MS } from "./git-fetch-retry.js";
 import { classifyGrepZeroHit } from "./grep-zero-cause.js";
-import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { ledgerRowsFor } from "./ledger-union.js";
 import { openPrsRestArgs, prFilesRestArgs, type RestPullRow } from "./open-prs-rest.js";
 import { runnerConfigDigest } from "./dispatch-repair.js";
-import { loadPlan, type AcceptanceCriterion } from "./plan.js";
+import { loadPlan, parseTasksFromYaml, readBlobsAtRef, type AcceptanceCriterion, type Task } from "./plan.js";
 import { escapeGrepLiteral, renderAcceptanceBlock } from "./plan-pr-emitter.js";
+import { resolveRepoLayout } from "./repo-layout.js";
 import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
 import { isIdenticalPrOpenRefusal, taskIdFromRunBranch } from "./status.js";
 import { FINISHED_BUILD_KEPT_NOTE, STALE_PROOF_AMENDMENT_STEP } from "./refusal-amendment.js";
@@ -921,11 +922,45 @@ export function partitionAcceptanceCriteria(criteria: readonly AcceptanceCriteri
   return { executable, priorCredit };
 }
 
+const { planDir: PLAN_DIR, planMonolith: PLAN_FILE } = resolveRepoLayout("", () => undefined);
+const PLAN_RECORDS_DIR = `${PLAN_DIR}/tasks.d`;
+const holdsPlanRecords = (path: string): boolean => path === PLAN_FILE || (dirname(path) === PLAN_RECORDS_DIR && /\.ya?ml$/.test(path));
+
+/**
+ * `taskId`'s record in the plan this checkout's commit holds, or undefined when no record has that id. Git finds the files that
+ * name the id in one search of the commit, so the thousands of other records are neither opened nor parsed. Whatever this cannot
+ * answer alone (no committed plan, a file git cannot read or the schema refuses, one id in two records) goes to the full load,
+ * which then answers or refuses in its own words.
+ */
+export function filedTaskRecord(taskId: string, repoRoot: string, load: typeof loadPlan = loadPlan): Task | undefined {
+  try {
+    const found = recordsAtHead(taskId, repoRoot);
+    if (found !== undefined && found.length < 2) return found[0];
+  } catch (error) { void error; /* the full load reads the same record from the files and names what is wrong with it */ }
+  return load(join(repoRoot, PLAN_FILE)).tasks.find((candidate) => candidate.id === taskId);
+}
+
+function recordsAtHead(taskId: string, repoRoot: string): Task[] | undefined {
+  const git = (args: readonly string[], input?: string, opts?: { maxBuffer?: number }): string =>
+    hostWorktreeGit(repoRoot, args, { input, maxBuffer: opts?.maxBuffer ?? PROOF_MAX_BUFFER });
+  if (git(["ls-tree", "--name-only", "HEAD", "--", PLAN_FILE]).trim() !== PLAN_FILE) return undefined;
+  let named: string;
+  try {
+    named = git(["grep", "--files-with-matches", "--null", "--text", "--word-regexp", "--fixed-strings", "-e", taskId, "HEAD", "--", PLAN_FILE, PLAN_RECORDS_DIR]);
+  } catch (error) {
+    if ((error as { status?: unknown }).status !== 1) throw error;
+    named = ""; // git grep's own answer for no match
+  }
+  const paths = named.split("\0").map((name) => name.replace(/^HEAD:/, "")).filter(holdsPlanRecords);
+  return readBlobsAtRef(git, "HEAD", paths)
+    .flatMap((text, at) => parseTasksFromYaml(text, paths[at]!, undefined, {}, "strict", "refuse"))
+    .filter((task) => task.id === taskId);
+}
+
 /** The review contract's truthy credits are context; only the remaining criteria may execute. */
 function filedCriteria(taskId: string, repoRoot: string, target?: SuiteRegistryTarget,
   canonicalOps?: CanonicalOpsCriteriaAtOpen): { executable: AcceptanceCriterion[]; priorCredit: string } {
-  const plan = loadPlan(join(repoRoot, "plan", "tasks.yaml"));
-  const task = plan.tasks.find((candidate) => candidate.id === taskId);
+  const task = filedTaskRecord(taskId, repoRoot);
   let criteria = task?.acceptance ?? [];
   if (!task) {
     if (!canonicalOps) return reject(`run branch names ${taskId}, but that task is absent from the filed plan`);
