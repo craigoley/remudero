@@ -68,6 +68,7 @@ async function runGit(dir: string, args: readonly string[], budgetMs: number): P
     });
     return { code: 0, ...out };
   } catch (error) {
+    // A non-zero git exit is data: the caller reads code, stdout and stderr, and code -1 marks a spawn or timeout failure.
     const failure = error as Error & { code?: number; stdout?: string; stderr?: string };
     return {
       code: typeof failure.code === "number" ? failure.code : -1,
@@ -87,7 +88,8 @@ function missingObjects(reading: GitReading): MissingObject[] {
     const match = MISSING.exec(line);
     if (!match) continue;
     const [, type, oid, name] = match;
-    if (!objects.get(oid)?.name || (name && line.startsWith("missing "))) {
+    const known = objects.get(oid);
+    if (known === undefined || known.name === undefined || known.name === "" || (name && line.startsWith("missing "))) {
       const root = name?.split(/(?:[~^:]|@\{)/, 1)[0];
       const ref = root?.startsWith("refs/") ? root : undefined;
       objects.set(oid, { oid, type, name, ref });
@@ -119,11 +121,13 @@ async function inflightInventory(dir?: string): Promise<Inventory<Claim>> {
         const branch = `run-${claim.run_id}`;
         entries.push({ lock, host: claim.host ?? "unread", refs: [`refs/heads/${branch}`, `${ORIGIN}${branch}`] });
       } catch (error) {
+        // One unreadable claim is named in `unread` for the escalation; the other claims are still listed.
         unread.push(`${lock}: ${(error as Error).message}`);
       }
     }
     return { entries, unread: unread.length ? unread.join("\n") : undefined };
   } catch (error) {
+    // An unreadable inflight directory is reported through `unread`, never as an empty claim list.
     return { entries, unread: (error as Error).message };
   }
 }
@@ -261,6 +265,7 @@ async function mountingInstances(store: string): Promise<Inventory<string>> {
     }
     return { entries };
   } catch (error) {
+    // An unreadable receipt directory is reported through `unread`; the local host is still listed.
     return { entries, unread: (error as Error).message };
   }
 }
