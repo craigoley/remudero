@@ -2024,7 +2024,8 @@ const conflictGardenHistorySteps = [CONFLICT_GARDEN_ACT, CONFLICT_GARDEN_VERIFIE
   CONFLICT_GARDEN_ESCALATED, "sweep.disposed", "sweep.merge_probe", PR_TERMINAL_STEP];
 const conflictGardenHistory = createLedgerRotationMemo(rows => rows.filter(row =>
   typeof row.step === "string" && conflictGardenHistorySteps.includes(row.step)), {
-  holder: "conflict-garden", pattern: /"step"\s*:\s*"(?:conflict_garden\.(?:act|verified|judged|escalated)|sweep\.(?:disposed|merge_probe)|pr\.terminal)"/,
+  holder: "conflict-garden", durableDigest: { reducerVersion: "1" },
+  pattern: /"step"\s*:\s*"(?:conflict_garden\.(?:act|verified|judged|escalated)|sweep\.(?:disposed|merge_probe)|pr\.terminal)"/,
 });
 
 async function readConflictGardenLedger(stateDir: string) {
@@ -44358,7 +44359,7 @@ export type EscalationTriageHistoryReader = ((stateDir: string, onlyKeys?: Reado
 
 /** What one {@link EscalationTriageHistoryReader} call loaded off the loop; a restarted reader's digest hits show here. */
 export interface EscalationTriageHistoryLoad {
-  rotations: number; digestHits: number; digestMisses: number;
+  rotations: number; digestHits: number; digestMisses: number; digestBytes: number; archiveBytes: number;
   /** Successful bytes and archive attempts since the last async refresh, including subsequent current() reads. */
   bytesRead: number; rotationsRead: number; snapshotHit: boolean; snapshotError?: string;
 }
@@ -44405,7 +44406,7 @@ export function createEscalationTriageHistoryReader(
   const rawPattern = slice.rawPattern === undefined ? undefined : new RegExp(slice.rawPattern.source, slice.rawPattern.flags.replace(/[gy]/g, ""));
   const projectLine = rawPattern === undefined ? undefined : ledgerRawLineProjection(project);
   const identity = { holder: slice.holder, reducerVersion: `${slice.version ?? "1"}${io.parseAll ? "-all-record-objects-v2" : ""}`, project };
-  let lastLoad: EscalationTriageHistoryLoad = { rotations: 0, digestHits: 0, digestMisses: 0,
+  let lastLoad: EscalationTriageHistoryLoad = { rotations: 0, digestHits: 0, digestMisses: 0, digestBytes: 0, archiveBytes: 0,
     bytesRead: 0, rotationsRead: 0, snapshotHit: false };
   const counted = (path: string, read: () => Buffer): Buffer => {
     if (ledgerRotationEntries([basename(path)], dirname(path)).length) lastLoad.rotationsRead++;
@@ -44540,7 +44541,7 @@ export function createEscalationTriageHistoryReader(
       return projectLine === undefined ? matching.map(project) : matching;
     }, { holder: identity.holder, statKey, projectLine, ...(io.parseAll ? { requireObjects: true, pattern: rawPattern } : { pattern }), ...source });
   const load = async (stateDir: string): Promise<{ entries: LedgerCorpusEntry[]; stats: Map<string, string>; fresh: number }> => {
-    lastLoad = { rotations: 0, digestHits: 0, digestMisses: 0, bytesRead: 0, rotationsRead: 0, snapshotHit: false };
+    lastLoad = { rotations: 0, digestHits: 0, digestMisses: 0, digestBytes: 0, archiveBytes: 0, bytesRead: 0, rotationsRead: 0, snapshotHit: false };
     seedSnapshot(stateDir);
     let names: string[] = [];
     try {
@@ -44588,8 +44589,8 @@ export function createEscalationTriageHistoryReader(
           }
         }
       } else await memo.load(fresh);
-      const { digestHits = 0, digestMisses = 0 } = memo.retention();
-      Object.assign(lastLoad, { rotations: fresh.length, digestHits, digestMisses });
+      const { digestHits = 0, digestMisses = 0, digestBytes = 0, archiveBytes = 0 } = memo.retention();
+      Object.assign(lastLoad, { rotations: fresh.length, digestHits, digestMisses, digestBytes, archiveBytes });
       // W1-T9710: hand the union what the load just kept, so its pass never re-reads those digests on the loop.
       for (const entry of fresh) {
         const key = stats.get(entry.path) as string;

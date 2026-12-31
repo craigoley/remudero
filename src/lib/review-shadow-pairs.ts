@@ -400,24 +400,36 @@ export function pairScores(rows: readonly Row[]): CalibrationModelScore[] {
     .map((m) => scoreCalibrationModel(m, runs));
 }
 
+/** The rows' history by what a pair looks it up by, so scoring a pair reads its own head's outcomes and its own pull request's
+ *  reviews, not every one there is. Each list keeps the rows' order. */
+export function pairHistoryOf(rows: readonly Row[]): (pair: Pick<ShadowPair, "prUrl" | "headSha">) => PairHistory {
+  const outcomes = new Map<string, CalibrationOutcomeInput[]>();
+  const reviews = new Map<string, PostedLiveReview[]>();
+  const add = <T>(lists: Map<string, T[]>, key: string, value: T): void => {
+    const list = lists.get(key);
+    if (list === undefined) lists.set(key, [value]);
+    else list.push(value);
+  };
+  for (const row of rows) {
+    const outcome = verdictOutcomeOf(row);
+    if (outcome !== undefined) add(outcomes, outcome.head_sha, outcome);
+    const live = postedLiveReviewOf(row);
+    if (live !== undefined) add(reviews, live.prUrl, live);
+  }
+  return (pair) => ({ outcomes: outcomes.get(pair.headSha) ?? [], laterReviews: reviews.get(pair.prUrl) ?? [] });
+}
+
 /** Every pair the rows hold that later history now decides and no scored row covers yet, as its scored row. */
 export function newlyScoredPairRows(rows: readonly Row[], at: string): Row[] {
   const scored = new Set(rows.filter((r) => r.step === REVIEW_SHADOW_PAIR_SCORED_STEP && scoreStands(r)).map((r) => `${String(r.pr_url)}\0${String(r.head_sha)}`));
-  const outcomes: CalibrationOutcomeInput[] = [];
-  const laterReviews: PostedLiveReview[] = [];
-  for (const row of rows) {
-    const outcome = verdictOutcomeOf(row);
-    if (outcome !== undefined) outcomes.push(outcome);
-    const live = postedLiveReviewOf(row);
-    if (live !== undefined) laterReviews.push(live);
-  }
+  const historyOf = pairHistoryOf(rows);
   const out: Row[] = [];
   for (const row of rows) {
     const pair = shadowPairFromRow(row);
     if (pair === undefined) continue;
     const key = `${pair.prUrl}\0${pair.headSha}`;
     if (scored.has(key)) continue;
-    const decision = scorePair(pair, { outcomes, laterReviews });
+    const decision = scorePair(pair, historyOf(pair));
     if (!decision.decided) continue;
     scored.add(key);
     out.push(scoredPairRow(pair, decision, at));
