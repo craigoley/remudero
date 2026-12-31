@@ -1177,7 +1177,6 @@ export interface PlanLintEvidence {
 }
 export type TrustedPlanLint =
   | { kind: "sandbox" } // bwrap starts here: the caller's own route runs the lint
-  | { kind: "foreign"; planChanged: boolean } // the base carries no plan lint, so there is none to match
   | { kind: "not_needed" } // no plan/ path in the diff: scripts/lint-plan-precheck.mjs skips it too
   | { kind: "timed_out"; timedOutMs: number }
   | { kind: "pass" | "finding" | "held"; evidence: PlanLintEvidence; lines: string[] };
@@ -1247,25 +1246,28 @@ export async function trustedPlanLintOverCandidate({ tree, candidate = "HEAD", g
   const held = (reason: string): TrustedPlanLint => ({
     kind: "held", lines: [], evidence: { route: "held", outcome: "held", ...at, reason: `${reason} (sandbox: ${sandbox.reason})`, wake: PLAN_LINT_WAKE },
   });
-  let changed: string[], base: string, sha: string;
+  let changed: string[], base: string, sha: string, masterPlan: string;
   try {
     at.candidate_sha = sha = (await git(["rev-parse", "--verify", `${candidate}^{commit}`])).trim();
     at.candidate_tree = (await git(["rev-parse", `${sha}^{tree}`])).trim();
+    at.gate_root_sha = (await git(["rev-parse", "HEAD"], gateRoot)).trim();
     at.base_sha = base = (await git(["merge-base", "origin/main", sha])).trim();
     changed = (await git(["diff", "--name-only", "--no-renames", "-z", base, sha])).split("\0").filter(Boolean);
-    const planChanged = changed.some((path) => path.startsWith("plan/"));
-    if ((await git(["ls-tree", "--name-only", base, "--", LINTER_PATH])).trim() === "") return { kind: "foreign", planChanged };
+    masterPlan = relative(tree, resolveRepoLayout(tree).masterPlan);
+    const planChanged = changed.some((path) => path.startsWith("plan/") || path === masterPlan);
+    if ((await git(["ls-tree", "--name-only", base, "--", LINTER_PATH])).trim() === "") {
+      if (!planChanged) return { kind: "not_needed" };
+      return held("the candidate's merge base has no plan lint to match");
+    }
     if (!planChanged) return { kind: "not_needed" };
   } catch (error) {
     // A folder that is no checkout has nothing to publish, and one without the linter has no lint to match.
-    if (!existsSync(join(tree, ".git")) || !existsSync(join(tree, LINTER_PATH))) return { kind: "foreign", planChanged: true };
+    if (!existsSync(join(tree, ".git")) || !existsSync(join(tree, LINTER_PATH))) return held(`the candidate tree has no readable plan lint: ${firstErrorLine(error)}`);
     return held(`the candidate or its merge base with origin/main could not be read: ${firstErrorLine(error)}`);
   }
   const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}plan-lint-home-`));
   const env = { ...prePushGateEnv(), HOME: home, RMD_SELF_SYNC_DONE: "1" };
   try {
-    at.gate_root_sha = (await git(["rev-parse", "HEAD"], gateRoot)).trim();
-    const masterPlan = relative(tree, resolveRepoLayout(tree).masterPlan);
     const other = changed.find((path) => !path.startsWith("plan/") && path !== masterPlan);
     if (other !== undefined) return held(`the candidate also changes ${other}, which is not plan data, so the trusted lint cannot answer for it`);
     const differs = await planLintDifference(gateRoot, base, git);
@@ -1273,7 +1275,11 @@ export async function trustedPlanLintOverCandidate({ tree, candidate = "HEAD", g
     const subjects = (await git(["log", "--format=%s", `${base}..${sha}`])).split("\n").filter(Boolean);
     const { lintPlanPrecheckVerdict } = createRequire(import.meta.url)("../../scripts/lint-plan-precheck.mjs") as PlanLintPrecheck;
     let asked = false;
-    const before = lintPlanPrecheckVerdict({ changedFiles: changed, subjects, lint: () => (asked = true, { status: 0, output: "" }) });
+    // lint-plan-precheck predates the root plan document as plan data. Add a trigger only to that pure gate predicate;
+    // the child still reads the exact candidate and the logged evidence keeps the real changed paths.
+    const precheckFiles = changed.some((path) => path === masterPlan) && !changed.some((path) => path.startsWith("plan/"))
+      ? [...changed, "plan/.master-plan-trigger"] : changed;
+    const before = lintPlanPrecheckVerdict({ changedFiles: precheckFiles, subjects, lint: () => (asked = true, { status: 0, output: "" }) });
     if (!asked) return held(`the lint would judge other pull requests' tasks; run \`git fetch origin\` and push again: ${before.lines[0] ?? ""}`);
     // The lint reads files, so they must be the candidate's: a push may name a commit this checkout does not hold. That
     // commit is checked out in a clone that borrows the objects and goes with `home`; the shared .git is not written.
@@ -1366,7 +1372,6 @@ export async function prePushPlanLint(pushLines: string, { gateRoot, tree = proc
   let exit = 0;
   for (const { sha, owner } of heads) {
     const lint = await trustedPlanLintOverCandidate({ tree, candidate: sha, gateRoot }, runPlanLintChild);
-    if (lint.kind === "foreign" && lint.planChanged) say("pre-push: plan lint — this repository's main carries no plan lint to match: skipped, NOT passed");
     if (!("evidence" in lint)) continue;
     ledgerPlanLint(lint.kind === "held" ? PLAN_LINT_HELD_STEP : PLAN_LINT_VERDICT_STEP, { owner, branch: owner, ...lint.evidence });
     for (const line of lint.lines) say(line);

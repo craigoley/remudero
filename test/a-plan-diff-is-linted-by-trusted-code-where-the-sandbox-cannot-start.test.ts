@@ -199,6 +199,17 @@ test(`${TITLE}: a clean plan-only candidate pushes, with a pass row for its own 
   assert.deepEqual(f.rows().map((r) => [r.step, r.outcome, r.candidate_sha]), [["plan_pr.lint_verdict", "pass", head]]);
 });
 
+test(`${TITLE}: a MASTER-PLAN.md-only push is linted and recorded`, async (t) => {
+  const f = fixture(t);
+  const head = f.commit({ "MASTER-PLAN.md": "# Updated plan\n" });
+  const { stderr, error } = await pushThroughLeaf(f.wt);
+  assert.equal(error, undefined, stderr);
+  assert.equal(f.published(), head);
+  assert.equal(f.starts().length, 1, "MASTER-PLAN.md triggered the gate-root lint");
+  assert.deepEqual(f.rows().map((r) => [r.step, r.route, r.outcome, r.candidate_sha]),
+    [["plan_pr.lint_verdict", "trusted", "pass", head]]);
+});
+
 for (const [name, reason, arrange] of [
   ["a candidate that also touches src/", /also changes src\/x\.ts, which is not plan data/,
     (f: ReturnType<typeof fixture>) => f.commit({ "plan/tasks.d/W9-T1-x.yaml": CLEAN, "src/x.ts": "export {};\n" })],
@@ -310,18 +321,31 @@ test("W1-T11763: the awaited probe leaves the lint to the sandbox where bwrap st
   assert.equal((await push.trustedPlanLintOverCandidate(input, pass)).kind, "sandbox");
 });
 
-test("W1-T11763: a repository whose main carries no plan lint has none to match, and keeps its own route", async (t) => {
+test("W1-T11763: a foreign plan tree without a matching base lint is held without running its script", async (t) => {
   const repo = gitRepo({ scope: t, kind: "t11763-foreign" });
   repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const ran = join(repo.dir, "candidate-lint-ran");
+  put(join(repo.dir, "scripts/lint-plan-precheck.mjs"), `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(ran)}, "ran");\n`);
   put(join(repo.dir, "plan/x.yaml"), "x: 1\n");
   repo.git("add", "-A");
   repo.git("commit", "-q", "-m", "docs: plan");
   const probe = () => ({ mode: "unavailable" as const, reason: "fixture" });
   const neverRun: push.PlanLintRun = () => assert.fail("no lint runs");
-  assert.deepEqual(await push.trustedPlanLintOverCandidate({ tree: repo.dir, gateRoot: REPO_ROOT, probe }, neverRun), { kind: "foreign", planChanged: true });
-  assert.deepEqual(await push.trustedPlanLintOverCandidate({ tree: repo.dir, candidate: "HEAD^", gateRoot: REPO_ROOT, probe }, neverRun), { kind: "foreign", planChanged: false });
-  repo.git("update-ref", "-d", "refs/remotes/origin/main");
-  assert.equal((await push.trustedPlanLintOverCandidate({ tree: repo.dir, gateRoot: REPO_ROOT, probe }, neverRun)).kind, "foreign");
+  const held = await push.trustedPlanLintOverCandidate({ tree: repo.dir, gateRoot: REPO_ROOT, probe }, neverRun);
+  assert.equal(held.kind, "held");
+  assert.match(held.evidence.reason ?? "", /merge base has no plan lint to match/);
+  assert.deepEqual([held.evidence.base_sha, held.evidence.candidate_sha, held.evidence.gate_root_sha],
+    [repo.git("rev-parse", "HEAD^"), repo.git("rev-parse", "HEAD"), spawnSync("git", ["rev-parse", "HEAD"], { cwd: REPO_ROOT, encoding: "utf8" }).stdout.trim()]);
+  assert.equal(existsSync(ran), false);
+  assert.equal((await push.trustedPlanLintOverCandidate({ tree: repo.dir, candidate: "HEAD^", gateRoot: REPO_ROOT, probe }, neverRun)).kind, "not_needed");
+});
+
+test("W1-T11763: MASTER-PLAN.md alone is plan data and starts the trusted lint", async (t) => {
+  const f = fixture(t, { real: true });
+  f.commit({ "MASTER-PLAN.md": "# Fixture plan\n" });
+  const lint = await push.trustedPlanLintOverCandidate({ tree: f.wt, gateRoot: f.gate.dir }, async () => ({ status: 0, output: CLEAN_OUTPUT }));
+  assert.equal(lint.kind, "pass");
+  assert.equal(lint.evidence.route, "trusted");
 });
 
 test("W1-T11763 criterion 2: the plan-PR preflight's lint step takes the trusted route, and criterion 3: a held check is ledgered and refuses the push", async (t) => {

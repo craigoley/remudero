@@ -753,7 +753,7 @@ fi
 # read the absent sandbox as "could not run", and hosted review found them one CI cycle later. Host path only: a push of
 # this checkout's own tree, and any host where bwrap starts, still leave the lint to CI (W1-T12510). git-push.ts's
 # prePushPlanLint runs the GATE ROOT's lint over the pushed commit as data (trustedPlanLintOverCandidate); it runs nothing
-# the candidate carries. A push with no plan/ change starts none of it.
+# the candidate carries. A push with no plan/ or MASTER-PLAN.md change starts none of it.
 plan_lint_held=0
 if [ "$own_tree" -eq 0 ]; then
   plan_lint_shas="$(printf '%s\n' "$push_lines" | while read -r _local_ref local_sha remote_ref _remote_sha; do
@@ -762,7 +762,7 @@ if [ "$own_tree" -eq 0 ]; then
   [ -n "$push_lines" ] || plan_lint_shas="HEAD"
   plan_lint_needed=0
   for plan_lint_sha in $plan_lint_shas; do
-    git diff --quiet --no-ext-diff "origin/main...$plan_lint_sha" -- plan/ 2>/dev/null || plan_lint_needed=1
+    git diff --quiet --no-ext-diff "origin/main...$plan_lint_sha" -- plan/ MASTER-PLAN.md 2>/dev/null || plan_lint_needed=1
   done
   if [ "$plan_lint_needed" -eq 0 ]; then
     :

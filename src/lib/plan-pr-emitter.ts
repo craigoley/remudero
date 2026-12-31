@@ -1037,11 +1037,11 @@ const fleetLintHeld = (cause: string): PlanPrPreflightReading =>
   ({ status: null, output: cause, couldNotRun: `the fleet's own plan lint could not run on this tree (${cause.slice(0, 300)})` });
 /**
  * W1-T11763: where the proof sandbox cannot start, the tree's own lint script is not run. The harness's lint reads the
- * tree as data, or the check is held and the push waits. Undefined leaves the check to the tree's own script: the sandbox
- * starts here, or the repository carries no plan lint that the harness's could be compared with.
+ * tree as data, or the check is held and the push waits. Undefined leaves the check to the tree's own script only when
+ * the sandbox starts here.
  */
 function trustedLintReading(cwd: string, lint: TrustedPlanLint): PlanPrPreflightReading | undefined {
-  if (lint.kind === "sandbox" || lint.kind === "foreign") return undefined;
+  if (lint.kind === "sandbox") return undefined;
   if (lint.kind === "not_needed") return { status: 0, output: "" };
   if (lint.kind === "timed_out") return { status: null, output: "", timedOutMs: lint.timedOutMs };
   const { evidence } = lint;
@@ -1054,8 +1054,6 @@ const TRUSTED_LINT_SCRIPT = `const [url, tree, gateRoot] = process.argv.slice(1)
 const p = await import(url);
 console.log("\\n" + JSON.stringify(await p.trustedPlanLintOverCandidate({ tree, gateRoot }, p.runPlanLintChild)));`;
 function trustedLintInChild(cwd: string, budgetMs: number): TrustedPlanLint {
-  // A tree with neither the linter nor its entry is another repository's: the child's answer would be the same.
-  if (!["src/lib/task-linter.ts", RUN_TASK_ENTRY].some((path) => existsSync(join(cwd, path)))) return { kind: "foreign", planChanged: true };
   if (probeProofSandbox().mode === "bwrap") return { kind: "sandbox" };
   const entry = "src/lib/git-push.ts";
   const child = runInTree(HARNESS_ROOT, entry, ["--import", "tsx", "--input-type=module", "-e", TRUSTED_LINT_SCRIPT, "--",
