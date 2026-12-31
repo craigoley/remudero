@@ -548,7 +548,8 @@ export function summarizeStallFold(fold: StallFold, n = LOOP_STALL_TOP_FRAMES): 
   for (const chain of visited) {
     let group: Group | undefined;
     for (const g of groups) {
-      if (!chain.stack.every((ref, i) => g.stack[i]?.key === ref.key)) continue;
+      const prefixes = chain.stack.length <= g.stack.length && chain.stack.every((ref, i) => g.stack[i]!.key === ref.key);
+      if (!prefixes) continue;
       if (group === undefined || g.us > group.us || (g.us === group.us && byKeys(g.stack, group.stack) < 0)) group = g;
     }
     if (group) group.us += chain.us;
