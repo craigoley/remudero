@@ -33,7 +33,7 @@ function corpus(t: TestContext, smallCount: number) {
 function pass(dir: string) {
   const out: string[] = [], errors: string[] = [];
   assert.equal(ledgerCompactCommand(["--older-than", "1"], {
-    stateDir: dir, clock: fixedClock(NOW), maxArchiveBytes: CEILING,
+    stateDir: dir, clock: fixedClock(NOW.getTime()), maxArchiveBytes: CEILING,
     out: line => out.push(line), error: line => errors.push(line),
   }), 0, errors.join("\n"));
   return JSON.parse(out.at(-1)!) as { sourceCount: number; sizeSkippedCount: number; archiveNames: string[]; reason?: string };
