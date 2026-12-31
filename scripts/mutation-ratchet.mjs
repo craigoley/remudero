@@ -157,6 +157,102 @@ export function sampleForNight(files, cap, nightIndex) {
   return { sample, groupCount, groupIndex };
 }
 
+const NIGHT_MS = 86_400_000;
+/** The nightly starts at 03:31 UTC (.github/workflows/mutation-nightly.yml): a night sees what main held before that. */
+const NIGHT_START_MS = (3 * 60 + 31) * 60_000;
+
+/**
+ * Take the `cap` files whose last turn is longest ago; a file without a turn comes first, ties go by path.
+ * @param {readonly string[]} files
+ * @param {number} cap
+ * @param {ReadonlyMap<string, number>} lastTurn night number of each file's last turn
+ * @returns {string[]}
+ */
+export function sampleLongestWait(files, cap, lastTurn) {
+  const turn = (file) => lastTurn.get(file) ?? -1;
+  return [...files]
+    .sort((a, b) => turn(a) - turn(b) || (a < b ? -1 : a > b ? 1 : 0))
+    .slice(0, Math.max(1, cap));
+}
+
+/**
+ * The start of the night that `dayOfYear` names: of the years around the commit, the one nearest to it.
+ * Taken from the commit and never from a clock, so a rerun of a night answers the same.
+ * @param {number} dayOfYear 1 to 366
+ * @param {number} commitMs
+ * @returns {number | undefined}
+ */
+export function nightStartFor(dayOfYear, commitMs) {
+  if (!Number.isInteger(dayOfYear) || dayOfYear < 1 || dayOfYear > 366) return undefined;
+  const year = new Date(commitMs).getUTCFullYear();
+  return [year - 1, year, year + 1]
+    .map((y) => ({ y, ms: Date.UTC(y, 0, dayOfYear) + NIGHT_START_MS }))
+    .filter(({ y, ms }) => new Date(ms).getUTCFullYear() === y)
+    .map(({ ms }) => ms)
+    .sort((a, b) => Math.abs(a - commitMs) - Math.abs(b - commitMs))[0];
+}
+
+/**
+ * Replay every night from the fixed start date up to tonight on main's own history, and take tonight's files.
+ * A file has had its turn when a night took it, also when that night's plan then excluded it by name.
+ * Throws with the reason when the history cannot answer.
+ * @param {readonly string[]} matched tonight's files, already resolved against `patterns`
+ * @param {{cap: number, nightIndex: number, patterns: readonly string[], rotationStart: unknown, repoRoot: string}} opts
+ */
+export function planNightFromHistory(matched, { cap, nightIndex, patterns, rotationStart, repoRoot }) {
+  const git = (...args) => {
+    const r = spawnSync('git', ['-C', repoRoot, '-c', 'core.quotePath=false', ...args], { encoding: 'utf8', maxBuffer: 1 << 28 });
+    if (r.status !== 0) throw new Error(`git ${args[0]} failed: ${(r.error?.message ?? r.stderr ?? '').trim().split('\n')[0]}`);
+    return r.stdout;
+  };
+  const startDay = typeof rotationStart === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(rotationStart) ? Date.parse(rotationStart) : NaN;
+  if (Number.isNaN(startDay)) throw new Error('rotationStart is not a date in the scope file');
+  if (git('rev-parse', '--is-shallow-repository').trim() !== 'false') throw new Error('the clone is shallow');
+  const tonight = nightStartFor(nightIndex, Number(git('log', '-1', '--format=%ct', 'HEAD').trim()) * 1000);
+  if (tonight === undefined) throw new Error(`night index ${nightIndex} is not a day of the year`);
+  const start = startDay + NIGHT_START_MS;
+  if (start > tonight) throw new Error(`rotationStart ${rotationStart} is after tonight`);
+
+  const base = git('rev-list', '-1', '--first-parent', `--before=${Math.floor(start / 1000) - 1}`, 'HEAD').trim();
+  const held = new Set(base ? git('ls-tree', '-r', '--name-only', base, 'src').split('\n').filter(Boolean) : []);
+  const changes = git('log', '--first-parent', '--diff-merges=first-parent', '--no-renames', '--name-status', '--diff-filter=AD',
+    '--reverse', '--format=%x01%ct', base ? `${base}..HEAD` : 'HEAD', '--', 'src').split('\x01').slice(1).map((entry) => {
+    const [seconds, ...rows] = entry.split('\n').filter(Boolean);
+    return { ms: Number(seconds) * 1000, rows };
+  });
+
+  const inScope = new Map();
+  const matches = (file) => {
+    if (!inScope.has(file)) inScope.set(file, resolveMutateScope([file], patterns).length > 0);
+    return inScope.get(file);
+  };
+  const lastTurn = new Map();
+  const firstSeen = new Map();
+  const nights = Math.round((tonight - start) / NIGHT_MS);
+  let next = 0;
+  for (let night = 0; night < nights; night++) {
+    for (; next < changes.length && changes[next].ms < start + night * NIGHT_MS; next++) {
+      for (const row of changes[next].rows) {
+        const file = row.slice(row.indexOf('\t') + 1);
+        if (row.startsWith('A')) held.add(file);
+        else held.delete(file);
+      }
+    }
+    const files = [...held].filter(matches);
+    for (const file of files) if (!firstSeen.has(file)) firstSeen.set(file, night);
+    for (const file of sampleLongestWait(files, cap, lastTurn)) lastTurn.set(file, night);
+  }
+
+  const sample = sampleLongestWait(matched, cap, lastTurn);
+  const waits = matched.map((file) => nights - (lastTurn.get(file) ?? firstSeen.get(file) ?? nights));
+  return {
+    sample: sample.sort(),
+    nights,
+    withoutTurn: matched.filter((file) => !lastTurn.has(file)).length,
+    longestWait: waits.reduce((a, b) => Math.max(a, b), 0),
+  };
+}
+
 /**
  * Tally one file's mutant statuses -- the single home for Stryker's status vocabulary, shared by
  * parseMutationTotals() and evaluateReportValidity() so "caught" and "valid" cannot drift between
@@ -776,6 +872,7 @@ function main(argv) {
       'scope-config': { type: 'string' },
       'mutate-scope': { type: 'string' },
       'plan-dir': { type: 'string' },
+      'history-repo': { type: 'string' },
       'report-dir': { type: 'string' },
       config: { type: 'string' },
     },
@@ -859,11 +956,25 @@ function main(argv) {
     const matched = resolveMutateScope(candidates, scopeConfig.mutate ?? []);
     const cap = typeof scopeConfig.fileCap === 'number' ? scopeConfig.fileCap : matched.length;
     const nightIndex = Number.parseInt(values['night-index'] ?? '0', 10);
-    const { sample, groupCount, groupIndex } = sampleForNight(matched, cap, nightIndex);
+    const repoRoot = REPO_ROOT;
+    let sample;
+    let rotation;
+    try {
+      const night = planNightFromHistory(matched, {
+        cap, nightIndex, patterns: scopeConfig.mutate ?? [], rotationStart: scopeConfig.rotationStart,
+        repoRoot: values['history-repo'] ?? repoRoot,
+      });
+      sample = night.sample;
+      rotation = `night ${night.nights + 1} since ${scopeConfig.rotationStart}, ${night.withoutTurn} file(s) wait for a first turn, ` +
+        `the longest wait is ${night.longestWait} night(s)`;
+    } catch (error) {
+      const older = sampleForNight(matched, cap, nightIndex);
+      sample = older.sample;
+      rotation = `group ${older.groupIndex + 1}/${older.groupCount}, the older sample, because ${error.message}`;
+    }
     const commandBudgetMs =
       typeof scopeConfig.commandBudgetMs === 'number' ? scopeConfig.commandBudgetMs : 20000;
 
-    const repoRoot = REPO_ROOT;
     let importers;
     try {
       importers = deriveDirectImporters(matched, testFiles, (p) => readFileSync(join(repoRoot, p), 'utf8'), {
@@ -906,7 +1017,7 @@ function main(argv) {
     });
 
     console.log(
-      `mutation-nightly-plan: night-index ${nightIndex} -> group ${groupIndex + 1}/${groupCount} -- ` +
+      `mutation-nightly-plan: night-index ${nightIndex} -> ${rotation} -- ` +
         `${sample.length} sampled from ${matched.length} matched (cap ${cap}, command budget ${commandBudgetMs}ms)`,
     );
     console.log(
