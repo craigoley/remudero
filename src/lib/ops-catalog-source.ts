@@ -322,7 +322,7 @@ class ReadsAhead {
   constructor(private readonly api: OpsCatalogApi) {}
   send(path: string): void {
     const answer = this.api(path);
-    answer.catch(() => undefined); // The read that takes it meets the failure; with no taker it says nothing.
+    answer.catch((error: unknown) => { void error; }); // The read that takes it meets the failure; with no taker it says nothing.
     this.sent.set(path, answer);
   }
   /** The api with those answers in place, unclassified: the taker's own {@link get} names a failure. */
@@ -1114,7 +1114,7 @@ const treesOfBinding = new WeakMap<OpsCatalogBinding, KeptTrees>();
 /** What the newest accepted read read, when its record names every tree. A wrong guess only costs GETs nothing takes. */
 function lastRead(stateDir: string, repository: string, io: OpsCatalogBoundsIo): { branch: string; binding: OpsCatalogBinding; trees: KeptTrees } | undefined {
   const { record } = readLastGoodRecord(opsCatalogLastGoodFile(stateDir, repository), opsCatalogHeapByteBound((io.heap ?? getHeapStatistics)()));
-  if (!record?.trees || record.repository !== repository.toLowerCase()) return undefined;
+  if (record?.trees === undefined || record.repository !== repository.toLowerCase()) return undefined;
   return { branch: record.binding.ref.slice("refs/heads/".length), binding: record.binding, trees: record.trees };
 }
 
