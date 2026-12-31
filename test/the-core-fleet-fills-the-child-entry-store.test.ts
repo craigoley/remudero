@@ -11,10 +11,13 @@ import { planPrPreflight, planPrPreflightAsync } from "#src/lib/plan-pr-emitter.
 import { checkProofLaunchArgv, defaultProofRunner } from "#src/lib/pr-open.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
+// @ts-expect-error -- untyped .mjs build script, imported for its real entry list
+import { CHILD_ENTRIES } from "#scripts/build-child-entries.mjs";
 
 const REPO = join(dirname(fileURLToPath(import.meta.url)), "..");
 const ENTRY = "src/check-proof-main.ts";
 type Row = Record<string, unknown>;
+const DECLARED = CHILD_ENTRIES as readonly { name: string; source: string }[];
 const git = (root: string, ...args: string[]) => execFileSync("git", ["-C", root, ...args], { encoding: "utf8", stdio: "pipe" }).trim();
 const ledger = (root: string): Row[] => {
   const path = join(root, "state/ledger.ndjson");
@@ -25,15 +28,16 @@ const record = () => {
   return { rows, log: (step: string, extra?: Row) => { rows.push({ step, ...extra }); } };
 };
 
-/** Real build script and esbuild, with small entries whose actual launch reports its Node argv. */
+/** Real build script and esbuild, a stub for every declared entry, and an ENTRY whose actual launch reports its Node argv. */
 function populate(tree: string): void {
   mkdirSync(join(tree, "scripts"), { recursive: true });
-  mkdirSync(join(tree, "src"), { recursive: true });
   copyFileSync(join(REPO, "scripts/build-child-entries.mjs"), join(tree, "scripts/build-child-entries.mjs"));
   for (const name of ["package.json", "package-lock.json"]) copyFileSync(join(REPO, name), join(tree, name));
+  for (const { name, source } of DECLARED) {
+    mkdirSync(dirname(join(tree, source)), { recursive: true });
+    writeFileSync(join(tree, source), `export const fixture = ${JSON.stringify(name)};\n`);
+  }
   writeFileSync(join(tree, ENTRY), 'console.log(JSON.stringify({ marker: "W1-T9374-BUNDLE", execArgv: process.execArgv, args: process.argv.slice(2) }));\n');
-  writeFileSync(join(tree, "src/run-task.ts"), 'export const fixture = "run-task";\n');
-  writeFileSync(join(tree, "src/run-child-main.ts"), 'export const fixture = "run-child";\n');
 }
 function tree(): string {
   const root = mkdtempSync(join(tmpdir(), "rmd-store-fill-tree-"));
@@ -61,6 +65,17 @@ const quietChecksAsync = {
   taskIdExistence: async () => quietChecks.taskIdExistence(),
   shardCensus: async () => quietChecks.shardCensus(),
 };
+
+test("W1-T9555 criterion 1: the store-fill fixture writes every declared child entry source from CHILD_ENTRIES", async () => {
+  const main = tree(), store = mkdtempSync(join(tmpdir(), "rmd-store-fill-declared-"));
+  try {
+    assert.ok(DECLARED.some(e => e.source === ENTRY), `CHILD_ENTRIES no longer declares ${ENTRY}, the entry these tests launch`);
+    const missing = DECLARED.map(e => e.source).filter(source => !existsSync(join(main, source)));
+    assert.deepEqual(missing, [], `populate() left declared child entry sources unwritten: ${missing.join(", ")}`);
+    const built = await buildIntoStore(main, { storeRoot: store });
+    assert.equal(built.kind, "built", JSON.stringify(built));
+  } finally { remove(main, store); }
+});
 
 test("W1-T9374: an unborrowed managed checkout still fills the store from the run worktree", async () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-store-fill-run-"));
