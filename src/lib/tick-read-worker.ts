@@ -2469,9 +2469,9 @@ export function* openPrViewSteps(
   const hydrationElapsedMs = lap("plan_filing_files");
   const attemptedReads = [...planFilingFiles.values()].filter((observation) =>
     observation.state === "complete" ? observation.cache === "miss" : observation.reason !== "per-pass-cap").length;
-  appendLedger(ledgerPath, {
-    run_id: `sweep-file-budget-${systemClock.now()}`, task_id: "SWEEP", lane: "sweep",
-    step: "sweep.plan_filing_file_bound", repository: `${owner}/${repo}`, bound: missCap,
+  // Through the caller's log: a view built without one leaves the ledger as it found it.
+  deps.log?.("sweep.plan_filing_file_bound", {
+    repository: `${owner}/${repo}`, bound: missCap,
     read_timing: { elapsed_ms: hydrationElapsedMs, reads: attemptedReads },
     inputs: { ...inputs, readCostMs: inputs.readCostMs ?? null, quotaReads: inputs.quotaReads ?? null },
     sources: {

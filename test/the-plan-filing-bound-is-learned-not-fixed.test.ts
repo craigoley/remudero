@@ -5,7 +5,7 @@ import { test, type TestContext } from "node:test";
 import { systemClock } from "#src/lib/clock.js";
 import { createInstallationBudget } from "#src/lib/github-installation-budget.js";
 import { configureGithubInstallationBudget, githubInstallationBudget } from "#src/lib/github-transport.js";
-import { rotateLedger } from "#src/lib/ledger.js";
+import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import * as planFiles from "#src/lib/open-prs-rest.js";
 import { buildOpenPrViewsAsync } from "#src/lib/tick-read-worker.js";
 import { makeTempDir } from "#src/lib/tmp.js";
@@ -39,6 +39,7 @@ function passes(t: TestContext, costMs = 100) {
   let failFiles = false;
   const run = () => buildOpenPrViewsAsync("o", "r", ledgerPath, {
     openPrRows: rows, planFilingFileCache: cache,
+    log: (step, fields) => appendLedger(ledgerPath, { run_id: "sweep-1", task_id: "SWEEP", lane: "sweep", step, ...fields }),
     requiredContexts: () => [], readCiGateRequired: () => [],
     heldPlan: () => ({ tasks: [], byId: new Map() }), readCredited: async () => ({ credited: new Set() }),
     readOpsCatalog: () => undefined,
@@ -100,6 +101,15 @@ test("the learned filing read cost survives ledger rotation", async (t) => {
   assert.equal(h.bounds().at(-1).basis, "learned");
   assert.equal(h.bounds().at(-1).bound, 9);
   assert.equal(h.reads.length, 12, "rotation preserves progress through the remaining backlog");
+
+  await h.run();
+  await h.run();
+  assert.deepEqual(h.bounds().slice(-2).map((row) => row.read_timing.reads), [0, 0], "control: a cached board times no read");
+  assert.equal(rotateLedger(h.ledgerPath, { ceilingBytes: 1 }).rotated, true);
+  assert.deepEqual(h.bounds().map((row) => row.read_timing.reads), [9, 0], "one timed and one idle row outlive a rotation");
+  h.cache.entries.clear();
+  await h.run();
+  assert.equal(h.bounds().at(-1).basis, "learned", "idle passes never hide the measured cost");
 });
 
 test("W1-T9824: the bound row names each input and its source", async (t) => {
