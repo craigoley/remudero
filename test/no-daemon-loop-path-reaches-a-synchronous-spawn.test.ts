@@ -62,7 +62,7 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   creditEvidenceRootFor: 1,
   currentBranch: 1,
   daemonCommand: 4,
-  daemonSreRunbookHost: 4,
+  daemonSreRunbookHost: 3,
   defaultAdoptionShipDate: 1,
   defaultBinaryPinDeps: 1,
   defaultBlockingSleepSync: 1,
