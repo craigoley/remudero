@@ -90,8 +90,9 @@ test("W1-T13402 criterion 2: the same commit and night give the same files from 
 test("W1-T13402 criterion 3: an unreadable history falls back to today's sample and says so", (t) => {
   const tree = growingTree(t, 3);
   const { dir } = ownedFixtureDir(t, "mutation-rotation-plan");
-  const shallow = join(dir, "shallow");
-  execFileSync("git", ["clone", "--quiet", "--depth", "1", `file://${tree.repo.dir}`, shallow]);
+  const cut = gitRepo({ scope: t, kind: "mutation-rotation-cut" });
+  // Git's own mark of a shallow repository: the commits whose parents were not fetched.
+  writeFileSync(join(cut.dir, ".git", "shallow"), `${cut.git("rev-parse", "HEAD")}\n`);
   const files = Array.from({ length: 9 }, (_, i) => `src/w1-t13402-${i}.ts`);
   writeFileSync(join(dir, "files.txt"), files.join("\n"));
   writeFileSync(join(dir, "tests.txt"), "");
@@ -107,7 +108,7 @@ test("W1-T13402 criterion 3: an unreadable history falls back to today's sample 
   const older = sampleForNight(files, CAP, night);
   for (const [repo, start, index, reason] of [
     [join(dir, "nowhere"), START, night, /because git rev-parse failed: /],
-    [shallow, START, night, /because the clone is shallow/],
+    [cut.dir, START, night, /because the clone is shallow/],
     [tree.repo.dir, undefined, night, /because rotationStart is not a date/],
     [tree.repo.dir, "2031-02-01", night, /because rotationStart 2031-02-01 is after tonight/],
     [tree.repo.dir, START, 0, /because night index 0 is not a day of the year/],
