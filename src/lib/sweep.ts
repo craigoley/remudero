@@ -29218,8 +29218,7 @@ async function runSweepPinned(
     else await work;
   }
   const memoryHeld = openPrs.filter(heldByMemoryWait);
-  const memoryHeldSummaries = memoryHeld.map((pr) =>
-    lightPassMemoryWaitSummary(pr, sweepDeps, lightPassMemoryWaits.get(lightPassHeadKey(pr))!.sinceMs));
+  const memoryHeldSummaries = memoryHeld.map((pr) => memoryHoldSummary(pr, sweepDeps));
   openPrs = openPrs.filter((pr) => !memoryHeld.includes(pr));
   const olderWalkHeld = openPrs.filter(heldByOlderWalk);
   memoryHeldSummaries.push(...olderWalkHeld.map((pr) => olderWalkSummary(pr, sweepDeps)));
@@ -29964,11 +29963,12 @@ async function runSweepPinned(
     let onMemoryWait!: () => void;
     const memoryWait = new Promise<"memory-wait">((resolve) => { onMemoryWait = () => resolve("memory-wait"); });
     const startedAtMs = systemClock.now(); // the action's own start, not its detach: see the light pass below
-    const settled = memoryWaitScope.run({ onMemoryWait }, judgeAndRecord);
+    const watch = memoryWaitWatch(deps, onMemoryWait);
+    const settled = memoryWaitScope.run(watch.scope, judgeAndRecord);
     const first = await Promise.race([settled, memoryWait]);
     if (first !== "memory-wait") return first;
     const key = lightPassHeadKey(pr);
-    const hold = { sinceMs: deps.now ? deps.now() : systemClock.now(), passed: passedAndGreen(pr) };
+    const hold = watch.hold(passedAndGreen(pr));
     lightPassMemoryWaits.set(key, hold);
     detachSweepAction(settled.finally(() => {
       if (lightPassMemoryWaits.get(key) === hold) lightPassMemoryWaits.delete(key);
@@ -39584,7 +39584,28 @@ export function holdReviewIntake(detail: string): () => void {
 }
 
 /** `passed`: the head was already green with a passed review when the waiting action began. */
-const lightPassMemoryWaits = new Map<string, { sinceMs: number; passed: boolean }>();
+interface MemoryWaitHold { sinceMs: number; passed: boolean; overAtMs?: number }
+const lightPassMemoryWaits = new Map<string, MemoryWaitHold>();
+/** Tells a held action's wait from the work after it. An action can wait more than once: each new wait clears the end of the last. */
+function memoryWaitWatch(deps: Pick<SweepDeps, "now">, onFirstWait: () => void) {
+  const at = (): number => deps.now ? deps.now() : systemClock.now();
+  let hold: MemoryWaitHold | undefined;
+  let waiting = false;
+  return {
+    scope: {
+      onMemoryWait: (): void => {
+        if (!waiting && hold !== undefined) Object.assign(hold, { sinceMs: at(), overAtMs: undefined });
+        waiting = true;
+        onFirstWait();
+      },
+      onMemoryWaitOver: (): void => {
+        if (waiting && hold !== undefined) hold.overAtMs = at();
+        waiting = false;
+      },
+    },
+    hold: (passed: boolean): MemoryWaitHold => hold = { sinceMs: at(), passed, ...(waiting ? {} : { overAtMs: at() }) },
+  };
+}
 /** W1-T19778: walks a pass went on without while an effect of theirs still ran, by pull request. Each owns its pull request
  *  until it is left or settles, whatever the head, so no second walk acts beside it. */
 const walksStillActing = new Map<string, { work: LeavableWork; sinceMs: number }>();
@@ -39599,6 +39620,11 @@ function heldByMemoryWait(pr: OpenPrView): boolean {
   return hold !== undefined && (hold.passed || !passedAndGreen(pr));
 }
 
+function memoryHoldSummary(pr: OpenPrView, deps: SweepDeps): SweepSummary {
+  const { sinceMs, overAtMs } = lightPassMemoryWaits.get(lightPassHeadKey(pr))!;
+  return lightPassMemoryWaitSummary(pr, deps, sinceMs, undefined, overAtMs);
+}
+
 /** W1-T9780: an enforced admission backs off through `sleep`, so its first call detaches the waiting light-pass action. */
 export function lightPassMemoryWaitPorts(): Pick<AdmissionPorts, "sleep"> {
   return {
@@ -39609,12 +39635,15 @@ export function lightPassMemoryWaitPorts(): Pick<AdmissionPorts, "sleep"> {
   };
 }
 
-function lightPassMemoryWaitSummary(pr: OpenPrView, deps: SweepDeps, sinceMs?: number, stillWaiting?: string): SweepSummary {
+function lightPassMemoryWaitSummary(pr: OpenPrView, deps: SweepDeps, sinceMs?: number, stillWaiting?: string, overAtMs?: number): SweepSummary {
   const nowMs = deps.now ? deps.now() : systemClock.now();
+  const seconds = (ms: number) => `${Math.round(Math.max(0, ms) / 1000)}s`;
   const reason = stillWaiting ?? (sinceMs === undefined
     ? "light-pass action detached while waiting for memory admission"
+    : overAtMs !== undefined ? `light-pass action for this head is running (admitted ${seconds(nowMs - overAtMs)} ago after waiting ` +
+      `${seconds(overAtMs - sinceMs)} for memory) — not re-admitted until it settles`
     : `light-pass action for this head is still waiting for memory admission (detached ` +
-      `${Math.round(Math.max(0, nowMs - sinceMs) / 1000)}s ago) — not re-admitted until it settles`);
+      `${seconds(nowMs - sinceMs)} ago) — not re-admitted until it settles`);
   if (sinceMs !== undefined && !deps.dryRun) {
     (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP",
       step: "sweep.disposed", pr_number: pr.prNumber, pr_url: pr.prUrl, disposition: "wait", acted: false, reason,
@@ -40151,7 +40180,7 @@ async function runSweepLightPassCore(
   const memoryHeld = openPrs.filter((pr) => heldByMemoryWait(pr) || heldByOlderWalk(pr));
   if (memoryHeld.length > 0) {
     const held = memoryHeld.map((pr) => heldByOlderWalk(pr) ? olderWalkSummary(pr, deps)
-      : lightPassMemoryWaitSummary(pr, deps, lightPassMemoryWaits.get(lightPassHeadKey(pr))!.sinceMs));
+      : memoryHoldSummary(pr, deps));
     return [...held, ...await runSweepLightPassCore(openPrs.filter((pr) => !memoryHeld.includes(pr)), deps, policy, passId, passScope, planMergeReport,
       memoryPass, stageTiming)];
   }
@@ -40797,7 +40826,8 @@ async function runSweepLightPassCore(
       // restart latch read as admitted after it, so the drain waited the full 559 s sweep bound for it (14:51 to 15:00Z).
       const startedAtMs = systemClock.now();
       const walk = new LeavableWork();
-      const runAction = () => walk.run(() => memoryWaitScope.run({ onMemoryWait: () => onMemoryWait() }, sweepOne));
+      const watch = memoryWaitWatch(deps, onMemoryWait);
+      const runAction = () => walk.run(() => memoryWaitScope.run(watch.scope, sweepOne));
       const giveUpTurns = (): void => {
         fixClaimTurn?.done();
         planMergeTurn?.finish();
@@ -40846,7 +40876,7 @@ async function runSweepLightPassCore(
         }
         if (first !== "memory-wait") return first;
         const key = lightPassHeadKey(pr);
-        const hold = { sinceMs: deps.now ? deps.now() : systemClock.now(), passed: passedAndGreen(pr) };
+        const hold = watch.hold(passedAndGreen(pr));
         lightPassMemoryWaits.set(key, hold);
         memoryDetachedNumbers.add(pr.prNumber);
         fixClaimTurn?.done(); // a walk waiting on memory admission holds no other head's claim
