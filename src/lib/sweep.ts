@@ -2024,7 +2024,8 @@ const conflictGardenHistorySteps = [CONFLICT_GARDEN_ACT, CONFLICT_GARDEN_VERIFIE
   CONFLICT_GARDEN_ESCALATED, "sweep.disposed", "sweep.merge_probe", PR_TERMINAL_STEP];
 const conflictGardenHistory = createLedgerRotationMemo(rows => rows.filter(row =>
   typeof row.step === "string" && conflictGardenHistorySteps.includes(row.step)), {
-  holder: "conflict-garden", pattern: /"step"\s*:\s*"(?:conflict_garden\.(?:act|verified|judged|escalated)|sweep\.(?:disposed|merge_probe)|pr\.terminal)"/,
+  holder: "conflict-garden", durableDigest: { reducerVersion: "1" },
+  pattern: /"step"\s*:\s*"(?:conflict_garden\.(?:act|verified|judged|escalated)|sweep\.(?:disposed|merge_probe)|pr\.terminal)"/,
 });
 
 async function readConflictGardenLedger(stateDir: string) {

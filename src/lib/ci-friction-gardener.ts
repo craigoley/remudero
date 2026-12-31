@@ -508,16 +508,42 @@ export function readCiFrictionLedgerRecords(
  *  own dedupe and no two different rows are taken for one. */
 export function cutLedgerRows(cut: (row: Record<string, unknown>) => Record<string, unknown>): {
   rows: Array<Record<string, unknown>>; options: { dedupe: false; where: (row: Record<string, unknown>) => false };
+  keptArchives: (stateDir: string, store: { holder: string; reducerVersion: string; rawPattern: RegExp },
+    share?: (kept: Record<string, unknown>) => void) => LedgerRotationHook;
 } {
   const rows: Array<Record<string, unknown>> = [];
   const seen = new Set<string>();
-  return { rows, options: { dedupe: false, where: (row) => {
-    const digest = createHash("sha256").update(JSON.stringify(row)).digest("base64");
-    if (seen.has(digest)) return false;
-    seen.add(digest);
-    rows.push(cut(row));
-    return false;
-  } } };
+  const digestOf = (row: Record<string, unknown>): string => createHash("sha256").update(JSON.stringify(row)).digest("base64");
+  /** The rows that came out of the store, each with what it does to the row it holds. */
+  const stored = new WeakMap<object, (kept: Record<string, unknown>) => void>();
+  return {
+    rows,
+    options: { dedupe: false, where: (row) => {
+      const share = stored.get(row);
+      const digest = share === undefined ? digestOf(row) : String(row.whole);
+      if (seen.has(digest)) return false;
+      seen.add(digest);
+      if (share === undefined) rows.push(cut(row));
+      else {
+        const kept = row.row as Record<string, unknown>;
+        share(kept);
+        rows.push(kept);
+      }
+      return false;
+    } },
+    /** The read's `rotationRecords`: each archive's cut rows are kept beside it, with the digest of each whole row, so the
+     *  next process opens only archives it has not seen. `store.reducerVersion` must change with `cut` and the pattern.
+     *  `share` is run on each row taken from the store, for a `cut` that holds one copy of a text its rows repeat. */
+    keptArchives: (stateDir, store, share = () => {}) => {
+      const digests = ledgerRotationDigests(stateDir, (archive) => archive,
+        { ...store, projectLine: (row) => ({ ts: row.ts, whole: digestOf(row), row: cut(row) }) });
+      return (entry, parse) => {
+        const read = digests.rotationRecords(entry, parse);
+        for (const kept of read.rows) stored.set(kept, share);
+        return read;
+      };
+    },
+  };
 }
 
 /** W1-T18785: the fields {@link ciFrictionRoundsFromLedger} reads of any row but a sweep's. */
