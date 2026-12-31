@@ -88,7 +88,7 @@ function unreachableGh(): { shim: GhShim; restore: () => void } {
 
 const loopStub = async (): Promise<DaemonSummary> => ({ attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 });
 
-test("W1-T215 wiring: a boot into a live storm (6 prior boots in <10m) escalates through the REAL daemonCommand — daemon.crashloop_check breached:true and one daemon.crashloop.escalated marker with the window evidence, delivered:false with no gh (W1-T6035 file-clock fixture)", async () => {
+test("W1-T215 wiring: a boot into a live storm (6 prior boots in <10m) escalates through the REAL daemonCommand — daemon.crashloop_check breached:true and one daemon.crashloop.escalated marker with the window evidence, delivered:false with no gh", async () => {
   const { home, root, planPath } = fixtureHome();
   const oldHome = process.env.HOME;
   process.env.HOME = home;
