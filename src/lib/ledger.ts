@@ -37,7 +37,7 @@ import { assertLedgerPathNotLive } from "./live-write-guard.js";
 import { isValidRetainedStepsMetadata, rotationStampIso } from "./ledger-union.js";
 import {
   carriedStepEnd, type CarriedStepEnd, droppedSettledLaps, isMergedLedgerRow, isOpenPrReceiptRow, neededReviewerCalls, OWN_FILES_LAP_STEP, PLAN_ONLY_REVIEW_MARKER_STEP, planOnlyReviewMarkers,
-  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, recordedOpenPrTest, REVIEW_PROVIDER_SEED_STEP, RISK_RECORDED_STEP, riskGateRowTest, riskOutcomeRowTest, settledLapRow, SWEEP_OPEN_PRS_STEP,
+  prUrlKey, PR_TERMINAL_STEP, pruneCarriedRows, recordedOpenPrTest, REVIEW_PROVIDER_SEED_STEP, RISK_RECORDED_STEP, riskGateRowTest, riskOutcomeRowTest, settledLapRow, SWEEP_MERGED_PRS_STEP, SWEEP_OPEN_PRS_STEP,
 } from "./ledger-carry.js";
 import { resolveProducerIdentity, type ProducerIdentity } from "./producer-identity.js";
 import { WORKER_SCOPE_ENV, readGardenerOrigin } from "./worker-containment.js";
@@ -839,6 +839,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // W1-T11445: cadence derives start-to-start intervals from completed light-pass pairs.
   "sweep.pass",
   SWEEP_OPEN_PRS_STEP,
+  SWEEP_MERGED_PRS_STEP, // W1-T20684: pruneCarriedRows' merge fact for a pull request whose pr.terminal row has left
   "sweep.summary",
   "sweep.disposed",
   "sweep.repeat_escalated",

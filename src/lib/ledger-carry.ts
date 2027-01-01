@@ -16,6 +16,9 @@ export interface CarriedRow {
 }
 
 export const SWEEP_OPEN_PRS_STEP = "sweep.open_prs";
+/** W1-T20684: the merged pull requests (`merged`, numbers of `repo`) that live rows a merge ends still name although the row
+ *  that recorded the merge has left by its step's count. runPrTerminalReconcile writes it; {@link pruneCarriedRows} reads it. */
+export const SWEEP_MERGED_PRS_STEP = "sweep.merged_prs";
 /** W1-T20050: the most review judge calls that ever ran at once with no refusal among them, where the provider bound starts
  *  (sweep.ts's seedReviewProviderBound). While this row is in the live log, no old call is kept to work that number out. */
 export const REVIEW_PROVIDER_SEED_STEP = "review.provider_bound_seed";
@@ -34,6 +37,7 @@ const outcomeSet = (entries: unknown): string => JSON.stringify([...new Set((Arr
  */
 export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, unknown>) => string> = new Map([
   [SWEEP_OPEN_PRS_STEP, (row: Record<string, unknown>) => String(row.repo)],
+  [SWEEP_MERGED_PRS_STEP, (row: Record<string, unknown>) => String(row.repo)], // each list is complete by itself
   // A held provider is not launched, so its newest hold is the one that counts.
   ["provider.refusal_hold", (row: Record<string, unknown>) => String(row.provider)],
   ["main.health.observed", () => ""],
@@ -426,10 +430,11 @@ function liveCiWaitHandoffs<T extends CarriedRow>(rows: readonly T[], merged: Re
 function rowPrKeyOf(rows: readonly CarriedRow[]): (row: Record<string, unknown>) => string | undefined {
   const byNumber = new Map<number, Set<string>>();
   for (const { json } of rows) {
-    const key = json === undefined ? undefined : prUrlKey(json.pr_url);
-    if (key === undefined) continue;
-    const number = Number(key.slice(key.lastIndexOf("#") + 1));
-    byNumber.set(number, (byNumber.get(number) ?? new Set()).add(key));
+    const named = json === undefined ? undefined : prUrlKey(json.pr_url);
+    for (const key of named === undefined ? mergedPrListKeys(json ?? {}) : [named]) {
+      const number = Number(key.slice(key.lastIndexOf("#") + 1));
+      byNumber.set(number, (byNumber.get(number) ?? new Set()).add(key));
+    }
   }
   return (row) => {
     if (row.pr_url !== undefined) return prUrlKey(row.pr_url);
@@ -481,6 +486,12 @@ function longClosedPrTest(rows: readonly CarriedRow[], keyOf: (row: Record<strin
   };
 }
 
+/** W1-T20684: the pull requests a {@link SWEEP_MERGED_PRS_STEP} row says have merged, as {@link prUrlKey} names them. */
+export function mergedPrListKeys(row: Readonly<Record<string, unknown>>): string[] {
+  if (row.step !== SWEEP_MERGED_PRS_STEP || typeof row.repo !== "string" || !Array.isArray(row.merged)) return [];
+  return row.merged.filter((n) => Number.isSafeInteger(n)).map((n) => `${String(row.repo)}#${String(n)}`);
+}
+
 /** Rows the next live file need not carry: merged PRs' sweep and review rows, and superseded latest-only rows. */
 export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] {
   const merged = new Set<string>();
@@ -490,6 +501,7 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] 
   const latestByKey = new Map<string, T>();
   for (const [index, row] of rows.entries()) {
     if (!row.json) continue;
+    for (const key of mergedPrListKeys(row.json)) merged.add(key);
     const mergeKey = recordedMergeKey(row.json, row.step);
     if (mergeKey && row.step === PR_TERMINAL_STEP && row.json.state !== "merged") closedAt.set(mergeKey, index);
     else if (mergeKey) merged.add(mergeKey);
