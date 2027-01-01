@@ -1,0 +1,21 @@
+# P115 — minted by R174 (RETRO-1798828485786). Highest prior id was P114 across the records and the MASTER-PLAN index.
+# `remeasureSettledGoals` (src/lib/goals.ts) reads seven days of the ledger once for all goals that are due. It keeps whole rows, oldest first, and stops
+# when they pass the retro's own budget (RETRO_LEDGER_MAX_BYTES, 96 MiB, or 350,000 rows). It then marks the read `retention-budget`, and every goal in
+# that pass gets a null value, whatever rows that goal needs.
+# R174 evidence:
+#   - G-ci-redesign, G-model-evidence and G-pr-flow all print null with `retention-budget`. No goal has printed a value in any cycle whose reading P90 kept;
+#   - run at 536f44b1c7 with the real function: a CI-friction goal whose newest scorecard row says 12 minutes reads 12 beside 1,000 other rows of 0.8 KB,
+#     and null with `retention-budget` beside 130,000 of them. That goal needs only the one newest row, which the read stops short of.
+# Why it matters: these are the only three goals, and the self-improvement section judges a remedy by whether its goal moved. None can be judged.
+# It may ease by itself: W1-T20454 (#25923, merged 2026-12-31T23:41Z) capped the scorecard rows, and the older, larger ones leave the window on
+# 2027-01-07. How much of the 96 MiB they take is not known, because the gather does not print row sizes. A null after that date means they were not the cause.
+# Remedy: keep only the fields each measurement reads, or fold each one as the rows stream past, and void only the goal whose own rows were cut.
+# Distinct from P90 (a window that starts before the remedy can work): here no window start would help. Distinct from P48 (an empty answer with no
+# reason): the reason is now printed, and it is what exposed this. Distinct from P108 (the retro's own read, which keeps the newest rows).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
+# identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P115
+title: 'The goals share one seven-day read that runs out of budget, so no goal gets a value'
+status: open
+falsifier: 'grep: foldGoalRow in src/lib/goals.ts'
+source: 'R174 mint; made visible by W1-T20522 #26039'
