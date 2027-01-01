@@ -147,6 +147,24 @@ test("W1-T12171 criterion 5: an id both plans hold with different bytes is refus
       `${base}:plan/tasks.d/ZZ-T5-conflict.yaml and ${join(codeDir, "plan/tasks.d/ZZ-T5-conflict.yaml")}`), output);
 });
 
+test("W1-T20491: with --code-root, an extensionless grep target is read in the code root", () => {
+  const code = seedCodeRoot();
+  put(code.dir, "deploy/Dockerfile", "FROM fixture:1\n");
+  code.git("add", "-A");
+  code.git("commit", "-qm", "add a Dockerfile");
+  const filed = (id: string, target: string): string => taskYaml(id, "a pinned image", { files: [target] })
+    .replace(/unit test: [^"]+/, `grep: FROM fixture:2 in ${target}`);
+  const { plan, base } = seedPlan({
+    "plan/tasks.d/ZZ-T7-present.yaml": filed("ZZ-T7", "deploy/Dockerfile"),
+    "plan/tasks.d/ZZ-T8-absent.yaml": filed("ZZ-T8", "deploy/Absentfile"),
+  });
+  const { output } = lint(plan.dir, ["--repo-root", plan.dir, "--base", base, "--code-root", code.dir]);
+  assert.match(output, /\[proof-grep-safety\][^\n]*target `deploy\/Absentfile` does not exist in this checkout/, output);
+  assert.match(output, /\[proof-dialect\][^\n]*in deploy\/Absentfile" cannot execute/, output);
+  assert.doesNotMatch(output, /target `deploy\/Dockerfile`/, output);
+  assert.doesNotMatch(output, /in deploy\/Dockerfile" cannot execute/, output);
+});
+
 test("W1-T12171 criterion 6: without --code-root, the output and the exit code are the same as before", () => {
   // The plan checkout alone: ZZ-T4's dependency on a task only the code root holds is refused, as before.
   const { plan, base } = seedPlan();

@@ -1087,13 +1087,16 @@ function familyRecordForPass(plan: Plan, family: string, isMerged: (id: string) 
   });
 }
 
+/** The tasks main's history shows as built. A commit that only edits records is a filing or a correction, never a build,
+ *  so the read leaves it out whatever trailer it carries. Undefined when a history cannot be read. */
 async function mergedTasksForPass(plan: Plan, log: MachineJudgePorts["log"]): Promise<Set<string> | undefined> {
   const merged = new Set<string>();
   const roots = new Set(plan.tasks.map(shardRepoRoot).filter((root): root is string => root !== undefined));
   for (const root of roots) {
     if (!existsSync(join(root, ".git"))) continue;
+    const records = relative(root, join(resolveRepoLayout(root).planDir, "tasks.d"));
     try {
-      const bodies = await hostWorktreeGitAsync(root, ["log", "origin/main", "--format=%B", "--grep=^Remudero-Task:"], {
+      const bodies = await hostWorktreeGitAsync(root, ["log", "origin/main", "--format=%B", "--grep=^Remudero-Task:", "--", ".", `:(exclude)${records}`], {
         stdio: "pipe", maxBuffer: 64 * 1024 * 1024,
       });
       for (const match of bodies.matchAll(/^Remudero-Task: ([A-Za-z0-9]+(?:-[A-Za-z0-9]+)+)$/gm)) merged.add(match[1]!);
