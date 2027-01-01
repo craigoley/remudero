@@ -1,17 +1,23 @@
 import assert from "node:assert/strict";
 import { EventEmitter } from "node:events";
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { pathToFileURL } from "node:url";
 import type { Worker } from "node:worker_threads";
 
+import { parseSync } from "@swc/core";
 import { clockFromMillisFn, fixedClock } from "#src/lib/clock.js";
+import { buildFieldTrialsFlowSnapshot, projectFlowRow, readFieldTrialsLedger } from "#src/lib/field-trials-flow.js";
+import { parseGithubStore } from "#src/lib/field-trials-github.js";
+import { runGardenAsync } from "#src/lib/gardener.js";
+import type { LedgerRecord } from "#src/lib/retro.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import type { RemedyEffect } from "#src/lib/ci-friction-remedy.js";
-import { fixLaneGardenSpec } from "#src/lib/fix-lane-gardener.js";
-import { briefCause } from "#src/lib/flow-remedy-gardener.js";
-import { overseerRowCut } from "#src/lib/gardener-overseer.js";
+import { FIX_LANE_LADDER, fixLaneGardenSpec, fixLaneInventoryOf } from "#src/lib/fix-lane-gardener.js";
+import { briefCause, ladderOf, readLadderRecords } from "#src/lib/flow-remedy-gardener.js";
+import { overseerRowCut, runGardenerOverseer } from "#src/lib/gardener-overseer.js";
 import { gardenRowIsFinding } from "#src/lib/garden-registry.js";
 import { runEfficiencyGardener } from "#src/lib/efficiency-gardener.js";
 import { createRedeliveryMemory, loggedDeliveries, runGithubDeliveryLogPass } from "#src/lib/github-delivery-log.js";
@@ -22,7 +28,6 @@ import { buildMeasurementCadenceRow, createLatestMeasurementReader, latestMeasur
 import { createRoutedSpawnWindow, routedStarts, summarizeRoutedStarts } from "#src/lib/spawn-helper.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 // W1-T16509: a `fix-lane.scorecard` row was 51 KB on the host on 2026-12-31 and 28 KB of it was its ladder: one line for each of
 // 172 causes, each with the rung, the origin and the whole effect of its remedy. The readers of the row are
@@ -251,7 +256,7 @@ function pass(t: { after: (fn: () => void) => void }) {
     { cause: "hand-repair:code of its own", state: "retired", rung: 2, origin: "fix-lane:hand-repair:code of its own#r2", reason: "retired by hand" },
     ...inventory.ladder,
   ];
-  return { spec, inventory: { ...inventory, ladder }, ladder };
+  return { root, records, spec, inventory: { ...inventory, ladder }, ladder };
 }
 
 /** The row a pass writes: the garden's own fields beside the scorecard (gardener.ts). */
@@ -302,22 +307,140 @@ test("W1-T20641 criterion 5: the fix-lane ladder field audit remains covered; W1
     ["causes", "next", "priced", "total_pr_hours", ...("results" in card ? ["results"] : [])].sort());
 });
 
-test("W1-T16509 the scorecard reader inventory covers every ladder line field read", () => {
+// @census-reads: src/
+// @source-text-subject: the census subjects are production scorecard selectors, not implementation phrases.
+function scorecardReaders(source: string): string[] {
+  const readers = new Set<string>();
+  function visit(value: unknown, scope = "(module)"): void {
+    if (value === null || typeof value !== "object") return;
+    if (Array.isArray(value)) { for (const child of value) visit(child, scope); return; }
+    const node = value as { type?: string; identifier?: { value: string }; property?: { value?: string };
+      object?: { value?: string }; id?: { value?: string }; init?: { type?: string }; value?: string; raw?: string };
+    if (node.type === "FunctionDeclaration") scope = node.identifier!.value;
+    if (node.type === "VariableDeclarator" && ["ArrowFunctionExpression", "FunctionExpression"].includes(node.init?.type ?? "")) scope = node.id!.value!;
+    if ((node.type === "StringLiteral" && ["fix-lane.scorecard", ".scorecard"].includes(node.value!)) ||
+        (node.type === "TemplateElement" && node.raw === ".scorecard") ||
+        (node.type === "MemberExpression" && (node.property?.value === "receiptStep" ||
+          (node.property?.value === "ladder" && ["row", "card", "scorecard"].includes(node.object?.value ?? ""))))) readers.add(scope);
+    for (const child of Object.values(value)) visit(child, scope);
+  }
+  visit(parseSync(source, { syntax: "typescript" }));
+  return [...readers].sort();
+}
+
+test("W1-T20661 criterion 1: every production scorecard reader exercises the compact row; W1-T16509 expanded census exercises flow-remedy and gardener row readers", async (t) => {
+  const { root, records, spec, inventory } = pass(t);
+  const card = spec.scorecard(inventory, { actions: [], acting: [] });
   const lineReads = new Set<string>();
-  const sourceLine = { cause: CAUSE, key: CAUSE, state: "escalated", minutes: 4, hours: 2,
-    reason: "filing refused", rung: 1, origin: `fix-lane:${CAUSE}`, effect: EFFECT };
-  const line = new Proxy(sourceLine, { get(target, field, receiver) {
-    lineReads.add(String(field));
-    return Reflect.get(target, field, receiver) as unknown;
-  } });
-  const row = { step: "fix-lane.scorecard", ts: iso(0), causes: 1, total_pr_hours: 2,
-    ladder: [line], priced: [{ key: CAUSE, hours: 2 }], pr_url: null, filing_failed: undefined };
+  const omittedReads = new Set<string>();
+  const kept = new Set(["cause", "key", "state", "minutes", "hours", "reason"]);
+  const row = rowOf({ ...card, ladder: (card.ladder as Row[]).map(sourceLine => new Proxy(sourceLine, {
+    get(target, field, receiver) {
+      if (typeof field === "string" && field !== "toJSON") {
+        if (!kept.has(field)) omittedReads.add(field);
+        assert.ok(kept.has(field), `a scorecard consumer reads omitted ladder field ${field}`);
+        lineReads.add(field);
+      }
+      return Reflect.get(target, field, receiver) as unknown;
+    },
+    has(target, field) {
+      if (typeof field === "string") {
+        if (!kept.has(field)) omittedReads.add(field);
+        assert.ok(kept.has(field), `a scorecard consumer probes omitted ladder field ${field}`);
+      }
+      return Reflect.has(target, field);
+    },
+  })) }, "https://github.com/acme/remudero/pull/900");
+  assert.ok((row.ladder as Row[]).length > 0);
+  const receipt = row as LedgerRecord;
+  const origin = (row.next as Row).origin;
+  assert.equal(typeof origin, "string", "the production scorecard supplies the receipt origin");
+  const exercised = new Map<string, string[]>();
+  async function exercise(file: string, readers: string[], run: () => void | Promise<void>) {
+    await run();
+    exercised.set(`src/lib/${file}.ts`, readers.sort());
+  }
 
-  // The source sweep found the generic overseer and registry readers for scorecards. Receipt lookup
-  // is exercised above through the garden inventory, including its `pr_url` and `next.origin` read.
-  overseerRowCut()(row);
-  gardenRowIsFinding("fix-lane.scorecard", row);
+  await exercise("flow-remedy-gardener", ["readLadderRecords", "ladderOf"], () => {
+    // The rotation seam returns the same object, so cutting a receipt cannot evade the proxy by parsing JSON first.
+    writeFileSync(join(root, "ledger.2026-12-30.ndjson"), "");
+    const read = readLadderRecords(root, FIX_LANE_LADDER, [], () => ({ rows: [row], torn: 0, tornLines: [] }));
+    assert.equal(read.length, 1);
+    assert.equal((read[0]!.next as Row).origin, origin);
+    const inv = ladderOf(FIX_LANE_LADDER, inventory.episodes, [receipt], [], NOW);
+    assert.equal(inv.ladder.find(line => `fix-lane:${line.cause}` === origin)?.state, "in_progress");
+  });
+  await exercise("fix-lane-gardener", ["(module)", "fixLaneInventoryOf", "fixLaneScorecardRow"], () => {
+    const inv = fixLaneInventoryOf([...records, receipt], [], new Map(), { ok: true, interventions: [] }, NOW, {}, { days: {}, commits: {} });
+    assert.equal(inv.ladder.find(line => `fix-lane:${line.cause}` === origin)?.state, "in_progress");
+  });
+  await exercise("garden-registry", ["gardenRowIsFinding"], () => {
+    assert.equal(gardenRowIsFinding("fix-lane.scorecard", row), true);
+    assert.equal(gardenRowIsFinding("fix-lane.scorecard", { ...row, pr_url: null }), false);
+  });
+  await exercise("gardener-overseer", ["stalledCause", "ladderReading", "runGardenerOverseer"], () => {
+    const cut = overseerRowCut()(row);
+    assert.equal((cut.ladder as Row[])[0]!.cause, (row.ladder as Row[])[0]!.cause);
+    const observed = runGardenerOverseer({ stateDir: root, clock: fixedClock(NOW), log: () => undefined,
+      registeredGardenNames: () => ["fix-lane"], readRows: () => [-2, -1, 0].map(hours => ({ ...row, ts: iso(hours), pr_url: null })) });
+    assert.equal(observed.ran, true);
+    assert.ok(observed.gardeners.includes("fix-lane"));
+  });
+  await exercise("gardener", ["gardenPassBody"], async () => {
+    const logged: Row[] = [];
+    const result = await runGardenAsync({ ...spec, cheapFingerprint: () => "compact-reader-census", inventory: () => inventory, inventoryAsync: async () => inventory,
+      candidates: () => [], scorecard: () => row }, {
+      repoRoot: root, stateDir: root, clock: fixedClock(NOW), seed: 1,
+      openWorkspace: () => { throw new Error("no filing is requested"); },
+      log: (step, extra) => { if (step === "fix-lane.scorecard") logged.push(extra!); },
+    });
+    assert.equal(result.ran, true);
+    assert.equal(result.scorecard, row);
+    assert.equal(logged.length, 1);
+    assert.equal(logged[0]!.ladder, row.ladder, "the runner forwards the guarded compact lines");
+  });
+  await exercise("field-trials-flow", ["flowRelevant", "learningUnits"], async () => {
+    const projected = projectFlowRow(row, "compact-scorecard");
+    assert.equal(projected.prNumber, 900);
+    writeFileSync(join(root, "ledger.ndjson"), JSON.stringify(row) + "\n");
+    // JSON transport normally removes proxies; reattach the same guarded lines at the parser boundary.
+    const parse = JSON.parse;
+    let guardedRows = 0;
+    const guardedParse = t.mock.method(JSON, "parse", (...args: Parameters<typeof JSON.parse>) => {
+      const parsed = parse(...args) as Row | null;
+      if (parsed?.step === "fix-lane.scorecard") { guardedRows++; return { ...parsed, ladder: row.ladder }; }
+      return parsed;
+    });
+    let ledger: Awaited<ReturnType<typeof readFieldTrialsLedger>>;
+    try { ledger = await readFieldTrialsLedger(root, NOW, new Set()); }
+    finally { guardedParse.mock.restore(); }
+    assert.ok(guardedRows > 0, "the flow reader receives proxied lines after JSON transport");
+    assert.equal(ledger.rows.length, 1, "flowRelevant admits the compact scorecard");
+    const snapshot = buildFieldTrialsFlowSnapshot({ asOf: iso(0), sources: [{ label: "test", repo: "acme/remudero", ledger: { ...ledger, rows: [projected] } }],
+      github: parseGithubStore(null) });
+    assert.equal(Object.values(snapshot.families.learning).reduce((n, partition) => n + partition.cells.proposals, 0), 1);
+  });
+  assert.deepEqual([...omittedReads], [], "even a caught read of an omitted field must fail");
+  assert.deepEqual([...lineReads].sort(), ["cause", "hours", "key", "minutes", "reason", "state"].sort());
 
-  assert.deepEqual([...lineReads].sort(), ["cause", "hours", "key", "minutes", "state"].sort(),
-    "the reader census proves rung/origin/effect are not read from scorecard ladder lines");
+  // These selectors belong to other receipt kinds, not fix-lane readers. Keep their identities explicit too.
+  const expected = new Map([...exercised,
+    ["src/lib/redesign-gardener.ts", ["(module)"]], // REDESIGN_NAME produces redesign.scorecard.
+    ["src/lib/reviewer-duration-tail.ts", ["recentReviewerCalls"]], // review.recorded, supplied by the review command.
+  ]);
+  const discovered = new Map<string, string[]>();
+  function census(dir: string): void {
+    for (const entry of readdirSync(join(REPO_ROOT, dir), { withFileTypes: true })) {
+      const path = `${dir}/${entry.name}`;
+      if (entry.isDirectory()) census(path);
+      else if (entry.name.endsWith(".ts")) {
+        const source = readFileSync(join(REPO_ROOT, path), "utf8");
+        if (!/scorecard|receiptStep|ladder/.test(source)) continue;
+        const readers = scorecardReaders(source);
+        if (readers.length > 0) discovered.set(path, readers);
+      }
+    }
+  }
+  census("src");
+  assert.deepEqual(discovered, expected, "every production scorecard reader must have an exercising census entry");
 });
