@@ -37,7 +37,7 @@ import { requireGhVersion, ghExec, ghJsonAsync } from "../../lib/github-transpor
 import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync } from "node:fs";
-import { copyFile, lstat, mkdtemp, readlink, realpath, rm, symlink, unlink } from "node:fs/promises";
+import { copyFile, lstat, mkdtemp, readFile, readlink, realpath, rm, symlink, unlink } from "node:fs/promises";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
@@ -3349,14 +3349,14 @@ function removedAssertionLines(row: Record<string, unknown>): string[] {
 }
 
 async function readProofAssertionRemovals(
-  worktree: string, base: string, head: string, names: readonly string[], unread: (detail: { error: string; file?: string }) => void,
+  worktree: string, base: string, head: string | undefined, names: readonly string[], unread: (detail: { error: string; file?: string }) => void,
 ): Promise<ProofAssertionRemoval[]> {
   const git = (args: string[]) => hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26 });
   const readFailed = (error: unknown) => {
     unread({ error: String(error) });
     return undefined;
   };
-  const diff = await git(["diff", "--name-status", "--find-renames", "--diff-filter=DMRT", "-z", base, head, "--"])
+  const diff = await git(["diff", "--name-status", "--find-renames", "--diff-filter=DMRT", "-z", base, ...(head ? [head] : []), "--"])
     .catch(readFailed);
   if (diff === undefined) return [];
   // Compare each head against its incorporated main history so main-only edits cannot mask removals.
@@ -3364,7 +3364,7 @@ async function readProofAssertionRemovals(
     .then(sha => sha.trim(), () => undefined);
   const mainRange = mainTip === undefined ? undefined : await Promise.all([
     git(["merge-base", base, mainTip]),
-    git(["merge-base", head, mainTip]),
+    git(["merge-base", head ?? "HEAD", mainTip]),
   ]).then(([start, end]) => [start.trim(), end.trim()] as const, readFailed);
   const mainAdvanced = mainRange !== undefined && mainRange[0] !== mainRange[1];
   const readMainSource = async (ref: string, path: string) =>
@@ -3382,7 +3382,7 @@ async function readProofAssertionRemovals(
       let before = proofTestAssertions(beforeSource, file, names, mode);
       if (before.size === 0) continue;
       const afterSource = status === "D" || !ASSERTION_TEST_FILE.test(destination) ? undefined
-        : await git(["show", `${head}:${destination}`]);
+        : head === undefined ? await readFile(join(worktree, destination), "utf8") : await git(["show", `${head}:${destination}`]);
       let mainBeforeSource: string | undefined;
       let mainAfterSource: string | undefined;
       let mainAfterPath = file;
@@ -7144,13 +7144,26 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T15498: a refused change is answered once in the worker's own session, so it costs a turn, not a strike. The
     // same check decides the commit afterwards: a tree still refused keeps today's refusal and pushes nothing.
     let renameTurnCostUsd = 0;
-    const renameInstruction = renameRefusal === undefined ? undefined : changeRefusalInstruction(renameRefusal);
-    if (pinAmendment === undefined && renameRefusal !== undefined && renameInstruction !== undefined && fixResult.sessionId) {
-      const refused = renameRefusal;
+    const savedProofRemovals = async () => {
+      if (!fixHarnessOwnsGit || pinBase === undefined) return [];
+      const names = (opts.task.acceptance ?? []).flatMap(({ proof }) => {
+        const parsed = proof && parseWhitelistedProof(proof, opts.reviewBase);
+        return parsed && parsed.kind === "test" && parsed.nameFiltered ? [parsed.label] : [];
+      });
+      if (names.length === 0) return [];
+      return readProofAssertionRemovals(opts.worktreePath, pinBase, undefined, names,
+        detail => deps.log("fix.round_commits_read_error", { round_id: roundId, site: "rung.proof_assertions", ...detail }));
+    };
+    let proofRemovals = renameRefusal === undefined ? await savedProofRemovals() : [];
+    const repairRefusal = renameRefusal ?? (proofRemovals.length > 0 ? ASSERTION_REMOVED_REASON : undefined);
+    const renameInstruction = repairRefusal === undefined ? undefined : changeRefusalInstruction(repairRefusal);
+    if (pinAmendment === undefined && repairRefusal !== undefined && renameInstruction !== undefined && fixResult.sessionId) {
+      const refused = repairRefusal;
       const row = { round_id: roundId, pr_url: opts.prUrl, strike: attempt, refusal: refused };
       const renameDodge = refused.startsWith(CENSUS_RENAME_DODGE);
       const repairPrompt = [
         `THIS ROUND'S CHANGE WAS REFUSED — ${renameDodge ? renameRefusalExcerpt(refused) : refused}`,
+        ...proofRemovals.flatMap(removedAssertionLines),
         renameInstruction,
         ...(renameDodge ? [
           `Compare your edits with ${pinBase}. Restore the original names or expressions at the census-visible sites and keep the functional fix.`,
@@ -7174,8 +7187,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           // decision unless the repair turn itself names a design blocker for this same finding.
           if (anchoredFixOutcome(answerReport)?.kind === "NEEDS_DESIGN") fixReport = `${fixReport}\n${answerReport}`;
           renameRefusal = await checkRoundRename();
+          proofRemovals = await savedProofRemovals();
         }
-        deps.log("fix.rename_dodge_turn", { ...row, outcome: turn.kind !== "spawned" ? turn.kind : renameRefusal === undefined ? "cleared" : "still_refused",
+        deps.log("fix.rename_dodge_turn", { ...row, outcome: turn.kind !== "spawned" ? turn.kind : renameRefusal === undefined && proofRemovals.length === 0 ? "cleared" : "still_refused",
           ...(renameRefusal !== undefined && renameRefusal !== refused ? { refusal_after: renameRefusal } : {}) });
       } catch (error) {
         deps.log("fix.rename_dodge_turn", { ...row, outcome: "failed", reason: String((error as Error)?.message ?? error).slice(0, 500) });
