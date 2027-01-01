@@ -1316,19 +1316,9 @@ function npmScriptEntry(job: string, script: string): CiParityEntry {
   };
 }
 
-// ── host-caused suite reds (W1-T2234) ──────────────────────────────────────────────────────
-//
-// INVARIANT — SEPARATION, NEVER SUPPRESSION. `ci:test`'s command, argv and `stream: true` are
-// untouched. `ci:host-caused-suite-reds` runs beside it, always reports `ok: true`, and names
-// which registered clusters THIS host is expected to produce so a reader can subtract them.
-// Anything `ci:test` failed on that is not named here is new or diff-caused, and just as loud.
-//
-// INVARIANT — HOST FACTS, NEVER `ci:test`'s TEXT, which `stream: true` makes structurally
-// unavailable here; that is also why this is not a second `lib/host-parity.ts`.
-//
-// TRAP: 26 of the suite's reds on a darwin host trace to six machine causes, and no `runs-on:` in
-// ci.yml is macos, so no required check has ever seen one.
-// Why: the census, its corrected count and the exclusions — docs/forensics/ci-parity.md (W1-T2234).
+// Host-caused suite reds (W1-T2234).
+// Preserve ci:test's streamed verdict. The companion report always passes and predicts failures from host facts.
+// Hosted CI exercises no macOS jobs. See docs/forensics/ci-parity.md for the measured clusters and exclusions.
 
 /** Cheap, host-scoped facts {@link HOST_CAUSED_SUITE_REDS} keys off — never a live `ci:test`
  *  result, which `stream: true` makes unavailable. Every field is injectable, so a test proves
@@ -1340,10 +1330,8 @@ export interface HostFacts {
   /** `undefined` when `bash` was absent or its version text did not parse: never read as "applies". */
   bashMajorVersion: number | undefined;
   hasProcMeminfo: boolean;
-  /** W1-T2770: this process's Node version and the one `.nvmrc` pins, both carried, so a predicate
-   *  asks exactly "running differs from pinned" rather than a proxy that rots when `.nvmrc` moves.
-   *  `undefined` when `.nvmrc` is absent — "cannot tell, does not apply".
- *  Why: docs/forensics/ci-parity.md (W1-T2770). */
+  /** W1-T2770: compare the running and pinned Node versions directly. A missing pin leaves the cluster inactive.
+   * Record: docs/forensics/ci-parity.md. */
   nodeVersion: string;
   pinnedNodeVersion: string | undefined;
 }
@@ -1371,9 +1359,7 @@ export function computeHostFacts(input: {
       : resolveHostPole({ platform: input.platform, env: input.env ?? {}, inContainer: input.inContainer }),
     bashMajorVersion: parseBashMajorVersion(input.bashVersionText),
     hasProcMeminfo: input.hasProcMeminfo,
-    // W1-T2770: STRIP A LEADING `v`. `process.versions.node` reads `"22.22.3"` while `.nvmrc`
-    // may carry either shape; the compare must not read them as different for that reason
-    // alone. Trailing whitespace stripped too — a trailing newline in `.nvmrc` is normal.
+    // W1-T2770: normalize a leading v and whitespace before comparing Node versions.
     nodeVersion: input.nodeVersion.replace(/^v/, "").trim(),
     pinnedNodeVersion:
       input.nvmrcText === undefined ? undefined : input.nvmrcText.replace(/^v/, "").trim() || undefined,
@@ -1417,18 +1403,12 @@ export function detectHostFacts(repoRoot: string, spawn: PreflightSpawn, hasFile
   });
 }
 
-// ── RUN CONTEXT (W1-T2810) ───────────────────────────────────────────────────────────────────
-//
-// {@link HostFacts} answers WHICH MACHINE; this pair answers WHICH TREE and UNDER WHAT LOAD — the
-// facts that make a verdict interpretable and that the verdict line did not carry. Same shape as
-// its sibling: a pure builder, an impure edge on the one seam, a rendered line (hazard (h)).
-// Why: what the verdict line did not carry — docs/forensics/ci-parity.md (W1-T2810).
+// Run context records the tree and host load independently of the verdict (W1-T2810, hazard (h)).
+// Record: docs/forensics/ci-parity.md.
 
-/** PRIMARY CONTROL: core-normalised 1-minute loadavg at or above which a run is LABELLED loaded.
- *  1.0 means runnable work equals the core count. It GATES NOTHING — it changes a word on a
- *  report, never a verdict — so a round conventional value is right and a measured one would be
- *  false precision. DATA, and exported, so moving it is a data edit.
- *  Why: why PRIMARY and not a wider gate — docs/forensics/ci-parity.md (W1-T2810). */
+/** PRIMARY CONTROL: normalized one-minute load at or above this value labels a run as loaded.
+ * At 1 there is one runnable task per core. The label cannot change the verdict.
+ * Record: docs/forensics/ci-parity.md (W1-T2810). */
 export const LOADED_RUN_THRESHOLD = 1;
 
 /** One gate run's context. RUN-SCOPED: never an individual assertion's contract (W1-T2811 owns that). */
@@ -1441,22 +1421,16 @@ export interface RunContext {
   behindUnknownReason: string | undefined;
   /** When this checkout last FETCHED `origin/main`, from the reflog — NOT the tip date, which tracks main. */
   originFetchedAt: string | undefined;
-  /** W1-T3017 — the base sha every diff-consuming step in this run measured against. ABSENT, never
-   *  guessed, when no step pinned a base: a run that took no diff has no base to name, and a
-   *  plausible-looking sha it never used is worse than silence. */
+  /** W1-T3017: the diff base SHA is present only when a step pinned it. */
   baseSha?: string;
-  /** True when the ref moved AFTER this run pinned it — a sibling worktree sharing the clone
-   *  fetched mid-run. INFORMATION, NOT A VERDICT: the run's own diffs are unaffected precisely
-   *  because they named the sha, and a gate that failed because someone else fetched would be a
-   *  bound firing on a healthy condition. `undefined` when there was no pin to compare. */
+  /** An advisory flag for shared ref movement after pinning. Diffs still use the pinned SHA.
+   * Without a pin, there is no comparison. */
   baseMovedDuringRun?: boolean;
   /** What the ref points at NOW, present only when it differs from {@link baseSha}. */
   baseShaAtEnd?: string;
   /** Core-normalised 1-minute loadavg at the START of the run; `undefined` when unavailable. */
   loadStart: number | undefined;
-  /** The same reading at the END. Both, because one sample answers neither question: a start
-   *  sample decays (measured [0.69, 2.37, 2.29] on 4 cpus after a heavy run), and an end-only
-   *  sample cannot separate "already busy" from "this gate WAS the load". */
+  /** End load. Paired with the start sample to distinguish pre-existing load from this run's load. */
   loadEnd: number | undefined;
   cpuCount: number;
 }
@@ -1505,9 +1479,7 @@ export function computeRunContext(input: {
           ? input.behindFailure.trim()
           : "no origin/main ref — shallow or unfetched clone",
     originFetchedAt: parseReflogFetchStamp(input.reflogText),
-    // ABSENT, NOT FALSE. `baseMovedDuringRun` is a comparison, so with nothing to compare it has
-    // no answer — and `false` would assert the base held still, which is a stronger claim than the
-    // evidence supports.
+    // Report movement only when both endpoints are known.
     ...(input.baseSha !== undefined ? { baseSha: input.baseSha } : {}),
     ...(input.baseSha !== undefined && input.baseShaAtEnd !== undefined
       ? {
@@ -1537,9 +1509,7 @@ export function runContextLine(ctx: RunContext): string {
       : `load=${fmtLoad(ctx.loadStart)}->${fmtLoad(ctx.loadEnd)} of ${ctx.cpuCount} cpu${
           isLoadedRun(ctx) ? " (LOADED)" : ""
         }`;
-  // W1-T3017 — WHICH base, not just how far from it. `behind=` is a distance that decays the
-  // moment main advances; the sha is what makes a verdict reproducible, and the drift clause is
-  // the only place a mid-run move is ever reported.
+  // W1-T3017: the pinned SHA makes the verdict reproducible after the behind count changes.
   const base =
     ctx.baseSha === undefined
       ? ""
@@ -1583,13 +1553,9 @@ export function isLoadedRun(ctx: RunContext): boolean {
 }
 
 /**
- * The impure edge. Reads git through the SAME injectable `PreflightSpawn` seam, and the load
- * through injectable `loadavg`/`cpuCount` so a test drives the threshold without a busy machine.
- * INVARIANT — NEVER FETCHES: a local gate must not acquire a network dependency, and this is the
- * one command every session runs before its first push; the fetch AGE is reported instead.
- * TRAP: read the unknown signal from the spawn result's `status`, never from a pipeline — a
- * `| head -2` reports the PIPE's status, so a git that failed 128 read as success.
- * Why: docs/forensics/ci-parity.md (W1-T2810).
+ * Read checkout state and load through injected ports. This local gate reports fetch age and works offline.
+ * Read git's status directly because a pipeline can mask exit 128.
+ * Record: docs/forensics/ci-parity.md (W1-T2810).
  */
 export function detectRunContext(input: {
   repoRoot: string;
@@ -1601,9 +1567,7 @@ export function detectRunContext(input: {
   /** The sha this run's diff steps pinned ({@link peekPinnedBase}), or `undefined` when none did. */
   baseSha?: string;
 }): RunContext {
-  // RECORDS, NEVER ERASES. A catch returning the same `undefined` an empty read produces would
-  // fold "the read failed" into "there was nothing to read" — the erasure shape
-  // test/catch-erasure-ratchet.test.ts exists to stop.
+  // Preserve the failed-read reason separately from empty output (test/catch-erasure-ratchet.test.ts).
   const read = (args: string[]): { text: string } | { reason: string } => {
     try {
       const res = input.spawn("git", ["-C", input.repoRoot, ...args], { cwd: input.repoRoot });
@@ -1616,9 +1580,7 @@ export function detectRunContext(input: {
   };
   const behind = read(["rev-list", "--count", "HEAD..origin/main"]);
   const reflog = read(["reflog", "show", "--date=iso-strict", "--format=%gd", "-n", "1", "origin/main"]);
-  // W1-T3017 — the END-of-run value of the ref, read ONLY to compare against what this run pinned.
-  // A local `rev-parse` is not a fetch, so the NEVER FETCHES invariant above is untouched; and it
-  // is read only when there is a pin to compare it with, so an unpinned run spawns nothing extra.
+  // W1-T3017: read the ref locally at exit only if the run pinned a base.
   const pinned = input.baseSha;
   const atEnd = pinned === undefined ? undefined : read(["rev-parse", "origin/main"]);
   return computeRunContext({
@@ -1662,28 +1624,10 @@ export interface HostCausedSuiteRedsPoleMeasurement {
 export const HOST_CAUSED_SUITE_REDS_MEASURED_POLES: readonly HostCausedSuiteRedsPoleMeasurement[] = [];
 
 export const HOST_CAUSED_SUITE_REDS: HostCausedSuiteRedEntry[] = [
-  // ── W1-T2776: SEVEN MORE FILES IN THE SAME CLUSTER, all measured 2026-09-03 on the mini ──────
-  // The entry above is not the whole cluster and never was. `deploy/recycle-container.sh` is the
-  // repo's ONLY bash-4-only script (`declare -A`), and TEN tracked tests reference it in code;
-  // the eight that spawn it through the PATH `bash` — which is 3.2 on darwin — all red, and the
-  // registry named exactly one of them. The remaining two spawn it through a version-resolved
-  // binary (`test/container-config-mount.test.ts`'s `BASH_BIN`) or never spawn it at all, and
-  // both measure `# fail 0`; they are deliberately NOT registered, because an entry for a file
-  // that does not fail would let a real break there read as expected.
-  //
-  // Each `count` below is a MEASURED `# fail` from running that one file on this host at this
-  // sha, not a guess or a share of a total. The scope widening past the single file the shard's
-  // note named is forced by, and validated against, the discovery test in
-  // `test/host-parity-azure-pole.test.ts`: its predicate agrees with the measured pass/fail set
-  // on all ten files, so registering fewer would ship a test that reds on main.
-  //
-  // ONE FIGURE DELIBERATELY LEFT ALONE. `test/recycle-container.test.ts` measures `# fail 18`
-  // today against the 17 the entry above carries — the file gained a test since the W1-T2234
-  // census. That figure is NOT corrected here: the count table in
-  // `test/host-caused-suite-reds.test.ts` exists to stop exactly this number being silently
-  // rebased, and the drift errs in the SAFE direction (a registry that under-counts leaves one
-  // red unexplained and loud; one that over-counts absorbs a real failure). Filed as an
-  // observation rather than fixed in passing.
+  // W1-T2776: seven additional files failed with PATH bash 3.2 in the 2026-09-03 mini measurement.
+  // Two callers passed with a resolved binary or without spawning the script.
+  // Falsifier: test/host-parity-azure-pole.test.ts checks discovery against all ten callers.
+  // The existing count of 17 leaves the eighteenth failure visible. test/host-caused-suite-reds.test.ts pins it.
   {
     file: "test/fleet-heartbeat.test.ts",
     cause: "bsd-date-control-arm",
@@ -1695,11 +1639,7 @@ export const HOST_CAUSED_SUITE_REDS: HostCausedSuiteRedEntry[] = [
     file: "test/fleet-heartbeat-supervisor-tick.test.ts",
     cause: "bsd-date-control-arm",
     count: 1,
-    // THE PATH, NOT THE FLAG — the step that actually dies. The FIXED_NOW_DATE stub execs
-    // `/usr/bin/date`, and on macOS that path DOES NOT EXIST (date ships at /bin/date), so the
-    // exec fails 127 before `-d` is ever parsed. `-d` being a GNU extension is a real second
-    // darwin fact and the one the sibling entry above is worded around, but it is not what bites
-    // here; naming it would send the next reader to flag compatibility instead of to the path.
+    // FIXED_NOW_DATE invokes /usr/bin/date, missing on macOS. Exit 127 occurs before -d is parsed.
     note: "the FIXED_NOW_DATE stub execs /usr/bin/date, which does not exist on darwin (date is /bin/date), so the exec dies before `-d` is parsed",
     appliesTo: (f) => f.platform === "darwin",
   },
@@ -1725,47 +1665,17 @@ export const HOST_CAUSED_SUITE_REDS: HostCausedSuiteRedEntry[] = [
     appliesTo: (f) => f.platform === "darwin",
   },
   {
-    // W1-T2770: `test/merge-lcov.test.ts`'s six coverage-merge-CLI tests call
-    // `scripts/coverage-merge-ratchet.mjs` with `--expose-internals`, and its
-    // `assertPinnedNodeVersion` throws `raw coverage merge requires the repository-pinned Node
-    // <.nvmrc>; running <process.versions.node>` on ANY string-mismatch — the tests catch that
-    // throw and read it as their own failure. The cause is not the diff, and it is not the pin
-    // being wrong; it is that Node's built-in test-runner coverage internals moved between
-    // patch versions and this ratchet reaches into them, so a rebuild whose base tag
-    // (`node:22-bookworm-slim`) resolved to a newer 22.x than `.nvmrc` produces this exact
-    // six-test bloom until either the pin advances or the image is aligned to it. THE FIX IS
-    // IMAGE-SIDE: pin `deploy/Dockerfile`'s FROM to the exact `.nvmrc` version, and dispatch
-    // `.github/workflows/acr-build.yml`. Until it lands this cluster keeps a diff-caused break
-    // in these files from reading as this cluster instead — the cluster's `appliesTo` self-
-    // expires the moment the running Node matches the pin, so there is no window in which real
-    // failures here are suppressed. The image is 30 commits behind at time of writing but zero
-    // of those touch `deploy/Dockerfile`; 22.23.2 arrived through the floating base tag with
-    // no edit to any file, which is why "an unrelated rebuild can move Node silently" belongs
-    // in the filing itself.
+    // W1-T2770: Node's private coverage APIs vary by patch release. assertPinnedNodeVersion rejects
+    // any exact-version mismatch, which accounts for six failures in test/merge-lcov.test.ts.
+    // A floating base image moved Node without a Dockerfile edit. The filing records the proposed
+    // exact FROM pin in deploy/Dockerfile and rebuild through .github/workflows/acr-build.yml.
     file: "test/merge-lcov.test.ts",
     cause: "node-version-drift-from-pin",
     count: 6,
     note: "scripts/coverage-merge-ratchet.mjs's assertPinnedNodeVersion throws when process.versions.node !== .nvmrc string — same shape whether Node is ahead or behind the pin",
     appliesTo: (f) =>
-      // W1-T2770: A guarded self-expiring predicate. Every clause must be true for the cluster
-      // to apply, and any one absent/matching turns it off silently — the mirror of
-      // bashMajorVersion's undefined-does-not-apply discipline above.
-      //
-      // (a) The RUNNING Node was read (`process.versions.node` never returns an empty string in
-      //     practice, but the field's type admits a bare read failure — never trust it blindly).
-      // (b) The pinned Node was READABLE. A missing `.nvmrc` is `pinnedNodeVersion === undefined`
-      //     — treat that as "cannot tell", not as "matches". `!!` narrows the type from
-      //     `string | undefined` to `string` for the compare below without duplicating the
-      //     check; TypeScript reads the truthy pass-through as narrowing.
-      // (c) They DIFFER. The failure is an exact string mismatch, so the appliesTo check is
-      //     the same exact string mismatch — no numeric-range guess, no "close enough".
-      //
-      // THIS IS THE SELF-EXPIRY MECHANISM. The moment the image lands at .nvmrc's version, (c)
-      // becomes false and the cluster stops applying with no follow-up edit here — a cluster
-      // that outlives its cause is a permanent suppression of six working tests, which reads
-      // exactly like six tests that broke. The design comment at the top of this file inviting
-      // readers to "subtract them" is what makes that suppression harmful; the guard here is
-      // what stops it from being possible.
+      // W1-T2770: require two known, different versions. An exact match retires the cluster automatically,
+      // so a later failure in one of these tests stays visible once the image and .nvmrc agree.
       Boolean(f.nodeVersion) && Boolean(f.pinnedNodeVersion) && f.nodeVersion !== f.pinnedNodeVersion,
   },
 ];
@@ -1830,17 +1740,11 @@ export const CI_PARITY_TABLE: CiParityEntry[] = [
         const step = typecheckStep(repoRoot, spawn);
         return { ok: step.ok, detail: step.detail.replace(/^typecheck: /, "") };
       }),
-      // W1-T373: cli-reference:check is the "ci" job's own gate on docs/cli-reference.md
-      // staleness (test/cli-reference.test.ts, run as part of `npm run test:ci` below) — but
-      // buried inside that full-suite step it surfaces only as a numbered TAP line (#1352's
-      // `not ok 449 - generate-cli-reference --check`), never as a named parity step. This is
-      // the parity fix (design v): give it its OWN step here, one list, one truth, rather than
-      // leaving it discoverable only by reading ci:test's raw output.
+      // W1-T373: give CLI-reference drift its own verdict because ci:test buried it in TAP (#1352).
+      // Falsifier: test/cli-reference.test.ts.
       runStep("ci:cli-reference-check", () => shellOut(spawn, "npm run --silent cli-reference:check", "npm", ["run", "--silent", "cli-reference:check"], { cwd: repoRoot })),
       ...ciTestSteps(repoRoot, spawn),
-      // W1-T2234: named separately from ci:test, never gating it — see the file comment above
-      // "ci:host-caused-suite-reds". This only ADDS a report of which known clusters this host is
-      // expected to produce, so a red ci:test on a non-CI host can be told apart from this diff's own.
+      // W1-T2234: report these predicted host failures beside the independent ci:test verdict.
       runStep("ci:host-caused-suite-reds", () => hostCausedSuiteRedsStep(detectHostFacts(repoRoot, spawn))),
     ],
   },
@@ -1949,9 +1853,7 @@ export const CI_PARITY_TABLE: CiParityEntry[] = [
           }),
         );
         const diffCoverage = runStep("coverage-ratchet:diff-coverage", () => {
-          // W1-T3013: the diff is CHECKED before it becomes stdin. An unchecked one turns a git
-          // failure into a green step, because diff-coverage.mjs is right to pass over an empty
-          // added-line set — the gate was asking it a question it cannot refuse.
+          // W1-T3013: check git's result before piping it to diff-coverage, which can pass empty input.
           const diff = mergeBaseDiffForCoverage(repoRoot, spawn);
           if (!diff.ok) return { ok: false, detail: diff.detail };
           return shellOut(spawn, "diff-coverage.mjs (origin/main...HEAD, refreshed base)", process.execPath, [join(repoRoot, "scripts", "diff-coverage.mjs"), "--lcov", lcovPath], {
@@ -1996,10 +1898,8 @@ export const CI_PARITY_TABLE: CiParityEntry[] = [
     mirrored: true,
     run: (repoRoot, spawn) => {
       const refresh = runStep("lint-plan:base-refresh", () => refreshOriginMain(repoRoot, spawn));
-      // OUTSIDE any runStep, DELIBERATELY: a pin failure here must reach runCiParity's TOP-LEVEL
-      // catch and report `lint-plan:error`. That is the only production caller exercising that
-      // catch, and test/preflight-ci-parity.test.ts asserts it by name — moving this inside a
-      // runStep would leave the top-level arm covered by nothing.
+      // Keep the pin outside runStep so its failure reaches the only production path to the top-level
+      // lint-plan:error verdict. Falsifier: test/preflight-ci-parity.test.ts.
       const base = requirePinnedBase(repoRoot, spawn);
       const lint = runStep("lint-plan:ci-parity", () =>
         shellOut(
@@ -2035,12 +1935,8 @@ export const CI_PARITY_TABLE: CiParityEntry[] = [
   },
   npmScriptEntry("api-client-drift", "api-client:check"),
   npmScriptEntry("no-hand-rolled-fetch", "no-hand-rolled-fetch:check"),
-  // W1-T3077: the prompt-surface gate, mirrored. Deterministic and offline — it reads a merge-base
-  // diff and refuses a prompt/learnings edit that carries no golden evidence; it never shells the
-  // network or node --test. Written in the EXPLICIT object form rather than through npmScriptEntry
-  // for the same reason the source-size and baseline-monotonic entries below record: Standing rule
-  // 25's introducing-commit carve-out (isIntroducingCiYmlJob, review.ts) keys on an ADDED line
-  // carrying `job: "<name>"` beside the added ci.yml job key, and THIS PR adds both.
+  // W1-T3077: this offline mirror requires golden evidence for prompt and learnings changes.
+  // Standing rule 25's isIntroducingCiYmlJob (review.ts) needs the explicit job line beside the new CI job.
   {
     job: "prompt-surface-gate",
     mirrored: true,
@@ -2053,11 +1949,7 @@ export const CI_PARITY_TABLE: CiParityEntry[] = [
   // W1-T1048: the task-id existence gate is exactly the shared npm-script shape — deterministic,
   // unconditional on every PR, and measured at ~1.1s, so it is mirrored rather than excluded.
   npmScriptEntry("task-id-existence", "task-id-existence:check"),
-  // W1-T2883/W1-T3140: the stable source-size context, mirrored. Written in the EXPLICIT object form rather than
-  // through npmScriptEntry because Standing rule 25's introducing-commit carve-out
-  // (isIntroducingCiYmlJob, review.ts) keys on an ADDED line carrying `job: "<name>"` beside the
-  // added ci.yml job key — the helper's shorthand emits no such line, so the same PR would read
-  // instrument-entangled and be refused.
+  // W1-T2883/W1-T3140: the explicit job line satisfied Standing rule 25's introducing-job check.
   {
     job: "source-size",
     mirrored: true,
@@ -2067,10 +1959,7 @@ export const CI_PARITY_TABLE: CiParityEntry[] = [
       ),
     ],
   },
-  // W1-T2906: the baseline-monotonic gate, mirrored. Written in the EXPLICIT object form rather
-  // than through npmScriptEntry for the same reason as the source-size entry directly above —
-  // Standing rule 25's introducing-commit carve-out (isIntroducingCiYmlJob, review.ts) keys on an
-  // ADDED line carrying `job: "<name>"` beside the added ci.yml job key.
+  // W1-T2906: Standing rule 25's introducing-job check requires the explicit job line.
   {
     job: "baseline-monotonic",
     mirrored: true,
@@ -2363,37 +2252,18 @@ export function runCiParity(repoRoot: string, deps: CiParityDeps = {}): CiParity
   return { steps, ok: steps.every((s) => s.ok) };
 }
 
-// ── `rmd preflight --fast` (W1-T373) — deterministic npm-script gates, nothing else ──────────
-//
-// A THIRD, ADDITIVE mode on the same verb: it runs ONLY the curated list below, so a two-second
-// check like `claims` is reachable without shelling the full suite `--ci-parity`'s `ci` entry pays.
-//
-// INVARIANT — THIS MUST NEVER BECOME `npm test` (design iii). {@link runPreflightFast} only ever
-// invokes `npm run --silent <script>` for a script named in {@link FAST_GATE_STEPS}, and every
-// such script runs AT MOST one named file, never a glob.
-//
-// INVARIANT — ADMISSION IS A MEASURED COST, NEVER A MECHANISM (W1-T2478). A step qualifies if it
-// is deterministic, runs in seconds, and has blocked a PR or is the identical shape as one that
-// has. `boundMs` is the PRIMARY CONTROL timing each census step, replacing the old "never spawns
-// `node --test`" proxy that was blind to the suite catching #3304's shape.
-//
-// INVARIANT — THE CENSUS ENTRIES ARE A PROJECTION (W1-T2643) of {@link CENSUS_POPULATION}, so an
-// admitted member with no step cannot occur.
-// Why: the measured costs and the (a)-(d) predicate in full — docs/forensics/ci-parity.md.
+// Fast preflight (W1-T373) runs curated gates. Each test command names at most one suite.
+// Admission requires measured cost and evidence that the gate catches a PR defect or its equivalent (W1-T2478).
+// Census admission projects from CENSUS_POPULATION (W1-T2643). See docs/forensics/ci-parity.md.
 
 /** THE PRIMARY CONTROL (W1-T2478): the wall-clock ceiling every census entry's own npm-script
  *  invocation is timed against. 2000ms, and the number IS the enforcement — the literal value a
  *  real `Date.now()` delta is compared against on every run. */
 export const FAST_GATE_CENSUS_BOUND_MS = 2000;
 
-/** W1-T2545: the fixed bound reports cost; refusal is relative to this run's census durations.
- * A fixed ceiling ejected growing suites (2509ms locally; 2268/2250ms hosted) despite passing CI,
- * restoring the blindness W1-T2478 closed.
- * W1-T3408: use the MEDIAN, never the minimum. On PR #5087 (2026-09-11), a cheap entry pinned
- * thresholds at 4000/4776ms while healthy siblings rose to 4296/5034ms under load; idle runs
- * passed 20/20. A cheap outlier must not manufacture RUNAWAY for a healthy neighbour.
- * The median tracks typical cost without being dragged by one cheap or expensive entry.
- * Record: docs/forensics/ci-parity.md (W1-T2545, W1-T3408). */
+/** W1-T2545: the fixed bound reports cost. A fixed refusal wrongly ejected healthy suites.
+ * W1-T3408: compare against the median so a cheap sibling cannot make a healthy suite look runaway (#5087).
+ * Record: docs/forensics/ci-parity.md. */
 
 /** The same-run reference is floored, so a run with only trivially-cheap entries cannot make the ratio harsh for all of them. */
 export const FAST_GATE_CENSUS_REFERENCE_FLOOR_MS = 1000;
@@ -2421,20 +2291,10 @@ export function censusRunawayThresholdMs(durationsMs: readonly number[]): number
   return reference * FAST_GATE_CENSUS_RUNAWAY_MULTIPLE;
 }
 
-// ── W1-T2643: THE CENSUS POPULATION IS AN ENUMERATED SET WITH A VERDICT, NEVER A COMMENT ───────
-//
-// Every file the recognizer finds gets exactly one entry carrying a verdict: ADMITTED (projected
-// into {@link FAST_GATE_STEPS}, never hand-added there), REFUSED for cost (a dated, reproducible
-// NUMBER), or REFUSED on the predicate (naming WHICH of clauses (a)/(b)/(c) it fails, so
-// "considered and excluded" is never confused with "never looked at").
-//
-// INVARIANT: ONE CENSUS PREDICATE, NEVER TWO — `discoverSrcFilteredLsFilesCallers` below is
-// W1-T2523's own recognizer, reused rather than re-derived.
-//
-// TRAP: a refusal stated only in prose is indistinguishable from a suite nobody remembered.
-// `censusPopulationDrift` keeps this checkable, so a second census-shaped suite is UNKNOWN until
-// this population names it, never silently absorbed.
-// Why: every `measuredMs` re-measurement — docs/forensics/ci-parity.md (W1-T2643).
+// Census population (W1-T2643).
+// Every recognized file has one verdict. Admission projects into FAST_GATE_STEPS. Refusal cites measured cost
+// or the failed predicate clause. censusPopulationDrift reuses the recognizer and exposes missing verdicts.
+// Measurements: docs/forensics/ci-parity.md.
 
 // The dependency-free declaration is also consumed by early diff classification.
 export { CENSUS_POPULATION, RULE_SUITE_NAME_RE, censusJobSlug, isRuleSuitePath } from "./rule-suites.js";
@@ -2733,14 +2593,8 @@ export function censusCandidateWalks(text: string): string[] {
   return [...new Set(censusExecutableWalks(text).flatMap((call) => call.walks))].sort();
 }
 
-/**
- * THE LABEL, EXPORTED RATHER THAN LEFT IN A COMMENT — a comment can be deleted silently; a
- * referenced constant cannot, because the test asserting it would not compile. W1-T2809 mandates
- * the second matcher ship labelled, "never silently, because A STOPGAP THAT SHIPS UNLABELLED
- * BECOMES PERMANENT". TRAP: matcher #2 is blind to idiom #3 exactly as #1 was blind to #2; the
- * successor is THE SEAM (W1-T2790's ratified ordering).
- * Why: docs/forensics/ci-parity.md (W1-T2809).
- */
+/** W1-T2809: the exported STOPGAP label pins the shared seam as the successor (W1-T2790).
+ * The second matcher is still blind to an unmodeled third idiom. See docs/forensics/ci-parity.md. */
 export const CENSUS_DIR_WALK_STOPGAP =
   "STOPGAP (W1-T2809): the dir-walk matcher is a second text heuristic, blind to the next idiom " +
   "exactly as the ls-files probe was blind to this one. Its successor is the SEAM (W1-T2790's " +
@@ -2755,22 +2609,8 @@ const CENSUS_ENUMERATION_IDIOM = "ls-files|readdirSync|globSync";
  *  executable enumeration and its scope; the probe's raw token match never admits a candidate. */
 export const CENSUS_DISCOVERY_PROBE_ARGV: readonly string[] = [
   "grep",
-  // W1-T3021 — `--untracked`, or this probe is blind LOCALLY to the one file a PR is adding.
-  //
-  // `git grep` searches TRACKED content only. A census-shaped suite that does not yet exist in the
-  // index is therefore invisible to `censusPopulationDrift` on the author's machine and visible to
-  // it in CI, where the tree is committed — so the drift guard reports a clean zero locally and
-  // reds the PR that adds the suite. MEASURED: that is exactly how #4380 failed all four ci-shards
-  // on `undisclosed census-shaped file(s): test/rule-citation-gate-engine-portable.test.ts` after a
-  // local run of the same guard printed clean.
-  //
-  // COSTS NOTHING IN CI, WHICH IS WHY IT IS SAFE: a CI checkout has no untracked files, so the
-  // discovered set there is byte-identical with and without this flag. It changes only what an
-  // author sees before committing.
-  //
-  // `--exclude-standard` IS NOT NEEDED AND MUST NOT BE ADDED: `git grep --untracked` already
-  // honours .gitignore (verified against git 2.39.5 and 2.54.0 — an ignored census-shaped fixture
-  // is NOT returned), so scratch files cannot enter the population.
+  // W1-T3021: discover new suites before staging, or local drift misses suites CI will see (#4380).
+  // git grep --untracked already honors .gitignore. A clean CI checkout gains no candidates.
   "--untracked",
   "-lE",
   CENSUS_ENUMERATION_IDIOM,
@@ -3342,27 +3182,10 @@ export function censusSuiteMembershipFor(
   return censusSuiteMembership(changedPaths, srcFilteredCallers, candidates);
 }
 
-// ── W1-T3215: THE CALLER SWEEP MUST WALK PAST ONE HOP ──────────────────────────────────────────
-//
-// TRAP: CLAUDE.md's mandated sweep is `git grep -l <symbol>` over test/ — ONE hop from the changed
-// symbol to the suites naming it BY NAME. MEASURED 2026-09-08 on #4722: that sweep, run on a diff
-// changing only `prewarmBoardGithub`'s body, names four suites, all green. CI reddened a FIFTH,
-// test/serve-prewarm-clientgate.test.ts, which names ZERO occurrences of `prewarmBoardGithub` — it
-// drives `gatePrewarmOnClients`, the only src/ function that calls `prewarmBoardGithub`, and that
-// suite has 22 matches on THAT name. One more hop — symbol -> its in-file caller -> the suites
-// naming the caller — would have named it.
-//
-// INVARIANT — NEVER A GATE, same as {@link censusSuiteMembership} above: report-only, no `ok`,
-// nothing wireable into a refusal. And bounded to exactly the hop the measured failure needed:
-// MEASURED on this same #4722 diff, the one-hop sweep above finds 4 suites, this closure finds 6
-// (adding exactly `test/serve-prewarm-clientgate.test.ts` and `test/task-card.test.ts`, both
-// genuine `gatePrewarmOnClients` callers), and the whole-file fallback the task rationale rejects
-// finds 76 — so this stays two orders of magnitude under the fallback while still repairing the
-// miss. An UNBOUNDED walk (callers of callers of callers...) is that "reach most of the tree"
-// failure; this stops at exactly one hop past the changed symbol, which is the whole gap the
-// mandated sweep had.
-// Why: same class as CLAUDE.md hazard (j) — a suite the sweep is structurally blind to — one hop
-// further out than a census suite's zero-symbol blindness.
+// One extra caller hop (W1-T3215).
+// On #4722, the direct sweep missed test/serve-prewarm-clientgate.test.ts, which names gatePrewarmOnClients.
+// One extra hop found it and test/task-card.test.ts. The whole-file fallback reached 76 suites.
+// Keep this report-only and stop after the direct callers. See CLAUDE.md hazard (j).
 
 /** One changed symbol and what this walk found for it: `callers` are the `src/` functions whose
  *  body references the symbol — the hop the mandated `git grep -l <symbol>` sweep cannot take —
@@ -3383,11 +3206,8 @@ export interface CallerReachableSuitesReport {
   readonly suites: readonly string[];
 }
 
-/** A `git grep` hit whose line is prose ABOUT the symbol — `{@link foo}` and its kin — never
- *  counts as a call site: counting it re-admits a false caller. MEASURED: an interface field's own
- *  doc comment, scanned back past the interface (which neither def regex below matches), misattributed
- *  to an unrelated preceding top-level `const`. Filtering the comment line out removes the false
- *  caller entirely rather than papering over it with a third def regex. */
+/** Skip symbol mentions in comments. Backtracking from a field's doc comment can assign the
+ * hit to an unrelated top-level const because neither declaration regex matches an interface. */
 function isCommentLine(line: string): boolean {
   const t = line.trimStart();
   return t.startsWith("*") || t.startsWith("//") || t.startsWith("/*");
@@ -3400,24 +3220,14 @@ function escapeForRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
-/** A hit line counts as a CALL only when the symbol is immediately followed by `(` (optional
- *  whitespace between): `prewarmBoardGithub(github, refreshMs)` is a call, `prewarmBoardGithub's
- *  body` and `{@link prewarmBoardGithub}` are prose ABOUT it. MEASURED: without this, a COMMANDS
- *  registry `detail` string that merely NAMES a symbol in its own doc text — the same prose shape
- *  `git grep -l <symbol>` itself would be blind to reading as a call — resolved to `COMMANDS` as a
- *  false "caller" and pulled in every suite that ever mentions the command table, wiping out the
- *  bound this closure exists to hold. `isCommentLine` above catches the doc-comment shape; this
- *  catches the same prose landing inside an ordinary string literal instead. */
+/** A call site has an opening parenthesis after the symbol, allowing whitespace.
+ * A prose mention inside the COMMANDS detail string otherwise makes the whole registry a false caller. */
 function isCallSite(content: string, symbol: string): boolean {
   return new RegExp(`\\b${escapeForRegExp(symbol)}\\s*\\(`).test(content);
 }
 
-/** The nearest UNINDENTED (module-top-level) function/const definition AT OR ABOVE `hitLine`
- *  (1-based, `git grep -n`'s own numbering) — the enclosing declaration whose body the hit sits
- *  inside, by this repo's own convention that only a top-level declaration starts in column 0. A
- *  nested closure (indented, e.g. the `const warm = ...` inside `prewarmBoardGithub`) is never
- *  mistaken for the owner, and the definition line itself resolves to its OWN name (the self-
- *  reference {@link srcCallersOf} then excludes). */
+/** Search up from git grep's one-based hit line for the nearest unindented function or const.
+ * Indented closures belong to that owner. The declaration line returns its own name for self-hit filtering. */
 const TOP_LEVEL_FUNCTION_DEF = /^(?:export\s+)?(?:async\s+)?function\s+([A-Za-z_$][\w$]*)\s*\(/;
 const TOP_LEVEL_CONST_DEF = /^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*[:=]/;
 
@@ -3453,11 +3263,8 @@ function namesIn(text: string, names: ReadonlySet<string>): Set<string> {
   return found;
 }
 
-/**
- * From this many names on, one pass over the tracked files replaces the joined `git grep`: git tries every name on every
- * line. Measured on 60 real changes and their callers, a joined search takes 0.1 to 0.7 CPU s for up to 27 names and then
- * climbs with common names, to 15 s for 200. One pass takes 2 s for test/ and src/ together, whatever the number.
- */
+/** At this threshold, one tracked-file pass beats joined grep for common names. In 60 real
+ * changes, 200 names took 15 CPU seconds with joined grep versus 2 seconds in one pass. */
 export const ONE_PASS_FROM_NAMES = 25;
 
 /** The files of one directory with their texts, for a search of `names` plain names; `undefined` when the caller is to ask git. */
@@ -3595,17 +3402,8 @@ function srcCallersOf(
   return [...callers].sort();
 }
 
-/**
- * W1-T3215 — THE SECOND HOP, BESIDE ITS FIRST. {@link censusSuiteMembership} above answers "which
- * population-walking suite does this diff join" for a suite the mandated `git grep -l <symbol>`
- * sweep cannot see because it names NO symbol at all; this answers the other half of the same gap
- * — a suite that names a symbol perfectly well, just not the CHANGED one, because it drives the
- * changed symbol's caller instead. An empty `changedSymbols` walks nothing (no `spawn` call at
- * all) and returns nothing, so the empty set is never widened into "every suite".
- *
- * PURE CONTRACT identical to {@link censusSuiteMembershipFor}: `spawn`/`readFile` injected, no
- * other I/O, `ok`-free, never wireable into a refusal.
- */
+/** W1-T3215: find suites that name a changed symbol's caller. Empty input performs no I/O.
+ * As in censusSuiteMembershipFor, spawn and readFile are injected and the result is advisory. */
 export function callerReachableSuites(
   changedSymbols: readonly string[],
   repoRoot: string,
@@ -3867,16 +3665,9 @@ function censusCrossingDetail({ load, throttle, high, firstToMedian, remeasureTo
     `(first/median ${ratio(firstToMedian)}, re-measure/reference ${ratio(remeasureToReference)})`;
 }
 
-/**
- * Runs `fn` with `NODE_TEST_CONTEXT` and `NODE_OPTIONS` removed from `process.env`, then restores
- * them — the isolation test/reapable-prefix.test.ts establishes for a spawned `node --test` CHILD,
- * applied here to a GRANDCHILD (`npm run --silent census:*` spawns its own).
- *
- * TRAP, MEASURED (W1-T2478): `node --test`'s recursion guard reads that variable from its
- * inherited environment, and `defaultPreflightSpawn` passes `process.env` through untouched. Set,
- * a nested run skips every file and exits 0 HAVING ASSERTED NOTHING — the #3304 shape again.
- * Why: docs/forensics/ci-parity.md (W1-T2478).
- */
+/** Save, clear and restore NODE_TEST_CONTEXT and NODE_OPTIONS around nested census runs.
+ * W1-T2478: inherited recursion state can skip all tests and exit 0 (#3304).
+ * Falsifier: test/reapable-prefix.test.ts. Record: docs/forensics/ci-parity.md. */
 function withoutNodeTestContext<T>(fn: () => T): T {
   const savedContext = process.env.NODE_TEST_CONTEXT;
   const savedOptions = process.env.NODE_OPTIONS;
@@ -3959,12 +3750,8 @@ function censusPrecheckLeaf(repoRoot: string, spawn: PreflightSpawn, stepLog?: P
   return shellOut(() => res, label, process.execPath, args, { cwd: repoRoot });
 }
 
-/**
- * W1-T15966 — the registered fast-preflight profile of the sandbox repository. The sandbox holds no `package.json`, no npm
- * script and none of core's runners, so {@link FAST_GATE_STEPS} cannot run there: its first read, the "scripts" key set, throws.
- * A profile is chosen by the EXPLICIT `owner/repo` identity the caller resolved from the checkout's origin, never by a
- * guess from the tree's shape; an identity no profile names keeps the harness and consumer selections unchanged.
- */
+/** W1-T15966: the sandbox has no package.json or core runners, so use its registered profile.
+ * The caller resolves owner/repo from origin. Unknown identities retain their usual selection. */
 export const SANDBOX_REPOSITORY = "craigoley/remudero-sandbox";
 
 export interface SandboxFastStep {
@@ -4121,12 +3908,9 @@ export function runPreflightFast(repoRoot: string, deps: PreflightFastDeps = {})
     }, deps.onPhase)));
   }
 
-  // PASS TWO (W1-T3408): compare successful entries against this run's median, insulating the
-  // ratio from slow hosts and accidentally-fast siblings. Remeasure a crossing once; refuse only
-  // a second crossing beyond the 10% margin (#6821: healthy commands crossed by 0.7–5.7%).
-  // W1-T5676: retime the median-cost reference back to back, never reuse pass-one load
-  // (4897ms vs stale 4884ms falsely refused, 2026-10-04). The median position cannot cross:
-  // its entry costs at most 2x the median while a crossing costs over 4x.
+  // W1-T3408: compare against this run's median. Refuse only a second crossing beyond the 10% margin (#6821).
+  // W1-T5676: retime the reference back to back to avoid stale load (4897ms vs 4884ms on 2026-10-04).
+  // The median entry itself costs at most twice the median and the threshold exceeds 4x.
   const threshold = censusRunawayThresholdMs([...censusCosts.values()]);
   if (threshold !== undefined) {
     const medianMs = median([...censusCosts.values()]);
