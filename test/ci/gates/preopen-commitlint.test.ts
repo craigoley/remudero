@@ -29,6 +29,10 @@ async function replay(t: TestContext, subjects: string[], options: { otherFailur
   }
   if (options.pushed) git("update-ref", "refs/remotes/origin/build", "HEAD");
   const before = git("rev-parse", "HEAD");
+  const originals = git("rev-list", "--reverse", "origin/main..HEAD").split("\n").map((sha) => ({
+    sha,
+    metadata: git("show", "-s", "--format=%T%n%P%n%an%n%ae%n%aI%n%cn%n%ce%n%cI", sha).split("\n"),
+  }));
 
   const runner = join(outside, "gate.mjs");
   writeFileSync(runner, `
@@ -56,11 +60,11 @@ process.exit(steps.length === 0 ? 0 : 1);
     scanProcfsWrites: () => [],
   });
   const log = () => git("log", "--reverse", "--format=%an|%s|%(trailers:key=Remudero-Task,valueonly,separator=)", "origin/main..HEAD").split("\n");
-  return { result, git, before, log };
+  return { result, git, before, log, originals };
 }
 
 test("W1-T20458: preopen:commitlint is prevented, not retried", async (t) => {
-  const { result, git, before, log } = await replay(t, [RECORDED, "fix: close the gap.", "test: cover it"]);
+  const { result, git, before, log, originals } = await replay(t, [RECORDED, "fix: close the gap.", "test: cover it"]);
   assert.equal(result.kind, "pass", JSON.stringify(result));
   assert.deepEqual(log(), [
     "worker|docs(plan): p77 names the landed pinsThatAdmit remedy and stays open|W1-T1",
@@ -70,6 +74,16 @@ test("W1-T20458: preopen:commitlint is prevented, not retried", async (t) => {
   assert.equal(git("diff", before, "HEAD"), "", "only messages changed");
   assert.equal(git("status", "--porcelain"), "");
   assert.equal(preopenGateLedgerFields(result).reworded_commits, 2);
+  const rewritten = git("rev-list", "--reverse", "origin/main..HEAD").split("\n");
+  assert.equal(rewritten.length, originals.length);
+  for (const [index, sha] of rewritten.entries()) {
+    const [tree, , authorName, authorEmail, authorDate, committerName, committerEmail, committerDate] =
+      git("show", "-s", "--format=%T%n%P%n%an%n%ae%n%aI%n%cn%n%ce%n%cI", sha).split("\n");
+    assert.equal(tree, originals[index]!.metadata[0], "each rewritten commit keeps its tree");
+    assert.deepEqual([authorName, authorEmail, authorDate, committerName, committerEmail, committerDate],
+      originals[index]!.metadata.slice(2), "rewriting subjects preserves author and committer identity");
+    if (index > 0) assert.equal(git("show", "-s", "--format=%P", sha), rewritten[index - 1]);
+  }
 });
 
 test("W1-T20458: a failure the remedy does not heal still goes back to the worker", async (t) => {

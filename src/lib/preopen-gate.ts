@@ -1172,9 +1172,13 @@ async function rewordRefusedSubjects(cwd: string, result: PreopenGateResult, sig
       if (next === message && !parents.some((parent) => rewritten.has(parent))) continue;
       if (!local.has(sha)) return 0;
       const author = /^author (.*) <(.*)> (\d+ [+-]\d{4})$/m.exec(headers.join("\n"))!;
+      const committer = /^committer (.*) <(.*)> (\d+ [+-]\d{4})$/m.exec(headers.join("\n"))!;
       const tree = headers[0]!.slice("tree ".length);
       const written = await git(["commit-tree", tree, ...parents.flatMap((parent) => ["-p", rewritten.get(parent) ?? parent]), "-F", "-"],
-        { input: next, env: { GIT_AUTHOR_NAME: author[1], GIT_AUTHOR_EMAIL: author[2], GIT_AUTHOR_DATE: `@${author[3]}` } });
+        { input: next, env: {
+          GIT_AUTHOR_NAME: author[1], GIT_AUTHOR_EMAIL: author[2], GIT_AUTHOR_DATE: `@${author[3]}`,
+          GIT_COMMITTER_NAME: committer[1], GIT_COMMITTER_EMAIL: committer[2], GIT_COMMITTER_DATE: `@${committer[3]}`,
+        } });
       rewritten.set(sha, written.trim());
       if (next !== message) reworded++;
     }
