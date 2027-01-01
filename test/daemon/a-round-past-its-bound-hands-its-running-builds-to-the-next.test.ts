@@ -119,6 +119,8 @@ test("W1-T20495 criterion 2: a build handed to the next round has its result rec
   await pastTheBound(f);
   await f.tick();
   await f.tick();
+  assert.deepEqual(f.steps.filter((line) => line.step === "dispatch.phase_carried").map((line) => line.extra?.carried), [["E", "F"]],
+    "control: both builds were handed over before they ended");
   await f.finish("E", MEAN + 3);
   await f.fail("F", MEAN + 4, new RunChildLostError("the build was killed", "oom_kill"));
   const summary = await f.end();
