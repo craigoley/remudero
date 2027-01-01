@@ -1740,7 +1740,6 @@ import {
   runWipeTestPair,
   type WipeTestRunTask,
   readWipeTestPairRowsAsync,
-  WIPE_TEST_PAIR_STEP,
   classifyWipeTestAttemptRefs,
   planMeasuredWipeTestAttemptDisposition,
   type WipeTestMergedState,
@@ -13408,7 +13407,7 @@ function pullCoversTip(state: string | undefined, headSha: string | undefined, t
   return state === "open" || headSha === undefined || headSha === tip;
 }
 
-/** PER-HEAD PR STATE, for exactly the branches a bulk paginated walk answered `"none"` for (W1-T2246 design (i)). The bulk walk (`reapBranchesCommand`
+/** PER-HEAD PR STATE, for exactly the branches a bulk paginated walk answered `"none"` for (W1-T2246 design (i)). The bulk walk (`reapBranchesSteps`
  * below) reads `pulls?state=all` in date-descending pages capped at 8 (800 rows) — cheap for the corpus as a whole, but an old PR outside that window reads
  * identically to a branch that never had one. GitHub's `head` filter answers "every PR (any state) whose head is THIS branch" directly, so a single call
  * per candidate proves the branch's own history rather than trusting how far the bulk walk got. REPORTS ITS OWN COMPLETENESS: a failed call, or a response
@@ -13506,7 +13505,7 @@ export type ReapBranchesOpts = {
   /** W1-T6590: the plan this tick already parsed for `root`; when it answers, `loadPlan` is never called. */
   plan?: () => Plan | undefined;
   loadPlan?: (path: string) => Plan;
-  /** W1-T13325: may answer with a promise, which only an async driver awaits; the sync command keeps the sync default. */
+  /** Overrides the async driver's merge-credit reader. */
   readMergeCreditedTaskIds?: (path: string, opts: { candidates: string[] }) => MergeCreditRead | Promise<MergeCreditRead>;
   /** Overrides the merge-credit and handoff-receipt source. `ledgerPath` remains the optional report sink. */
   creditLedgerPath?: string;
@@ -13535,8 +13534,7 @@ export type ReapBranchesOpts = {
   clock?: Pick<Clock, "now">;
   /** Overrides `sweep.armStaleBranchArchive`, read from `<root>/plan/policy.yaml` only when `--archive-stale` asks. */
   armStaleBranchArchive?: boolean;
-  /** W1-T15571: the `wipetest.pair` rows under a ledger directory, for the wipe-test attempt shadow. May answer with a
-   *  promise, which only the async driver awaits; the CLI's sync command reads them itself, so both write one row. */
+  /** W1-T15571: the `wipetest.pair` rows under a ledger directory, for the wipe-test attempt shadow. */
   readWipeTestPairRows?: (stateDir: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>;
 };
 
@@ -13550,16 +13548,10 @@ function readBranchReapArm(checkoutRoot: string,
   }
 }
 
-export function reapBranchesCommand(rest: string[], opts: ReapBranchesOpts = {}): number {
-  return runStepsSync(reapBranchesSteps(rest, {
-    ...opts,
-    readWipeTestPairRows: opts.readWipeTestPairRows ?? ((dir) => readLedgerUnionRecordsSync(dir, { step: WIPE_TEST_PAIR_STEP }).rows),
-  }, hostWorktreeGit));
-}
-
 export function reapBranchesCommandAsync(rest: string[], opts: ReapBranchesOpts = {}): Promise<number> {
   return runStepsAsync(reapBranchesSteps(rest, {
     ...opts,
+    readCredit: opts.readMergeCreditedTaskIds ?? readMergeCreditedTaskIdsAsync,
     readWipeTestPairRows: opts.readWipeTestPairRows ?? readWipeTestPairRowsAsync,
   }, hostWorktreeGitAsync, branchReapExec(opts.root ?? repoRoot)));
 }
@@ -13572,7 +13564,9 @@ function branchReapExec(root: string): BranchReapExec {
 
 function* reapBranchesSteps(
   rest: string[],
-  opts: ReapBranchesOpts & Required<Pick<ReapBranchesOpts, "readWipeTestPairRows">>,
+  opts: ReapBranchesOpts & Required<Pick<ReapBranchesOpts, "readWipeTestPairRows">> & {
+    readCredit: NonNullable<ReapBranchesOpts["readMergeCreditedTaskIds"]>;
+  },
   gitLeaf: typeof hostWorktreeGit | typeof hostWorktreeGitAsync,
   asyncExec?: BranchReapExec,
 ): Steps<number> {
@@ -13640,8 +13634,8 @@ function* reapBranchesSteps(
       }
       if (creditPath !== undefined) {
         try {
-          const readCredit = opts.readMergeCreditedTaskIds ?? readMergeCreditedTaskIds, readFrom = creditPath;
-          const creditRead = yield* step(() => readCredit(readFrom, { candidates }));
+          const readFrom = creditPath;
+          const creditRead = yield* step(() => opts.readCredit(readFrom, { candidates }));
           creditedTaskIds = creditRead.credited;
           creditReadSucceeded = true;
         } catch (err) {
@@ -24376,7 +24370,7 @@ function readAvailableMibBounded(
  * DAG logic over GitHub-derived status; it STOPS ON ANY BLOCK (v1); it is headroom-aware and bounded. See lib/drain.ts for the loop; this only wires the
  * real defaults. */
 
-/** Bounded page walk — same shape and bound `reapBranchesCommand`'s own `state=all` read already
+/** Bounded page walk — same shape and bound `reapBranchesSteps`' own `state=all` read already
  *  uses (8 pages, 100/page = 800 rows), never a per-branch lookup. */
 const RUN_BRANCH_CLOSED_PR_MAX_PAGES = 8;
 
@@ -32375,7 +32369,7 @@ function* automaticBranchReapSteps(
       runId,
       creditLedgerPath: ledgerPath,
       // W1-T13325: the scan that keeps durable digests and loads rotations off the loop.
-      readMergeCreditedTaskIds: readMergeCreditedTaskIdsAsync,
+      readCredit: readMergeCreditedTaskIdsAsync,
       // W1-T15571: the wipe-test attempt shadow reads pair rows off the loop too.
       readWipeTestPairRows: readWipeTestPairRowsAsync,
       ...(opts.clock ? { clock: opts.clock } : {}),
@@ -43243,7 +43237,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   // A daemon-owned check-proof reserves host memory for itself while it runs (250-290 MB measured 2026-10-10).
   // W1-T15792: host memory admits it before that reservation opens.
   ["check-proof", (rest) => runCheckProofAdmitted(() => checkProofCommand(rest, {}, usageOf("check-proof")))],
-  ["reap-branches", (rest) => reapBranchesCommand(rest)],
+  ["reap-branches", async (rest) => await reapBranchesCommandAsync(rest)],
   ["ledger-grep", (rest) => ledgerGrepCommand(rest, { usage: usageOf("ledger-grep"), commandSyntax: commandSyntax("ledger-grep") })],
   ["inspect", (rest) => rest[0] === "selected-registry-shadow"
     ? selectedRegistryShadowMain(rest.slice(1)) : dispatchReadOnlyInspection(rest, inspectionTaskPlan)],
@@ -43907,7 +43901,7 @@ export { assertVerbScanAgreesWithRegistry };
 
 // The W1-T447 guard list, the branch-citation scan and the reverse-drift planner MOVED to
 // ./lib/branch-reaper.ts. Re-exported here so every existing import path keeps working unchanged --
-// this extraction is a move, never an interface change. `reapBranchesCommand` stays above: it calls
+// this extraction preserves the guard import paths. `reapBranchesSteps` stays above: it calls
 // repoRoot/resolveOwnerRepo/unknownArgError/commandSyntax, which the moved region touches zero times.
 export {
   DECLARED_BRANCH_GUARDS,

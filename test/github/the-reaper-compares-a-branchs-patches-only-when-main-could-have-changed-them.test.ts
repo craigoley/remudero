@@ -7,7 +7,7 @@ import { DECLARED_BRANCH_GUARDS, readAutomaticBranchReapState, writeAutomaticBra
 import { fixedClock } from "#src/lib/clock.js";
 import { hostWorktreeGit } from "#src/lib/worktree-git.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
-import { reapBranchesCommand, runAutomaticBranchReapRung } from "#test/helpers/run-task-test.js";
+import { reapBranchesCommandAsync, runAutomaticBranchReapRung } from "#test/helpers/run-task-test.js";
 
 /** An origin whose `held` branch has two commits: one changes `a`, one changes `b`. Neither is in main. */
 function fixture(t: TestContext) {
@@ -47,9 +47,9 @@ function fixture(t: TestContext) {
     work, commit, checkout, ledgerPath, first, second, reader,
     misses: () => misses,
     publish: (...refs: string[]) => { work.git("push", "-q", "origin", ...refs); checkout.git("fetch", "-q", "origin"); },
-    pass: (opts: { fail?: (args: string[]) => boolean } = {}) => {
+    pass: async (opts: { fail?: (args: string[]) => boolean } = {}) => {
       const { exec, compared } = reader(opts.fail);
-      reapBranchesCommand([], {
+      await reapBranchesCommandAsync([], {
         root: checkout.dir, ownerRepo: { owner: "test", repo: "reaper" }, ledgerPath, quiet: true, exec,
         loadPlan: () => { throw new Error("this fixture has no plan"); },
         patchIdMisses: misses, onPatchIdMissesUpdate: (next) => { misses = next; },
@@ -61,55 +61,55 @@ function fixture(t: TestContext) {
   };
 }
 
-test("a held branch is compared once, then reused while main changes other files", (t) => {
+test("a held branch is compared once, then reused while main changes other files", async (t) => {
   const repo = fixture(t);
-  assert.deepEqual(repo.pass(), { compared: [repo.second], reason: "no_pr_ever", counts: [1, 0] });
-  assert.deepEqual(repo.pass(), { compared: [], reason: "no_pr_ever", counts: [0, 1] });
+  assert.deepEqual(await repo.pass(), { compared: [repo.second], reason: "no_pr_ever", counts: [1, 0] });
+  assert.deepEqual(await repo.pass(), { compared: [], reason: "no_pr_ever", counts: [0, 1] });
   repo.commit({ c: "2\n" }, "an unrelated file");
   repo.commit({ a: "9\n", c: "3\n" }, "one of its files, with another");
   repo.publish("main");
-  assert.deepEqual(repo.pass(), { compared: [], reason: "no_pr_ever", counts: [0, 1] });
+  assert.deepEqual(await repo.pass(), { compared: [], reason: "no_pr_ever", counts: [0, 1] });
 });
 
-test("a branch whose patches land in main between passes is still found equivalent", (t) => {
+test("a branch whose patches land in main between passes is still found equivalent", async (t) => {
   const repo = fixture(t);
-  repo.pass();
+  await repo.pass();
   repo.work.git("cherry-pick", repo.first);
   repo.publish("main");
-  assert.deepEqual(repo.pass(), { compared: [repo.second], reason: "no_pr_ever", counts: [1, 0] }, "half landed");
+  assert.deepEqual(await repo.pass(), { compared: [repo.second], reason: "no_pr_ever", counts: [1, 0] }, "half landed");
   repo.work.git("cherry-pick", repo.second);
   repo.publish("main");
-  assert.deepEqual(repo.pass(), { compared: [repo.second], reason: "patch_id_equivalent", counts: [1, 0] });
+  assert.deepEqual(await repo.pass(), { compared: [repo.second], reason: "patch_id_equivalent", counts: [1, 0] });
   assert.equal(repo.misses().held, undefined, "an answer the caller deletes on is never kept");
-  assert.equal(repo.pass().compared.length, 1, "and is a fresh comparison every time");
+  assert.equal((await repo.pass()).compared.length, 1, "and is a fresh comparison every time");
 });
 
-test("a branch that moved is compared again", (t) => {
+test("a branch that moved is compared again", async (t) => {
   const repo = fixture(t);
-  repo.pass();
+  await repo.pass();
   repo.work.git("checkout", "-q", "held");
   const moved = repo.commit({ b: "2\n" }, "third");
   repo.publish("held");
-  assert.deepEqual(repo.pass().compared, [moved]);
+  assert.deepEqual((await repo.pass()).compared, [moved]);
 });
 
-test("a kept answer is not reused when main's new commits cannot be read", (t) => {
+test("a kept answer is not reused when main's new commits cannot be read", async (t) => {
   const repo = fixture(t);
-  repo.pass();
+  await repo.pass();
   repo.commit({ c: "2\n" }, "an unrelated file");
   repo.publish("main");
-  const unread = repo.pass({ fail: (args) => args[0] === "log" && args.includes("--no-merges") });
+  const unread = await repo.pass({ fail: (args) => args[0] === "log" && args.includes("--no-merges") });
   assert.deepEqual(unread, { compared: [repo.second], reason: "no_pr_ever", counts: [1, 0] });
 });
 
-test("a branch holding a merge stays unknown and is not compared on every pass", (t) => {
+test("a branch holding a merge stays unknown and is not compared on every pass", async (t) => {
   const repo = fixture(t);
   repo.work.git("checkout", "-q", "held");
   repo.work.git("merge", "-q", "--no-edit", "main");
   repo.publish("held");
-  assert.equal(repo.pass().compared.length, 1);
+  assert.equal((await repo.pass()).compared.length, 1);
   assert.equal(repo.misses().held.complete, false);
-  assert.deepEqual(repo.pass(), { compared: [], reason: "no_pr_ever", counts: [0, 1] });
+  assert.deepEqual(await repo.pass(), { compared: [], reason: "no_pr_ever", counts: [0, 1] });
 });
 
 test("the automatic reaper keeps the answers from one pass to the next, in its state file", (t) => {

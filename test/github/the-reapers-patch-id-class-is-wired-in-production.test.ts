@@ -6,7 +6,7 @@ import { test, type TestContext } from "node:test";
 import { DECLARED_BRANCH_GUARDS } from "#src/lib/branch-reaper.js";
 import { hostWorktreeGit } from "#src/lib/worktree-git.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
-import { reapBranchesCommand, reapBranchesCommandAsync } from "#test/helpers/run-task-test.js";
+import { reapBranchesCommandAsync } from "#test/helpers/run-task-test.js";
 
 function fixture(t: TestContext, count = 2) {
   const origin = gitRepo({ scope: t, bare: true, kind: "patch-reap-origin" });
@@ -43,7 +43,7 @@ function fixture(t: TestContext, count = 2) {
 
 async function run(
   repo: ReturnType<typeof fixture>,
-  opts: { async?: boolean; fail?: "log" | "cherry" } = {},
+  opts: { asyncExec?: boolean; fail?: "log" | "cherry" } = {},
 ) {
   const calls: string[][] = [];
   const exec = (cmd: string, args: string[], input?: string): string => {
@@ -60,9 +60,9 @@ async function run(
   const options = {
     root: repo.checkout.dir, ownerRepo: { owner: "test", repo: "reaper" }, ledgerPath: repo.ledgerPath,
     loadPlan: () => { throw new Error("this fixture has no plan"); }, quiet: true,
-    exec: opts.async ? async (cmd: string, args: string[], input?: string) => exec(cmd, args, input) : exec,
+    exec: opts.asyncExec ? async (cmd: string, args: string[], input?: string) => exec(cmd, args, input) : exec,
   };
-  await (opts.async ? reapBranchesCommandAsync(["--prune"], options) : reapBranchesCommand(["--prune"], options));
+  await reapBranchesCommandAsync(["--prune"], options);
   const rows = readFileSync(repo.ledgerPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
   return {
     calls,
@@ -71,11 +71,11 @@ async function run(
   };
 }
 
-for (const async of [false, true]) {
-  test(`W1-T14465 criterion 1: equivalent no-PR patches are reaped by the ${async ? "async" : "sync"} caller`, async (t) => {
+for (const asyncExec of [false, true]) {
+  test(`W1-T14465 criterion 1: equivalent no-PR patches are reaped by the driver with a ${asyncExec ? "promise-returning" : "synchronous"} exec`, async (t) => {
     const repo = fixture(t);
     assert.equal(repo.checkout.git("merge-base", "origin/main", "origin/equivalent"), repo.branches["in-main"]);
-    const result = await run(repo, { async });
+    const result = await run(repo, { asyncExec });
     assert.equal(result.dryRun.reasons.equivalent, "patch_id_equivalent");
     assert.ok(result.prune.deleted_branches.includes("equivalent"));
     assert.equal(repo.origin.git("for-each-ref", "refs/heads/equivalent"), "");
