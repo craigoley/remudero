@@ -35,7 +35,8 @@ import { generateLaunchdPlist } from "../src/lib/launchd.js";
 
 const REPO_ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const SHIPPED = loadPolicy(policyPath(REPO_ROOT));
-const runTaskSrc = readFileSync(fileURLToPath(new URL("../src/cli/commands/daemon.ts", import.meta.url)), "utf8") + "\n" + readFileSync(fileURLToPath(new URL("../src/run-task.ts", import.meta.url)), "utf8");
+const daemonCommandSrc = readFileSync(fileURLToPath(new URL("../src/cli/commands/daemon.ts", import.meta.url)), "utf8");
+const runTaskSrc = daemonCommandSrc + "\n" + readFileSync(fileURLToPath(new URL("../src/run-task.ts", import.meta.url)), "utf8");
 
 // ── review.ts: proof timeout ────────────────────────────────────────────────────────────
 
@@ -153,7 +154,7 @@ test("W1-T253: daemonCommand reads pollIntervalMs + the headroom curve FROM the 
 
 test("W1-T16426 criterion 6: alertPoll.enabled: daemonCommand reads the switch FROM the loaded policy", () => {
   assert.match(
-    runTaskSrc,
+    daemonCommandSrc,
     /alertPollEnabled:\s*policy\.values\.alertPoll\.enabled,/,
     "the daemon's alertPollEnabled dep must come from the loaded policy",
   );
