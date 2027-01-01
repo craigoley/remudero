@@ -39,6 +39,7 @@ export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, u
   ["main.health.observed", () => ""],
   [REVIEW_PROVIDER_SEED_STEP, () => ""], // each row holds the highest value so far
   ["intervention.share", () => ""], // one row a day: the publisher asks for yesterday's and the board shows the newest
+  ["routing.aa.result", () => ""], // W1-T12155: results quote the newest weekly floor for each measure.
   ["docs_garden.shadow", () => ""], // the docs garden asks only whether today has a row
   ["docs_garden.unreadable", () => ""],
   ["dep-review.decided", (row: Record<string, unknown>) => String(row.task_id)],
