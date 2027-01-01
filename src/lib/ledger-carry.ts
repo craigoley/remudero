@@ -163,10 +163,6 @@ export const PR_TERMINAL_STEP = "pr.terminal";
  */
 const FINDING_ROUTED_STEP = "review.finding_routed";
 
-/** W1-T20685: a round that yielded voids a dispatch row of one head of an open pull request; adaptive-wip.ts reads the archives.
- *  adaptive-wip.ts names the step too, and reaches this module through ledger.ts. */
-const CLAIM_YIELDED_STEP = "sweep.fix.claim_yielded";
-
 const CLEARED_BLOCKER_STEP = "sweep.blocker_cleared";
 
 /** The terminal fact's measured episodes that have yet to be persisted as summaries. */
@@ -239,7 +235,7 @@ export type CarriedStepEnd = "merge" | "newer_row" | "age" | "count";
 
 /** Steps that {@link pruneCarriedRows} ends at the merge by a rule of their own, beside {@link MERGED_PR_SPENT_STEPS}. */
 const OWN_MERGE_RULE_STEPS: ReadonlySet<string> = new Set(["sweep.disposed", "review.posted", REVIEW_REQUEUED_STEP, "fix.ci_wait_handoff",
-  FINDING_ROUTED_STEP, CLAIM_YIELDED_STEP, "risk_judge.stop_checked"]);
+  FINDING_ROUTED_STEP, "sweep.fix.claim_yielded", "risk_judge.stop_checked"]);
 
 /**
  * W1-T19726: steps whose rows only the newest-N cap ends, each with why no merge, newer row or age may end them. A new
@@ -257,9 +253,12 @@ export function carriedStepEnd(step: string, endsByAge: (step: string) => boolea
   return COUNT_ENDED_STEPS.has(step) ? "count" : undefined;
 }
 
-/** W1-T20685: does a merge end the rows of this step, so that a merged pull request they name belongs on the sweep's list? */
-export const stepEndsAtMerge = (step: string): boolean =>
-  MERGED_PR_SPENT_STEPS.has(step) || step === CLAIM_YIELDED_STEP || step === RISK_STOP_CHECKED_STEP;
+/** W1-T20685: every step whose rows a merge ends, so that a merged pull request they name belongs on the sweep's list. Beside the
+ *  spent steps: a checked stop, which stays {@link RISK_STOP_CHECKED_KEPT_MS}, and a round that yielded, which ledger.ts keeps by its
+ *  surface. It voids a dispatch row of one head of an open pull request; adaptive-wip.ts reads the archives. */
+const MERGE_ENDED_STEPS: ReadonlySet<string> = new Set([...MERGED_PR_SPENT_STEPS, "sweep.fix.claim_yielded", "risk_judge.stop_checked"]);
+
+export const stepEndsAtMerge = (step: string): boolean => MERGE_ENDED_STEPS.has(step);
 
 /** A row {@link OPEN_PR_RECEIPT_STEPS} keeps for its PR's open life. */
 export function isOpenPrReceiptRow(row: Record<string, unknown>): boolean {
