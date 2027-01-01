@@ -37,6 +37,7 @@
 # a task and once as a finding.
 # R167: one pass asks three times for W1-T13424's ledger evidence (#25806), three times for W1-T9736's landing path (#25812) and three times for
 # W1-T13659's scope amendment (#25816).
+# R168: one fault in W1-T9824 (#25867), a read budget that ignores reads already spent, is offered under two finding ids, one for each reviewed head.
 id: P95
 title: 'The follow-up harvest emits one request per run, because it never compares candidates within a pass'
 status: open

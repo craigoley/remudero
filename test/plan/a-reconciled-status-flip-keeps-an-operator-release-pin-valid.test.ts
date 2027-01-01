@@ -105,8 +105,9 @@ test("W1-T11175 criterion 2: reconciling every shard on main with the pinned fli
 
 test("W1-T11175 criterion 3: the production landing lands every lint-clean flip, holds the rest by rule, and still throws on any other refusal", () => {
   const all = mainShards();
-  const others = all.filter((s) => /^ {2}status: queued[ \t]*$/m.test(s.text) && !/^ {2}retirement:/m.test(s.text) && !PINNED_FLIP_SET.includes(s.taskId)).slice(0, 3).map((s) => s.taskId);
-  assert.equal(others.length, 3, "three more queued shards to reach the landing threshold");
+  // A merged record serves as well as a queued one, because asQueued resets it. The queued ones on main run out.
+  const others = all.filter((s) => /^ {2}status: (?:queued|merged)[ \t]*$/m.test(s.text) && !/^ {2}retirement:/m.test(s.text) && !PINNED_FLIP_SET.includes(s.taskId)).slice(0, 3).map((s) => s.taskId);
+  assert.equal(others.length, 3, "three more shards to reach the landing threshold");
   const flipSet = [...PINNED_FLIP_SET, ...others];
   const shards = asQueued(all, flipSet);
   const victim = others[0];

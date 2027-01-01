@@ -7,10 +7,13 @@
 // the date (scripts/clock-shift.mjs). It costs that only when src/ gains such a date: 4 of 2,319 merges in two months.
 //
 // WHAT IT SEES: an ISO date written out in code that this pull request adds under src/. WHAT IT DOESN'T: a date the code
-// computes (a start plus 28 days, an old date plus 90), a date outside src/, and every date after the first. The second
-// run is past the first date only; each later one is named in the log. The weekly sweep is what remains for those.
+// computes (a start plus 28 days, an old date plus 90), a date outside src/ and test/, and every date in src/ after the
+// first. That second run is past the first date only; each later one is named in the log. The weekly sweep remains for those.
 //
-// Prints the date, or nothing. An error prints nothing on stdout and exits 1, and the caller runs without the second look.
+// A DATE IN A TEST FILE (`--tests`) is that file's own affair: #25288's test held only until 2027-01-01T00:00Z and turned main
+// red that night. Each such file runs alone, just past its LAST date: what holds only until an earlier one fails there too.
+//
+// Prints the date, or `<file>=<date>` for each test file, or nothing. An error prints nothing on stdout and exits 1, and the caller runs without the second look.
 
 import { spawnSync } from "node:child_process";
 import { maskComments } from "./clock-signature-ratchet.mjs";
@@ -21,6 +24,8 @@ const DAY_MS = 86_400_000;
 export const LOOK_AHEAD_DAYS = 400;
 /** How far past the date the second run's clock starts. Local dates and "after, not at" comparisons are settled by then. */
 export const PAST_MS = 60 * 60_000;
+/** Only these names reach the shell that runs them. */
+const TEST_FILE = /^test\/[\w./-]+\.test\.ts$/;
 const ISO_DATE = /\b20\d\d-[01]\d-[0-3]\d(?:T[0-2]\d:[0-5]\d(?::[0-5]\d(?:\.\d+)?)?(?:Z|[+-][0-2]\d:?[0-5]\d)?)?/g;
 
 /** The instant a written date names. One without a zone is read as UTC, the zone of every runner and of the host. */
@@ -51,8 +56,9 @@ export function changedLines(diff) {
   return { added, removed: removed.join("\n") };
 }
 
-/** Every date the change adds to code that has yet to come, soonest first: `[{ at, text, file, line }]`. */
-export function datesAhead(diff, readHead, now) {
+/** Every date the change adds to code that has yet to come, soonest first: `[{ at, text, file, line }]`.
+ *  A date that two files name counts once, or with `perFile` once in each. */
+export function datesAhead(diff, readHead, now, { perFile = false } = {}) {
   const { added, removed } = changedLines(diff);
   const moved = new Set(removed.match(ISO_DATE) ?? []);
   const found = new Map();
@@ -62,8 +68,9 @@ export function datesAhead(diff, readHead, now) {
     for (const line of lines) {
       for (const text of (code[line - 1] ?? "").match(ISO_DATE) ?? []) {
         const at = instantOf(text);
-        if (moved.has(text) || !(at > now) || at > now + LOOK_AHEAD_DAYS * DAY_MS || found.has(at)) continue;
-        found.set(at, { at, text, file, line });
+        const key = `${at} ${perFile ? file : ""}`;
+        if (moved.has(text) || !(at > now) || at > now + LOOK_AHEAD_DAYS * DAY_MS || found.has(key)) continue;
+        found.set(key, { at, text, file, line });
       }
     }
   }
@@ -76,7 +83,7 @@ export function shiftDaysPast(at, now) {
 }
 
 export function main(argv, { run = spawnSync, now = Date.now(), print = console.log, log = console.error } = {}) {
-  const { values } = parseArgv(argv, { base: { type: "string" }, "shift-past": { type: "string" } }, { allowPositionals: false });
+  const { values } = parseArgv(argv, { base: { type: "string" }, "shift-past": { type: "string" }, tests: { type: "boolean" } }, { allowPositionals: false });
   if (values["shift-past"] !== undefined) {
     const at = Date.parse(values["shift-past"]);
     if (Number.isNaN(at)) {
@@ -93,13 +100,20 @@ export function main(argv, { run = spawnSync, now = Date.now(), print = console.
   };
   let dates;
   try {
-    const diff = git("-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff", `${values.base}...HEAD`, "--", "src");
-    dates = datesAhead(diff, (file) => git("show", `HEAD:${file}`), now);
+    const diff = git("-c", "core.quotePath=false", "diff", "-U0", "--no-color", "--no-ext-diff", `${values.base}...HEAD`, "--", values.tests ? "test" : "src");
+    dates = datesAhead(diff, (file) => git("show", `HEAD:${file}`), now, { perFile: values.tests });
   } catch (error) {
     log(`date-ahead: the change could not be read, so no second run looks past a date (${error.message})`);
     return 1;
   }
   const say = ({ text, file, line }) => `${text} (${file}:${line})`;
+  if (values.tests) {
+    const last = new Map(dates.filter(({ file }) => TEST_FILE.test(file)).map((date) => [date.file, date]));
+    for (const date of last.values()) log(`date-ahead: a test runs once more, just past the last date added to it: ${say(date)}`);
+    if (last.size > 0) print([...last.values()].map(({ at, file }) => `${file}=${new Date(at).toISOString()}`).join(" "));
+    else log("date-ahead: this change adds no date to a test that has yet to come");
+    return 0;
+  }
   if (dates.length === 0) {
     log("date-ahead: this change adds no date to src/ that has yet to come");
     return 0;

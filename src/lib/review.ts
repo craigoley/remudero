@@ -8001,6 +8001,14 @@ export type PriorReviewArchiveReader = (stateDir: string, afterRotation: string 
 /** W1-T15806: the shared reader a sweep binds around its review work, the way {@link reviewLaneCancellation} carries the abort. */
 export const priorReviewArchiveReader = new AsyncLocalStorage<PriorReviewArchiveReader>();
 
+/** W1-T20425: the kept rows both archive reads below share with {@link reviewerTailHistory}: its holder and its steps, so one review's
+ *  read of an archive answers all three. Without them each review of an old PR unpacked every archive since it opened, and a
+ *  read that compaction interrupted began again from the first archive. */
+const reviewHistoryLines = (stateDir: string): ReturnType<typeof ledgerLineDigests> => ledgerLineDigests(stateDir, {
+  holder: "reviewer-tail-history", version: "1",
+  steps: ["review.posted", "review.semantic_incomplete", "shadow.review.semantic_incomplete", "review.recorded"],
+});
+
 /** W1-T9681: newest matching `review.posted` row; live file first, then archives, bounded by `created_at` (W1-T11340: an unbounded read hung a review for hours). */
 export async function priorPostedReviewRow(
   ledgerPath: string,
@@ -8041,7 +8049,7 @@ export async function priorPostedReviewRow(
     }
   }
   for await (const row of openLedgerUnion(stateDir, {
-    step: "review.posted", dedupe: false, ...(signal ? { signal } : {}),
+    step: "review.posted", dedupe: false, rotationLines: reviewHistoryLines(stateDir), ...(signal ? { signal } : {}),
     // The live file was read above; a bounded read opens only the PR's own lifetime of rotations.
     ...(bounded ? { afterRotation: rotationBeforeTime(fileNames, createdAt!), includeLive: false } : {}),
   })) {
@@ -8369,8 +8377,9 @@ export async function priorHeadReviewRows(
     row.step === "review.posted" && row.state === "failure" && reviewRowNamesPr(row, taskId, prUrl) &&
     !(typeof row.ts === "string" && Date.parse(row.ts) < created);
   const signal = opts.signal ?? reviewLaneCancellation.getStore();
-  const archived = await readLedgerUnionRecords(dirname(ledgerPath), {
-    step: "review.posted", includeLive: false, signal, where: matches,
+  const stateDir = dirname(ledgerPath);
+  const archived = await readLedgerUnionRecords(stateDir, {
+    step: "review.posted", includeLive: false, signal, where: matches, rotationLines: reviewHistoryLines(stateDir),
     selectRotation: (entry) => !(Date.parse(rotationStampIso(basename(entry.path)) ?? "") < created),
   });
   return [...archived, ...liveRows.filter(matches)];
@@ -9745,6 +9754,19 @@ export function buildReviewPrompt(input: ReviewPromptInput): string {
     `   Good, coherent extra code is not a defect. If extra code does invalidate a claim,`,
     `   fail the affected criterion and name the concrete behavior and path; do not fail`,
     `   merely because a changed path was not declared, and do not invent new criteria.`,
+    ``,
+    // REVIEW-stage headlines from CLAUDE.md, selected in docs/research/claude-md-headlines-by-stage.md.
+    `ADVISORY REVIEW CHECKS FROM THE PROJECT RULES:`,
+    `Record evidenced issues from these checks only as REVIEW_FINDING records.`,
+    `A finding from these checks alone must never change a REVIEW_VERDICT. Apply the existing verdict rules to the stated criteria and preservation constraints.`,
+    `- A deps object that supplies some fakes leaves every other seam on its real default. Relaxing a guard can then fire a previously-dead default, in a file the diff never touched.`,
+    `- Never add an advisory ignore, scanner exclusion or gate loosening without the operator's explicit yes. Before you push to another session's PR, read all its comments.`,
+    `- Make a ledger line carry the reason from the decision that produced its outcome.`,
+    `- When a gate reads the ledger for a record the same function writes, check the write order before you believe the gate's stated reason.`,
+    `- A bound that fires on a healthy condition is this repo's recurring defect. Before you tune the number, check the population it is meant to separate has ever been observed.`,
+    `- (g) Before you remove an access path, prove the replacement from a new session. An existing connection is not evidence.`,
+    `- Treat a \`catch\` that returns a success-shaped literal as a claim: name what it collapses. Where remedies differ, return a third value the caller sees.`,
+    `- Read re-entrancy from \`process.env\`, not an injected \`env\` argument — a spawn writes a child's environment and cannot reach a parameter.`,
     ``,
     `ACCEPTANCE CRITERIA:`,
     criteria || "  (none stated — treat as FAILURE: nothing to verify)",
@@ -15427,7 +15449,8 @@ function measuredSilenceBound(gaps: number[]): number | undefined {
 
 /** The claim history's archived rows, kept per rotation so a repeat read parses only the live file. */
 const reviewClaimHistoryMemo = createLedgerRotationMemo((rows) => rows.filter(isReviewClaimHistoryRow), {
-  holder: "review-claim-heartbeats", pattern: /"step":"review\.(?:heartbeat|posted|stood_down|post_refused|replay_input|skipped_closed_lifecycle|run_threw)"/,
+  holder: "review-claim-heartbeats", durableDigest: { reducerVersion: "1" },
+  pattern: /"step":"review\.(?:heartbeat|posted|stood_down|post_refused|replay_input|skipped_closed_lifecycle|run_threw)"/,
 });
 
 /** Claim heartbeats beside `ledgerPath`: live rows plus rotations within the lock TTL (at least 48). Undefined if any file is unread: a missing newer beat would look silent. W1-T16241: `runs` asks for those runs' own rows too, since a review in its proofs writes rows and no beat. */

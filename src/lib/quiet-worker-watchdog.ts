@@ -118,8 +118,8 @@ export function projectQuietHistoryRow(row: Record<string, unknown>): Record<str
   return out;
 }
 
-/** One history pass's reads, on the spawn's `worker.quiet_bound` row: rotations loaded off the loop (unseen) vs answered
- * from memory (reused), and the bytes read synchronously on the loop (the live tail, any digest or rotation read inline). */
+/** One history pass's reads on `worker.quiet_bound`. Rotation bytes are stat sizes of rotations this process had not
+ * loaded (unseen) or reused, not bytes read. Digest/archive bytes are off-loop reads; loop bytes include the live tail. */
 export interface QuietBoundHistoryCost {
   history_ok: boolean;
   history_rows: number;
@@ -127,6 +127,10 @@ export interface QuietBoundHistoryCost {
   history_rotations_unseen: number;
   history_rotation_bytes_unseen: number;
   history_rotation_bytes_reused: number;
+  history_digest_hits: number;
+  history_digest_misses: number;
+  history_digest_bytes: number;
+  history_archive_bytes_read: number;
   history_loop_read_bytes: number;
   /** W1-T9710: lines JSON-parsed on the loop, and rotations the union took from the off-loop load, not its digest. */
   history_loop_parsed_lines: number;
@@ -144,6 +148,7 @@ export type QuietHistoryReaderFactory = (io: {
   slice: { holder: string; steps: readonly string[]; project: typeof projectQuietHistoryRow; version: string };
 }) => ((stateDir: string) => Promise<{ ok: boolean; rows: ReadonlyArray<Record<string, unknown>> }>) & {
   lastPass?: () => { parsedLines: number; seededRotations: number };
+  lastLoad?: () => { digestHits: number; digestMisses: number; digestBytes: number; archiveBytes: number };
 };
 
 /** W1-T9527: the bound's history, one slice reader per state dir for the process's life, one pass at a time. OBSERVED
@@ -196,9 +201,12 @@ export function createQuietBoundHistory(io: { holder: string; createReader: Quie
     }
     const seen = new Map<string, string>();
     const loop = dir.reader.lastPass?.();
+    const load = dir.reader.lastLoad?.();
     const cost: QuietBoundHistoryCost = {
       history_ok: read.ok, history_rows: read.rows.length, history_rotations: 0, history_rotations_unseen: 0,
       history_rotation_bytes_unseen: 0, history_rotation_bytes_reused: 0, history_loop_read_bytes: current.loopBytes,
+      history_digest_hits: load?.digestHits ?? 0, history_digest_misses: load?.digestMisses ?? 0,
+      history_digest_bytes: load?.digestBytes ?? 0, history_archive_bytes_read: load?.archiveBytes ?? 0,
       history_loop_parsed_lines: loop?.parsedLines ?? 0, history_seeded_rotations: loop?.seededRotations ?? 0,
     };
     // As the reader does: a rotation whose size or mtime this process has not read is loaded, any other is reused.

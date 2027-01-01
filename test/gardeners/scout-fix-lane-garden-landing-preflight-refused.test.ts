@@ -10,7 +10,7 @@ import { gardenStatePath, readGardenState, runGardenAsync, type GardenLandRefusa
 const HOUR = 3_600_000;
 const NOW = Date.UTC(2026, 11, 29);
 const OWNER = "src/lib/ledger-union.ts";
-const CAUSE = "census-rename-dodge: readLedgerUnionRawLinesSync → readLedgerUnionRawLinesAsync leaves an unchanged reader";
+const CAUSE = "the round left readLedgerUnionRawLinesSync with an unchanged reader";
 const STEP = "fix-lane.garden_landing_preflight_refused";
 
 function fixture(t: TestContext) {
@@ -71,7 +71,7 @@ function fixture(t: TestContext) {
       now += 24 * HOUR;
       return runGardenAsync({ ...spec, cheapFingerprint: () => String(now) }, deps);
     },
-    changeCause: () => { cause = "census-rename-dodge: hostWorktreeGit → hostWorktreeGitAsync leaves an unchanged reader"; },
+    changeCause: () => { cause = "the round left hostWorktreeGit with an unchanged reader"; },
     timeOutNextRefusal: () => { nextTimedOut = true; },
     state: () => readGardenState(gardenStatePath(stateDir, spec.name), spec.classes),
   };

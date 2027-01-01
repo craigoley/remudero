@@ -894,8 +894,7 @@ export function recordCreditBackfillReceipt(
   return { ...store, [taskId]: { ...existing, backfillReceipt: receipt } };
 }
 
-/** DELIVERABLE A's enumeration (design (ii)): every id with a head-branch entry and NO trailer entry — the
- *  population measured as fragile, credited by a ref GitHub deletes on merge. Sorted for a stable diff. */
+/** Design (ii), deliverable A: sorted branch-only credits, fragile because GitHub deletes merged refs. */
 export function branchOnlyCreditedIds(store: CreditStore): string[] {
   return Object.keys(store)
     .filter((id) => {
@@ -905,8 +904,7 @@ export function branchOnlyCreditedIds(store: CreditStore): string[] {
     .sort();
 }
 
-/** DELIVERABLE B: every id credited by EXACTLY ONE of the two paths. The defect is not that single-path credit
- *  exists but that it is indistinguishable from double-path credit until the single path disappears. */
+/** Deliverable B: expose single-path credits before their sole path disappears. */
 export function singlePathCreditedIds(store: CreditStore): string[] {
   return Object.keys(store)
     .filter((id) => Number(!!store[id].trailer) + Number(!!store[id]["head-branch"]) === 1)
@@ -919,9 +917,7 @@ export function isSinglePathCredited(store: CreditStore, taskId: string): boolea
   return !!paths && Number(!!paths.trailer) + Number(!!paths["head-branch"]) === 1;
 }
 
-/** {@link readLedgerLines}' return type: a plain array for every existing consumer, PLUS a `torn` count as a
- *  NON-ENUMERABLE own property (W1-T206) — non-enumerable so `assert.deepEqual` against a plain array literal
- *  keeps working, exactly like a real array's own `.length`. The rows are read-only: the daemon's readers share them. */
+/** W1-T206: read-only shared rows; non-enumerable metadata preserves plain-array `assert.deepEqual` compatibility. */
 export type LedgerLines = Array<Readonly<Record<string, unknown>>> & {
   /** Count of unparseable/torn lines dropped THIS read (0 when every line parsed clean). */
   readonly torn: number;
@@ -934,17 +930,15 @@ export type LedgerLines = Array<Readonly<Record<string, unknown>>> & {
   readonly present: boolean;
 };
 
-/** Attach {@link LedgerLines}' non-enumerable read metadata. Both properties describe THIS read, never the
- *  file's contents — hence riding the returned array rather than a wrapper no existing call site could take. */
+/** Attach per-read metadata to {@link LedgerLines} without changing consumers' array shape. */
 function withReadMeta(out: Array<Record<string, unknown>>, torn: number, present: boolean): LedgerLines {
   Object.defineProperty(out, "torn", { value: torn, enumerable: false, configurable: true });
   Object.defineProperty(out, "present", { value: present, enumerable: false, configurable: true });
   return out as LedgerLines;
 }
 
-/** PRIMARY CONTROL: read rotations within a week of the newest ({@link readLedgerUnionBounded}).
- * The former 24-file cap covered 6–8 days only because adjacent archives repeated 99.3% of rows
- * (2026-09-23); with new rows alone, it would cover about an hour. */
+/** Read a week of rotations ({@link readLedgerUnionBounded}); file counts cannot bound time coverage.
+ * Trap: the 24-file cap relied on repeated rows (2026-09-23); unique rows reduced coverage to an hour. */
 export const STATUS_BOARD_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** BACKSTOP floor: always read at least 24 rotations, even before {@link STATUS_BOARD_WINDOW_MS}.
@@ -978,8 +972,7 @@ export function readMergeCreditedTaskIds(
 ): { credited: Set<string>; filesRead: number; complete: boolean; budgetExhausted: boolean } {
   const credited = new Set<string>();
   const wanted = new Set(opts.candidates ?? []);
-  // O(1) per line: decrement a counter rather than re-testing the whole candidate set — a bounded read is only
-  // cheap if the stop test is cheap too.
+  // Keep the candidate stop test O(1) per line.
   let outstanding = wanted.size;
   const take = (line: Record<string, unknown>): void => {
     if (!isMergeCreditLine(line)) return;
@@ -4124,11 +4117,8 @@ function taskIdsWithEscalationLines(
   return ids;
 }
 
-// ── W1-T485: SUBSTANCE THAT SHIPPED UNDER ANOTHER TASK'S TRAILER ─────────────────────────────
-// THE GAP THIS FILLS: W1-T458's `unresolved_task_scope` advisory fires when a merging diff resolves NO task, so
-// it answers "no task at all" and cannot answer "the WRONG task". A REPORT, NEVER A GATE: a merge-time refusal
-// keyed on a trailer mismatch would fire on every FILING, since filings must omit the trailer (#1527).
-// Why: a PR merged carrying one task's trailer while shipping another's — docs/forensics/status.md
+// W1-T485: report substance shipped under another task's trailer; W1-T458 only detects no resolved task.
+// Never gate on mismatches: filings omit trailers (#1527). See docs/forensics/status.md.
 
 /** One commit `git log -S` attributes to a symbol, with whatever trailer it carries. */
 export interface SupersessionCommit {
@@ -4167,13 +4157,9 @@ export function prOwningTaskIds(pr: Pick<PrRef, "headRefName" | "body">): string
   return owners;
 }
 
-/**
- * A task's proof-derived symbols paired with every path the task declared. W1-T506 WIDENED THIS FROM `grep:`-ONLY, which was dialect-gated
- * and getting worse as convention moves proofs to `unit test:`, whose body carries a TITLE and never a path; `files:` supplies one for
- * EVERY task. WHY THE PROOF TEXT AND NOT THE FILE PATH ALONE: the cheap predicate was measured and REJECTED — a task naming a busy file is
- * flagged by a file that moves daily, while a proof pattern is forced by the linter to be distinctive. Why: both motivating cases were
- * all-`unit test:` and invisible to the old predicate
- */
+/** W1-T506: pair grep patterns and unit-test titles with every declared path.
+ * Grep-only missed both motivating cases; path-only falsely flagged routine edits to busy files.
+ * Proof text supplies the distinctive symbol that paths alone cannot. */
 export function proofGrepTargets(task: Task): Array<{ symbol: string; path: string }> {
   const declared = task.files ?? [];
   const symbols: string[] = [];
@@ -4199,13 +4185,10 @@ export function proofGrepTargets(task: Task): Array<{ symbol: string; path: stri
   return out;
 }
 
-/**
- * The evidence that this task's substance shipped under a DIFFERENT task's trailer, or `undefined`. FOUR OUTCOMES ARE DELIBERATELY
- * COLLAPSED TO "NO EVIDENCE": `opts.merged` contradicts a stronger signal — and THIS GUARD LIVES HERE, NOT ONLY AT THE CALL SITE (W1-T506);
- * a commit with THIS task's trailer is CREDIT; one with NO trailer is W1-T458's territory; and a `null` search is a FAILED READ. THE OLDEST
- * QUALIFYING COMMIT WINS, the search returning newest-first, so the first hit would credit whichever task most recently touched the symbol
- * rather than the one that introduced it.
- */
+/** Find substance shipped under another trailer, or return `undefined`.
+ * W1-T506: guard merged tasks here too; own trailers are credit, absent trailers belong to W1-T458,
+ * and null searches are failed reads. None proves supersession.
+ * Walk newest-first results backwards: the oldest qualifying commit introduced the symbol. */
 export function findSupersessionEvidence(
   task: Task,
   search: SupersessionSearch,
@@ -4225,10 +4208,8 @@ export function findSupersessionEvidence(
   return undefined;
 }
 
-/** A {@link SupersessionSearch} backed by the `git log` pickaxe that found both measured cases. `exec` is
- *  injectable so the predicate is testable without a repository; a throwing exec yields `null`, never `[]`. NOT
- *  WIRED INTO ANY HOT PATH BY DEFAULT: one history search per task per projection would be the O(N)-subprocess
- *  cost W1-T187 and W1-T257 both had to remove. */
+/** Injectable git-pickaxe {@link SupersessionSearch}; exec failures return null, never empty evidence.
+ * Keep off hot paths: per-task subprocesses recreate the W1-T187/W1-T257 projection cost. */
 export function buildGitLogSupersessionSearch(opts: {
   ref?: string;
   cwd?: string;
@@ -4790,11 +4771,8 @@ function readCachedProjections(cachePath: string): Map<string, StatusProjection>
   }
 }
 
-/**
- * W1-T2399 — THE THREE READINGS THAT USED TO COLLAPSE INTO ONE `undefined`: no required contexts, an empty list, and a read that FAILED
- * OUTRIGHT. The caller sets one boolean from it, so a repo-wide outage was reported as a claim about the PR's own checks. The same split
- * W1-T2370 made between `unverifiable` and `refuted`. FAIL-SOFT IS UNCHANGED (W1-T176 (ii) is NOT reopened).
- */
+/** W1-T2399: distinguish absent contexts, an empty list and failed reads; outages previously blamed PR checks.
+ * Mirrors W1-T2370's unverifiable/refuted split; preserves W1-T176 (ii) fail-soft behavior. */
 export type RequiredContextsRead =
   | { kind: "contexts"; contexts: string[] }
   | { kind: "none" }
@@ -5192,8 +5170,7 @@ export interface BatchedIssue {
 }
 
 
-/** The commit-status context the merge gate keys on — a LOCAL literal rather than an import, exactly like
- *  run-task.ts, because lib/review.ts imports `readLedgerLines` from HERE and the reverse would be circular. */
+/** Local like run-task.ts: importing lib/review.ts would cycle through its `readLedgerLines` import. */
 const REVIEW_STATUS_CONTEXT = "remudero-review";
 
 type ReviewStateValue = "success" | "failure" | "pending" | "none";
@@ -5207,25 +5184,19 @@ function reviewStateFromCombinedStatus(raw: { statuses?: Array<{ context?: strin
   return state === "failure" || state === "error" ? "failure" : "pending";
 }
 
-/**
- * W1-T1005: the process-lifetime {@link GhCallPacer} every gateway shares when its caller omits `opts.pacer`. Module scope, not function
- * scope, is what makes "shared" true — a pacer per construction gives each gateway its own gap state, which is the defect under a new name.
- * ITS BLOCKING WAIT IS REAL EVERYWHERE EXCEPT UNDER THE NODE TEST RUNNER: measured on test/status.test.ts alone, 1.3s before this existed,
- * 64.4s with a plain default.
- */
+/** W1-T1005: share one process-lifetime {@link GhCallPacer} unless `opts.pacer` overrides it.
+ * Per-construction pacers lose shared gap state. Blocking waits are disabled under the test runner;
+ * a blocking default made test/status.test.ts take 64.4s instead of 1.3s. */
 let defaultGhCallPacer: GhCallPacer | undefined;
 
-/** TEST-ONLY (W1-T1005). Installs or clears the module-scoped {@link defaultGhCallPacer} so test/status.test.ts
- *  can prove the DEFAULT is shared and overridable without depending on load order across that file's other
- *  ~140 tests. No production path calls this. */
+/** W1-T1005, test-only: reset {@link defaultGhCallPacer} so test/status.test.ts proves sharing independent of load order. */
 export function resetDefaultGhCallPacerForTest(pacer?: GhCallPacer): void {
   defaultGhCallPacer = pacer;
 }
 
-// ── W1-T2440 — THE PRE-WARM'S WALK, OFF THE REQUEST-SERVING THREAD ──────────────────────────
-// `GitHub.warm?(): void` is fire-and-forget. The two index builders can block the process for 18-22s, and widening the signature to a
-// promise reaches unowned implementers and callers. Move the walk to an OS thread and reuse the exported fetch helpers. This file loads
-// twice; `isMainThread`/`workerData` selects the branch, and structured-cloned `workerData` keeps injected execs on the sync path.
+// W1-T2440: keep fire-and-forget `GitHub.warm?(): void`; index builds otherwise block requests for 18-22s.
+// Reuse fetch helpers in a worker, selected by isMainThread/workerData on the second module load.
+// Structured-clone restrictions keep injected execs on the sync path; promises would affect unowned callers.
 /** W1-T14998 — needs-human issues filed by the fleet and legacy issues on the code repository. Each
  *  repository walks its own delta from `known` rows whose URL names it, so equal issue numbers never share a stop test. */
 export function fetchEscalationIssuesRest(owner: string, repo: string, fetch: Parameters<typeof fetchLabelledIssuesRest>[3],
@@ -5383,12 +5354,8 @@ function runPrewarmChannelsSync(req: PrewarmWorkerRequest): PrewarmWorkerRespons
   return response;
 }
 
-/**
- * THE WORKER BRANCH's whole body, as a named function rather than an inline statement. EXTRACTED FOR COVERAGE,
- * AND THE EXEMPTION ROUTE IS CLOSED BY DESIGN: Node's coverage instruments the PARENT only, so a statement
- * running solely inside a spawned `Worker` records zero hits, and diff-coverage refuses the process-boundary
- * directive unless the declaration is re-exec or exit glue. The guard below stays a ONE-LINE `if` on purpose.
- */
+/** Named worker body for parent-process coverage: worker-only statements record zero hits.
+ * Keep the guard on one line; diff-coverage exempts only re-exec or exit glue, not this body. */
 export function postPrewarmWorkerResponse(
   port: { postMessage: (value: unknown) => void } | null,
   req: PrewarmWorkerRequest,
@@ -5396,8 +5363,7 @@ export function postPrewarmWorkerResponse(
   port?.postMessage(runPrewarmChannelsSync(req));
 }
 
-// THE WORKER BRANCH ITSELF. Only reachable inside a worker thread this module's own `runPrewarmWorker` spawned
-// with the matching kind; a normal main-thread load leaves it untouched.
+// Only a matching runPrewarmWorker thread enters here; main-thread loads skip it.
 if (!isMainThread && isPrewarmWorkerRequest(workerData)) postPrewarmWorkerResponse(parentPort, workerData);
 
 /** W1-T12954: each task id's PRs whose body has an anchored `Remudero-Task: <id>` line, in list order. For an id

@@ -1124,43 +1124,47 @@ function findLiveInflightLockForRun(inflightDir: string, runId: string, f: Worke
   return false;
 }
 
-/** W1-T1064: `true` iff `ledgerPath` holds a `step: "verdict"` line whose `run_id` names `runId` — the
- *  POSITIVE statement of death that authorises removing a home before the age ceiling. Every
- *  `run-task.ts` run stamps that exact shape on every terminal outcome, so this reads the SAME fact
- *  the daemon records, never a second notion of "done". */
-function hasTerminalLedgerVerdict(ledgerPath: string, runId: string, f: WorkerHomeFsOps): boolean {
+/** W1-T1064: the run ids for which `ledgerPath` holds a `step: "verdict"` line — the POSITIVE statement of
+ *  death that authorises removing a home before the age ceiling. Every `run-task.ts` run stamps that exact
+ *  shape on every terminal outcome, so this reads the SAME fact the daemon records, never a second notion
+ *  of "done". */
+function terminalLedgerVerdicts(ledgerPath: string, f: WorkerHomeFsOps): ReadonlySet<string> {
   let raw: string;
   try {
     raw = f.readFileSync(ledgerPath, "utf8");
   } catch {
-    return false; // absent/unreadable ledger — nothing to find
+    return new Set(); // absent/unreadable ledger — nothing to find
   }
-  return ledgerTextHasVerdict(raw, runId);
+  return runIdsWithVerdict(raw);
 }
 
-/** The line scan both ledger readers share, so the sync and awaited sweeps cannot drift. */
-function ledgerTextHasVerdict(raw: string, runId: string): boolean {
-  for (const rawLine of raw.split("\n")) {
-    const line = rawLine.trim();
-    if (!line) continue;
+/** The line scan both ledger readers share, so the sync and awaited sweeps cannot drift. One scan answers for every home a
+ *  sweep looks at. Only a line that holds the word is parsed: the ledger's writer never escapes a letter. */
+function runIdsWithVerdict(raw: string): ReadonlySet<string> {
+  const runIds = new Set<string>();
+  for (let at = raw.indexOf("verdict"); at !== -1; ) {
+    const newline = raw.indexOf("\n", at);
+    const end = newline === -1 ? raw.length : newline;
     let parsed: unknown;
     try {
-      parsed = JSON.parse(line);
+      parsed = JSON.parse(raw.slice(raw.lastIndexOf("\n", at) + 1, end));
     } catch {
-      continue; // torn/unparseable line — dropped, same discipline readLedgerLines applies
+      parsed = undefined; // torn/unparseable line — dropped, same discipline readLedgerLines applies
     }
-    const rec = parsed as { step?: unknown; run_id?: unknown };
-    if (rec.step === "verdict" && rec.run_id === runId) return true;
+    const rec = parsed as { step?: unknown; run_id?: unknown } | null | undefined;
+    if (rec?.step === "verdict" && typeof rec.run_id === "string") runIds.add(rec.run_id);
+    at = raw.indexOf("verdict", end);
   }
-  return false;
+  return runIds;
 }
 
 /** Boot-time backstop, mirroring worker-scratch.ts's `sweepStaleWorkerScratch`: reap `<root>-<id>`
  *  homes a crashed process could not reach its own {@link reapWorkerHome} call for. Never throws.
  *  THE PREDICATE (W1-T1064), in order: a live `state/inflight/` lock naming this run id
  *  ({@link findLiveInflightLockForRun}) keeps the home REGARDLESS OF AGE and its absence proves
- *  nothing; then a terminal `verdict` line ({@link hasTerminalLedgerVerdict}) removes it NOW; anything
- *  else falls back to `maxAgeMs`. TRAP: age alone let homes accumulate until the disk hit 100% and
+ *  nothing; then a terminal `verdict` line ({@link terminalLedgerVerdicts}) removes it NOW; anything
+ *  else falls back to `maxAgeMs`. The ledger is read once, for the first home with no live lock: a verdict written
+ *  after that leaves its home to the next sweep, and every home's own lock is still read just before it is judged. TRAP: age alone let homes accumulate until the disk hit 100% and
  *  tore a ledger write mid-record. // Why: docs/forensics/worker-home.md#sweepstaleworkerhomes. */
 export function sweepStaleWorkerHomes(root: string, opts: WorkerHomeSweepOpts = {}): WorkerHomeSweepSummary {
   const f = { ...workerHomeFsOps, ...opts.fsImpl };
@@ -1182,6 +1186,7 @@ export function sweepStaleWorkerHomes(root: string, opts: WorkerHomeSweepOpts = 
     return { removed, kept }; // parent unreadable/absent — best-effort
   }
 
+  let ended: ReadonlySet<string> | undefined;
   for (const name of entries) {
     if (!name.startsWith(prefix)) continue;
     const full = join(parent, name);
@@ -1207,7 +1212,8 @@ export function sweepStaleWorkerHomes(root: string, opts: WorkerHomeSweepOpts = 
       kept.push(name); // live run: kept however old — no age check at all (claim 2)
       continue;
     }
-    if (hasTerminalLedgerVerdict(ledgerPath, runId, f)) {
+    ended ??= terminalLedgerVerdicts(ledgerPath, f);
+    if (ended.has(runId)) {
       try {
         f.rmSync(full, { recursive: true, force: true });
         removed.push(name);
@@ -1266,22 +1272,21 @@ async function findLiveInflightLockForRunAsync(inflightDir: string, runId: strin
   return false;
 }
 
-/** {@link hasTerminalLedgerVerdict}, awaited, through the same line scan. */
-async function hasTerminalLedgerVerdictAsync(ledgerPath: string, runId: string, f: WorkerHomeFsOpsAsync): Promise<boolean> {
+/** {@link terminalLedgerVerdicts}, awaited, through the same line scan. */
+async function terminalLedgerVerdictsAsync(ledgerPath: string, f: WorkerHomeFsOpsAsync): Promise<ReadonlySet<string>> {
   let raw: string;
   try {
     raw = await f.readFile(ledgerPath, "utf8");
   } catch {
-    return false; // absent/unreadable ledger has nothing to find, as the sync read answers
+    return new Set(); // absent/unreadable ledger has nothing to find, as the sync read answers
   }
-  return ledgerTextHasVerdict(raw, runId);
+  return runIdsWithVerdict(raw);
 }
 
 /**
  * {@link sweepStaleWorkerHomes} OFF THE EVENT LOOP: the same W1-T1064 predicate in the same order
  * (live lock keeps, terminal verdict removes, else the age backstop), the same log rows, with every
- * fs read and removal awaited. The ledger read alone is a whole-file read per candidate, which the
- * sync sweep did on the daemon loop. Never rejects.
+ * fs read and removal awaited. Never rejects.
  */
 export async function sweepStaleWorkerHomesAsync(root: string, opts: WorkerHomeSweepOpts = {}): Promise<WorkerHomeSweepSummary> {
   const f = { ...workerHomeFsOpsAsync, ...opts.fsAsync };
@@ -1310,6 +1315,7 @@ export async function sweepStaleWorkerHomesAsync(root: string, opts: WorkerHomeS
       kept.push(name); // a failed removal on one entry never blocks the rest
     }
   };
+  let ended: ReadonlySet<string> | undefined;
   for (const name of entries) {
     if (!name.startsWith(prefix)) continue;
     const full = join(parent, name);
@@ -1328,7 +1334,8 @@ export async function sweepStaleWorkerHomesAsync(root: string, opts: WorkerHomeS
       kept.push(name);
       continue;
     }
-    if (await hasTerminalLedgerVerdictAsync(ledgerPath, runId, f)) {
+    ended ??= await terminalLedgerVerdictsAsync(ledgerPath, f);
+    if (ended.has(runId)) {
       await remove(name, full, {
         run_id: runId,
         reason: "terminal-verdict",
