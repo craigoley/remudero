@@ -377,7 +377,7 @@ export function startSpawnHelper(options: SpawnHelperOptions = {}): SpawnHelper 
     });
   }
   const unhealthy = (): string | undefined =>
-    dead ?? (child.stdin && !child.stdin.destroyed && child.stdin.writable ? undefined : "helper_stdin_closed");
+    dead ?? (child.pid === undefined ? "helper_not_started" : child.stdin && !child.stdin.destroyed && child.stdin.writable ? undefined : "helper_stdin_closed");
   return {
     pid: child.pid,
     unhealthy,

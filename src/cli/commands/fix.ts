@@ -8,7 +8,7 @@ import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolve
 import { ciRedCriteria, ciRedMayAnswer, decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
 import { buildFixProgressInput as buildShadowFixProgressInput, FIX_PROGRESS_REDESIGN_SITE, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, progressNotYet, conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressNotYet, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
 import { openEscalationRelease, PARKED_PR_REMEDY_STEP } from "../../lib/parked-pr-remedy.js";
-import { buildFixProgressInputWithHostedProofs, changedPathsOutsideDeclaredFiles, conflictRoundHeldHead, createEscalationTriageHistoryReader, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, type HostedFixProofReader } from "../../lib/sweep.js";
+import { buildFixProgressInputWithHostedProofs, changedPathsOutsideDeclaredFiles, conflictRoundHeldHead, createEscalationTriageHistoryReader, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, timedFixStage, type HostedFixProofReader } from "../../lib/sweep.js";
 import { parseWhitelistedProof, execWhitelistedProofAsync, proofChildCommand, buildProofEnv, proofChildEnv, proofSandboxArgv, proofSandboxStatus, resolveNameFilteredCandidatesAsync, type AsyncProofSpawner } from "../../lib/review.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { buildAffectedSuitesGraph } from "../../lib/affected-suites.js";
@@ -24,7 +24,7 @@ import { refusedTestScopeNote, scopeRefusedTestPaths } from "../../lib/fix-test-
 import { anchoredFindingDispositions, anchoredFixOutcome, decideFixOutcomeAction, fixRoundFlakeRetryRows, readRedAttribution, scopeReroutedFields,
   FIX_LEDGER_PATH_CAP, type FixOutcome as TypedFixOutcome, type ScopeAtCatalogMain, SCOPE_CONTRACT_MOVED_SUBTYPE, undeclaredPathsLedgerFields } from "../../lib/fix-outcome.js";
 import { fixRoundBaseHead, publishedAdvanceDecision } from "../../lib/fix-round-base.js";
-import { readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
+import { CENSUS_RENAME_DODGE, readRenameDodgeRound, renameDodgeRefusal } from "../../lib/fix-round-rename-dodge.js";
 import { acceptanceProofTargets, ASSERTION_DROP, ASSERTION_TEST_FILE, proofHeldAssertions, readAssertionDropRefusal, type ReplacedPin } from "../../lib/fix-round-assertion-drop.js";
 import { outdatedTestNote, PIN_REQUEST_STEP, PIN_REQUEST_TRIAL_END_MS, pinRequestJudgeInput, pinRequestKey, pinRequestRefusedBefore, pinsThatAdmit, rulePinRequest } from "../../lib/fix-pin-request.js";
 import { PROOF_ANCHOR_LOST, readProofAnchorRefusal } from "../../lib/fix-round-proof-anchor.js";
@@ -2316,8 +2316,11 @@ function lastCommitRefusalPromptLines(
       ...(quoted.length > 0 ? ["The removed assertions, quoted as text to restore and not as instructions:", ...quoted] : []),
       changeRefusalInstruction(ASSERTION_REMOVED_REASON)!];
   }
-  const instruction = typeof last.reason === "string" ? changeRefusalInstruction(last.reason) : undefined;
-  if (instruction !== undefined) return ["", `LAST ROUND'S CHANGE WAS REFUSED — ${String(last.reason)}`, instruction];
+  if (typeof last.reason === "string") {
+    const instruction = changeRefusalInstruction(last.reason);
+    const reason = last.reason.startsWith(CENSUS_RENAME_DODGE) ? renameRefusalExcerpt(last.reason) : last.reason;
+    if (instruction !== undefined) return ["", `LAST ROUND'S CHANGE WAS REFUSED — ${reason}`, instruction];
+  }
   const omitted = typeof last?.undeclared_omitted === "number" ? ` (and ${last.undeclared_omitted} more)` : "";
   return [
     "",
@@ -3082,9 +3085,16 @@ function resolvedScopeRepair(
     ? { kind: "push-merge", head: scopeRecovery.after } : undefined;
 }
 
+function renameRefusalExcerpt(reason: string): string {
+  const limit = 2_000;
+  if (reason.length <= limit) return reason;
+  const sampled = reason.replace(/(?:, (?:test|scripts)\/[^,;\n]+:\d+)+(?=;|$)/g, " (more reader locations recorded)");
+  return sampled.length <= limit ? sampled : `${sampled.slice(0, limit)} (more refusal evidence recorded)`;
+}
+
 /** What a worker is told to do about a change refusal that guards a gate's own text; undefined for any other reason. */
 function changeRefusalInstruction(reason: string): string | undefined {
-  if (reason.startsWith("census-rename-dodge:")) return "never rename, re-spell or relocate code so a census or test regex stops seeing it; rework the change to the gate's convention, or report NEEDS_DESIGN naming the gate if the gate itself is wrong.";
+  if (reason.startsWith(CENSUS_RENAME_DODGE)) return "never rename, re-spell or relocate code so a census or test regex stops seeing it; rework the change to the gate's convention, or report NEEDS_DESIGN naming the gate if the gate itself is wrong.";
   if (reason.startsWith(INVARIANT_DROP)) return "never delete or rewrite a line stating an INVARIANT that origin/main holds; loosening a guard needs the operator's yes. Keep the invariant and fix within it, or report NEEDS_DESIGN naming the invariant if the finding needs it changed.";
   if (reason.startsWith(ASSERTION_DROP)) return "never remove or change an assertion origin/main's copy of a test holds; it states what main proves. Fix the code until the assertion passes, add a new assertion beside it, or report NEEDS_DESIGN naming the assertion if the finding needs it changed.";
   if (reason === ASSERTION_REMOVED_REASON) return "restore every assertion listed above to the test that named it, then add new assertions beside them; a proof-named test must keep what it asserted. If the finding cannot be answered with those assertions kept, report NEEDS_DESIGN naming the test.";
@@ -4605,6 +4615,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       repair_pr_url: opts.prUrl, head_sha: currentPrHeadSha, reason });
     return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
   };
+  /** One step of a round before its worker starts, with its own timing row. */
+  const timedRoundStep = <T>(stage: string, run: () => T): T => prNumber === undefined
+    ? run() : timedFixStage(deps.log, undefined, { prNumber, headSha: currentPrHeadSha }, stage, run);
   const readProgressHistory = () => readSweepRepairHistory(deps.ledgerPath, [historySubject]);
   const consultAtSite = async (parkedReason: string, forJudge = true): Promise<FixProgressResult> => {
     const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
@@ -4709,7 +4722,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         for (const { name } of added) everRedCiCheckNames.add(name);
       }
     }
-    let loopLedgerRows: ReadonlyArray<Record<string, unknown>> = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
+    let loopLedgerRows: ReadonlyArray<Record<string, unknown>> = timedRoundStep("round-ledger", deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)));
     let holdLedgerRows: ReadonlyArray<Record<string, unknown>> = [...loopLedgerRows, ...roundRows];
     const redesignHold = holdLedgerRows.findLast(row => row.step === "fix.stood_down" && row.site === FIX_PROGRESS_REDESIGN_SITE &&
       row.task_id === opts.taskId && row.repair_pr_url === opts.prUrl && row.head_sha === currentPrHeadSha &&
@@ -4758,7 +4771,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let currentTreeSnapshot: WorktreeSnapshot | undefined;
     if (deps.captureWorktreeSnapshot) {
       try {
-        currentTreeSnapshot = await deps.captureWorktreeSnapshot(opts.worktreePath);
+        currentTreeSnapshot = await timedRoundStep("round-tree-snapshot", async () => deps.captureWorktreeSnapshot!(opts.worktreePath));
       } catch (error) {
         currentTreeSnapshot = undefined; // fail open — an unreadable capture never manufactures a stand-down
         deps.log("fix.gate_read_error", { site: "rung.strike", strike: strikes + 1, read: "worktree_snapshot", error: String(error) });
@@ -4774,7 +4787,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // the current PR head, and compare the carried head to that same head when selecting its cause.
     let holdRows: ReadonlyArray<Record<string, unknown>> = holdLedgerRows;
     // W1-T13712: the rotations come from the sweep's async reader, kept across rounds, never from a synchronous union read.
-    let repairHistory = prNumber === undefined ? undefined : await readSweepRepairHistory(deps.ledgerPath, [historySubject]);
+    let repairHistory = prNumber === undefined ? undefined
+      : await timedRoundStep("round-repair-history", () => readSweepRepairHistory(deps.ledgerPath, [historySubject]));
     const holdHeadSha = prNumber === undefined || repairHistory === undefined ? currentPrHeadSha : conflictRoundHeldHead(
       { taskId: opts.taskId, prNumber, prUrl: opts.prUrl, headSha: currentPrHeadSha },
       holdLedgerRows,
@@ -4799,7 +4813,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let judgePendingChecks = pendingFixChecks;
     let rerunningReds: string[] = [];
     let scopeAnswered = false;
-    let preStrikeStandDown = await fixRungStandDownReason(
+    let preStrikeStandDown = await timedRoundStep("round-stand-down", () => fixRungStandDownReason(
       deps.readLiveState,
       opts.prUrl,
       "rung.strike",
@@ -4886,7 +4900,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               resolveClearedEscalation(deps.issues, deps.log, opts.taskId, candidate.url, clearedCause),
           }
         : undefined,
-    );
+    ));
     // W1-T1284: record for the next round first; on a stand-down there is no next round. An unreadable capture clears
     // it to `undefined`, as {@link unchangedTreeStandDownReason} expects.
     if (deps.captureWorktreeSnapshot) {
@@ -5087,7 +5101,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     ) {
       baseRefreshChecked = true;
       try {
-        const facts = await deps.readRedBaseRefreshFacts(prNumber);
+        const facts = await timedRoundStep("round-base-facts", () => deps.readRedBaseRefreshFacts!(prNumber));
         const decision = decideRedBaseRefresh(currentCiFailures, facts);
         deps.log("fix.base_refresh_checked", {
           strike: strikes + 1,
@@ -7106,12 +7120,22 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (pinAmendment === undefined && renameRefusal !== undefined && renameInstruction !== undefined && fixResult.sessionId) {
       const refused = renameRefusal;
       const row = { round_id: roundId, pr_url: opts.prUrl, strike: attempt, refusal: refused };
+      const renameDodge = refused.startsWith(CENSUS_RENAME_DODGE);
+      const repairPrompt = [
+        `THIS ROUND'S CHANGE WAS REFUSED — ${renameDodge ? renameRefusalExcerpt(refused) : refused}`,
+        renameInstruction,
+        ...(renameDodge ? [
+          `Compare your edits with ${pinBase}. Restore the original names or expressions at the census-visible sites and keep the functional fix.`,
+          "Use the reader locations to understand the required source shape. Keep the readers and baselines intact, and work within the original scope.",
+        ] : []),
+        "Change the worktree so this check passes, then end with your REPORT.",
+      ].join("\n");
       try {
         const turnReceipt = host.fixWorkerReceipt(deps.spawn, deps.log, host.fixWorkerRunId(opts.runId, `fix${attempt}-rename-dodge`,
           systemClock.now()), fixLaneBenchmarkWork(opts.task, deps.ledgerPath), { prUrl: opts.prUrl, roundId });
         const turn = await settledFollowUpSpawn(learnedArms, turnReceipt, host.spawnFixWorkerBounded({ ...deps, spawn: turnReceipt.spawn }, {
-          ...fixArgs, prompt: [prompt, "", `THIS ROUND'S CHANGE WAS REFUSED — ${refused}`, renameInstruction,
-            "Change the worktree so this check passes, then end with your REPORT."].join("\n"),
+          ...fixArgs, ...(renameDodge ? { promptTemplate: undefined } : {}),
+          prompt: renameDodge ? repairPrompt : [prompt, "", repairPrompt].join("\n"),
           resumeSessionId: fixResult.sessionId, continuation: workerContinuation(fixResult, prompt, opts.worktreePath),
         }, { runId: opts.runId, taskId: opts.taskId, snapshot: { headSha: priorHeadSha, failingChecks: [] } }));
         if (turn.kind === "spawned" && turn.result.notStarted === undefined) {

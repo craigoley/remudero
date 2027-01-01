@@ -141,6 +141,33 @@ test("W1-T20456 criterion 2: the GraphQL fallback reads on while GitHub says the
   }
 });
 
+for (const [title, count, pageInfo, cutOff] of [
+  ["W1-T20504 criterion 1: a full page without pageInfo is marked incomplete", 100, undefined,
+    { read: 100, reason: "GraphQL page 1 was full and did not supply pageInfo" }],
+  ["W1-T20504 criterion 2: a short legacy page without pageInfo remains whole", 1, undefined, undefined],
+  ["W1-T20504 criterion 3: an explicit terminal page remains whole", 100, { hasNextPage: false, endCursor: null }, undefined],
+] as const) {
+  test(title, async (t) => {
+    const reading = { remaining: 1_494, limit: 15_000, resource: "core", reset: Math.floor(Date.now() / 1_000) + 3_600 };
+    const budget = createInstallationBudget({ clock: systemClock, consumers: 4, maxWaitMs: 0 });
+    budget.record(reading);
+    configureGithubInstallationBudget(budget);
+    t.after(() => configureGithubInstallationBudget(undefined));
+
+    const numbers = DESCENDING.slice(0, count);
+    const nodes = numbers.map(graphPull);
+    const f = tick(t, ([, path]) => {
+      if (path === FIRST) throw new GhPaceFloorStandDownError(reading);
+      if (path !== "graphql") return rollupAnswer(path);
+      return { data: { repository: { pullRequests: { nodes, ...(pageInfo === undefined ? {} : { pageInfo }) } } } };
+    });
+    const facts = await f.read();
+    assert.deepEqual(facts.openPrRows?.map(({ number }) => number), numbers);
+    assert.deepEqual(facts.openPrRowsCutOff, cutOff);
+    assert.equal(facts.openPrRowsWhole, cutOff === undefined ? true : undefined);
+  });
+}
+
 test("W1-T20456 criterion 3: a list that stays cut off keeps what was read, is not marked whole and says why", async (t) => {
   const first = DESCENDING.slice(0, 100).map((number) => pull(number, number !== 101));
   let next: "short" | "failed" | "repeated" | "empty tail" = "short";

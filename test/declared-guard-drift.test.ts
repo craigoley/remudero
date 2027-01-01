@@ -9,7 +9,7 @@
  *   (i)  CITATION REMOVED, BRANCH ALIVE. Already caught by `orphanDeclarations`
  *        (`planReverseBranchDrift`, W1-T2226/#2773): a declared name cited nowhere outside its
  *        own declaration is reported, regardless of whether its branch still exists.
- *   (ii) BRANCH DELETED. `facts` (`reapBranchesCommand`) is built only from branches that EXIST
+ *   (ii) BRANCH DELETED. `facts` (`reapBranchesCommandAsync`) is built only from branches that EXIST
  *        on origin, so a declared name whose branch is gone is never even VISITED by the forward
  *        loop — not merely unreported, structurally invisible. Nothing caught this before.
  *
@@ -23,7 +23,7 @@
  * `decisions-landing` are declared, cited (`LANDING_BRANCH`/`DECISIONS_LANDING_BRANCH`), and
  * routinely absent from origin between landings — reading "no branch on origin" alone as drift
  * would fire on a healthy, expected condition, the exact "bound that fired on a healthy
- * condition" defect this repo keeps re-deriving. So `reapBranchesCommand` (run-task.ts) — which
+ * condition" defect this repo keeps re-deriving. So `reapBranchesCommandAsync` (run-task.ts) — which
  * already has the citation scan behind `orphanDeclarations` — only escalates the intersection:
  * a declared name is reported as a DEAD guard iff its branch is gone from origin AND it is ALSO
  * uncited anywhere outside its own declaration. `feedback-landing`/`decisions-landing` are cited,
@@ -37,7 +37,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { planBranchReap, type BranchFacts } from "#src/lib/status.js";
-import { DECLARED_BRANCH_GUARDS, reapBranchesCommand } from "#src/run-task.js";
+import { DECLARED_BRANCH_GUARDS, reapBranchesCommandAsync } from "#src/run-task.js";
 
 const f = (name: string, over: Partial<BranchFacts> = {}): BranchFacts => ({
   name,
@@ -50,9 +50,9 @@ const f = (name: string, over: Partial<BranchFacts> = {}): BranchFacts => ({
 const shaFor = (name: string): string => `${name.replace(/[^a-z0-9]/gi, "")}sha`;
 const lsRemoteLine = (name: string): string => `${shaFor(name)}\trefs/heads/${name}`;
 
-/** Run `reapBranchesCommand` against a synthetic remote + citation world, capturing stdout/stderr
+/** Run `reapBranchesCommandAsync` against a synthetic remote + citation world, capturing stdout/stderr
  * and the exit code without touching the real console or process. */
-function runReap(exec: (cmd: string, args: string[]) => string): { code: number; out: string; err: string } {
+async function runReap(exec: (cmd: string, args: string[]) => string): Promise<{ code: number; out: string; err: string }> {
   const outLines: string[] = [];
   const errLines: string[] = [];
   const realLog = console.log;
@@ -61,7 +61,7 @@ function runReap(exec: (cmd: string, args: string[]) => string): { code: number;
   console.error = (...a: unknown[]) => void errLines.push(a.map(String).join(" "));
   let code: number;
   try {
-    code = reapBranchesCommand([], { exec });
+    code = await reapBranchesCommandAsync([], { exec });
   } finally {
     console.log = realLog;
     console.error = realErr;
@@ -105,7 +105,7 @@ test("the three reap buckets are unchanged by the new signal", () => {
 
 // ── CRITERION 1: a declared guard with no source citation is reported ────────────────────────
 
-test("a declared guard with no source citation is reported rather than silently honoured", () => {
+test("a declared guard with no source citation is reported rather than silently honoured", async () => {
   const target = "diag/drain-sequential-await";
   const exec = (cmd: string, args: string[]): string => {
     if (args[0] === "ls-remote") return DECLARED_BRANCH_GUARDS.map(lsRemoteLine).join("\n") + "\n";
@@ -121,7 +121,7 @@ test("a declared guard with no source citation is reported rather than silently 
     if (cmd === "gh") return "[]";
     return "";
   };
-  const { code, err } = runReap(exec);
+  const { code, err } = await runReap(exec);
   assert.equal(code, 1, "an uncited declared guard fails the run rather than passing silently");
   assert.match(err, /no longer cited anywhere outside/);
   assert.match(err, new RegExp(target));
@@ -129,7 +129,7 @@ test("a declared guard with no source citation is reported rather than silently 
 
 // ── CRITERION 2: a declared guard whose branch no longer exists on origin is reported ────────
 
-test("a declared guard whose branch no longer exists on origin is reported", () => {
+test("a declared guard whose branch no longer exists on origin is reported", async () => {
   const target = "diag/drain-sequential-await";
   const remoteNames = DECLARED_BRANCH_GUARDS.filter((n) => n !== target); // target's branch is gone
   const exec = (cmd: string, args: string[]): string => {
@@ -145,7 +145,7 @@ test("a declared guard whose branch no longer exists on origin is reported", () 
     if (cmd === "gh") return "[]";
     return "";
   };
-  const { code, err } = runReap(exec);
+  const { code, err } = await runReap(exec);
   assert.equal(code, 1, "a declared guard whose branch is gone from origin fails the run");
   assert.match(err, /name a branch absent from origin/);
   assert.match(err, new RegExp(target));
@@ -153,7 +153,7 @@ test("a declared guard whose branch no longer exists on origin is reported", () 
 
 // ── CRITERION 3: a variable-referenced guard such as feedback-landing is not reported ────────
 
-test("a variable-referenced guard such as feedback-landing is not reported as drift", () => {
+test("a variable-referenced guard such as feedback-landing is not reported as drift", async () => {
   // Exactly the real repo's between-landings shape (git ls-remote confirms it live): declared,
   // cited via LANDING_BRANCH/DECISIONS_LANDING_BRANCH, and absent from origin right now.
   const remoteNames = DECLARED_BRANCH_GUARDS.filter((n) => n !== "feedback-landing" && n !== "decisions-landing");
@@ -169,7 +169,7 @@ test("a variable-referenced guard such as feedback-landing is not reported as dr
     if (cmd === "gh") return "[]";
     return "";
   };
-  const { code, err } = runReap(exec);
+  const { code, err } = await runReap(exec);
   assert.equal(code, 0, "an ephemeral, still-cited declared guard with no branch right now is healthy, not drift");
   assert.doesNotMatch(err, /feedback-landing/);
   assert.doesNotMatch(err, /decisions-landing/);
@@ -177,7 +177,7 @@ test("a variable-referenced guard such as feedback-landing is not reported as dr
 
 // ── CRITERION 4: the named-but-undeclared alarm keeps reporting exactly what it reports today ─
 
-test("the named-but-undeclared alarm keeps reporting exactly what it reports today", () => {
+test("the named-but-undeclared alarm keeps reporting exactly what it reports today", async () => {
   const remoteNames = [...DECLARED_BRANCH_GUARDS, "some-infra-branch"];
   const exec = (cmd: string, args: string[]): string => {
     if (args[0] === "ls-remote") return remoteNames.map(lsRemoteLine).join("\n") + "\n";
@@ -194,7 +194,7 @@ test("the named-but-undeclared alarm keeps reporting exactly what it reports tod
     if (cmd === "gh") return "[]";
     return "";
   };
-  const { code, err } = runReap(exec);
+  const { code, err } = await runReap(exec);
   assert.equal(code, 1, "an undeclared guard still fails the run, unchanged by this task");
   assert.match(err, /MISSING from DECLARED_BRANCH_GUARDS/);
   assert.match(err, /some-infra-branch/, "and still names which one");
@@ -204,7 +204,7 @@ test("the named-but-undeclared alarm keeps reporting exactly what it reports tod
 
 // ── CRITERION 6: no declaration is removed and no branch is deleted by the reported signal ───
 
-test("no declaration is removed and no branch is deleted by the reported signal", () => {
+test("no declaration is removed and no branch is deleted by the reported signal", async () => {
   const target = "diag/drain-sequential-await";
   const remoteNames = DECLARED_BRANCH_GUARDS.filter((n) => n !== target);
   const before = [...DECLARED_BRANCH_GUARDS];
@@ -221,7 +221,7 @@ test("no declaration is removed and no branch is deleted by the reported signal"
     if (cmd === "gh") return "[]";
     return "";
   };
-  const { code } = runReap(exec);
+  const { code } = await runReap(exec);
   assert.equal(code, 1, "sanity: this is the same double-dead drift shape as the branch-deleted test");
   const destructive = calls.filter(
     (c) => c.includes("--delete") || c.includes("push") || c.includes("-D") || c.includes("--force"),

@@ -16,6 +16,7 @@ import { test } from "node:test";
 import { materializeReviewerSnapshot } from "#src/cli/commands/review.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { gitRepo, type GitRepo } from "#test/helpers/git-repo.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 function commit(repo: GitRepo, name: string): string {
   writeFileSync(join(repo.dir, `${name}.txt`), `${name}\n`);
@@ -65,4 +66,28 @@ test("a source with no origin/main leaves the clone with no origin/main ref", as
   assert.equal(gitIn(snapshot.cwd, "rev-parse", "HEAD"), head);
   assert.equal(gitIn(snapshot.cwd, "for-each-ref", "--format=%(refname)", "refs/remotes/origin/main"), "");
   assert.equal(snapshot.originMain, null);
+});
+
+test("the reviewer clone's origin address equals the source's", async (t) => {
+  const repo = gitRepo({ scope: t, kind: "reviewer-source" });
+  repo.addRemote("origin", "https://example.invalid/owner/repo.git");
+  const sourceOrigin = repo.git("config", "--get", "remote.origin.url");
+  const head = repo.git("rev-parse", "HEAD");
+  const root = ownedFixtureDir(t, "reviewer-origin").dir;
+
+  const snapshot = await materializeReviewerSnapshot(root, repo.dir, head);
+
+  assert.equal(gitIn(snapshot.cwd, "config", "--get", "remote.origin.url"), sourceOrigin);
+});
+
+test("a source with no origin address leaves the reviewer clone without one", async (t) => {
+  const repo = gitRepo({ scope: t, kind: "reviewer-source" });
+  assert.throws(() => repo.git("config", "--get", "remote.origin.url"), { status: 1 });
+  const head = repo.git("rev-parse", "HEAD");
+  const root = ownedFixtureDir(t, "reviewer-origin").dir;
+
+  const snapshot = await materializeReviewerSnapshot(root, repo.dir, head);
+
+  assert.equal(gitIn(snapshot.cwd, "rev-parse", "HEAD"), head);
+  assert.throws(() => gitIn(snapshot.cwd, "config", "--get", "remote.origin.url"), { status: 1 });
 });
