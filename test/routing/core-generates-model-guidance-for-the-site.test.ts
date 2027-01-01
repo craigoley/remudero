@@ -151,6 +151,16 @@ test("W1-T10878: a small cell is suppressed and only buckets leave core", async 
   assert.deepEqual([await firing(9, 9), await firing(1000, 9), await firing(100, 1), await firing(100, 5), await firing(100, 6)], [[], ["rare"], ["occasional"], ["occasional"], ["frequent"]]);
 });
 
+test("W1-T20544 criterion 1: a rate reads 100 or 0 only when every unit agrees, and its interval never shrinks to that end", () => {
+  const shown = (good: number, bad: number) => { const cell = guidanceCell("code-review", [...units(good), ...units(bad, { success: false })])!;
+    return [cell.attributableSuccessPct, cell.ciLowerPct, cell.ciUpperPct]; };
+  assert.deepEqual(shown(5_000, 0), [100, 99, 100], "nothing failed, and the data still leaves room");
+  assert.deepEqual(shown(4_999, 1), [99, 99, 100], "one failure is not 100%");
+  assert.deepEqual(shown(0, 5_000), [0, 0, 1]);
+  assert.deepEqual(shown(1, 4_999), [1, 0, 1]);
+  assert.deepEqual(shown(960, 40), [96, 95, 97], "every other figure is rounded as before");
+});
+
 test("W1-T10878 a unit is counted only when the model decided it", () => {
   const at = (hour: number) => `2026-10-20T0${hour}:00:00.000Z`;
   const run = (task: string, hour: number, over: Record<string, unknown> = {}) => call({ ts: at(hour), lane: "run-task", task_id: task, served_model: SONNET, billing_mode: "api", total_cost_usd: 1, ...over });

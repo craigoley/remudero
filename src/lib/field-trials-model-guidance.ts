@@ -284,10 +284,11 @@ export function guidanceCell(category: PublicCategory, units: readonly GuidanceU
   if (latencies.length < SITE_MIN_CELL) return null;
   const accepted = units.filter((unit) => unit.success).length;
   const { lower, upper } = wilsonInterval(accepted, units.length, WILSON_95_Z);
-  const percent = (share: number) => Math.round(share * 100);
+  // Rounding alone may not reach an end: a Wilson bound never does, and a rate does only when every unit agrees.
+  const percent = (share: number, least = 0, most = 100) => Math.min(most, Math.max(least, Math.round(share * 100)));
   const spent = units.reduce<number | null>((sum, { costUsd }) => sum === null || costUsd === null ? null : sum + costUsd, 0);
-  return { category, nBucket: nBucketOf(units.length), attributableSuccessPct: percent(accepted / units.length), ciLowerPct: percent(lower),
-    ciUpperPct: percent(upper), interval: "wilson-95", latencyP50Bucket: latencyBucketOf(latencies[Math.floor((latencies.length - 1) / 2)]!),
+  return { category, nBucket: nBucketOf(units.length), attributableSuccessPct: percent(accepted / units.length, Math.min(accepted, 1), accepted === units.length ? 100 : 99), ciLowerPct: percent(lower, 0, 99),
+    ciUpperPct: percent(upper, 1), interval: "wilson-95", latencyP50Bucket: latencyBucketOf(latencies[Math.floor((latencies.length - 1) / 2)]!),
     costPerAcceptedBucket: spent === null || accepted === 0 ? null : costBucketOf(spent / accepted) };
 }
 
