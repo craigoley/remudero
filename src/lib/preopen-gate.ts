@@ -1150,7 +1150,11 @@ function rewordedMessage(message: string): string {
  * never rewritten. Returns how many were reworded; only a second gate run says whether that healed anything.
  */
 async function rewordRefusedSubjects(cwd: string, result: PreopenGateResult, signal?: AbortSignal): Promise<number> {
-  if (result.kind !== "fail" || !REWORDABLE_RULE.test(result.failedDetail?.commitlint ?? "") || signal?.aborted) return 0;
+  if (result.kind !== "fail" || signal?.aborted) return 0;
+  const refusal = result.failedDetail?.commitlint;
+  // No commitlint detail: that step did not fail, so there is no subject to reword.
+  if (refusal === undefined) return 0;
+  if (!REWORDABLE_RULE.test(refusal)) return 0;
   const git = (args: string[], extra: { env?: NodeJS.ProcessEnv; input?: string } = {}) => hostWorktreeGitAsync(cwd, args, { signal, ...extra });
   const lines = (text: string) => text.split("\n").filter(Boolean);
   try {
