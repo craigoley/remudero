@@ -263,6 +263,13 @@ export const SERVE_HANDOFF_ASK_FILE = "handoff.ask";
 /** state/<this>.json holds the ask the supervisor acknowledged: { id, buildSha, sha, at }. */
 export const SERVE_SOURCE_HANDOFF_FILE = "SERVE_SOURCE_HANDOFF";
 
+/** The supervisor's rows that answer an ask and end a handoff, named once: the judge and the ledger read below both use them. */
+const ASK_ACKED_STEP = "serve.handoff_ask_acked";
+const HANDOFF_DONE_STEP = "serve.handoff_done";
+const HANDOFF_ABORTED_STEP = "serve.handoff_aborted";
+const HANDOFF_FAILED_STEP = "serve.handoff_failed";
+const HANDOFF_SKIPPED_STEP = "serve.handoff_skipped";
+
 interface SourceHandoffRecord {
   id: string;
   buildSha: string;
@@ -283,9 +290,9 @@ export function judgeServeSourceHandoff(record: SourceHandoffRecord | undefined,
   if (record === undefined || record.buildSha !== buildSha) return { kind: "none" };
   const after = (rows ?? []).filter((r) => r.ts >= record.askedAtMs).sort((a, b) => a.ts - b.ts);
   for (const r of after) {
-    if (r.step === "serve.handoff_done" && typeof r.toSha === "string" && contains(r.toSha)) return { kind: "done", sha: record.sha };
-    if (r.step === "serve.handoff_skipped" && r.reason === "already_serving" && typeof r.sha === "string" && contains(r.sha)) return { kind: "done", sha: record.sha };
-    if (r.step === "serve.handoff_aborted" || r.step === "serve.handoff_failed" || (r.step === "serve.handoff_skipped" && r.reason === "failed_before")) {
+    if (r.step === HANDOFF_DONE_STEP && typeof r.toSha === "string" && contains(r.toSha)) return { kind: "done", sha: record.sha };
+    if (r.step === HANDOFF_SKIPPED_STEP && r.reason === "already_serving" && typeof r.sha === "string" && contains(r.sha)) return { kind: "done", sha: record.sha };
+    if (r.step === HANDOFF_ABORTED_STEP || r.step === HANDOFF_FAILED_STEP || (r.step === HANDOFF_SKIPPED_STEP && r.reason === "failed_before")) {
       return { kind: "failed", reason: `the handoff ended in ${r.step}${typeof r.criterion === "string" ? ` (${r.criterion})` : ""}` };
     }
   }
@@ -750,7 +757,7 @@ export function realServePolicyDeps(
   const handoffRows = (): LedgerRow[] | undefined => {
     try {
       const union = readLedgerUnionRawLinesSync(stateDir, {
-        step: ["serve.handoff_ask_acked", "serve.handoff_done", "serve.handoff_aborted", "serve.handoff_failed", "serve.handoff_skipped"],
+        step: [ASK_ACKED_STEP, HANDOFF_DONE_STEP, HANDOFF_ABORTED_STEP, HANDOFF_FAILED_STEP, HANDOFF_SKIPPED_STEP],
         rotationWindowMs: SERVE_SOURCE_HANDOFF_DEADLINE_MS,
         minRotations: 1,
         refuseIncomplete: true,
@@ -875,7 +882,7 @@ export function realServePolicyDeps(
       exec("docker", ["exec", SERVE_POLICY_CONTAINER, "sh", "-c", place, "ask-handoff", ask, SERVE_HANDOFF_ASK_FILE]);
       let waited = 0;
       for (;;) {
-        const answered = handoffRows()?.find((row) => row.step === "serve.handoff_ask_acked" && row.ask_id === id);
+        const answered = handoffRows()?.find((row) => row.step === ASK_ACKED_STEP && row.ask_id === id);
         if (answered !== undefined) {
           if (answered.accepted !== true) return { acked: false, reason: `the supervisor refused it: ${String(answered.reason ?? "no reason given")}` };
           writeAtomic(handoffPath, JSON.stringify({ id, buildSha, sha: targetSha, at: fixedClock(nowMs).iso() }, null, 2));
