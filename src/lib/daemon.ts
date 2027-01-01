@@ -2258,6 +2258,8 @@ export interface DaemonDeps {
   sweep?: (continueReviewAdmissions?: ReviewAdmissionGate) => Promise<SweepCycleOutcome | void> | SweepCycleOutcome | void;
   /** Poll the target's security alerts, on an idle tick past the interval. A throw costs one logged row (W1-T14551). */
   alertPoll?: (target: AlertPollTarget) => Promise<AlertPollReport>;
+  /** W1-T16426: `policy.alertPoll.enabled`, as daemonCommand loaded it. Absent means on; false never calls `alertPoll` or writes `ops.alert_poll`. */
+  alertPollEnabled?: boolean;
   /** Boot's orphan sweep each poll too: finds runs ending between polls within one cycle. Best-effort, optional (W1-T117 part ii). */
   sweepOrphans?: () => Promise<OrphanSweepReport> | OrphanSweepReport;
   /** Boot's feedback landing sweep each poll too: otherwise feedback captured during landing outages or on hosts with no later capture stays off
@@ -5315,7 +5317,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
         alertPollLedgerRead = true;
       }
       const decision = decideAlertPoll({
-        enabled: true,
+        enabled: deps.alertPollEnabled ?? true,
         idle: true,
         now,
         lastPollIso: alertPollAttemptIso,

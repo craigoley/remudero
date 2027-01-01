@@ -151,6 +151,16 @@ test("W1-T253: daemonCommand reads pollIntervalMs + the headroom curve FROM the 
   );
 });
 
+test("W1-T16426 criterion 6: alertPoll.enabled: daemonCommand reads the switch FROM the loaded policy", () => {
+  assert.match(
+    runTaskSrc,
+    /alertPollEnabled:\s*policy\.values\.alertPoll\.enabled,/,
+    "the daemon's alertPollEnabled dep must come from the loaded policy",
+  );
+  assert.doesNotMatch(runTaskSrc, /alertPollEnabled:\s*(true|false)\b/, "never a literal in daemonCommand");
+  assert.equal(SHIPPED.values.alertPoll.enabled, true);
+});
+
 test("W1-T253: drainCommand and daemonCommand's --dry-run preview read drain.max FROM the loaded policy, never drain.ts's fs-free literal default", () => {
   assert.match(
     runTaskSrc,
