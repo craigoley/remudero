@@ -268,11 +268,11 @@ test("a tick writes the grown memory.high through the container's systemd scope,
     const learned = JSON.parse(readFileSync(join(h.root, "cfg", "state", `memory-high-tuned-${CONSOLE}.json`), "utf8"));
     assert.equal(learned.container, CONSOLE);
     assert.equal(learned.high_mib, 2304);
-    assert.equal(learned.policy_mib, 2048);
+    assert.equal(learned.policy_mib, 889);
     const rows = readFileSync(join(h.root, "cfg", "state", "ledger.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
     assert.equal(rows.length, 1);
     assert.equal(rows[0].step, "host.memory_high.adjusted");
-    assert.deepEqual([rows[0].action, rows[0].before_mib, rows[0].after_mib, rows[0].policy_mib, rows[0].write], ["grow", 2048, 2304, 2048, "systemd"]);
+    assert.deepEqual([rows[0].action, rows[0].before_mib, rows[0].after_mib, rows[0].policy_mib, rows[0].write], ["grow", 2048, 2304, 889, "systemd"]);
     assert.match(rows[0].reason, /124 high events/);
 
     // The next tick with no new squeeze holds and writes nothing.

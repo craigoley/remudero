@@ -1,0 +1,23 @@
+# P112 — minted by R172 (RETRO-1798791445397). Highest prior id was P111 across the records and the MASTER-PLAN index.
+# The progress watchdog restarts a daemon whose newest progress row is more than 30 minutes old. W1-T9516 added one exception: a `daemon.loop_lag` row
+# newer than that progress row means a long freeze has just ended, so the wait starts again from that row (`loopResumeFromRows`,
+# src/lib/progress-watchdog.ts). It accepts any row with a positive `lag_ms`. That was safe because a row was written only when a tick was late by more
+# than a whole interval (60 seconds by default).
+# W1-T9554 (#26009, merged 2027-01-01T06:33Z) lowered that limit to the loop's own learned delay, which can be milliseconds. The watchdog was not changed.
+# The defect: a daemon that still ticks but makes no progress can write such a row, and each row puts its restart off by up to 30 minutes. Rows less
+# than 30 minutes apart put it off for as long as they continue.
+# R172 evidence, run at b748c59cc2 with the real `reportLoopLag` and `decideProgressWatchdog`: one progress row, five open PRs, ticks 300 ms late.
+#   - no learned limit: no lag row is written, and after 3 hours the verdict is STALLED with action recycle;
+#   - learned limit 100 ms, a late tick every 10 minutes: RECOVERING with action none after 3 hours, and still after 24 hours;
+#   - the same with a late tick every 25 minutes: RECOVERING with action none after 3 hours.
+# Not known: how often a stalled daemon is late by more than its learned limit, and whether this has already hidden a stall. The gather prints neither.
+# Remedy: count a row as a recovery only when its `lag_ms` is more than its own `interval_ms`, which is the set of rows the watchdog trusted before.
+# Distinct from P80 (a clock reset by its own refusals): here another part's rows reset it. Distinct from P93 (a proof feeds its own input): W1-T9554's
+# tests are sound, and its PR did not name this reader, which its task asked for. The review of #26009 raised it as a finding.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
+# identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P112
+title: 'The watchdog reads a short delay as a recovered daemon, so a stalled one is not restarted'
+status: open
+falsifier: 'grep: missedWholeInterval in src/lib/progress-watchdog.ts'
+source: 'R172 mint; review finding on #26009'

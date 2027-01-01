@@ -22,6 +22,7 @@ import { sharedClaudeCredentialDir } from "./worker-home.js";
 import { boundChildByLoopTime } from "./loop-bounded-child.js";
 
 const LOGIN_PREFIX = ".codex-login-";
+const PROOF_PREFIX = "rmd-codex-proof-";
 const LOGIN_ENTRY = /^(\.codex-login-[A-Za-z0-9]{6})(\..+)?$/;
 const OWNER_FILE = "rmd-login-owner.json";
 /** PRIMARY CONTROL: a login folder this old outlived any session (10 minutes) and any install, so it is removed. */
@@ -277,6 +278,15 @@ export interface CodexInstallPorts {
 /** Daemon: one pass over the login requests. The claim is a rename, so one daemon of the host installs each. */
 export async function installCodexLogins(ports: CodexInstallPorts): Promise<void> {
   const clock = ports.clock ?? systemClock;
+  const scratchRoot = ports.scratchRoot ?? tmpdir();
+  for (const name of existsSync(scratchRoot) ? readdirSync(scratchRoot) : []) {
+    if (!name.startsWith(PROOF_PREFIX)) continue;
+    const dir = join(scratchRoot, name);
+    const stat = lstatSync(dir, { throwIfNoEntry: false });
+    if (stat?.isDirectory() && clock.now() - stat.mtimeMs > CODEX_LOGIN_LEFTOVER_MS) {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
   const parent = loginParent(ports.realHome);
   sweepCodexLogins(ports.realHome, clock);
   if (!existsSync(parent) || !existsSync(ports.codexHome)) return; // no Codex mount here: another daemon takes it
@@ -313,7 +323,7 @@ async function installClaimed(dir: string, ports: CodexInstallPorts, clock: Cloc
   const staged = readStagedSignIn(dir);
   if (staged === undefined) return "staged-sign-in-invalid";
 
-  const scratch = mkdtempSync(join(ports.scratchRoot ?? tmpdir(), "rmd-codex-proof-"));
+  const scratch = mkdtempSync(join(ports.scratchRoot ?? tmpdir(), PROOF_PREFIX));
   try {
     chmodSync(scratch, 0o700);
     writeFileSync(join(scratch, "auth.json"), staged, { mode: 0o600 });

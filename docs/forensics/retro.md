@@ -284,59 +284,27 @@ there to `ea02cc8`, where the ranges were taken).
     // denominator (that is `mergeSource`/`mergedForDenominator` below).
 ```
 
-## ModelClassWeeklyBurn — turns, not imputed dollars
+## ModelClassWeeklyBurn — weekly turns by recorded model
 
-`src/lib/retro.ts` lines 391-400 at the base commit.
-
-```
-/**
- * One resolved MODEL TIER's share of THIS WEEK's burn (P34 clause (d), W1-T250) —
- * the routing objective made measurable: "weekly-limit burn per model class",
- * never imputed dollars (clause c, W1-T249's ratified rule). `turnsThisWeek` is
- * the burn unit: a subscription's weekly caps meter real usage (messages/tokens
- * of model time), not billed dollars, so turns — not `costUsd`, which stays an
- * IMPUTED API-equivalent meter on a Max plan — is what this share is computed
- * from. `costUsdThisWeek` rides along for context ONLY; it never drives
- * `shareOfWeeklyBurn`.
- */
-```
+Each row counts runs and turns for one recorded model. Runs without model evidence
+are grouped as `unattributed`. Imputed dollars are included for context.
 
 ## `shareOfWeeklyBurn` (field)
 
-`src/lib/retro.ts` lines 411-414 at the base commit.
+The share is the row's turns divided by the week's turns across all models,
+including `unattributed`. When the week has zero turns, each row's share is zero.
 
-```
-  /** `turnsThisWeek / (turns burned by every resolved model this week)`; `0`
-   *  when the week burned zero turns across every model (an empty week, not a
-   *  divide-by-zero) — the SHARE of the weekly subscription window this model
-   *  tier is burning, the cross-file invariant this task ratifies. */
-```
+## aggregateWeeklyBurnByModelClass — weekly ledger attribution
 
-## aggregateWeeklyBurnByModelClass — the join P34(d) asserts
+The aggregator joins each run to its recorded model by run ID. Ledger verdict
+and implement completion rows supply model evidence through `runModelAttribution`.
+A model on `run.start.mount.model` records the route. If that is the only
+evidence, the run is `unattributed`. Edits to `.remudero/mounts.yaml` do not
+change the grouping.
 
-`src/lib/retro.ts` lines 418-436 at the base commit.
-
-```
-/**
- * Aggregate THIS WEEK's runs by the MODEL each one resolves to per
- * `.remudero/mounts.yaml`'s (task_type × risk × class) routing rows (W1-T167,
- * read via {@link resolveMountForClass}) — the genuinely atomic cross-file
- * invariant P34 clause (d) asserts: the routing table's per-class rows, READ
- * by this accounting, are the SOLE source of which model a run's burn is
- * attributed to. Neither file alone can answer "what share of this model's
- * weekly cap did this work burn": the mounts.yaml rows alone account nothing
- * (they are policy, not ledgered fact), and the ledger's per-run turns alone
- * have no model to bucket against (a run logs task_type/risk/class, never the
- * model it resolves to) — this function is the join.
- *
- * `now` fixes THIS WEEK to the current UTC ISO week ({@link utcWeekWindowMs},
- * the SAME week boundary `deriveWeekCostUsd` (sweep.ts, W1-T159) uses — one
- * shared definition of "this week", never a second one computed here). A run
- * whose (task_type, risk) has no route in `mounts` resolves to `"unresolved"`
- * rather than throwing: unlike a live dispatch decision, a stale/legacy ledger
- * line must never crash the retro's own reporting over it.
- */
-```
+`now` selects the current UTC ISO week through `utcWeekWindowMs`, the same
+week boundary used by `deriveWeekCostUsd`. The run's start time determines
+which week includes its turns.
 
 ## `ownBranchOf` (function)
 
@@ -1068,14 +1036,9 @@ there to `ea02cc8`, where the ranges were taken).
 
 ## `weeklyBurnByModelClass` (field)
 
-`src/lib/retro.ts` lines 1587-1590 at the base commit.
-
-```
-  /** P34 clause (d), W1-T250: THIS WEEK's burn, bucketed by the model tier each
-   *  run resolves to per `.remudero/mounts.yaml`'s routing rows — present ONLY
-   *  when `buildGather` was given a `mounts` table (omitted degrades this
-   *  section out entirely, never a silent empty-array "confirmed zero"). */
-```
+`buildGather` groups this week's burn by each run's recorded model, with
+`unattributed` for missing evidence. A loaded mounts table enables the section.
+Without a mounts table, the field and section are omitted.
 
 ## `degradedSuccess` (field)
 

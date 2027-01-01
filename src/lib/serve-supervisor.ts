@@ -279,7 +279,7 @@ export function decayedPressure(pressure: HandoffPressure | undefined, now: numb
  * the gaps balance the decay (about 1.4 an hour on the measured merges, from 2.8), and a quiet one
  * returns to the base window on its own. W1-T13534 caps the stretch at
  * {@link SERVE_HANDOFF_SPACING_MAX_MS}, so a self-sync is never held behind main past twice the base.
- * The deferred handoff prepares the newest main when it finally runs, so every merge meanwhile rides it.
+ * When the deferred handoff runs, it prepares the ask's target sha if given, or the newest main otherwise.
  */
 export function handoffSpacingMs(pressure: number, baseMs: number): number {
   return Math.min(baseMs * (1 + Math.max(0, pressure)), Math.max(baseMs, SERVE_HANDOFF_SPACING_MAX_MS));
@@ -311,8 +311,8 @@ export interface PreparedSlot {
 export interface ServeSupervisorOptions {
   /** The cold-start checkout (the entrypoint's synced clone) and its sha. */
   coldSlot: PreparedSlot;
-  /** Prepares the slot that is NOT `activeDir` at origin's newest main; rejects on failure. */
-  prepare: (activeDir: string) => Promise<PreparedSlot>;
+  /** Prepares the inactive slot at the target sha or origin's newest main; rejects on failure. */
+  prepare: (activeDir: string, targetSha?: string) => Promise<PreparedSlot>;
   /**
    * How a slot runs serve; defaults to {@link generationCommand}: the slot's run-task bundle under plain node when the
    * slot's resolver says it is current (W1-T9117), else `src/run-task.ts serve …` under the slot's own tsx.
@@ -1447,8 +1447,8 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
 
   /**
    * W1-T8311: a memory refusal keeps the active generation. No standby is forked and the supervisor never exits
-   * for pressure: the retry re-runs the whole handoff, so `prepare` targets the newest main and an obsolete
-   * candidate is superseded. No lock is held while it waits; `preserved` is reported only for a generation that
+   * for pressure: the retry re-runs the whole handoff and prepares the target of the retry's ask, or the newest
+   * main if no target is given. No lock is held while it waits; `preserved` is reported only for a generation that
    * positively answers its readiness.
    */
   const deferUpgrade = async (from: Generation, slot: PreparedSlot, extra: Record<string, unknown>): Promise<void> => {
@@ -1528,13 +1528,13 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
     const startedAt = clock.now();
     let slot: PreparedSlot;
     try {
-      slot = await opts.prepare(from.slot.dir);
+      // Prepare the ask's target sha when given, or the newest main otherwise.
+      slot = await opts.prepare(from.slot.dir, ask?.targetSha);
     } catch (err) {
       opts.log("serve.handoff_aborted", { criterion: "prepare", reason: errorText(err), fromSha: from.slot.sha });
       return;
     }
     if (waiver.waived) {
-      // prepare checks out the newest main, which may hold merges that landed after the ask: those never ride the waiver.
       if (slot.sha !== waiver.toSha && awaitSpacing(from, ask, `prepared ${slot.sha}, not the waived target ${waiver.toSha}`)) return;
     }
     const prepMs = clock.now() - startedAt;
@@ -1689,7 +1689,7 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
         return inFlight;
       }
       // A memory refusal owns one retry. An external/coalesced ask must not skip its backoff and
-      // prepare/shed/restore again; that retry prepares the newest main when it actually wakes.
+      // prepare/shed/restore again; the retry prepares its ask's target sha if given, or the newest main otherwise.
       if (retryPending && handoffEnabled()) return Promise.resolve();
       inFlight = handoff(ask)
         .catch((err: unknown) => opts.log("serve.handoff_failed", { reason: errorText(err) }))
