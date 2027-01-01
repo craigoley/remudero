@@ -3883,6 +3883,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     proofDiscriminationEvidenceFromCriteria(review.criteria) !== undefined;
   let strikes = 0;
   let retriggers = 0;
+  /** A worker of this rung has run. Some retries go on without a strike, and its unsaved edits are then the rung's own. */
+  let workerTurnTaken = false;
   type FixPreparationPhase = "base-refresh" | "census-snapshot" | "routing-evidence";
   const logWorkerSpawnWithheld = (row: Record<string, unknown>) => deps.log("worker.spawn_withheld", row);
   const finishWithheldSpawn = (hold: WorkerAdmissionHold, phase: FixPreparationPhase | "worker-start",
@@ -4861,7 +4863,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ? { prNumber, readMergeFacts: deps.readMergeFacts }
         : undefined,
       deps.captureWorktreeSnapshot && consecutiveMergeRefusalReasons.length === 0 ? { gateKey, previousFailure: lastGateSnapshot, currentSnapshot: currentTreeSnapshot } : undefined,
-      opts.birthWorktreeSnapshot ? { round: strikes + retriggers + 1, branch: opts.branch, currentWorktreePath: opts.worktreePath, birthSnapshot: opts.birthWorktreeSnapshot, currentSnapshot: currentTreeSnapshot, registeredWorktrees } : undefined,
+      opts.birthWorktreeSnapshot && !workerTurnTaken ? { round: strikes + retriggers + 1, branch: opts.branch, currentWorktreePath: opts.worktreePath, birthSnapshot: opts.birthWorktreeSnapshot, currentSnapshot: currentTreeSnapshot, registeredWorktrees } : undefined,
       // W1-T2799: share the false-block escalation's dedup key. Include `opts.prUrl` for `extractPrRef`.
       deps.issues.listOpen
         ? {
@@ -7046,6 +7048,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         recordFixLearningsOutcome("no_push");
         return withheld;
       }
+      if (fixResult.notStarted === undefined) workerTurnTaken = true;
       if (fixResult.notStarted === "admission-abandoned") {
         if (recheck) await recheck.refresh(roundId);
         deps.log("fix.done", { ...fixReceipt.joinFields(), round_id: roundId, head_sha: priorHeadSha,
