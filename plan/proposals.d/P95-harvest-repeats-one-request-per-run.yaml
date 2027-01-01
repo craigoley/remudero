@@ -42,6 +42,6 @@
 # build and once from its fix round).
 id: P95
 title: 'The follow-up harvest emits one request per run, because it never compares candidates within a pass'
-status: open
+status: adopted
 falsifier: 'grep: dedupeWithinPass in src/lib/retro.ts'
 source: 'R133 mint; DEBT (25)'
