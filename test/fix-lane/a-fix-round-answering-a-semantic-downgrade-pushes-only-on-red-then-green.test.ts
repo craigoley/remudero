@@ -102,12 +102,17 @@ test("W1-T15206 criterion 2: a reviewed pass blocks a push and a throw stays unk
   assert.equal(decideFixReproduction([]).state, "not-applicable");
 });
 
-function proofFile(values: readonly string[]) {
+function proofDeclaration(title: string, values: readonly string[]) {
+  return `test(${JSON.stringify(title)}, () => assert.ok(${JSON.stringify(values)}.includes(readFileSync("${SOURCE}", "utf8"))));`;
+}
+
+function proofFile(values: readonly string[], extraProofs: readonly string[] = []) {
   return [
     'import { readFileSync } from "node:fs";',
     'import assert from "node:assert/strict";',
     'import { test } from "node:test";',
-    `test("${TITLE}", () => assert.ok(${JSON.stringify(values)}.includes(readFileSync("${SOURCE}", "utf8"))));`,
+    proofDeclaration(TITLE, values),
+    ...extraProofs,
     "",
   ].join("\n");
 }
@@ -120,6 +125,7 @@ function fixture(t: TestContext, options: {
   unavailable?: "tree" | "proof";
   ci?: boolean;
   retryStrike?: boolean;
+  extraProofTurns?: readonly number[];
   /** This worker turn answers NEEDS_SCOPE for a workflow edit, leaving its edits uncommitted for the scope repair. */
   scopeTurn?: number;
   scopeProof?: readonly string[];
@@ -127,6 +133,11 @@ function fixture(t: TestContext, options: {
   const repo = gitRepo({ scope: t, branch: `run-${TASK}-1` });
   const file = options.movedProof ? "test/sub/parser.test.ts" : FILE;
   const criterion = options.movedProof ? { ...CRITERION, proof: `unit test: ${FILE}` } : CRITERION;
+  const extraProofs = (options.extraProofTurns ?? []).map((turn, index) => ({
+    turn, title: `the parser rejects invalid row variant ${index + 2}`,
+  }));
+  const extraDeclarations = (turn: number) => extraProofs.map((proof) =>
+    proofDeclaration(proof.title, turn >= proof.turn ? ["fixed"] : ["reviewed", "fixed"]));
   const put = (file: string, content: string) => {
     mkdirSync(dirname(join(repo.dir, file)), { recursive: true });
     writeFileSync(join(repo.dir, file), content);
@@ -139,7 +150,7 @@ function fixture(t: TestContext, options: {
   put(".gitignore", "node_modules\nstate/\n");
   put("test/setup/tmp-hygiene.ts", "");
   put(SOURCE, "base");
-  put(file, proofFile(["reviewed", "fixed"]));
+  put(file, proofFile(["reviewed", "fixed"], extraDeclarations(0)));
   put("test/duplicate.test.ts", `import { test } from "node:test"; test("${TITLE}", () => { throw new Error("wrong file"); });\n`);
   const base = commit("test: base");
   repo.git("update-ref", "refs/remotes/origin/main", base);
@@ -160,8 +171,9 @@ function fixture(t: TestContext, options: {
     anchor: { path: "src/caller.ts", line: 17, kind: "dependency", status: "verified",
       evidenceDigest: "b".repeat(64), changedProducer: { path: "src/producer.ts", line: 29 } },
   }];
+  const criteria = [criterion, ...extraProofs.map(({ title }) => ({ ...CRITERION, claim: title, proof: `grep: ${title} in ${file}` }))];
   const review = (state: "success" | "failure"): Run["initialReview"] => ({
-    state, criteria: [{ ...criterion, met: state === "success" }], summary: state,
+    state, criteria: criteria.map((item) => ({ ...item, met: state === "success" })), summary: state,
     headSha: state === "success" ? (pushed[0] ?? reviewed) : reviewed,
     testTheater: false, floorDegraded: false, capped: false, keywordOnly: false, planOnly: false, reviewerOutcome: "success",
   });
@@ -172,7 +184,7 @@ function fixture(t: TestContext, options: {
     model: "sonnet", effort: "medium", tokens: { input: 1, output: 1, cacheRead: 0, cacheCreation: 0 },
     modelUsage: {}, compactionEvents: [], qualitySuspect: false, provider: "claude",
   } satisfies WorkerResult;
-  const acceptance = [{ ...criterion, ...(options.guard ? { kind: "guard" } : {}) }];
+  const acceptance = criteria.map((item) => ({ ...item, ...(options.guard ? { kind: "guard" } : {}) }));
   const run: Run = {
     taskId: TASK, task: { id: TASK, title: TITLE, files: [SOURCE, file], acceptance },
     runId: "repro-fixture", prUrl: PR, branch: `run-${TASK}-1`, worktreePath: repo.dir,
@@ -214,7 +226,8 @@ function fixture(t: TestContext, options: {
           put(SOURCE, "fixed");
           if (options.movedProof) put(file, proofFile(["fixed"]));
         } else {
-          put(file, proofFile(options.retryStrike && prompts.length === 3 ? ["fixed"] : options.next ?? ["reviewed", "fixed"]));
+          put(file, proofFile(options.retryStrike && prompts.length === 3 ? ["fixed"] : options.next ?? ["reviewed", "fixed"],
+            extraDeclarations(prompts.length)));
         }
         put("round.txt", String(prompts.length));
         const head = commit(`fix: repair turn ${prompts.length}`);
@@ -326,6 +339,25 @@ test("W1-T15206 criterion 4: stalled reproduction records the unpushed commit an
   assert.equal(aborted.checks().length, 1);
   assert.equal(aborted.rows.find((row) => row.step === "fix.done")?.unpushed_head_sha, aborted.commits[0]);
   assert.equal(aborted.events.at(-1), "judge");
+});
+
+test("W1-T20540 criterion 1: equal reproduction criterion sets stop within the round cap without pushing an unreproduced commit", async (t) => {
+  for (const lastProofTurn of [4, 3]) {
+    const f = fixture(t, { extraProofTurns: [2, lastProofTurn] });
+    const result = await f.execute();
+    assert.equal(result.outcome, "escalated", result.reason);
+    assert.equal(f.prompts.length, 3);
+    assert.deepEqual(f.pushed, []);
+    assert.deepEqual(f.checks().map(({ head_sha, state, turn, criteria }) => ({
+      head: head_sha, state, turn, reproduced: (criteria as { index: number; reviewed: string }[])
+        .filter((criterion) => criterion.reviewed === "fail").map((criterion) => criterion.index),
+    })), [[], [2], lastProofTurn === 3 ? [2, 3] : [2]].map((reproduced, turn) => ({
+      head: f.commits[turn], state: "not-reproduced", turn, reproduced,
+    })));
+    const held = f.rows.find((row) => row.step === "fix.done" && row.fix_outcome === "NEEDS_REPRODUCTION");
+    assert.equal(held?.unpushed_head_sha, f.commits[2]);
+    assert.match(String(held?.reason), /reproduction follow-up cap/);
+  }
 });
 
 test("W1-T15206 criterion 5: a widened test fails the base leg and a guard omits it", async (t) => {

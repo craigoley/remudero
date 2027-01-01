@@ -19,11 +19,11 @@ const ORIGIN_SOL_ROWS: Record<(typeof SOL_TIERS)[number], string[]> = {
   balanced: [SOL61, "gpt-6-sol"],
   frontier: [SOL61, "gpt-6-sol"],
 };
-// The W1-T4081 follow-up removes the retired Luna from the economy rows.
+// GPT-5.6 Luna trails as the second economy model (W1-T20598).
 const CODEX_ECONOMY = {
-  low: ["gpt-6-luna"],
-  medium: ["gpt-6-luna"],
-  high: ["gpt-6-luna"],
+  low: ["gpt-6-luna", "gpt-5.6-luna"],
+  medium: ["gpt-6-luna", "gpt-5.6-luna"],
+  high: ["gpt-6-luna", "gpt-5.6-luna"],
 };
 const CASH_ECONOMY = ["gpt-oss-120b", "gpt-6-luna", "claude-haiku-5-5"];
 // Cash keeps its prior order with Sol 6.2 inserted directly before Sol 6.1.

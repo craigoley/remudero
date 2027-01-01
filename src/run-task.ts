@@ -1241,6 +1241,7 @@ import {
   ShippedReadPending,
   ShippedReadTimeoutError,
   stampCitationsAndCommit,
+  type GitLogChange,
   type GitLogCommit,
   type MastMapping,
   type PlanStateTruthResolver,
@@ -19765,6 +19766,10 @@ export function retroShippedGithubGateway(
   const commitTrailerIndex = buildCommitTrailerIndex({ slug: `${owner}/${repo}`, cwd: opts.commitCwd });
   const snapshotCache = retroShippedSnapshot(owner, repo, opts.snapshotFor);
   const baseGithub = buildBatchedGithub(owner, repo, { exec: opts.exec, commitTrailerIndex, snapshotCache });
+  const readLog = (args: string[], cwd = repoRoot) => execFileSync("git", ["-C", cwd, ...args], {
+    encoding: "utf8",
+    maxBuffer: RETRO_MERGED_COMMITS_MAX_BUFFER,
+  });
   return {
     findMergedByTrailer: (taskId) => baseGithub.findMergedByTrailer(taskId),
     headRefName: (prUrl) => baseGithub.headRefName(prUrl),
@@ -19774,13 +19779,13 @@ export function retroShippedGithubGateway(
     // merge that has no run at all (a plan/triage/feedback filing). Full history, unscoped,
     // the SAME "no --since bound" discipline `citationStampPassFor`'s own git-log reader
     // already uses for the identical reason (a marker-scoped read would need re-deriving on every threshold edit; a pure filter over the full corpus does not).
-    mergedCommits: () =>
-      parseGitLogCitationCommits(
-        execFileSync("git", ["-C", repoRoot, ...RETRO_MERGED_COMMITS_ARGS], {
-          encoding: "utf8",
-          maxBuffer: RETRO_MERGED_COMMITS_MAX_BUFFER,
-        }),
-      ),
+    mergedCommits: () => parseGitLogCitationCommits(readLog(RETRO_MERGED_COMMITS_ARGS)),
+    mergedCommitChanges: () => parseGitLogChangeRecords(
+      readLog([
+        "log", "--first-parent", "--diff-merges=first-parent", "--no-renames",
+        "--name-only", "-z", "--format=tformat:%x00%H%x00%cI%x00%s%x00%b", "origin/main", "--",
+      ], opts.commitCwd),
+    ),
   };
 }
 
@@ -22317,6 +22322,22 @@ export function parseGitLogCitationCommits(raw: string): GitLogCommit[] {
       const body = secondSep === -1 ? "" : rec.slice(secondSep + 1);
       return { date, message: body.length > 0 ? `${subject}\n${body}` : subject };
     });
+}
+
+/** With `git log -z`, the empty field starts each header and the first path has a leading LF. */
+export function parseGitLogChangeRecords(raw: string): GitLogChange[] {
+  const fields = raw.split("\0");
+  const changes: GitLogChange[] = [];
+  let index = 0;
+  while (index + 5 < fields.length) {
+    const [, sha, date, subject, body] = fields.slice(index, index + 5);
+    index += 5;
+    const files: string[] = [];
+    while (fields[index]) files.push(fields[index++]);
+    if (files.length > 0) files[0] = files[0].replace(/^\n/, "");
+    changes.push({ sha, date, subject, body, files });
+  }
+  return changes;
 }
 
 /** W1-T1248: THE PRODUCTION CALLER for the four citation miners (lib/retro.ts, W1-T419), which shipped with none — leaving 37/38 `learnings/*.yaml` entries'
