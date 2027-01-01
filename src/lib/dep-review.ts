@@ -7,6 +7,7 @@ import { fixedClock } from "./clock.js";
 import { checkCommitMessage, CONVENTIONAL_LIMITS } from "./commit-message.js";
 import { escalate, escalationTaskId, operatorNotifyLogins, type AsyncIssueGateway, type Escalation, type EscalateDeps } from "./escalate.js";
 import { writeAtomic } from "./fs-race-safe.js";
+import { isDependencyDeclarationPath } from "./head-shapes.js";
 import { NEEDS_HUMAN_LABEL } from "./poll-interval.js";
 import { openLedgerUnion, rotationBeforeTime, type LedgerUnionStreamIO } from "./ledger-union.js";
 import { REVIEW_CONTEXT } from "./review.js";
@@ -458,24 +459,7 @@ export function overallSemverLevel(title: string, body: string): SemverLevel {
 
 // ── Diff confinement: manifest/lockfile allowlist ───────────────────────
 
-import { isManifestPath } from "./head-shapes.js";
-export { declaredWorkspaceGlobs, isManifestPath } from "./head-shapes.js";
-
-// Keep the pin explicit here and in the lightweight head gate's declarations.
-const DEPLOY_DEPENDENCY_DECLARATIONS = new Set([
-  "deploy/package.json",
-  "deploy/package-lock.json",
-  "deploy/Dockerfile",
-  "deploy/cloudflared/Dockerfile",
-  ".nvmrc",
-]);
-
-export function isDependencyDeclarationPath(
-  path: string,
-  readRootManifest: () => string = () => readFileSync("package.json", "utf8"),
-): boolean {
-  return DEPLOY_DEPENDENCY_DECLARATIONS.has(path) || isManifestPath(path, readRootManifest);
-}
+export { declaredWorkspaceGlobs, isDependencyDeclarationPath, isManifestPath } from "./head-shapes.js";
 
 /**
  * Changed file paths out of a unified diff, deduped. A plain modification shows

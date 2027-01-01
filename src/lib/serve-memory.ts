@@ -554,17 +554,38 @@ export interface LowestMemory {
  * CAN MISS: serve's own peak between two samples, and a child that starts and ends between them.
  */
 export function lowestMemory(sample: ServeMemorySample, peaks: Map<number, number>): LowestMemory | undefined {
+  return memoryDipReading(sample, peaks).lowest;
+}
+
+type ChildMemoryDeduction = Pick<ChildProcessMemory, "name" | "pid" | "swap_bytes"> & { peak_gap_bytes?: number };
+
+/** Keep each deduction beside the peak comparison that decides whether it counts in this sample. */
+function memoryDipReading(sample: ServeMemorySample, peaks: Map<number, number>): {
+  lowest: LowestMemory | undefined; children: ChildMemoryDeduction[];
+} {
   let swapBytes = 0;
   let peakGapBytes = 0;
+  const children: ChildMemoryDeduction[] = [];
   for (const child of sample.child_processes ?? []) {
     swapBytes += child.swap_bytes ?? 0;
+    const deduction: ChildMemoryDeduction = { name: child.name, pid: child.pid,
+      ...(child.swap_bytes === undefined ? {} : { swap_bytes: child.swap_bytes }) };
+    children.push(deduction);
     const peak = child.peak_rss_bytes;
-    if (peak === undefined || peak <= (peaks.get(child.pid) ?? 0)) continue;
+    if (peak === undefined) continue;
+    if (peak <= (peaks.get(child.pid) ?? 0)) {
+      deduction.peak_gap_bytes = 0;
+      continue;
+    }
     peaks.set(child.pid, peak);
-    if (child.rss_bytes !== undefined) peakGapBytes += Math.max(0, peak - child.rss_bytes);
+    if (child.rss_bytes !== undefined) {
+      deduction.peak_gap_bytes = Math.max(0, peak - child.rss_bytes);
+      peakGapBytes += deduction.peak_gap_bytes;
+    }
   }
-  if (sample.free_bytes === null || sample.limit_bytes === null) return undefined;
-  return { bytes: sample.free_bytes - swapBytes - peakGapBytes, swapBytes, peakGapBytes };
+  const lowest = sample.free_bytes === null || sample.limit_bytes === null ? undefined
+    : { bytes: sample.free_bytes - swapBytes - peakGapBytes, swapBytes, peakGapBytes };
+  return { lowest, children };
 }
 
 /** What {@link startServeMemoryMonitor} needs: the holders, how to sample them, and where rows go. */
@@ -601,12 +622,21 @@ export function startServeMemoryMonitor(opts: ServeMemoryMonitorOptions): () => 
 
   // W1-T18982: the invariant over these rows waits for 54 low minutes, so a short dip at a start raised nothing. One per start.
   const fileDip = (sample: ServeMemorySample): void => {
-    const lowest = lowestMemory(sample, peaks);
+    const { lowest, children } = memoryDipReading(sample, peaks);
     if (dipFiled || lowest === undefined || lowest.bytes >= (sample.limit_bytes ?? 0) * SERVE_MEMORY_DIP_HEADROOM) return;
     dipFiled = true;
     const message = `serve's container was down to ${lowest.bytes} of ${sample.limit_bytes} bytes; sampled free=${sample.free_bytes}, child swap=${lowest.swapBytes}, child peak above sample=${lowest.peakGapBytes}, rss=${sample.rss_bytes}`;
     try {
-      opts.incident?.(invariantFindingLedgerLine({ ruleId: SERVE_MEMORY_DIP_RULE_ID, message, longMs: intervalMs, shortMs: intervalMs }, clock.now()));
+      opts.incident?.({
+        ...invariantFindingLedgerLine({ ruleId: SERVE_MEMORY_DIP_RULE_ID, message, longMs: intervalMs, shortMs: intervalMs }, clock.now()),
+        dip_evidence: {
+          free_bytes: sample.free_bytes, limit_bytes: sample.limit_bytes, lowest_bytes: lowest.bytes,
+          swap_bytes: lowest.swapBytes, peak_gap_bytes: lowest.peakGapBytes,
+          ...(sample.boot_head_sha === undefined ? {} : { boot_head_sha: sample.boot_head_sha }),
+          ...(sample.uptime_s === undefined ? {} : { uptime_s: sample.uptime_s }),
+          child_processes: children,
+        },
+      });
     } catch (e) {
       log(SERVE_MEMORY_ESCALATION_FAILED_STEP, { reason: String((e as Error)?.message ?? e) });
     }

@@ -1,6 +1,6 @@
 import { recordRepositoryFlowChecks, recordRepositoryFlowHistory } from "./repository-flow-history.js";
 import { type RecoveryObservation } from "./pr-recovery-record.js";
-import { PR_RECOVERY_HISTORY_SLICE, prRecoveryRecorder, type PrRecoveryHistory } from "./pr-recovery-recorder.js";
+import { PR_RECOVERY_HELD_STEP, PR_RECOVERY_HISTORY_SLICE, prRecoveryRecorder, type PrRecoveryHistory } from "./pr-recovery-recorder.js";
 import { hasNonBotAuthor, namePathLanding, type DependencyMainIdentity } from "./dependency-main-identity.js";
 import { FIX_CLAIM_YIELDED_STEP } from "./adaptive-wip.js";
 import { fixLearningsRoundsToGreen } from "./fix-rounds-to-green.js";
@@ -156,8 +156,9 @@ import {
   ownFilesHoldAtHead, securityArmRefusalAtHead, securityHoldReason, securityPolicyCause, type SecurityArmRefusal,
 } from "./pr-blocker.js";
 import { tornLineCouldBeStep } from "./draft-routing.js";
-import { RECOVERY_STEPS, readRecoveryRecords, recoveryEscalationGate, recoveryRecordFor, recoveryTransition,
-  type RecoveryFailure, type RecoveryKey } from "./pr-recovery-record.js";
+import { RECOVERY_STEPS, fencedRecoveryAction, matchesRecoveryPr, readRecoveryRecords, recoveryEscalationGate,
+  recoveryRecordFor, recoveryTransition, type RecoveryAction, type RecoveryFailure, type RecoveryKey,
+  type RecoveryOperationReceipt, type RecoveryPrRead } from "./pr-recovery-record.js";
 import { clockFromMillisFn, fixedClock, systemClock, type Clock } from "./clock.js";
 import { isWorkerProviderId, type Config, type WorkerProviderId, fixStrikeCap, overflowFallbackRefusal } from "./config.js";
 import { STICKY_REVIEWER_STEP, stickyReviewerExclusion } from "./review-sticky-provider.js";
@@ -2552,6 +2553,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "fixDispatchFleetHold", // W1-T11168
   "fixDispatchCauseProbe", // W1-T13750
   "readLiveState",
+  "readRecoveryPr",
   "readCommitParents", // W1-T15162
   "terminalFixStandDown",
   "readyTerminalFixHistory",
@@ -3329,6 +3331,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "fixDispatchCauseProbe"
   | "strikeLadder"
   | "readLiveState"
+  | "readRecoveryPr"
   | "readCommitParents"
   | "terminalFixStandDown"
   | "readyTerminalFixHistory"
@@ -3819,6 +3822,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   const inflightDir = join(config.root, "state", "inflight");
   const issues = issuesImpl ?? ghIssueGateway(owner, repo);
   const openEscalationIssues = issuesImpl ?? ghIssueGatewayAsync(owner, repo);
+  const freshOpenEscalationIssues = issuesImpl ?? ghIssueGatewayAsync(owner, repo, { exec: args => ghTextAsync(args, { fresh: true }) });
+  const readCommitParentShas = async (sha: string) => {
+    const body = await paceGhEntry(pacer, isGhRateLimitError, () => readJsonImpl(["api", `repos/${owner}/${repo}/git/commits/${sha}`])) as
+      { parents?: Array<{ sha?: unknown }> } | undefined;
+    const parents = body?.parents;
+    if (!Array.isArray(parents)) return undefined;
+    return parents.flatMap(p => (typeof p?.sha === "string" ? [p.sha] : []));
+  };
   const primaryShadowOptions = { owner, repo, ledgerPath, runId, issues: issuesImpl,
     clock: clockFromMillisFn(nowMsImpl), readPrState: ghLiveState,
     selection: () => {
@@ -4356,9 +4367,23 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     },
     reconcilePrimaryShadowAlert: () => maintainPrimaryShadowAlert(primaryShadowAlerts.reconcile).catch(primaryShadowAlertFailed),
     observePrRecoveries: prRecoveryRecorder(ledgerPath, prRecoveryHistory).observe,
+    readRecoveryPr: async (pr) => {
+      if (pr.repo.toLowerCase() !== `${owner}/${repo}`.toLowerCase()) return undefined;
+      const body = await readJsonImpl(["api", `repos/${owner}/${repo}/pulls/${pr.pr_number}`], { fresh: true, alone: true }) as {
+        number?: number; state?: string; merged?: boolean; mergeable?: boolean | null; mergeable_state?: string;
+        head?: { sha?: string }; base?: { sha?: string; repo?: { full_name?: string } };
+      } | undefined;
+      if (!body || typeof body.number !== "number" || typeof body.base?.repo?.full_name !== "string" ||
+          typeof body.head?.sha !== "string" || typeof body.base.sha !== "string" || typeof body.merged !== "boolean" ||
+          (body.state !== "open" && body.state !== "closed")) return undefined;
+      const head = body.head.sha.toLowerCase();
+      return { repo: body.base.repo.full_name, pr_number: body.number, state: body.merged ? "merged" : body.state,
+        conflicted: body.mergeable === false || body.mergeable_state === "dirty",
+        head_sha: head, base_sha: body.base.sha.toLowerCase(), readHeadParents: () => readCommitParentShas(head) };
+    },
     reviewProductPlanPulls: deps.productionProgressJudge && repoMode === "live" && repo === "remudero" && repo === localRepoName
       ? productPlanReviewSweep(deps, readJsonImpl, reviewCommandImpl) : undefined,
-    readOpenEscalations: () => openEscalationIssues.listOpen?.(NEEDS_HUMAN_LABEL) ?? [],
+    readOpenEscalations: fresh => (fresh ? freshOpenEscalationIssues : openEscalationIssues).listOpen?.(NEEDS_HUMAN_LABEL) ?? [],
     fixProgressJudge: effectsProgressJudge,
     readHostedProofResults: (headSha, proofs) => readHostedFixProofResults({ owner, repo, headSha, proofs },
       { json: readJsonImpl, text: ghTextAsync }),
@@ -6822,13 +6847,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     },
 
     // W1-T15162 — GitHub's own parent list of one commit; a read without one is unreadable, never "no parents".
-    readCommitParents: async (_pr, sha) => {
-      const body = await paceGhEntry(pacer, isGhRateLimitError, () => readJsonImpl(["api", `repos/${owner}/${repo}/git/commits/${sha}`])) as
-        { parents?: Array<{ sha?: unknown }> } | undefined;
-      const parents = body?.parents;
-      if (!Array.isArray(parents)) return undefined;
-      return parents.flatMap((p) => (typeof p?.sha === "string" ? [p.sha] : []));
-    },
+    readCommitParents: (_pr, sha) => readCommitParentShas(sha),
 
     // W1-T2752 — the outer, synchronous admission seam `runSweep` consults before EITHER
     // dispatch surface invokes `dispatchFix`. Both share the history hold and the same head index.
@@ -20801,9 +20820,13 @@ export interface SweepDeps {
   /** Awaited once per effects instance; unknown selection never closes a shadow notice. */
   reconcilePrimaryShadowAlert?: () => Promise<void>;
   observePrRecoveries?: (observations: readonly RecoveryObservation[]) => void;
+  readRecoveryPr?: (pr: Pick<RecoveryKey, "repo" | "pr_number">) => Promise<(RecoveryPrRead & {
+    conflicted?: boolean;
+    readHeadParents?: () => Promise<readonly string[] | undefined>;
+  }) | undefined>;
   reviewProductPlanPulls?: (mayStart: () => boolean) => Promise<void>;
   /** One shared open needs-human snapshot per pass; missing or unreadable fails toward fixing. */
-  readOpenEscalations?: () => OpenIssue[] | Promise<OpenIssue[]>;
+  readOpenEscalations?: (fresh?: true) => OpenIssue[] | Promise<OpenIssue[]>;
   fixProgressJudge?: FixProgressJudge;
   readHostedProofResults?: HostedFixProofReader;
   /** W1-T9970 test seam: the running reviewer image. Default {@link readRuntimeImageSha}. */
@@ -29318,7 +29341,11 @@ const RECOVERY_ACTION: Record<Disposition, string> = {
 
 const RECOVERY_BLOCKER = { review: "review-failed", ci: "own-red", conflict: "conflict" } as const;
 let recoveryDecisionHistory: EscalationTriageHistoryReader | undefined;
+type RecoveryVerificationTurn = { at: number; next?: { deps: SweepDeps; at: number } };
+const recoveryVerificationInFlight = new Map<string, RecoveryVerificationTurn>();
 type RecoveryHold = { recovery_owner: string; recovery_deadline_at: string | null; reason: string };
+type ReadRecoveries = NonNullable<ReturnType<typeof readRecoveryRecords>>;
+type RecordedRecovery = NonNullable<ReturnType<typeof recoveryRecordFor>>;
 
 async function recoveryEscalationRecords(ledgerPath: string) {
   recoveryDecisionHistory ??= createEscalationTriageHistoryReader({ parseAll: true, slice: {
@@ -29328,13 +29355,139 @@ async function recoveryEscalationRecords(ledgerPath: string) {
   if (!read.ok || !read.liveFileRead || read.unread.length > 0 || read.unclassified.length > 0 ||
       read.coldExcluded !== undefined || (read.tornLines === undefined ? read.torn > 0
         : read.tornLines.some(line => tornLineCouldBeStep(line, RECOVERY_STEPS)))) return undefined;
-  return readRecoveryRecords(read.rows);
+  return readRecoveryRecords(read.rows, { allowUnidentifiedOpenings: true });
+}
+
+function recordedRecoveryGate(records: ReadRecoveries, record: RecordedRecovery, nowMs: number): ReturnType<typeof recoveryEscalationGate> {
+  const gate = recoveryEscalationGate(record, nowMs);
+  // An unidentified opening makes ownership unreliable, but the intact record and receipt history still fence paging.
+  if (records.unidentifiedOpening && !record.terminal) return { kind: "escalate" };
+  const wake_at = record.opened?.wake_at;
+  if (gate.kind === "defer" && !gate.acted && !gate.delivered && record.woke && wake_at && gate.deadline_at) {
+    const wake = recoveryTransition(record.key, { step: "pr.recovery.woke", at: record.woke.at }, wake_at);
+    const attempts = [...(record.operations?.values() ?? [])].filter(receipt =>
+      receipt.transition_id === wake.transition_id && receipt.action === "update-branch");
+    if (attempts.length && attempts.every(receipt => receipt.phase === "stale" || receipt.phase === "unobservable")) {
+      return { kind: "wake", owner: gate.owner, action: record.opened!.action, wake_at, deadline_at: gate.deadline_at };
+    }
+  }
+  return gate;
 }
 
 function recoveryPrIdentity(pr: Pick<OpenPrView, "prUrl" | "prNumber">): { repo: string; pr_number: number } | undefined {
   const key = prUrlKey(pr.prUrl)?.toLowerCase();
   const suffix = `#${pr.prNumber}`;
   return key?.endsWith(suffix) ? { repo: key.slice(0, -suffix.length), pr_number: pr.prNumber } : undefined;
+}
+
+async function withRecoveryLock<T>(ledgerPath: string, work: () => Promise<T>, busy: (reason: string) => T): Promise<T> {
+  const lock = new DatabaseSync(join(dirname(ledgerPath), "pr-recovery.lock.sqlite"), { timeout: 0 });
+  try {
+    try {
+      lock.exec("BEGIN IMMEDIATE");
+    } catch (error) {
+      const reason = String(error);
+      return busy(reason);
+    }
+    return await work();
+  } finally {
+    lock.close();
+  }
+}
+
+type RecoveryAttempt = {
+  action: Extract<RecoveryAction, "update-branch" | "escalate">;
+  transitionId: string;
+  baseSha?: string;
+  act?: () => unknown | Promise<unknown>;
+};
+
+async function settleRecordedRecovery(deps: SweepDeps, records: ReadRecoveries, record: RecordedRecovery,
+  attempt: RecoveryAttempt, taskId?: string,
+) {
+  const key = record.key;
+  const prUrl = `https://github.com/${key.repo}/pull/${key.pr_number}`;
+  const pr = { prNumber: key.pr_number, prUrl, headSha: key.head_sha, taskId };
+  const at = deps.now?.() ?? systemClock.now();
+  const readPr = async () => deps.readRecoveryPr?.(key);
+  const write = (row: { step: string } & Record<string, unknown>) => {
+    const line = { ...row, run_id: deps.runId, task_id: escalationTaskIdFor(pr),
+      pr_url: prUrl, ts: clockFromMillisFn(() => at).iso() };
+    if (!appendLedgerWhole(deps.ledgerPath, line)) throw new Error(`recovery receipt ${row.step} was not written whole`);
+  };
+  const receipt = await fencedRecoveryAction(record, {
+    ...attempt, readPr, priorReceipts: record.operations, writeReceipt: write, nowMs: at,
+    readPostcondition: async () => {
+      switch (attempt.action) {
+        case "escalate": {
+          const issues = await deps.readOpenEscalations?.(true);
+          return issues?.find(issue => prUrlKey(escalationBodyInLegacyOrder(issue.body))?.toLowerCase() === `${key.repo}#${key.pr_number}` &&
+            escalationHeadSha(issue.body) === key.head_sha && escalationIssueCause(issue.body) === key.failure_class)?.url;
+        }
+        case "update-branch": {
+          const base = attempt.baseSha ?? record.evidence?.base_sha;
+          const live = await readPr();
+          if (!live || !matchesRecoveryPr(key, live) || live.head_sha === key.head_sha) return undefined;
+          const parents = await live.readHeadParents?.();
+          return parents?.length === 2 && parents[0] === key.head_sha && parents[1] === base ? live.head_sha : undefined;
+        }
+      }
+    },
+  });
+  if (receipt?.phase === "applied" && receipt.evidence !== undefined && !record.terminal) {
+    const escalated = receipt.action === "escalate";
+    const evidence = escalated ? receipt.evidence : `observed head ${receipt.evidence}`;
+    const issue = escalated ? /\/issues\/(\d+)$/.exec(evidence)?.[1] : undefined;
+    const outcome = escalated ? "escalated_to_human" : "superseded_by_head";
+    const acted = recoveryTransition(key, { step: "pr.recovery.acted", action: receipt.action, outcome: evidence },
+      JSON.stringify([receipt.base_sha, receipt.action, receipt.transition_id]));
+    if (!records.seen.has(acted.transition_id)) {
+      if (!escalated) {
+        write({ step: "sweep.strike_ladder.refreshed", pr_number: key.pr_number, head_sha: key.head_sha,
+          old_head: key.head_sha, main_sha: receipt.base_sha });
+      }
+      write(acted);
+    }
+    write(recoveryTransition(key, { step: "pr.recovery.terminal", outcome, evidence,
+      ...(issue === undefined ? {} : { issue_number: Number(issue) }) }, JSON.stringify([outcome, evidence])));
+    record.terminal = outcome;
+  }
+  return receipt;
+}
+
+function verifyPendingRecoveries(deps: SweepDeps, passStartedAt: number): void {
+  if (!deps.readRecoveryPr || deps.repairAdmissionSurface === "light") return;
+  const active = recoveryVerificationInFlight.get(deps.ledgerPath);
+  if (active) {
+    if (passStartedAt > (active.next?.at ?? active.at)) active.next = { deps, at: passStartedAt };
+    return;
+  }
+  const turn: RecoveryVerificationTurn = { at: passStartedAt };
+  recoveryVerificationInFlight.set(deps.ledgerPath, turn);
+  const needsRead = (receipt: RecoveryOperationReceipt, record: RecordedRecovery) =>
+    (receipt.ts === undefined || Date.parse(receipt.ts) < passStartedAt) &&
+    (receipt.phase === "pending" || (receipt.phase === "applied" && !record.terminal));
+  const outstanding = (records: ReadRecoveries | undefined) => [...(records?.records.values() ?? [])]
+    .filter(record => [...(record.operations?.values() ?? [])].some(receipt => needsRead(receipt, record)));
+  void new Promise<void>(resolve => setImmediate(resolve)).then(async () => {
+    if (outstanding(await recoveryEscalationRecords(deps.ledgerPath)).length === 0) return;
+    await withRecoveryLock(deps.ledgerPath, async () => {
+      const records = await recoveryEscalationRecords(deps.ledgerPath);
+      if (!records) return;
+      for (const record of outstanding(records)) for (const receipt of record.operations?.values() ?? []) {
+        if (receipt.action !== "update-branch" && receipt.action !== "escalate") continue;
+        if (!needsRead(receipt, record) || receipt.base_sha === null) continue;
+        await settleRecordedRecovery(deps, records, record, {
+          action: receipt.action, transitionId: receipt.transition_id, baseSha: receipt.base_sha,
+        });
+      }
+    }, reason => deps.log?.(PR_RECOVERY_HELD_STEP, { reason: `operation verification lock: ${reason}` }));
+  }).catch((error: unknown) => {
+    deps.log?.(PR_RECOVERY_HELD_STEP, { reason: `operation verification: ${String(error)}` });
+  }).finally(() => {
+    recoveryVerificationInFlight.delete(deps.ledgerPath);
+    if (turn.next) verifyPendingRecoveries(turn.next.deps, turn.next.at);
+  });
 }
 
 async function runSweepPinned(
@@ -29406,68 +29559,80 @@ async function runSweepPinned(
       if (!prIdentity) return sweepDeps.escalate(pr, reason, question);
       const key: RecoveryKey = { ...prIdentity, head_sha: pr.headSha.toLowerCase(), failure_class: cause };
       const decide = async (): Promise<RecoveryHold | undefined> => {
-        const readGate = async () => {
-          const records = await recoveryEscalationRecords(sweepDeps.ledgerPath).catch((error: unknown) => {
-            console.error(`pull request recovery escalation history unreadable for ${pr.prUrl}: ${String(error)}`);
-            return undefined;
-          });
-          return recoveryEscalationGate(recoveryRecordFor(records, key), deps.now?.() ?? systemClock.now());
-        };
-        const takeGate = async (gate: Awaited<ReturnType<typeof readGate>>): Promise<RecoveryHold | undefined> => {
+        const readRecords = () => recoveryEscalationRecords(sweepDeps.ledgerPath).catch((error: unknown) => {
+          console.error(`pull request recovery escalation history unreadable for ${pr.prUrl}: ${String(error)}`);
+          return undefined;
+        });
+        const defer = (gate: Extract<ReturnType<typeof recoveryEscalationGate>, { kind: "defer" }>): RecoveryHold =>
+          ({ recovery_owner: gate.owner, recovery_deadline_at: gate.deadline_at, reason: gate.delivered
+            ? "the recovery record already names a needs-human issue"
+            : gate.acted ? `recovery owner ${gate.owner} acted after the wake`
+              : `recovery owner ${gate.owner} has the escalation through ${gate.deadline_at ?? "an unmeasured deadline"}` });
+        const takeGate = async (records: ReadRecoveries, record: RecordedRecovery): Promise<RecoveryHold | undefined> => {
           const at = deps.now?.() ?? systemClock.now();
+          const gate = recordedRecoveryGate(records, record, at);
+          if (gate.kind === "defer") return defer(gate);
           const write = (row: ReturnType<typeof recoveryTransition>) => appendLine(deps.ledgerPath, {
             run_id: deps.runId, task_id: escalationTaskIdFor(pr), pr_url: pr.prUrl, ts: clockFromMillisFn(() => at).iso(), ...row,
           });
           if (gate.kind === "escalate") {
-            if (!gate.missed) {
-              await sweepDeps.escalate(pr, reason, question);
-              return;
-            }
-            let delivered = false;
-            await sweepDeps.escalate(pr, reason, question, url => {
-              const issue = /\/issues\/(\d+)$/.exec(url)?.[1];
-              write(recoveryTransition(key, { step: "pr.recovery.terminal", outcome: "escalated_to_human",
-                evidence: url, ...(issue === undefined ? {} : { issue_number: Number(issue) }) },
-              JSON.stringify(["escalated_to_human", url])));
-              delivered = true;
-            });
-            if (delivered) return;
-            return { recovery_owner: gate.missed.owner, recovery_deadline_at: gate.missed.deadline_at,
-              reason: "recovery deadline missed and needs-human delivery is pending" };
+            const deadline = gate.missed?.deadline_at ?? record.opened!.deadline_at;
+            const { transition_id } = recoveryTransition(key, { step: "pr.recovery.terminal",
+              outcome: "escalated_to_human", evidence: reason }, record.opened!.observed_at);
+            const receipt = await settleRecordedRecovery(deps, records, record, {
+              action: "escalate", transitionId: transition_id,
+              // Recovery uses the needs-human delivery route. Its acknowledgement is only a hint to the writer.
+              act: () => sweepDeps.escalate(pr, reason, { ...question, cause }, () => {}),
+            }, pr.taskId);
+            if (receipt?.phase === "applied") return;
+            return { recovery_owner: record.opened!.owner, recovery_deadline_at: deadline,
+              reason: receipt?.reason ?? "needs-human delivery is pending" };
           }
           const fields = { recovery_owner: gate.owner, recovery_deadline_at: gate.deadline_at };
-          if (gate.kind === "defer") return { ...fields, reason: gate.delivered
-            ? "the recovery record already names a needs-human issue"
-            : gate.acted ? `recovery owner ${gate.owner} acted after the wake`
-              : `recovery owner ${gate.owner} has the escalation through ${gate.deadline_at ?? "an unmeasured deadline"}` };
-          write(recoveryTransition(key, { step: "pr.recovery.woke", at: clockFromMillisFn(() => at).iso(),
-            action: gate.action, deadline_at: gate.deadline_at }, gate.wake_at));
+          if (deps.repairAdmissionSurface === "light" && !deps.updateBranch) {
+            return { ...fields, reason: "the recovery wake is waiting for the full sweep" };
+          }
+          const wake = recoveryTransition(key, { step: "pr.recovery.woke", at: clockFromMillisFn(() => at).iso(),
+            action: gate.action, deadline_at: gate.deadline_at }, gate.wake_at);
+          if (!records.seen.has(wake.transition_id)) write(wake);
           const blocker = RECOVERY_BLOCKER[cause];
           const windowMs = Date.parse(gate.deadline_at) - Date.parse(gate.wake_at);
           const outcome = await applyStrikeLadder(pr, { blocker, owner: gate.owner, ageMs: windowMs + at - Date.parse(gate.wake_at) + 1,
-            deadlineMs: windowMs, noOp: pr.repeatedFixRefusal !== undefined, strikeOwned: false, recoveryWake: true });
-          if (ladderActedPrs.has(pr.prNumber)) {
-            write(recoveryTransition(key, { step: "pr.recovery.acted", action: gate.action, outcome }, `wake:${gate.wake_at}`));
-          }
+            deadlineMs: windowMs, noOp: pr.repeatedFixRefusal !== undefined, strikeOwned: false,
+            recoveryWake: async (baseSha, act) => {
+              const receipt = await settleRecordedRecovery(deps, records, record, {
+                action: "update-branch", transitionId: wake.transition_id, baseSha, act,
+              }, pr.taskId);
+              return receipt?.phase === "applied" ? undefined : receipt?.reason ?? "recovery update is pending";
+            } });
           return { ...fields, reason: `recovery woke ${gate.owner}: ${outcome}` };
         };
-        const gate = await readGate();
-        const next = gate.kind === "wake" ? gate : gate.kind === "escalate" ? gate.missed : undefined;
-        if (!next) return takeGate(gate);
-        // The recorder and other sweep processes read and write the same receipts under this lock.
-        let lock: DatabaseSync | undefined;
-        try {
-          lock = new DatabaseSync(join(dirname(deps.ledgerPath), "pr-recovery.lock.sqlite"), { timeout: 0 });
-          try {
-            lock.exec("BEGIN IMMEDIATE");
-          } catch (error) {
-            return { recovery_owner: next.owner, recovery_deadline_at: next.deadline_at,
-              reason: `the recovery record could not be claimed: ${String(error)}` };
-          }
-          return await takeGate(await readGate());
-        } finally {
-          lock?.close();
+        const records = await readRecords();
+        if (!records) {
+          return { recovery_owner: "unknown", recovery_deadline_at: null, reason: "recovery operation history is unreadable" };
         }
+        const record = recoveryRecordFor(records, key);
+        if (!record) {
+          if (records.unidentifiedOpening) {
+            return { recovery_owner: "unknown", recovery_deadline_at: null, reason: "recovery ownership history is unreadable" };
+          }
+          await sweepDeps.escalate(pr, reason, question);
+          return;
+        }
+        const gate = recordedRecoveryGate(records, record, deps.now?.() ?? systemClock.now());
+        if (gate.kind === "defer") return defer(gate);
+        if (gate.kind === "escalate" && !gate.missed && !record.terminal && record.operations === undefined &&
+            record.opened!.owner.toLowerCase() === "none") {
+          await sweepDeps.escalate(pr, reason, question);
+          return;
+        }
+        const hold = (reason: string) => ({ recovery_owner: record.opened!.owner,
+          recovery_deadline_at: record.woke?.deadline_at ?? record.opened!.deadline_at, reason });
+        return withRecoveryLock(deps.ledgerPath, async () => {
+          const current = await readRecords();
+          const locked = recoveryRecordFor(current, key);
+          return current && locked ? takeGate(current, locked) : hold("recovery operation history is unreadable");
+        }, reason => hold(`the recovery record could not be claimed: ${reason}`));
       };
       const held = await decide();
       if (held) recoveryHolds.set(recoverySubject(pr, cause), held);
@@ -31291,7 +31456,7 @@ async function runSweepPinned(
   // An unanswered escalation enters the repair ladder after its own operator response window expires.
   interface SloContext {
     blocker: PrBlocker; owner: string; ageMs: number; deadlineMs: number | undefined; noOp: boolean; strikeOwned: boolean;
-    held?: string; recoveryWake?: true;
+    held?: string; recoveryWake?: (baseSha: string, act: () => Promise<void>) => Promise<string | undefined>;
   }
   const applyStrikeLadder = async (pr: OpenPrView, slo?: SloContext): Promise<string> => {
     const row = { run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", pr_number: pr.prNumber, head_sha: pr.headSha };
@@ -31331,7 +31496,7 @@ async function runSweepPinned(
         taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha, mainSha: mainRepair?.sha });
       if (slo) {
         const unavailable: SloRung[] = [];
-        if (slo.recoveryWake) unavailable.push("digest");
+        if (slo.recoveryWake) unavailable.push("digest", "rebuild");
         if (mainRepair === undefined || input.refreshedAtMainTip || !currentMergeBaseSha ||
             currentMergeBaseSha === mainRepair.sha || !deps.updateBranch) unavailable.push("refresh");
         if (!effects || pr.taskId === undefined || input.requeueable !== true || (!deps.fixProgressJudge && rebuilds >= 2)) unavailable.push("rebuild");
@@ -31360,6 +31525,23 @@ async function runSweepPinned(
       if (!deps.fixProgressJudge && decision.rung === "rebuild" && rebuiltOnUtcDay(rungHistory, now)) {
         decision = { rung: "digest", reason: "strike ladder digest: a rebuild already ran for this task today (UTC); one per task per day" };
       }
+      if (slo?.recoveryWake) {
+        const updateBranch = deps.updateBranch;
+        if (decision.rung !== "refresh" || !mainRepair || !updateBranch) return hold(decision.reason);
+        const mainSha = mainRepair.sha;
+        const result = await slo.recoveryWake(mainSha, async () => {
+          ladderUpdatedPrs.add(pr.prNumber);
+          recordForcedRefresh(deps, pr, "strike-ladder");
+          const outcome = await updateBranch(pr);
+          if (outcome === "conflict") {
+            record("sweep.strike_ladder.held", { reason: hold("refresh did not take: conflict"),
+              refresh_outcome: outcome, main_sha: mainSha });
+          }
+        });
+        if (result !== undefined) return hold(result);
+        ladderActedPrs.add(pr.prNumber);
+        return decision.reason;
+      }
       const live = await deps.readLiveState?.(pr);
       if (live?.ok !== true || live.state?.toUpperCase() !== "OPEN") return hold("fresh OPEN state unreadable or PR is terminal");
       if (!live.headSha || live.headSha !== pr.headSha) return hold("fresh head unreadable or head moved");
@@ -31371,7 +31553,6 @@ async function runSweepPinned(
         if (outcome === "conflict") {
           // A conflict cannot clear by refreshing again; only a rebuild from main (or a human) can.
           record("sweep.strike_ladder.held", { reason: hold("refresh did not take: conflict"), refresh_outcome: outcome, main_sha: mainRepair!.sha });
-          if (slo?.recoveryWake) return hold("refresh did not take: conflict");
           decision = decideStrikeLadderRung({ ...input, refreshedAtMainTip: true });
           if (!deps.fixProgressJudge && decision.rung === "rebuild" && rebuiltOnUtcDay(rungHistory, now)) {
             decision = { rung: "digest", reason: "strike ladder digest: a rebuild already ran for this task today (UTC); one per task per day" };
@@ -31463,7 +31644,6 @@ async function runSweepPinned(
         ladderActedPrs.add(pr.prNumber);
         return reason;
       }
-      if (slo?.recoveryWake) return hold(decision.reason);
       const listedIssues = strikeLadderRows.filter(r =>
         (r.step === "sweep.strike_ladder.digest_opened" || r.step === "sweep.strike_ladder.digest_appended") &&
         r.pr_number === pr.prNumber && r.cause_key === causeKey && typeof r.issue_url === "string")
@@ -32361,12 +32541,21 @@ async function runSweepPinned(
       if (pr.mergeState === "dirty") observeCause("conflict");
       if (isBlockedCi(pr)) observeCause("ci");
       if (pr.reviewState === "failure") observeCause("review");
+      const live = failures.some(failure => failure.failureClass === "ci" || failure.failureClass === "review" ||
+        failure.failureClass === "conflict") && pr.rollupUnreadable !== true && !blockerReadFailure
+        ? await deps.readRecoveryPr?.(recoveryPr).catch((error: unknown) => {
+          log(PR_RECOVERY_HELD_STEP, { pr_number: pr.prNumber, reason: `evidence read: ${String(error)}` });
+          return undefined;
+        }) : undefined;
+      const pair = live?.state === "open" && matchesRecoveryPr(recoveryPr, live) && live.head_sha === pr.headSha.toLowerCase()
+        ? { head_sha: live.head_sha, base_sha: live.base_sha, observed_at: clockFromMillisFn(deps.now ?? systemClock.now).iso() }
+        : undefined;
       recoveryObserved.set(`${recoveryPr.repo}#${pr.prNumber}`, armOutcome === "direct-merged" ? {
         ...recoveryPr, state: "merged", atMs: now, evidence: `direct-merged ${pr.prUrl} at ${pr.headSha}`,
       } : {
         ...recoveryPr, state: "open", head_sha: pr.headSha, evidence: shownReason,
         ...(pr.rollupUnreadable === true || blockerReadFailure ? {} : {
-          failures,
+          failures, pair, conflictPair: live?.conflicted === true ? pair : undefined,
         }),
       });
     }
@@ -38140,7 +38329,10 @@ async function runSweepPinned(
         : "review admissions stopped — re-derived next pass"), undefined, holdClass);
   }
 
-  if (!deps.dryRun) deps.observePrRecoveries?.([...recoveryObserved.values()]);
+  if (!deps.dryRun && deps.observePrRecoveries) {
+    deps.observePrRecoveries([...recoveryObserved.values()]);
+    verifyPendingRecoveries(deps, now);
+  }
 
   const summary: SweepSummary = {
     total: openPrs.length + memoryHeld.length,
@@ -40419,7 +40611,7 @@ async function runSweepLightPassCore(
   const readOpenEscalations = deps.readOpenEscalations;
   let openEscalations: Promise<OpenIssue[]> | undefined;
   if (readOpenEscalations) deps = { ...deps,
-    readOpenEscalations: () => openEscalations ??= Promise.resolve().then(readOpenEscalations) };
+    readOpenEscalations: (fresh) => fresh ? readOpenEscalations(true) : openEscalations ??= Promise.resolve().then(() => readOpenEscalations()) };
   if (!deps.restartAdmission && reviewIntakeHeldBy() === undefined) lightPassRefillsClosed = false;
   // W1-T526/W1-T2792 — THE QUEUE-ADMISSION RULE. The light pass admits at most the existing `reviewLanes` semantic width, never the old hidden hard-coded one. Every other PR's own
   // `deps.actionable` is wrapped so its disposition is still reconciled and its loss attributable.

@@ -31,6 +31,7 @@ import {
   ciFrictionRungOrigin,
   conflictRemedyFile,
   locateCiFrictionOwner,
+  remedyProofSuite,
   ownerSearchTerms,
   reviewStatusWithoutMechanism,
   coverageRefusalWithoutMechanism,
@@ -1992,6 +1993,17 @@ export function gitCiFrictionOwnerSearch(git: CiFrictionGit, refName = "origin/m
       return new Set([...added].flatMap(([commit, paths]) => before.has(commit) ? [] : paths));
     },
     readSource: (file) => git(["show", `${pinned()}:${file}`]),
+    testFilesContaining: (term) => {
+      const source = pinned();
+      try {
+        return git(["grep", "--no-color", "-l", "-z", "-F", "-e", term, source, "--", ":(glob)test/**/*.test.ts"])
+          .split("\0").filter(path => path.startsWith(`${source}:`)).map(path => path.slice(source.length + 1));
+      } catch (error) {
+        const failure = error as { status?: number; stderr?: unknown };
+        if (failure.status !== 1 || String(failure.stderr ?? "").trim()) throw error;
+        return [];
+      }
+    },
     addedByPr: (file) => {
       if (!addedBy.has(file)) {
         // The oldest commit adding the path; a squash merge's subject ends `(#N)`.
@@ -2450,6 +2462,7 @@ export interface CiFrictionDraft {
   price: CiFrictionCausePrice;
   rung: number;
   owner: CiFrictionOwner;
+  proofSuite?: string;
   rounds: readonly GardenRemedyRound[];
   prior?: Extract<CiFrictionCauseState, { state: "draft" }>["prior"];
 }
@@ -2552,7 +2565,7 @@ export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, pric
   if (owner.files.some(file => file.startsWith(WORKFLOW_DIR))) throw new Error(`ci-friction shard: ${owner.files.join(", ")} names a ${WORKFLOW_DIR} file as the remedy's owner`);
   const key = ciFrictionCauseKey(price.cause);
   const origin = ciFrictionRungOrigin(key, rung);
-  const testPath = newTestPath(ciFrictionShardStem(key), [owner.files[0]!], "ci-friction-gardener");
+  const testPath = draft.proofSuite ?? newTestPath(ciFrictionShardStem(key), [owner.files[0]!], "ci-friction-gardener");
   const census = key === "fix_refusal:census-precheck";
   const conflict = price.cause.kind === "conflict";
   const spending = isPreopenCause(key) ? "spending another model round" : "dispatching a fix round";
@@ -2564,7 +2577,7 @@ export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, pric
     // One owner file: the most implicated. The rationale names every candidate the search found. A conflict names the scripts
     // that open its file too: four builds of W1-T10603 stopped because its record left them out.
     files: [...(conflict ? owner.files : [owner.files[0]!]), testPath],
-    ...(conflict ? { spans: true } : {}),
+    ...(conflict || draft.proofSuite !== undefined ? { spans: true } : {}),
     cost: price.minutes,
     costPopulation: priced.map((p) => p.minutes),
     acceptance: conflict ? [{
@@ -2605,6 +2618,7 @@ export function ciFrictionShardYaml(draft: CiFrictionDraft, taskId: string, pric
       guard: true, // W1-T14924: an unhealed failure dispatches its fix round today
     }] },
     note: `Filed by the ci-friction gardener (W1-T4435) at rung ${rung}. MACHINE-AUTHORED — the machine-filing judge releases it or escalates it to a person. After its build merges, the gardener measures ${key}'s share of all ${isPreopenCause(key) ? "pre-open" : "fix"} rounds in equal windows before and after; a share that does not fall reopens the cause at rung ${rung + 1}.` +
+      (draft.proofSuite === undefined ? "" : ` Add the remedy proof to the existing suite ${draft.proofSuite}.`) +
       (conflict ? " The regression must merge two real git branches that each add an entry; the after-window measurement shows whether the conflicts stopped."
         : census ? " The regression must execute the diagnosed failure through the real owner path and retain a control that a healthy branch finding is still refused; class-wide cost observations and after-window measurement remain unchanged."
         : " The regression must replay one recorded round of this cause through the real owner path; the after-window measurement, not the regression, shows the cause's share fell."),
@@ -3287,8 +3301,9 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
       const records = sources.ledgerRecords();
       const ledgerRounds = withoutOwnRedRounds(ciFrictionRoundsFromLedger(records), { ...sources.ownerSearch,
         addedByPr: journaledAddedByPr(sources.ownerSearch, deps.stateDir, "ci-friction", deps.log).addedByPr }).kept;
+      const proofSuite = action.price.cause.kind === "conflict" ? undefined : remedyProofSuite(owner!, sources.ownerSearch);
       const contents = (sources.draftShard ?? ciFrictionShardYaml)(
-        { price: action.price, rung: action.rung, owner: owner!, rounds: remedyRoundsOf([
+        { price: action.price, rung: action.rung, owner: owner!, proofSuite, rounds: remedyRoundsOf([
           ...ledgerRounds, ...ciFrictionHandFixRounds(sources.handFixes?.().fixes ?? [], ledgerRounds,
             action.priced ?? [], sources.ownerSearch, sources.gateFireRates?.()),
         ]), prior: action.decision.prior },

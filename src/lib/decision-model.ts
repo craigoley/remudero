@@ -79,6 +79,8 @@ export interface DecisionAnsweredRow {
   shape: DecisionModelShape;
   /** W1-T12420: always {@link DECISION_MODEL_SURFACE}; readers key figures by model id and surface. */
   model_surface: ModelSurface;
+  /** Whether this judge request ran in the primary slot. Absent on non-judge requests and older receipts. */
+  served_as_primary?: boolean;
   outcome: "answered" | "refused" | "unavailable" | "failed";
   reason?: string;
   detail?: string;
@@ -359,6 +361,7 @@ export async function askDecisionModel(config: Config, request: {
   fetchImpl?: typeof fetch; clock?: Pick<Clock, "now" | "iso">; requestTimeoutMs?: number; signal?: AbortSignal;
   /** W1-T12417: a judge's shadow passes the head it judged and, where there is one, the pull request. */
   headSha?: string; prUrl?: string;
+  servedAsPrimary?: boolean;
   /** Settled replay keeps provider-controlled text out of the decision receipt. */
   includeProviderDiagnostics?: boolean;
   /** W1-T14842: a review triage's pull request changes, recorded with the head. */
@@ -371,6 +374,7 @@ export async function askDecisionModel(config: Config, request: {
     deployment: candidate.deployment, shape: candidate.shape, model_surface: DECISION_MODEL_SURFACE, outcome: "refused", served_model: null, latency_ms: null,
     reserved_usd: 0, settled_usd: 0, held_usd: 0, usage: null,
     question_count: Array.isArray(request.questions) ? request.questions.length : 0, answers: [],
+    ...(request.servedAsPrimary === undefined ? {} : { served_as_primary: request.servedAsPrimary }),
     ...(nonEmpty(request.headSha) ? { head_sha: request.headSha } : {}),
     ...(nonEmpty(request.headSha) && nonEmpty(request.prUrl) ? { pr_url: request.prUrl } : {}),
     ...(nonEmpty(request.headSha) && request.prChanges ? { pr_changes: request.prChanges } : {}),

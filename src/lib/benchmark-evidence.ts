@@ -19,6 +19,7 @@ export interface BenchmarkTerminalEvidence {
   durationMs?: number;
   billingMode?: "api" | "subscription";
   costUsd?: number;
+  costUnavailableReason?: string;
 }
 
 export interface BenchmarkEvidenceInput {
@@ -51,6 +52,8 @@ export interface BenchmarkFieldCoverage {
   observed: number;
   noTerminal: number;
   notRecorded: number;
+  excused?: number;
+  excusedReasons?: Record<string, number>;
 }
 
 export type BenchmarkCoverageField =
@@ -203,6 +206,13 @@ export function deriveBenchmarkEvidence(input: BenchmarkEvidenceInput): Benchmar
     };
     for (const field of TERMINAL_FIELDS) {
       if (observed[field]) result.coverage[field].observed += 1;
+      else if (field === "cost" && terminal.billingMode === "subscription"
+        && terminal.costUnavailableReason === "subscription-cost-not-reported") {
+        const coverage = result.coverage.cost;
+        coverage.excused = (coverage.excused ?? 0) + 1;
+        const reasons = coverage.excusedReasons ??= {};
+        reasons[terminal.costUnavailableReason] = (reasons[terminal.costUnavailableReason] ?? 0) + 1;
+      }
       else result.coverage[field].notRecorded += 1;
     }
     if (observed.servedModel && presentString(assignment.selectedModel)

@@ -5782,7 +5782,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         reviewDecisionDigest: verdict.reviewDecisionDigest,
         reviewEngineRevision: REVIEW_ENGINE_REVISION,
         reviewerCodeFreshness: restoringFreshness,
-        fetchLifecycle: () => fetchPrLifecycle(view.url),
+        fetchLifecycle: () => fetchPrLifecycleAsync(view.url),
         fetchCurrentStatus: () => reviewStatusEntryFromCombined(fetchView(combinedStatusRestArgs(owner, repo, view.headRefOid)))?.state,
         fetchCurrentStatusEntry: () => readReviewStatusEntry(owner, repo, view.headRefOid, deps.fetchView),
         fetchPublisher: deps.fetchView,

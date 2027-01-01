@@ -72,7 +72,7 @@ import type { RunResult } from "./run-result.js";
 import { assertCleanBoot, type BootAssertion } from "./env.js";
 import { classifyFailure } from "./classify.js";
 import { overdueRestartHold } from "./overdue-restart-hold.js";
-import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, DEFAULT_RESTART_BOUND_CAPS, freshnessHandover, HANDOVER_DRAINED_BUSY_REASONS, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBoundCaps, type RestartBounds } from "./deploy-judge.js";
+import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, DEFAULT_RESTART_BOUND_CAPS, freshnessAdvanceWorth, freshnessHandover, HANDOVER_DRAINED_BUSY_REASONS, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBoundCaps, type RestartBounds } from "./deploy-judge.js";
 import { EXTERNAL_DATA_VERDICT, INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
 import {
   runnableCandidates,
@@ -5567,6 +5567,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   let lastAdvanceSha: string | undefined;
   let lastAdvanceAtMs: number | undefined;
   let advancesCoalesced = 0;
+  let immaterialAdvances = 0;
   let freshnessHeld = false;
   const dirtyBlockedShas = new Set<string>();
   const completedSweeps: Array<{ outcome: SweepCycleOutcome | undefined; durationMs: number }> = [];
@@ -7258,8 +7259,9 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     let pressureEvidence: Record<string, unknown> = {};
     if (outcome.arm === "dirty" && outcome.behind && outcome.newSha) {
       const nowMs = daemonClock.now();
-      observeFreshnessAdvance(outcome.newSha, nowMs, undefined, outcome.changes);
+      const rearm = recordFreshnessRead(outcome.newSha, nowMs, undefined, outcome.changes);
       const { decision, withheldEvidence, bounds } = scoreFreshness(outcome.changes, nowMs);
+      observeFreshnessAdvance(outcome.newSha, nowMs, rearm);
       pressureEvidence = { behind: true, stale_since_ms: staleSinceMs, weight: decision.weight,
         age_pressure: decision.agePressure, pressure: decision.pressure, ...withheldEvidence };
       if (decision.pressure >= bounds.threshold.value && !dirtyBlockedShas.has(outcome.newSha)) {
@@ -7284,18 +7286,30 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     });
   };
 
-  // W1-T6093: remember observations at both the first-cycle guard and the shared decision boundary.
-  const observeFreshnessAdvance = (newSha: string, nowMs: number, heldSinceMs?: number, changes?: readonly DeployWorthChange[]): void => {
+  const recordFreshnessRead = (newSha: string, nowMs: number, heldSinceMs?: number, changes?: readonly DeployWorthChange[]): boolean => {
     staleSinceMs = Math.min(staleSinceMs ?? nowMs, heldSinceMs ?? nowMs);
     // W1-T12230: the first stale reading, and one a live edit held, date commits from it; a later-read commit, from that reading.
     const readAtMs = changeFirstReadMs.size === 0 || heldSinceMs !== undefined ? staleSinceMs : nowMs;
-    for (const change of changes ?? []) changeFirstReadMs.set(change.sha, Math.min(changeFirstReadMs.get(change.sha) ?? readAtMs, readAtMs));
-    for (const change of changes ?? []) if (!changeOwnFirstReadMs.has(change.sha)) changeOwnFirstReadMs.set(change.sha, nowMs);
-    if (newSha !== lastAdvanceSha) {
-      lastAdvanceSha = newSha;
+    let rearm = changes === undefined && newSha !== lastAdvanceSha;
+    for (const change of changes ?? []) {
+      changeFirstReadMs.set(change.sha, Math.min(changeFirstReadMs.get(change.sha) ?? readAtMs, readAtMs));
+      if (changeOwnFirstReadMs.has(change.sha)) continue;
+      changeOwnFirstReadMs.set(change.sha, nowMs);
+      rearm ||= freshnessAdvanceWorth(change).score > 0;
+    }
+    return rearm;
+  };
+
+  // W1-T10059: the range includes earlier commits. Only newly seen positive weight or an unreadable new head re-arms it.
+  const observeFreshnessAdvance = (newSha: string, nowMs: number, rearm: boolean): void => {
+    if (lastAdvanceAtMs === undefined || rearm) {
       lastAdvanceAtMs = nowMs;
       advancesCoalesced++;
+      immaterialAdvances = 0;
+    } else if (newSha !== lastAdvanceSha) {
+      immaterialAdvances++;
     }
+    lastAdvanceSha = newSha;
   };
 
   // W1-T10054: busy is only work a restart interrupts; passes and release-at-once actions are `background`. W1-T14662: `lanes` holds each live lane's run-child
@@ -7349,7 +7363,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
               withheld_unreadable: withheld.unreadable,
               ...(withheld.unparseable > 0 ? { withheld_reviews_unparseable: withheld.unparseable } : {}),
             };
-    // W1-T12230: each class's staleness runs from the first read of its earliest commit (observeFreshnessAdvance).
+    // W1-T12230: each class's staleness runs from the first read of its earliest commit (recordFreshnessRead).
     const classSinceMs: { reviewer?: number; loop?: number } = {};
     for (const change of changes ?? []) {
       const changeClass = change.changeClass ?? "loop";
@@ -7428,11 +7442,12 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   };
   const decideFreshness = (freshness: Extract<DaemonFreshness, { stale: true }>, lanes: readonly (string | undefined)[] = []): "restart" | "defer" => {
     const nowMs = daemonClock.now();
-    observeFreshnessAdvance(freshness.newSha, nowMs, freshness.staleSinceMs, freshness.changes);
+    const rearm = recordFreshnessRead(freshness.newSha, nowMs, freshness.staleSinceMs, freshness.changes);
     const staleAtMs = staleSinceMs!;
     const stall = measureLoopStalls(nowMs);
     const { decision, onceIdle, busy, busyReasons, background, withheldEvidence, adoptableLanes, bounds, handover, handoverDrain, ledgerRead } =
       scoreFreshness(freshness.changes, nowMs, lanes, stall.share);
+    observeFreshnessAdvance(freshness.newSha, nowMs, rearm);
     noteBlockedOnLoadedCode(freshness, ledgerRead);
     freshnessOutlook = { weight: decision.weight, staleSinceMs: staleAtMs };
     const expedite = deps.taskExpedite ? pendingExpedite(freshness.changes, deps.taskExpedite) : undefined;
@@ -7485,6 +7500,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
         new_sha: freshness.newSha,
         held_ms: Math.max(0, nowMs - staleAtMs),
         advances_coalesced: advancesCoalesced,
+        immaterial_advances: immaterialAdvances,
         window_ms: freshnessQuietWindow.value,
         window_reason: freshnessQuietWindow.reason,
         window_ends_at_ms: coalesced.windowEndsAtMs,
@@ -9854,7 +9870,9 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     if (freshness?.stale) {
       // Allow one cycle before freshness exit using progress instead of a timer (W1-T2965). Operator holds still win, then the next tick checks all three clocks.
       if (cyclesEntered === 0) {
-        observeFreshnessAdvance(freshness.newSha, daemonClock.now(), freshness.staleSinceMs, freshness.changes);
+        const nowMs = daemonClock.now();
+        const rearm = recordFreshnessRead(freshness.newSha, nowMs, freshness.staleSinceMs, freshness.changes);
+        observeFreshnessAdvance(freshness.newSha, nowMs, rearm);
         log("daemon.freshness_deferred", {
           old_sha: freshness.oldSha,
           new_sha: freshness.newSha,

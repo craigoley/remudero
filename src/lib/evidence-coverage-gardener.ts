@@ -149,14 +149,17 @@ function assignmentOf(row: Row, run: { taskClass?: string; risk?: string } | und
 function terminalOf(row: Row): BenchmarkTerminalEvidence {
   const tokens = obj(row.tokens);
   const durationMs = nonnegative(row.worker_duration_ms);
-  const costUsd = nonnegative(row.total_cost_usd);
   const billingMode = row.billing_mode === "api" || row.billing_mode === "subscription" ? row.billing_mode : undefined;
+  const costUsd = nonnegative(row.total_cost_usd)
+    ?? (row.lane === "isolation" && billingMode === "subscription" ? nonnegative(row.notional_cost_usd) : undefined);
+  const costUnavailableReason = row.lane === "isolation" ? str(row.cost_unavailable_reason) : undefined;
   return {
     ...(typeof row.success === "boolean" ? { success: row.success } : {}),
     servedModel: str(row.served_model) ?? null,
     tokensMeasured: nonnegative(tokens?.input) !== undefined && nonnegative(tokens?.output) !== undefined,
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(costUsd !== undefined ? { costUsd } : {}),
+    ...(costUnavailableReason ? { costUnavailableReason } : {}),
     ...(billingMode ? { billingMode } : {}),
   };
 }

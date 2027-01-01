@@ -180,19 +180,30 @@ test("W1-T20491: a directory and an absent extensionless grep target are still r
   assert.deepEqual(blockedProofChecks(root, "deploy/absent/Dockerfile"), PROOF_CHECKS);
 });
 
-test("W1-T20491: the symptom is still recorded when its failure occurs", async () => {
+test("W1-T20491: the symptom is still recorded when its failure occurs", async (t) => {
   const violations: RelintViolation[] = [
     { check: "design-invariant-proof", severity: "block", message: "design declares neither INVARIANT nor NO-INVARIANTS" },
   ];
-  const rows: { step: string; extra?: Record<string, unknown> }[] = [];
   const loop = await runRelintLoop<string>({
     lane: "triage", filedIds: ["W1-T9999"], initialPrompt: "draft", run: async () => "draft", filed: () => true,
-    lint: () => violations, log: (step, extra) => void rows.push({ step, extra }),
+    lint: () => violations, log: () => {},
   });
   assert.equal(loop.stop, "exhausted");
   assert.equal(loop.attempts, 3);
   assert.deepEqual(loop.violations.map((v) => v.check), ["design-invariant-proof"]);
   assert.match(relintRefusalMessage("triage", ["W1-T9999"], loop.violations, loop.attempts, loop.stop), /W1-T9999/);
+
+  const { rows } = await runExhaustedTriage(t);
+  const loggedRefusals = rows.filter((row) => row.step === "triage.relint_refused");
+  assert.equal(loggedRefusals.length, 1);
+  assert.equal(loggedRefusals[0].stop, "exhausted");
+});
+
+test("W1-T20642 criterion 1: the recorded symptom includes the relint refusal row", async (t) => {
+  const { rows } = await runExhaustedTriage(t);
+  const loggedRefusals = rows.filter((row) => row.step === "triage.relint_refused");
+  assert.equal(loggedRefusals.length, 1);
+  assert.equal(loggedRefusals[0].stop, "exhausted");
 });
 
 test("W1-T20611 criterion 1: the triage lane relint refusal writes its refusal ledger row", async (t) => {

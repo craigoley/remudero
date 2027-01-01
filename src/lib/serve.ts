@@ -82,7 +82,7 @@ import { heldViewKeys, runSwapProbe } from "./serve-swap-probe.js";
 import { createThreadProfileResponder } from "./serve-thread-profile.js";
 import { createViewEvents, VIEW_EVENTS_PATH, type ViewEvents } from "./view-events.js";
 import { analyticsLegacyView, captureHostModelApprovals, type HostModelApprovalConfig } from "./analytics-view.js";
-import { NAV_BADGE_NO_COMPOSITE, navBadgeView, navBadgeWithDecisions, startNavBadgeSourcePublisher, type NavBadgeScope } from "./nav-badge-view.js";
+import { INBOX_STALE_AFTER_MS, NAV_BADGE_NO_COMPOSITE, navBadgeView, navBadgeWithDecisions, startNavBadgeSourcePublisher, type NavBadgeScope } from "./nav-badge-view.js";
 import { NOW_VIEW_NAME, NOW_VIEW_VERSION, type NowViewData } from "./now-view.js";
 import { HOST_VIEW_NAME, hostLegacyView, providerPolicyConfigFromStatus, providerRoutingBody } from "./host-view.js";
 import { FEEDBACK_VIEW_NAME, feedbackLegacyView } from "./feedback-view.js";
@@ -868,6 +868,43 @@ export function withRepairLadder(route: Route, read: (nowMs: number) => RepairLa
 function runtimeHealthFor(deps: ServeDeps, nowMs: number): FleetRuntimeHealth {
   const inject = deps.fleetRuntimeHealth?.read;
   return inject ? inject(deps.fleetControlRoot, nowMs) : readFleetRuntimeHealth(deps.fleetControlRoot, nowMs);
+}
+
+function buildPortalSummaryRoute(deps: ServeDeps, panel: PanelGraphDeps): Route {
+  const unavailable = { state: "unavailable" } as const;
+  const readInbox = (nowMs: number) => {
+    try {
+      const planState = panel.readPlanSource?.()?.state;
+      if (planState === "unavailable" || planState === "stale") return unavailable;
+      const inbox = readSlowLaneInbox(panel);
+      if (inbox === undefined || inbox.snapshotKey === undefined || !inbox.persisted.complete) return unavailable;
+      const age = nowMs - Date.parse(inbox.generatedAt);
+      if (age < 0 || age > INBOX_STALE_AFTER_MS) return unavailable;
+      const counts = inbox.lanes().counts.needsYou;
+      return {
+        state: "verified", asOf: inbox.generatedAt,
+        data: { decisionCount: counts.ready + counts.drafting + counts.notReady + counts.declined },
+      } as const;
+    } catch (error) {
+      deps.log?.("serve.portal_summary_inbox_unavailable", { reason: String(error) });
+      return unavailable;
+    }
+  };
+  return {
+    method: "GET",
+    path: "/portal/v1/summary",
+    scope: "read",
+    handler: (_req, res) => {
+      const nowMs = systemClock.now();
+      const health = runtimeHealthFor(deps, nowMs);
+      // The heartbeat measures the host backing this serve process.
+      const fleet = health.state === "unknown" || !health.observedAt ? unavailable : {
+        state: "verified", asOf: health.observedAt,
+        data: { totalHosts: 1, healthyHosts: Number(health.state === "healthy"), degradedHosts: Number(health.state === "drift") },
+      };
+      responseJson(res, 200, { version: 1, fleet, inbox: readInbox(nowMs) });
+    },
+  };
 }
 
 /** W1-T2858: `GET /v1/status` gains `fleetRuntimeHealth`, the host heartbeat's runtime-contract verdict
@@ -3131,6 +3168,7 @@ function assembleServeRoutes(
     legacy: [navBadge, analyticsLegacy, inboxLegacyView(panelReadDeps), feedbackLegacyView(panelGraphDeps, readConsolePlan), hostLegacy, agentLegacyView({ scopes: navBadgeScopes })] });
   const served = { ...shadowed, legacy: shadowed.legacy.map((view) => view === navBadge ? navBadgeWithDecisions(navBadge, needsYouGates) : view) };
   const rawRoutes = [
+    buildPortalSummaryRoute(deps, panelReadDeps),
     ...makeNewPathApprovalIssuerRoutes({ binding: deps.newPathApprovalIssuer, repository: deps.assistantRepository,
       instance: deps.instances?.coreInstance ?? CORE_INSTANCE, repoRoot: deps.questionsRoot, stateRoot: deps.fleetControlRoot }),
     ...buildImprovementThreadRoutes({ stateDir: dirname(deps.ledgerPath) }),
