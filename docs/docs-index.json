@@ -920,6 +920,12 @@
       "grepHint": "Gardener overseer escalations"
     },
     {
+      "path": "docs/forensics/gateway-p99-loop-lag.md",
+      "title": "Gateway p99 loop-lag attribution",
+      "summary": "The offending histogram is identifiable, but the available profiles cannot establish what caused its elevated p99.",
+      "grepHint": "Gateway p99 loop-lag attribution"
+    },
+    {
       "path": "docs/forensics/generate-docs-index.md",
       "title": "generate-docs-index.mjs comment forensics",
       "summary": "The measured incidents, design arguments and rejected alternatives that were removed from",
