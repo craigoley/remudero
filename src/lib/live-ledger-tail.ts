@@ -1,5 +1,5 @@
 import { closeSync, fstatSync, openSync, readSync } from "node:fs";
-import { createKeptTexts } from "./ledger-union.js";
+import { createKeptTexts, offerKeptLiveRows } from "./ledger-union.js";
 
 /**
  * W1-T11210: the live ledger's rows as `readLedgerLines` would return them, kept across calls so each call
@@ -114,6 +114,8 @@ function tentative<T>(text: string, reader: LineReader<T>, keepLine?: (line: str
 
 interface TailOptions<T> {
   keepUntimed?: boolean; keepLine?: RegExp; onTorn?: () => void; onKeep?: (rows: readonly T[] | undefined) => void; keepAcrossRotation?: boolean;
+  /** Told, at each change, whether the file ends in text with no newline that is not a whole row. */
+  onUnfinished?: (unfinished: boolean) => void;
 }
 
 export function createLiveLedgerTail(path: string, retainMs: number, opts: TailOptions<Record<string, unknown>> = {}): LiveLedgerTail {
@@ -160,6 +162,7 @@ function createTail<T>(path: string, retainMs: number, opts: TailOptions<T>, rea
     pendingRow = undefined;
     withPending = undefined;
     opts.onKeep?.(undefined);
+    opts.onUnfinished?.(false);
   };
   const bytesAt = (fd: number, from: number, length: number): Buffer => {
     const out = Buffer.alloc(length);
@@ -250,6 +253,7 @@ function createTail<T>(path: string, retainMs: number, opts: TailOptions<T>, rea
         pendingBytes = Buffer.from(tailBytes);
         pendingRow = tentative(tailBytes.toString("utf8"), reader, keepLine);
         if (pendingRow && typeof pendingRow === "object") unterminatedRows.add(pendingRow);
+        opts.onUnfinished?.(pendingRow === undefined && tailBytes.toString("utf8").trim() !== "");
         withPending = undefined;
       }
       if (!pendingRow || !retained(pendingRow, cutoff, keepUntimed)) return rows;
@@ -270,11 +274,11 @@ function createTail<T>(path: string, retainMs: number, opts: TailOptions<T>, rea
 }
 
 /** W1-T11260: one tail per live ledger path, so a pass parses only bytes appended since the last read. */
-const shared = new Map<string, { read: LiveLedgerTail; torn: () => number; size: () => { entries: number; approx_bytes: number } }>();
+const shared = new Map<string, { read: LiveLedgerTail; torn: () => number; unfinished: () => boolean; size: () => { entries: number; approx_bytes: number } }>();
 
 function createSharedTail(path: string) {
-  let texts = createKeptTexts(), entries = 0, bytes = 0, torn = 0;
-  const read = createLiveLedgerTail(path, Number.POSITIVE_INFINITY, { keepUntimed: true, onTorn: () => { torn++; }, onKeep: (rows) => {
+  let texts = createKeptTexts(), entries = 0, bytes = 0, torn = 0, unfinished = false;
+  const read = createLiveLedgerTail(path, Number.POSITIVE_INFINITY, { keepUntimed: true, onTorn: () => { torn++; }, onUnfinished: (now) => { unfinished = now; }, onKeep: (rows) => {
     if (rows === undefined) {
       texts = createKeptTexts();
       entries = bytes = torn = 0;
@@ -283,7 +287,7 @@ function createSharedTail(path: string) {
       entries += rows.length;
     }
   } });
-  return { read, torn: () => torn, size: () => ({ entries, approx_bytes: entries === 0 ? 0 : bytes + texts.bytes() }) };
+  return { read, torn: () => torn, unfinished: () => unfinished, size: () => ({ entries, approx_bytes: entries === 0 ? 0 : bytes + texts.bytes() }) };
 }
 
 /**
@@ -314,6 +318,15 @@ export function keptLiveLedgerRows(path: string): { rows: ReadonlyArray<Record<s
   const tail = shared.get(path);
   return tail && { rows: tail.read(0), torn: tail.torn() };
 }
+
+/** A union read of named steps takes these rows instead of parsing the live file again. A damaged or unfinished line is one the
+ *  union counts and names, so a file that holds one is read from disk. */
+offerKeptLiveRows((path) => {
+  const tail = shared.get(path);
+  if (tail === undefined) return undefined;
+  const rows = tail.read(0);
+  return tail.torn() > 0 || tail.unfinished() ? undefined : rows;
+});
 
 /** What the shared rows take in the heap, over every file, for the memory census. */
 export function sharedLiveLedgerRowsSize(): { entries: number; approx_bytes: number } {

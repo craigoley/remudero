@@ -666,11 +666,10 @@ export const stepEndsIn = (step: unknown, ends: readonly string[]): step is stri
   typeof step === "string" && ends.some((end) => step.endsWith(`.${end}`) || step.endsWith(`_${end}`));
 
 function recordMatchesFilters(row: Record<string, unknown>, opts: LedgerUnionOptions, minimumTs: number | undefined): boolean {
-  if (minimumTs !== undefined) {
-    const ts = row.ts;
-    if (typeof ts !== "string" || Date.parse(ts) < minimumTs) return false;
-  }
-  return stepMatches(row, opts.step);
+  if (!stepMatches(row, opts.step)) return false;
+  if (minimumTs === undefined) return true;
+  const ts = row.ts;
+  return typeof ts === "string" && !(Date.parse(ts) < minimumTs);
 }
 
 /** W1-T4710 — the raw-line form of {@link stepMatches}: a substring pre-check on the JSON-encoded
@@ -1917,6 +1916,8 @@ export interface LedgerUnionRecordReadOptions extends LedgerUnionRawReadOptions 
   /** W1-T11423: see {@link OpenLedgerUnionOptions.where}. */
   where?: (row: Record<string, unknown>) => boolean;
   readLiveRecords?: (path: string) => Iterable<Record<string, unknown>>;
+  /** The caller changes no row it is given, so a read of named steps may hand it the live rows this process keeps parsed. */
+  sharedRows?: boolean;
   onRecord?: (row: Record<string, unknown>) => void;
   satisfied?: (stepsSeen: ReadonlySet<string>) => boolean;
   /** Supplies a rotation's records in place of parsing it here; see {@link createLedgerRotationMemo}. */
@@ -2669,6 +2670,14 @@ export interface LedgerUnionRecordRead extends Omit<LedgerUnionRawRead, "rawLine
   readonly tornLines?: readonly string[];
 }
 
+/** The live file's rows this process already keeps parsed, or undefined where it keeps none or a line of them is damaged. */
+type KeptLiveRows = (livePath: string) => ReadonlyArray<Record<string, unknown>> | undefined;
+let keptLiveRows: KeptLiveRows | undefined;
+/** Called by the module that keeps the rows, which imports this one. */
+export function offerKeptLiveRows(kept: KeptLiveRows): void {
+  keptLiveRows = kept;
+}
+
 /** W1-T18932: where the record reads below are booked. The host supervisor bundles this file and books nothing. */
 let bookedRecordRead = <T extends object>(rows: T, _size: { entries: number; bytes: number }): T => rows;
 export function bookRecordReadsWith(book: typeof bookedRecordRead): void {
@@ -2737,7 +2746,11 @@ export function readLedgerUnionRecordsSync(
         for (const line of read.tornLines) opts.onTorn?.(line);
         for (const row of read.rows) addRecord(row);
       } else {
-        addBuffer(fsDeps.readFileSync(livePath));
+        // The daemon keeps every live row parsed for its sweeps, and parsing the file again for each read held its loop.
+        const kept = opts.sharedRows !== true || opts.step === undefined || opts.pattern !== undefined || opts.keep !== undefined ||
+          fsDeps !== realLedgerFs ? undefined : keptLiveRows?.(livePath);
+        if (kept === undefined) addBuffer(fsDeps.readFileSync(livePath));
+        else for (const row of kept) if (row !== null) addRecord(row);
       }
       return opts.satisfied?.(stepsSeen) ?? false;
     } catch {
@@ -2833,7 +2846,7 @@ export async function readLedgerUnionRecordsMemoized(
   const satisfied = opts.satisfied && ((stepsSeen: ReadonlySet<string>) => (stoppedEarly = opts.satisfied!(stepsSeen)));
   const readLedgerUnionMemoPass = (pass: LedgerRotationMemoPass): LedgerUnionRecordRead => {
     stoppedEarly = false;
-    return readLedgerUnionRecordsSync(stateDir, { ...opts, satisfied, rotationRecords: pass.rotationRecords }, fsDeps);
+    return readLedgerUnionRecordsSync(stateDir, { ...opts, satisfied, rotationRecords: pass.rotationRecords, sharedRows: true }, fsDeps);
   };
   let pass = memo.pass();
   let read = readLedgerUnionMemoPass(pass);
