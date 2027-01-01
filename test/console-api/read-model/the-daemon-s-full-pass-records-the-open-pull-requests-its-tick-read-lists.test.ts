@@ -18,6 +18,7 @@ import type { TickReadFacts } from "#src/lib/tick-read-worker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { buildSweepHook, servedTickRead } from "#test/helpers/run-task-test.js";
+import { settlePassUpkeep } from "#test/helpers/sweep-test.js";
 
 const DECISION = "review.replay_input";
 const url = (number: number) => `https://github.com/o/r/pull/${number}`;
@@ -54,7 +55,11 @@ function daemonPasses(t: TestContext, rows: Array<Record<string, unknown>>) {
   let generation = 0;
   return {
     path, sources,
-    pass: async (open: number[] | undefined, whole?: true) => { current = published(++generation, open, whole); await hook(); },
+    pass: async (open: number[] | undefined, whole?: true) => {
+      current = published(++generation, open, whole);
+      await hook();
+      await settlePassUpkeep(join(root, "ledger.ndjson"));
+    },
     lists: () => readLedgerLines(path).filter((row) => row.step === "sweep.open_prs").map((row) => row.open_prs),
   };
 }

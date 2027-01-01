@@ -12,6 +12,7 @@ import { buildSweepHook } from "../src/run-task.js";
 // changes shape would fail the whole file at load rather than red the one test that names it.
 import * as answers from "../src/lib/escalation-answers.js";
 import { ghShim } from "./helpers/gh-shim.js";
+import { settlePassUpkeep } from "./helpers/sweep-test.js";
 
 /**
  * W1-T6248 — ESCALATION ANSWERS ARE READ OFF THE DAEMON LOOP. The gateway ran every list and comment read through
@@ -70,6 +71,7 @@ test("W1-T6248: a reply read this tick is landed before open-PR views are built"
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined,
       { listOpen: () => Promise.reject(new Error("gh api: HTTP 502")), listComments: () => [], reactPlusOne: () => {} });
     await assert.doesNotReject(hook());
+    await settlePassUpkeep(join(tickRoot, "ledger.ndjson"));
   } finally {
     process.env.PATH = oldPath;
     rmSync(shim.dir, { recursive: true, force: true });

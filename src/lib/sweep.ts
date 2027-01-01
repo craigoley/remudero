@@ -28614,6 +28614,11 @@ export function settleReaderAgreement(ledgerPath: string): Promise<void> {
 /** The upkeep each ledger's full passes started: the one still running, and how long each stage of the last one took. */
 const passUpkeep = new Map<string, { startedAtMs: number; work?: Promise<void>; last?: Record<string, unknown> }>();
 
+/** Settles once the upkeep a full pass started for `ledgerPath` has ended, if one is running. */
+export function settlePassUpkeep(ledgerPath: string): Promise<void> {
+  return passUpkeep.get(ledgerPath)?.work ?? Promise.resolve();
+}
+
 /** Starts a full pass's upkeep beside its walk. A restart releases it: the next daemon's first full pass does it again. */
 function startPassUpkeep(
   ledgerPath: string, upkeep: (mark: SweepDeps["markPrelude"], ends: () => boolean) => Promise<boolean>, restartDecided: () => boolean,
