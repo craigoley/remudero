@@ -2238,6 +2238,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   task: { catalog?: "public" | "ops"; id: string; repo?: string; title?: string; acceptance?: AcceptanceCriterion[]; files?: string[]; risk?: TaskRisk; budget_usd?: number; sourcePath?: string;
     /** W1-T16860: hash declared risk and budget, matching the sweep. Fall back to runtime values when absent. */
     declaredContract?: { risk?: TaskRisk; budget_usd?: number } } & ReviewTaskNarrativeInput;
+  postedCatalog?: "public" | "ops";
   /** W1-T14902 test seam: the named task's `dispatch_hold` reading. Omitted, the guarded poster reads it at main. */
   taskHold?: TaskHoldReading;
   /** Whether the command resolved the acceptance criteria from the task record at this head. */
@@ -3674,6 +3675,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       verdict.noCriteriaFailure === "with_other_findings" ||
         (failsWithoutCriterion && hasAdvisory && verdict.noCriteriaFailure !== "alone") ? undefined : inputDigest, codeSha)}`;
   };
+  const postedCatalog = args.postedCatalog ?? task.catalog;
   const posted = await postReviewStatusGuarded({
     post: catalogReviewPoster(task.catalog, poster.post, codeSha),
     outboxBeforePost: true,
@@ -3690,6 +3692,7 @@ export async function runReview(host: ReviewCommandHost, args: {
       { planOnly: planOnlySkip, reviewerOutcome: outcome }, (found) => { dispute = found; }, historyEvidence, presentedFailureIds),
     description,
     taskId: task.id,
+    catalog: postedCatalog,
     evidence: reviewEvidenceStrength(verdict.criteria),
     ledgerPath: args.ledgerPath,
     runId: args.runId,
@@ -3843,6 +3846,7 @@ export async function runReview(host: ReviewCommandHost, args: {
   if (opsRecord !== undefined && "error" in opsRecord) log("review.record_write_failed", { pr_number: reviewPrNumber(prUrl), head_sha: headSha, reason: opsRecord.error });
   const reviewPostedRow = {
     context: REVIEW_CONTEXT,
+    ...(postedCatalog === undefined ? {} : { catalog: postedCatalog }),
     state: verdict.state,
     head_sha: headSha,
     pr_url: prUrl,
@@ -5084,6 +5088,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
   // W1-T322: the same plan lookup this block already does for `criteria` also carries the task's declared scope — an advisory-only input judgeReview needs. Stays
   // `undefined` on ANY read/parse failure (see the catch below), exactly like `criteria` degrading to the body's Acceptance: block — never a reason to fail the review.
   let taskCatalog: "public" | "ops" | undefined;
+  let headCatalog: "public" | "ops" | undefined;
   let taskDeclaredFiles: string[] | undefined;
   let taskRepo: string | undefined;
   let taskRisk: TaskRisk | undefined;
@@ -5150,6 +5155,12 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     if (resolved.source) source = resolved.source;
     taskDeclaredFiles = resolved.taskDeclaredFiles;
     taskRepo = resolved.taskRepo;
+    if (taskRepo !== undefined) {
+      const destination = planDestinationRepository(join(config.root, "state"));
+      if (destination.outcome === "named" &&
+          `${destination.owner}/${destination.repo}`.toLowerCase() === `${owner}/${repo}`.toLowerCase()) headCatalog = "ops";
+      else if (destination.outcome !== "unreadable") headCatalog = "public";
+    }
     taskRisk = resolved.taskRisk;
     taskBudgetUsd = resolved.taskBudgetUsd;
     taskNarrative = resolved.taskNarrative ?? {};
@@ -5224,6 +5235,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
       log("review.branch_task_id_ignored", { branch_task_id: branchTaskId, reason: "absent-nonminted-branch-id" });
     }
   }
+  const postedCatalog = taskCatalog ?? headCatalog;
   let criteriaFromBody = false;
   if (criteria.length === 0) {
     const fromBody = parseAcceptanceBlock(reportBody);
@@ -5636,6 +5648,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
             ...(deps.planLintRetryHead === undefined ? {} : { planLintRetryHead: deps.planLintRetryHead }),
             reviewReplaySetupInput: replaySetupInput,
             criteriaFromTaskRecord: headTaskResolved && !criteriaFromBody,
+            postedCatalog,
             owner,
             repo,
             prUrl: view.url,
@@ -5757,6 +5770,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
           { planOnly: verdict.planOnly, reviewerOutcome: verdict.reviewerOutcome }, (found) => { replayDispute = found; }),
         description: reviewPostedDescription(verdict),
         taskId: reviewKey, evidence: reviewEvidenceStrength(verdict.criteria),
+        catalog: postedCatalog,
         ledgerPath, runId, prUrl: view.url, reviewInputDigest: inputDigest,
         reviewDecisionDigest: verdict.reviewDecisionDigest,
         reviewEngineRevision: REVIEW_ENGINE_REVISION,
@@ -5799,6 +5813,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         const { unmetClaims, reasons } = reviewUnmetFields(verdict);
         const reviewPostedRow = {
           context: REVIEW_CONTEXT, state: verdict.state, head_sha: view.headRefOid, pr_url: view.url,
+          ...(postedCatalog === undefined ? {} : { catalog: postedCatalog }),
           review_input_digest: inputDigest, review_engine_revision: REVIEW_ENGINE_REVISION,
           review_decision_digest: verdict.reviewDecisionDigest, decision_verdict: verdict,
           evaluator_provenance: verdict.evaluatorProvenance,
@@ -5819,6 +5834,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
         // W1-T5726: nothing posted, but this input WAS judged; no row leaves the attempt count 0 and the sweep re-reviews (#9138).
         log("review.posted", {
           context: REVIEW_CONTEXT, state: verdict.state, head_sha: view.headRefOid, pr_url: view.url,
+          ...(postedCatalog === undefined ? {} : { catalog: postedCatalog }),
           review_input_digest: inputDigest, review_engine_revision: REVIEW_ENGINE_REVISION,
           review_decision_digest: verdict.reviewDecisionDigest, decision_verdict: verdict,
           evaluator_provenance: verdict.evaluatorProvenance,

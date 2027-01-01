@@ -14091,6 +14091,7 @@ export interface PostReviewStatusGuardedOpts {
   taskId: string;
   /** A held or unread task turns success into pending. Outside tests, omission triggers a read from plan main. */
   taskHold?: TaskHoldReading;
+  catalog?: "public" | "ops";
   evidence: ReviewEvidenceStrength;
   ledgerPath: string;
   runId: string;
@@ -15028,6 +15029,7 @@ export interface ReviewOutboxEntry {
   owner: string;
   repo: string;
   task_id: string;
+  catalog?: PostReviewStatusGuardedOpts["catalog"];
   pr_url: string;
   run_id: string;
   evidence: ReviewEvidenceStrength;
@@ -15098,6 +15100,7 @@ function writeReviewOutboxEntry(opts: PostReviewStatusGuardedOpts, description: 
       description: opts.keptDescription ? opts.keptDescription(opts.state) : description,
       comment_body: opts.commentBody && opts.verdict ? opts.commentBody(opts.verdict) : reviewOutboxCommentBody(opts.verdict),
       owner: opts.owner, repo: opts.repo, task_id: opts.taskId,
+      ...(opts.catalog === undefined ? {} : { catalog: opts.catalog }),
       pr_url: opts.prUrl, run_id: opts.runId, evidence: opts.evidence, review_decision_digest: opts.reviewDecisionDigest,
       review_engine_revision: opts.reviewEngineRevision, decision_verdict: opts.verdict,
       evaluator_provenance: opts.evaluatorProvenance,
@@ -15256,6 +15259,7 @@ export async function drainReviewOutbox(opts: DrainReviewOutboxOpts): Promise<Re
     let threw = false;
     const result: PostReviewStatusGuardedResult = onGitHub ? { posted: true } : await postReviewStatusGuarded({
       reviewerCodeFreshness: code,
+      catalog: entry.catalog,
       owner: opts.owner, repo: opts.repo, sha: entry.head_sha, state: entry.state, description: entry.description,
       taskId: opts.taskId, evidence: entry.evidence, ledgerPath: opts.ledgerPath, runId: opts.runId, prUrl: opts.prUrl,
       reviewInputDigest: entry.input_key, reviewDecisionDigest: entry.review_decision_digest,
@@ -15305,6 +15309,7 @@ export async function drainReviewOutbox(opts: DrainReviewOutboxOpts): Promise<Re
         : { ...stored, state: entry.state };
       appendLedger(opts.ledgerPath, {
         run_id: opts.runId, task_id: opts.taskId, step: "review.posted", context: REVIEW_CONTEXT, state: verdict.state,
+        ...(entry.catalog === undefined ? {} : { catalog: entry.catalog }),
         head_sha: entry.head_sha, pr_url: opts.prUrl, review_input_digest: entry.input_key,
         ...(entry.review_engine_revision !== undefined ? { review_engine_revision: entry.review_engine_revision } : {}),
         review_decision_digest: result.effectiveReviewDecisionDigest ?? entry.review_decision_digest,
@@ -15329,6 +15334,7 @@ export async function drainReviewOutbox(opts: DrainReviewOutboxOpts): Promise<Re
       const decisionDigest = result.effectiveReviewDecisionDigest ?? entry.review_decision_digest;
       appendLedger(opts.ledgerPath, {
         run_id: opts.runId, task_id: opts.taskId, step: "review.posted", context: REVIEW_CONTEXT,
+        ...(entry.catalog === undefined ? {} : { catalog: entry.catalog }),
         state: result.effectiveState ?? entry.state,
         head_sha: entry.head_sha, pr_url: opts.prUrl, review_input_digest: entry.input_key,
         ...(entry.review_engine_revision !== undefined ? { review_engine_revision: entry.review_engine_revision } : {}),
