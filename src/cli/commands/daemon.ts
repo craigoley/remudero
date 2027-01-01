@@ -3788,6 +3788,8 @@ export async function daemonCommand(
         readReviewMedianMs: readObservedReviewMedianMs,
         // W1-T117/W1-T356: per-poll half of the boot's orphan sweep.
         sweepOrphans,
+        // W1-T16426: the operator's alert-poll switch, read from the loaded policy at start.
+        alertPollEnabled: policy.values.alertPoll.enabled,
         repositoryMaintenanceRunning: () => repositoryMaintenanceRunning(),
         maintenanceRetryDueAtMs: () => maintenanceRetryDueAt(config.root, policy.values.objectReap),
         repositoryMaintenance: (context) => runRepositoryMaintenanceRung(config, log, context, policy.values.objectReap),
