@@ -59,6 +59,19 @@ test("W1-T10059: a plan-only advance inside the quiet window does not move its e
   }
 });
 
+test("W1-T10059: a new head with only previously seen commits does not re-arm the quiet window", async () => {
+  const rows = await runFreshness([
+    { minute: 4, sha: planAdvance.sha, changes: [...initialChanges, planAdvance] },
+    { minute: 8, sha: "same-range-new-head", changes: [...initialChanges, planAdvance] },
+  ]);
+  const release = rows.at(-1)!;
+  assert.equal(release.minute, 10);
+  assert.equal(release.extra.reason, "window_quiet");
+  assert.equal(release.extra.window_ends_at_ms, START + 10 * MINUTE);
+  assert.equal(release.extra.advances_coalesced, 1);
+  assert.equal(release.extra.immaterial_advances, 2);
+});
+
 test("W1-T10059: a material advance inside the quiet window still re-arms it", async () => {
   const material = codeChange("material");
   const rows = await runFreshness([
