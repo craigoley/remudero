@@ -13,7 +13,7 @@ const duplicate = "W1-T14020";
 const retirement = "W1-T9715";
 const shard = (id: string) => `plan/tasks.d/${id}-task.yaml`;
 const seed = 1;
-const classes = { merge: { alpha: 1000, beta: 1 }, retire: { alpha: 3, beta: 1 } };
+const classes = { merge: { alpha: 1000, beta: 1 }, retire: { alpha: 3, beta: 1 }, repoint: { alpha: 1, beta: 1 } };
 
 function planFixture(t: TestContext) {
   const { dir: repoRoot } = gitRepo({ scope: t });

@@ -160,7 +160,9 @@ export type PreopenGateResult = (
   /** W1-T11257: the shadow producer audit of a measured tree; it never changes the kind or the steps. */
   producerAudit?: ProducerAudit;
   /** W1-T20311: generated files the harness regenerated and committed before this answer. */
-  regenerated?: string[] };
+  regenerated?: string[];
+  /** W1-T20458: how many commit subjects the harness reworded for commitlint before this answer. */
+  reworded?: number };
 
 /**
  * W1-T9556 — who ended a gate at its backstop: coreutils `timeout` (needs no node loop), the deadline runner
@@ -1129,8 +1131,69 @@ async function regenerateStaleApiClient(cwd: string, result: PreopenGateResult, 
   }
 }
 
+/** The two subject rules a rewording satisfies without judging what the subject says. */
+const REWORDABLE_RULE = /\[subject-(?:case|full-stop)\]/;
+
+/** `message` with a lower-case start and no closing full stop on its Conventional Commits subject; otherwise unchanged. */
+function rewordedMessage(message: string): string {
+  return message.replace(/^([a-z]+(?:\([^)\n]*\))?!?: )(.+)/, (header: string, prefix: string, subject: string) => {
+    const open = subject.replace(/[.\s]+$/, "");
+    // An acronym or an id ("CI", "P77") is lowered whole; any other word only loses its capital.
+    const fixed = open.replace(/^\p{Lu}[^\s]*/u, (word) => /\p{Ll}/u.test(word) ? word[0]!.toLowerCase() + word.slice(1) : word.toLowerCase());
+    return fixed === "" ? header : prefix + fixed;
+  });
+}
+
 /**
- * The fast gate's answer for a build's worktree. A stale generated client is regenerated and the whole gate asked again;
+ * W1-T20458: a subject commitlint refuses for its capital or full stop needs no model. Each such commit of the build is
+ * written again with the same tree, parents and author; index and files are not touched. A commit any remote holds is
+ * never rewritten. Returns how many were reworded; only a second gate run says whether that healed anything.
+ */
+async function rewordRefusedSubjects(cwd: string, result: PreopenGateResult, signal?: AbortSignal): Promise<number> {
+  if (result.kind !== "fail" || signal?.aborted) return 0;
+  const refusal = result.failedDetail?.commitlint;
+  // No commitlint detail: that step did not fail, so there is no subject to reword.
+  if (refusal === undefined) return 0;
+  if (!REWORDABLE_RULE.test(refusal)) return 0;
+  const git = (args: string[], extra: { env?: NodeJS.ProcessEnv; input?: string } = {}) => hostWorktreeGitAsync(cwd, args, { signal, ...extra });
+  const lines = (text: string) => text.split("\n").filter(Boolean);
+  try {
+    const head = (await git(["rev-parse", "HEAD"])).trim();
+    const local = new Set(lines(await git(["rev-list", head, "--not", "--remotes"])));
+    const rewritten = new Map<string, string>();
+    let reworded = 0;
+    for (const sha of lines(await git(["rev-list", "--reverse", "--topo-order", `origin/main..${head}`]))) {
+      const raw = await git(["cat-file", "commit", sha]);
+      const split = raw.indexOf("\n\n");
+      const headers = raw.slice(0, split).split("\n");
+      const message = raw.slice(split + 2);
+      const parents = headers.filter((line) => line.startsWith("parent ")).map((line) => line.slice("parent ".length));
+      const next = rewordedMessage(message);
+      if (next === message && !parents.some((parent) => rewritten.has(parent))) continue;
+      if (!local.has(sha)) return 0;
+      const author = /^author (.*) <(.*)> (\d+ [+-]\d{4})$/m.exec(headers.join("\n"))!;
+      const committer = /^committer (.*) <(.*)> (\d+ [+-]\d{4})$/m.exec(headers.join("\n"))!;
+      const tree = headers[0]!.slice("tree ".length);
+      const written = await git(["commit-tree", tree, ...parents.flatMap((parent) => ["-p", rewritten.get(parent) ?? parent]), "-F", "-"],
+        { input: next, env: {
+          GIT_AUTHOR_NAME: author[1], GIT_AUTHOR_EMAIL: author[2], GIT_AUTHOR_DATE: `@${author[3]}`,
+          GIT_COMMITTER_NAME: committer[1], GIT_COMMITTER_EMAIL: committer[2], GIT_COMMITTER_DATE: `@${committer[3]}`,
+        } });
+      rewritten.set(sha, written.trim());
+      if (next !== message) reworded++;
+    }
+    if (reworded > 0) await git(["update-ref", "HEAD", rewritten.get(head)!, head]);
+    return reworded;
+  } catch (error) {
+    // The gate's failure stands and goes back to the worker.
+    process.stderr.write(`preopen gate: could not reword the commit subjects: ${boundFailureLine(String((error as Error)?.message ?? error))}\n`);
+    return 0;
+  }
+}
+
+/**
+ * The fast gate's answer for a build's worktree. A stale generated client is regenerated, a refused commit subject is
+ * reworded, and the whole gate asked again;
  * an answer that measured nothing never replaces the failure the first run saw.
  */
 export async function runPreopenGate(worktreePath: string, deps: PreopenGateOptions = {}): Promise<PreopenGateResult> {
@@ -1142,10 +1205,13 @@ export async function runPreopenGate(worktreePath: string, deps: PreopenGateOpti
     return { kind: "unmeasured", reason: `pre-open gate admission failed: ${String(error)}`, durationMs: 0 };
   }
   const first = await runPreopenGateOnce(worktreePath, deps, rows);
-  if (!(await regenerateStaleApiClient(worktreePath, first, deps.signal))) return first;
+  const regenerated = await regenerateStaleApiClient(worktreePath, first, deps.signal);
+  const reworded = await rewordRefusedSubjects(worktreePath, first, deps.signal);
+  if (!regenerated && reworded === 0) return first;
   const second = await runPreopenGateOnce(worktreePath, deps, rows);
   const answer = second.kind === "pass" || second.kind === "fail" ? second : first;
-  return { ...answer, durationMs: first.durationMs + second.durationMs, regenerated: [API_CLIENT_OUTPUT] };
+  return { ...answer, durationMs: first.durationMs + second.durationMs,
+    ...(regenerated ? { regenerated: [API_CLIENT_OUTPUT] } : {}), ...(reworded > 0 ? { reworded } : {}) };
 }
 
 /**
@@ -1529,6 +1595,7 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
     ...hostedGateLedgerFields(result.hosted),
     ...(result.typecheckRecovered ? { typecheck_recovered: true } : {}),
     ...(result.regenerated ? { regenerated_artifacts: result.regenerated } : {}),
+    ...(result.reworded ? { reworded_commits: result.reworded } : {}),
     ...(result.producerAudit ? { producer_audit: producerAuditLedgerField(result.producerAudit) } : {}),
     ...(push ? {
       push_gate: push.outcome,

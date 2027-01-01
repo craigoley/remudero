@@ -13,6 +13,6 @@ test("W1-T6359: a balanced fallback leads with gpt-6.1-sol", () => {
   for (const effort of [undefined, "low", "medium", "high"]) {
     const candidates = codexCandidatesForCapability(undefined, "balanced", effort);
     assert.equal(candidates[0], "gpt-6.2-sol", `effort ${String(effort)}: a balanced fallback must lead with the current Sol`);
-    assert.deepEqual(candidates, ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"]);
+    assert.deepEqual(candidates, ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"]);
   }
 });

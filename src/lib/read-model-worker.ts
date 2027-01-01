@@ -534,7 +534,8 @@ export interface ReadModelViewFactory {
   readPaced?: true;
   /** {@link ReadModelView.idleFloor}, read from the factory like `readPaced`. */
   idleFloor?: true;
-  /** W1-T18973: whether what {@link ReadModelView.save} kept in this store is of no use to the running code. A cheap read. */
+  /** W1-T18973: whether what {@link ReadModelView.save} kept in this store is of no use to the running code, or ends far below
+   *  the newest fact (W1-T20493). A cheap read. */
   savedIsOld?(db: ReadModelDb): boolean;
   create(): ReadModelView;
 }

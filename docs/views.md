@@ -368,7 +368,8 @@ answers from memory. Schema: `InboxView` in `openapi/daemon.yaml`.
   `read_model.view_lane_restarted` names how many in `handed`.
 - Two things run without a read ten minutes after such a start, when the old generation is gone. One is the first comparison. The
   other is the rebuild of a board that other code saved and no read asked for, so that no reader waits for it
-  (`reason: "board saved by other code"`, when it starts the lane).
+  (`reason: "board saved by other code"`, when it starts the lane). A saved board that ends 100,000 facts or more below the
+  newest one gets the same rebuild and the same reason, whichever code saved it (W1-T20493): a new start had cut its load short.
 
 `data`: `{ instance, board{ counts, spendTodayUsd, taskProjection, tasks[], groups{ running,
 needsYou, blocked, queued } }, prQueue, actions[], recent{ entries[], mergedToday{ count, day } }, health{

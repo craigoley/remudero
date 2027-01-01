@@ -30,7 +30,8 @@ const step = (what: string, is: (s: Step) => boolean): Step => {
   return found[0]!;
 };
 const admission = step("admits", (s) => s.id === "admission");
-const secondRun = step("runs past the date", (s) => (s.run ?? "").includes("--shift-past"));
+const secondRun = step("runs past the date", (s) => (s.run ?? "").includes('--shift-past "$DATE_AHEAD"'));
+const datedTests = step("runs a test past its own date", (s) => (s.env ?? {}).DATED_TESTS !== undefined);
 
 const HOLDS_UNTIL = (iso: string) => `import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -77,7 +78,8 @@ function runStep(root: string, body: Step, outputs: Record<string, string> = {})
   const env: NodeJS.ProcessEnv = { ...process.env, PATH: `${join(tmp, "bin")}:${dirname(process.execPath)}:${process.env.PATH}`, NODE_V8_COVERAGE: "",
     GITHUB_EVENT_NAME: "pull_request", GITHUB_BASE_REF: "main", GITHUB_OUTPUT: join(tmp, "output"), GITHUB_STEP_SUMMARY: join(tmp, "summary"),
     RMD_TEST_FLAKE_LEDGER: join(tmp, "flakes") };
-  delete env.NODE_TEST_CONTEXT;
+  // This file names coming dates itself, so it runs past one too: the steps below start from the real time all the same.
+  for (const name of ["NODE_TEST_CONTEXT", "FK_SHIFT_DAYS", "NODE_OPTIONS"]) delete env[name];
   for (const [key, value] of Object.entries(body.env ?? {})) env[key] = fill(String(value));
   // By full path: two of these scripts don't start when they are reached through the link.
   const script = fill(body.run!).replaceAll("node scripts/", `node ${REPO_ROOT}/scripts/`);
@@ -96,6 +98,15 @@ function shard(root: string) {
   assert.equal(secondRun.if, "${{ steps.admission.outputs.date_ahead != '' }}");
   if (admitted.outputs.date_ahead === undefined) return { admitted, second: undefined };
   return { admitted, second: runStep(root, secondRun, admitted.outputs) };
+}
+
+/** What admission finds in the test files, then the run of each, past its last date. */
+function ownDates(root: string) {
+  const admitted = runStep(root, admission);
+  assert.equal(admitted.status, 0, admitted.text);
+  assert.equal(datedTests.if, "${{ steps.admission.outputs.dated_tests != '' }}");
+  const found = admitted.outputs.dated_tests;
+  return { admitted, found, run: found === undefined ? undefined : runStep(root, datedTests, admitted.outputs) };
 }
 
 test("W1-T19930: a test that holds only until a date the pull request adds fails the shard before the merge", (t) => {
@@ -156,4 +167,49 @@ test("W1-T19930: only a new date in code under src/ counts, and the soonest one 
   assert.equal(main(["--base", "gone"], { ...deps, run: () => ({ status: 128, stdout: "", stderr: "no such ref" }) }), 1);
   assert.equal(main(["--shift-past", "soon"], deps), 1);
   assert.ok(said.every((line) => !line.startsWith("out ")), "a doubt names no date");
+});
+
+test("W1-T20500: a test that holds only until a date written in it fails the first shard before the merge", (t) => {
+  const first = inTwoDays();
+  const last = new Date(Date.parse(first) + 30 * DAY_MS).toISOString();
+  const { admitted, found, run } = ownDates(checkout(t, {}, {
+    "test/sign-in.test.ts": `${HOLDS_UNTIL(first)}export const LATER = "${last}";\n`, "test/harmless.test.ts": `${HOLDS}export const T0 = "${first}";\n` }));
+  assert.equal(found, `test/harmless.test.ts=${first} test/sign-in.test.ts=${last}`, "each file, with its own last date");
+  assert.deepEqual([admitted.outputs.date_ahead, admitted.outputs.setup, admitted.outputs.browser], [undefined, "true", "true"]);
+  assert.notEqual(run!.status, 0, run!.text);
+  assert.match(run!.text, /::error::test\/sign-in\.test\.ts fails just past /);
+  assert.doesNotMatch(run!.text, /::error::test\/harmless/);
+  assert.doesNotMatch(run!.text, /flake survived/i, "the retry has the shifted clock too");
+});
+
+test("W1-T20500: a dated test that holds passes, and one that main fails at the same time is reported as main's", (t) => {
+  const from = inTwoDays();
+  const dated = `export const T0 = "${new Date(Date.parse(from) + DAY_MS).toISOString()}";\n`;
+  const { run } = ownDates(checkout(t, { "test/old.test.ts": HOLDS_UNTIL(from) },
+    { "test/old.test.ts": `${HOLDS_UNTIL(from)}${dated}`, "test/harmless.test.ts": `${HOLDS}${dated}` }));
+  assert.equal(run!.status, 0, run!.text);
+  assert.match(run!.text, /::warning::test\/old\.test\.ts.*main \(\w+\) fails the same tests without this pull request/);
+  assert.doesNotMatch(run!.text, /::error::/);
+});
+
+test("W1-T20500: a pull request that adds no date still to come to a test gets no such run", (t) => {
+  const { admitted, found } = ownDates(checkout(t, {}, { "test/old.test.ts": `${HOLDS}export const SINCE = "2026-01-02"; // 2099-01-01\n` }));
+  assert.deepEqual([found, admitted.text.includes("::warning::")], [undefined, false]);
+});
+
+test("W1-T20500: only a plain test file's name reaches the shell, with the last date the change adds to it", () => {
+  const now = Date.parse("2026-12-29T04:04:00Z");
+  const body = 'const T0 = "2027-01-01T00:00:00Z";\nconst END = "2027-01-28";\n';
+  const of = (file: string) => `diff --git a/${file} b/${file}\n--- /dev/null\n+++ b/${file}\n@@ -0,0 +1,2 @@\n${body.trim().split("\n").map((l) => `+${l}`).join("\n")}\n`;
+  const diff = ["test/a.test.ts", "test/b.test.ts", "test/c$(x).test.ts", "test/helpers/h.ts"].map(of).join("");
+  const out: string[] = [];
+  const asked: string[] = [];
+  const run = (_: string, args: string[]) => { asked.push(args.at(-1)!); return { status: 0, stdout: args.includes("diff") ? diff : body, stderr: "" }; };
+  const deps = { now, print: (s: string) => out.push(s), log: () => {} };
+  assert.equal(main(["--tests", "--base", "origin/main"], { ...deps, run }), 0);
+  assert.deepEqual(out, ["test/a.test.ts=2027-01-28T00:00:00.000Z test/b.test.ts=2027-01-28T00:00:00.000Z"]);
+  assert.equal(asked[0], "test", "the diff is read under test/");
+  out.length = 0;
+  assert.equal(main(["--tests", "--base", "origin/main"], { ...deps, run: () => ({ status: 0, stdout: "", stderr: "" }) }), 0);
+  assert.deepEqual(out, []);
 });
