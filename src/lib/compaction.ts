@@ -199,8 +199,7 @@ export function ratchetContractLines({ shellless = false }: { shellless?: boolea
     "  entry — and asserts a property of the WHOLE SET. So it reddens on a file that references",
     "  nothing it touches, which is why `git grep <symbol>` cannot find it and why these are the",
     "  failures that reach CI. This verb maps your changed paths to exactly those suites; running",
-    "  what it names costs about a second each. It is NOT the full preflight and does not bring it",
-    "  back: it runs a handful of suites your OWN diff can move, not the whole tree.",
+    "  what it names costs about a second each. The verb reports membership without running suites.",
     "  MEASURED 2026-09-07, against the gates that actually refused that day: src/run-task.ts ->",
     "  command-registry-census (the COMMANDS count), src/lib/policy.ts -> config-reader-seams-census,",
     "  src/lib/dep-review.ts -> negative-reachability-census, a new test/ file -> source-text-census.",
@@ -218,6 +217,31 @@ export function ratchetContractLines({ shellless = false }: { shellless?: boolea
     "  predicate, so it cannot tell you to split something the gate would have passed.",
     "- This is NOT the full CI-parity preflight, which stays REMOVED from your contract (W1-T464):",
     "  that one runs ~15-17 minutes and is the hand route's gate, not yours. Do not run it.",
+  ];
+}
+
+export interface SuppliedCensusMembership {
+  readonly changedPaths: readonly string[];
+  readonly report: readonly string[];
+  readonly complete: boolean;
+}
+
+const PLAIN_CHANGED_PATH = /^[\w@%+=:./-]+$/;
+
+export function censusMembershipContractLines(supplied: SuppliedCensusMembership, shell: boolean): string[] {
+  const invocable = supplied.changedPaths.length > 0
+    && supplied.changedPaths.every((path) => PLAIN_CHANGED_PATH.test(path) && !path.startsWith("--"));
+  return [
+    "- THE HARNESS COMPUTED WHICH CENSUS SUITES THESE PATHS JOIN:",
+    `    paths: ${supplied.changedPaths.join(" ")}`,
+    ...supplied.report.map((line) => `    ${line}`),
+    ...(supplied.complete ? [] : ["  INCOMPLETE: some suites could not be placed in this snapshot."]),
+    ...(!shell
+      ? ["  You have no shell on this round, so there is no census command for you to run."]
+      : invocable
+        ? ["  To query this snapshot again, or supply the paths you actually changed, use:",
+          `    rmd census-membership --paths ${supplied.changedPaths.join(",")}`]
+        : ["  Use your working diff to query membership for paths the comma-separated snapshot cannot carry."]),
   ];
 }
 

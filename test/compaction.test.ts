@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import {
   anchorReinjections,
+  censusMembershipContractLines,
   detectCompactionEvents,
   IMPLEMENT_ROLE_LINES,
   isQualitySuspect,
@@ -248,6 +249,20 @@ test("anchorReinjections: after a compaction event, the anchor reappears BYTE-ID
 test("anchorReinjections: a clean stream (no compaction) yields zero continuations", () => {
   const anchor = renderAnchorBlock(task(), "RUN-1");
   assert.deepEqual(anchorReinjections(RECORDED_STREAM_CLEAN, anchor), []);
+});
+
+test("outputContractLines: the compacted shell-less round retains the incomplete census snapshot", () => {
+  const lines = censusMembershipContractLines({
+    changedPaths: ["src/lib/policy.ts"],
+    report: ["policy-surface-census", "unmodelled: test/extra.test.ts"],
+    complete: false,
+  }, false).join("\n");
+  const anchor = `${renderAnchorBlock(task(), "RUN-CENSUS", "", true)}\n${lines}`;
+  const [continuation] = anchorReinjections(RECORDED_STREAM_WITH_COMPACTION, anchor);
+  assert.ok(continuation.endsWith(lines));
+  assert.match(continuation, /INCOMPLETE/);
+  assert.match(continuation, /unmodelled: test\/extra\.test\.ts/);
+  assert.doesNotMatch(continuation, /rmd census-membership/);
 });
 
 test("anchorReinjections: N compactions in one stream yield N byte-identical entries, not N distinct summaries", () => {

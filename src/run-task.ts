@@ -467,7 +467,7 @@ import { realThreadDecider, type ThreadDecisionContext } from "./lib/inbox-respo
 import { realRecommendationWriter } from "./lib/inbox-recommendation.js";
 import { buildPromptManifest } from "./lib/prompt-manifest.js";
 import { buildWorkerEnv, billingMode, readBinaryPin } from "./lib/env.js";
-import { bodyVsDiffContractLines, commitMessageContractLines } from "./lib/compaction.js";
+import { bodyVsDiffContractLines, commitMessageContractLines, type SuppliedCensusMembership } from "./lib/compaction.js";
 import { createGateSandboxMetrics } from "./lib/gate-sandbox-metrics.js";
 import { composeRealDeps, realReviewWorktreeAsync, type ComposedRealGraph, type ReviewWorktreeDeps } from "./lib/composition-root.js";
 export type { ReviewWorktreeDeps } from "./lib/composition-root.js";
@@ -884,6 +884,7 @@ import { observeSynchronousPreflightPhase, reportPreflightPhase, type PreflightP
 import {
   buildPreflightSummary,
   callerReachableSuites,
+  CENSUS_DISCOVERY_PROBE_ARGV,
   censusSuiteMembershipFor,
   detectRunContext,
   peekPinnedBase,
@@ -906,7 +907,7 @@ import {
   type PreflightFastDeps,
 } from "./lib/ci-parity.js";
 import { startAheadChecks } from "./lib/preflight-ahead.js";
-import { discoverSourceTextReaders, readerJoins, type SourceTextReader } from "./lib/source-text-readers.js";
+import { discoverSourceTextReaders, readerJoins, SOURCE_TEXT_READER_PROBE_ARGV, type SourceTextReader } from "./lib/source-text-readers.js";
 // W1-T4434 — `rmd census fix`'s own orchestrator: applies each census red's registered
 // MECHANICAL remedy (a new file's baseline row, never a raised ceiling) before the implement
 // worker's final commit. See {@link commitWorkerEditsWithCensusFix} below for the call site.
@@ -14633,7 +14634,32 @@ function sayCensusList<T>(items: readonly T[], full: boolean, say: (item: T) => 
   if (shown.length < items.length) note(`    … and ${items.length - shown.length} more (\`--full\` names them)`);
 }
 
-/** `rmd census-membership [--base <ref>] [--files] [--full]` — W1-T2969: which population-walking suites does this diff enter? `censusSuiteMembership` has answered
+async function censusMembershipSnapshot(changedPaths: readonly string[], root: string): Promise<SuppliedCensusMembership> {
+  // Run the probes off the daemon loop. The reader probe detects coverage the map cannot resolve.
+  const grep = async (args: readonly string[]) => {
+    try {
+      return await hostWorktreeGitAsync(root, args);
+    } catch (error) {
+      const { status, code } = error as { status?: number; code?: number };
+      if (status === 1 || code === 1) return "";
+      throw error;
+    }
+  };
+  const [candidates, readerHits] = await Promise.all([
+    grep(CENSUS_DISCOVERY_PROBE_ARGV),
+    grep(SOURCE_TEXT_READER_PROBE_ARGV),
+  ]);
+  const membership = censusSuiteMembershipFor(changedPaths, root, () => ({
+    status: 0, stdout: candidates, stderr: "",
+  }));
+  const report: string[] = [];
+  printCensusMembership({ report: membership, censusReaders: [], textReaders: [] }, false, (line) => report.push(line));
+  if (readerHits.trim()) report.push("The snapshot has source-text reader candidates whose membership needs the CLI discovery pass.");
+  const complete = membership.unknownCoverage.length === 0 && !readerHits.trim();
+  return { changedPaths, report, complete };
+}
+
+/** `rmd census-membership` — W1-T2969: which population-walking suites does this diff enter? `censusSuiteMembership` has answered
  * that since W1-T2523 and nothing could ask it. MEASURED 2026-09-06: four census-baseline CI failures across #4283/#4290, none naming a symbol either diff
  * touched, so the mandated caller sweep was blind to all four with the rule in context throughout — CLAUDE.md's own header says prose-only rules are
  * "violated silently and repeatedly". REPORT-ONLY: names suites, runs none, gates nothing, exits 0 whatever it finds. */
@@ -14647,7 +14673,7 @@ export function censusMembershipCommand(
     readers?: () => readonly SourceTextReader[];
   } = {},
 ): number {
-  const badArg = unknownArgError("census-membership", rest, ["--base"], ["--files", "--full"]);
+  const badArg = unknownArgError("census-membership", rest, ["--base", "--paths"], ["--files", "--full"]);
   if (badArg) {
     console.error(badArg + "\n" + usageOf("census-membership"));
     return 2;
@@ -14658,12 +14684,19 @@ export function censusMembershipCommand(
     console.error("rmd census-membership: --base needs a ref");
     return 2;
   }
+  const pathsAt = rest.indexOf("--paths");
+  const snapshot = pathsAt < 0 ? undefined : (rest[pathsAt + 1] ?? "").split(",");
+  if (snapshot && (at >= 0 || snapshot.some((path) => !path || path.startsWith("--")) || rest.lastIndexOf("--paths") !== pathsAt)) {
+    console.error("rmd census-membership: --paths needs one comma-separated path list and cannot be combined with --base");
+    return 2;
+  }
 
   const root = deps.repoRoot ?? repoRoot;
   let changed: readonly string[];
   let uncommitted = 0;
-  if (deps.changedPaths) {
-    changed = deps.changedPaths;
+  const supplied = snapshot ?? deps.changedPaths;
+  if (supplied) {
+    changed = supplied;
   } else {
     try {
       const committed = execFileSync("git", ["-C", root, "diff", "--name-only", `${base}...HEAD`], { encoding: "utf8" })
@@ -14724,11 +14757,25 @@ export function censusMembershipCommand(
     sayCensusList(unmodelled, full, (unknown) => console.error(`unmodelled: ${unknown}`), console.error);
     return 0;
   }
-  console.log(`rmd census-membership — ${changed.length} changed path(s) against ${base}${uncommitted > 0 ? `, ${uncommitted} of them not committed` : ""}`);
+  const source = snapshot ? "from the supplied snapshot" : `against ${base}`;
+  console.log(`rmd census-membership — ${changed.length} changed path(s) ${source}${uncommitted > 0 ? `, ${uncommitted} of them not committed` : ""}`);
+  printCensusMembership({ report, censusReaders, textReaders }, full, console.log);
+  return 0;
+}
+
+function printCensusMembership(
+  { report, censusReaders, textReaders }: {
+    report: ReturnType<typeof censusSuiteMembershipFor>;
+    censusReaders: readonly string[];
+    textReaders: readonly string[];
+  },
+  full: boolean,
+  say: (line: string) => void,
+): void {
   const joining = report.entries.filter((e) => e.suites.length > 0);
   if (joining.length === 0 && censusReaders.length === 0) {
     // A MEASURED ABSENCE, not a bare zero: say which corpus was read (P48).
-    console.log(`  joins no known census (${CENSUS_MEMBERSHIP_SUITES.length} modelled)`);
+    say(`  joins no known census (${CENSUS_MEMBERSHIP_SUITES.length} modelled)`);
   }
   // Paths that join the same suites share one block: repeating the suites under every path was most of the report.
   const blocks = new Map<string, { suites: readonly string[]; paths: string[] }>();
@@ -14739,35 +14786,34 @@ export function censusMembershipCommand(
     blocks.set(key, block);
   }
   for (const block of blocks.values()) {
-    sayCensusList(block.paths, full, (path) => console.log(`  ${path}`));
-    for (const s of block.suites) console.log(`    -> ${s}`);
+    sayCensusList(block.paths, full, (path) => say(`  ${path}`), say);
+    for (const s of block.suites) say(`    -> ${s}`);
   }
   if (censusReaders.length > 0) {
-    console.log(`  SOURCE-TEXT census suite(s) that read a changed path (${censusReaders.length}):`);
-    sayCensusList(censusReaders, full, (file) => console.log(`    -> ${file}`));
+    say(`  SOURCE-TEXT census suite(s) that read a changed path (${censusReaders.length}):`);
+    sayCensusList(censusReaders, full, (file) => say(`    -> ${file}`), say);
   }
   if (textReaders.length > 0) {
-    console.log(`  also reads a changed path as text (${textReaders.length}):`);
-    sayCensusList(textReaders, full, (file) => console.log(`    ${file}`));
+    say(`  also reads a changed path as text (${textReaders.length}):`);
+    sayCensusList(textReaders, full, (file) => say(`    ${file}`), say);
   }
   if (report.unknownCoverage.length > 0) {
     // NAMED, never dropped: a suite the model cannot place is the difference between "joins
     // nothing" and "the model does not know".
     const candidates = new Set(report.candidateCoverage.map((c) => c.testFile));
     if (report.candidateCoverage.length > 0) {
-      console.log("  CANDIDATE census suite(s), unmodelled but population-walking:");
-      console.log("    These are repository-wide discoveries, not suites this diff was matched to; compare each walk with the changed-path count and entries above.");
-      sayCensusList(report.candidateCoverage, full, (c) => console.log(`    ? ${c.testFile} walks ${c.walks.join(", ")}`));
+      say("  CANDIDATE census suite(s), unmodelled but population-walking:");
+      say("    These are repository-wide discoveries, not suites this diff was matched to; compare each walk with the changed-path count and entries above.");
+      sayCensusList(report.candidateCoverage, full, (c) => say(`    ? ${c.testFile} walks ${c.walks.join(", ")}`), say);
     }
     const unmodelled = report.unknownCoverage.filter((u) => !candidates.has(u));
     if (unmodelled.length > 0) {
-      console.log("  UNMODELLED census suite(s), which this cannot place and will not guess:");
-      sayCensusList(unmodelled, full, (u) => console.log(`    ? ${u}`));
+      say("  UNMODELLED census suite(s), which this cannot place and will not guess:");
+      sayCensusList(unmodelled, full, (u) => say(`    ? ${u}`), say);
     }
   }
   // The pointer to the runnable list: a capped report must not be read as the whole set to run.
-  if (!full && censusReaders.length > CENSUS_NAMES_SHOWN) console.log("  `--files` prints every suite to run, one path per line");
-  return 0;
+  if (!full && censusReaders.length > CENSUS_NAMES_SHOWN) say("  `--files` prints every suite to run, one path per line");
 }
 
 /** `rmd caller-sweep <symbol> [<symbol>...] [--files]` — W1-T3215: the SECOND hop `census-membership` (above) does not take. `git grep -l <symbol>` —
@@ -42196,8 +42242,8 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "census-membership",
-    syntax: "rmd census-membership [--base <ref>] [--files] [--full]",
-    summary: "List census suites affected by this diff.",
+    syntax: "rmd census-membership [--base REF|--paths CSV] [--files] [--full]",
+    summary: "List affected census suites.",
     detail: "W1-T2969: the answer censusSuiteMembership (W1-T2523) has always been able to give and nothing could ask for. A census suite WALKS a population and asserts a property of the whole set, so it names none of a caller's symbols and `git grep -l <symbol>` — the caller sweep this repo mandates before a PR — is structurally blind to it. MEASURED 2026-09-06: four CI failures across #4283 and #4290 were census baselines, and a correctly-run symbol sweep found none of them. Models both halves: the fast-gate census members, DERIVED from CENSUS_ADMITTED_MEMBERS, and the registry-shaped suites (the COMMANDS name list, the policy key set, the source-text-read ratchet) that are not fast-gate members and must not become them. A suite the model cannot place is NAMED as unmodelled rather than dropped, so 'joins nothing' is never confused with 'the model does not know'. REPORT-ONLY: runs no suite, gates nothing, exits 0 whatever it finds. `--files` emits the same membership as the bare TEST FILE PATHS on stdout, one per line, so a caller can run them without carrying a second copy of the table; incompleteness (an unmodelled or unmappable suite) is named on stderr, never folded into the list, because a caller that cannot tell a partial enumeration from a complete one reads its own subset pass as covering the whole set. W1-T19193: each list stops at ten names and counts the rest, and paths that join the same suites are listed together; `--full` prints every name. The `--files` stdout list is never cut.",
   },
   {
@@ -44173,6 +44219,7 @@ function runTaskCommandHost(): RunTaskCommandHost {
     readObjectReapPolicy,
     createDaemonGatewayFactory,
     readRegistrationChanges,
+    censusMembershipSnapshot,
     commitWorkerEdits,
     fixRoundGitOwnership,
     MISSING_COMMIT_MESSAGE_REASON,
