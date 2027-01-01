@@ -121,6 +121,18 @@ function tallyChecks(entries: readonly PreflightCheckEntry[], since: number, now
 type Inventory = { windowStart: string } & ({ state: "readable"; checks: CheckTotals[] } | { state: "unreadable"; reason: string });
 type Action = GardenAction<"file-finding"> & { origin: string };
 
+export function renderPreflightCheckFinding(id: string, action: Pick<Action, "target" | "origin" | "reason">): string {
+  const title = `Review the cost of the author preflight check ${action.target}`;
+  return [
+    `- id: ${id}`, `  title: ${JSON.stringify(title)}`, "  repo: remudero", "  depends_on: []",
+    "  type: manual", ...machineShardHeaderLines([]), "  dispatch_hold: true", "  budget_usd: 0", "  files: []",
+    `  origin: ${JSON.stringify(action.origin)}`,
+    `  rationale: ${JSON.stringify(action.reason)}`,
+    '  design: "Ask a person to judge whether the check earns its author time using this evidence."',
+    "",
+  ].join("\n");
+}
+
 export function preflightCheckGardenSpec(
   deps: GardenerDeps,
   mintTaskId: GardenTaskIdMinter,
@@ -138,7 +150,8 @@ export function preflightCheckGardenSpec(
         const stat = statSync(path);
         return `${cutoff()}:${stat.ino}:${stat.size}:${stat.mtimeMs}:${stat.ctimeMs}`;
       } catch (error) {
-        return `${cutoff()}:${String(error)}`;
+        const reason = String(error);
+        return `${cutoff()}:${reason}`;
       }
     },
     inventory: () => {
@@ -173,18 +186,10 @@ export function preflightCheckGardenSpec(
       const action = plan.actions[0];
       if (!action) return undefined;
       const [id] = heldIds ?? prepareGardenTaskIds(workspace, 1, mintTaskId) as string[];
-      const title = `Review the cost of the author preflight check ${action.target}`;
       const dir = join(resolveRepoLayout(workspace.root).planDir, "tasks.d");
       const shard = join(dir, `${id}-preflight-check-cost.yaml`);
       const rel = relative(workspace.root, shard);
-      const contents = [
-        `- id: ${id}`, `  title: ${JSON.stringify(title)}`, "  repo: remudero", "  depends_on: []",
-        "  type: manual", ...machineShardHeaderLines([]), "  dispatch_hold: true", "  budget_usd: 0", "  files: []",
-        `  origin: ${JSON.stringify(action.origin)}`,
-        `  rationale: ${JSON.stringify(action.reason)}`,
-        '  design: "Ask a person to judge whether the check earns its author time using this evidence."',
-        "",
-      ].join("\n");
+      const contents = renderPreflightCheckFinding(id, action);
       const refused = machineShardLintRefusal(contents, rel);
       if (refused) throw new Error(`preflight check finding failed plan lint (${refused})`);
       mkdirSync(dir, { recursive: true });

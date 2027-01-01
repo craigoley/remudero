@@ -16,7 +16,6 @@ const DAY = 24 * 60 * 60 * 1000;
 const NOW = Date.UTC(2027, 0, 1);
 const HEAD = "a".repeat(40);
 const NEXT_HEAD = "b".repeat(40);
-const source = "#scripts/preflight-author.mjs";
 
 function scratch(t: TestContext) {
   const dir = makeTempDir("preflight-check-gardener");
@@ -52,7 +51,8 @@ function garden(t: TestContext) {
 }
 
 test("W1-T12168 criterion 1: a native author run keeps one observation per executed check", async t => {
-  const { main } = await import(source);
+  // @ts-expect-error The executable .mjs module has no declaration file.
+  const { main } = await import("#scripts/preflight-author.mjs");
   const repo = makeRuntimeFixture();
   t.after(() => repo.cleanup());
   const home = scratch(t);
