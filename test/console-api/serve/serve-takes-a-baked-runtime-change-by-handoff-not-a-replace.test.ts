@@ -173,6 +173,19 @@ test("W1-T11143 criterion 2: an unreadable handoff ledger waits only until the d
   assert.equal(h.replaced(), 1, "the unreadable ledger leaves the deadline as the fallback");
 });
 
+test("W1-T11143 criterion 2: a handoff row cut off mid-write proves no end, so the deadline decides", (t) => {
+  const h = host(t, { source: 3, other: 0, supervisor: "accepts", published: true });
+  h.tick(NOW);
+  // the row names a step this read keeps, and its JSON is not whole
+  appendFileSync(h.ledgerPath, `${row(NOW + MIN, "serve.handoff_done", { fromSha: BUILD, toSha: HEAD }).trimEnd().slice(0, -1)}\n`);
+  const waiting = h.tick(NOW + 2 * MIN);
+  assert.equal(h.replaced(), 0, "a cut row is neither a finished handoff nor a failed one");
+  assert.match(waiting.out.reason, /handoff asked .* min ago is not done/);
+  const expired = h.tick(NOW + SERVE_SOURCE_HANDOFF_DEADLINE_MS + MIN);
+  assert.equal(expired.out.deliveredBy, "replace", expired.out.reason);
+  assert.equal(h.replaced(), 1);
+});
+
 test("W1-T11143 criterion 2: a failed ancestor check leaves completion unproven until replace", (t) => {
   const world: World = { source: 3, other: 0, supervisor: "accepts", published: true, onContains: () => { throw new Error("git unavailable"); } };
   const h = host(t, world);

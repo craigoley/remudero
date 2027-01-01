@@ -759,21 +759,18 @@ export function realServePolicyDeps(
   const stateDir = dirname(ledgerPath);
   /** W1-T11143: the supervisor's handoff rows in the live ledger and the rotations a deadline reaches; undefined when unread. */
   const handoffRows = (): LedgerRow[] | undefined => {
-    try {
-      const union = readLedgerUnionRawLinesSync(stateDir, {
-        step: [ASK_ACKED_STEP, HANDOFF_DONE_STEP, HANDOFF_ABORTED_STEP, HANDOFF_FAILED_STEP, HANDOFF_SKIPPED_STEP],
-        rotationWindowMs: SERVE_SOURCE_HANDOFF_DEADLINE_MS,
-        minRotations: 1,
-        refuseIncomplete: true,
-      });
-      if (!union.ok) return undefined;
-      return union.rawLines.map((line) => {
-        const row = JSON.parse(line) as Record<string, unknown>;
-        return { ...row, ts: Date.parse(String(row.ts)), step: String(row.step) };
-      }).filter((row) => !Number.isNaN(row.ts));
-    } catch {
-      return undefined; // an unreadable ledger shows no end to the handoff, so its deadline decides
-    }
+    const union = readLedgerUnionRawLinesSync(stateDir, {
+      step: [ASK_ACKED_STEP, HANDOFF_DONE_STEP, HANDOFF_ABORTED_STEP, HANDOFF_FAILED_STEP, HANDOFF_SKIPPED_STEP],
+      rotationWindowMs: SERVE_SOURCE_HANDOFF_DEADLINE_MS,
+      minRotations: 1,
+      refuseIncomplete: true,
+    });
+    if (!union.ok) return undefined; // an unread archive shows no end to the handoff, so its deadline decides
+    // The step filter parsed each line it kept, so a row cut off mid-write is not among them.
+    return union.rawLines.map((line) => {
+      const row = JSON.parse(line) as Record<string, unknown>;
+      return { ...row, ts: Date.parse(String(row.ts)), step: String(row.step) };
+    }).filter((row) => !Number.isNaN(row.ts));
   };
   const handoffRecord = (): SourceHandoffRecord | undefined => {
     try {
