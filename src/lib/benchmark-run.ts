@@ -586,11 +586,16 @@ function attemptCounts(result: WorkerResult, observedEnvelope: boolean, tokensOb
 /** Keep the billing derivation at the canonical worker boundary, including cash-provider calls.
  * An empty result envelope carries default usage zeros, not observations. Codex CLI currently
  * supplies zero placeholders when dollars or token usage are not reported. */
-export function benchmarkWorkerAttemptResources(result: WorkerResult) {
+export function benchmarkWorkerAttemptResources(result: WorkerResult, lane?: string) {
   const fields = workerLedgerFields(result);
   const observedEnvelope = typeof result.subtype === "string" && result.subtype.length > 0;
   const codexPlaceholder = result.provider === "codex";
   const costObserved = observedEnvelope && !(codexPlaceholder && result.costUsd === 0);
+  const costReason = lane !== "isolation" || costObserved ? undefined
+    : !observedEnvelope ? "worker-result-envelope-not-reported"
+      : codexPlaceholder && result.outputRetention?.completion?.state === "absent" ? "codex-stdout-report-absent"
+        : codexPlaceholder && fields.billing_mode === "subscription" ? "subscription-cost-not-reported"
+          : "worker-cost-not-reported";
   const tokensObserved = observedEnvelope && (fields.token_usage_state === undefined
     ? !(codexPlaceholder && result.tokens.input === 0 && result.tokens.output === 0
       && result.tokens.cacheRead === 0 && result.tokens.cacheCreation === 0)
@@ -629,10 +634,11 @@ export function benchmarkWorkerAttemptResources(result: WorkerResult) {
     // W1-T4650: the reason rides beside the null it explains; dropping it left every row generic.
     ...(fields.served_model_reason !== undefined ? { served_model_reason: fields.served_model_reason } : {}),
     worker_duration_ms: fields.worker_duration_ms,
-    ...(observedEnvelope ? { billing_mode: fields.billing_mode } : {}),
+    ...(observedEnvelope || lane === "isolation" ? { billing_mode: fields.billing_mode } : {}),
     ...(tokensObserved ? { tokens: fields.tokens } : {}),
     ...(fields.token_usage_state === undefined ? {} : { token_usage_state: fields.token_usage_state }),
     ...(costObserved ? { total_cost_usd: fields.total_cost_usd } : {}),
+    ...(costReason === undefined ? {} : { cost_unavailable_reason: costReason }),
     ...(observedEnvelope && fields.notional_cost_usd !== undefined ? { notional_cost_usd: fields.notional_cost_usd } : {}),
   };
 }
@@ -985,6 +991,9 @@ export function benchmarkNonDispatchSpawn(
         const id = typeof fields.selection_assignment_id === "string" && fields.selection_assignment_id.length > 0
           ? fields.selection_assignment_id : undefined;
         if (id ? terminalAssignmentIds.has(id) : result !== undefined && terminalResults.has(result)) return;
+        if (lane === "isolation" && fields.total_cost_usd === undefined && fields.cost_unavailable_reason === undefined) {
+          fields = { ...fields, cost_unavailable_reason: "worker-result-not-reported" };
+        }
         const row = { step: "worker.attempt", ...fields,
           assignment_observed: id !== undefined && observedAssignmentIds.has(id) };
         write("worker.attempt", { ...fields, ...(guardrailAttempt ? { guardrail_attempt: guardrailAttempt } : {}),
@@ -1017,7 +1026,7 @@ export function benchmarkNonDispatchSpawn(
       }, onModelFallbackAttempt: (attempt) => {
         const terminal = nonDispatchTerminalEvidence(attempt.result);
         let resources: Record<string, unknown> = {};
-        try { if (attempt.result) resources = benchmarkWorkerAttemptResources(attempt.result); }
+        try { if (attempt.result) resources = benchmarkWorkerAttemptResources(attempt.result, lane); }
         catch (error) {
           const reason = "worker-result-fields-unavailable";
           resources = { benchmark_run_unavailable_reason: reason, ...benchmarkResourceGapFields(reason) };
@@ -1042,7 +1051,7 @@ export function benchmarkNonDispatchSpawn(
     const observedEnvelope = typeof result.subtype === "string" && result.subtype.length > 0;
     const terminal = nonDispatchTerminalEvidence(result);
     let resources: Record<string, unknown>;
-    try { resources = benchmarkWorkerAttemptResources(result); }
+    try { resources = benchmarkWorkerAttemptResources(result, lane); }
     catch (error) {
       const reason = "worker-result-fields-unavailable";
       resources = { benchmark_run_unavailable_reason: reason, ...benchmarkResourceGapFields(reason) };
