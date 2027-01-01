@@ -2290,7 +2290,7 @@ export function projectInboxPlan(deps: Pick<PanelGraphDeps, "ledgerPath" | "stat
           openBatch = source.listOpenHeadBranches!();
           if (openBatch) openPrs = openBatch;
         }
-        return openBatch;
+        return openBatch ? [...openBatch] : null;
       } } : {}) }
     : source;
   const statusDeps = { ledgerPath: deps.ledgerPath, github,
