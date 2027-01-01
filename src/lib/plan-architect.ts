@@ -5,6 +5,7 @@ import { Document, isMap, isSeq, parseDocument, type Node, type YAMLMap } from "
 import { runStepsSync, runStepsAsync, step, type Steps } from "./git-push.js";
 import { checkCommitMessage, shapeCommitMessage } from "./commit-message.js";
 import { writeAtomic } from "./fs-race-safe.js";
+import { LEDGER_FILENAME } from "./ledger-path.js";
 import { ACCEPTANCE_PROOF_GRAMMAR, EXISTING_TEST_SCOPE_RULES, GUARD_CRITERION_RULES } from "./proof-grammar.js";
 import { TASK_TYPES } from "./plan.js";
 import type { Escalation, EscalationOption } from "./escalate.js";
@@ -474,6 +475,17 @@ export type PlanDecision =
   | { action: "propose"; detail: string; files: string[] }
   | { action: "error"; reason: string };
 
+// planCommand persists this reason in plan.error. Its run_id joins the evidence
+// already recorded before the decision and the release outcomes recorded during cleanup.
+const noVerdictHandoff = [
+  "no CLEAR:/GRILL:/PROPOSED: verdict line found in the worker's output.",
+  "Owner: requesting operator.",
+  `Look up this run ID in the instance's state/${LEDGER_FILENAME}. Use rmd ledger-grep for archived rows.`,
+  "Find the brief in plan.start, the worker session in plan.synthesized,",
+  "the reserved IDs in plan.id_minted, and their outcomes in task_id.reservation_released or task_id.reservation_release_skipped.",
+  "Fallback: review that evidence and file a plan-only PR manually from the authorized operator checkout with fresh reservations (0 automatic retries).",
+].join(" ");
+
 /**
  * The three-way verdict is the single definition invoked for all three
  * modes (mirrors {@link "./triage.js".decideTriage}): ground truth is what FILES the worker
@@ -483,14 +495,13 @@ export type PlanDecision =
  */
 export function decidePlanArchitect(input: DecidePlanInput): PlanDecision {
   const outOfScope = outOfPlanScopeFiles(input.changedFiles);
-  if (outOfScope.length > 0) {
-    return {
-      action: "error",
-      reason: `plan worker touched file(s) outside plan scope (plan/** or MASTER-PLAN.md): ${outOfScope.join(", ")}`,
-    };
-  }
-  if (!input.verdict) {
-    return { action: "error", reason: "no CLEAR:/GRILL:/PROPOSED: verdict line found in the worker's output" };
+  if (outOfScope.length > 0 || !input.verdict) {
+    const reasons: string[] = [];
+    if (outOfScope.length > 0) {
+      reasons.push(`plan worker touched file(s) outside plan scope (plan/** or MASTER-PLAN.md): ${outOfScope.join(", ")}`);
+    }
+    if (!input.verdict) reasons.push(noVerdictHandoff);
+    return { action: "error", reason: reasons.join(". ") };
   }
   if (input.verdict.kind === "clear") {
     if (input.changedFiles.length > 0) {

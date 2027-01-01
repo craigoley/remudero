@@ -156,6 +156,7 @@ const EXEMPT: Readonly<Record<string, string>> = {
   "plan.ops_landing": A_LANE_RUN_ID,
   "test.pass": A_LANE_RUN_ID,
   // Command lanes: review, dep-review, approve/inbox, alert-fix, onboarding, the CI mutation ratchet.
+  "manual.completed": "rebuild credit uses its own rebuild-credit run_id with no run.start, so gatherRuns skips it",
   "automerge.capped_override_granted": A_LANE_RUN_ID,
   "automerge.risk_override_observed": A_LANE_RUN_ID,
   "dep-review.arm_unreachable": A_LANE_RUN_ID,

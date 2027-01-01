@@ -646,7 +646,7 @@ async function decisionShadow<T>(call: ShadowJudgeCall<T>, arm: DecisionShadowAr
       fitRetry: { others: others.filter((m) => m.key !== alternative.key), refused: [misfit] } });
   }
   const [step, fields] = await askDecisionArm({ role: call.role, arm, question, input: call.input ?? call.primaryArgs.prompt, head: call.head,
-    cwd: call.primaryArgs.cwd, decisions: call.decisions, threshold: call.mount.threshold, primaryAnswer });
+    cwd: call.primaryArgs.cwd, decisions: call.decisions, threshold: call.mount.threshold, primaryAnswer, servedAsPrimary: false });
   if (fields.refusal === "capacity" && call.fitRetry !== undefined) return afterCapacityRefusal(call, arm.candidate.name, String(fields.reason), record);
   record(step, fields);
 }
@@ -654,7 +654,8 @@ async function decisionShadow<T>(call: ShadowJudgeCall<T>, arm: DecisionShadowAr
 /** One request to a decision model for `role`'s question, as the judge_shadow row it comes to. A config that cannot be
  *  read, a capacity shortfall and a failed request are each a `judge_shadow.skipped` row with its reason. Never throws. */
 async function askDecisionArm(request: { role: string; arm: DecisionShadowArm; question: JudgeShadowQuestion; input: string; head: JudgedHead | undefined;
-  cwd: string | undefined; decisions: DecisionShadowHost | undefined; threshold: JudgeThreshold | undefined; primaryAnswer: string | null }): Promise<[string, Record<string, unknown>]> {
+  cwd: string | undefined; decisions: DecisionShadowHost | undefined; threshold: JudgeThreshold | undefined; primaryAnswer: string | null;
+  servedAsPrimary: boolean }): Promise<[string, Record<string, unknown>]> {
   const { arm, head } = request;
   try {
     const deps = request.decisions ?? {};
@@ -672,7 +673,7 @@ async function askDecisionArm(request: { role: string; arm: DecisionShadowArm; q
     const prUrl = head?.sha === undefined || head.sha === "" ? undefined
       : head.prUrl ?? (head.prNumber === undefined ? undefined : await pullRequestUrl(request.cwd, head.prNumber, deps.ownerRepo));
     const row = await (deps.ask ?? askDecisionModel)(config, {
-      role: request.role, candidate: arm.candidate, input: request.input, env,
+      role: request.role, candidate: arm.candidate, input: request.input, env, servedAsPrimary: request.servedAsPrimary,
       questions: [{ type: "choice", name: request.role.replace(/-/g, "_"), instructions: request.question.instructions,
         options: request.question.options.map((value) => ({ value })) }],
       ...(head?.sha ? { headSha: head.sha, ...(prUrl ? { prUrl } : {}) } : {}),
@@ -704,14 +705,14 @@ export async function askPrimaryCandidate(request: { role: FixedOptionJudgeRole;
   input: string; head?: JudgedHead; cwd?: string; log: ShadowLog; decisions?: DecisionShadowHost }): Promise<PrimaryAnswer | undefined> {
   const { arm } = request.primary;
   const [step, fields] = await askDecisionArm({ role: request.role, arm, question: request.question, input: request.input, head: request.head,
-    cwd: request.cwd, decisions: request.decisions, threshold: request.primary.threshold, primaryAnswer: null });
+    cwd: request.cwd, decisions: request.decisions, threshold: request.primary.threshold, primaryAnswer: null, servedAsPrimary: true });
   const distribution = step === "judge_shadow.compared" && Array.isArray(fields.distribution) ? fields.distribution as PrimaryAnswer["distribution"] : undefined;
   const top = distribution === undefined ? undefined : distribution.reduce((best, entry) => (entry.probability > best.probability ? entry : best));
   if (top !== undefined && request.question.options.every((option) => distribution!.some((entry) => entry.option === option))) {
     return { option: top.option, distribution: distribution! };
   }
   shadowRecorder(request.log, { role: request.role, decision_key: request.key, shadow_model: arm.candidate.name, shadow_deployment: arm.deployment,
-    model_surface: DECISION_MODEL_SURFACE, served_as: "primary", ...(request.head?.sha ? { head_sha: request.head.sha } : {}) })(
+    model_surface: DECISION_MODEL_SURFACE, served_as: "primary", served_as_primary: true, ...(request.head?.sha ? { head_sha: request.head.sha } : {}) })(
     "judge_shadow.skipped", step === "judge_shadow.skipped" ? fields : { reason: "the reply does not carry every option" });
   return undefined;
 }
