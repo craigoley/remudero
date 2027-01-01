@@ -346,33 +346,33 @@ test("W1-T19904: a daemon refuses a staged file that is not a private ChatGPT si
     assert.equal(await refusal((dir) => writeFileSync(join(dir, "auth.json"), text)), invalid);
   }
   assert.equal(await refusal(() => undefined, Date.now() - 1), "codex-login: refused (request-invalid)");
-  assert.equal(await refusal(() => undefined), "codex-login: refused (old-sign-in)", "the control: a good file is written, and another account is put back");
+  assert.equal(await refusal(() => undefined), "codex-login: refused (old-sign-in)", "the control: the staged account differs from the request");
 });
 
 test("W1-T19904: an old sign-in that a running Codex writes again fails the login, and a renewal of the new one does not", async (t) => {
   const f = fixture(t);
-  const run = async (readAccount: CodexInstallPorts["readAccount"]): Promise<ProviderAuthProjection> => {
+  const run = async (ports: Partial<CodexInstallPorts>): Promise<ProviderAuthProjection> => {
     const store = storeFor(f, "ok");
     const { sessionId } = await begin(store);
     await untilRequest(f);
-    await installCodexLogins(daemonPorts(f, { readAccount }));
+    await installCodexLogins(daemonPorts(f, ports));
     const end = await untilEnd(store, sessionId);
     await untilClean(f);
     return end;
   };
   const renewedOld = signIn("rt_old_" + "renewed", OLD_EMAIL);
-  const back = await run(async (read) => { writeFileSync(f.fleetFile, renewedOld); return readCodexAccount(read); });
+  const back = await run({ afterInstall: (file) => writeFileSync(file, renewedOld) });
   assert.equal(back.state, "failed");
   assert.match(back.reason ?? "", /still has the old sign-in/);
   assert.equal(readFileSync(f.fleetFile, "utf8"), renewedOld, "the running process's own sign-in is left alone");
 
   rmSync(f.fleetFile);
-  const unread = await run(async () => undefined);
+  const unread = await run({ readAccount: async () => undefined });
   assert.match(unread.reason ?? "", /could not read its account/);
   assert.equal(existsSync(f.fleetFile), false, "a fleet that had no sign-in has none again");
 
   const renewedNew = signIn("rt_new_" + "renewed", NEW_EMAIL);
-  const renewed = await run(async (read) => { writeFileSync(f.fleetFile, renewedNew); return readCodexAccount(read); });
+  const renewed = await run({ afterInstall: (file) => writeFileSync(file, renewedNew) });
   assert.equal(renewed.state, "complete");
   assert.equal(readFileSync(f.fleetFile, "utf8"), renewedNew);
 });
