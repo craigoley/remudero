@@ -405,6 +405,7 @@ test("W1-T20488: comment compression preserves executable code", (t) => {
   const previous = countCommentLines(before, SOURCE_PATH).comments;
   const comments = countCommentLines(source, SOURCE_PATH).comments;
   assert.ok(comments > 0 && comments < previous, `comments must decrease: ${previous} -> ${comments}`);
+  assert.ok(Buffer.byteLength(source) < Buffer.byteLength(before), "source bytes must decrease too");
   t.diagnostic(`comment lines: ${previous} -> ${comments}`);
 });
 
