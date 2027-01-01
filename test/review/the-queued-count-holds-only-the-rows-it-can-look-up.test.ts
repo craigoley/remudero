@@ -95,6 +95,24 @@ test("W1-T20441: a line that mentions no task and no step is never parsed", () =
   }
 });
 
+test("W1-T20618 criterion 2: a line that mentions no task and no step is never parsed", async t => {
+  const unrelated = { ts: at(1), task_id: "DAEMON", step: "daemon.alive", fixture: "unrelated" };
+  const ownRows = blocked(2, "task", HELD).map(({ ts, ...row }) => ({ ts, actor_pid: process.pid, ...row, fixture: "own" }));
+  const original = JSON.parse;
+  let unrelatedParses = 0;
+  let ownParses = 0;
+  t.mock.method(JSON, "parse", (...args: Parameters<typeof JSON.parse>) => {
+    if (args[0].includes('"unrelated"')) unrelatedParses++;
+    if (args[0].includes('"own"')) ownParses++;
+    return original(...args) as unknown;
+  });
+  const result = await count(t, [unrelated, ...ownRows, ...REPORTS]);
+  assert.equal(result.queued, 2, "the task's rows still mark it blocked");
+  assert.deepEqual(result.held.filter(line => line.includes('"own"')), ownRows.map(row => JSON.stringify(row)));
+  assert.equal(unrelatedParses, 0);
+  assert.equal(ownParses, ownRows.length, "the rows that affect the count are parsed once");
+});
+
 test("W1-T20441: invariant: the queued count is the one that every line gives, and a torn row is still refused", async t => {
   const rows = [...TASK_ROWS, ...REPORTS];
   const filtered = await count(t, rows);
@@ -103,6 +121,8 @@ test("W1-T20441: invariant: the queued count is the one that every line gives, a
   assert.equal(filtered.queued, whole.queued);
   const untouched = await count(t, REPORTS);
   assert.notEqual(untouched.queued, filtered.queued, "the count depends on the tasks' own rows");
-  const torn = `{"ts":"${at(8)}","task_id":"${NAMED}","step":"verdict",,}\n`;
-  assert.equal((await count(t, rows, torn)).failed, true, "a row that names a task and does not parse refuses the count");
+  for (const header of ["", `"actor_pid":${process.pid},`]) {
+    const torn = `{"ts":"${at(8)}",${header}"task_id":"${NAMED}","step":"verdict",,}\n`;
+    assert.equal((await count(t, rows, torn)).failed, true, "a row that names a task and does not parse refuses the count");
+  }
 });
