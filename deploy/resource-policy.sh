@@ -135,7 +135,7 @@ resource_policy_lookup() {
 # Container $1's memory.high in MiB under memory.max $2 (MiB; empty = none). Sets RP_HIGH (empty when
 # MemTotal is unreadable) and RP_HIGH_NOTE naming the arithmetic.
 resource_policy_memory_high() {
-  local container="$1" max="$2" total budget weight sum=0 entry share floor
+  local container="$1" max="$2" total budget weight sum=0 entry share floor peak=""
   RP_HIGH="" RP_HIGH_NOTE="" RP_HIGH_POLICY="" RP_HIGH_LEARNED=""
   if ! total="$(resource_policy_mem_total_mib)" || [ -z "${total}" ]; then
     RP_HIGH_NOTE="NO memory.high — host MemTotal unreadable"
@@ -148,9 +148,15 @@ resource_policy_memory_high() {
     sum=$((sum + weight))
   fi
   share=$((budget * weight / sum))
+  # W1-T8889: satellites retire the bootstrap floor once their own cgroup peak is recorded.
+  # Keep the weight share as the tuner's lower bound, so its existing pressure tiers can shrink.
+  case "${container}" in
+    "${RMD_CORE_CONTAINER_NAME:-remudero-daemon}" | "${RMD_SERVE_CONTAINER_NAME:-remudero-serve}") ;;
+    *) peak="$(resource_policy_largest_record resource_policy_recorded_peak "${container}")" || peak="" ;;
+  esac
   RP_HIGH="${share}"
   RP_HIGH_NOTE="memory.high ${share} MiB = weight ${weight}/${sum} of a ${budget} MiB budget (host ${total} - reserve ${RMD_HOST_RESERVE_MIB})"
-  if floor="$(resource_policy_lookup "${container}" "${RMD_MEMORY_HIGH_FLOORS}")" && [ "${floor}" -gt "${share}" ]; then
+  if [ -z "${peak}" ] && floor="$(resource_policy_lookup "${container}" "${RMD_MEMORY_HIGH_FLOORS}")" && [ "${floor}" -gt "${share}" ]; then
     RP_HIGH="${floor}"
     RP_HIGH_NOTE="memory.high ${floor} MiB = the working-set floor; the weight ${weight}/${sum} share of the ${budget} MiB budget (host ${total} - reserve ${RMD_HOST_RESERVE_MIB}) is only ${share} MiB"
   fi
@@ -162,13 +168,16 @@ resource_policy_memory_high() {
   # The policy's own value, before any learned one: the tuner never goes below it, and the drift check
   # treats anything between it and the learned value as current.
   RP_HIGH_POLICY="${RP_HIGH}" RP_HIGH_LEARNED=""
-  local tuned
+  local tuned learned_from="deploy/memory-high-tuner.sh"
   [ -n "${RP_HIGH}" ] && tuned="$(resource_policy_tuned_high "${container}")" && RP_HIGH_LEARNED="${tuned}"
+  if [ -n "${peak}" ] && { [ -z "${RP_HIGH_LEARNED}" ] || [ "${peak}" -gt "${RP_HIGH_LEARNED}" ]; }; then
+    tuned="${peak}" RP_HIGH_LEARNED="${peak}" learned_from="memory.peak"
+  fi
   if [ -n "${RP_HIGH_LEARNED}" ] && [ "${tuned}" -gt "${RP_HIGH}" ]; then
     if [ -n "${max}" ] && [ "${tuned}" -gt $((max * RMD_MEMORY_HIGH_MAX_PCT / 100)) ]; then
       tuned=$((max * RMD_MEMORY_HIGH_MAX_PCT / 100))
     fi
-    RP_HIGH_NOTE="${RP_HIGH_NOTE}; started at the learned ${tuned} MiB (deploy/memory-high-tuner.sh) over the policy's ${RP_HIGH} MiB"
+    RP_HIGH_NOTE="${RP_HIGH_NOTE}; started at the learned ${tuned} MiB (${learned_from}) over the policy's ${RP_HIGH} MiB"
     RP_HIGH="${tuned}"
   fi
   return 0

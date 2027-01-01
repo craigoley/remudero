@@ -50,8 +50,8 @@ test("W1-T15298 criterion 1: an operator override sets the site container's memo
   assert.deepEqual(memoryArgs(got.args), ["--memory=3072m", `--memory-swap=${3072 + 4096}m`]);
   assert.match(got.note, /memory ceiling 3072 MiB \(\+4096 MiB swap\) from operator override RMD_SITE_MEMORY_LIMIT_MIB=3072/);
   assert.doesNotMatch(got.note, /OVERCOMMITTED/);
-  // memory.high is still sized from that ceiling: the 2304 MiB floor, under 95% of 3072.
-  assert.ok(got.args.includes(highArg(2304)), got.args.join("\n"));
+  // The learned 6000 MiB peak starts memory.high, held under 95% of the override's 3072 MiB ceiling.
+  assert.ok(got.args.includes(highArg(2918)), got.args.join("\n"));
   const low = launch(dir, SITE, { RMD_SITE_MEMORY_LIMIT_MIB: "2000", RMD_BUILD_SWAP_MIB: "1000" });
   assert.deepEqual(memoryArgs(low.args), ["--memory=2000m", "--memory-swap=3000m"]);
   assert.ok(low.args.includes(highArg(1900)), "held at 95% of the override ceiling");

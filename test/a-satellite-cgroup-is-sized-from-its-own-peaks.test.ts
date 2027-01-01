@@ -56,9 +56,9 @@ function env(dir: string): NodeJS.ProcessEnv {
 }
 
 /** What a launcher gets for `container`: the policy floor and the starting memory.high, in MiB. */
-function launch(dir: string, container: string) {
+function launch(dir: string, container: string, overrides: NodeJS.ProcessEnv = {}) {
   const run = spawnSync("bash", ["-c", 'source "$1"; resource_policy_build_args "$2"; echo "$RP_HIGH_POLICY $RP_HIGH"', "p", POLICY, container],
-    { encoding: "utf8", env: env(dir) });
+    { encoding: "utf8", env: { ...env(dir), ...overrides } });
   assert.equal(run.status, 0, run.stderr);
   const [floor, start] = run.stdout.trim().split(" ").map(Number);
   return { floor, start };
@@ -79,6 +79,17 @@ test("W1-T8889: a satellite cgroup is sized from its own peaks", (t) => {
     const record = JSON.parse(readFileSync(join(dir, "state", `memory-peak-${container}.json`), "utf8"));
     assert.deepEqual(record, { container, peak_mib: peak });
   }
+
+  // A recycle without a running container uses the saved peak and keeps a larger tuner value.
+  const saved = host(t);
+  writeFileSync(join(saved, "state", `memory-peak-${SITE}.json`), JSON.stringify({ container: SITE, peak_mib: 1792 }));
+  assert.deepEqual(launch(saved, SITE), { floor: 1307, start: 1792 });
+  writeFileSync(join(saved, "state", `memory-high-tuned-${SITE}.json`), JSON.stringify({ container: SITE, high_mib: 2560 }));
+  assert.deepEqual(launch(saved, SITE), { floor: 1307, start: 2560 });
+  // The existing hard-ceiling clamp applies even when the recorded peak is larger than an override.
+  assert.deepEqual(launch(saved, SITE, { RMD_SITE_MEMORY_LIMIT_MIB: "2000" }), { floor: 1307, start: 1900 });
+  // A peer's record must not replace this satellite's bootstrap floor.
+  assert.deepEqual(launch(saved, CONSOLE), { floor: 2048, start: 2048 });
 
   // The core daemon keeps its share-or-floor whatever it has recorded.
   const core = host(t);
