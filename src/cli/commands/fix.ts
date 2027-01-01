@@ -3649,6 +3649,15 @@ export async function pushRepairingBorrowedModules(push: () => unknown, opts: { 
   }
 }
 
+export function reproductionCheckRegressed(previous: ReadonlySet<number>, current: ReadonlySet<number>): boolean {
+  return current.size < previous.size || [...previous].some((index) => !current.has(index));
+}
+
+export function needsReproductionDoneFields(workerOutcome: string | undefined, headSha: string, reason: string) {
+  return { fix_outcome: "NEEDS_REPRODUCTION", worker_fix_outcome: workerOutcome ?? "unstated",
+    unpushed_head_sha: headSha, reason } as const;
+}
+
 export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): ReturnType<RunTaskCommandHost["runFixRung"]> {
   opts = noEditRecoveryOptions(opts);
   const held = await priorFixDispatchHold(opts, host);
@@ -8673,8 +8682,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         decision = await checkReproduction(reproduction, head, turn);
         if (decision.state !== "not-reproduced") break;
         const reproduced = new Set(decision.criteria.flatMap((criterion, position) => criterion.state === "reproduced" ? [position] : []));
-        if (previousReproduced && (reproduced.size <= previousReproduced.size ||
-            [...previousReproduced].some((index) => !reproduced.has(index)))) break;
+        if (previousReproduced && reproductionCheckRegressed(previousReproduced, reproduced)) break;
         previousReproduced = reproduced;
         const followupPrompt = [prompt, renderFixReproductionRequired(decision, reproductionReview)].join("\n\n");
         try {
@@ -8721,8 +8729,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (!renameRefusal && decision.state === "not-reproduced" && !answeredByCi) {
         pendingReproduction = { reviewedHead: priorHeadSha, decision, criteria: reproduction };
         progressRoundReason = "The proof-named tests did not reproduce the review failure and the round made no further reproduction progress.";
-        logFixDoneRow(undefined, undefined, undefined, { fix_outcome: "NEEDS_REPRODUCTION",
-          worker_fix_outcome: outcome?.kind ?? "unstated", unpushed_head_sha: expectedHeadShaForPush, reason: progressRoundReason });
+        logFixDoneRow(undefined, undefined, undefined, needsReproductionDoneFields(outcome?.kind, expectedHeadShaForPush, progressRoundReason));
         recordFixLearningsOutcome("no_push");
         releaseRoundClaim();
         continue;
