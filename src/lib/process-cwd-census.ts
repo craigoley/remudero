@@ -1,4 +1,5 @@
-import { opendirSync, readFileSync, readlinkSync } from "node:fs";
+import childProcess, { type SpawnSyncOptionsWithStringEncoding } from "node:child_process";
+import { opendirSync, readFileSync, readlinkSync, realpathSync } from "node:fs";
 import { isAbsolute, join, relative, sep } from "node:path";
 import { systemClock, type Clock } from "./clock.js";
 
@@ -7,6 +8,10 @@ import { systemClock, type Clock } from "./clock.js";
  *  joining run-task's importers, and taught it to judge a pid whose cwd it may not read instead of
  *  answering `unknown` for the whole census on the first one. */
 export interface ProcessCwdCensusDeps {
+  platform?: NodeJS.Platform;
+  runDarwinCommand?: (file: string, args: string[], options: SpawnSyncOptionsWithStringEncoding) =>
+    { status: number | null; signal: NodeJS.Signals | null; stdout: string; stderr: string; error?: NodeJS.ErrnoException };
+  realpath?: (path: string) => string;
   readNextPid?: () => string | null;
   readCwd?: (pid: string) => string;
   /** W1-T15026: skip an unreadable pid 1 with no parent, the namespace's own init (a sandbox's launcher), whose
@@ -56,12 +61,16 @@ export interface UnreadableCwdDetail {
 export type ProcessCwdCensus = (
   | { state: "clear"; scanned: number }
   | { state: "occupied"; scanned: number; pid: number; via?: number }
-  | { state: "unknown"; scanned: number; reason: "proc_absent" | "proc_unavailable" | "cwd_unreadable" | "entry_bound" | "wall_bound" }
+  | { state: "unknown"; scanned: number; reason: "proc_absent" | "proc_unavailable" | "cwd_unreadable" | "entry_bound" | "wall_bound"
+      | "darwin_tool_unavailable" | "darwin_ps_failed" | "darwin_lsof_failed" | "darwin_control_failed"
+      | "darwin_output_unparseable" | "darwin_realpath_failed" }
   | { state: "unknown"; scanned: 0; reason: "foreign_pid_namespace"; ownerPidNs: string | null }
 ) & { skippedForeign?: number; skippedUserManagers?: number; attributed?: number; attributedVia?: number[] };
 
 const FIX_OWNER_PROC_ENTRY_BOUND = 4_096;
 const FIX_OWNER_PROC_WALL_MS = 100;
+// BACKSTOP: provisional tool budget, matching the reviewer reaper's lsof timeout; Mac sampling is still required.
+const FIX_OWNER_DARWIN_WALL_MS = 10_000;
 
 export function pathIsAtOrBelow(candidate: string, root: string): boolean {
   const rel = relative(root, candidate);
@@ -151,10 +160,141 @@ function readOwnPidNamespace(read = (): string | undefined => readlinkSync("/pro
   }
 }
 
+/** Apple-shipped process tools, with a self/cwd control before absence can mean clear. */
+export function readDarwinProcessCwdTable(ownerPath: string, deps: ProcessCwdCensusDeps = {}): ProcessCwdCensus {
+  const clock = deps.clock ?? systemClock;
+  const started = clock.now();
+  const wallMs = deps.wallMs ?? FIX_OWNER_DARWIN_WALL_MS;
+  const maxEntries = deps.maxEntries ?? FIX_OWNER_PROC_ENTRY_BOUND;
+  const run = deps.runDarwinCommand ?? runDarwinCommand;
+  const canonical = deps.realpath ?? realpathSync;
+  const ownUid = deps.ownUid ?? process.getuid?.();
+  let scanned = 0;
+  let skippedForeign = 0;
+  const unknown = (reason: Exclude<Extract<ProcessCwdCensus, { state: "unknown" }>["reason"], "foreign_pid_namespace">): ProcessCwdCensus => ({
+    state: "unknown", scanned, reason, ...(skippedForeign ? { skippedForeign } : {}),
+  });
+  const remaining = () => wallMs - (clock.now() - started);
+  const command = (file: string, args: string[], exitedIsEmpty = false): string | ProcessCwdCensus => {
+    if (remaining() <= 0) return unknown("wall_bound");
+    try {
+      const result = run(file, args, {
+        encoding: "utf8", env: { LC_ALL: "C" }, timeout: Math.max(1, Math.ceil(remaining())),
+        killSignal: "SIGKILL", maxBuffer: 16 * 1024 * 1024,
+      });
+      if (remaining() <= 0 || errnoOf(result.error) === "ETIMEDOUT") return unknown("wall_bound");
+      if (errnoOf(result.error) === "ENOENT") return unknown("darwin_tool_unavailable");
+      if (result.error || result.signal !== null) return unknown(file === "/bin/ps" ? "darwin_ps_failed" : "darwin_lsof_failed");
+      if (exitedIsEmpty && result.status === 1 && result.stdout.trim() === "" && result.stderr.trim() === "") return "";
+      if (result.status !== 0) return unknown(file === "/bin/ps" ? "darwin_ps_failed" : "darwin_lsof_failed");
+      if (exitedIsEmpty && result.stdout.trim() === "") return unknown("darwin_output_unparseable");
+      return result.stdout;
+    } catch (error) {
+      // A spawn failure retains the owner; distinguish a missing tool and a timeout from a failed command.
+      return unknown(errnoOf(error) === "ETIMEDOUT" ? "wall_bound" : errnoOf(error) === "ENOENT"
+        ? "darwin_tool_unavailable" : file === "/bin/ps" ? "darwin_ps_failed" : "darwin_lsof_failed");
+    }
+  };
+  let root: string;
+  let ownCwd: string;
+  try {
+    root = canonical(ownerPath);
+    ownCwd = canonical(process.cwd());
+  } catch (error) {
+    // Without canonical paths the census cannot establish either containment or its control.
+    void error;
+    return unknown("darwin_realpath_failed");
+  }
+  if (ownUid === undefined || !Number.isSafeInteger(ownUid) || ownUid < 0) return unknown("darwin_control_failed");
+  const ps = command("/bin/ps", ["-axo", "pid=,ppid=,uid="]);
+  if (typeof ps !== "string") return ps;
+  const processes = new Map<number, number>();
+  const parseProcess = (line: string): number[] | undefined => {
+    const match = /^\s*(\d+)\s+(\d+)\s+(\d+)\s*$/.exec(line);
+    if (!match) return undefined;
+    const fields = match.slice(1).map(Number);
+    return fields.every(Number.isSafeInteger) && fields[0] > 0 ? fields : undefined;
+  };
+  for (const line of ps.trim().split("\n")) {
+    if (remaining() <= 0) return unknown("wall_bound");
+    const fields = parseProcess(line);
+    if (!fields || processes.has(fields[0])) return unknown("darwin_output_unparseable");
+    if (scanned >= maxEntries) return unknown("entry_bound");
+    processes.set(fields[0], fields[2]);
+    scanned += 1;
+    if (fields[2] !== ownUid) skippedForeign += 1;
+  }
+  const lsof = command("/usr/sbin/lsof", ["-a", "-u", String(ownUid), "-d", "cwd", "-n", "-P", "-F", "pn"]);
+  if (typeof lsof !== "string") return lsof;
+  if (lsof === "") return unknown("darwin_control_failed");
+  const cwds = new Map<number, string>();
+  const seen = new Set<number>();
+  let pid: number | undefined;
+  for (const line of lsof.split("\n").slice(0, lsof.endsWith("\n") ? -1 : undefined)) {
+    if (remaining() <= 0) return unknown("wall_bound");
+    if (/^p[1-9]\d*$/.test(line)) {
+      pid = Number(line.slice(1));
+      if (!Number.isSafeInteger(pid) || seen.has(pid)) return unknown("darwin_output_unparseable");
+      seen.add(pid);
+    } else if (line === "fcwd" && pid !== undefined && !cwds.has(pid)) {
+      continue;
+    } else if (line.startsWith("n/") && pid !== undefined && !cwds.has(pid) && /^[\x20-\x5b\x5d-\x7e]+$/.test(line)) {
+      cwds.set(pid, line.slice(1));
+    } else {
+      return unknown("darwin_output_unparseable");
+    }
+  }
+  try {
+    if (processes.get(process.pid) !== ownUid || !cwds.has(process.pid) || canonical(cwds.get(process.pid)!) !== ownCwd) {
+      return unknown("darwin_control_failed");
+    }
+  } catch (error) {
+    // An unreadable self cwd invalidates the positive control even when the pid was listed.
+    void error;
+    return unknown("darwin_control_failed");
+  }
+  const unreadable = (pid: number, errno: string): ProcessCwdCensus => {
+    deps.onUnreadable?.({ pid, errno, uid: "same" });
+    return unknown("cwd_unreadable");
+  };
+  // lsof can see a same-uid process born after ps; its cwd must also be judged.
+  for (const pid of new Set([...processes.keys(), ...seen])) {
+    if (remaining() <= 0) return unknown("wall_bound");
+    const uid = processes.get(pid);
+    if (uid !== undefined && uid !== ownUid) continue;
+    const cwd = cwds.get(pid);
+    if (cwd === undefined) {
+      const alive = command("/bin/ps", ["-p", String(pid), "-o", "pid=,ppid=,uid="], true);
+      if (typeof alive !== "string") return alive;
+      if (alive === "") continue;
+      const fields = parseProcess(alive);
+      if (!fields || fields[0] !== pid) return unknown("darwin_output_unparseable");
+      return unreadable(pid, "darwin_cwd_missing");
+    }
+    let resolved: string;
+    try {
+      resolved = canonical(cwd);
+    } catch (error) {
+      // Keep the unreadable pid and errno in the caller's diagnostic rather than treating it as absent.
+      return unreadable(pid, errnoOf(error));
+    }
+    if (remaining() <= 0) return unknown("wall_bound");
+    if (pathIsAtOrBelow(resolved, root)) return { state: "occupied", scanned, pid, ...(skippedForeign ? { skippedForeign } : {}) };
+  }
+  return remaining() <= 0 ? unknown("wall_bound") : { state: "clear", scanned, ...(skippedForeign ? { skippedForeign } : {}) };
+}
+
+function runDarwinCommand(file: string, args: string[], options: SpawnSyncOptionsWithStringEncoding) {
+  return childProcess.spawnSync(file, args, options);
+}
+
 export function readBoundedProcessCwdCensus(
   ownerPath: string,
   deps: ProcessCwdCensusDeps = {},
 ): ProcessCwdCensus {
+  if ((deps.platform ?? process.platform) === "darwin" && !deps.readNextPid) {
+    return readDarwinProcessCwdTable(ownerPath, deps);
+  }
   const readOwnerPidNs = deps.readOwnerPidNs ?? (deps.readNextPid ? undefined : readOwnerLockPidNs);
   const owner = readOwnerPidNs?.(ownerPath);
   // A lock with no namespace (pre-W1-T14319, off Linux, or unreadable) keeps the census answer,
