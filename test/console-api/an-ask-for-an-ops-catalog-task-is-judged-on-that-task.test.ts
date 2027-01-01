@@ -7,16 +7,16 @@ import { createHash } from "node:crypto";
 import { appendFileSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { updateProposalRegistry, type Proposal } from "#src/lib/inbox.js";
+import { anchorFingerprint, inboxDraftExampleFragmentYaml, updateProposalRegistry, type Proposal } from "#src/lib/inbox.js";
 import type { OpsCatalogApi } from "#src/lib/ops-catalog-source.js";
 import { askTaskPlan, buildInboxVerbActions, classifyAllProposalsMemo, classifyAllProposalsSliced, projectInboxPlan, readAskTaskPlan,
   type PanelGraphDeps } from "#src/lib/panel-graph.js";
-import type { Plan, Task } from "#src/lib/plan.js";
+import { parseTasksFromYaml, type Plan, type Task } from "#src/lib/plan.js";
 import { readBoardCatalogs, type BoardCatalogContext } from "#src/lib/serve-plan-reload.js";
 import { catalogTasksForVerb } from "#src/lib/verb-task-lookup.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { writeDaemonTargetRecord } from "#src/lib/repo-location.js";
-import { inboxCommand } from "#test/helpers/run-task-test.js";
+import { approveCommand, inboxCommand } from "#test/helpers/run-task-test.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
 
 const PUBLIC = "W1-T1";
@@ -231,7 +231,7 @@ const heldTask = (id: string, label: string): Task => ({ ...task(id, "human"),
   needs_input: { question: `${label} question`, asked_at: "2026-01-01T00:00:00Z" } });
 
 /** A real inbox host: a public plan holding one held task, a registry with one ask naming an ops-only task. */
-function inboxHost(t: TestContext) {
+function inboxHost(t: TestContext, proposals = [ask(`verify-human:${HELD_OPS}`)]) {
   const root = makeTempDir("rmd-inbox-one-read");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const state = join(root, "state");
@@ -242,13 +242,12 @@ function inboxHost(t: TestContext) {
   writeFileSync(join(root, "plan", "tasks.d", `${HELD_PUBLIC}.yaml`), JSON.stringify([{ id: HELD_PUBLIC, title: "public", repo: "public",
     type: "implement", status: "queued", needs_input: { question: "public question", asked_at: "2026-01-01T00:00:00Z" } }]));
   assert.equal(writeDaemonTargetRecord(state, { owner: "fixture", repo: "public", isSelf: false, checkoutRoot: root }).written, true);
-  updateProposalRegistry(join(state, "inbox-proposals.json"), () => [ask(`verify-human:${HELD_OPS}`)]);
+  updateProposalRegistry(join(state, "inbox-proposals.json"), () => proposals);
   return { root, config: { root, claudeBin: process.execPath } as never, ledger: join(state, "ledger.ndjson") };
 }
 
-function invalidDependencyOpsApi(calls: string[]): OpsCatalogApi {
+function opsApiForTask(calls: string[], taskText: string): OpsCatalogApi {
   const repository = "fixture/public", prefix = `repos/${repository}`;
-  const taskText = `- id: ${HELD_OPS}\n  title: ops question\n  repo: remudero\n  type: implement\n  depends_on: [W1-T999999]\n  verify: human\n  status: queued\n  needs_input:\n    question: ops question\n    asked_at: 2026-01-01T00:00:00Z\n`;
   const blobSha = createHash("sha1").update(`blob ${Buffer.byteLength(taskText)}\0`).update(taskText).digest("hex");
   const emptySha = createHash("sha1").update("blob 3\0[]\n").digest("hex");
   const blob = { path: `${HELD_OPS}.yaml`, sha: blobSha, type: "blob", mode: "100644" };
@@ -273,6 +272,81 @@ function invalidDependencyOpsApi(calls: string[]): OpsCatalogApi {
     return responses.get(path);
   };
 }
+
+function invalidDependencyOpsApi(calls: string[]): OpsCatalogApi {
+  return opsApiForTask(calls, `- id: ${HELD_OPS}\n  title: ops question\n  repo: remudero\n  type: implement\n  depends_on: [W1-T999999]\n  verify: human\n  status: queued\n  needs_input:\n    question: ops question\n    asked_at: 2026-01-01T00:00:00Z\n`);
+}
+
+function writeDependentDrafts(root: string, ...proposals: Proposal[]) {
+  const fragmentYaml = inboxDraftExampleFragmentYaml().replace("depends_on: []", `depends_on: [${HELD_OPS}]`);
+  writeFileSync(join(root, "state", "inbox-drafts.json"), JSON.stringify(Object.fromEntries(proposals.map(proposal => [proposal.id, {
+    proposalId: proposal.id, fragmentYaml, stampLine: "check the empty-input guard", anchorFingerprint: anchorFingerprint([]),
+  }]))));
+}
+
+function mergedOpsPrerequisite() {
+  const mergedPr = { number: 2, url: "https://github.com/fixture/public/pull/2", state: "MERGED" };
+  return fakeGitHub({ findMergedByTrailer: id => id === HELD_OPS ? mergedPr : null,
+    headRefName: () => `run-${HELD_OPS}-1795499521990`, prBody: () => `Remudero-Task: ${HELD_OPS}` });
+}
+
+test("W1-T20628 criterion 1: approve judges a draft dependency against the same catalog-aware plan as the board", async (t) => {
+  const proposal = { ...ask("followup:work-fix-dispatch-W1-T1-1795499521990-e76f:2026-11-24T06:02:41.146Z:0"), summary: "Tighten the empty-input guard" };
+  const host = inboxHost(t, [proposal]);
+  const opsTask = `- id: ${HELD_OPS}\n  title: Merged prerequisite\n  repo: remudero\n  type: implement\n  status: merged\n`;
+  const boardCatalog = await readBoardCatalogs(() => corePlan, join(host.root, "state"), opsApiForTask([], opsTask));
+  assert.equal(boardCatalog?.outcome, "ok");
+  assert.ok(boardCatalog?.opsIds.has(HELD_OPS));
+
+  const github = mergedOpsPrerequisite();
+  const cold = fixture(t, [proposal], boardCatalog.plan, false);
+  writeDependentDrafts(cold.deps.inboxRoot, proposal);
+  assert.equal(await approve({ ...cold.deps, statusGithub: github }, proposal.id), 200);
+  assert.deepEqual(cold.approved, [proposal.id]);
+  assert.equal(cold.reads.catalog, 1);
+
+  const board = fixture(t, [proposal], boardCatalog.plan);
+  writeDependentDrafts(board.deps.inboxRoot, proposal);
+  const pending = states(board.deps).get(proposal.id);
+  assert.equal(pending?.state, "not_ready");
+  assert.deepEqual(pending.reasons.map(reason => reason.predicate), ["deps_merged"]);
+  const classification = states({ ...board.deps, statusGithub: github }).get(proposal.id);
+  assert.equal(classification?.state, "ready", JSON.stringify(classification?.reasons));
+
+  writeDependentDrafts(host.root, proposal);
+  const reachedFiling = new Error("stop before filing the plan PR");
+  await assert.rejects(approveCommand([proposal.id], { config: host.config, github,
+    taskLookup: { api: opsApiForTask([], opsTask) }, gateway: {
+      createRatificationBranch: ({ fragmentYaml }) => {
+        assert.deepEqual(parseTasksFromYaml(fragmentYaml, "approved draft")[0]?.depends_on, [HELD_OPS]);
+        throw reachedFiling;
+      },
+      openPlanPr: () => assert.fail("fixture stops before filing"),
+    } }), error => error === reachedFiling);
+  assert.doesNotMatch(readFileSync(host.ledger, "utf8"), /ratify\.approve_refused/);
+});
+
+test("W1-T20628 criterion 2: public task asks retain public-plan classification", async (t) => {
+  const publicAsk = { ...ask(PUBLIC_ASK), reframeHistory: [{ feedback: "File the new work", retracted: false }] };
+  const combined = plan(...corePlan.tasks, task(HELD_OPS, "auto"), task(OPS_PARKED, "human"));
+  const newWork = ask("P25");
+  const proposals = [publicAsk, newWork, ask(PARKED_ASK)];
+  const cold = fixture(t, proposals, combined, false);
+  writeDependentDrafts(cold.deps.inboxRoot, publicAsk, newWork);
+  assert.equal(await readAskTaskPlan(corePlan, proposals, cold.deps.root, cold.deps.readInboxCatalog, [publicAsk]), corePlan);
+  assert.equal(await approve(cold.deps, PUBLIC_ASK), 409);
+  assert.deepEqual(cold.approved, []);
+  assert.equal(cold.reads.catalog, 0);
+
+  const board = fixture(t, proposals, combined);
+  writeDependentDrafts(board.deps.inboxRoot, publicAsk, newWork);
+  const judged = states({ ...board.deps, statusGithub: mergedOpsPrerequisite() });
+  assert.equal(judged.get(PARKED_ASK)?.state, "ready");
+  const classification = judged.get(PUBLIC_ASK);
+  assert.equal(classification?.state, "not_ready");
+  assert.ok(classification.reasons.some(reason => reason.detail.includes("[draft-dependency-missing]")));
+  assert.equal(judged.get(newWork.id)?.state, "ready", "the same board pass can resolve the sibling draft's catalog prerequisite");
+});
 
 async function runInbox(t: TestContext, read: (calls: number) => BoardCatalogContext | undefined) {
   const host = inboxHost(t);
