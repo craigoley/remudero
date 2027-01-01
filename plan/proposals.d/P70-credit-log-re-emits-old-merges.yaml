@@ -39,6 +39,8 @@
 # entry and 52 are new. 77 ships come from runs past the new 40-run cap and will be printed to R167.
 # R167: R166's prediction failed. It expected 77 ships again and 54 came back; the other 23 are missing because the gather lost the start of its
 # window (P108). 53 of the 105 ships repeat this log. 86 come from runs past the new cap and should be printed to R168.
+# R168: R167's prediction failed as R166's did. It expected 86 ships again and 63 came back, with 23 lost at the start of the window (P108). 32 of the
+# 95 ships are new. 73 come from runs past the new cap and should be printed to R169.
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'
 status: open

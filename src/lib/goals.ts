@@ -41,7 +41,10 @@ export function measureGoal(metric: GoalRecord["measurement"], rows: readonly Le
   if (metric === "ci-friction-minutes") {
     const report = [...rows].reverse().find((row) => row.step === "ci-friction.scorecard" && Array.isArray(row.priced));
     const prices = report?.priced as Array<{ minutes?: unknown }> | undefined;
-    if (!prices || !prices.length || !prices.every((p) => typeof p.minutes === "number" && Number.isFinite(p.minutes) && p.minutes >= 0)) return null;
+    if (!prices || !prices.length) return null;
+    const pricedMinutes = report?.priced_minutes;
+    if (typeof pricedMinutes === "number" && Number.isFinite(pricedMinutes) && pricedMinutes >= 0) return pricedMinutes;
+    if (!prices.every((p) => typeof p.minutes === "number" && Number.isFinite(p.minutes) && p.minutes >= 0)) return null;
     return prices.reduce((sum, p) => sum + (p.minutes as number), 0);
   }
   if (metric === "terminal-missing-percent") {
