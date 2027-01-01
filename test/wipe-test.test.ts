@@ -659,6 +659,11 @@ test("W1-T18180 criterion 5: the pair row is unchanged by the added status rows"
   assert.deepEqual(actualRow, expectedRow);
 });
 
+test("W1-T20542 criterion 1: resolveWipeTestArmOrder is not exported", async () => {
+  const wipeTest = await import("#src/lib/wipe-test.js");
+  assert.equal(Object.hasOwn(wipeTest, "resolveWipeTestArmOrder"), false);
+});
+
 test("W1-T20542 criterion 2: wipe-test dispatch alternates arm order by pair index; W1-T18180 criterion 6: the dispatch order is unchanged for every pair index", async (t) => {
   const root = tmpLedgerDir();
   t.after(() => rmSync(root, { recursive: true, force: true }));
