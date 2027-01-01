@@ -18,6 +18,7 @@ const REASON = "stale-pending — checks pending 66m (>= 60m ceiling) — escala
 const PR: OpenPrView = {
   prNumber: 42, prUrl: URL, taskId: "W1-T18238", headSha: HEAD, headRefName: "run-W1-T18238-1",
   reviewState: "success", checksState: "pending", checksPendingSince: "2026-12-23T10:54:00Z",
+  // expiring-fixture: exempt -- every pass runs with the injected clock NOW; the suite passes with the real clock 40 days ahead
   lastActivityAt: "2026-12-23T10:50:00Z", unmetCriteria: [], priorStrikes: 0, autoMergeArmed: false,
 };
 
