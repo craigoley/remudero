@@ -31,7 +31,7 @@ function incidentRows(extra: Row[] = [], loopLag: Row = { actor_pid: PID }): Row
     { ts: "2026-10-14T04:47:40.000Z", step: "daemon.sweep.started", run_id: RUN, actor_pid: PID, host: HOST, bound_ms: 600_000 },
     { ts: "2026-10-14T04:48:59.000Z", step: "review.posted", run_id: "review-PR15001-1792043339000", actor_pid: 3_190_001, host: HOST },
     { ts: "2026-10-14T04:49:08.000Z", step: "sweep.pass", run_id: RUN, actor_pid: PID, host: HOST, enumerated: 11, surface: "full" },
-    { ts: RESUME, step: "daemon.loop_lag", run_id: RUN, host: HOST, phase: "pulse", lag_ms: 2_742_587, missed_ticks: 45,
+    { ts: RESUME, step: "daemon.loop_lag", run_id: RUN, host: HOST, phase: "pulse", lag_ms: 2_742_587, interval_ms: 60_000, missed_ticks: 45,
       last_step_before_block: "github.wake.check_settled", ...loopLag },
     ...extra,
   ];
@@ -53,6 +53,25 @@ test("W1-T9516: a loop that resumed after its block is recovering, not stalled",
   assert.match(verdict.reason, /lag_ms 2742587/);
 });
 
+test("W1-T20555 criterion 1: a sub-interval loop_lag does not count as a resume", () => {
+  const rows = incidentRows([], { actor_pid: PID, lag_ms: 30_000, missed_ticks: 0,
+    bound_ms: 400, bound_basis: "learned" });
+  const verdict = decide(rows);
+  assert.deepEqual([verdict.state, verdict.action], ["STALLED", "restart-in-place"], verdict.reason);
+  assert.equal(verdict.loopResumedMs, null, "the learned-bound row proves liveness without granting recovery");
+  const expired = decide(rows, at("2026-10-14T06:06:00.000Z"));
+  assert.deepEqual([expired.state, expired.action], ["STALLED", "recycle"], expired.reason);
+});
+
+test("W1-T20555: a sub-interval lag cannot renew an earlier resume allowance", () => {
+  const rows = incidentRows([{ ts: "2026-10-14T06:04:00.000Z", step: "daemon.loop_lag", run_id: RUN,
+    actor_pid: PID, host: HOST, phase: "pulse", lag_ms: 30_000, interval_ms: 60_000, missed_ticks: 0,
+    bound_ms: 400, bound_basis: "learned" }]);
+  const verdict = decide(rows, at("2026-10-14T06:06:00.000Z"));
+  assert.deepEqual([verdict.state, verdict.action], ["STALLED", "restart-in-place"], verdict.reason);
+  assert.equal(verdict.loopResumedMs, at(RESUME), "only the interval-spanning block starts recovery");
+});
+
 test("W1-T9516: a resumed loop that makes no progress is still recycled", () => {
   const rows = incidentRows();
   const within = decide(rows, at("2026-10-14T05:52:00.000Z"));
@@ -65,7 +84,7 @@ test("W1-T9516: a resumed loop that makes no progress is still recycled", () => 
 test("W1-T9516: a block that began after progress was stale still grants a bounded resume", () => {
   const newestResume = "2026-10-14T06:04:00.000Z";
   const rows = incidentRows([{ ts: newestResume, step: "daemon.loop_lag", run_id: RUN, actor_pid: PID, host: HOST,
-    phase: "pulse", lag_ms: 90_000, missed_ticks: 1 }]);
+    phase: "pulse", lag_ms: 90_000, interval_ms: 60_000, missed_ticks: 1 }]);
   const recovering = decide(rows, at("2026-10-14T06:06:00.000Z"));
   assert.deepEqual([recovering.state, recovering.action], ["RECOVERING", "none"], recovering.reason);
   assert.equal(recovering.loopResumedMs, at(newestResume), "the newest current-pid resume starts the allowance");
