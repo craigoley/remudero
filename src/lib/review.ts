@@ -15175,6 +15175,9 @@ export interface ReviewOutboxDrainResult {
 async function terminalReviewPostedRowExists(opts: DrainReviewOutboxOpts, entry: ReviewOutboxEntry): Promise<boolean> {
   for await (const row of openLedgerUnion(dirname(opts.ledgerPath), {
     step: "review.posted", dedupe: false, ...(opts.signal ? { signal: opts.signal } : {}),
+    // An archive this read cannot open is not proof the row is absent; the verdict is posted already, so a second row
+    // is the lesser loss against none, and the drain goes on as though it found none.
+    onUnreadArchive: () => undefined,
     where: (line) => line.pr_url === opts.prUrl && line.head_sha === entry.head_sha && line.review_input_digest === entry.input_key &&
       (line.state === "success" || line.state === "failure"),
   })) {
