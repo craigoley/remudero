@@ -16,8 +16,10 @@
 # tests are sound, and its PR did not name this reader, which its task asked for. The review of #26009 raised it as a finding.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
 # identifier is a proposed name, so a remedy shipped under another name must update this record.
+# Settled by W1-T20555 (#26045), read by R174: `loopResumeFromRows` now skips a row whose `lag_ms` is less than its own `interval_ms`. A row with no
+# `interval_ms` is still accepted. The falsifier now names the line that shipped.
 id: P112
 title: 'The watchdog reads a short delay as a recovered daemon, so a stalled one is not restarted'
-status: open
-falsifier: 'grep: missedWholeInterval in src/lib/progress-watchdog.ts'
-source: 'R172 mint; review finding on #26009'
+status: adopted
+falsifier: 'grep: lagMs < row.interval_ms in src/lib/progress-watchdog.ts'
+source: 'R172 mint; review finding on #26009; shipped W1-T20555 #26045'

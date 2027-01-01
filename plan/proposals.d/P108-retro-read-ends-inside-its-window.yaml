@@ -28,8 +28,12 @@
 # G-17's table is built from the same rows: reviewer rows total 286 in R167 and R168, 201 of them for one model, whose kept quota is 200.
 # R169 to R173: the start was not lost in any of the five. Nothing was repaired (DR-18(i)); the retro caught up, and ran 21.7, 18.0, 15.5, 13.9 and 12.9 hours
 # behind its marker. Weekly burn counted 200 runs in the first four and 201 in R173, so the reach is still about the last 200 runs.
-# Forecast: the next marker is near 02:08Z on 2027-01-01. The reach was at least 18.0 hours at R170 and 21.7 at R169, so a retro that starts before about
-# 20:10Z on 1 January should be safe, and one that starts after about 23:50Z should expect a loss.
+# R174: the gather now prints where the complete rows begin. D-10's window line gives an oldest kept timestamp of 2027-01-01T14:55:29Z, which is 12.8
+# hours after the marker (02:08Z) and 3.7 hours before this pass. `oldestKeptTs` is the first row of the oldest archive that was read, not the oldest row,
+# and the run tables do hold runs from 02:31Z. So before 14:55Z the retro sees only the steps rotation carries forward. The start was not lost: weekly
+# burn counts 200 runs again and this pass is 16.4 hours behind its marker. The next marker is near 08:17Z on 1 January, so by the same reach a retro
+# that starts before about 02:15Z on 2 January should be safe, and one that starts after about 06:00Z should expect a loss.
+# This also narrows the remedy: compare `oldestKeptTs` with the marker, which the reader already has, and print the gap.
 id: P108
 title: 'The retro''s bounded ledger read can end inside its own window, and the marker then moves past runs it never saw'
 status: open
