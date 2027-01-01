@@ -2132,9 +2132,9 @@ export function renderGather(g: RetroGather): string {
     "## Goals needing another remedy or measurement repair — propose changes through the governed plan",
     ...(g.unmovedGoals?.length
       ? g.unmovedGoals.map((row) => `- ${row.goal_id}: ${row.baseline} -> ${row.value} (${row.measurement}, ${row.windowDays} days); ${row.pricedUsd} priced ledger USD + ${row.unpricedRows} unpriced rows; cost complete: ${row.costComplete}; tasks: ${JSON.stringify(row.tasks)}; receipt ${row.key}. ` +
-          (row.step === "goal.unmoved"
-            ? "Propose a lower priority or another remedy through plan review; this observation is not causal attribution."
-            : `Unmeasured: ${row.reason ?? "reason not recorded"}; this observation is not causal attribution.`))
+          (row.step === "goal.unmeasured"
+            ? `Unmeasured: ${row.reason ?? "reason not recorded"}; this observation is not causal attribution.`
+            : "Propose a lower priority or another remedy through plan review; this observation is not causal attribution."))
       : ["No pending goal observations (goal.unmoved or goal.unmeasured) in this gather."]),
     "",
     "## Calibration (BY TASK TYPE) — the numbers mounts.yaml (W1-T5) needs",
