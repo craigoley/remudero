@@ -296,6 +296,12 @@
       "grepHint": "Test-slot aged holds and withheld reclaims"
     },
     {
+      "path": "docs/audits/test-title-suffix-consumers.md",
+      "title": "Test-title suffix consumers",
+      "summary": "The five suffixes should be removed from the proposed title edits: they change runtime",
+      "grepHint": "Test-title suffix consumers"
+    },
+    {
       "path": "docs/audits/w1-t12826-authoritative-record.md",
       "title": "W1-T12826 authoritative task record and recovered scope",
       "summary": "W1-T12826-record-verdict: FOUND in `craigoley/remudero-ops`, path `plan/tasks.d/W1-T12826-record-whether-any-contract-constrains-the-review-posted-decision-ver…",
