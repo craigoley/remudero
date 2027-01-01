@@ -1,13 +1,12 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 
-import { isDependencyDeclarationPath, offendingFiles } from "#src/lib/dep-review.js";
-import { isDependencyDeclarationPath as sharedDeclarationPredicate } from "#src/lib/head-shapes.js";
+import { decideDepReview, isDependencyDeclarationPath, offendingFiles } from "#src/lib/dep-review.js";
 // @ts-expect-error The executable gate is an .mjs module outside tsconfig.
 import { evaluateHeadIdentityGate, isDependencyDeclarationPath as isHeadDependencyDeclarationPath } from "#scripts/head-identity-gate.mjs";
 
-test("dep-review re-exports the declaration predicate used by the head gate", () => {
-  assert.equal(isDependencyDeclarationPath, sharedDeclarationPredicate);
+test("W1-T20592 criterion 1: dep-review and the head gate export the same predicate reference", () => {
+  assert.strictEqual(isDependencyDeclarationPath, isHeadDependencyDeclarationPath);
 });
 
 test("dependency review and the head gate agree on the existing declaration boundary", () => {
@@ -19,6 +18,17 @@ test("dependency review and the head gate agree on the existing declaration boun
     assert.equal(isDependencyDeclarationPath(path), false, path);
     assert.equal(isHeadDependencyDeclarationPath(path), false, path);
   }
+  const script = "deploy/edge-heal.sh";
+  const review = decideDepReview({
+    author: { login: "dependabot[bot]" },
+    title: "chore(deps): bump a dependency from 1.0.0 to 1.0.1",
+    body: "",
+    diff: `diff --git a/${script} b/${script}\nold mode 100644\nnew mode 100755\n`,
+    checks: [],
+  });
+  assert.equal(review.decision, "refuse");
+  assert.deepEqual(review.offendingFiles, [script]);
+  assert.match(review.reason, /dependency review and the head gate agree on the existing declaration boundary/);
 });
 
 test("W1-T10845 criterion 2: test/review/a-cloudflared-pin-bump-is-a-dependency-only-pr.test.ts admits only the cloudflared pin bump", () => {

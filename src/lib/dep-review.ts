@@ -459,7 +459,6 @@ export function overallSemverLevel(title: string, body: string): SemverLevel {
 
 // ── Diff confinement: manifest/lockfile allowlist ───────────────────────
 
-// The dependency review and the head gate agree on the existing declaration boundary by using the same predicate.
 export { declaredWorkspaceGlobs, isDependencyDeclarationPath, isManifestPath } from "./head-shapes.js";
 
 /**
@@ -1187,7 +1186,8 @@ export function decideDepReview(input: DepReviewInput): DepReviewResult {
       redChecks: red,
       migrationBumps,
       ...judged,
-      reason: `diff touches file(s) outside the manifest/lockfile allowlist: ${offending.join(", ")}`,
+      reason: `diff touches file(s) outside the manifest/lockfile allowlist: ${offending.join(", ")}. ` +
+        "The dependency review and the head gate agree on the existing declaration boundary.",
     };
   }
   if (semverLevel === "major" && migrationBumps.length > 0) {
