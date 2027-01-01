@@ -266,3 +266,12 @@ test("falsifier: a top-level line built from detail (not summary) would be far l
   assert.ok(USAGE.includes(realLine), "USAGE must contain the real syntax+summary line exactly as rendered");
   assert.ok(!USAGE.includes(regressedLine), "USAGE must NOT contain a syntax+detail line -- that is the regression this task fixes");
 });
+
+test("W1-T19832 criterion 1: field-trials syntax and CLI reference include --guidance", () => {
+  const syntax = commandSyntax("field-trials");
+  assert.match(syntax, /\[--guidance\]/);
+  assert.ok(USAGE.includes(syntax), "the top-level listing must advertise the same syntax");
+  const referenceDoc = readFileSync(join(REPO_ROOT, "docs", "cli-reference.md"), "utf8");
+  const section = referenceDoc.split("### `rmd field-trials`")[1]?.split("\n### ")[0] ?? "";
+  assert.match(section, /^rmd field-trials .*\[--guidance\]/m);
+});
