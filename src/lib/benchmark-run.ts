@@ -592,8 +592,10 @@ export function benchmarkWorkerAttemptResources(result: WorkerResult, lane?: str
   const codexPlaceholder = result.provider === "codex";
   const costObserved = observedEnvelope && !(codexPlaceholder && result.costUsd === 0);
   const costReason = lane !== "isolation" || costObserved ? undefined
-    : codexPlaceholder && fields.billing_mode === "subscription" ? "subscription-cost-not-reported"
-      : observedEnvelope ? "worker-cost-not-reported" : "worker-result-envelope-not-reported";
+    : !observedEnvelope ? "worker-result-envelope-not-reported"
+      : codexPlaceholder && result.outputRetention?.completion?.state === "absent" ? "codex-stdout-report-absent"
+        : codexPlaceholder && fields.billing_mode === "subscription" ? "subscription-cost-not-reported"
+          : "worker-cost-not-reported";
   const tokensObserved = observedEnvelope && (fields.token_usage_state === undefined
     ? !(codexPlaceholder && result.tokens.input === 0 && result.tokens.output === 0
       && result.tokens.cacheRead === 0 && result.tokens.cacheCreation === 0)

@@ -113,3 +113,58 @@ test("test/isolation-lane-cost.test.ts keeps a spawn without a result missing wi
   assert.deepEqual(snapshot.coverage.cost, { denominator: 1, observed: 0, noTerminal: 0, notRecorded: 1 });
   assert.deepEqual(laneFieldCoverage(snapshot).cost, { observed: 0, denominator: 1 });
 });
+
+test("isolation missing Codex reports remain missing cost through the probe ledger reader", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-isolation-cost-report-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const ledger = join(root, "state", "ledger.ndjson");
+  const cases = [
+    { subtype: "error_exit_143", reason: "codex-stdout-report-absent" },
+    { subtype: "", reason: "worker-result-envelope-not-reported" },
+  ];
+  for (const entry of cases) {
+    const selected: WorkerSelectionAssignment = {
+      version: 1, id: entry.reason, phase: "pre-execution",
+      requested: { model: "requested", effort: "medium", maxTurns: 2 },
+      selected: { provider: "codex", model: "served", effort: "medium" },
+      routing: { mode: "mount-affinity", policy: { preference: "automatic", reservePercent: 5, provenance: "default" } },
+      candidates: [],
+    };
+    const raw = (async (args: SpawnWorkerArgs) => {
+      args.onSelectionAssignment?.(selected);
+      return {
+        provider: "codex", subtype: entry.subtype, isError: true, apiError: false,
+        sessionId: entry.reason, text: "", blocks: [], stderr: "worker timed out",
+        costUsd: 0, numTurns: 0, permissionDenials: [], childEnvKeys: [],
+        model: "served", routedModel: "served", effort: "medium",
+        tokens: { input: 0, output: 0, cacheRead: 0, cacheCreation: 0 },
+        modelUsage: {}, compactionEvents: [], qualitySuspect: false,
+        selectionAssignmentId: selected.id, workerDurationMs: 11, tokenUsageState: "unavailable",
+        outputRetention: {
+          text: { state: "complete", bytesRead: 0 }, blocks: { state: "complete", bytesRead: 0 },
+          stderr: { state: "complete", bytesRead: 0 },
+          completion: { state: "absent", reason: "Codex stdout report is absent" },
+          originalSubtype: entry.subtype,
+        },
+      } as WorkerResult;
+    }) as typeof spawnWorker;
+    await assert.rejects(() => probeIsolation({
+      settingsFile: "unused",
+      exec: defaultExecutor("unused", { root } as Config, undefined, benchmarkNonDispatchSpawn("isolation", raw)),
+      log: (step, fields) => appendLedger(ledger, { run_id: entry.reason, task_id: "ISOLATION", step, ...fields }),
+    }), IsolationError);
+  }
+  const rows = readFileSync(ledger, "utf8").trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>);
+  const attempts = rows.filter(row => row.step === "worker.attempt");
+  assert.equal(attempts.length, 2);
+  for (const entry of cases) {
+    const attempt = attempts.find(row => row.selection_assignment_id === entry.reason)!;
+    assert.equal(attempt.billing_mode, "subscription");
+    assert.equal(attempt.total_cost_usd, undefined);
+    assert.equal(attempt.cost_unavailable_reason, entry.reason);
+  }
+  const snapshot = benchmarkEvidenceByLane(rows, new Date().toISOString()).get("isolation")!;
+  assert.equal(snapshot.joinedTerminalOutcomes, 2);
+  assert.deepEqual(snapshot.coverage.cost, { denominator: 2, observed: 0, noTerminal: 0, notRecorded: 2 });
+  assert.deepEqual(laneFieldCoverage(snapshot).cost, { observed: 0, denominator: 2 });
+});
