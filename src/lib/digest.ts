@@ -186,6 +186,77 @@ export function renderCacheHitLine(label: string, grains: Record<string, CacheHi
   return `${label}: ${parts.join(", ")}`;
 }
 
+export interface WorkerStopGrain {
+  workers: number;
+  earlyStops: number;
+  stopKnown: number;
+  stopUnknown: number;
+  refusals: Record<string, number>;
+  refusalUnknown: number;
+}
+
+export interface WorkerStopTotals {
+  byRun: Record<string, Record<string, WorkerStopGrain>>;
+  byClass: Record<string, Record<string, WorkerStopGrain>>;
+}
+
+/** Worker result rows carry compaction_events; brain calls and terminal verdict restatements do not.
+ * Missing capture fields stay unknown, including absent refusal notices on newer rows. */
+export function aggregateWorkerStops(lines: LedgerLine[]): WorkerStopTotals | undefined {
+  const classes = new Map<string, string>();
+  const verdicts = new Map<string, unknown>();
+  const fallbackPushes = new Set<string>();
+  const opened = new Set<string>();
+  for (const l of lines) {
+    if (typeof l.run_id !== "string") continue;
+    if (l.step === "run.start") classes.set(l.run_id, typeof l.task_class === "string" ? l.task_class : "unknown");
+    if (l.step === "verdict" && typeof l.verdict === "string") verdicts.set(l.run_id, l.verdict);
+    if (l.step === "fallback_push.cause") fallbackPushes.add(l.run_id);
+    if (l.step === "pr.opened") opened.add(l.run_id);
+  }
+  const byRun = new Map<string, Map<string, WorkerStopGrain>>();
+  const byClass = new Map<string, Map<string, WorkerStopGrain>>();
+  for (const l of lines) {
+    if (!isCallLine(l) || !Array.isArray(l.compaction_events) || typeof l.run_id !== "string") continue;
+    // Never substitute the requested model for a missing served-model receipt.
+    const model = typeof l.served_model === "string" ? l.served_model : "unknown";
+    const provider = typeof l.provider === "string" ? l.provider : "unknown";
+    const key = JSON.stringify([provider, model]);
+    const outcomeKnown = verdicts.has(l.run_id) || (fallbackPushes.has(l.run_id) && opened.has(l.run_id));
+    const unfinished = verdicts.get(l.run_id) === "no_pr" || (fallbackPushes.has(l.run_id) && opened.has(l.run_id));
+    for (const [groups, name] of [[byRun, l.run_id], [byClass, classes.get(l.run_id) ?? "unknown"]] as const) {
+      const models = groups.get(name) ?? new Map<string, WorkerStopGrain>();
+      const g = models.get(key) ?? { workers: 0, earlyStops: 0, stopKnown: 0, stopUnknown: 0, refusals: Object.create(null), refusalUnknown: 0 };
+      g.workers++;
+      if (typeof l.final_stop_reason === "string" && outcomeKnown) {
+        g.stopKnown++;
+        if (l.final_stop_reason !== "tool_use" && unfinished) g.earlyStops++;
+      } else g.stopUnknown++;
+      if (Object.hasOwn(l, "safeguard_refusal_category")) {
+        const category = typeof l.safeguard_refusal_category === "string" ? l.safeguard_refusal_category : "unknown";
+        g.refusals[category] = (g.refusals[category] ?? 0) + 1;
+      } else g.refusalUnknown++;
+      models.set(key, g);
+      groups.set(name, models);
+    }
+  }
+  if (byRun.size === 0) return undefined;
+  const records = (groups: Map<string, Map<string, WorkerStopGrain>>) =>
+    Object.fromEntries([...groups].map(([name, models]) => [name, Object.fromEntries(models)]));
+  return { byRun: records(byRun), byClass: records(byClass) };
+}
+
+function renderWorkerStops(label: string, groups: Record<string, Record<string, WorkerStopGrain>>): string {
+  const parts = Object.keys(groups).sort().flatMap((name) => Object.keys(groups[name]).sort().map((key) => {
+    const g = groups[name][key];
+    const [provider, model] = JSON.parse(key) as string[];
+    const rate = g.stopKnown === 0 ? "UNKNOWN" : `${(100 * g.earlyStops / g.stopKnown).toFixed(1)}%`;
+    const categories = Object.keys(g.refusals).sort().map((c) => `${c}=${g.refusals[c]}`).join(", ");
+    return `${name} [provider=${provider}, served model=${model}]: early stops ${rate} (${g.earlyStops}/${g.stopKnown} known, ${g.stopUnknown} unknown); safeguard refusals ${categories || "UNKNOWN"} (${g.refusalUnknown} unknown/${g.workers} workers)`;
+  }));
+  return `${label}: ${parts.join("; ")}`;
+}
+
 // ── W1-T940: learnings-injection drop pressure. run-task.ts's promptsmith block already logs a
 // `learnings.injected` row on every spawn; this is the one aggregation over it, mirroring
 // aggregateCacheHitTotals's seam. A `global_refused_reason` is kept separate from `dropped`: a
@@ -432,6 +503,7 @@ export interface DigestSummary {
   inbox?: InboxPollSummary;
   /** Cache-hit ratio totals for this window. See {@link aggregateCacheHitTotals}. */
   cacheHit?: CacheHitTotals;
+  workerStops?: WorkerStopTotals;
   learningUsefulness?: LearningUsefulness;
   learningOutcomes?: LearningOutcomeSummary;
   knowledgeMeasured?: KnowledgeMeasuredSummary;
@@ -806,6 +878,7 @@ export function summarize(lines: LedgerLine[], sinceIso: string): DigestSummary 
     }
   }
   summary.cacheHit = aggregateCacheHitTotals(since);
+  summary.workerStops = aggregateWorkerStops(since);
   summary.learningUsefulness = summarizeLearningUsefulness(since);
   const learningOutcomes = summarizeLearningOutcomes(lines);
   if (learningOutcomes) summary.learningOutcomes = learningOutcomes;
@@ -884,6 +957,7 @@ export function renderDigest(s: DigestSummary, consoleBaseUrl?: string): string 
       : []),
     // W1-T929: soft-composed (see the `cacheHit` field's doc): two lines, per-run and per-class.
     ...(s.cacheHit ? [renderCacheHitLine("cache hit by run", s.cacheHit.byRun), renderCacheHitLine("cache hit by class", s.cacheHit.byClass)] : []),
+    ...(s.workerStops ? [renderWorkerStops("worker stops by run", s.workerStops.byRun), renderWorkerStops("worker stops by class", s.workerStops.byClass)] : []),
     ...(s.learningUsefulness ? [renderLearningUsefulness(s.learningUsefulness)] : []),
     ...(s.learningOutcomes ? [renderLearningOutcomes(s.learningOutcomes)] : []),
     ...(s.knowledgeMeasured ? [renderKnowledgeMeasured(s.knowledgeMeasured)] : []),
