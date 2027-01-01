@@ -32,8 +32,11 @@ test("a finished job's log and annotations are read once, and every later pass g
   const asRead = structuredClone(first);
   // A caller that changes its own copy changes nothing for the next pass.
   first[1]!.annotations![0]!.message = "changed by a caller";
+  const second = await r.read([job(11), job(12)]);
+  assert.deepEqual(second, asRead);
+  second[1]!.annotations![0]!.message = "changed by a later caller";
   assert.deepEqual(await r.read([job(11), job(12)]), asRead);
-  assert.equal(r.asked.length, 4, "the second pass asks GitHub for nothing");
+  assert.equal(r.asked.length, 4, "later passes ask GitHub for nothing");
 
   const rerun = await r.read([job(13, { name: "shard 11" }), job(12)]);
   assert.match(rerun[0]!.logTail, /the test of job 13/, "a rerun is a new job, and its log is read");
@@ -58,6 +61,15 @@ test("a read that did not finish, and a gate posted by a job that may still run,
   assert.equal((await failing.read([job(31)]))[0]!.logUnavailable?.kind, "fetch-failed");
   down = false;
   assert.match((await failing.read([job(31)]))[0]!.logTail, /now readable/);
+
+  // The annotations stand in for a log that could not be read, until it can be.
+  down = true;
+  const standIn = reader({ annotations: () => ["the test of job 36 broke"],
+    log: () => { if (down) throw new Error("gh: something else"); return "not ok 1 - now readable\n  ...\n"; } });
+  const [without] = await standIn.read([job(36)]);
+  assert.match(without!.logTail, /the test of job 36 broke/);
+  down = false;
+  assert.match((await standIn.read([job(36)]))[0]!.logTail, /now readable/);
 
   const empty = reader({ log: () => "" });
   await empty.read([job(32)]);
