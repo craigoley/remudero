@@ -1,0 +1,21 @@
+# P111 — minted by R171 (RETRO-1798783973816). Highest prior id was P110, minted in the same pass; P109 before it.
+# A task can be filed with a branch `start-<task id>` that holds a first draft (W1-T20436, #25889). `readHandedStart` (src/lib/handed-start.ts) leaves
+# the draft out when its writer is unknown, it touches files outside the task, it conflicts with main, or it adds nothing. The build then
+# starts from main. `startInBuild` also leaves it out when a worker of another lab is chosen, or when the worktree is not clean.
+# The defect: once the pull request opens, src/cli/commands/run-task-verb.ts calls `removeHandedStart` whenever a start was read, whatever its outcome.
+# The comment there says the pull request holds the work now. That is true only of a draft that was used. For a refused one, the branch may be the
+# only published copy, and it is deleted from origin.
+# Evidence: read in the code at d569c6c2cd. test/github/a-build-goes-on-from-code-that-was-handed-to-it.test.ts covers the removal only for a draft
+# that was used or had moved (criterion 4); its refusal cases (criterion 2) never look at the branch afterwards.
+# Not known: whether anyone has lost work this way. The gather prints no `implement.handed_start` row. Each row records the branch's head sha, so a
+# deleted draft can be fetched by that sha for as long as GitHub keeps the commit.
+# Remedy: remove the branch only when the draft was used or is already on main. Otherwise keep it and name it, with the reason, in the ledger row.
+# Distinct from P63 (a remedy outside a task's scope) and P66 (two lanes work one task): here one build discards another writer's work.
+# R168, R169 and R170 each noted this in their mining block and gave it no record.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
+# identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P111
+title: 'A build deletes the handed-over start branch it refused to use'
+status: open
+falsifier: 'grep: keepsUnusedStart in src/lib/handed-start.ts'
+source: 'R171 mint; noted by R168, R169 and R170'
