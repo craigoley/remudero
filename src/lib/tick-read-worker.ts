@@ -1679,8 +1679,8 @@ function* ciFailuresSteps(
     const kept = finishedKey === undefined ? undefined : fetch.keptJobEvidence?.get(finishedKey);
     let logRead = false;
     if (kept !== undefined) {
-      ({ logTail, tailSource, annotationFallback } = kept);
-      annotations = structuredClone(kept.annotations ?? []);
+      // Handed out as it is: keeping it again below stores a copy.
+      ({ logTail, tailSource, annotationFallback, annotations = [] } = kept);
       logUnavailable = undefined;
     } else if (jobId && annotationReads < fetch.annotationReadLimit) {
       try {
