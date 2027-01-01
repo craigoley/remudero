@@ -23,7 +23,6 @@ import {
   ledgerWipeTestPair,
   resolveWipeTestPreflight,
   resolveWipeTestTarget,
-  resolveWipeTestArmOrder,
   runWipeTestPair,
   WIPE_TEST_PAIR_STEP,
   WIPE_TEST_SANDBOX_DEFAULT,
@@ -660,7 +659,7 @@ test("W1-T18180 criterion 5: the pair row is unchanged by the added status rows"
   assert.deepEqual(actualRow, expectedRow);
 });
 
-test("W1-T18180 criterion 6: the dispatch order is unchanged for every pair index", async (t) => {
+test("W1-T20542 criterion 2: wipe-test dispatch alternates arm order by pair index; W1-T18180 criterion 6: the dispatch order is unchanged for every pair index", async (t) => {
   const root = tmpLedgerDir();
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (let pairIndex = 0; pairIndex < 8; pairIndex++) {
@@ -670,14 +669,15 @@ test("W1-T18180 criterion 6: the dispatch order is unchanged for every pair inde
       opts.onArmWorktreeProvisioned!(root);
       return realRunResult({ taskId });
     });
-    deps.pairIndex = pairIndex;
-    deps.ledgerPath = join(root, `pair-${pairIndex}.ndjson`);
+    delete deps.pairIndex;
+    deps.runId = `WIPETEST-order-${pairIndex}`;
     deps.gitStatusFn = () => ({ headSha: "abc", entries: [] });
     assert.equal((await runWipeTestPair({ id: "wt-status" }, "learnings", deps)).status, "measured");
-    const expected = resolveWipeTestArmOrder(pairIndex);
-    assert.deepEqual(expected, pairIndex % 2 === 0 ? ["A", "B"] : ["B", "A"]);
+    const expected = pairIndex % 2 === 0 ? ["A", "B"] : ["B", "A"];
     assert.deepEqual(dispatched, expected);
-    const rows = readLedgerLines(deps.ledgerPath).filter((row) => row.step === "wipetest.arm_git_status");
+    const ledger = readLedgerLines(deps.ledgerPath!);
+    assert.equal(ledger.filter((row) => row.task_id === "wt-status" && row.step === WIPE_TEST_PAIR_STEP).length, pairIndex + 1);
+    const rows = ledger.filter((row) => row.run_id === deps.runId && row.step === "wipetest.arm_git_status");
     assert.equal(rows.length, 6);
     assert.deepEqual(rows.map((row) => row.arm), expected.flatMap((arm) => [arm, arm, arm]));
   }
