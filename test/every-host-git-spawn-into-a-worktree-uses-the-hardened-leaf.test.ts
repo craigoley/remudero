@@ -224,7 +224,7 @@ export const WIDENED_SITE_EXCEPTIONS: Readonly<Record<string, { count: number; r
   "src/lib/source-text-readers.ts": { count: 1, reason: "CHECKOUT: discoverSourceTextReaders reads the repo root (cwd: repoRoot)" },
   "src/lib/sre-lane.ts": { count: 1, reason: "CHECKOUT: mergedPrsSince reads origin/main in the managed checkout" },
   "src/lib/sre-runbooks.ts": { count: 1, reason: "CHECKOUT: daemonSreRunbookHost reads the managed checkout" },
-  "src/lib/status-board.ts": { count: 4, reason: "CHECKOUT: status-board ref reads of the managed checkout (-C repoDir)" },
+  "src/lib/status-board.ts": { count: 3, reason: "CHECKOUT: status-board remote ref reads from the managed checkout (-C repoDir)" },
   "src/lib/status.ts": {
     count: 2,
     reason:
