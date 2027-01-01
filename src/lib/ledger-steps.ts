@@ -197,9 +197,15 @@ const SEED_ROWS: readonly SeedRow[] = [
   },
   {
     step: "routing.experiment.result",
-    meaning: "A daily intention-to-treat routing experiment result, with separate pipeline metrics, task-cluster bootstrap intervals, the decision rule and sample requirement. Missing outcomes remain counted. Terminal results are preserved; the result changes no routing.",
+    meaning: "A daily intention-to-treat routing experiment result, with separate pipeline metrics, task-cluster bootstrap intervals, the decision rule and sample requirement. Missing outcomes remain counted. Terminal measurements are preserved; the result changes no routing. noise_floor quotes the newest routing.aa.result difference of each measure and the row it came from; a winner whose deciding difference is inside that floor is withheld and named there.",
     writer: ["recordRoutingExperimentResults"],
     outcomes: ["running", "concluded", "underpowered"],
+  },
+  {
+    step: "routing.aa.result",
+    meaning: "The weekly noise floor: the tasks of the model and effort with the most tasks, split into two labels by a hash of the week and the task, and compared on the measures of the experiment results. Each measure has the difference between the labels, its task-bootstrap interval and its number of tasks. Both labels are the same model, so the difference is what chance and the pipeline produce. Read from the ledger alone; a week with nothing to compare writes no row.",
+    writer: ["recordAaNoiseFloor"],
+    outcomes: ["recorded"],
   },
   {
     step: "model_trial.result",

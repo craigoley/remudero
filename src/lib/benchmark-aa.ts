@@ -5,7 +5,8 @@
  * INVARIANT: an A/A report never names a winner, and a public claim needs a reviewed release.
  * INVARIANT: absence is never zero. Unknown cost, a missing terminal and an open PR each stay
  * visible as themselves, and an unreadable source keeps the last dated report, marked stale.
- * INVARIANT: operator-invoked and inert. Nothing here routes, dispatches, gates or spends.
+ * INVARIANT: nothing here routes, dispatches or spends. The report is operator-invoked; the weekly
+ * noise floor ({@link recordAaNoiseFloor}) is a ledger read and one row that an experiment result quotes.
  */
 
 import { createHash, createHmac, randomUUID } from "node:crypto";
@@ -14,11 +15,16 @@ import { basename, join } from "node:path";
 import { parseArgs } from "node:util";
 import { runBenchmarkCohortPass, type BenchmarkCohortSnapshot } from "./benchmark-cohort.js";
 import { joinVerifiedTaskOutcomes, type VerifiedAssignment } from "./benchmark-verified-outcome.js";
-import { systemClock, type Clock } from "./clock.js";
+import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { loadConfig } from "./config.js";
+import { dailyPassCovered, noteDailyPass } from "./daily-pass.js";
 import { buildEvalCard, chiSquareGoodnessOfFit, normalCdf, SRM_ALPHA, type EvalCard, type EvalCardEvidence,
   type EvalCardTrial } from "./eval-card.js";
-import { fingerprintLedgerLine, ledgerLivePath, ledgerRotationEntries, openLedgerUnion } from "./ledger-union.js";
+import { appendLedger } from "./ledger.js";
+import { fingerprintLedgerLine, ledgerLivePath, ledgerRotationEntries, openLedgerUnion, readLedgerUnionRecords } from "./ledger-union.js";
+import { compareLabels, compareSolMeasures, routingLedgerLines, routingResultWindow, rowsInWindow,
+  type LabelledAssignment, type RoutingAaResult } from "./routing-experiment-result.js";
+import { experimentTaskIdentity, routingDayValid, type RoutingExperiment } from "./routing-experiments.js";
 import type { TaskCaseFile } from "./task-case-file.js";
 import { CODEX_SERVED_MODEL_REASON } from "./worker-provider.js";
 
@@ -149,6 +155,61 @@ export function parseAaTrialManifest(value: unknown): { ok: true; manifest: AaTr
 export function aaArmFor(trialId: string, taskId: string, labels: readonly [string, string]): string {
   const digest = createHash("sha256").update(`${BENCHMARK_AA_ALLOCATION_VERSION}\0${trialId}\0${taskId}`).digest();
   return labels[digest.readUInt32BE(0) % 2]!;
+}
+
+const NOISE_FLOOR_LABELS = ["A1", "A2"] as const;
+
+/**
+ * W1-T12155: the noise floor. The tasks of the model and effort with the most tasks are split into two labels by a hash
+ * of the week and the task, and compared on the measures of the experiment results. One row per week, from the ledger
+ * alone; a week with nothing to compare writes none, so the last measured floor stays the newest.
+ */
+export async function recordAaNoiseFloor(opts: {
+  stateDir: string; today?: string; experiments?: readonly RoutingExperiment[];
+}): Promise<RoutingAaResult | undefined> {
+  const { stateDir, experiments, today = systemClock.iso().slice(0, 10) } = opts;
+  if (!routingDayValid(today)) throw new Error(`invalid noise floor day: ${today}`);
+  const dayNumber = Date.parse(today) / 86_400_000;
+  // Day 0 of the epoch was a Thursday, so a week is named by its Monday.
+  const week = fixedClock((dayNumber - (dayNumber + 3) % 7) * 86_400_000).iso().slice(0, 10);
+  const window = routingResultWindow(stateDir, today, experiments);
+  if (!window || dailyPassCovered(stateDir, "routing.aa.result", week, [])) return undefined;
+  const unread: string[] = [];
+  const rotationLines = routingLedgerLines(stateDir);
+  const history = await readLedgerUnionRecords(stateDir, { step: rotationLines.steps, rotationLines, onUnreadArchive: (path) => unread.push(path),
+    onUnreadLive: (path) => unread.push(path), onUnreadDirectory: (path) => unread.push(path) });
+  if (unread.length > 0) throw new Error(`noise floor ledger unreadable: ${unread.join(", ")}`);
+  let result: RoutingAaResult | undefined;
+  if (!history.some((row) => row.step === "routing.aa.result" && row.week === week)) {
+    const rows = rowsInWindow(history, window);
+    const stacks = new Map<string, { provider: string; model: string; effort: string; tasks: Set<string>; assignments: Map<string, LabelledAssignment> }>();
+    const trialId = `noise-floor-${week}`;
+    for (const row of rows) {
+      if (row.step !== "worker.assignment") continue;
+      const assignment = record(row.worker_assignment), selected = record(assignment?.selected);
+      const id = text(assignment?.id), task = experimentTaskIdentity(text(row.task_id) ?? undefined);
+      const provider = text(selected?.provider), model = text(selected?.model), effort = text(selected?.effort);
+      if (id === null || task === undefined || provider === null || model === null || effort === null) continue;
+      const key = JSON.stringify([provider, model, effort]);
+      const stack = stacks.get(key) ?? { provider, model, effort, tasks: new Set<string>(), assignments: new Map<string, LabelledAssignment>() };
+      stack.tasks.add(task);
+      stack.assignments.set(id, { task, arm: aaArmFor(trialId, task, NOISE_FLOOR_LABELS), ts: row.ts as string });
+      stacks.set(key, stack);
+    }
+    const [largest] = [...stacks].sort(([a, x], [b, y]) => y.tasks.size - x.tasks.size || a.localeCompare(b)).map(([, stack]) => stack);
+    if (!largest) return undefined;
+    const { provider, model, effort, tasks, assignments } = largest;
+    const confidence = 1 - AA_FALSE_DIFFERENCE_ALPHA;
+    const measures = { ...compareLabels(rows, assignments, NOISE_FLOOR_LABELS, trialId, confidence).measures,
+      ...compareSolMeasures(history, assignments.values(), NOISE_FLOOR_LABELS, window, trialId, confidence) };
+    if (Object.values(measures).every((measure) => measure === null)) return undefined;
+    const labels = Object.fromEntries(NOISE_FLOOR_LABELS.map((label) =>
+      [label, [...tasks].filter((task) => aaArmFor(trialId, task, NOISE_FLOOR_LABELS) === label).length]));
+    result = { trialId, week, day: today, provider, model, effort, window, labels, measures };
+    appendLedger(ledgerLivePath(stateDir), { run_id: `BENCHMARK-AA-${week}`, task_id: "BENCHMARK-AA", step: "routing.aa.result", week, day: today, result });
+  }
+  noteDailyPass(stateDir, "routing.aa.result", week, []);
+  return result;
 }
 
 function unitPseudonym(manifest: AaTrialManifest, taskId: string): string {

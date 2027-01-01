@@ -45,6 +45,8 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "onColdExcluded marks the read incomplete, so the report throws instead of printing partial window aggregates" },
   { file: "src/lib/docs-gardener.ts", site: "docsGardenPass", cold: "refuses",
     reason: "reads the current UTC day, and records an unreadable day instead of scanning when that read is incomplete" },
+  { file: "src/lib/benchmark-aa.ts", site: "recordAaNoiseFloor", cold: "full-history",
+    reason: "reads the routing experiments' whole window for the weekly noise floor, with no cold check" },
   { file: "src/lib/now-view.ts", site: "rotationRecords", cold: "full-history",
     reason: "reads recurrence rows since the earliest active snooze from local archives without checking coldExcluded" },
   { file: "src/lib/operator-interventions.ts", site: "readInterventionShareRows", cold: "refuses",
