@@ -10,6 +10,7 @@
 
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { renderClosureByClass } from "#src/lib/retro-closure.js";
 import {
   aggregateByClass,
   buildGather,
@@ -18,7 +19,7 @@ import {
   MIN_TURN_COVERAGE_FOR_PER_MERGE,
   parseLedger,
   type ShippedRecord,
-} from "../src/lib/retro.js";
+} from "#src/lib/retro.js";
 
 // ── Fixture: the "docs" class — two merged runs + one refused run, WITH the
 // nested `tokens: {output, ...}` shape workerLedgerFields actually writes on
@@ -65,6 +66,64 @@ const PLAN_LINT_LEDGER = [
 
 const ALL_LEDGER = [DOCS_LEDGER, INFRA_LEDGER, PLAN_LINT_LEDGER].join("\n");
 
+test("W1-T20574 criterion 2: per-merge values report matched input populations", () => {
+  const before = "2025-12-31T00:00:00.000Z";
+  const marker = "2026-01-01T00:00:00.000Z";
+  const after = "2026-01-02T00:00:00.000Z";
+  const rows = [
+    { ts: before, run_id: "old", task_id: "T-old", step: "run.start", type: "implement", task_class: "docs" },
+    { ts: after, run_id: "old", step: "verdict", verdict: "merged", cost_usd: 100, pr_url: "https://github.com/o/r/pull/1" },
+    { ts: after, run_id: "fresh", task_id: "T-fresh", step: "run.start", type: "implement", task_class: "docs" },
+    { ts: after, run_id: "fresh", step: "implement.done", num_turns: 2, tokens: { output: 40 } },
+    { ts: after, run_id: "fresh", step: "verdict", verdict: "merged", cost_usd: 4, pr_url: "https://github.com/o/r/pull/2" },
+    { ts: after, run_id: "refused", task_id: "T-refused", step: "run.start", type: "implement", task_class: "docs" },
+    { ts: after, run_id: "refused", step: "recon.done", num_turns: 3 },
+    { ts: after, run_id: "refused", step: "verdict", verdict: "blocked_ci", cost_usd: 10 },
+    { ts: after, run_id: "unpriced", task_id: "T-unpriced", step: "run.start", type: "implement", task_class: "docs" },
+    { ts: after, run_id: "unpriced", step: "verdict", verdict: "merged", provider: "codex", pr_url: "https://github.com/o/r/pull/3" },
+    { ts: after, run_id: "free", task_id: "T-free", step: "run.start", type: "implement", task_class: "docs" },
+    { ts: after, run_id: "free", step: "implement.done", num_turns: 0, tokens: { output: 0 } },
+    { ts: after, run_id: "free", step: "verdict", verdict: "merged", cost_usd: 0, pr_url: "https://github.com/o/r/pull/4" },
+  ];
+  const result = buildGather({ ledgerNdjson: rows.map((row) => JSON.stringify(row)).join("\n"), learningsMd: "", sinceTs: marker });
+  const [c] = result.byClass;
+  assert.equal(c.turnInputRows, 3);
+  assert.equal(c.outputTokenInputRows, 2);
+  assert.equal(c.mergedForDenominator, 3);
+  assert.equal(c.turnsPerMerge, 1.667);
+  assert.equal(c.outputTokensPerMerge, 13.333);
+  const table = classCalibrationTable(result.byClass);
+  assert.match(table, /1\.667.*\(input rows: 3; merges: 3\)/);
+  assert.match(table, /13\.333.*\(input rows: 2; merges: 3\)/);
+  const [closure] = result.closureByClass;
+  assert.equal(closure.merged, 4);
+  assert.equal(closure.costInputRuns, 2);
+  assert.equal(closure.matchedMerges, 2);
+  assert.equal(closure.unpriced, 1);
+  assert.equal(closure.costPerMerge, 2);
+  assert.match(renderClosureByClass([closure]), /\$2\.000 \(unpriced: 1\) \(input runs: 2; matched merges: 2 of 4\)/);
+});
+
+test("W1-T20574 criterion 3: zero merges remain nonnumeric", () => {
+  const result = buildGather({ ledgerNdjson: INFRA_LEDGER, learningsMd: "" });
+  assert.equal(result.byClass[0].turnsPerMerge, null);
+  assert.equal(result.byClass[0].outputTokensPerMerge, null);
+  assert.match(classCalibrationTable(result.byClass), /n\/a \(0 merges\) \(input rows: 1; merges: 0\)/);
+  assert.equal(result.closureByClass[0].matchedMerges, 0);
+  assert.equal(result.closureByClass[0].costPerMerge, null);
+  assert.match(renderClosureByClass(result.closureByClass), /n\/a \(0 merged\).*matched merges: 0 of 0/);
+  const before = "2025-12-31T00:00:00.000Z";
+  const after = "2026-01-02T00:00:00.000Z";
+  const unmatched = buildGather({ ledgerNdjson: [INFRA_LEDGER,
+    JSON.stringify({ ts: before, run_id: "old", task_id: "T-old", step: "run.start", task_class: "infra", type: "implement" }),
+    JSON.stringify({ ts: after, run_id: "old", step: "verdict", verdict: "merged", cost_usd: 9, pr_url: "https://github.com/o/r/pull/1" }),
+  ].join("\n"), learningsMd: "", sinceTs: "2026-01-01T00:00:00.000Z" });
+  assert.equal(unmatched.closureByClass[0].merged, 1);
+  assert.equal(unmatched.closureByClass[0].matchedMerges, 0);
+  assert.equal(unmatched.closureByClass[0].costPerMerge, null);
+  assert.match(renderClosureByClass(unmatched.closureByClass), /n\/a.*matched merges: 0 of 1/);
+});
+
 // ── Acceptance (1): output tokens and turns per MERGED PR, per class, ALONGSIDE
 // the existing per-run figures — never replacing avgTurns/merged/mergeRate. ──
 
@@ -108,7 +167,7 @@ test("classCalibrationTable renders output tokens and turns/output-tokens per me
   // existing per-run prefix is untouched:
   assert.match(table, /\| docs \| 3 \| 2 \| 67% \| \$1\.167 \| 11\.667 \| \$3\.500 \|/);
   // the new per-merge figures appear in the SAME row:
-  assert.match(table, /\| 3500 \| ledger \(n=2\) \| 17\.5 \| 1750 \|/);
+  assert.match(table, /\| 3500 \| ledger \(n=2\) \| 17\.5 \(input rows: 3; merges: 2\) \| 1750 \(input rows: 3; merges: 2\) \|/);
 });
 
 // ── Acceptance (2): the row NAMES which merge denominator produced it, and a
@@ -170,7 +229,7 @@ test("a class with ZERO merges in the window: turnsPerMerge/outputTokensPerMerge
   assert.equal(infra.turnsPerMerge, null);
   assert.equal(infra.outputTokensPerMerge, null);
   const table = classCalibrationTable([infra]);
-  assert.match(table, /\| infra \|.*\| n\/a \(0 merges\) \| n\/a \(0 merges\) \|/);
+  assert.match(table, /\| infra \|.*\| n\/a \(0 merges\) \(input rows: 1; merges: 0\) \| n\/a \(0 merges\) \(input rows: 1; merges: 0\) \|/);
   assert.doesNotMatch(table, /NaN|Infinity/);
 });
 

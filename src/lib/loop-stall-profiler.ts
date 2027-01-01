@@ -173,6 +173,66 @@ export interface StallFrameRef {
   module?: string;
 }
 
+/** BACKSTOP for lifetime storage. Existing sites keep their totals once all 256 slots are occupied. */
+export const LOOP_STALL_ATTRIBUTION_MAX_CHAINS = 256;
+
+interface StallAttributionTime {
+  stalls: number;
+  total_ms: number;
+  longest_ms: number;
+}
+
+type StallAttributionChain = Pick<StallFrameRef, "function" | "url" | "line"> & StallAttributionTime;
+
+export interface LoopStallAttribution {
+  stalls: number;
+  blocked_ms: number;
+  chains: readonly StallAttributionChain[];
+  unexplained_ms: number;
+  overflow: StallAttributionTime;
+}
+
+const EMPTY_STALL_ATTRIBUTION: LoopStallAttribution = {
+  stalls: 0, blocked_ms: 0, chains: [], unexplained_ms: 0, overflow: { stalls: 0, total_ms: 0, longest_ms: 0 },
+};
+
+function addStallTime(prior: StallAttributionTime | undefined, lagMs: number): StallAttributionTime {
+  return {
+    stalls: (prior?.stalls ?? 0) + 1,
+    total_ms: (prior?.total_ms ?? 0) + lagMs,
+    longest_ms: Math.max(prior?.longest_ms ?? 0, lagMs),
+  };
+}
+
+/** Credit the whole lag to its leading chain. Unexplained profile time is a separate measurement. */
+export function foldLoopStallProfile(
+  prior: LoopStallAttribution | undefined, row: Record<string, unknown>,
+): LoopStallAttribution | undefined {
+  const lagMs = row.lag_ms;
+  if (typeof lagMs !== "number" || !Number.isFinite(lagMs) || lagMs < 0) return prior;
+  const fold = prior ?? EMPTY_STALL_ATTRIBUTION;
+  const frame: StallFrameRef | undefined = Array.isArray(row.top_chains) ? row.top_chains[0]?.innermost : undefined;
+  const unexplained = row.unexplained_ms;
+  const next = {
+    ...fold,
+    stalls: fold.stalls + 1,
+    blocked_ms: fold.blocked_ms + lagMs,
+    unexplained_ms: fold.unexplained_ms + (typeof unexplained === "number" && Number.isFinite(unexplained)
+      ? unexplained : frame === undefined ? lagMs : 0),
+  };
+  if (frame === undefined) return next;
+
+  const { function: name, url, line } = frame;
+  const index = fold.chains.findIndex((chain) => chain.function === name && chain.url === url && chain.line === line);
+  // Keep exact lifetime totals for the first sites seen. All later sites share a single overflow entry.
+  if (index < 0 && fold.chains.length >= LOOP_STALL_ATTRIBUTION_MAX_CHAINS) {
+    return { ...next, overflow: addStallTime(fold.overflow, lagMs) };
+  }
+  const chains = [...fold.chains];
+  chains[index < 0 ? chains.length : index] = { function: name, url, line, ...addStallTime(chains[index], lagMs) };
+  return { ...next, chains: chains.sort((a, b) => b.total_ms - a.total_ms) };
+}
+
 /** One frame of a stall profile row, ordered by self time. */
 export interface StallFrame extends StallFrameRef {
   self_ms: number;

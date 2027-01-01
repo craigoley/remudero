@@ -16,7 +16,7 @@ import { dirname, join, relative } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { updateProposalRegistry, updateProposalRegistryAsync, type EvidenceAnchor, type Proposal, type UpdateProposalRegistryOpts } from "./inbox.js";
 import { ghIssueGateway, tryEscalate } from "./escalate.js";
-import { appendLedger, type LedgerLine, type LedgerWriterDeps } from "./ledger.js";
+import { appendLedger, RETRO_COMPLETION_LEDGER_STEPS, type LedgerLine, type LedgerWriterDeps } from "./ledger.js";
 import { promotionTaint } from "./learnings.js";
 import type { Lifecycle, LearningEntry, PromotionResult, PromotionTaintResult } from "./learnings.js";
 import type { Mounts } from "./mounts.js";
@@ -365,6 +365,8 @@ export interface RunSummary {
   observed?: string;
   /** `TokenUsage.output` summed over DONE_STEPS; optional for old fixtures, absent reads as 0 (W1-T930). */
   outputTokens?: number;
+  turnInputRows?: number;
+  outputTokenInputRows?: number;
   verdictSource?: "ledger-credit";
   observedVerdict?: string;
   creditTs?: string;
@@ -374,7 +376,7 @@ export interface RunSummary {
   neverWorked?: true;
 }
 
-const DONE_STEPS = new Set(["recon.done", "implement.done", "implement.resumed"]);
+const DONE_STEPS = RETRO_COMPLETION_LEDGER_STEPS;
 
 /** The run's `correction.provenance` url (P9-iv), honoured by every reducer. Last one wins. */
 function correctionFor(lines: LedgerRecord[]): string | undefined {
@@ -385,14 +387,14 @@ function correctionFor(lines: LedgerRecord[]): string | undefined {
   return url;
 }
 
-/** `l.tokens.output`, or 0 (never a TypeError) for any shape that is not real `TokenUsage`. */
-function outputTokensOf(l: LedgerRecord): number {
+/** `l.tokens.output`, absent for any shape that is not real `TokenUsage`. */
+function outputTokensOf(l: LedgerRecord): number | undefined {
   const t = l.tokens;
   if (t && typeof t === "object" && "output" in t) {
     const v = (t as { output?: unknown }).output;
     if (typeof v === "number") return v;
   }
-  return 0;
+  return undefined;
 }
 
 interface LedgerCreditIndex {
@@ -457,13 +459,12 @@ export function gatherRuns(records: LedgerRecord[]): RunSummary[] {
     const start = lines.find((l) => l.step === "run.start");
     if (!start) continue; // a run with no start is a torn fragment — skip
     const verdictLine = lines.find((l) => l.step === "verdict");
-    const numTurns = lines
-      .filter((l) => l.step && DONE_STEPS.has(l.step))
-      .reduce((s, l) => s + (typeof l.num_turns === "number" ? l.num_turns : 0), 0);
+    const done = lines.filter((l) => l.step && DONE_STEPS.has(l.step));
+    const turnInputs = done.filter((l) => typeof l.num_turns === "number");
+    const numTurns = turnInputs.reduce((s, l) => s + (l.num_turns as number), 0);
     // DONE_STEPS scope, as numTurns: this run's own worker spend (a reviewer call has its own run_id).
-    const outputTokens = lines
-      .filter((l) => l.step && DONE_STEPS.has(l.step))
-      .reduce((s, l) => s + outputTokensOf(l), 0);
+    const outputInputs = done.map(outputTokensOf).filter((n): n is number => n !== undefined);
+    const outputTokens = outputInputs.reduce((s, n) => s + n, 0);
     // W1-T5526: with no verdict, DONE_STEPS rows price the run, never probe/anomaly/judge/warning rows. Codex cash
     // is 0 by construction, so use notional; unpriced leaves it unknown, never free (W1-T5664).
     const workerCostRows = lines.filter(
@@ -498,6 +499,8 @@ export function gatherRuns(records: LedgerRecord[]): RunSummary[] {
       ...(price === undefined ? { costSource: "none" as const } : {}),
       numTurns,
       outputTokens,
+      turnInputRows: turnInputs.length,
+      outputTokenInputRows: outputInputs.length,
       prUrl,
       ...(correctedUrl !== undefined ? { correctedFromPrUrl: claimedPrUrl } : {}),
       ...(credit
@@ -574,6 +577,9 @@ export interface ClassCalibration {
   mergeRate: number;
   /** Total `TokenUsage.output` for this class — the dominant spend term, uncolumned before W1-T930. */
   totalOutputTokens: number;
+  /** Recorded completion rows contributing to each numerator, including recorded zeroes. */
+  turnInputRows: number;
+  outputTokenInputRows: number;
   /** Fraction of runs with nonzero `numTurns`; see {@link MIN_TURN_COVERAGE_FOR_PER_MERGE}. */
   turnCoverage: number;
   /** What `mergedForDenominator` counts: `"shipped"` (trailer union) or `"ledger"` (verdicts). */
@@ -632,6 +638,8 @@ export function aggregateByClass(runs: RunSummary[], shipped?: ShippedRecord[]):
       merged,
       mergeRate: round(merged / rs.length),
       totalOutputTokens,
+      turnInputRows: rs.reduce((s, r) => s + (r.turnInputRows ?? 0), 0),
+      outputTokenInputRows: rs.reduce((s, r) => s + (r.outputTokenInputRows ?? 0), 0),
       turnCoverage,
       mergeSource,
       mergedForDenominator,
@@ -2117,8 +2125,8 @@ export function classCalibrationTable(byClass: ClassCalibration[]): string {
     (c) =>
       `| ${c.taskClass} | ${c.runs} | ${c.merged} | ${(c.mergeRate * 100).toFixed(0)}% | $${c.avgCostUsd.toFixed(3)} | ${c.avgTurns} | $${c.totalCostUsd.toFixed(3)} | ` +
       `${c.totalOutputTokens} | ${c.mergeSource} (n=${c.mergedForDenominator}) | ` +
-      `${perMergeCell(c.turnsPerMerge, c.turnCoverage)} | ` +
-      `${perMergeCell(c.outputTokensPerMerge, c.turnCoverage)} |`,
+      `${perMergeCell(c.turnsPerMerge, c.turnCoverage)} (input rows: ${c.turnInputRows}; merges: ${c.mergedForDenominator}) | ` +
+      `${perMergeCell(c.outputTokensPerMerge, c.turnCoverage)} (input rows: ${c.outputTokenInputRows}; merges: ${c.mergedForDenominator}) |`,
   );
   return [
     "| task_class | runs | merged | merge rate | avg $ | avg turns | total $ | output tokens | merge source | turns/merge | output tokens/merge |",
