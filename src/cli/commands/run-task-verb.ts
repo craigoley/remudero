@@ -3551,7 +3551,7 @@ async function repairCensusRefusedPush(helperHost: Pick<RunTaskHelperHost, "CENS
   account: (r: WorkerResult) => WorkerResult;
   log: (step: string, extra?: Record<string, unknown>) => void;
   say: (msg: string) => void;
-  advisory?: true;
+  advisory?: "uncovered-narrow" | "tests-failed";
   /** W1-T4797: run diff coverage after each strike commits. A refusal becomes repair evidence before push. */
   recheck?: () => Promise<CensusPushRefusal | undefined>;
   /** Only the implement fallback offers closure catalog edits; the fix lane never does. */
@@ -7671,15 +7671,15 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // W1-T4797 sends uncovered lines to bounded repair. Covered and unavailable outcomes proceed to push.
       const precheck = await onPushedTree(() => coveragePrecheck(worktreePath, { ...opts.coveragePrecheckPorts, repo: task.repo }, COVERAGE_BUILD_PUSH_SITE));
       const coverageRefusal = coveragePushRefusal(precheck, log, COVERAGE_BUILD_PUSH_SITE);
-      // W1-T5309 offers one repair for `uncovered-narrow` before pushing. CI retains coverage authority.
-      // W1-T16405 offers the same repair for a changed suite failing without instrumentation but passing at base.
+      // W1-T5309/W1-T16405 offer one advisory repair for narrow coverage and head-only suite failures.
+      // CI retains coverage authority for both findings.
       if (precheck.outcome === "uncovered-narrow" || precheck.outcome === "tests-failed") {
         const narrow = precheck.outcome === "uncovered-narrow";
         const finding = narrow
           ? "the diff's own and direct-importer suites leave these added lines uncovered"
           : "a selected suite fails at this head and passes at its merge base";
         const advisory = await repairCensusRefusedPush({
-          advisory: true,
+          advisory: precheck.outcome,
           refusal: { text: `${COVERAGE_PUSH_CHECK}: ${finding} (advisory, with one repair attempt before the push) —\n${precheck.text}`, censuses: [narrow ? "diff-coverage" : "selected-suite"], offeredBaselines: [] },
           task, runId, worktreePath, branch, resumeSessionId: impl.sessionId, resumeSessionProvider: impl.provider, mount: fixMount,
           settingsFile, config: { ...config, fixStrikeCap: 1 }, budgetUsd, ledgerPath, spawnWallClockBoundMs: fixSpawnWallClockBoundMs(),
