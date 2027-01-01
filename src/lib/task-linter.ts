@@ -3,7 +3,8 @@ import { createHash } from "node:crypto";
 import { posix, relative, sep } from "node:path";
 import { maskLiterals, stripComments } from "./test-impact-map.js";
 import type { AcceptanceCriterion, MachineFilingAdmissionContext, Plan, Task, TaskStatus } from "./plan.js";
-import { PlanError, RETIREMENT_REASONS, computedTestFolder, machineFilingAdmissionViolations, mergePlanBlobs, unmetDependencies, withoutOneMovedFromLine } from "./plan.js";
+import { PlanError, RETIREMENT_REASONS, computedTestFolder, isPlacedTestPath, machineFilingAdmissionViolations, mergePlanBlobs, placementImports, placementSubsystemMap, unmetDependencies, withoutOneMovedFromLine } from "./plan.js";
+import { placeTest } from "./test-placement.js";
 import { isInPlanScope } from "./plan-architect.js";
 import {
   isDemonstrationProof,
@@ -3992,6 +3993,9 @@ function testPlacementViolations(task: Task, opts: LintOpts): LintViolation[] {
     const slug = posix.basename(path, ".test.ts");
     const folder = computedTestFolder(slug, files, slug);
     if (posix.dirname(path) === `test/${folder}`) continue;
+    // W1-T20431: with no evidence the computed folder is a fallback, not a finding. The draft rule takes any mapped folder then too.
+    if (isPlacedTestPath(path) &&
+      placeTest({ imports: placementImports(files), name: slug, kind: "unit" }, placementSubsystemMap()).confidence === "none") continue;
     out.push({
       check: "placement-divergence",
       severity: "block",

@@ -1,13 +1,15 @@
 /**
  * The daemon-loop walk shared by the loop censuses (W1-T5689's sync-spawn census, W1-T9651's wall-clock child
- * census). ONE copy, so two censuses that claim the same reach can never drift apart.
+ * census). The daemon sync-spawn census uses value references. Other censuses still measure identifier text.
  *
  * Population unit: every top-level function (declaration or arrow const) in tracked src, comments stripped.
- * Reach: the name-based fixed point seeded from a function name (the censuses seed `daemonCommand`). The
- * reach is name-based, so it is an upper bound.
+ * Reach: the name-based fixed point over value references, seeded from a function name (usually `daemonCommand`).
+ * The walk does not resolve imports or evaluate branches.
  */
 import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
+
+import { parseSync } from "@swc/core";
 
 export interface Fn {
   name: string;
@@ -159,15 +161,17 @@ export function splitObjectLiteral(body: string, open: number, factories: Readon
  *  next column-0 declaration (a closing brace at column 0 is NOT a boundary: a multi-line parameter type
  *  closes with one). `objectLiterals` also walks {@link OBJECT_DECL} bodies, split by {@link splitObjectLiteral}:
  *  what one evaluates at import goes to the {@link MODULE_LOAD} node. */
-export function topLevelFunctions(opts: { objectLiterals?: boolean } = {}): Fn[] {
+export function topLevelFunctions(opts: { objectLiterals?: boolean; valueReferences?: boolean } = {}): Fn[] {
   const fns: Fn[] = [];
   const decl =
     /^(?:export\s+)?(?:async\s+)?function\s*\*?\s*([A-Za-z_$][\w$]*)|^(?:export\s+)?const\s+([A-Za-z_$][\w$]*)\s*(?::[^=]+)?=\s*(?:async\s*)?(?:\([^)]*\)|[A-Za-z_$][\w$]*)\s*(?::[^=]+)?=>/;
   const NEXT_DECL = /^(?:export\s+|declare\s+)?(?:async\s+)?(?:function|const|let|var|class|interface|type|enum|abstract)\b|^export\s/;
   // Object literals wait for the factory index, which needs every file's functions.
-  const literals: { slot: number; name: string; file: string; body: string; open: number }[] = [];
+  const literals: { slot: number; fn: Fn; references: string; open: number }[] = [];
   for (const file of trackedSourceFiles()) {
-    const lines = stripComments(readFileSync(new URL(`../../${file}`, import.meta.url), "utf8")).split("\n");
+    const source = readFileSync(new URL(`../../${file}`, import.meta.url), "utf8");
+    const lines = stripComments(source).split("\n");
+    const referenceLines = opts.valueReferences ? stripComments(valueReferenceText(source)).split("\n") : lines;
     for (let i = 0; i < lines.length; i++) {
       const fn = decl.exec(lines[i]!);
       const m = fn ?? (opts.objectLiterals ? OBJECT_DECL.exec(lines[i]!) : null);
@@ -175,11 +179,14 @@ export function topLevelFunctions(opts: { objectLiterals?: boolean } = {}): Fn[]
       let end = i + 1;
       while (end < lines.length && !NEXT_DECL.test(lines[end]!)) end++;
       const body = lines.slice(i, end).join("\n");
+      const references = referenceLines.slice(i, end).join("\n");
+      const entry = { name: (fn ? m[1] ?? m[2] : m[1])!, file, body };
       if (fn) {
-        fns.push({ name: (m[1] ?? m[2])!, file, body });
+        referenceBodies.set(entry, references);
+        fns.push(entry);
         continue;
       }
-      literals.push({ slot: fns.length, name: m[1]!, file, body, open: m.index + m[0].length - 1 });
+      literals.push({ slot: fns.length, fn: entry, references, open: m[0].length - 1 });
     }
   }
   if (literals.length === 0) return fns;
@@ -189,24 +196,144 @@ export function topLevelFunctions(opts: { objectLiterals?: boolean } = {}): Fn[]
   for (let slot = 0; slot <= fns.length; slot++) {
     for (; next < literals.length && literals[next]!.slot === slot; next++) {
       const lit = literals[next]!;
-      const { reach, load } = splitObjectLiteral(lit.body, lit.open, factories);
-      out.push({ name: lit.name, file: lit.file, body: reach });
-      if (load.trim() !== "") out.push({ name: MODULE_LOAD, file: lit.file, body: load });
+      const { reach, load } = splitObjectLiteral(lit.fn.body, lit.open, factories);
+      for (const [name, body] of [[lit.fn.name, reach], [MODULE_LOAD, load]] as const) {
+        if (!body.trim()) continue;
+        const entry = { name, file: lit.fn.file, body };
+        // Apply the split from the original literal. Blanking keys before the split
+        // would obscure which members evaluate calls at module load.
+        referenceBodies.set(entry, opts.valueReferences ? body.replace(/\S/g, (_, offset: number) => lit.references[offset]!) : body);
+        out.push(entry);
+      }
     }
     if (slot < fns.length) out.push(fns[slot]!);
   }
   return out;
 }
 
+type Span = { start: number; end: number };
+interface SyntaxNode {
+  type?: string;
+  span?: Span;
+  value?: string | SyntaxNode;
+  ctxt?: number;
+  property?: SyntaxNode;
+  key?: SyntaxNode;
+  pat?: SyntaxNode;
+  params?: SyntaxNode[];
+  id?: SyntaxNode;
+  init?: SyntaxNode;
+  left?: SyntaxNode;
+  argument?: SyntaxNode;
+  properties?: SyntaxNode[];
+  elements?: (SyntaxNode | null)[];
+}
+
+const PROPERTY_KEYS = new Set(["KeyValueProperty", "KeyValuePatternProperty", "MethodProperty", "GetterProperty", "SetterProperty"]);
+const TYPE_FIELDS = new Set(["typeAnnotation", "typeParams", "typeParameters", "typeArguments", "returnType", "superTypeParams", "implements"]);
+
+/** Blank property names, type references and the local bindings for injected values. */
+function valueReferenceText(source: string): string {
+  const tree = parseSync(source, { syntax: "typescript", decorators: true });
+  const omitted = new Set<SyntaxNode>();
+  const identifiers: SyntaxNode[] = [];
+  const bindings = new Map<number, Set<string>>();
+
+  function bind(pattern: SyntaxNode | null | undefined): void {
+    if (!pattern) return;
+    if (pattern.type === "Identifier" && pattern.ctxt !== undefined && typeof pattern.value === "string") {
+      const names = bindings.get(pattern.ctxt) ?? new Set<string>();
+      names.add(pattern.value);
+      bindings.set(pattern.ctxt, names);
+    } else if (pattern.type === "ObjectPattern") {
+      for (const property of pattern.properties ?? []) bind(property);
+    } else if (pattern.type === "ArrayPattern") {
+      for (const element of pattern.elements ?? []) bind(element);
+    } else if (pattern.type === "AssignmentPatternProperty") {
+      bind(pattern.key);
+    } else if (pattern.type === "KeyValuePatternProperty" && typeof pattern.value === "object") {
+      bind(pattern.value);
+    } else if (pattern.type === "AssignmentPattern") {
+      bind(pattern.left);
+    } else if (pattern.type === "RestElement") {
+      bind(pattern.argument);
+    }
+  }
+
+  function visit(value: unknown, typeOnly = false): void {
+    if (Array.isArray(value)) {
+      for (const child of value) visit(child, typeOnly);
+      return;
+    }
+    if (value === null || typeof value !== "object") return;
+    const node = value as SyntaxNode;
+    if (node.type === "Identifier") {
+      if (typeOnly) omitted.add(node);
+      else identifiers.push(node);
+    }
+    if (node.type === "PrivateName") omitted.add(node);
+    if ((node.type === "MemberExpression" || node.type === "SuperPropExpression") && node.property?.type === "Identifier") {
+      omitted.add(node.property);
+    }
+    if (PROPERTY_KEYS.has(node.type ?? "") && node.key?.type === "Identifier") omitted.add(node.key);
+    if (node.type === "Parameter") bind(node.pat);
+    if (node.type === "ArrowFunctionExpression") for (const param of node.params ?? []) bind(param);
+    // A callback destructured from an options object is a local value. SWC's binding
+    // context leaves an identically named default or reference outside that scope visible.
+    if (node.type === "VariableDeclarator" && node.id?.type === "ObjectPattern" &&
+        (node.init?.type === "Identifier" || node.init?.type === "MemberExpression")) {
+      bind(node.id);
+    }
+    const typeDeclaration = node.type === "TsInterfaceDeclaration" || node.type === "TsTypeAliasDeclaration";
+    for (const [field, child] of Object.entries(node)) {
+      if (field !== "span") visit(child, typeOnly || typeDeclaration || TYPE_FIELDS.has(field));
+    }
+  }
+
+  visit(tree);
+  for (const id of identifiers) {
+    if (id.ctxt !== undefined && typeof id.value === "string" && bindings.get(id.ctxt)?.has(id.value)) omitted.add(id);
+  }
+  // SWC reports one-based byte offsets. Keep the original UTF-16 length for the
+  // census's line slicing and object-literal split.
+  const bytes = Buffer.from(source);
+  const spans = [...omitted].map((node) => node.span!).sort((a, b) => a.start - b.start);
+  const pieces: string[] = [];
+  let end = 0;
+  for (const span of spans) {
+    const start = span.start - 1;
+    if (start < end) continue;
+    pieces.push(bytes.toString("utf8", end, start), bytes.toString("utf8", start, span.end - 1).replace(/[^\n]/g, " "));
+    end = span.end - 1;
+  }
+  pieces.push(bytes.toString("utf8", end));
+  return pieces.join("");
+}
+
+const referenceBodies = new WeakMap<Fn, string>();
 const bodyNames = new Map<string, readonly string[]>();
-/** The identifiers a body holds, each once, in the order they first appear. A census walks the same bodies many times. */
-function namesIn(body: string): readonly string[] {
+
+/** Distinct value-position names in source order, shared by reachability and path diagnostics. */
+export function namesIn(fn: Fn): readonly string[] {
+  let body = referenceBodies.get(fn);
+  if (body === undefined) {
+    try {
+      // Apply the census's lexical filter to fixture bodies as well as the tracked source.
+      body = codeOnly(valueReferenceText(fn.body));
+    } catch (error) {
+      // Planted bodies may be fragments or use codeOnly's blanked template text.
+      // Keep their names conservatively if they cannot be parsed.
+      if (!(error instanceof Error) || !error.message.includes("Syntax Error")) throw error;
+      body = fn.body;
+    }
+    referenceBodies.set(fn, body);
+  }
   let names = bodyNames.get(body);
   if (names === undefined) bodyNames.set(body, names = [...new Set(body.match(/[A-Za-z_$][\w$]*/g) ?? [])]);
   return names;
 }
 
-/** Name-based fixed point: a function is reachable when its identifier appears in a reachable body. */
+/** Name-based fixed point: a function is reachable when its name appears as a value in a reachable body. */
 export function loopReachable(fns: Fn[], seed: string): Set<string> {
   const byName = new Map<string, Fn[]>();
   for (const f of fns) byName.set(f.name, [...(byName.get(f.name) ?? []), f]);
@@ -215,7 +342,7 @@ export function loopReachable(fns: Fn[], seed: string): Set<string> {
   while (queue.length) {
     const name = queue.pop()!;
     for (const f of byName.get(name) ?? []) {
-      for (const id of namesIn(f.body)) {
+      for (const id of namesIn(f)) {
         if (byName.has(id) && !reached.has(id)) {
           reached.add(id);
           queue.push(id);
@@ -300,10 +427,18 @@ function regexLiteralEnd(body: string, i: number, before: string): number {
   return -1;
 }
 
-let censusWalk: Fn[] | undefined;
+const censusWalks = new Map<boolean, Fn[]>();
 /** W1-T12952: the walk a loop census reads, object-literal consts walked and strings and comments blanked
- *  ({@link codeOnly}), built once per process. A copy, so a caller may change its rows. */
-export function loopCensusFunctions(): Fn[] {
-  censusWalk ??= topLevelFunctions({ objectLiterals: true }).map((f) => ({ ...f, body: codeOnly(f.body) }));
-  return censusWalk.slice();
+ *  ({@link codeOnly}), built once per mode. A copy, so a caller may change its rows. */
+export function loopCensusFunctions({ valueReferences = false } = {}): Fn[] {
+  let walk = censusWalks.get(valueReferences);
+  if (walk === undefined) {
+    walk = topLevelFunctions({ objectLiterals: true, valueReferences }).map((f) => {
+      const entry = { ...f, body: codeOnly(f.body) };
+      referenceBodies.set(entry, codeOnly(referenceBodies.get(f)!));
+      return entry;
+    });
+    censusWalks.set(valueReferences, walk);
+  }
+  return walk.slice();
 }

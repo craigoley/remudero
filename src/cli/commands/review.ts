@@ -270,20 +270,22 @@ export function reviewPromptTemplate(): string {
 const NO_PASS_WHEN_CHOSEN_FLAG = "--no-pass-when-chosen";
 /** How a fresh-tree review is told {@link ReviewCommandDeps.askedByFixPid}. */
 const ASKED_BY_FIX_PID_FLAG = "--asked-by-fix-pid";
+const CROSS_LAB_EXCLUSION_FLAG = "--cross-lab-exclusion";
 
-export function reviewOptionFlags(host: ReviewCommandHost, opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "askedByFixPid">): string[] {
+export function reviewOptionFlags(host: ReviewCommandHost, opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "crossLabExclusion" | "noPassWhenChosen" | "askedByFixPid">): string[] {
   const attemptId = host.acceptedReviewAttemptId(opts.reviewAttemptId);
   return [
     ...(opts.planOnlyFiling === undefined ? [] : [opts.planOnlyFiling ? "--plan-only-filing" : "--not-plan-only-filing"]),
     ...(opts.executionMode === undefined ? [] : ["--execution-mode", opts.executionMode]),
     ...(attemptId === undefined ? [] : ["--review-attempt-id", attemptId]),
     ...(opts.excludeProviders?.length ? ["--exclude-providers", [...new Set(opts.excludeProviders)].join(",")] : []),
+    ...(opts.excludeProviders?.length && opts.crossLabExclusion === true ? [CROSS_LAB_EXCLUSION_FLAG] : []),
     ...(opts.noPassWhenChosen === true ? [NO_PASS_WHEN_CHOSEN_FLAG] : []),
     ...(opts.askedByFixPid === undefined ? [] : [ASKED_BY_FIX_PID_FLAG, String(opts.askedByFixPid)]),
   ];
 }
 
-export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "planLintRetryHead" | "askedByFixPid"> {
+export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "crossLabExclusion" | "noPassWhenChosen" | "planLintRetryHead" | "askedByFixPid"> {
   const { JUDGE_AT_OWN_START_FLAG, acceptedReviewAttemptId } = host;
   const mode = flagValue(rest, "--execution-mode");
   const reviewAttemptId = acceptedReviewAttemptId(flagValue(rest, "--review-attempt-id"));
@@ -300,6 +302,7 @@ export function reviewOptionsFromFlags(host: ReviewCommandHost, rest: string[]):
     ...(reviewAttemptId === undefined ? {} : { reviewAttemptId }),
     ...(planLintRetryHead !== undefined && /^[a-f0-9]{40}$/i.test(planLintRetryHead) ? { planLintRetryHead } : {}),
     ...(excludeProviders.length ? { excludeProviders } : {}),
+    ...(excludeProviders.length > 0 && rest.includes(CROSS_LAB_EXCLUSION_FLAG) ? { crossLabExclusion: true } : {}),
     ...(rest.includes(NO_PASS_WHEN_CHOSEN_FLAG) ? { noPassWhenChosen: true } : {}),
     ...(askedByFixPid !== undefined && /^[1-9]\d*$/.test(askedByFixPid) ? { askedByFixPid: Number(askedByFixPid) } : {}),
   };
@@ -1300,7 +1303,8 @@ async function keptVerdictPosted(ledgerPath: string, runId: string, headSha: str
   // The live rows only, off the event loop: this process wrote the row a moment ago.
   const row = (await readLedgerUnionRecords(dirname(ledgerPath), { selectRotation: () => false, step: ["review.posted"],
     where: (line) => line.run_id === runId && line.head_sha === headSha && line.outbox_run_id !== undefined })).at(-1);
-  if (row === undefined) return undefined;
+  // W1-T13947: a row the drain wrote for an entry with no decision digest or criteria holds no verdict to hand back.
+  if (row === undefined || row.decision_verdict === undefined || row.review_decision_digest === undefined) return undefined;
   return { ...row.decision_verdict as ReviewVerdict, headSha, reviewerOutcome: String(row.reviewer_outcome ?? "unrecorded"),
     reviewDecisionDigest: String(row.review_decision_digest), decisionDisposition: "replayed",
     evaluatorProvenance: row.evaluator_provenance as ReviewEvaluatorProvenance | undefined };
@@ -2186,6 +2190,20 @@ function opsScopeRefusal(taskId: string, scope: OpsMergeBaseScope | undefined, d
   return scope?.outcome === "found" && (scope.files?.length ?? 0) > 0 ? gateCanonicalScopeRefusal(taskId, scope, diffPaths, false) : undefined;
 }
 
+/** W1-T20451: the task's files on ops main, read now. A kept snapshot or an unreadable record answers nothing. */
+async function opsFilesOnMainNow(taskId: string, configRoot: string | undefined, api: OpsCatalogApi | undefined): Promise<readonly string[] | undefined> {
+  if (configRoot === undefined) return undefined;
+  const stateDir = join(configRoot, "state");
+  const lookUp = () => findTaskInCatalogs(taskId, { byId: new Map(), stateDir, api, opsRead: { stateDir } });
+  try {
+    let found = await lookUp();
+    if (found.outcome === "unreadable" && found.reason === "ops-ref_moved") found = await lookUp();
+    return found.outcome === "found" && found.catalog === "ops" && found.lastGood === undefined ? found.task.files : undefined;
+  } catch {
+    return undefined; // the error can carry private catalog details, and an unread record corrects nothing
+  }
+}
+
 /** W1-T18401: use the merge-base record unless it refuses a path and the current ops main record admits the whole diff. The PR branch cannot supply the ops record. */
 function boundingOpsScope(taskId: string, atMergeBase: OpsMergeBaseScope | undefined, currentFiles: readonly string[] | undefined,
   diffPaths: readonly string[]): { scope: OpsMergeBaseScope | undefined; corrected: string[] } {
@@ -2335,7 +2353,8 @@ export async function runReview(host: ReviewCommandHost, args: {
   platform?: NodeJS.Platform;
   /** W1-T14974: the ops catalog api the merge-base scope read takes. Omitted, the shared reader's default api. */
   opsCatalogApi?: OpsCatalogApi;
-  /** W1-T18401: `task` is the record this command just read from ops main, not a kept snapshot or a run's older copy. */
+  /** W1-T18401: `task` is the record this command just read from ops main, not a kept snapshot or a run's older copy.
+   *  W1-T20451: false says that read was refused. Omitted, as by a repair, a refused diff reads the record itself. */
   opsRecordIsCurrent?: boolean;
 }): Promise<ReviewRunResult> {
   // W1-T15030: mark this process as live throughout the claimed span so a quiet run is not reclaimed.
@@ -2553,8 +2572,11 @@ export async function runReview(host: ReviewCommandHost, args: {
     : await decisionStep("ops-scope", () => opsScopeAtPrMergeBase(task.id, headSha, args.headCheckoutDir, args.config?.root, args.opsCatalogApi));
   // If the task was filed after the merge base, its current ops record supplies scope. An unreadable read remains unenforced.
   const absentAtMergeBase = opsScopeAtMergeBase?.outcome === "absent" && (task.files?.length ?? 0) > 0;
+  const currentFiles = args.opsRecordIsCurrent === true ? task.files
+    : args.opsRecordIsCurrent === undefined && !absentAtMergeBase && opsScopeRefusal(task.id, opsScopeAtMergeBase, diffPaths) !== undefined
+      ? await decisionStep("ops-scope-now", () => opsFilesOnMainNow(task.id, args.config?.root, args.opsCatalogApi)) : undefined;
   const { scope: opsScope, corrected } = absentAtMergeBase ? { scope: { outcome: "found" as const, files: task.files }, corrected: [] }
-    : boundingOpsScope(task.id, opsScopeAtMergeBase, args.opsRecordIsCurrent === true ? task.files : undefined, diffPaths);
+    : boundingOpsScope(task.id, opsScopeAtMergeBase, currentFiles, diffPaths);
   if (corrected.length > 0) say(`rmd review: ${task.id} its diff is bounded by the corrected record on ops main, which now declares ${corrected.join(", ")}`);
   if (absentAtMergeBase) say(`rmd review: ${task.id} ops record absent at the merge base: its diff is bounded by the record this review judges`);
   if (opsScope !== undefined && opsScope.outcome !== "found") say(`rmd review: ${task.id} scope unenforced: ops record ${opsScope.outcome} at the merge base`);
@@ -4254,8 +4276,10 @@ export interface ReviewCommandDeps {
   fetchCommit?: (repoDir: string, sha: string) => unknown;
   /** The CLI verb defaults to semantic through operatorReviewArgs; internal callers that pass no flag stay deterministic. */
   executionMode?: "deterministic" | "semantic";
-  /** Providers to avoid on a re-admitted review after a reviewer-unavailable result. */
+  /** Providers the caller asks the review to avoid. */
   excludeProviders?: SpawnWorkerArgs["excludeProviders"];
+  /** Allow Codex credits to honour the caller's provider exclusion. */
+  crossLabExclusion?: SpawnWorkerArgs["crossLabExclusion"];
   /** W1-T18278: the sweep's reading showed no pass on this head when it chose this review (#23387: that reading was three
    *  minutes old at the start), so any pass found now is newer than the choice and only its trust decides. */
   noPassWhenChosen?: boolean;
@@ -4785,6 +4809,7 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     executionMode,
     planOnlyFiling,
     excludeProviders: callerExcludeProviders,
+    crossLabExclusion: callerCrossLabExclusion,
     noPassWhenChosen,
     readCoAuthors,
     readMoverRemoval: readMoverRemovalDep,
@@ -5234,8 +5259,9 @@ export async function reviewCommand(host: ReviewCommandHost, prArg: string, rest
     coAuthors: coAuthorRead.coAuthors, callerExclusion: callerExcludeProviders });
   const excludeProviders = callerExcludeProviders?.length ? callerExcludeProviders
     : crossLab.excludeProviders.length ? crossLab.excludeProviders : callerExcludeProviders;
-  // W1-T16623 (operator 2026-12-11): only this preference's own exclusion may be honoured by Codex credits.
-  const crossLabExclusion = (callerExcludeProviders?.length ?? 0) === 0 && crossLab.excludeProviders.length > 0;
+  const crossLabExclusion = callerExcludeProviders?.length
+    ? callerCrossLabExclusion === true
+    : crossLab.excludeProviders.length > 0;
   const reviewerSteering: ReviewerSteering = { author_labs: crossLab.authorLabs,
     sources: crossLab.sources, exclude_providers: crossLab.excludeProviders, reviewer_exclude_providers: excludeProviders ?? [],
     reviewer_credits_lane: crossLabExclusion, reason: crossLab.reason };

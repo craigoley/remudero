@@ -123,6 +123,8 @@ export interface HostSample {
   values: Record<string, number>;
   /** Consumer name → kb, only on the beats that measured them. */
   consumers: Record<string, number>;
+  /** When the consumers were measured. A beat that measured none repeats the last sizes under their own time. */
+  consumersTs?: string;
   /** Published filesystem identities; absent in samples from older heartbeats. */
   devices?: Partial<Record<"root" | "state", string>>;
   consumerDevices?: Record<string, string>;
@@ -238,6 +240,7 @@ export function sampleFromPayload(host: string, payload: Record<string, string>)
     const deviceMatch = /^consumer_(.+)_device$/.exec(key);
     if (deviceMatch) consumerDevices[deviceMatch[1]!] = raw;
   }
+  const measuredMs = Date.parse(payload["consumer_measured_ts"] ?? "");
   const janitorTs = payload["janitor_last_ts"];
   const freed = parseSizeKb(payload["janitor_last_freed"]);
   const janitorFreedBytes = "janitor_last_freed_bytes" in payload
@@ -270,6 +273,7 @@ export function sampleFromPayload(host: string, payload: Record<string, string>)
     tsMs,
     values,
     consumers,
+    ...(Number.isFinite(measuredMs) ? { consumersTs: fixedClock(measuredMs).iso() } : {}),
     devices: { root: payload["root_fs_device"], state: stateDevice },
     consumerDevices,
     ...(janitorTs && Number.isFinite(Date.parse(janitorTs)) ? { janitorTs } : {}),
@@ -368,15 +372,35 @@ export function readSamples(stateDir: string): HostSample[] {
   return out;
 }
 
+/** When a sample's consumers were measured: before its beat when that beat repeats earlier sizes. */
+const consumersMs = (s: HostSample): number => (s.consumersTs === undefined ? s.tsMs : Date.parse(s.consumersTs));
+
+/** A stored sample keeps its consumers only when they are newer than the host's last stored ones: a repeat is no
+ *  second measurement, and a trend over repeats would read a growing consumer as flat. */
+function withoutRepeatedConsumers(s: HostSample, storedMs: number): HostSample {
+  if (s.consumersTs === undefined || consumersMs(s) > storedMs) return s;
+  const { consumersTs: _repeated, ...rest } = s;
+  return { ...rest, consumers: {}, consumerDevices: {} };
+}
+
 /** Append a sample only when its beat is NEWER than the host's latest stored one; age out old ones by time. */
 export function appendNewSamples(stateDir: string, incoming: readonly HostSample[], nowMs: number): { appended: HostSample[]; all: HostSample[] } {
   const existing = readSamples(stateDir);
   const latest = new Map<string, number>();
-  for (const s of existing) latest.set(s.host, Math.max(latest.get(s.host) ?? -Infinity, s.tsMs));
+  const sized = new Map<string, number>();
+  const noteSized = (s: HostSample): void => {
+    if (Object.keys(s.consumers).length > 0) sized.set(s.host, Math.max(sized.get(s.host) ?? -Infinity, consumersMs(s)));
+  };
+  for (const s of existing) {
+    latest.set(s.host, Math.max(latest.get(s.host) ?? -Infinity, s.tsMs));
+    noteSized(s);
+  }
   const appended: HostSample[] = [];
-  for (const s of [...incoming].sort((a, b) => a.tsMs - b.tsMs)) {
-    if (s.tsMs <= (latest.get(s.host) ?? -Infinity)) continue;
-    latest.set(s.host, s.tsMs);
+  for (const beat of [...incoming].sort((a, b) => a.tsMs - b.tsMs)) {
+    if (beat.tsMs <= (latest.get(beat.host) ?? -Infinity)) continue;
+    latest.set(beat.host, beat.tsMs);
+    const s = withoutRepeatedConsumers(beat, sized.get(beat.host) ?? -Infinity);
+    noteSized(s);
     appended.push(s);
   }
   const cutoff = nowMs - SAMPLE_RETENTION_MS;
@@ -538,7 +562,7 @@ export function attributeGrowth(samples: readonly HostSample[], projection: Proj
       const disk = s.devices?.[device];
       return disk !== undefined && disk !== "unknown" && disk !== "" &&
         s.consumerDevices?.[consumer] === disk && s.consumers[consumer] !== undefined;
-    }).map((s) => ({ x: s.tsMs / HOUR_MS, y: s.consumers[consumer]! }));
+    }).map((s) => ({ x: consumersMs(s) / HOUR_MS, y: s.consumers[consumer]! }));
     if (pts.length < 3) continue;
     const fit = theilSen(thin(pts, MAX_POINTS));
     if (!fit || fit.slope <= 0) continue;
@@ -570,7 +594,7 @@ export interface ReserveFinding {
   freeKb: number;
   reserveKb: number;
   consumers: Array<{ consumer: string; sizeKb: number }>;
-  /** When the consumers were measured. Most beats skip that walk, so it can be older than the free figure. */
+  /** When the consumers were measured. Most beats skip that walk, so it is often older than the free figure. */
   consumersTs?: string;
 }
 
@@ -585,7 +609,7 @@ function newestConsumersOn(disk: string | undefined, host: string, samples: read
     .filter(([name]) => !WHOLE_VOLUME_CONSUMERS.has(name) && newest.consumerDevices?.[name] === disk)
     .map(([consumer, sizeKb]) => ({ consumer, sizeKb }))
     .sort((a, b) => b.sizeKb - a.sizeKb);
-  return consumers.length ? { consumers, consumersTs: newest.beatTs } : { consumers };
+  return consumers.length ? { consumers, consumersTs: newest.consumersTs ?? newest.beatTs } : { consumers };
 }
 
 /** Free space, as a share of the reserve, at which an open low-disk episode pages again. */
@@ -1926,7 +1950,7 @@ function judgeFiled(state: GardenState, all: readonly HostSample[], nowMs: numbe
     if (!rec.url || rec.judgedAt || rec.growthKbPerHourAtFiling === undefined || nowMs - Date.parse(rec.at) < JUDGE_AFTER_MS) continue;
     const [, host, consumer] = origin.split(":");
     const since = Date.parse(rec.at);
-    const pts = all.filter((s) => s.host === host && s.tsMs >= since && s.consumers[consumer!] !== undefined).map((s) => ({ x: s.tsMs / HOUR_MS, y: s.consumers[consumer!]! }));
+    const pts = all.filter((s) => s.host === host && consumersMs(s) >= since && s.consumers[consumer!] !== undefined).map((s) => ({ x: consumersMs(s) / HOUR_MS, y: s.consumers[consumer!]! }));
     const fit = pts.length >= 3 ? theilSen(thin(pts, MAX_POINTS)) : undefined;
     if (!fit) continue;
     const before = rec.growthKbPerHourAtFiling;

@@ -581,17 +581,17 @@ test("Codex capacity never turns an absent percentage into zero", () => {
 });
 
 const visibleCodexModels = [
-  { id: "gpt-5.6-sol", displayName: "GPT-5.6-Sol", isDefault: true, defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] },
+  { id: "fixture-frontier", displayName: "Fixture Frontier", isDefault: true, defaultReasoningEffort: "low", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] },
   { id: "gpt-6.2-sol", displayName: "GPT-6.2-Sol", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }, { reasoningEffort: "high" }] },
   { id: "gpt-6-luna", displayName: "GPT-6-Luna", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "medium" }] },
-  { id: "gpt-5.3-codex-spark", displayName: "GPT-5.3-Codex-Spark", defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] },
+  { id: "fixture-spark", displayName: "Fixture Spark", defaultReasoningEffort: "high", supportedReasoningEfforts: [{ reasoningEffort: "low" }, { reasoningEffort: "high" }] },
 ];
 
 const splitCodexLimits = {
   rateLimits: { limitId: "codex", primary: { usedPercent: 80 } },
   rateLimitsByLimitId: {
     codex: { limitId: "codex", primary: { usedPercent: 80 } },
-    codex_bengalfox: { limitId: "codex_bengalfox", limitName: "GPT-5.3-Codex-Spark", primary: { usedPercent: 10 } },
+    codex_bengalfox: { limitId: "codex_bengalfox", limitName: "Fixture Spark", primary: { usedPercent: 10 } },
   },
 };
 
@@ -601,19 +601,19 @@ const CAPABILITY_FIXTURE: CapabilityLadder = {
   claude: { haiku: "economy", sonnet: "balanced", opus: "frontier", "claude-opus-5": "frontier" },
   codex: {
     economy: {
-      low: ["gpt-6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
-      medium: ["gpt-6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
-      high: ["gpt-6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
+      low: ["gpt-6-luna", "fixture-spark", "fixture-economy-backup"],
+      medium: ["gpt-6-luna", "fixture-spark", "fixture-economy-backup"],
+      high: ["gpt-6-luna", "fixture-spark", "fixture-economy-backup"],
     },
     balanced: {
-      low: ["gpt-6.2-sol", "gpt-5.5", "gpt-5.4"],
-      medium: ["gpt-6.2-sol", "gpt-5.5", "gpt-5.4"],
-      high: ["gpt-6.2-sol", "gpt-5.5", "gpt-5.4"],
+      low: ["gpt-6.2-sol", "fixture-balanced-backup", "gpt-5.4"],
+      medium: ["gpt-6.2-sol", "fixture-balanced-backup", "gpt-5.4"],
+      high: ["gpt-6.2-sol", "fixture-balanced-backup", "gpt-5.4"],
     },
     frontier: {
-      low: ["gpt-5.6-sol", "gpt-5.5"],
-      medium: ["gpt-5.6-sol", "gpt-5.5"],
-      high: ["gpt-5.6-sol", "gpt-5.5"],
+      low: ["fixture-frontier", "fixture-balanced-backup"],
+      medium: ["fixture-frontier", "fixture-balanced-backup"],
+      high: ["fixture-frontier", "fixture-balanced-backup"],
     },
   },
 };
@@ -647,7 +647,7 @@ test("Codex model selector uses independent model headroom for economy mounts", 
     "low",
     CAPABILITY_FIXTURE,
   );
-  assert.equal(selected.model, "gpt-5.3-codex-spark");
+  assert.equal(selected.model, "fixture-spark");
   assert.equal(selected.effort, "low");
   assert.deepEqual(selected.windows.map((window) => window.usedPercent), [10]);
   assert.deepEqual(selected.allocationWindows?.map((window) => window.usedPercent), [80, 10]);
@@ -660,7 +660,7 @@ test("Codex model selector falls back to model-local allocation headroom when th
       rateLimitsByLimitId: {
         codex_bengalfox: {
           limitId: "codex_bengalfox",
-          limitName: "GPT-5.3-Codex-Spark",
+          limitName: "Fixture Spark",
           primary: { usedPercent: 10 },
         },
       },
@@ -677,7 +677,7 @@ test("Codex model selector falls back to model-local allocation headroom when th
 test("Codex model selector preserves balanced and frontier quality tiers", () => {
   const config = { claudeBin: "/unused", root: "/tmp", workerProviders: { enabled: ["codex"] as Array<"codex"> } };
   assert.equal(selectCodexModel(visibleCodexModels, splitCodexLimits, config, "sonnet", "high", CAPABILITY_FIXTURE).model, "gpt-6.2-sol");
-  assert.equal(selectCodexModel(visibleCodexModels, splitCodexLimits, config, "claude-opus-5", "high", CAPABILITY_FIXTURE).model, "gpt-5.6-sol");
+  assert.equal(selectCodexModel(visibleCodexModels, splitCodexLimits, config, "claude-opus-5", "high", CAPABILITY_FIXTURE).model, "fixture-frontier");
 });
 
 test("Codex model selector resolves a model whose name carries neither 'haiku' nor 'opus' by its DECLARED capability, not a substring guess (W1-T2573)", () => {
@@ -694,13 +694,13 @@ test("Codex model selector: effort changes the resolved candidates when the tabl
     ...CAPABILITY_FIXTURE,
     codex: {
       ...CAPABILITY_FIXTURE.codex,
-      balanced: { low: ["gpt-6.2-sol"], medium: ["gpt-6.2-sol"], high: ["gpt-5.6-sol"] },
+      balanced: { low: ["gpt-6.2-sol"], medium: ["gpt-6.2-sol"], high: ["fixture-frontier"] },
     },
   };
   const mediumSelection = selectCodexModel(visibleCodexModels, splitCodexLimits, config, "sonnet", "medium", effortAwareFixture);
   const highSelection = selectCodexModel(visibleCodexModels, splitCodexLimits, config, "sonnet", "high", effortAwareFixture);
   assert.equal(mediumSelection.model, "gpt-6.2-sol");
-  assert.equal(highSelection.model, "gpt-5.6-sol");
+  assert.equal(highSelection.model, "fixture-frontier");
   assert.notEqual(mediumSelection.model, highSelection.model, "a sonnet/high mount must not resolve the same Codex request as sonnet/medium");
 });
 
@@ -736,7 +736,7 @@ test("Codex capacity RPC discovers models and selects the matching independent b
     { claudeBin: "/unused", root, workerProviders: { enabled: ["codex"], codexBin: "/bin/sh" } },
     { requestedModel: "haiku", requestedEffort: "low", spawn: () => proc as never, capabilities: CAPABILITY_FIXTURE },
   );
-  assert.equal(selected.model, "gpt-5.3-codex-spark");
+  assert.equal(selected.model, "fixture-spark");
   assert.deepEqual(requests, ["initialize", "initialized", "account/rateLimits/read", "model/list"]);
 
   const cached = await readCodexCapacity(

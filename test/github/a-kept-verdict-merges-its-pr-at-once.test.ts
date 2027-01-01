@@ -12,11 +12,12 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { appendLedger } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
-import type { ReviewVerdict } from "#src/lib/review.js";
+import { holdReviewHead, type ReviewVerdict } from "#src/lib/review.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import type { OpenPrView, ReviewReuseInputs } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
+import { holdInstance } from "#test/helpers/review-head-hold-fixture.js";
 import { buildSweepEffects } from "#test/helpers/run-task-test.js";
 
 const SHA = "1775900c0de000000000000000000000000000ab";
@@ -32,14 +33,21 @@ const PASS = {
   criteria: [{ claim: "the change ships", proof: "grep: ships in src/x.ts", met: true, floorMet: true, reason: "proof passed", proof_exec: "executed_pass" }],
 } as ReviewVerdict;
 const MODES = ["discriminate-only", "reuse", "restore"] as const;
+/** The sweep's review attempt, which holds the head until the attempt settles. */
+const ATTEMPT = "review-PR23093-attempt";
 
-type Options = { verdict?: ReviewVerdict; pr?: Partial<OpenPrView>; repoMode?: "shadow" | "live"; armThrows?: boolean; headProof?: "pass" | "fail"; statuses?: string };
+type Options = { verdict?: ReviewVerdict; pr?: Partial<OpenPrView>; repoMode?: "shadow" | "live"; armThrows?: boolean; headProof?: "pass" | "fail"; statuses?: string;
+  /** The run that holds the head while the arm updates the branch: a live review writes such a hold. */
+  heldBy?: string };
 
 async function keptReview(t: TestContext, mode: typeof MODES[number], options: Options = {}) {
-  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t17759-`));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
-  const ledgerPath = join(root, "ledger.ndjson");
+  const held = options.heldBy === undefined ? undefined : holdInstance(t);
+  const root = held?.root ?? mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}t17759-`));
+  if (held === undefined) t.after(() => rmSync(root, { recursive: true, force: true }));
+  const ledgerPath = held?.ledgerPath ?? join(root, "ledger.ndjson");
+  if (options.heldBy !== undefined) t.after(holdReviewHead({ prUrl: PR_URL, headSha: SHA }, { ledgerPath, runId: options.heldBy }));
   const shim = ghShim([
+    { when: "/update-branch", stdout: "{}" },
     { when: "/statuses?", stdout: options.statuses ?? "[[]]" },
     { when: "/commits/", stdout: '{"statuses":[]}' },
     { when: `pulls/${PR_NUMBER}`, stdout: '{"state":"open","merged":false}' },
@@ -50,6 +58,7 @@ async function keptReview(t: TestContext, mode: typeof MODES[number], options: O
   process.env.PATH = `${shim.dir}:${priorPath ?? ""}`;
   const steps: Array<{ step: string; fields: Record<string, unknown> }> = [];
   const armed: Array<{ prUrl: string; taskId: string | undefined; afterPost: boolean }> = [];
+  const updates: Array<{ ok: boolean; heldByReview?: true; error?: string } | undefined> = [];
   const posted = () => shim.calls().some((call) => call.includes("context=remudero-review") && call.includes("state=success"));
   try {
     appendLedger(ledgerPath, { run_id: "prior", task_id: TASK, step: "review.posted", ts: "2026-12-21T22:34:00.000Z", state: (options.verdict ?? PASS).state,
@@ -67,10 +76,11 @@ async function keptReview(t: TestContext, mode: typeof MODES[number], options: O
       buildBaseProofDirImpl: () => ({ baseCheckoutDir: "/base", baseUnreadablePaths: new Set<string>(), baseIsCheckout: true, addedTestFiles: new Set<string>() }),
       reviewReuseExecProofImpl: (_proof: string, cwd: string) => cwd === "/head" ? options.headProof ?? "pass" : "fail",
       worktreeRemoveImpl: () => {},
-      armImpl: (prUrl, taskId) => {
+      armImpl: async (prUrl, taskId, armDeps) => {
         armed.push({ prUrl, taskId, afterPost: posted() });
+        if (options.heldBy !== undefined) updates.push(await armDeps?.updateBranch?.(prUrl));
         if (options.armThrows) throw new Error("the merge call failed");
-        return "armed";
+        return "armed" as const;
       },
     });
     const pr = {
@@ -83,8 +93,8 @@ async function keptReview(t: TestContext, mode: typeof MODES[number], options: O
     const inputKey = `input:${JSON.stringify([TASK, PR_URL, SHA, DIGEST])}`;
     const code = await withLiveWritesAllowed(() => effects.postReview!(pr, mode === "restore"
       ? { kind: "restore", judgedHeadSha: SHA, regressionKey: `${inputKey}|${PENDING_SINCE}` }
-      : { kind: mode, judgedHeadSha: SHA }));
-    return { code, armed, steps, posted: posted(), rows: readLedgerLines(ledgerPath), calls: shim.calls() };
+      : { kind: mode, judgedHeadSha: SHA }, options.heldBy === undefined ? undefined : ATTEMPT));
+    return { code, armed, updates, steps, posted: posted(), rows: readLedgerLines(ledgerPath), calls: shim.calls() };
   } finally {
     process.env.PATH = priorPath;
   }
@@ -157,5 +167,23 @@ test("W1-T17999: a kept pass withdraws nothing", async (t) => {
   for (const mode of MODES) {
     const out = await keptReview(t, mode);
     assert.equal(out.calls.some((call) => call.includes("--disable-auto")), false, mode);
+  }
+});
+
+/** W1-T18298 read 13 updates in a week that failed this way: the pass's own arm did not know which review it ran for. */
+test("a kept verdict's branch update does not wait on its own review", async (t) => {
+  for (const mode of MODES) {
+    const own = await keptReview(t, mode, { heldBy: ATTEMPT });
+    assert.deepEqual(own.updates, [{ ok: true }], `${mode}: the attempt that posted the verdict holds the head`);
+    assert.equal(own.calls.filter((call) => call.includes("/update-branch")).length, 1, mode);
+  }
+});
+
+test("a kept verdict's branch update still waits on another review", async (t) => {
+  for (const mode of MODES) {
+    const other = await keptReview(t, mode, { heldBy: "review-PR23093-another" });
+    assert.equal(other.updates[0]?.heldByReview, true, mode);
+    assert.match(String(other.updates[0]?.error), /run review-PR23093-another/, mode);
+    assert.equal(other.calls.some((call) => call.includes("/update-branch")), false, `${mode}: GitHub is not asked`);
   }
 });

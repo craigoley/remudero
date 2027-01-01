@@ -10,6 +10,13 @@ models on purpose, and the watch edits neither table and opens no repository pul
 
 ## Decision
 
+**2026-12-31 Codex retirement cleanup.** Codex candidate rows and their built-in fallbacks omit
+`gpt-5.4-mini` (retired 2026-08-31), `gpt-5.3-codex-spark` (2026-09-14), `gpt-5.5` (2026-10-14),
+and `gpt-5.6-sol` (removed 2026-12-02; automatic switching began 2026-12-23). The remaining order
+is unchanged: economy has only `gpt-6-luna`; balanced and frontier keep `gpt-6.2-sol`, `gpt-6.1-sol`,
+then `gpt-6-sol`. Existing price rows remain for historical receipts. The dated routing decisions
+below describe their original rows.
+
 **2026-10-27 Terra 6.1 cash switch (W1-T10839).** `gpt-6.1-terra` uses the East US deployment
 configured by `workerProviders.cashDeploymentEndpoints`, including its own endpoint and key.
 Cash balanced low/medium/high now list nano, OSS, GPT-6 Luna, GPT-5.6 Luna, **Terra 6.1, Sol 6.1**.

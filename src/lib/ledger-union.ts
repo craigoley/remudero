@@ -1968,7 +1968,8 @@ export interface LedgerRotationMemo {
   /** The JSON text, unpacked, of every digest this memo's loads read or wrote. */
   digestBytes: () => number;
   retention: () => { archives: number; rows: number; tornRows: number; failedArchives: number;
-    digestHits?: number; digestMisses?: number; digestOutcomes?: Record<string, number>; digestErrors?: Record<string, string> };
+    digestHits?: number; digestMisses?: number; digestBytes?: number; archiveBytes?: number;
+    digestOutcomes?: Record<string, number>; digestErrors?: Record<string, string> };
   reportRetention: (stateDir: string, instance?: string, log?: MemoRetentionLog) => void;
   /** Drops the kept rows if a digest on disk can give them back and no load is running. Returns the milliseconds this memo
    *  spent loading since it was last dropped, or undefined when it keeps its rows. */
@@ -2177,8 +2178,8 @@ function rotationDigestCodec<T>(operation: DigestCodecRequest["operation"], valu
 }
 
 export type ValidatedRotationDigest =
-  /** `bytes` is the JSON text's length; `unpacked` is that text when it is large and was stored plain. */
-  | { kind: "hit"; read: LedgerRotationRecords; bytes: number; unpacked?: Buffer }
+  /** `bytes` is the JSON text's length; `storedBytes` counts the file read; `unpacked` is large text stored plain. */
+  | { kind: "hit"; read: LedgerRotationRecords; bytes: number; storedBytes: number; unpacked?: Buffer }
   | { kind: "missing" | "unreadable" | "corrupt" | "identity" | "version"; error?: string };
 
 /** The async reader's ONE digest validator, also used by cost admission. Parsing stays in its existing worker. */
@@ -2193,6 +2194,7 @@ export async function readValidatedRotationDigest(
     const reason = (error as NodeJS.ErrnoException).code ?? (error as Error).name;
     return { kind: reason === "ENOENT" ? "missing" : "unreadable", error: reason };
   }
+  const storedBytes = raw.length;
   const unpacked = isUnpackedLargeDigest(raw) ? raw : undefined;
   let digest: Record<string, unknown> | undefined;
   try {
@@ -2204,7 +2206,7 @@ export async function readValidatedRotationDigest(
   if (!digest) return { kind: "corrupt" };
   if (digest.holder !== identity.holder || digest.archive !== identity.archive || digest.key !== identity.key) return { kind: "identity" };
   if (digest.reducerVersion !== identity.reducerVersion) return { kind: "version" };
-  return { kind: "hit", read: digest.read as LedgerRotationRecords, bytes: raw.length, ...(unpacked ? { unpacked } : {}) };
+  return { kind: "hit", read: digest.read as LedgerRotationRecords, bytes: raw.length, storedBytes, ...(unpacked ? { unpacked } : {}) };
 }
 
 /**
@@ -2247,6 +2249,7 @@ export function createLedgerRotationMemo(
   const loading = new Map<string, Promise<void>>();
   const reported = new Map<string, string>();
   let digestHits = 0, digestMisses = 0, digestBytes = 0;
+  let digestReadBytes = 0, archiveBytes = 0;
   let activeLoads = 0;
   let loadMs = 0;
   const digestOutcomes: Record<string, number> = {};
@@ -2267,6 +2270,7 @@ export function createLedgerRotationMemo(
       return undefined;
     }
     digestHits++;
+    digestReadBytes += digest.storedBytes;
     if (digest.unpacked) await storeDigest(entry, async () => digest.unpacked!, "packed");
     return { read: digest.read, bytes: digest.bytes };
   };
@@ -2385,6 +2389,7 @@ export function createLedgerRotationMemo(
       if (io.readFile) {
         // Preserve the existing injected-buffer seam; real files use bounded streaming below.
         const raw = await readFile(entry.path);
+        archiveBytes += raw.length;
         const buf = entry.form === "gzip" ? await gunzipAsync(raw) : raw;
         if (entry.form === "gzip") bookRotationRead(memoReadSite, raw.length, buf.length);
         for (let at = 0; at < buf.length; ) {
@@ -2430,12 +2435,16 @@ export function createLedgerRotationMemo(
         const source = nodeCreateReadStream(entry.path);
         // pipeline propagates source/decompressor errors and closes both on failure; no partial
         // memo is installed. Keep the existing failed-marker/inline-retry behavior below.
-        if (entry.form === "gzip") {
-          let inflated = 0;
-          await pipeline(source, createGunzip(), (input: AsyncIterable<Buffer>) => consume(countedBytes(input, (bytes) => { inflated += bytes; })));
-          bookRotationRead(memoReadSite, source.bytesRead, inflated);
+        try {
+          if (entry.form === "gzip") {
+            let inflated = 0;
+            await pipeline(source, createGunzip(), (input: AsyncIterable<Buffer>) => consume(countedBytes(input, (bytes) => { inflated += bytes; })));
+            bookRotationRead(memoReadSite, source.bytesRead, inflated);
+          }
+          else await pipeline(source, consume);
+        } finally {
+          archiveBytes += source.bytesRead;
         }
-        else await pipeline(source, consume);
       }
       const read = { rows, torn, tornLines };
       const kept: MemoEntry = { key, read };
@@ -2498,7 +2507,8 @@ export function createLedgerRotationMemo(
         tornRows += entry.read.torn;
       }
       return { archives: memo.size, rows, tornRows, failedArchives,
-        ...(io.durableDigest ? { digestHits, digestMisses, digestOutcomes: { ...digestOutcomes }, digestErrors: { ...digestErrors } } : {}) };
+        ...(io.durableDigest ? { digestHits, digestMisses, digestBytes: digestReadBytes, archiveBytes,
+          digestOutcomes: { ...digestOutcomes }, digestErrors: { ...digestErrors } } : {}) };
     },
     forget: () => {
       if (!io.durableDigest || activeLoads > 0) return undefined;

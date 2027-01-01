@@ -2,7 +2,7 @@
  * Enumerate the sweep's open PRs over REST; never use GraphQL, including `gh --json`.
  * GraphQL exhaustion blinded the sweep despite a healthy core budget (PR #794, PR #796;
  * CLAUDE.md, "CI and merging"; docs/forensics/open-prs-rest.md).
- * Preserve values without retries, alarms, degraded modes or escalation; rollups cost 1 + 2N reads.
+ * List pages precede the two rollup reads per head.
  */
 
 import { createHash } from "node:crypto";
@@ -37,11 +37,14 @@ export {
 /** W1-T2779: run-task.ts injects isInPlanScope to avoid plan-architect dependency cycles. */
 export type PlanPathPredicate = (path: string) => boolean;
 
-/** The open-PR list argv. `per_page=100` with no `--paginate` reproduces the exact truncation
- *  `--limit 100` had. Trap: bare `--paginate` emits one JSON array per page, which `JSON.parse`
- *  rejects, and the `--slurp` that fixes that cannot be combined with `--jq`. */
-export function openPrsRestArgs(owner: string, repo: string): string[] {
-  return ["api", `repos/${owner}/${repo}/pulls?state=open&per_page=100`];
+/** The most pull requests one open-list read can answer, over REST or GraphQL. BACKSTOP: GitHub's own page limit; a read
+ *  that fills it may have left out the oldest ones. */
+export const OPEN_PRS_PAGE_SIZE = 100;
+
+/** Read one page at a time. Bare `--paginate` concatenates JSON arrays. Keep page one's argv for kept answers. */
+export function openPrsRestArgs(owner: string, repo: string, page = 1): string[] {
+  const later = page > 1 ? `&page=${page}` : "";
+  return ["api", `repos/${owner}/${repo}/pulls?state=open&per_page=${OPEN_PRS_PAGE_SIZE}${later}`];
 }
 
 /** The single-PR argv — the `rmd fix` path, which names one PR explicitly. */
@@ -694,20 +697,57 @@ export function takeHeadReadCounts(stateDir: string): HeadReadCounts | undefined
   return counts;
 }
 
-/** Enumerate open PRs over REST. List failures throw: an outage must never look like an empty queue.
+export interface OpenPrListCutOff {
+  read: number;
+  reason: string;
+}
+
+/** A successful list, with the count before filtering and a reason if the walk could not finish. */
+export type OpenPrList = OpenPrRest[] & { cutOff?: OpenPrListCutOff };
+
+export function openPrPageFailure(source: "REST" | "GraphQL", page: number, error: unknown): string {
+  const detail = error instanceof Error ? error.message : String(error);
+  return `${source} page ${page} could not be read (${detail.split(/\r?\n/, 1)[0].slice(0, 160)})`;
+}
+
+/** Enumerate open PRs over REST. First-page failures throw: an outage must never look like an empty queue.
  *  Per-PR rollup failures set rollupUnreadable without losing other PRs; the next pass retries (W1-T521).
- *  Only the list requests a rate-limit reading, carried by withGhBudgetReading to paceGhEntry (W1-T1008). */
-export function fetchOpenPrsRest(owner: string, repo: string, fetch: GhApiFetcher): OpenPrRest[] {
+ *  Only list pages request a rate-limit reading, carried by withGhBudgetReading to paceGhEntry (W1-T1008). */
+export function fetchOpenPrsRest(owner: string, repo: string, fetch: GhApiFetcher): OpenPrList {
   return runGhReadSteps(fetchOpenPrsRestSteps(owner, repo, fetch));
 }
 
-export function* fetchOpenPrsRestSteps(owner: string, repo: string, fetch: GhApiFetcher, left?: LeftToPerson): GhReadSteps<OpenPrRest[]> {
+export function* fetchOpenPrsRestSteps(owner: string, repo: string, fetch: GhApiFetcher, left?: LeftToPerson,
+  prefetch?: (rows: RestPullRow[]) => void): GhReadSteps<OpenPrList> {
   let budget: GhBudgetReading | undefined;
-  const rows = (yield* ghRead(fetch, openPrsRestArgs(owner, repo), (reading) => {
-    budget = budgetFromRateLimitLikeReading(reading);
-  })) as RestPullRow[];
-  const result: OpenPrRest[] = [];
-  for (const row of ownHeadRows(rows, owner, repo, left)) result.push(yield* openPrWithRollupSteps(owner, repo, mapRestPr(row), fetch));
+  const held = new Map<number, RestPullRow>();
+  const result: OpenPrList = [];
+  for (let page = 1; ; page++) {
+    let rows: RestPullRow[];
+    try {
+      const answer = yield* ghRead(fetch, openPrsRestArgs(owner, repo, page), (reading) => {
+        budget = budgetFromRateLimitLikeReading(reading) ?? budget;
+      });
+      if (!Array.isArray(answer) || answer.some((row) => row == null || !Number.isSafeInteger(row.number) || row.number <= 0)) {
+        throw new Error("REST open PR list returned invalid rows");
+      }
+      rows = answer;
+    } catch (error) {
+      if (page === 1) throw error;
+      result.cutOff = { read: held.size, reason: openPrPageFailure("REST", page, error) };
+      break;
+    }
+    const before = held.size;
+    for (const row of rows) if (!held.has(row.number)) held.set(row.number, row);
+    if (rows.length > 0 && held.size === before) {
+      result.cutOff = { read: held.size, reason: `REST page ${page} repeated pull requests already read` };
+      break;
+    }
+    if (rows.length < OPEN_PRS_PAGE_SIZE) break;
+  }
+  const own = ownHeadRows([...held.values()], owner, repo, left);
+  prefetch?.(own);
+  for (const row of own) result.push(yield* openPrWithRollupSteps(owner, repo, mapRestPr(row), fetch));
   return withGhBudgetReading(result, budget);
 }
 
@@ -2104,8 +2144,44 @@ interface RestPrFile {
 export const PLAN_FILING_FILE_RESPONSE_CAP = 100;
 /** BACKSTOP: retained complete observations stay far above the measured open-PR population. */
 export const PLAN_FILING_FILE_CACHE_MAX_ENTRIES = 256;
-/** BACKSTOP: uncached file reads a pass may spend, the value W1-T2439 derived; W1-T9824 learns it (W1-T11148 moved it). */
+/** BACKSTOP: the prior read bound, used only when a learning input is unreadable. */
 export const PLAN_FILING_FILE_MISS_CAP = 3;
+
+/** DERIVED: fit the uncached backlog into the existing cadence and installation allowance. */
+export function derivePlanFilingFileMissCap(input: {
+  uncachedHeads: number;
+  readCostMs: number | undefined;
+  cadenceMs: number;
+  readGapMs: number;
+  quotaReads: number | undefined;
+}): { bound: number; fallback: string[] } {
+  const fallback = Object.entries(input).filter(([name, value]) =>
+    value === undefined || !Number.isFinite(value) || value < 0 ||
+    (name === "readCostMs" && value === 0),
+  ).map(([name]) => name);
+  if (fallback.length > 0) return { bound: PLAN_FILING_FILE_MISS_CAP, fallback };
+  if (input.uncachedHeads === 0) return { bound: 0, fallback };
+  return {
+    bound: Math.max(1, Math.min(input.uncachedHeads, Math.floor(input.quotaReads!),
+      Math.floor(input.cadenceMs / Math.max(input.readCostMs!, input.readGapMs)))),
+    fallback,
+  };
+}
+
+export function planFilingFileReadCost(
+  rows: readonly { step?: unknown; repository?: unknown; read_timing?: unknown }[],
+  repository: string,
+): number | undefined {
+  for (let i = rows.length - 1; i >= 0; i--) {
+    const row = rows[i];
+    if (row.step !== "sweep.plan_filing_file_bound" || row.repository !== repository) continue;
+    const timing = row.read_timing as { elapsed_ms?: number; reads?: number } | undefined;
+    if (timing?.reads === 0) continue;
+    return typeof timing?.reads === "number" && timing.reads > 0 && typeof timing.elapsed_ms === "number"
+      ? timing.elapsed_ms / timing.reads : undefined;
+  }
+  return undefined;
+}
 
 export interface PlanFilingFileCandidate {
   number: number;

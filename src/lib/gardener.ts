@@ -1665,6 +1665,11 @@ export interface GardenPassResult<C extends string, A extends GardenAction<C>> {
   scorecard?: Record<string, unknown>;
 }
 
+export function gardenQuietReason(seenCount: number, dropped: readonly string[]): "nothing_to_do" | "refused" | "lost_draw" {
+  if (seenCount === 0) return "nothing_to_do";
+  return dropped.length > 0 ? "refused" : "lost_draw";
+}
+
 /** A settled pending frees the lane. A `lastPass` that landed nothing was recorded while the pending
  *  held every class, so its candidates were seen but never offered; forgetting it lets them act. */
 function heldPassForgotten<C extends string>(state: GardenState<C>): GardenState<C> {
@@ -2001,7 +2006,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
     }
   }
   deps.log(`${spec.name}.scorecard`, { ...scorecard, acting: drafted.acting, actions: drafted.actions.length, pr_url: prUrl ?? null, awaiting: state.pending?.prUrl ?? null, ...(waiting ? { waiting: waiting.paths } : {}),
-    ...(trial !== undefined && acting === trial ? { trial } : {}), ...(seen !== undefined && acting === undefined ? { quiet: seen.length === 0 ? "nothing_to_do" : skippedRefusals.length > 0 ? "refused" : "lost_draw" } : {}) });
+    ...(trial !== undefined && acting === trial ? { trial } : {}), ...(seen !== undefined && acting === undefined ? { quiet: gardenQuietReason(seen.length, dropped) } : {}) });
   if (prUrl || waiting) state = clearLandedActions(state, drafted.actions.filter((a) => !preflightRefused.includes(gardenActionKey(a))));
   // Only a class whose changes landed as a PR is judged, and only on its own metric from this moment.
   const baseline = (c: C): Outcome => (judgedByDecision(spec, c) ? { trials: 0, successes: 0 } : metricOf(spec, inventory, c));
