@@ -126,8 +126,7 @@ function scorecardReaders(source: string): string[] {
   return [...readers].sort();
 }
 
-// W1-T16509 expanded census exercises flow-remedy and gardener row readers
-test("W1-T20661 criterion 1: every production scorecard reader exercises the compact row", async (t) => {
+test("W1-T20661 criterion 1: every production scorecard reader exercises the compact row; W1-T16509 expanded census exercises flow-remedy and gardener row readers", async (t) => {
   const { root, records, spec, inventory } = pass(t);
   const card = spec.scorecard(inventory, { actions: [], acting: [] });
   const lineReads = new Set<string>();
