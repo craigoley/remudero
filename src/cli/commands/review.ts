@@ -2211,14 +2211,23 @@ async function opsFilesOnMainNow(taskId: string, configRoot: string | undefined,
   }
 }
 
-/** W1-T18401: use the merge-base record unless it refuses a path and the current ops main record admits the whole diff. The PR branch cannot supply the ops record. */
-function boundingOpsScope(taskId: string, atMergeBase: OpsMergeBaseScope | undefined, currentFiles: readonly string[] | undefined,
-  diffPaths: readonly string[]): { scope: OpsMergeBaseScope | undefined; corrected: string[] } {
+/** W1-T18401: use the merge-base record unless it refuses a path and the current ops main record admits the whole diff. The PR branch cannot supply the ops record.
+ *  W1-T20655: a path the current record leaves out may still be one the review admits by its own rules, such as the declared test in its
+ *  computed folder. `admittedUnder` answers that, and is asked only when the current record declares a path the merge-base record refused. */
+async function boundingOpsScope(taskId: string, atMergeBase: OpsMergeBaseScope | undefined, currentFiles: readonly string[] | undefined,
+  diffPaths: readonly string[], admittedUnder: (files: readonly string[]) => Promise<ReadonlySet<string>>,
+): Promise<{ scope: OpsMergeBaseScope | undefined; corrected: string[] }> {
   const asFiled = { scope: atMergeBase, corrected: [] };
   if (atMergeBase?.outcome !== "found" || (currentFiles?.length ?? 0) === 0 || opsScopeRefusal(taskId, atMergeBase, diffPaths) === undefined) return asFiled;
   const current: OpsMergeBaseScope = { outcome: "found", files: [...currentFiles!] };
-  if (opsScopeRefusal(taskId, current, diffPaths) !== undefined) return asFiled;
-  return { scope: current, corrected: diffPaths.filter((path) => opsScopeRefusal(taskId, atMergeBase, [path]) !== undefined) };
+  const undeclared = diffPaths.filter((path) => opsScopeRefusal(taskId, current, [path]) !== undefined);
+  const corrected = diffPaths.filter((path) => !undeclared.includes(path) && opsScopeRefusal(taskId, atMergeBase, [path]) !== undefined);
+  if (corrected.length === 0) return asFiled;
+  if (undeclared.length > 0) {
+    const admitted = await admittedUnder(currentFiles!);
+    if (undeclared.some((path) => !admitted.has(path))) return asFiled;
+  }
+  return { scope: current, corrected };
 }
 
 export async function runReview(host: ReviewCommandHost, args: {
@@ -2584,7 +2593,8 @@ export async function runReview(host: ReviewCommandHost, args: {
     : args.opsRecordIsCurrent === undefined && !absentAtMergeBase && opsScopeRefusal(task.id, opsScopeAtMergeBase, diffPaths) !== undefined
       ? await decisionStep("ops-scope-now", () => opsFilesOnMainNow(task.id, args.config?.root, args.opsCatalogApi)) : undefined;
   const { scope: opsScope, corrected } = absentAtMergeBase ? { scope: { outcome: "found" as const, files: task.files }, corrected: [] }
-    : boundingOpsScope(task.id, opsScopeAtMergeBase, currentFiles, diffPaths);
+    : await boundingOpsScope(task.id, opsScopeAtMergeBase, currentFiles, diffPaths, async (files) => (await decisionStep("ops-scope-admission",
+      () => opsScopeAdmission(files, diffPaths, headSha, args.headCheckoutDir, diff, task.acceptance ?? []))).paths);
   if (corrected.length > 0) say(`rmd review: ${task.id} its diff is bounded by the corrected record on ops main, which now declares ${corrected.join(", ")}`);
   if (absentAtMergeBase) say(`rmd review: ${task.id} ops record absent at the merge base: its diff is bounded by the record this review judges`);
   if (opsScope !== undefined && opsScope.outcome !== "found") say(`rmd review: ${task.id} scope unenforced: ops record ${opsScope.outcome} at the merge base`);
