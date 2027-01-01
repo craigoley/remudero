@@ -183,3 +183,9 @@ Learnings used when offered: 22%. Dangling Why pointers: 1.
 - retire a-roster-error-needs-a-second-derivation: Workers offered it have rarely used it, compared with other learnings.
 
 Learnings used when offered: 22%. Dangling Why pointers: 1.
+
+## Pass 2027-01-01T15:57:23.550Z
+
+- retire harness-assumptions-stale: Workers offered it have rarely used it, compared with other learnings.
+
+Learnings used when offered: 22%. Dangling Why pointers: 1.

@@ -56,7 +56,8 @@
   cited: "2026-07-14"
 - id: harness-assumptions-stale
   subsystem: retro
-  lifecycle: active
+  # knowledge gardener: retire harness-assumptions-stale
+  lifecycle: superseded
   files: [ src/lib/retro.ts ]
   fact: >-
     Harnesses encode assumptions about what Claude cannot do on its own, and

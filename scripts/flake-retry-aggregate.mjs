@@ -7,7 +7,7 @@
 // test costs the most re-runs: today it is one line per shard's own log, read by a human or not
 // at all. This script reads any number of log files carrying those lines (typically one per
 // `ci` shard's own FLAKE-RETRY evidence, staged by ci.yml into $RUNNER_TEMP outside the tracked
-// tree) and prints a per-test count, most-retried first.
+// tree) and prints counts by test and by unparsed first-attempt failure class.
 //
 // A test flaking on pass 1 AND flaking again on its own retry is counted TWICE — deliberately:
 // the question this answers is "which test costs the fleet the most re-runs," not merely "which
@@ -28,14 +28,15 @@ import { resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 const FLAKE_RETRY_LINE_RE = /^FLAKE-RETRY: (.+?) — (.+)$/;
+const UNPARSED_FAILURE_LINE_RE = /^FLAKE-RETRY: (first attempt failed) \(unparsed-failure-class: ([a-z0-9-]+)\)$/;
 export const NO_NAME_PLACEHOLDER = "(no test name parsed from output)";
 
-/** One `FLAKE-RETRY:` line -> `{ headline, names[] }`, or `null` when `line` does not match the
- *  exact shape scripts/test-with-retry.mjs's `recordFlakeEvidence` emits. The placeholder name
- *  (an unparsed first attempt) yields an EMPTY `names` array — real evidence a retry happened,
- *  with no per-test row to credit it to. */
+/** Parse named attempts, classified first attempts, and legacy unnamed evidence. */
 export function parseFlakeRetryLine(line) {
-  const m = FLAKE_RETRY_LINE_RE.exec(line.trimEnd());
+  const text = line.trimEnd();
+  const unparsed = UNPARSED_FAILURE_LINE_RE.exec(text);
+  if (unparsed) return { headline: unparsed[1], names: [], failureClass: unparsed[2] };
+  const m = FLAKE_RETRY_LINE_RE.exec(text);
   if (!m) return null;
   const [, headline, label] = m;
   if (label === NO_NAME_PLACEHOLDER) return { headline, names: [] };
@@ -67,13 +68,19 @@ export function parseFlakeNames(label) {
  *  every headline ("first attempt failed", "retry ALSO failed", "declined retry …",
  *  "tracked-tree dirt") — see the file header for why a double-flake counts twice. Rows are
  *  sorted by count desc, then name asc, for a deterministic report; `unnamedCount` tallies lines
- *  whose label was the "no test name parsed" placeholder. */
+ *  whose label was the "no test name parsed" placeholder. Classified failures have their own counts. */
 export function aggregateFlakeRetries(text) {
   const counts = new Map();
+  const classCounts = new Map();
   let unnamedCount = 0;
   for (const line of text.split(/\r?\n/)) {
     const parsed = parseFlakeRetryLine(line);
     if (!parsed) continue;
+    if (parsed.failureClass) {
+      const key = parsed.failureClass;
+      classCounts.set(key, (classCounts.get(key) ?? 0) + 1);
+      continue;
+    }
     if (parsed.names.length === 0) {
       unnamedCount += 1;
       continue;
@@ -85,18 +92,28 @@ export function aggregateFlakeRetries(text) {
   const rows = [...counts.entries()]
     .map(([test, count]) => ({ test, count }))
     .sort((a, b) => b.count - a.count || a.test.localeCompare(b.test));
-  return { rows, unnamedCount };
+  const failureClasses = [...classCounts.entries()]
+    .map(([failureClass, count]) => ({ failureClass, count }))
+    .sort((a, b) => b.count - a.count || a.failureClass.localeCompare(b.failureClass));
+  return { rows, unnamedCount, failureClasses };
 }
 
 /** The human-readable report `main` prints — a table, most-retried test first, or one line
  *  saying no retries were recorded at all. */
-export function formatReport({ rows, unnamedCount }) {
-  if (rows.length === 0 && unnamedCount === 0) {
+export function formatReport({ rows, unnamedCount, failureClasses = [] }) {
+  if (rows.length === 0 && unnamedCount === 0 && failureClasses.length === 0) {
     return "flake-retry-aggregate: no FLAKE-RETRY lines found in any input — no run retried.";
   }
-  const lines = ["flake-retry-aggregate: per-test retry counts (most-retried first)"];
-  for (const { test, count } of rows) lines.push(`  ${count}\t${test}`);
-  if (unnamedCount > 0) lines.push(`  ${unnamedCount}\t${NO_NAME_PLACEHOLDER}`);
+  const lines = [];
+  if (rows.length > 0 || unnamedCount > 0) {
+    lines.push("flake-retry-aggregate: per-test retry counts (most-retried first)");
+    for (const { test, count } of rows) lines.push(`  ${count}\t${test}`);
+    if (unnamedCount > 0) lines.push(`  ${unnamedCount}\t${NO_NAME_PLACEHOLDER}`);
+  }
+  if (failureClasses.length > 0) {
+    lines.push("flake-retry-aggregate: unparsed first-attempt failures by class");
+    for (const { failureClass, count } of failureClasses) lines.push(`  ${count}\t${failureClass}`);
+  }
   return lines.join("\n");
 }
 

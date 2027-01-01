@@ -494,6 +494,12 @@
       "grepHint": "Diagnose which assertions in the installer test files are stale and which are real installer regressions, before any expectation is edited"
     },
     {
+      "path": "docs/diagnose-queue-judge-unknown-id.md",
+      "title": "Queue judge unknown-ID refusals after the prompt rule landed",
+      "summary": "The 30-day ledger extract contains nine unknown-ID refusals before the prompt rule landed and one afterward.",
+      "grepHint": "Queue judge unknown-ID refusals after the prompt rule landed"
+    },
+    {
       "path": "docs/evidence-storage-policy.md",
       "title": "Bounded storage proposals, not deletion authority",
       "summary": "`node scripts/evidence-storage-policy.mjs --manifest /private/owned/storage-observation.json`",

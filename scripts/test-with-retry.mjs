@@ -142,8 +142,7 @@ export function trackedTreeDirtReport(dirt) {
  * Extracts failing test names from a Node test-runner run's combined output. Handles both
  * reporter shapes this repo's CI actually emits: TAP (`node --test`'s default when stdout is not
  * a TTY -- true for every CI invocation) and `spec` (explicitly requested by the coverage job's
- * dual-reporter step). Best-effort: a run whose output matches neither shape still retries, just
- * with an unnamed "(no test name parsed from output)" placeholder rather than failing to retry.
+ * dual-reporter step). Output with neither shape leaves the retry's test names empty.
  */
 export function parseFailingTestNames(output) {
   const names = new Set();
@@ -442,7 +441,7 @@ async function runOnce(cmd, args, env = process.env, deadline) {
     const reporters = [...judged.args, ...verdictTapArgs(verdictPath, progressPath)];
     const run = await runChild(cmd, judgedNodeTestArgs(boundedNodeTestArgs(args, process.cwd()), reporters), { ...env, ...judged.env }, deadline);
     reconciled = reconcileVerdict({ status: run.code, streamed: run.output, stdout: run.stdout, stderr: run.stderr, fileText: readVerdictFile(verdictPath) });
-    first = { code: reconciled.status, output: reconciled.output };
+    first = { code: reconciled.status, output: reconciled.output, signal: run.signal };
   } catch (error) {
     judged.cleanup();
     if (error === COVERAGE_DEADLINE) {
@@ -472,7 +471,7 @@ async function runOnce(cmd, args, env = process.env, deadline) {
     },
   });
   if (deadline) deadline.unreported = verdict.missing;
-  return { code: status, output: `${first.output}\n${lines.join("\n")}\n`, unreported: verdict.missing };
+  return { ...first, code: status, output: `${first.output}\n${lines.join("\n")}\n`, unreported: verdict.missing };
 }
 
 /**
@@ -526,7 +525,7 @@ async function runChild(cmd, args, env = process.env, deadline) {
     child.on("error", reject);
     child.on("close", (code, signal) => {
       clearTimeout(timer);
-      resolve({ code: code ?? (signal ? 1 : 0), output: combined, stdout, stderr });
+      resolve({ code: code ?? (signal ? 1 : 0), output: combined, stdout, stderr, signal });
     });
   });
   checkCoverageDeadline(deadline);
@@ -578,9 +577,11 @@ export function formatFlakeLabel(names) {
   return names.some((n) => n.includes(", ")) || plain.startsWith("[") ? JSON.stringify(names) : plain;
 }
 
-function recordFlakeEvidence(headline, names) {
-  const label = formatFlakeLabel(names);
-  const line = `FLAKE-RETRY: ${headline} — ${label}`;
+function recordFlakeEvidence(headline, names, failureClass) {
+  // The em dash introduces test titles in downstream log readers.
+  const line = failureClass
+    ? `FLAKE-RETRY: ${headline} (unparsed-failure-class: ${failureClass})`
+    : `FLAKE-RETRY: ${headline} — ${formatFlakeLabel(names)}`;
   console.log(line);
   const summaryPath = process.env.GITHUB_STEP_SUMMARY;
   if (summaryPath) {
@@ -912,6 +913,23 @@ async function packCoverage(rawDir, packedDir, lcov, deadline) {
 
 const TIER_DEADLINE_LINE = /^test-tier-manifest: fast shard (?:ended at its \d+ ms|could not start before its) deadline$/m;
 
+function classifyUnparsedFailure(attempt, cmd, args, coverageFirstPass, reachedTierDeadline) {
+  const { output, signal, code, unreported } = attempt;
+  if (reachedTierDeadline) return "shard-timeout";
+  if (signal) return "shard-terminated-by-signal";
+  const summary = finalSummary(output);
+  if (summary?.cancelled > 0) return "cancelled-tests";
+  if (coverageFirstPass && (/^(?:(?:#|ℹ) )?Warning: Could not report code coverage\b/m.test(output) ||
+    unreportableCoverageFailure(cmd, args, output))) return "coverage-report-error";
+  // Only the direct Node test runner is required to emit a TAP summary here.
+  if (unreported !== undefined) {
+    if (summary === null) return "missing-test-summary";
+    if (unreported.length > 0) return "unreported-test-files";
+    if (summary.tests === 0) return "no-tests-run";
+  }
+  return `exit-code-${code}`;
+}
+
 export async function main(argv) {
   if (argv[0] === "--rebuild-coverage") return rebuildCoverage(argv[1], argv.slice(2));
   const coverageFirstPass = argv[0] === "--coverage-first-pass";
@@ -979,11 +997,15 @@ async function runWithRetry(cmd, args, coverageFirstPass, rawCoverageDir, deadli
   const firstPassElapsedMs = Date.now() - startedAt;
   const firstNames = parseFailingTestNames(first.output);
   const failedFiles = failedFilesOf(first);
-  recordFlakeEvidence("first attempt failed", firstNames);
+  const reachedTierDeadline = args[0]?.endsWith("scripts/test-tier-manifest.mjs") && TIER_DEADLINE_LINE.test(first.output);
+  const failureClass = firstNames.length === 0
+    ? classifyUnparsedFailure(first, cmd, args, coverageFirstPass, reachedTierDeadline)
+    : undefined;
+  recordFlakeEvidence("first attempt failed", firstNames, failureClass);
   appendFlakeLedger(parseFailingTestEntries(first.output), "first attempt failed");
 
   // W1-T18318: a tier shard its own deadline cut stays red: a second pass would run into the job's cancel.
-  if (args[0]?.endsWith("scripts/test-tier-manifest.mjs") && TIER_DEADLINE_LINE.test(first.output)) {
+  if (reachedTierDeadline) {
     recordFlakeEvidence("declined retry — the shard reached its own deadline", firstNames);
     return reportTrackedTreeDirt(treeBefore, first.code);
   }
