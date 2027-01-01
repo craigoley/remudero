@@ -1,9 +1,8 @@
 import { recordOperatorRelease } from "#src/lib/machine-filing-judge.js";
 import { operatorReleasePin } from "#src/lib/operator-release.js";
-import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import assert from "node:assert/strict";
 import childProcess from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import fsDefault from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
@@ -409,7 +408,8 @@ test("statusCommand: the real, uninjected queryService closure runs an actual la
 });
 
 function boardWithOriginMainRef(t: TestContext, ref: string, headSha: string) {
-  const { dir: root } = ownedFixtureDir(t, "status-board-refs");
+  const root = mkdtempSync(join(tmpdir(), "status-board-git-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const refs = join(root, ".git", "refs", "remotes", "origin");
   mkdirSync(refs, { recursive: true });
   writeFileSync(join(refs, "main"), ref + "\n");
