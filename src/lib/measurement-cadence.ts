@@ -142,15 +142,11 @@ import {
   type VerifyHumanVerdict,
 } from "./verify-human-judge.js";
 
-/**
- * W1-T1259: host cadence; `src/run-task.ts` wires CLI dispatch and the daemon poll hook.
- * INVARIANT: defaults write nothing; opt-in escalation uses `escalateRepeatingRules` and
- * `updateProposalRegistry`. Results are measured or refused, never bare rates.
- * W1-T3082: `opts.escalate` permits one proposal per drifted class; per-class drift/within-bands
- * ledger rows additionally require `opts.writeLedgerLine`.
- * FALSIFIER: test/measurement-cadence.test.ts and per-verb suites below.
- * Why: docs/forensics/measurement-cadence.md#module-header.
- */
+/** W1-T1259: `src/run-task.ts` wires CLI dispatch and daemon polling.
+ * INVARIANT: Default report-only behavior. Results are measured or refused. W1-T3082 gates drift proposals
+ * on `opts.escalate`, one per class. Drift ledger rows also require `opts.writeLedgerLine`.
+ * FALSIFIER: test/measurement-cadence.test.ts and the per-verb suites.
+ * Why: docs/forensics/measurement-cadence.md#module-header. */
 
 // ── The pacing bound (mirrors lib/auto-triage.ts's marker+interval+cap shape exactly) ─────────
 
@@ -377,10 +373,8 @@ export interface RevertRecallCadenceResult extends MeasurementCadenceVerbStatus 
   proposals: { entryId: string; sourcePr: number; revertingPr: number }[];
 }
 
-// W1-T2266: adoption report, on the same cadence; writes nothing itself.
-// INVARIANT: shapes 1-3 scan source; shape 4 declares predicates and reports list size/edit date
-// so staleness stays visible. Ship dates distinguish backlog from fresh failure.
-// Advisory only: never fails checks, blocks merges, files tasks or proposes deleting mechanisms.
+// W1-T2266: the adoption report is advisory and read-only. Ship dates distinguish backlog from fresh failure.
+// INVARIANT: Shapes 1–3 scan source. Shape 4 reports the predicate list's size and edit date to show staleness.
 // Why: docs/forensics/measurement-cadence.md#the-adoption-report.
 
 export type AdoptionShape = "symbol-no-caller" | "field-no-writer" | "script-no-invoker" | "gate-no-subject";
@@ -603,9 +597,7 @@ function reachableAdoptionSources(corpus: AdoptionCorpusFile[]): {
   const sourceRels = new Set(sourceFiles.map((file) => file.rel));
   const imports = new Map(sourceFiles.map((file) => [file.rel, importsInAdoptionSource(file.rel, file.text, sourceRels)]));
   const executableText = new Map(sourceFiles.map((file) => [file.rel, stripAdoptionText(file.text, true)]));
-  // Imports must not count as references or every imported constant self-adopts.
-  // Blank imports BEFORE string erasure removes the `from "..."` quotes this pattern needs.
-  // Matches `importsInAdoptionSource`'s import shape.
+  // Blank imports before erasing their quoted paths, so an imported name alone cannot count as its own adopter.
   const importStatementPattern = /^[ \t]*import[ \t]+(?!type\b)([\s\S]*?)[ \t]+from[ \t]+["']([^"']+)["'];?/gm;
   const executableTextWithoutImports = new Map(
     sourceFiles.map((file) => {
@@ -615,8 +607,7 @@ function reachableAdoptionSources(corpus: AdoptionCorpusFile[]): {
     }),
   );
   const reachable = new Set<string>();
-  // Without a CLI root, fixtures can prove cross-file calls but not negative reachability.
-  // Preserve the all-source fallback only when that root is absent.
+  // Without a CLI root, fixtures fall back to all source and cannot prove negative reachability.
   const pending = sourceRels.has("src/run-task.ts") ? [...sourceRels].filter(isAdoptionEntry) : [...sourceRels];
   while (pending.length) {
     const current = pending.pop()!;
@@ -819,8 +810,7 @@ function adoptionTokens(text: string): string[] {
 /** Collect imported bindings invoked as the right operand of a nullish coalescing callee. */
 function calledAdoptionFallbacks(file: AdoptionCorpusFile): Set<string> {
   const called = new Set<string>();
-  // Loaded here, not on import: the package unpacks its native parser into the user's cache folder as it loads, and nearly
-  // every rmd command imports this module, the read-only inspection included.
+  // Defer SWC's native cache extraction so read-only commands can import this module without writes.
   const { parseSync } = createRequire(import.meta.url)("@swc/core") as typeof import("@swc/core");
   let parsed: Module;
   try {
@@ -855,18 +845,15 @@ function calledAdoptionFallbacks(file: AdoptionCorpusFile): Set<string> {
   return called;
 }
 
-/** SHAPE 1 — symbol with no caller. Scans every `export function`/`export const` in `src/lib/**`
- *  (never `src/run-task.ts`, a wiring surface with exactly one caller by construction) and
- *  reports one with no reference outside its own definition, the same two shapes
- *  `reachability.ts`'s `isExportReachable` uses. */
+/** SHAPE 1: unreferenced functions or constants exported by `src/lib/**`, as in `reachability.ts`.
+ * The CLI wiring in `src/run-task.ts` has a caller by construction. */
 function scanUnadoptedSymbols(
   checkoutDir: string,
   corpus: AdoptionCorpusFile[],
   shipDateFor: (checkoutDir: string, file: string, needle?: string) => string,
 ): AdoptionFinding[] {
   const EXPORT_DECL_RE = /^export\s+(?:async\s+)?function\s+(\w+)\s*\(|^export\s+const\s+(\w+)\s*=/gm;
-  // A function-valued const, like `export function`, is adopted only by a call; a plain value const
-  // (object, array, string, number) by any read, since it is never called.
+  // Functions require calls. A read is sufficient for other constants.
   const FUNCTION_VALUE_RE = /^\s*(?:async\s+)?(?:\(|function\b|[A-Za-z_$][\w$]*\s*=>)/;
   const findings: AdoptionFinding[] = [];
   const seen = new Set<string>();
@@ -1139,9 +1126,7 @@ function runAdoptionReport(opts: {
   };
 }
 
-// ── The verb census: a sixth verb (W1-T2485) ───────────────────────────────────────────────
-// Schedule `lib/emissions.ts` unchanged. REPORT, NEVER A MINTER: silent verbs may need wiring,
-// deletion or allowlisting. Reuse `EMISSIONS_ALLOWLIST`; name unmeasurable verbs apart from silent.
+// W1-T2485: the emissions census is advisory. Apply `EMISSIONS_ALLOWLIST` and distinguish silence from missing evidence.
 // Why: docs/forensics/measurement-cadence.md#the-verb-census (the corpus-gap incident).
 
 export interface VerbCensusCadenceResult extends MeasurementCadenceVerbStatus {
@@ -1363,9 +1348,7 @@ export function runVerbCensus(opts: {
   };
 }
 
-/** The digest line, pure text with no I/O, handed straight to `runDigestCadenceReport`'s
- *  `suggestions` seam (lib/digest.ts). Marked `(measured)` since that seam renders every entry
- *  `[SUGGESTED]`, and this is a count, not a suggestion. */
+/** The digest renders everything in its `suggestions` seam as `[SUGGESTED]`. Mark this count `(measured)`. */
 export function renderVerbCensusDigestLine(r: VerbCensusCadenceResult): string {
   if (r.status === "refused") {
     return `verb census (measured): unmeasured — ${r.refusedReason}`;
@@ -1377,10 +1360,8 @@ export function renderVerbCensusDigestLine(r: VerbCensusCadenceResult): string {
   );
 }
 
-// ── The adoption report's proposal mint — findings computed every fire and read by nothing.
-// `mechanism` becomes an EvidenceAnchor `pattern`, `definedIn` becomes `path`, no invented data.
-// INVARIANT: shapes 1-3 only — shape 4's `definedIn` is a description, not a real path, so
-// `git grep -- <path>` on it would throw.
+// The adoption mint uses findings as evidence anchors.
+// INVARIANT: Only shapes 1–3 supply real paths for `git grep`.
 // Why: docs/forensics/measurement-cadence.md#the-adoption-reports-proposal-mint.
 const MINTABLE_ADOPTION_SHAPES: ReadonlySet<AdoptionShape> = new Set(["symbol-no-caller", "field-no-writer", "script-no-invoker"]);
 
@@ -1389,42 +1370,26 @@ function isMintableAdoptionFinding(f: AdoptionFinding): boolean {
   return MINTABLE_ADOPTION_SHAPES.has(f.shape) && f.reach !== "held";
 }
 
-/** PRIMARY CONTROL, never a BACKSTOP: nothing upstream stops a mint loop when the mintable set
- *  exceeds it. Fires on ordinary ticks by design, capping new proposals per fire so a backlog
- *  never floods the inbox in one tick.
- *  Why: docs/forensics/measurement-cadence.md#adoption_mint_ceiling (the sizing rationale). */
+/** PRIMARY CONTROL, never a BACKSTOP: caps new proposals on ordinary ticks because no upstream bound does.
+ * Why: docs/forensics/measurement-cadence.md#adoption_mint_ceiling. */
 export const ADOPTION_MINT_CEILING = 3;
 
-/** The primary key: shape + mechanism + definedIn, never a similarity score — exact dedup via
- *  {@link updateProposalRegistry}'s existing-id check, same discipline as
- *  {@link ruleEfficacyProposalId}. */
+/** Exact dedup key for {@link updateProposalRegistry}, following {@link ruleEfficacyProposalId}. */
 export function adoptionProposalId(finding: Pick<AdoptionFinding, "shape" | "mechanism" | "definedIn">): string {
   return `adoption:${finding.shape}:${finding.definedIn}:${finding.mechanism}`;
 }
 
-/** The last adoption scan's own output, as {@link adoptionLatestRecord} renders it — the artifact
- *  {@link classifyProposal} reads to tell a finding that is GONE from one it merely did not mint. */
+/** {@link classifyProposal} uses this artifact to distinguish gone findings from unminted ones. */
 export interface AdoptionLatest {
   /** ISO timestamp of the scan that produced this, so a stale file is visible rather than trusted. */
   generatedAt: string;
-  /** The derived proposal id of every finding but a `held` export, UNFILTERED by the mint ceiling — a superset of what was
-   *  ever minted, which is the only safe direction: absence here means the finding is really gone,
-   *  never that this fire simply declined to mint it. */
+  /** Include every finding except held exports, even beyond the mint ceiling, so unminted findings never retire. */
   proposalIds: string[];
-  /** The shapes that produced AT LEAST ONE finding this scan. THE GUARD LIVES HERE (W1-T3518):
-   *  a scan over a broken or partial checkout reports nothing, and a reader that trusted it would
-   *  retire the ENTIRE backlog in one tick. A shape absent from this list is a shape this scan
-   *  cannot be said to have measured, so nothing of that shape may retire against it.
-   *
-   *  IT IS A MINIMUM RESULT COUNT OF ONE, NOT A TUNED THRESHOLD — derived from the scan's own
-   *  output rather than configured, so there is no floor to drift, argue about, or raise. */
+  /** W1-T3518: Only a shape with at least one finding can retire proposals. An empty scan could be a broken checkout. */
   shapesObserved: AdoptionShape[];
 }
 
-/** The record a fired scan writes. `undefined` when the static scans did not run at all
- *  ({@link runAdoptionReport} skips shapes 1-3 with no `checkoutDir` "rather than faked clean"),
- *  because a record built from a scan that never looked would name zero findings and read as
- *  "every mechanism is adopted". */
+/** Without the static scans, suppress the retirement record so an unscanned checkout cannot look clear. */
 export function adoptionLatestRecord(
   report: AdoptionReportResult,
   generatedAt: string,
@@ -1441,15 +1406,8 @@ export function adoptionLatestRecord(
   };
 }
 
-/** Does `latest` show this adoption proposal's finding is GONE — adopted, retired, or fixed by a
- *  scanner correction — rather than merely unminted?
- *
- *  MEASURED 2026-09-13: 15 of 108 open adoption proposals named a finding the live scan no longer
- *  reported at all. Every `scripts/lib/*.mjs` one among them was minted while the scan could not
- *  see `scripts/` as an invoker surface; W1-T3383 fixed the scanner and nothing told the backlog.
- *
- *  REFUSES ON IGNORANCE, in both directions: an id whose shape this scan did not observe returns
- *  false, and so does one whose shape it cannot parse. */
+/** Retire a finding absent from an observed shape. Unknown or unobserved shapes cannot retire.
+ * W1-T3383: fixing invoker coverage left stale proposals for scripts now known to have callers. */
 export function adoptionFindingGone(proposalId: string, latest: AdoptionLatest | undefined): boolean {
   if (latest === undefined) return false;
   const shape = adoptionShapeOf(proposalId);
@@ -1469,15 +1427,13 @@ export function adoptionLatestPath(stateDir: string): string {
   return join(stateDir, "adoption-latest.json");
 }
 
-/** Read {@link adoptionLatestPath}; absent/unreadable/invalid means `undefined`, never throws.
- * {@link adoptionFindingGone} treats that as "nothing retires", not an empty finding set. */
+/** Return `undefined` on missing or unreadable evidence so {@link adoptionFindingGone} retires nothing. */
 export function readAdoptionLatest(path: string): AdoptionLatest | undefined {
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(path, "utf8"));
   } catch {
-    // DELIBERATE: absent, unreadable and malformed all mean no measurement for retirement.
-    // Returning empty findings instead would retire the entire backlog.
+    // Empty findings would retire the backlog. Missing or invalid evidence retires nothing.
     return undefined;
   }
   if (typeof parsed !== "object" || parsed === null) return undefined;
@@ -2548,13 +2504,8 @@ export function runWipeTestCadenceReport(opts: {
   };
 }
 
-// ── W1-T4092: ablation runs continuously, sampled where it is least settled ─────────────────────
-// Off by default, the pair core above had produced one `wipetest.pair` row by 2026-09-22, so every
-// usefulness signal was a worker's own claim (W1-T4090). The rung now runs by default at a SHARE, not
-// a count: each pacing slot (one `minIntervalMinutes` window) is ablated with the chosen factor's
-// share, drawn once per slot so every daemon tick inside it agrees. A factor's share doubles while its
-// effect interval is wide, halves once it is narrow, and doubles again when the measured sign
-// disagrees with the claimed use. Only a `risk: low` subject is ever eligible.
+// W1-T4092: sample low-risk ablations at the chosen factor's share, once per pacing slot.
+// W1-T4090's claimed-use signal stood mostly alone when the pair runner was off by default.
 
 /** Pairs a factor needs before a narrow interval may call it settled — two identical pairs have zero
  *  spread, which is luck rather than evidence. */
@@ -2792,13 +2743,9 @@ export function wipeTestCadenceEvidenceFields(decision: WipeTestCadenceDecision)
   };
 }
 
-// ── W1-T4243: the knowledge-measurement rung ─────────────────────────────────────────────────
-// The digest reads a capped union covering about a day, too short for a per-area silence rate or a
-// per-learning outcome effect (W1-T4241's fold reads mostly `unmeasurable` there). This rung reads the
-// three steps both folds need over a multi-week window instead. MEMORY: `resolveLedgerUnion` holds one
-// decompressed archive at a time plus the matched lines (W1-T3368), and `sinceTs` skips every archive
-// rotated before the window. It still opens every archive inside it — a per-archive step index
-// (research:turbopuffer-scan-2026-09-23) is the next cut, not this one.
+// W1-T4243: read the three steps both knowledge folds need across weeks because the digest's day is too short.
+// W1-T3368: the union holds one decompressed archive at a time plus matches. It skips archives rotated before the window.
+// The index in research:turbopuffer-scan-2026-09-23 would also skip archives inside the window by step.
 
 /** How far back the rung reads. Paced by the measurement cadence itself (at most `maxPerDay` fires). */
 export const KNOWLEDGE_MEASUREMENT_WINDOW_DAYS = 30;
@@ -2871,8 +2818,7 @@ export async function writeSpendPerMergedDays(opts: MeasurementCadenceReportOpts
   const sinceTs = `${days.at(-1)!}T00:00:00.000Z`;
   let unread = 0;
   const onUnread = { onUnreadArchive: () => { unread++; }, onUnreadLive: () => { unread++; } };
-  // OBSERVED 2026-12-27: each of four runs a day read seven days of archives for 384 to 627 s, also when every finished
-  // day had its row. So only the days' own rows are read first, and each archive keeps them.
+  // Read per-day evidence first to avoid reopening archives once all finished days have rows (2026-12-27).
   const steps = [SPEND_PER_MERGED_DAILY_STEP];
   const daily = await readLedgerUnionRecords(opts.stateDir, { since: sinceTs, step: steps, ...onUnread,
     rotationLines: ledgerLineDigests(opts.stateDir, { holder: "spend-per-merged-days", version: "1", steps }) });
@@ -2913,22 +2859,15 @@ export function buildKnowledgeMeasuredRow(result: KnowledgeMeasurementResult): R
   };
 }
 
-/**
- * Runs every measurement verb once, returning a cadence-shaped summary — wrapped by
- * `buildMeasurementCadenceDaemonHooks` and logged by `lib/daemon.ts`'s poll loop.
- * INVARIANT: never files a task or mints an id. Proposal writes (`escalateRepeatingRules`,
- * `mintAdoptionProposals`) are gated on `opts.escalate` via `updateProposalRegistry`;
- * production ship-date lookups persist their store and measurement row on every scan. The
- * knowledge rung's one ledger row goes through the CALLER's `opts.knowledge.writeLedgerLine`, and
- * without that option the rung does not run.
- */
+/** The daemon logs this report. It never files tasks or mints IDs. `opts.escalate` gates proposals,
+ * production adoption persists ship dates, and the opt-in knowledge rung emits through `opts.knowledge.writeLedgerLine`. */
 export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts): MeasurementCadenceRunResult {
   const registryPath = opts.registryPath ?? join(opts.stateDir, "inbox-proposals.json");
   const ledgerUnion = opts.ledgerUnion ?? resolveLedgerUnion;
   noteMeasurementCadencePhase("previous_metrics");
   const previousMetrics = previousMeasurementCadenceMetrics(opts.stateDir, ledgerUnion);
 
-  // ── rule-efficacy: no git needed, escalation is the ONE write in this whole module ──────────
+  // Rule efficacy needs no git read.
   noteMeasurementCadencePhase("rule_efficacy");
   const efficacyReport: RuleEfficacyReport = ruleEfficacyReport(opts.stateDir, opts.ruleSignatures, undefined, undefined, opts.ledgerUnion);
   let escalatedProposalIds: string[] = [];
@@ -2980,14 +2919,10 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
   noteMeasurementCadencePhase("blocked_ci_share");
   const blockedCiShare = blockedCiShareFromLedger(opts.stateDir, ledgerUnion);
 
-  // ── W1-T3082: drift classification + escalation — see verdict-calibration.ts's own doc ───────
-  // Classification is PURE (no I/O) and runs unconditionally so `driftedClasses` always reflects
-  // what this run actually measured; only the WRITES below (the proposal, the ledger rows) are
-  // gated on `opts.escalate`, matching this file's own "the only writes are gated" invariant.
+  // W1-T3082: always classify drift, with no I/O. Gate drift proposals and ledger rows on escalation.
+  // See verdict-calibration.ts.
   const driftBands = opts.driftBands ?? DEFAULT_DRIFT_BANDS;
-  // ONE resolved clock read for this whole run (W1-T3518). Previously `driftWindow` read the wall
-  // clock here and the adoption record read it again a few hundred lines below, so two reads in one
-  // run could straddle midnight and disagree about the day. Hoisted rather than duplicated.
+  // W1-T3518: share one clock read so the drift window and adoption record agree across midnight.
   const nowDate = opts.now ?? new Date();
   const driftWindow = opts.driftWindow ?? nowDate.toISOString().slice(0, 10);
   const driftClassification = classifyVerdictDrift(vReport, driftBands);
@@ -3005,9 +2940,7 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     }
   }
 
-  // ── W1-T12425: one outcome row per measured head, from the same rows and git dump ─────────────
-  // A failed git read writes nothing, and so does an unreadable union: without the recorded
-  // pairs, a second row for the same head and kind could not be refused.
+  // W1-T12425: require git and ledger evidence to deduplicate each outcome by head and kind.
   if (opts.outcomes && gitReadError === undefined) {
     const recordedUnion = ledgerUnion(opts.stateDir, VERDICT_OUTCOME_UNION_PATTERN);
     if (recordedUnion.ok) {
@@ -3127,8 +3060,6 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     ? runCoverageImprovementCadence({ ...opts.coverageImprovement, stateDir: opts.stateDir, landingStateRoot: opts.landingStateRoot })
     : undefined;
 
-  // ── the adoption report's mint — gated on `opts.escalate` like rule-efficacy's write above;
-  // off, it reports the measured status without touching the registry.
   const adoptionMint: AdoptionMintCadenceResult = opts.escalate
     ? mintAdoptionProposals(adoptionReport.findings, registryPath)
     : {
@@ -3137,10 +3068,9 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
         excludedMechanisms: [],
       };
 
-  // W1-T3518: record findings for self-retirement only with `escalate` and completed static scans.
-  // Without `checkoutDir`, shapes 1-3 were never scanned: zero must not imply everything is adopted.
-  // test/adoption-report-has-a-producer.test.ts pins report-only as "writes nothing and files nothing"
-  // and "leaves the checkout and state dir byte-for-byte untouched".
+  // W1-T3518: retirement requires completed static scans and escalation.
+  // test/adoption-report-has-a-producer.test.ts pins "writes nothing and files nothing"
+  // and "leaves the checkout and state dir byte-for-byte untouched" in report-only mode.
   const adoptionLatest = opts.escalate
     ? adoptionLatestRecord(adoptionReport, nowDate.toISOString(), opts.checkoutDir !== undefined)
     : undefined;
@@ -3148,8 +3078,7 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     try {
       writeFileSync(adoptionLatestPath(opts.stateDir), JSON.stringify(adoptionLatest, null, 2) + "\n");
     } catch {
-      // A report, never a gate (this module's own posture): an unwritable state dir costs the
-      // self-retirement signal until the next fire, never the cadence tick that hosts it.
+      // An unwritable state directory delays self-retirement until the next fire.
     }
   }
 
@@ -3195,9 +3124,7 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
     }
   }
 
-  // ── W1-T3226: the plan-status drift report. Skipped when `opts.planReconcile` is absent.
-  // `planReconcileCadence` performs no I/O of its own — its only outward effect is the caller's
-  // `land` seam — so this cannot turn a cadence tick into a failure however large the drift is.
+  // W1-T3226: only the caller's land seam performs reconciliation I/O.
   noteMeasurementCadencePhase("plan_reconcile");
   // W1-T15569: the tasks the daemon says a plan move carries are read from the state directory it writes them to.
   const planReconcile = opts.planReconcile
@@ -3252,13 +3179,8 @@ export function runMeasurementCadenceReport(opts: MeasurementCadenceReportOpts):
 /** How many ship-date `git log` children {@link runMeasurementCadenceReportAsync} keeps in flight. */
 const ADOPTION_SHIP_DATE_CONCURRENCY = 4;
 
-/**
- * {@link runMeasurementCadenceReport} with the adoption report's ship-date lookups — one `git log`
- * per finding, ~99% of the run — resolved asynchronously first, so the daemon's event loop keeps
- * turning. The report is byte-for-byte the sync one: the scans run once to name every lookup, the
- * dates resolve off the loop, then the sync report reads them from the map. A lookup the first
- * pass did not name (the checkout moved in between) falls back to the sync resolver.
- */
+/** Resolve ship dates off the event loop before building the same report. If the checkout moves between
+ * passes, a lookup missing from the precomputed map falls back to the synchronous resolver. */
 export async function runMeasurementCadenceReportAsync(opts: MeasurementCadenceReportOpts): Promise<MeasurementCadenceRunResult> {
   const resolved = new Map<string, string>();
   const keyOf = adoptionShipDateKey;
@@ -3306,26 +3228,16 @@ export async function runMeasurementCadenceReportAsync(opts: MeasurementCadenceR
   return result;
 }
 
-/** Keys of {@link MeasurementCadenceRunResult} that must never appear on the row
- *  {@link buildMeasurementCadenceRow} builds — `boardReview` already has its own log family
- *  (`board_review.*` in `daemon.ts`), so naming it here would duplicate an existing row. A member
- *  that gains its own row family joins this set at the same time. */
+/** Exclude members that already log their own row family, such as `boardReview` via `board_review.*`. */
 const CADENCE_ROW_OWN_FAMILY_KEYS: ReadonlySet<string> = new Set(["boardReview", "knowledge", "adoptionListsStored"]);
 
-/** camelCase -> snake_case, ASCII-only — every key here is plain camelCase, so this never
- *  handles acronyms or unicode, needing no hand-maintained name map. */
 function cadenceRowKeyName(key: string): string {
   return key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`);
 }
 
-/**
- * Builds the `measurement_cadence.ran` log row from `result`'s own keys, so a member added to
- * {@link MeasurementCadenceRunResult} is named on the row without editing this function.
- * INVARIANT: `Object.keys(result)`, never a fixed field list — an absent key is omitted from the
- * row, while a key set to `undefined` still lands on it. Never throws: a malformed `result`
- * still returns a row (`row_build_failed`, naming the error).
- * Why: docs/forensics/measurement-cadence.md#buildmeasurementcadencerow.
- */
+/** INVARIANT: derive `measurement_cadence.ran` fields from `Object.keys(result)`. Omit absent keys,
+ * retain present undefined keys, and emit `row_build_failed` if derivation throws.
+ * Why: docs/forensics/measurement-cadence.md#buildmeasurementcadencerow. */
 export function buildMeasurementCadenceRow(result: MeasurementCadenceRunResult): Record<string, unknown> {
   try {
     const row: Record<string, unknown> = {};
@@ -3336,21 +3248,16 @@ export function buildMeasurementCadenceRow(result: MeasurementCadenceRunResult):
     }
     return row;
   } catch (e) {
-    // Not erased: `row_build_failed` carries the error, distinguishing "couldn't derive" from
-    // "derived to nothing" — a logging failure must never take the cadence run down.
+    // `row_build_failed` distinguishes failed derivation from an empty result without aborting the run.
     // Why: docs/forensics/measurement-cadence.md#the-catch-erasure-blind-spot.
     return { row_build_failed: String((e as Error)?.message ?? e) };
   }
 }
 
-// ── The one reader ──────────────────────────────────────────────────────────────────────────
-// Written since 2026-09-02, but nothing read `measurement_cadence.ran` rows back until
-// `latestMeasurementRows`, which inverts {@link buildMeasurementCadenceRow} key-for-key.
+// The cadence row reader inverts {@link buildMeasurementCadenceRow} key for key.
 // Why: docs/forensics/measurement-cadence.md#the-one-reader.
 
-/** The ledger `step` the daemon's poll loop stamps on every row — matched against raw
- *  `JSON.stringify` text (no spaces around `:`), the same convention every other
- *  {@link resolveLedgerUnion} pre-filter uses. */
+/** Raw ledger prefilters match compact `JSON.stringify` text, with no spaces around the colon. */
 const MEASUREMENT_CADENCE_RAN_PATTERN = /"step":"measurement_cadence\.ran"/;
 
 // W1-T16867
@@ -3489,8 +3396,6 @@ function readsThroughDigests(opts: MeasurementCadenceReportOpts, union: Measurem
  *  `lane`) — never a cadence verb's own field, dropped before the rest are read back. */
 const MEASUREMENT_CADENCE_ROW_ENVELOPE_KEYS: ReadonlySet<string> = new Set(["ts", "host", "run_id", "task_id", "step", "lane"]);
 
-/** snake_case -> camelCase, ASCII-only — the mirror of {@link cadenceRowKeyName}, so this reader
- *  inverts the writer instead of re-declaring the key spelling by hand. */
 function cadenceRowFieldName(snakeKey: string): string {
   return snakeKey.replace(/_([a-z])/g, (_match, letter: string) => letter.toUpperCase());
 }
@@ -3511,13 +3416,8 @@ export type LatestMeasurementRowsResult =
   | { status: "ok"; rows: MeasurementCadenceRowEntry[] }
   | { status: "unreadable"; reason: string };
 
-/**
- * The one reader. The last `n` `measurement_cadence.ran` rows, newest first, off the ledger
- * union — never the live file alone, since rows rotate.
- * INVARIANT: `ok: false` returns `{status: "unreadable"}`, never an empty `rows: []` — an
- * unreadable ledger must never read as a calm "never measured". A torn line is skipped; `n`
- * is clamped non-negative.
- */
+/** Read newest-first across rotations. INVARIANT: an unreadable union returns `unreadable`.
+ * A torn row is skipped. */
 export function latestMeasurementRows(
   stateDir: string,
   n: number,
@@ -3560,11 +3460,7 @@ export function latestMeasurementRows(
 /** PRIMARY CONTROL: a string field longer than this is a report, not a headline, and is left out of a summary. */
 export const MEASUREMENT_SUMMARY_MAX_STRING = 160;
 
-/**
- * One verb's value reduced to what a headline reads: its scalar fields (numbers, booleans, null,
- * short strings), each array as `<key>Count`, and nothing nested. IDEMPOTENT -- a summary summarizes
- * to itself -- which is what lets a rotation memo apply it slice by slice.
- */
+/** Keep short scalars and array counts. Idempotence lets rotation memos summarize slice by slice. */
 export function summarizeMeasurementValue(value: unknown): unknown {
   if (Array.isArray(value)) return { count: value.length };
   if (value === null || typeof value !== "object") {
@@ -3605,12 +3501,8 @@ function measurementEntriesFrom(rows: ReadonlyArray<Record<string, unknown>>, n:
 const memoRetentionHolder = "measurement-cadence";
 const memoReducerVersion = "1";
 
-/**
- * The request-path reader: the newest `n` rows, each verb SUMMARIZED, read through a rotation memo
- * so a repeated request parses only the live file. Same `unreadable` contract as
- * {@link latestMeasurementRows}: no archive at all, or an archive that cannot be opened, is never an
- * empty "never measured".
- */
+/** Summarize archived rows in the rotation memo so repeat requests only parse live rows.
+ * Keep {@link latestMeasurementRows}'s unreadable contract. */
 export function createLatestMeasurementReader(): (stateDir: string, n: number) => Promise<LatestMeasurementRowsResult> {
   const memo = createLedgerRotationMemo((rows) =>
     rows.filter((row) => row.step === "measurement_cadence.ran").map((row) => summarizeMeasurementRow(row)),
@@ -3654,20 +3546,16 @@ export function latestMeasurementDetail(stateDir: string, verb: string): { ts: s
   return found && (storedAdoptionValue(stateDir, verb, found.value) ?? found);
 }
 
-// ── W1-T2959: the daily CI-failure learning rung — its own policy row, its own marker, the SHARED
-// decision function, and a bounded minter whose every draft carries Law 5's author-class mark.
-// Why: docs/forensics/measurement-cadence.md
+// W1-T2959: the CI-learning rung shares the pacing decision and gives every bounded draft Law 5's author mark.
+// Why: docs/forensics/measurement-cadence.md.
 
-/** This rung's policy shape — the same subset `DigestCadencePolicy` takes, and for the same reason:
- *  the rung reads a corpus and drafts, so it never needs `escalate`. */
 export interface CiLearningCadencePolicy {
   enabled: boolean;
   minIntervalMinutes: number;
   maxPerDay: number;
 }
 
-/** This rung's OWN fire marker, distinct from the measurement and digest markers for the reason
- *  `digestCadenceCheck` states: a short interval on one rung must never throttle another. */
+/** Independent marker so a short interval on this rung never throttles another. */
 export function ciLearningCadenceMarkerPath(root: string): string {
   return join(root, "state", "last-ci-learning-cadence.json");
 }
@@ -3685,8 +3573,6 @@ export function recordCiLearningAttempt(root: string, at: Date): void {
   writeAtomic(path, JSON.stringify({ at: at.toISOString() }) + "\n");
 }
 
-/** Reuses {@link decideMeasurementCadence} rather than a second decision function, so the
- *  disabled / corrupt-marker / interval / daily-cap arms stay one implementation. */
 export function ciLearningCadenceCheck(opts: {
   root: string;
   policy: CiLearningCadencePolicy;
@@ -3720,8 +3606,7 @@ export function recordCiLearningCadenceFire(root: string, at: Date): void {
   recordMeasurementCadenceFire(path, at, 24 * 60 * 60 * 1000);
 }
 
-/** The window one scheduled firing reads. A NAMED default, not a literal at the call site: the arm
- *  hardcoded `1` where the CLI takes `--days N`, so a missed firing lost that day permanently. */
+/** A named window avoids losing a day permanently when a scheduled run misses. */
 export const CI_LEARNING_WINDOW_DAYS = 3;
 
 /** Revisit a small overlap on a healthy daily run; expand toward the three-day cap after a
@@ -3736,9 +3621,7 @@ export function ciLearningLookbackDays(root: string, now: Date): number {
   if (!Number.isFinite(elapsedDays) || elapsedDays < 0) return CI_LEARNING_WINDOW_DAYS;
   return Math.min(CI_LEARNING_WINDOW_DAYS, Math.max(1.25, elapsedDays + 0.25));
 }
-/** One scheduled CI-learning firing as the operator needs to read it — counts AND what they were
- *  about. The ledger row already carried counts; the causes and filed ids are what made a firing
- *  worth opening. */
+/** Counts, causes and filed IDs for the operator. The cadence row carries counts alone. */
 export interface CiLearningFiringReport {
   firedAt: string;
   status: string;
@@ -3752,15 +3635,12 @@ export interface CiLearningFiringReport {
   topCauses: readonly { gate: string; prs: number; action?: CiLearningAction }[];
 }
 
-/** Keyed on the firing INSTANT, never a counter: a counter renumbers on restart and would re-stage
- *  every past report. The same firing yields the same id, so a retry cannot duplicate it. */
+/** Key by firing instant so restarts and retries cannot restage reports. */
 export function ciLearningReportProposalId(firedAt: string): string {
   return `ci-learning-report:${firedAt}`;
 }
 
-/** W1-T3327: stage one firing report in the inbox/console registry, like `escalateRepeatingRules`.
- *  Counts alone lost causes, filed ids and excluded drafts when logs held no draft details.
- *  Report barren firings too: drafts minted with nothing filed must remain visible. */
+/** W1-T3327: stage a report with causes, filed IDs and exclusions, including runs that drafted but filed nothing. */
 export function stageCiLearningReport(
   report: CiLearningFiringReport,
   registryPath: string,
@@ -3793,8 +3673,7 @@ export function stageCiLearningReport(
   );
 }
 
-/** PRIMARY CONTROL, never a BACKSTOP: nothing upstream bounds a window's repaired pairs, so this is
- *  what stops one fire flooding the plan. {@link ADOPTION_MINT_CEILING}'s number, for its reason. */
+/** PRIMARY CONTROL, never a BACKSTOP: bounds drafts per fire using {@link ADOPTION_MINT_CEILING}'s sizing. */
 export const CI_LEARNING_MINT_CEILING = ADOPTION_MINT_CEILING;
 
 /** How many repeated repair files a draft names. Three: enough to show whether the repairs agree,
@@ -3817,12 +3696,8 @@ export function ciLearningReopenOf(findingId: string): number {
  *  flow-remedy ladder. Two reopened lessons that still did not hold are evidence a lesson is the wrong remedy. */
 export const CI_LEARNING_LADDER_REOPEN = 3;
 
-/** W1-T14140 (INVARIANT a-lesson-proves-reach): every ACTIVE ci-learning entry in `corpus` — one whose `src:` is a
- *  ci-learning finding id — with the check that id names and whether selectLearnings selects it for a round whose
- *  context names only that check. test/learning/every-ci-lesson-is-selected-for-its-own-check.test.ts asserts `selected`
- *  for each one, so an entry no fix round of its own check is handed turns CI red. A superseded entry — one the
- *  knowledge gardener retired (applyLearningActions), with or without a `superseded_by` — is never injected, so it is
- *  not a lesson that must reach anything. */
+/** W1-T14140 (INVARIANT a-lesson-proves-reach): active lessons must be selected on their own check alone.
+ * FALSIFIER: test/learning/every-ci-lesson-is-selected-for-its-own-check.test.ts. Superseded entries are never injected. */
 export function ciLessonReach<T extends LearningEntry>(corpus: T[]): { entry: T; gate: string; selected: boolean }[] {
   return corpus.flatMap((entry) => {
     const gate = entry.lifecycle === "active" ? ciLearningGateOf(entry.src) : undefined;
@@ -3835,10 +3710,8 @@ function lessonReachesGate(corpus: LearningEntry[], entry: LearningEntry, gate: 
   return selectLearnings(corpus, undefined, DEFAULT_KNOWLEDGE_BUDGET_CHARS, { text: gate }).selected.includes(entry);
 }
 
-/** A filed shard owns the identity of its lesson file. Parked tasks can precede the file. The file must hold the corpus
- *  entry carrying the shard's finding id as its `src:`, in any lifecycle: a lesson the knowledge gardener later retires
- *  is still that shard's lesson, and a retirement names no replacement it must be measured against. Every ACTIVE entry
- *  in the file must carry that finding id, and {@link ciLessonReach} proves each one reaches its check. */
+/** Parked tasks may precede their lesson file. The file must retain the shard's finding ID even after retirement.
+ * Each active entry must carry that ID and pass {@link ciLessonReach}. */
 export function ciLessonBindingErrors(
   root: string,
   tasks: readonly Pick<Task, "origin" | "files">[],
@@ -3863,10 +3736,8 @@ export function ciLessonBindingErrors(
   return [...errors];
 }
 
-/** THE SURFACE A REMEDY MUST NAME. `spawnWorker` passes `settingSources: []` (src/lib/worker.ts),
- *  so a DISPATCHED WORKER NEVER READS CLAUDE.md — measured, not assumed. Workers are reached by
- *  matched `learnings/*.yaml` in `renderImplementPrompt`, so a remedy naming CLAUDE.md would fix
- *  interactive sessions and change nothing about the fleet's own PRs. */
+/** Dispatched workers use `settingSources: []`. A fleet remedy must reach them through learnings matched by
+ * `renderImplementPrompt`. Editing CLAUDE.md would reach interactive sessions only. */
 export const CI_LEARNING_REMEDY_SURFACE = "learnings/*.yaml";
 
 export type CiLearningAction = "gate" | "docs" | "build" | "unclear";
@@ -3937,12 +3808,8 @@ export interface CiLessonLadderHandoff {
   redHeads: { pr: number; sha: string }[];
 }
 
-/** W1-T14140: every head at which `gate` read red on a pull request above `watermarkPr` — each sha of each red streak.
- *  A corpus pair keeps only its streak's FIRST red sha, while the sweep disposes whichever head it happens to see (often
- *  a later push of the same streak) and writes `red_checks` only on a pass that dispatched a fix, so the flow-remedy
- *  ladder's head join needs the whole streak. The heads are read from `window`, the rollups the corpus was collected
- *  from, through collectCiFailureCorpus itself, so a head reads red exactly when the corpus reads it red. Without a
- *  window, each pair's first red sha is all that is known. */
+/** W1-T14140: return every red head after the watermark, since a sweep may fix a later head in a streak.
+ * Use the original window and corpus collector for consistent red evidence. Without a window, only first heads are known. */
 function gateRedHeads(corpus: CiFailureCorpus, window: Pick<CiFailureCorpusInput, "prs"> | undefined, gate: string,
   watermarkPr: number): { pr: number; sha: string }[] {
   const heads = new Map<string, { pr: number; sha: string }>();
@@ -3959,10 +3826,7 @@ function gateRedHeads(corpus: CiFailureCorpus, window: Pick<CiFailureCorpusInput
   return [...heads.values()].sort((a, b) => a.pr - b.pr);
 }
 
-// ── W1-T12837: a repeated hand-fix class is a lesson the fleet never learned ─────────────────────
-// MEASURED 2026-11-15: no commit touched learnings/ in three weeks while the ledger held 234 distinct
-// hand actions. The rung's only corpus was red-gate/green-commit pairs; operator.intervention rows
-// (W1-T12836) carry the cause class and the files the hand changed, and nothing read them.
+// W1-T12837: draft from recurring hand fixes in `operator.intervention` rows, which the CI repair corpus misses.
 
 /** Trailing days one hand-fix class is counted over. */
 export const HAND_FIX_WINDOW_DAYS = 14;
@@ -3970,9 +3834,8 @@ export const HAND_FIX_WINDOW_DAYS = 14;
 export const HAND_FIX_MIN_COUNT = 2;
 /** A retired class is drafted once more when its count has grown by this factor since the retirement. */
 export const HAND_FIX_RETIRED_REDRAFT_FACTOR = 2;
-/** The class marker inside an origin: `hand-fix:<class key>#<count>`. The count is the class's count AT DRAFTING.
- *  plan.ts admits a new learnings file only for an origin starting `ci-learning:` (newLessonAllowed), so the
- *  drafted origin is `ci-learning:hand-fix:<class key>#<count>`; {@link handFixClassOfOrigin} reads either form. */
+/** `hand-fix:<class key>#<count>` records the count at drafting. Use the `ci-learning:` prefix for plan admission.
+ * {@link handFixClassOfOrigin} accepts either form. */
 export const HAND_FIX_CLASS_MARKER = "hand-fix:";
 export const HAND_FIX_ORIGIN_PREFIX = `ci-learning:${HAND_FIX_CLASS_MARKER}`;
 
@@ -4141,9 +4004,7 @@ export interface CiLearningMintResult {
   ladder: CiLessonLadderHandoff[];
 }
 
-/** One ci-learning fire's outcome as the daemon's poll loop logs it — counts, never the drafts: a
- *  ledger row is fixed-width and a backlog is not. Lives beside the rung, per the
- *  `DigestCadenceRunResult`/`MeasurementCadenceRunResult` convention that the producer owns it. */
+/** The cadence ledger records counts because a backlog of drafts is unbounded. */
 export interface CiLearningCadenceRunResult {
   status: CiLearningMintResult["status"];
   windowComplete?: boolean;
@@ -4159,9 +4020,8 @@ export interface CiLearningCadenceRunResult {
   filingError?: string;
 }
 
-/** W1-T14140: the held gates whose NEWEST filed lesson (highest reopen, then highest watermark) reads `recurred`, each
- *  with the reopen it would be. A held, unmeasurable or not-yet-judged newest lesson keeps its gate dropped: a reopen is
- *  never stacked on an older lesson's recurrence while the newer lesson waits to be judged. */
+/** Reopen only for the newest lesson's measured recurrence. A newer held, unmeasurable or unjudged lesson
+ * suppresses an older lesson's recurrence. */
 function recurredHeldGates(
   corpus: CiFailureCorpus,
   alreadyFiledFindingIds: readonly string[],
@@ -4185,17 +4045,9 @@ function recurredHeldGates(
   return new Map([...fates].filter(([, fate]) => fate.prior.verdict === "recurred"));
 }
 
-/**
- * Draft one bounded, exactly-deduped, MARKED shard per repaired CI failure.
- *
- * A first lesson requires a repaired pair. A reopen can cite an open refusal as evidence that the
- * prior guidance failed, with any observed repairs supplying the delta.
- *
- * W1-T14140: `filedLessons` are the plan's judgeable lessons ({@link FiledCiLesson}). A held gate whose newest lesson
- * recurred is drafted again as reopen `#r<N>` over the pull requests after that lesson's watermark; at reopen
- * {@link CI_LEARNING_LADDER_REOPEN} it goes to the flow-remedy ladder (`ladder`) instead. Omitted, every held gate is
- * dropped as before. `window`, the input `corpus` was collected from, gives a hand-off every red head of the gate.
- */
+/** Draft bounded, deduplicated lessons. First lessons need a repaired pair. Reopens may cite an open refusal.
+ * W1-T14140: a held gate reopens only after its newest lesson's watermark. At {@link CI_LEARNING_LADDER_REOPEN},
+ * hand off every red head from `window` to the ladder. Without `filedLessons`, held gates are skipped. */
 export function mintCiLearningShards(
   corpus: CiFailureCorpus,
   alreadyFiledFindingIds: readonly string[],
@@ -4227,8 +4079,7 @@ export function mintCiLearningShards(
     .sort((a, b) => (a.pr !== b.pr ? a.pr - b.pr : a.gate.localeCompare(b.gate)));
 
   // W1-T3044: cluster by gate, rank by refused PR count, then cap causes, not instances.
-  // Capping instances hid repeated causes behind PR-number order. Each draft retains every PR
-  // and repair file; excludedFindings names remaining causes. Evidence: W1-T11007 review record.
+  // Per-instance caps hid repeated causes. Evidence: W1-T11007 review record.
   const clusters = new Map<
     string,
     { gate: string; prs: number[]; repairFilePrs: Map<string, Set<number>>; firstId: string }
@@ -4310,11 +4161,8 @@ export function mintCiLearningShards(
   return { status, drafts, excludedFindings, unreadableShas, ladder };
 }
 
-/** W1-T14140: the mint as both ci-learning callers run it — the scheduled rung (buildCiLearningCadenceRunner) and
- *  `rmd ci-learning`. The plan's filed lessons are read first and handed to the mint when the read is measured, so a gate
- *  whose newest lesson recurred reopens live; an unreadable read reopens nothing rather than judging a partial set. Each
- *  ladder hand-off is written as the CI_LESSON_HANDOFF_STEP row the flow-remedy ladder reads beside the sweep's own, with
- *  every red head of its gate read from `window`, the input `corpus` was collected from. */
+/** Both callers read filed lessons before minting, and reopen nothing if the read is incomplete.
+ * CI_LESSON_HANDOFF_STEP carries every red head so the ladder can join sweep evidence. */
 export function mintCiLearningFromPlan(input: {
   corpus: CiFailureCorpus;
   window: Pick<CiFailureCorpusInput, "prs">;
@@ -4335,20 +4183,16 @@ export function mintCiLearningFromPlan(input: {
   return { result, filedLessons };
 }
 
-// W1-T2968: file W1-T2959's bounded drafts; Law 5 requires `author_class` to survive plan.ts parsing.
-// Missing that mark left `machineAuthorVerifyViolation` unreachable on disk.
-// INVARIANT: parse back and lint every rendered record before writing; name refusals.
+// W1-T2968: Law 5 requires `author_class` to survive parsing so machine-author verification can run.
+// INVARIANT: Parse and lint every rendered record before writing. Name refusals.
 
-/** The filesystem surface the filer needs — injected, so a test drives the whole writer with no
- *  real writes. The defaults are the one line each that only the on-disk test reaches. */
 export interface CiLearningShardWriteFs {
   mkdirSync: (dir: string, opts: { recursive: true }) => unknown;
   writeFileSync: (path: string, data: string, enc: "utf8") => void;
 }
 
 export interface CiLearningFilingDeps {
-  /** THE RESERVATION PATH (task-id-reservation.ts), never `max(id)+1` — a counter collides the
-   *  first time two hosts fire in one minute, the race `refs/rmd-id/` settles. */
+  /** Reserve through task-id-reservation.ts. Concurrent hosts race on `refs/rmd-id/`, so `max(id)+1` can collide. */
   mintTaskId: () => string;
   /** Every `origin:` the plan ALREADY holds — deriving "already filed" from the corpus alone
    *  re-files everything the moment a window is re-read. */
@@ -4417,9 +4261,8 @@ export function ciLearningShardYaml(draft: CiLearningShardDraft, taskId: string,
   ].join("\n");
 }
 
-/** W1-T14140: what a drafted lesson's entry must carry for its first proof to select it — the finding id as `src:`
- *  (the generated suite reads the gate from it) and the check that went red as an error signature, JSON-quoted so a
- *  check name holding a comma stays one signature. A reopen also names the lesson that did not hold. */
+/** W1-T14140: the proof selects the gate named by the finding ID in `src:`. Quote the error signature
+ * to keep a comma inside the check name. A reopen also names the failed lesson. */
 function ciLessonEntryInstruction(draft: CiLearningShardDraft): string {
   const reopen = draft.reopen === undefined ? "" :
     ` This is reopen ${draft.reopen.n} of the ${draft.gate} lesson: ${draft.reopen.priorFindingId} landed and the gate still refused ` +
@@ -4475,9 +4318,7 @@ export function ciLearningGoldenFixtureDir(findingId: string): string {
   return `test/fixtures/golden-verdicts/${kebabSlug(findingId, CI_LEARNING_SLUG_MAX)}`;
 }
 
-/** Parse rendered shard bytes back and lint them. EXPORTED so BOTH arms are reachable: every draft
- *  the renderer produces takes the LINT arm, so the UNPARSEABLE one is testable only here — a catch
- *  no test can enter is a claim, not a guard (CI's diff-coverage caught exactly that). */
+/** Exported to test the UNPARSEABLE arm directly, since every rendered draft reaches lint. */
 export function ciLearningRecordVerdict(contents: string, label: string): { ok: boolean; reason: string } {
   try {
     const task = loadPlanFromYaml(contents, label).tasks[0];
@@ -4508,8 +4349,7 @@ export function fileCiLearningShards(
   const refused: { findingId: string; reason: string }[] = [];
 
   for (const d of drafts) {
-    // IDEMPOTENCY FIRST, so a skipped draft burns no reservation — an id spent on a record never
-    // written is a gap the allocator's max+1 floor never revisits.
+    // Dedup before reserving, since the allocator never recovers skipped IDs.
     if (held.has(d.findingId)) {
       skipped.push(d.findingId);
       continue;
@@ -4517,8 +4357,6 @@ export function fileCiLearningShards(
     const taskId = deps.mintTaskId();
     const contents = ciLearningShardYaml(d, taskId, drafts.map((x) => x.prs.length));
 
-    // VALIDATE BEFORE WRITING: a record this rung cannot get past the repo's own linter must never
-    // reach the disk.
     const verdict = ciLearningRecordVerdict(contents, `ci-learning:${taskId}`);
     if (!verdict.ok) {
       refused.push({ findingId: d.findingId, reason: verdict.reason });
@@ -4549,14 +4387,9 @@ export interface MeasurementCadenceChildHeapRecord {
 const MEASUREMENT_CADENCE_CHILD_HEAP_PERCENTILE = 0.95;
 const MEASUREMENT_CADENCE_CHILD_HEAP_HISTORY_RUNS = Math.ceil(1 / (1 - MEASUREMENT_CADENCE_CHILD_HEAP_PERCENTILE));
 
-/**
- * The child's V8 heap limit. W1-T5723: the parent's whole limit, after a fixed 2048 MB killed every child from 2026-10-08.
- * W1-T14713: on 2026-11-24 a child holding 976 MB of heap under that 7826 MB limit held 5-6.6 GB of RSS (V8 defers
- * collection when it has room), so the limit follows the child's own recorded committed-heap peaks: max(largest peak,
- * p95 + sigma * sqrt(1 + 1/n)), the headroom being one standard deviation of a new run's prediction error from the
- * recorded spread. Fewer than two peaks have no variance: the parent's limit. A heap abort under L says the run needs
- * more than L by an unknown amount, so the next limit is at least 2L: recovery is geometric. The parent's is the ceiling.
- */
+/** W1-T14713: size from committed-heap peaks using max(peak, p95 + sigma * sqrt(1 + 1/n)).
+ * Below two sampled peaks, use the parent's limit. After an abort, allow at least twice the failed limit,
+ * subject to the parent ceiling. W1-T5723: a fixed 2048 MB limit killed every child. */
 export function measurementCadenceChildHeapLimitMb(
   parentHeapLimitBytes: number = getHeapStatistics().heap_size_limit,
   history: readonly MeasurementCadenceChildHeapRecord[] = [],
@@ -4603,10 +4436,7 @@ export function readMeasurementCadenceChildHeapHistory(statePath: string): Measu
 
 const HEAP_ABORT_STDERR = /JavaScript heap out of memory|Reached heap limit/;
 
-/**
- * Reads the previous run out of the state file and its stderr log (before a launch truncates the log) into the heap
- * history: a finished run's recorded peak, or the limit a heap abort killed it under. Each run attempt is kept once.
- */
+/** Before truncating stderr, record the finished peak or the failed limit once per attempt. */
 export function recordMeasurementCadenceChildHeapRun(statePath: string): MeasurementCadenceChildHeapRecord | undefined {
   const read = readChildState(statePath);
   if (read.kind !== "ok") return undefined;
@@ -4688,9 +4518,7 @@ interface CadenceChildState<Result, Input = undefined> {
   unlogged?: true;
 }
 
-/** W1-T19261: OBSERVED 2026-12-27: a restart 2 h 46 min into a run came when only the last closing step was left, and the
- *  second attempt began at the first step. The report is therefore kept as soon as it is complete, with the attempt that made
- *  it and each closing step that has ended since. */
+/** W1-T19261: persist the report and completed closing steps so a late restart resumes from that report. */
 interface KeptReport extends Pick<CadenceChildState<unknown>, "pid" | "attempt" | "startedAt" | "phase" | "peakHeapCommittedMb"> {
   result: MeasurementCadenceRunResult;
   at: string;
@@ -5015,10 +4843,7 @@ export async function measurementCadenceChildMain(
   heap: { committedBytes?: () => number; everyMs?: number } = {},
 ): Promise<number> {
   const mb = (bytes: number) => Math.round(bytes / (1024 * 1024));
-  // W1-T14713: the peak is the COMMITTED heap, never heapUsed. heapUsed at phase boundaries read ~976 MB, yet a fixed
-  // 2048 MB limit killed every child (W1-T5723): the live peak inside a phase is far above any boundary sample. heapTotal
-  // does not shrink between collections, so its max bounds the live peak from above; a tighter limit makes V8 commit
-  // less, so the derived limit descends run by run instead of aborting.
+  // W1-T14713: `heapTotal` bounds the live peak. Boundary samples of `heapUsed` missed peaks that aborted children.
   const committedBytes = heap.committedBytes ?? (() => process.memoryUsage().heapTotal);
   let peakHeapCommittedMb = recordedChildState(statePath, runId).kept?.peakHeapCommittedMb ?? 0; // the run's, over its attempts
   let step: string | undefined;
@@ -5152,16 +4977,10 @@ export function measurementCadenceChildAttempt(statePath: string, runId: string)
 /** deploy/entrypoint.sh's global helper, verbatim: it names GH_TOKEN, which the shell git runs expands at call time. */
 export const ENV_TOKEN_CREDENTIAL_HELPER = '!f() { echo username=x-access-token; echo "password=$GH_TOKEN"; }; f';
 
-/**
- * W1-T14537: the child's git asks the daemon's git credential socket (W1-T5115) at the moment git calls the helper.
- * The child renews GH_TOKEN on a timer on its own loop, and a long synchronous stretch blocks that timer: on 2026-11-23
- * a child's sync `git fetch` of the ops checkout ran seven minutes past its token's expiry and failed. The socket mints
- * on the daemon's socket thread, so neither process's blocked loop reaches git. The wiring is git's env form of `-c`,
- * which every git the child spawns inherits, and nothing is written to a checkout: reset, `useHttpPath` (the mint scopes
- * to the request's repository), the socket helper, then {@link ENV_TOKEN_CREDENTIAL_HELPER}. git asks that one only when
- * the socket answers nothing (a daemon restart, a refused mint): the env path this replaces, as the fallback.
- * Every value is a socket path or a helper command, never a credential. No socket: nothing is added.
- */
+/** W1-T14537: git asks the daemon socket (W1-T5115) at call time because synchronous work can delay child token renewal.
+ * Git inherits the in-memory helper config without checkout writes. Reset helpers, scope by HTTP path,
+ * ask the socket, then fall back to {@link ENV_TOKEN_CREDENTIAL_HELPER} if it returns nothing.
+ * Config values carry commands and a socket path. Without a socket, keep the existing config. */
 export function measurementCadenceChildGitCredentialEnv(base: NodeJS.ProcessEnv, socketPath: string | undefined): Record<string, string> {
   if (socketPath === undefined) return {};
   const inherited = Number(base.GIT_CONFIG_COUNT ?? 0);
