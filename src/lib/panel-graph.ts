@@ -2279,10 +2279,19 @@ function prepareInboxPass(
 export function projectInboxPlan(deps: Pick<PanelGraphDeps, "ledgerPath" | "statusGithub" | "inboxReferentPlan">, plan: Plan,
   ledgerLines?: LedgerLines, readProposals?: () => readonly Proposal[]) {
   let openPrs: readonly PrRef[] | undefined;
+  let openBatch: readonly PrRef[] | null | undefined;
   let mergedPrs: PrRef[] | null | undefined;
   const source = deps.statusGithub;
   const github = readProposals && deps.inboxReferentPlan && source.listMergedHeadBranches
-    ? { ...source, listMergedHeadBranches: () => mergedPrs === undefined ? (mergedPrs = source.listMergedHeadBranches!()) : mergedPrs }
+    ? { ...source,
+      listMergedHeadBranches: () => mergedPrs === undefined ? (mergedPrs = source.listMergedHeadBranches!()) : mergedPrs,
+      ...(source.listOpenHeadBranches ? { listOpenHeadBranches: () => {
+        if (openBatch === undefined) {
+          openBatch = source.listOpenHeadBranches!();
+          if (openBatch) openPrs = openBatch;
+        }
+        return openBatch;
+      } } : {}) }
     : source;
   const statusDeps = { ledgerPath: deps.ledgerPath, github,
     writeCreditStore: SERVE_KEEPS_CREDITS_IN_MEMORY, ...(ledgerLines === undefined ? {} : { readLedger: () => ledgerLines }) };
