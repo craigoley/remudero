@@ -92,6 +92,10 @@ test("a read that did not finish, and a gate posted by a job that may still run,
   await posted.read([gate]);
   assert.equal(posted.asked.length, 4, "the job behind a posted gate may still be writing its log");
   for (const r of [empty, noAnnotations, overLimit, posted]) assert.equal(r.kept.size, 0);
+  // Positive control: the same reader keeps a job that did finish.
+  await posted.read([job(37)]);
+  await posted.read([job(37), gate]);
+  assert.deepEqual(posted.asked.slice(4), ["annotations 37", "log 37", "annotations 35", "log 35"]);
 });
 
 test("the store of finished jobs is bounded, and drops the one used longest ago", async () => {
