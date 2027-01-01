@@ -121,6 +121,8 @@ export interface InstallationBudget {
   noteThrottle(reason: "share" | "reserve" | "refused"): void;
   /** The allowance of the latest reading, or undefined when there is no limit. */
   allowance(): number | undefined;
+  /** The current allowance less reads claimed since that reading, or undefined when there is no limit. */
+  remainingAllowance(): number | undefined;
   /** Drain throttle evidence recorded by any thread sharing this budget. */
   takeThrottleRows(): GithubBudgetThrottledRow[];
   /** W1-T12555: the state a worker thread joins; undefined for an unconfigured or unshared budget. */
@@ -384,6 +386,11 @@ export function createInstallationBudget(opts: {
     allowance() {
       const reading = current();
       return consumers === undefined || reading === undefined ? undefined : allowanceOf(reading, consumers);
+    },
+    remainingAllowance() {
+      const { reading, reads } = snapshot();
+      if (consumers === undefined || reading === undefined || reading.reset * 1000 <= opts.clock.now()) return undefined;
+      return Math.max(0, allowanceOf(reading, consumers) - reads);
     },
     threadInput() {
       return opts.sharedState === undefined || consumers === undefined
