@@ -243,3 +243,23 @@ test("W1-T19855: the compressed file keeps its executable tokens", (t) => {
   const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
   assertSameTokens(executableTokens(source), executableTokens(before), "worker executable tokens match the PR base");
 });
+
+test("W1-T20646: comment compression preserves executable code", (t) => {
+  const sourcePath = "src/lib/worker.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before), "worker executable tokens match the PR base");
+  const oldComments = countCommentLines(before, sourcePath).comments;
+  const comments = countCommentLines(source, sourcePath).comments;
+  assert.ok(comments < oldComments, `comment lines must decrease from ${oldComments}, observed ${comments}`);
+  t.diagnostic(`comment lines: ${oldComments} -> ${comments}`);
+});
+
+test("W1-T20646: the compressed file keeps its executable tokens", () => {
+  const sourcePath = "src/lib/worker.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before), "worker executable tokens match the PR base");
+});

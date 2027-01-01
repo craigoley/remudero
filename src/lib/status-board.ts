@@ -77,6 +77,7 @@ import {
   parseDraftCache,
   parseProposalRegistry,
   PROPOSAL_VERDICT_STEPS,
+  readOriginMainSha,
   refusalReason,
   warmAnchorGrepCache,
   warmedAnchorGrep,
@@ -679,8 +680,8 @@ export interface StatusBoardDeps {
   resolveSupervisorIntervalS?: () => number | undefined;
   /** Ledger reader; defaults to status.ts's real `readLedgerLines`. */
   readLedger?: LedgerReader;
-  /** LOCAL (no-fetch) resolution of `origin/main`'s sha — offline-safe by construction. Defaults to `git rev-parse
-   *  origin/main` in `repoDir`; returns `undefined`, never throws, when it cannot be resolved. */
+  /** Local resolution of `origin/main`'s SHA from `repoDir`'s ref files. Defaults to {@link readOriginMainSha},
+   *  which returns `undefined` when the ref cannot be resolved. */
   resolveOriginMainSha?: (repoDir: string) => string | undefined;
   /** Clock; defaults to `Date.now`. Injectable so a test can assert an exact age. */
   now?: () => number;
@@ -739,13 +740,7 @@ export interface StatusBoardDeps {
 
 function defaultResolveOriginMainSha(repoDir: string): string | undefined {
   try {
-    const sha = execFileSync("git", ["-C", repoDir, "rev-parse", "origin/main"], {
-      encoding: "utf8",
-      stdio: ["ignore", "pipe", "ignore"],
-    })
-      .toString()
-      .trim();
-    return /^[0-9a-f]{7,40}$/i.test(sha) ? sha : undefined;
+    return readOriginMainSha(repoDir);
   } catch {
     return undefined;
   }

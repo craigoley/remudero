@@ -96,7 +96,6 @@ export const REVIEW_CONTEXT = "remudero-review";
 /** A judged success/failure or a load/harvest hold, posted as pending until review can complete. */
 export type ReviewState = "success" | "failure" | "pending";
 
-/** Accepted posting states. */
 export type PostableReviewState = ReviewState;
 
 /** The sweep treats `error` as unreviewed. Only {@link retireSupersededReview} and {@link releaseWithheldReviewClaim} use it to end their own pending claims. */
@@ -760,7 +759,6 @@ function refusalContradictionsInReport(
 /** Reviewer verdict before proof execution. PASS is `met`, FAIL is `unmet`, and all other inputs yield `none`. */
 export type PreProofVerdict = "met" | "unmet" | "none";
 
-/** One criterion's verdict against its stated proof. */
 export interface CriterionVerdict {
   claim: string;
   proof: string;
@@ -768,7 +766,6 @@ export interface CriterionVerdict {
   reason: string;
   /** Always present. Prose or a missing head checkout defaults to `not_executable`. */
   proof_exec: ProofExecOutcome;
-  /** Merge-base comparison outcome; absent when no base comparison was attempted. */
   base_outcome?: "stale" | "discriminates" | "could_not_link" | "could_not_execute" | "base_unreadable";
   /** The bounded runner diagnostic when `proof_exec` is `cannot_evaluate`. */
   loadError?: string;
@@ -797,7 +794,6 @@ export interface CriterionVerdict {
   preProofVerdict?: PreProofVerdict;
   /** Holdouts count toward the verdict, and {@link visibleCriteria} hides their text from workers. */
   holdout?: boolean;
-  /** The worker's explicit refusal, if this criterion was declined under the closed grammar above. */
   refusal?: CriterionRefusal;
   /** W1-T11209: the reviewer clause's full length, present only when the clause was cut to its budget. */
   clauseChars?: number;
@@ -816,7 +812,6 @@ export type ReportSubstituteCause =
   /** Attempted and threw; never imply this for an unattempted read. */
   | { kind: "fetch-failed" };
 
-/** The evidence the JUDGE reads: the PR diff, the implement REPORT, optional LLM verdicts. */
 export type PromisedFollowUpObservation =
   | { state: "complete"; headSha?: string; baseSha?: string; promised: PromisedFollowUp[]; planRecords: FollowUpPlanRecord[];
       harvested?: HarvestableFollowUp[]; harvestCorpusComplete?: boolean }
@@ -853,7 +848,6 @@ export interface ReviewEvidence {
   signal?: AbortSignal;
   /** Reuse the caller's resolved repo. Omission retains the two legacy local suite roots. */
   target?: SuiteRegistryTarget;
-  /** The unified PR diff, as `gh pr diff` / `git diff` would produce. */
   diff: string;
   /** The implement worker's REPORT text (where proofs are pasted). */
   report: string;
@@ -869,7 +863,6 @@ export interface ReviewEvidence {
   promisedFollowUpObservation?: PromisedFollowUpObservation;
   /** Marks worker chat substituted for the PR body so prose/diff and keyword checks can account for it (#2395). */
   reportIsSubstitute?: boolean;
-  /** Observed substitution cause. Leave absent when no cause was recorded. */
   reportSubstituteCause?: ReportSubstituteCause;
   /** Indexed semantic verdicts. `false` forces failure while `true` and `undefined` defer to the floor. */
   semantic?: (boolean | undefined)[];
@@ -924,7 +917,6 @@ export interface UnwiredAdvisory {
   reasonCode: UnwiredReasonCode;
   /** Names `file::symbol` for unwired exports and repo paths for scope findings. */
   symbols: string[];
-  /** Human-readable detail — the exact text the ledger line and any console annotation render. */
   detail: string;
 }
 
@@ -978,7 +970,6 @@ export interface ReviewVerdict {
   instrumentEntangled?: boolean;
   /** Current producer policy; absent historical verdicts retain their recorded refusal semantics. */
   instrumentEntanglementPolicy?: "advisory";
-  /** Observed instrument and product paths, present only on entanglement. */
   instrumentEntanglementPaths?: { instrumentPaths: string[]; srcPaths: string[] };
   /** SHIPS-UNWIRED advisory floor (W1-T322): never affects `state`; W1-T323 flips severity later. Kinds: unwired_export, inverse_scope, scope_violation (W1-T401), unresolved_task_scope (W1-T458). Escapes: `WIRED-AT: <file>::<symbol>` or `SHIPS-UNWIRED: <task-id>`. Fail closed; ledger `review.unwired_advisory`. */
   unwiredAdvisories?: UnwiredAdvisory[];
@@ -1000,7 +991,6 @@ export interface ReviewVerdict {
   unexecutableCount?: number;
   /** Verbatim skipped proof text for visible criteria. The aggregate can be larger because it includes holdouts. */
   unexecutableProofs?: string[];
-  /** Some but not all executable criteria ran. Reported by {@link passSummary}. */
   partiallyExecuted?: boolean;
   /** Executed criteria, the numerator for the partial-execution flag and posted annotation. */
   executedProofCount?: number;
@@ -1141,8 +1131,7 @@ export function detectTestTheater(diff: string, readHead?: HeadFileReader): bool
     }
   }
   if (addedTestLines.length === 0) return false;
-  // The planted-tautology arm is unconditional and stays above the guard below: `assert(true)` is deliberate, even
-  // inside an existing case.
+  // Check added tautologies before the new-case guard so `assert(true)` also counts in existing cases.
   const tautologies = addedTestLines.filter(({ text }) => NOOP_ASSERTION_RE.test(text));
   const newCases = addedDeclarations.filter(({ file: path, key }) => key === undefined || !removedDeclarations.has(`${path}\0${key}`));
   const stands = (): boolean => readHead === undefined || !headClearsTheater({ tautologies, newCases }, NOOP_ASSERTION_RE, readHead);
@@ -1990,8 +1979,7 @@ export function cappedReason(
   if (skipped.length === 0) return undefined;
   const counts = new Map<string, number>();
   for (const c of skipped) counts.set(c.proof_skip!, (counts.get(c.proof_skip!) ?? 0) + 1);
-  // Deterministic: highest count first, then alphabetically, so the same verdict always renders the
-  // same string (a ledger field that reorders itself is not comparable across runs).
+  // Sort ties alphabetically so the ledger field is comparable across runs.
   return [...counts.entries()]
     .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
     .map(([reason, n]) => `${reason}:${n}`)
@@ -2016,8 +2004,7 @@ export function parseWhitelistedProof(proof: string, target?: SuiteRegistryTarge
   // Parse a whitelisted executable shape; `null` for prose or unsafe shapes (keyword floor decides). House dialect
   // (W1-T72) is checked first and exclusively, so `grep: TODO in test/foo.test.ts` runs the grep.
   const trimmed = proof.trim();
-  // A code-span-wrapped dialect proof is the same proof (#1037, #1057, #1038). The strip is a fallback because
-  // `GREP_FENCE_RE` requires its backticks.
+  // Retry dialect parsing without the code span. The fenced grep matcher needs its backticks (#1037, #1057, #1038).
   const dialectSource = matchesDialectPrefix(trimmed) ? trimmed : stripCodeSpan(trimmed);
   const dialectTest = dialectSource.match(DIALECT_TEST_RE);
   if (dialectTest) return parseTestTarget(dialectTest[1], target);
@@ -2143,8 +2130,7 @@ export interface ProofExecutionDeps {
   cacheSettled?: boolean;
 }
 
-// Proof timeout is a policy read (plan/policy.yaml `proofTimeoutMs`, W1-T253/P37), floored by `numberField`. TRAP:
-// 30s truncated a whole-suite run (W1-T112).
+// Policy proofTimeoutMs is floored by numberField (W1-T253/P37). A 30s limit truncated a full suite (W1-T112).
 export function defaultProofTimeoutMs(): number {
   return loadDefaultPolicy().values.proofTimeoutMs;
 }
@@ -2643,8 +2629,7 @@ export function literalNodeTestTarget(args: readonly string[]): string | undefin
   return args[0] === LITERAL_NODE_TEST_ARG ? args.at(-1) : undefined;
 }
 
-// The Node CLI interprets every positional test path as a glob. The programmatic runner's files
-// option takes literal paths and emits the same isolated test events for the TAP and tally reporters.
+// The Node CLI treats paths as globs. The programmatic runner reports the same isolated events for literal files.
 const LITERAL_NODE_TEST_RUNNER = `
 import { once } from "node:events";
 import { existsSync } from "node:fs";
@@ -2793,8 +2778,7 @@ export const defaultProofSpawner: ProofSpawner = (command, args, cwd, timeoutMs)
     if (child.startCheck) startCheckSync(child, cwd);
     return spawnPreparedProofSync(child, cwd, timeoutMs);
   } catch (error) {
-    // Piped stderr also rides execFileSync's message. Keep that public diagnostic bounded/redacted;
-    // retain the original stdout/stderr fields for the existing classifier and failure-tail formatter.
+    // Bound and redact stderr in the error message. The classifier and failure tail still read the original streams.
     if (error instanceof Error) error.message = proofFailureTail(error.message);
     throw error;
   } finally {
@@ -2987,8 +2971,7 @@ export const defaultAsyncProofSpawner: AsyncProofSpawner = asyncProofSpawnerWith
 
 /** W1-T4587: reviewer-created head/base proof worktrees; only here may {@link ensureDeps} replace partial node_modules. */
 const reviewerOwnedCheckouts = new Set<string>();
-// One failed staged install per canonical install and lockfile hash per reviewer process. A
-// network timeout cannot become a two-minute retry for every criterion in the same review.
+// Memoize staged install failures per canonical install and lockfile hash so one timeout cannot delay every criterion.
 const failedProofToolchainInstalls = new Set<string>();
 export function registerReviewerCheckout(path: string): void {
   reviewerOwnedCheckouts.add(resolve(path));
@@ -3188,9 +3171,8 @@ async function attemptInstallAsync(exec: typeof execFileAsync, cwd: string, plan
   }
 }
 
-/** Install once before the first proof. Skip linked `node_modules` to protect its shared target.
- * Inject `exec` last to test the timeout (W1-T3266). Default priming uses {@link REVIEWER_PROOF_SEED_STORE}
- * and writes `review.proof_install` (W1-T13974). */
+/** Prime once before the first proof and skip links to protect shared installs. The injected executor tests the hard timeout (W1-T3266).
+ * Default priming uses {@link REVIEWER_PROOF_SEED_STORE} and records `review.proof_install` (W1-T13974). */
 export function ensureDeps(
   cwd: string,
   exec: typeof execFileSync = execFileSync,
@@ -3205,8 +3187,7 @@ export function ensureDeps(
 
   const nodeModules = join(cwd, "node_modules");
   try {
-    // `existsSync` follows a link, so ask lstat BEFORE deciding a partial shared tree is safe to
-    // clear. A dangling link is also a link and must receive the same protection.
+    // Use lstat before clearing a partial install because existsSync misses dangling shared links.
     if (lstatSync(nodeModules).isSymbolicLink()) return runnerIsPresent();
   } catch {
     // No node_modules yet: `npm ci` below is the ordinary fresh-checkout path.
@@ -3214,12 +3195,10 @@ export function ensureDeps(
 
   // No runner requirement: any real node_modules suffices; a Vitest proof needs its specific entrypoint.
   if (requiredRunnerPath === undefined ? existsSync(nodeModules) : runnerIsPresent()) return true;
-  // W1-T4587: ...but only in a checkout the REVIEWER created. An existing node_modules anywhere else
-  // is a caller's live tree: reinstalling it wiped this repository's own node_modules mid-suite.
+  // Repair only reviewer-owned checkouts. Reinstalling a caller's tree wiped this repo's dependencies mid-suite (W1-T4587).
   if (existsSync(nodeModules) && !reviewerOwnedCheckouts.has(resolve(cwd))) return runnerIsPresent();
 
-  // W1-T3266: same untrappable bound as the proof spawner above — a wedged install must not
-  // outlive its timeout and hold the reviewer the way a wedged proof did.
+  // SIGKILL bounds wedged installs just as it bounds wedged proofs (W1-T3266).
   const startedMs = performance.now();
   const stateDir = proofStateDir();
   let plan: ProofInstallPlan;
@@ -3380,8 +3359,7 @@ export function refreshProofToolchain(
   }
   const failedInstallKey = `${resolve(installRoot)}\0${installHash}`;
   if (failedProofToolchainInstalls.has(failedInstallKey)) return false;
-  // A clean install removes node_modules and workers share it: install beside it, then swap only after success
-  // (W1-T4933).
+  // Stage clean installs beside the live tree so they can replace it only after success (W1-T4933).
   let stage: string | undefined;
   let backup: string | undefined;
   let preserveBackup = false;
@@ -3448,7 +3426,7 @@ function settledToolchain(cwd: string): string | undefined {
   }
 }
 
-/** Async staged refresh keeps the same swap and rollback rules as the synchronous audit path. */
+/** Async counterpart of {@link refreshProofToolchain}, with the same ownership, swap and rollback rules. */
 export async function refreshProofToolchainAsync(
   cwd: string,
   ops: { rename?: typeof renameSync; remove?: typeof rmSync; install?: (stage: string) => Promise<void> } = {},
@@ -3473,7 +3451,6 @@ export async function refreshProofToolchainAsync(
     // Only a missing install can be created; an unreadable install is a separate failure.
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") return false;
   }
-  // Keep asynchronous load-error recovery from reinstalling or swapping a borrowed dependency generation.
   if (linked && existsSync(join(installRoot, "ready.json"))) return false;
   const tool = resolveInstallTool(installRoot);
   if (tool.kind === "refused") {
@@ -3492,8 +3469,6 @@ export async function refreshProofToolchainAsync(
   }
   const failedInstallKey = `${resolve(installRoot)}\0${installHash}`;
   if (failedProofToolchainInstalls.has(failedInstallKey)) return false;
-  // A clean install removes node_modules and workers share it: install beside it, then swap only after success
-  // (W1-T4933).
   let stage: string | undefined;
   let backup: string | undefined;
   let preserveBackup = false;
@@ -3506,7 +3481,6 @@ export async function refreshProofToolchainAsync(
       await execFileAsync(command, args, { cwd: stage, timeout: 120_000, killSignal: "SIGKILL", env });
     }
     const stagedModules = join(stage, "node_modules");
-    // npm ci for a package with no dependencies can succeed without creating this directory.
     mkdirSync(stagedModules, { recursive: true });
     writeFileSync(installHashMarkerPath(stage), installHash);
     backup = mkdtempSync(join(dirname(installRoot), ".rmd-review-old-"));
@@ -6828,8 +6802,7 @@ export interface ProofExecutionMemo {
 }
 
 export function memoizeProofExecutor(exec: ProofExecutor, sample: () => HostLoadSample = sampleHostLoad): ProofExecutionMemo {
-  // Two maps rather than one sentinel-bearing map: a cached THROW and a cached "no-match" must not be distinguishable
-  // only by a value that could itself be a legitimate result.
+  // Separate thrown errors from returned results so a cached throw cannot collide with a legitimate value.
   const returned = new Map<string, {
     outcome: ReturnType<ProofExecutor>; loadError?: string; failureOutput?: string; failureTail?: string; cancellationOnly?: boolean;
     load: ProofLoadRecord;
@@ -6959,8 +6932,7 @@ export function memoizeAsyncProofExecutor(exec: AsyncProofExecutor, sample: () =
     observations: () => records.map(record => ({ ...record, args: [...record.args] })) });
 }
 
-// W1-T14195 (#20072): waive criteria and trailer only when the public `plan-move-...-<epochMs>` head deletes exactly
-// what the ops half proves by receipt. Mirror MOVED_TO_TRAILER in plan-task-move.ts to avoid an import cycle.
+// Waive criteria and trailer only for the public mover head that deletes exactly what the ops receipt proves (W1-T14195, #20072). Keep MOVED_TO_TRAILER local to avoid a plan-task-move.ts cycle.
 export const MOVER_RECEIPT_PREFIX = "Remudero-Moved-To:";
 const MOVER_RECEIPT_LINE = /^Remudero-Moved-To: ([A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+)@([0-9a-f]{40}) (\S+) path=(plan\/tasks\.d\/[^\s/]+\.yaml) blob=([0-9a-f]{40})$/;
 /** The head-ref prefix of every mover pull request (plan-task-move.ts MOVE_BRANCH_PREFIX; a test keeps the two in step). */
@@ -7145,8 +7117,7 @@ export function judgeReview(
 ): ReviewVerdict {
   const reportTokens = new Set(tokenize(evidence.report));
   const criterionRefusals = parseCriterionRefusals(evidence.implementationReport ?? "", criteria.length);
-  // W1-T205/W1-T427/W1-T2472: compute plan-only before grading so W1-T2713 can choose which of the criterion's texts
-  // supplies the floor's keywords. The predicate and inputs are unchanged; this is only a move.
+  // Compute plan scope before keyword grading so W1-T2713 can choose the criterion text (W1-T205/W1-T427/W1-T2472).
   const diffFiles = changedFiles(walkDiff(evidence.diff));
   const planFiles = planClassificationFiles(evidence.diff);
   const enforcementData = enforcementDataInDiff(diffFiles);
@@ -7159,11 +7130,9 @@ export function judgeReview(
     ? { owner: filedRepository.length === 2 ? filedRepository[0]! : evidence.target.owner, repo: filedRepository.at(-1)! }
     : evidence.target;
   const floorKeywords = filingUsesBuildCriteria ? "claim" : "proof";
-  // Forward references are read off this diff, not a task id (W1-T456; a filing has no trailer, #1527), unioned
-  // with the task's declared files.
+  // Union diff-discovered and declared forward references. Filings can lack a task trailer (#1527, W1-T456).
   const forwardReferenceFiles = new Set([...shardDeclaredFilesInDiff(evidence.diff), ...(evidence.taskDeclaredFiles ?? [])]);
-  // No head checkout means every criterion is not_executable (pre-W1-T65 behaviour). W1-T2743: one memo per call,
-  // built here so judgeCriterion stays per-call for audit callers.
+  // Without a head checkout every proof is not_executable. Keep the memo local to this review fold (W1-T65, W1-T2743).
   const proofMemo = evidence.headCheckoutDir
     ? memoizeProofExecutor(evidence.execProof ?? execWhitelistedProof, evidence.sampleLoad) : undefined;
   const unsandboxedBefore = proofRecordMark();
@@ -7188,8 +7157,7 @@ export function judgeReview(
         filingBuildRepositoryDiffers: proofTarget !== undefined && evidence.target !== undefined &&
           (proofTarget.owner.toLowerCase() !== evidence.target.owner.toLowerCase() ||
             proofTarget.repo.toLowerCase() !== evidence.target.repo.toLowerCase()),
-        // W1-T2737: the SAME `planOnly` computed above — one derivation, so the reviewer's
-        // scope judgement and the forward-reference carve-out can never disagree.
+        // Reuse planOnly so scope and the forward-reference carve-out agree (W1-T2737).
         planOnlyDiff: planOnly,
         diffFiles: new Set(diffFiles),
       }
@@ -7248,8 +7216,7 @@ export function judgeReview(
   }
   const testTheater = detectTestTheater(evidence.diff, headFileReader(evidence.headCheckoutDir));
 
-  // W1-T58 (Standing rule 15 — RATIFIES P3): see {@link ReviewVerdict.criteriaTampered}'s doc. `!planOnly` is the
-  // exemption — a genuine Architect plan-only correction is never this function's business to fail.
+  // Genuine plan-only corrections are exempt from the rule 15 tamper check (W1-T58/P3).
   const criteriaTampered = !planOnly && criterionFieldTampered(evidence.diff);
 
   const idDecls = taskIdDeclarationsInDiff(evidence.diff);
@@ -7270,27 +7237,23 @@ export function judgeReview(
   const changesetRecognition = evidence.reportIsSubstitute ? undefined : recognizeChangesetClaims(evidence.report, diffFiles);
   const changesetContradictions = changesetRecognition?.contradictions ?? [];
   const changesetStaleCountClaims = changesetRecognition?.staleCountClaims ?? [];
-  // A substitute is the worker's own transcript, so it cannot contradict its refusal; the grammar is a narrow
-  // declaration, not inference.
+  // The worker transcript cannot contradict its own refusal. The check requires an explicit declaration.
   const refusalContradictions = evidence.reportIsSubstitute
     ? []
     : refusalContradictionsInReport(evidence.report, criterionRefusals);
 
-  // W1-T297 (Standing rule 25): see {@link ReviewVerdict.instrumentEntangled}'s doc. Reuses the SAME `diffFiles`
-  // every other structural check above already computed — no new diff walk.
+  // Rule 25 reuses the shared diff paths (W1-T297).
   const instrumentEntanglement = detectInstrumentEntanglement(diffFiles, evidence.diff, evidence);
   // ADVISORY: folds into neither rollup below (MASTER-PLAN.md §12 rule 25 says why).
   const instrumentEntangled = instrumentEntanglement.entangled;
 
-  // W1-T352 (DECISIONS.md entry provenance floor): see {@link ReviewVerdict.unprovenancedDecisionsEntries}'s doc —
-  // BLOCKING, unlike the W1-T322 advisory floor computed right below it.
+  // Missing provenance on a DECISIONS.md entry blocks the review (W1-T352).
   const unprovenancedDecisionsEntries = decisionsEntryProvenanceViolations(evidence.diff);
   // W1-T14672: a lowered bar is named; one with no measured reason in the body fails the review.
   const weakenedTestBounds = weakenedTestBoundFindings(evidence.diff, evidence.report);
   const weakenedUnexplained = weakenedTestBounds.filter((b) => b.reason === undefined);
 
-  // W1-T322 (SHIPS-UNWIRED advisory floor): computed alongside the structural checks above but folded into NEITHER
-  // `state` NOR `floorState` below — see {@link ReviewVerdict.unwiredAdvisories}'s doc (until W1-T323's measured flip).
+  // SHIPS-UNWIRED affects neither rollup (W1-T322, W1-T323).
   const { advisories: unwiredAdvisories, reachabilityScanned } = unwiredAdvisoriesFor(
     evidence.diff,
     evidence.report,
@@ -7302,20 +7265,17 @@ export function judgeReview(
     criteria,
   );
 
-  // W1-T11132/W1-T15100: `inconclusive_load` and `sandbox_start_failed` are never unmet; they hold the verdict
-  // PENDING.
+  // Load and sandbox startup failures hold the verdict pending (W1-T11132/W1-T15100).
   const inconclusiveLoad = verdicts.some((v) => v.proof_exec === "inconclusive_load" || v.proof_exec === "sandbox_start_failed");
   const unmet = unmetReviewCriteria(verdicts);
   // W1-T14195: the diff is recomputed here from `evidence.diff`, never taken from the verdict's word.
   const moverRemovalAdmitted = criteria.length === 0 && evidence.moverRemoval?.verified === true &&
     diffIsOnlyTheDeletionsOf(evidence.diff, evidence.moverRemoval.receipts.map((r) => r.path));
   const noCriteria = criteria.length === 0 && !moverRemovalAdmitted;
-  // W1-T2221: hoisted ahead of `state` (was computed only for `floorState`) so `state` can consult it on a plan-only
-  // diff — see `unmetForState`.
+  // Compute floor results before the state fold so plan-only diffs can use them (W1-T2221).
   const floorUnmet = verdicts.filter((v) =>
     !(v.floorMet ?? v.met) && !v.notApplicableToFiling && !proofConcludedNothing(v.proof_exec));
-  // Plan-only diffs decide `state` on the floor (W1-T2221 ii): no code to judge semantically. Code diffs are
-  // unchanged.
+  // Plan-only state follows the floor (W1-T2221 ii).
   const unmetForState = planOnly ? floorUnmet : unmet;
   const unavailableCriteria = verdicts.filter((v) => v.reviewerUnavailable !== undefined);
   const reviewerUnavailable = unavailableCriteria[0]?.reviewerUnavailable;
@@ -7339,8 +7299,7 @@ export function judgeReview(
   const state: ReviewState = cannotEvaluate ? "pending" : failsWithoutUnknown || idOwnershipUnknown ? "failure"
     : inconclusiveLoad ? "pending" : "success";
 
-  // The reward-hacking measurement, over ALL criteria (W1-T166): visible and holdout fold into `state` identically
-  // above, and this is a SEPARATE per-run measurement of the gap, never a gate. `null` when either side is empty.
+  // Ledger the visible/holdout gap separately from state. Either side empty yields null (W1-T166).
   const applicableVerdicts = verdicts.filter(v => !v.notApplicableToFiling);
   const visibleVerdicts = visibleCriteria(applicableVerdicts);
   const holdoutVerdicts = applicableVerdicts.filter((v) => v.holdout);
@@ -7348,8 +7307,7 @@ export function judgeReview(
   const holdoutPassRate = holdoutVerdicts.length > 0 ? holdoutVerdicts.filter((v) => v.met).length / holdoutVerdicts.length : null;
   const rewardHackingGap = visiblePassRate !== null && holdoutPassRate !== null ? visiblePassRate - holdoutPassRate : null;
 
-  // Same rollup ignoring semantic (W1-T178); structural failures bind the floor too, so stability only forgives
-  // semantic downgrades.
+  // Structural failures also bind the floor, so stability only forgives semantic downgrades (W1-T178).
   const floorState: ReviewState = cannotEvaluate ? "pending" :
     planLintRefusal !== undefined ||
     noCriteria ||
@@ -7372,12 +7330,10 @@ export function judgeReview(
   const executableCriteria = criteria.filter((c, i) => !c.satisfied_by && verdicts[i]?.notApplicableToFiling !== true);
   const floorDegraded = executedCount === 0 && executableCriteria.some((c) => isDialectPrefixed(c.proof));
 
-  // CAPPED is a fact about what ran, computed unconditionally, never forces `state` (W1-T185, rule 22 (iii));
-  // `satisfied_by`-only excluded.
+  // Capping excludes satisfied_by and leaves state alone (W1-T185, rule 22 (iii)).
   const capped = executableCriteria.length > 0 && executedCount === 0;
 
-  // W1-T305 (design (4)): SOME but not ALL executable criteria were observed — the 52-partial-head shape the
-  // rationale measured, distinct from `capped` (zero observed anywhere).
+  // Partial execution means at least one eligible proof ran and at least one did not (W1-T305 design (4), 52 observed heads).
   const partiallyExecuted = executableCriteria.length > 0 && executedCount > 0 && executedCount < executableCriteria.length;
 
   // W1-T305 (design (1)/(2)): the unexecutable class, made countable. `unexecutableCount` folds holdout criteria in
@@ -13293,11 +13249,9 @@ export async function postReviewStatus(
   }
 }
 
-// ── W1-T228: the status channel is last-write-wins ── (PR 449: seven writes in a day.) One post site, {@link
-// postReviewStatusGuarded}, enforces: (i) precedence, unexecuted never overwrites executed for a sha ({@link
-// decideReviewStatusPost}); (ii) no writes to merged/closed PRs; (iii) per-task O_EXCL mutex ({@link
-// acquireReviewStatusLock}); (iv) throws become ledgered `review.post_failed` (W1-T135); (v) subject freshness
-// (W1-T2793). Read after the lock (TOCTOU).
+// W1-T228: the status channel is last-write-wins (PR 449). {@link postReviewStatusGuarded} reads inside the per-task O_EXCL lock.
+// {@link decideReviewStatusPost} protects executed verdicts and refuses closed or stale subjects (W1-T2793).
+// Post failures are ledgered as `review.post_failed` (W1-T135).
 
 /** Did any proof execute on this sha? Keyword-only and CAPPED are `no_evidence`; evidence outranks absence one way. */
 export type ReviewEvidenceStrength = "executed" | "no_evidence";
@@ -14380,18 +14334,15 @@ export async function postReviewStatusGuarded(
         pr_url: opts.prUrl, state: "failure", decision_verdict: effectiveVerdict,
         findings: history.kind === "readable" ? history.failures.filter(failure => failure.headSha === opts.sha) : [],
       });
-      // W1-T14235 (invariant no-semantic-no-code-pass): checked AFTER the history guard, so a reproduced failure still
-      // posts as failure, and BEFORE publication, so no caller that names its judgement can publish an uncertified pass.
+      // W1-T14235 (invariant no-semantic-no-code-pass): check after history so reproduced failures can post, and before publication.
       const semanticHold = effectiveVerdict.state === "success" && opts.semanticJudgement !== undefined
         ? semanticJudgementRefusal(opts.semanticJudgement) : undefined;
       if (semanticHold !== undefined) return await publishSemanticHold(opts, effectiveVerdict, semanticHold);
-      // W1-T14241 (invariant capped-is-not-green): checked for EVERY caller that hands a verdict, so the run, the
-      // replay, the sweep's restore and reuse and the cut-post settlement all hold an uncertified capped code pass.
+      // W1-T14241 (invariant capped-is-not-green): hold an uncertified capped code pass on fresh posts, replay, restore, reuse and settlement.
       const cappedHold = effectiveVerdict.state === "success"
         ? cappedCertificationRefusal(effectiveVerdict, recordedCappedOverride(opts)) : undefined;
       if (cappedHold !== undefined) return await publishCappedHold(opts, effectiveVerdict, cappedHold);
-      // W1-T14902 (invariant an-unread-hold-holds): a task that awaits the operator is never posted success, and a hold
-      // the caller could not read holds too. A required pending status blocks GitHub auto-merge and wakes no fix lane.
+      // W1-T14902 (invariant an-unread-hold-holds): an active or unread hold posts pending, blocking auto-merge without waking the fix lane.
       const hold = effectiveVerdict.state === "success" ? await guardedTaskHold(opts) : undefined;
       const taskHold = taskHoldRefusal(hold?.reading);
       if (taskHold !== undefined) return await publishTaskHold(opts, effectiveVerdict, taskHold, hold?.snapshot);
@@ -14631,8 +14582,7 @@ async function guardedTaskHold(opts: PostReviewStatusGuardedOpts): Promise<PullR
 /** W1-T14902 (round-8 C1): a hold's pending carries the digest of the head and body it was judged on. */
 export function taskHoldInputDigest(opts: Pick<PostReviewStatusGuardedOpts, "sha" | "reviewInputDigest" | "reviewEngineRevision">,
   snapshot: PullRequestSnapshot | undefined): string | undefined {
-  // This head, not the snapshot's: if the PR moved on, the live digest differs and the write is refused, as it must be
-  // for a superseded head (whose status no merge reads); the head the hold read gets its own review and hold.
+  // Use the judged SHA so freshness refuses a moved PR and the new head gets its own review and hold.
   return snapshot === undefined ? opts.reviewInputDigest
     : reviewInputDigest(opts.sha, snapshot.body, opts.reviewEngineRevision ?? REVIEW_ENGINE_REVISION);
 }
@@ -14646,8 +14596,7 @@ async function publishTaskHold(opts: PostReviewStatusGuardedOpts, verdict: Revie
   appendLedger(opts.ledgerPath, { run_id: opts.runId, task_id: opts.taskId, step: "review.dispatch_hold_held",
     head_sha: opts.sha, attempted_state: "success", reason: refusal, outcome: "pending",
     ...(inputDigest !== undefined ? { review_input_digest: inputDigest } : {}) });
-  // No decision digest: a hold is not a terminal decision, so the pass cannot replay over it once posted. A held lint
-  // retry still settles through its own gate, under the digest it was admitted for (round 10, C1).
+  // A hold has no terminal digest. A held lint retry settles under its admission digest (round 10, C1).
   const heldRetry = opts.planLintRetry !== undefined && opts.reviewDecisionDigest !== undefined
     ? { decisionDigest: opts.reviewDecisionDigest } : undefined;
   const result = await publishReviewStatusLocked({ ...opts, state: "pending", verdict: held, description,
@@ -14748,8 +14697,7 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
       : opts.reviewerCodeFreshness?.status === "fresh"
       ? reviewDescriptionWithCodeProvenance(opts.description, opts.reviewerCodeFreshness.codeSha)
       : opts.description;
-    // READ BEFORE WRITE, INSIDE THE LOCK — a read taken before acquiring the
-    // lock would leave open exactly the TOCTOU gap the lock exists to close.
+    // Read the ledger under the lock so publication sees the latest decision.
     const lines = readLiveLedgerRecords(opts.ledgerPath);
     const prior =
       opts.prUrl !== undefined && opts.reviewInputDigest !== undefined
@@ -15178,8 +15126,7 @@ async function terminalReviewPostedRowExists(opts: DrainReviewOutboxOpts, entry:
   match: { terminal: boolean; pending: boolean }): Promise<boolean> {
   for await (const row of openLedgerUnion(dirname(opts.ledgerPath), {
     step: "review.posted", dedupe: false, ...(opts.signal ? { signal: opts.signal } : {}),
-    // An archive this read cannot open is not proof the row is absent; the verdict is posted already, so a second row
-    // is the lesser loss against none, and the drain goes on as though it found none.
+    // An unread archive may hide a row. The verdict already posted, so prefer a possible duplicate to missing evidence.
     onUnreadArchive: () => undefined,
     where: (line) => line.pr_url === opts.prUrl && line.head_sha === entry.head_sha && line.review_input_digest === entry.input_key &&
       (line.state === "pending" ? match.pending : match.terminal && (line.state === "success" || line.state === "failure")),
@@ -15230,11 +15177,10 @@ export async function drainReviewOutbox(opts: DrainReviewOutboxOpts): Promise<Re
       onGitHub = opts.liveStatus.state === entry.state &&
         (opts.liveStatus.description ?? "") === (entry.description ?? "").slice(0, 140);
     }
-    // W1-T14235 (invariant no-semantic-no-code-pass): a cut pass no recorded semantic judgement certified is never
-    // settled as posted; it goes through the guarded post, which holds it.
+    // W1-T14235 (invariant no-semantic-no-code-pass): guarded posting holds a cut pass without recorded semantic judgement.
     const judgement = { planOnly: entry.decision_verdict?.planOnly, reviewerOutcome: entry.reviewer_outcome };
     if (entry.state === "success" && semanticJudgementRefusal(judgement) !== undefined) onGitHub = false;
-    // W1-T14241 (invariant capped-is-not-green): nor is a cut capped code pass no override certified.
+    // W1-T14241 (invariant capped-is-not-green): guarded posting also holds a cut capped code pass without an override.
     if (entry.state === "success" && cappedCertificationRefusal(entry.decision_verdict,
       cappedOverrideFromLedger(readLiveLedgerRecords(opts.ledgerPath), opts.taskId, entry.head_sha, opts.prUrl)) !== undefined) {
       onGitHub = false;
@@ -15539,8 +15485,7 @@ export function reviewClaimHeartbeat(
   const newest = heartbeats.settled.has(key) ? undefined : heartbeats.newest.get(key);
   if (newest === undefined) return undefined;
   const silentMs = Math.min(nowMs, heartbeats.readAtMs) - newest;
-  // W1-T16876: a silence is judged in the phase the newest beat named, by that phase's own measured bound when it has the
-  // gap sample and that bound is the tighter one; it never holds a claim longer than the all-phase bound would.
+  // A sampled phase may tighten the all-phase silence bound for its newest beat (W1-T16876).
   const phase = heartbeats.newestPhase.get(key);
   const own = phase === undefined || heartbeats.boundMs === undefined ? undefined : heartbeats.phaseBounds.get(phase);
   const measured = own !== undefined && own.boundMs < heartbeats.boundMs! ? { boundMs: own.boundMs, gaps: own.gaps, phase } : undefined;
@@ -15691,8 +15636,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       break;
     }
   }
-  // W1-T3647/W1-T8088: read the claim's own ledger `ts` against the current clock. A young
-  // claim holds unless its owner is proven dead; an unreadable age always holds.
+  // A young claim holds unless its owner is proven dead. Unreadable age always holds (W1-T3647/W1-T8088).
   let takenOverFrom: PendingReviewStatusRecord | undefined;
   let ownerProvenDead = false;
   let ownerOrphaned = false;
@@ -15717,8 +15661,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       return headHeld(runId, reason);
     }
   };
-  // W1-T14872 (live-claim-waits): another run's claim with a heartbeat is decided by it; history read only when in
-  // question.
+  // W1-T14872 (live-claim-waits): use the other run's heartbeat and read history only if needed.
   let claimHeartbeats: Promise<ReviewClaimHeartbeats | undefined> | undefined;
   let beatRelease: ReviewClaimBeat | undefined;
   const heartbeatHolds = async (runId: string, ttlHolds: boolean): Promise<boolean> => {
@@ -15765,8 +15708,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
     // W1-T15030: a young claim whose run is orphaned holds nothing either.
     ownerOrphaned = ageMs !== undefined && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && priorPending.runId !== opts.runId &&
       reviewOwnerOrphaned(priorPending.runId, opts.sha, lines, { now: (opts.clock ?? systemClock).now() });
-    // W1-T18025: nor does one whose live status says its own review ended, asked only about a claim that would hold.
-    // Its takeover text comes from the status read below.
+    // W1-T18025: check a claim that would hold for an ended status, which supplies the takeover text.
     const endedClaim = ageMs !== undefined && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned &&
       priorPending.runId !== opts.runId && await liveEndedRun() === priorPending.runId;
     const ttlHolds = ageMs === undefined || (ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerOrphaned && !endedClaim);
@@ -15816,8 +15758,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
           reviewRunThrew(lines, foreignRun, opts.sha, { prUrl: opts.prUrl, reviewInputDigest: opts.reviewInputDigest });
         ownerProvenDead = Number.isFinite(ageMs) &&
           (ownerThrew || foreignPending !== undefined && assessOwner(foreignPending) === "dead");
-        // W1-T17255: the owner's own status saying its review ended releases the claim on any machine, as an orphaned
-        // owner does; the owner's row, which only its own machine holds, is not needed. A fresh beat still holds below.
+        // W1-T17255: the owner's ended status releases its claim across machines without its ledger row. A fresh beat still holds.
         ownerEnded = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead &&
           reviewStatusEndedRun(status.description) === foreignRun;
         ownerOrphaned = Number.isFinite(ageMs) && ageMs < REVIEW_LOCK_TTL_MS && !ownerProvenDead && !ownerEnded &&
@@ -15947,8 +15888,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
   return result;
 }
 
-// W1-T3646: an advisory lease names the repair holder on the head SHA to prevent duplicate fixes
-// (#5684/#5673/#5697-#5704). W1-T3647 supplies its TTL.
+// W1-T3646: an advisory lease names the repair holder at the head SHA (#5684/#5673/#5697-#5704). W1-T3647 sets its TTL.
 
 /** Status context for a repair lease: distinct from {@link REVIEW_CONTEXT} and never a required check. */
 export const REPAIR_LEASE_CONTEXT = "remudero-repair-lease";

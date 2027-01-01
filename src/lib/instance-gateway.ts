@@ -20,6 +20,7 @@
  */
 import { accessSync, constants, existsSync, mkdirSync, readFileSync, readdirSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
+import { runtimeInstanceRegistryText } from "./instance-registry-selection.js";
 import { observeSelectedRegistry, type SelectedRegistryObserver } from "./selected-registry-consumers.js";
 import { access, readdir, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -313,19 +314,22 @@ function coreInstanceRoutes(coreRoutes: readonly Route[], core: string, reposito
 }
 
 function registryInstances(opts: InstanceGatewayOptions): RegistryInstance[] {
-  if (opts.registryPath === undefined) return [];
-  let text: string;
-  try {
-    text = (opts.readText ?? ((p) => readFileSync(p, "utf8")))(opts.registryPath);
-  } catch (error) {
-    // No registry is the single-instance install: the gateway serves core alone, as before.
-    opts.log?.("serve.instance_registry_absent", { path: opts.registryPath, reason: String(error) });
-    return [];
+  const selected = runtimeInstanceRegistryText();
+  let text = selected;
+  if (text === undefined) {
+    if (opts.registryPath === undefined) return [];
+    try {
+      text = (opts.readText ?? ((p) => readFileSync(p, "utf8")))(opts.registryPath);
+    } catch (error) {
+      // No registry is the single-instance install: the gateway serves core alone, as before.
+      opts.log?.("serve.instance_registry_absent", { path: opts.registryPath, reason: String(error) });
+      return [];
+    }
   }
   try {
     return parseInstanceRegistry(text).instances.filter((i) => i.live);
   } catch (error) {
-    opts.log?.("serve.instance_registry_malformed", { path: opts.registryPath, reason: String((error as Error).message) });
+    opts.log?.("serve.instance_registry_malformed", { path: selected === undefined ? opts.registryPath : undefined, reason: String((error as Error).message) });
     return [];
   }
 }
