@@ -3653,6 +3653,18 @@ export function reproductionCheckRegressed(previous: ReadonlySet<number>, curren
   return current.size < previous.size || [...previous].some((index) => !current.has(index));
 }
 
+const MAX_UNCHANGED_REPRODUCTION_FOLLOWUPS = 0;
+
+export function reproductionFollowupAllowed(
+  previous: ReadonlySet<number> | undefined,
+  current: ReadonlySet<number>,
+  unchangedFollowups: number,
+): boolean {
+  if (previous && reproductionCheckRegressed(previous, current)) return false;
+  if (previous && current.size === previous.size && unchangedFollowups > MAX_UNCHANGED_REPRODUCTION_FOLLOWUPS) return false;
+  return true;
+}
+
 export function needsReproductionDoneFields(workerOutcome: string | undefined, headSha: string, reason: string) {
   return { fix_outcome: "NEEDS_REPRODUCTION", worker_fix_outcome: workerOutcome ?? "unstated",
     unpushed_head_sha: headSha, reason } as const;
@@ -8672,6 +8684,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     if (!renameRefusal && reproduction && reproductionReview && expectedHeadShaForPush !== undefined && expectedHeadShaForPush !== priorHeadSha &&
         (expectedHeadShaForPush !== roundStartSha || scopeRepair?.kind === "push-merge" || priorReproduction)) {
       let previousReproduced: ReadonlySet<number> | undefined;
+      let unchangedReproductionFollowups = 0;
       let previousTurn = fixResult;
       let turn = 0;
       let decision: FixReproductionDecision;
@@ -8682,7 +8695,12 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         decision = await checkReproduction(reproduction, head, turn);
         if (decision.state !== "not-reproduced") break;
         const reproduced = new Set(decision.criteria.flatMap((criterion, position) => criterion.state === "reproduced" ? [position] : []));
-        if (previousReproduced && reproductionCheckRegressed(previousReproduced, reproduced)) break;
+        if (previousReproduced && reproduced.size === previousReproduced.size) {
+          unchangedReproductionFollowups += 1;
+        } else {
+          unchangedReproductionFollowups = 0;
+        }
+        if (!reproductionFollowupAllowed(previousReproduced, reproduced, unchangedReproductionFollowups)) break;
         previousReproduced = reproduced;
         const followupPrompt = [prompt, renderFixReproductionRequired(decision, reproductionReview)].join("\n\n");
         try {
