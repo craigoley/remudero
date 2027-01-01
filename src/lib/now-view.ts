@@ -30,6 +30,7 @@ import {
   isRunningRow,
   projectionAgesWithTheClock,
   type BoardSnapshot,
+  type BoardSnapshotLedger,
   type PrQueueRow,
   type RecentActivityCache,
   type RecentActivityEntry,
@@ -1527,6 +1528,7 @@ export function createNowView(opts: NowViewOptions): {
      */
     boardNewestTs?: string | null;
     snapshot?: BoardSnapshot;
+    snapshotLedger?: BoardSnapshotLedger;
     /** W1-T16514: the day's cost rows the snapshot's `spendTodayUsd` added. */
     spend?: Array<[string, number]>;
     /** W1-T14398: each task's newest changed row time of any step, from the store's `task_activity` projection. */
@@ -1617,6 +1619,16 @@ export function createNowView(opts: NowViewOptions): {
       const rows = h.board.rows();
       b.rows = opts.wrapBoardRows ? opts.wrapBoardRows(rows) : rows;
       b.index = h.board.index(b.rows);
+      const ledger = h.board.snapshotLedger;
+      if (opts.wrapBoardRows && opts.boardOptions?.keepEveryRow) {
+        // The retention census observes the same wrapped row objects in both the full array and the snapshot buckets.
+        const wrapped = b.rows;
+        const byRow = new Map(rows.map((row, at) => [row, wrapped[at]!]));
+        const observed = (row: Row): Row => byRow.get(row)!;
+        b.snapshotLedger = { ...ledger, prRows: () => ledger.prRows().map(observed), glanceRows: (now) => ledger.glanceRows(now).map(observed) };
+      } else {
+        b.snapshotLedger = ledger;
+      }
     }],
     ["snapshot", (instance, b) => {
       const h = b.h!;
@@ -1626,6 +1638,7 @@ export function createNowView(opts: NowViewOptions): {
       // whitelisted body, from its captured observation rather than a later asynchronous reply.
       b.snapshot = computeBoardSnapshot({ ...depsOf(instance, b), ledgerIndex: b.index! },
         { catalog: b.catalog ?? null, reuseProjection: (task) => projections.get(task.id), lap: decisionsLap(instance.name, "snapshot"),
+          snapshotLedger: b.snapshotLedger!,
           ...(projectionKey !== undefined ? { projectCatalog: (deps, catalog) => h.opsMemo(deps, catalog, projectionKey, github) } : {}) });
       // W1-T16514: the day's spend is summed over every rotation of today, not over the board's rows. An unchanged ledger
       // returns the same frozen array, so registering it keeps the day-cost scan once per ledger state (W1-T6253).
