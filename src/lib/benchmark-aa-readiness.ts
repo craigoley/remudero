@@ -36,6 +36,7 @@ import { systemClock, type Clock } from "./clock.js";
 import { loadConfig, type Config } from "./config.js";
 import { CORE_INSTANCE, DEFAULT_INSTANCE_STATE_BASE } from "./instance-gateway.js";
 import { DEFAULT_HOST_INSTANCE_REGISTRY_PATH, parseInstanceRegistry } from "./instance-registry.js";
+import { runtimeInstanceRegistryText } from "./instance-registry-selection.js";
 import type { PairedAttemptDispatch, PairedGrader } from "./paired-trial.js";
 import type { AcceptanceCriterion } from "./plan.js";
 import { parseWhitelistedProof } from "./review.js";
@@ -130,7 +131,7 @@ export interface InstanceRoot { instance: string; stateDir: string }
 
 /** Every live instance in the fleet registry: core's state is this process's own, every other root is mounted under
  *  `stateBase`. An unreadable registry is a named gap, never a silent fall back to one root. */
-export function registryInstanceRoots(localStateDir: string, readRegistry = () => readFileSync(DEFAULT_HOST_INSTANCE_REGISTRY_PATH, "utf8"),
+export function registryInstanceRoots(localStateDir: string, readRegistry = () => runtimeInstanceRegistryText() ?? readFileSync(DEFAULT_HOST_INSTANCE_REGISTRY_PATH, "utf8"),
   stateBase = DEFAULT_INSTANCE_STATE_BASE, observer?: SelectedRegistryObserver): { roots: InstanceRoot[] } | { reason: string } {
   return observeSelectedRegistrySync(observer, "benchmark-discovery", { instanceName: undefined }, () => {
   try {

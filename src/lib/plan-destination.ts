@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 import { systemClock } from "./clock.js";
 import { readFileIfExists } from "./fs-race-safe.js";
 import { InstanceRegistryError, parseInstanceNames, registryEscalationRepository, registryInstanceForRepo, registrySharesRepository } from "./instance-registry.js";
+import { runtimeInstanceRegistryText } from "./instance-registry-selection.js";
 
 export const PLAN_DESTINATION_KINDS = ["decision", "feedback", "task"] as const;
 export type PlanDestinationKind = typeof PLAN_DESTINATION_KINDS[number];
@@ -156,9 +157,9 @@ export function resolvePlanDestinationForTarget(
  */
 export type EscalationRegistryRead = () => string | undefined;
 
-/** The repo-tracked registry of the checkout this module came from: the deploy config the fleet shares. */
+/** The selected registry, else the repo-tracked one of the checkout this module came from. */
 const engineRegistryText: EscalationRegistryRead = () =>
-  readFileIfExists(join(resolve(dirname(fileURLToPath(import.meta.url)), "../.."), ".remudero", "daemon-instances.yaml"));
+  runtimeInstanceRegistryText() ?? readFileIfExists(join(resolve(dirname(fileURLToPath(import.meta.url)), "../.."), ".remudero", "daemon-instances.yaml"));
 
 /** The route the registry gives `code`: named (to be checked private), or unfiled with a reason; undefined when it names none. */
 export function registryEscalationRoute(code: string, read: EscalationRegistryRead = engineRegistryText):

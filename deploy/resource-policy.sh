@@ -222,16 +222,30 @@ resource_policy_tuned_file() {
 # names the registry for this lookup alone: the rendered watchdog hands its installed registry that way to
 # each call that reaches here (tuner, revival, deploy-run's drift read, edge heal), because those callers
 # read RMD_INSTANCE_REGISTRY as an active selection (W1-T10573).
+resource_policy_registry_path() {
+  local registry digest actual
+  if [ "${RMD_SELECTED_INSTANCE_REGISTRY+x}" = x ]; then
+    registry="${RMD_SELECTED_INSTANCE_REGISTRY}"
+    digest="${RMD_INSTANCE_REGISTRY_DIGEST:-}"
+    [ -n "${registry}" ] && [ -r "${registry}" ] || return 1
+    [[ "${digest}" =~ ^[a-f0-9]{64}$ ]] || return 1
+    actual="$(sha256sum < "${registry}" 2>/dev/null | awk '{print $1}')" || return 1
+    [ "${actual}" = "${digest}" ] || { echo "selected instance registry does not match its digest" >&2; return 1; }
+    printf '%s' "${registry}"
+    return 0
+  fi
+  if [ "${RMD_INSTANCE_REGISTRY+x}" = x ]; then registry="${RMD_INSTANCE_REGISTRY}"
+  elif [ -n "${RMD_RESOURCE_POLICY_REGISTRY:-}" ]; then registry="${RMD_RESOURCE_POLICY_REGISTRY}"
+  elif [ "${1:-}" = checkout-default ]; then registry="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." 2>/dev/null && pwd)/.remudero/daemon-instances.yaml"
+  else registry=""
+  fi
+  printf '%s' "${registry}"
+}
+
 resource_policy_instance_state_dir() {
   local registry root
   [ -z "${RMD_MEMORY_HIGH_TUNED_DIR:-}" ] || return 1
-  if [ "${RMD_INSTANCE_REGISTRY+x}" = x ]; then
-    registry="${RMD_INSTANCE_REGISTRY}" # set but empty: no registry
-  elif [ -n "${RMD_RESOURCE_POLICY_REGISTRY:-}" ]; then
-    registry="${RMD_RESOURCE_POLICY_REGISTRY}"
-  else
-    registry="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." 2>/dev/null && pwd)/.remudero/daemon-instances.yaml"
-  fi
+  registry="$(resource_policy_registry_path checkout-default)" || return 1
   [ -n "${registry}" ] && [ -r "${registry}" ] || return 1
   root="$(awk -v want="$1" -v serve="${RMD_SERVE_CONTAINER_NAME:-remudero-serve}" '
     function flush() {

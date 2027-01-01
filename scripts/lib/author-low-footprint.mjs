@@ -7,6 +7,7 @@ import {captureStepSync, AUTHOR_OUTPUT_LIMIT_BYTES} from './author-step-capture.
 import {AUTHOR_CONTEXT_FORMAT, observeAuthorContext, requireAuthorContext} from './author-context-compatibility.mjs';
 import {authorDependencyProvenance as dependencyProvenance} from './author-dependency-provenance.mjs';
 import {focusedMacWorkload, readMacAuthorAdmission, readMacFocusedAdmission} from './mac-author-admission.mjs';
+import {pinnedNodeReexec} from './pinned-node-reexec.mjs';
 import {prepareJudgedRun, judgedNodeTestArgs, closeJudgedRun} from '../pure-test-pool.mjs';
 import {acquireTestSlot, TEST_FILE_PEAK_BYTES, testSlotExecutionAllowed} from '../../src/lib/test-slot.ts';
 
@@ -86,7 +87,8 @@ function requireAdmission(root, scratch, minimumFreeBytes, workload) {
   return admission;
 }
 
-export async function runLowFootprintAuthor(argv, {root, publicationIdentity, commitTrailers, authorEnvironment, completeTestResult,
+export async function runLowFootprintAuthor(argv, {root, entry, publicationIdentity, commitTrailers, authorEnvironment, completeTestResult,
+  spawn = spawnSync, pinnedNode: pinnedNodeLocation = {},
   platform = process.platform, command = nativeAuthorCommand, makeScratch = createBoundedAuthorScratch,
   admit = requireAdmission, capture = captureStepSync, acquire = acquireTestSlot} = {}) {
   let scratch, slot, diagnostics, judged;
@@ -97,9 +99,18 @@ export async function runLowFootprintAuthor(argv, {root, publicationIdentity, co
     const options = lowFootprintOptions(argv);
     if (options.help) return 0;
     if (platform !== 'darwin') throw new Error('low-footprint containment is Mac-only; use ordinary author validation on this platform');
+    const pin = readFileSync(join(root, '.nvmrc'), 'utf8').trim().replace(/^v/, '');
+    const current = process.versions.node;
+    if (current !== pin) {
+      const located = pinnedNodeReexec({spawn, platform, ...pinnedNodeLocation, pin, current});
+      if (located.refuse !== undefined) throw new Error(located.refuse);
+      console.error(`author preflight: Node ${current} is not the .nvmrc pin ${pin}; re-running under Node ${pin} at ${located.reexec}`);
+      const child = spawn(located.reexec, [...process.execArgv, entry, ...argv], {stdio: 'inherit', env: process.env});
+      if (child.error) throw new Error(`the re-run under Node ${pin} (${located.reexec}) could not start: ${child.error.message}`);
+      if (child.signal) throw new Error(`the re-run under Node ${pin} (${located.reexec}) ended by signal ${child.signal}`);
+      return child.status;
+    }
     const git = args => command('git', args, {cwd: root, maxBuffer: 1 << 28});
-    if (process.versions.node !== readFileSync(join(root, '.nvmrc'), 'utf8').trim().replace(/^v/, ''))
-      throw new Error('pinned Node version required');
     if (git(['status', '--porcelain']).trim()) throw new Error('commit the author tree first');
     if (git(['rev-parse', '--is-shallow-repository']).trim() !== 'false') throw new Error('complete Git history required');
     git(['fetch', 'origin', 'main']);

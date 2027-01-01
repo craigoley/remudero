@@ -15,7 +15,7 @@ import type { OperatorNoteEntry } from "./operator-notes.js";
 import type { ReviewFollowUpFilingPorts } from "./review-follow-up-filing.js";
 import { checkRiskStop, type MergedRiskStop, type RiskStopJudge, type RiskStopVerdict } from "./risk-stop-check.js";
 
-/** A stop that still holds an open pull request, after its one fix round. */
+/** A stop that still holds an open pull request, before or after its one fix round. */
 export interface StandingRiskStop extends MergedRiskStop {
   /** The task whose fleet run owns the branch. */
   taskId: string;
