@@ -122,7 +122,7 @@ test("W1-T13981: the shipped raise writes the policy to docker and reads the liv
     const updates: string[][] = [];
     let stores = true, applies = true;
     const exec = (cmd: string, args: string[]): string => {
-      if (cmd === "bash") return execFileSync(cmd, args, { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] });
+      if (cmd === "env") return execFileSync(cmd, args, { encoding: "utf8", env, stdio: ["ignore", "pipe", "pipe"] });
       if (args[0] === "inspect") return JSON.stringify(host);
       updates.push(args);
       const flag = (name: string) => Number(args.find((a) => a.startsWith(`--${name}=`))?.split("=")[1]);

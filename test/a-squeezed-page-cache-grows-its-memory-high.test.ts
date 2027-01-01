@@ -318,7 +318,7 @@ test("the drift check treats a learned memory.high as current, and a recycle sta
     const driftAt = (annotation: number | null): ResourcePolicyDrift[] | undefined =>
       readResourcePolicyDrift(
         (cmd, args) =>
-          cmd === "bash"
+          cmd === "env"
             ? execFileSync(cmd, args, { encoding: "utf8", env })
             : JSON.stringify({ ...limits, Annotations: annotation === null ? null : { [MEMORY_HIGH_ANNOTATION]: `uint64 ${annotation * MIB}` } }),
         root,
@@ -599,7 +599,7 @@ test("W1-T9629: test/a-squeezed-page-cache-grows-its-memory-high.test.ts stays d
       writeFileSync(join(root, "cfg", "state", `memory-high-tuned-${CONSOLE}.json`), record);
       const drift = readResourcePolicyDrift(
         (cmd, args) =>
-          cmd === "bash"
+          cmd === "env"
             ? execFileSync(cmd, args, { encoding: "utf8", env })
             : JSON.stringify({ ...limits, Annotations: { [MEMORY_HIGH_ANNOTATION]: `uint64 ${3072 * MIB}` } }),
         root,
