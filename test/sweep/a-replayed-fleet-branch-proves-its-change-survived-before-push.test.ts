@@ -166,33 +166,35 @@ describe("test/sweep/a-replayed-fleet-branch-proves-its-change-survived-before-p
   test("an old deletion stays deleted across a clean replay", (t) => {
     const f = fixture(t);
     f.run("checkout", branch);
-    f.run("rm", "README.md");
-    f.run("commit", "-qm", "delete readme");
+    f.run("merge", "--no-edit", "main");
+    f.run("rm", "main.txt");
+    f.run("commit", "-qm", "delete fixture file");
     f.oldHead = f.run("rev-parse", "HEAD");
     f.run("push", "origin", branch);
     f.run("checkout", "main");
     const result = f.replay();
     assert.equal(result.outcome, "rebased", JSON.stringify(result));
     if (result.outcome !== "rebased") return;
-    assert.equal(f.run("ls-tree", result.newHeadSha, "--", "README.md"), "");
+    assert.equal(f.run("ls-tree", result.newHeadSha, "--", "main.txt"), "");
   });
 
   test("a deletion silently restored during replay refuses publication", (t) => {
     const f = fixture(t);
     f.run("checkout", branch);
-    f.run("rm", "README.md");
-    f.run("commit", "-qm", "delete readme");
+    f.run("merge", "--no-edit", "main");
+    f.run("rm", "main.txt");
+    f.run("commit", "-qm", "delete fixture file");
     f.oldHead = f.run("rev-parse", "HEAD");
     f.run("push", "origin", branch);
     f.run("checkout", "main");
     f.refused(f.replay((file, args) => {
       const output = git(file, args);
       if (args[2] === "rebase") {
-        git(file, ["-C", f.worktree, "restore", "--source=origin/main", "--staged", "--worktree", "--", "README.md"]);
-        git(file, ["-C", f.worktree, "commit", "-qm", "silently restore deleted readme"]);
+        git(file, ["-C", f.worktree, "restore", "--source=origin/main", "--staged", "--worktree", "--", "main.txt"]);
+        git(file, ["-C", f.worktree, "commit", "-qm", "silently restore deleted fixture file"]);
       }
       return output;
-    }), ["README.md"]);
+    }), ["main.txt"]);
   });
 
   test("a path also changed by main keeps the cleanly merged task change", (t) => {
