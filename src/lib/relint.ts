@@ -3,7 +3,7 @@ import { withGuardrailAttempt } from "./benchmark-run.js";
 import { existsSync } from "node:fs";
 import { join } from "node:path";
 
-import { loadPlanKeepingUnseenDependencies, parseTasksFromYaml } from "./plan.js";
+import { parseTasksFromYaml, reloadPlanKeepingUnseenDependencies } from "./plan.js";
 import { lintTask, planGateProofViolations, promoteIntroducedPlanOnlyDiagnostics, type LintOpts } from "./task-linter.js";
 import { resolveOwnerRepoAt } from "./owner-repo.js";
 
@@ -136,6 +136,9 @@ export const FILED_SHARD_PROMOTED_CHECKS: ReadonlySet<string> = new Set(["shared
  * W1-T14556: an EXISTING record keeps a depends_on edge to a task only the other catalog holds
  * ("preserve-external", as the other cross-catalog readers load), so one such edge does not fail
  * every triage. A record THIS RUN filed stays strict: its own unknown edge is still a plan-load block.
+ *
+ * Each file is read and hashed, and only one whose content this process has not parsed is parsed: a round lints after
+ * every redraft, on the daemon's own loop, and a whole parse of the plan holds that loop for seconds.
  */
 export function lintFiledTasks(
   worktreeRoot: string,
@@ -145,7 +148,7 @@ export function lintFiledTasks(
   const wanted = new Set(filedIds);
   let plan;
   try {
-    plan = loadPlanKeepingUnseenDependencies(join(worktreeRoot, "plan", "tasks.yaml"), (task) => !wanted.has(task.id));
+    plan = reloadPlanKeepingUnseenDependencies(join(worktreeRoot, "plan", "tasks.yaml"), (task) => !wanted.has(task.id));
   } catch (e) {
     return [
       {
