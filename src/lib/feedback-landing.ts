@@ -791,13 +791,16 @@ function sourceRepositoryFromCwd(): LandingRepository | undefined {
   }
 }
 
-async function sourceRepositoryFromCwdAsync(): Promise<LandingRepository | undefined> {
+export async function landingRepositoryFromCheckoutAsync(checkout: string): Promise<LandingRepository | undefined> {
   try {
-    return parseGithubRepository((await defaultGitAsync(process.cwd())(["config", "--get", "remote.origin.url"])).trim());
+    return parseGithubRepository((await defaultGitAsync(checkout)(["config", "--get", "remote.origin.url"])).trim());
   } catch {
-    return undefined; // as sourceRepositoryFromCwd: no source repository, no self comparison
+    // An unreadable source checkout cannot establish a same-repository landing.
+    return undefined;
   }
 }
+
+const sourceRepositoryFromCwdAsync = () => landingRepositoryFromCheckoutAsync(process.cwd());
 
 function* sourceRepositoryFromCwdSteps(): Generator<LandingAsk, LandingRepository | undefined, AskReply> {
   const keyOf = (repo: LandingRepository | undefined): string => (repo ? repoKey(repo) : "");
@@ -3348,6 +3351,8 @@ export interface TaskFilesLandingResult {
 }
 
 export interface LandTaskFilesOpts extends LandFeedbackAsyncOpts {
+  /** Identity already computed by the caller that reserves ids for this landing. */
+  identity?: LandingIdentity;
   /** Daemon state root; files wait under `state/task-files-landing-pending`, never in the checkout. */
   stateRoot: string;
   /** Stage the inputs and stop, so one later call lands every staged file as one batch. */
@@ -3981,7 +3986,7 @@ function* taskFilesLandingSteps(
     const shardDir = ciLearningShardRelDir(root);
     const kind: LandingKind = {
       family: "task-files",
-      ...(yield* landingIdentitySteps("task-files", opts, net)),
+      ...(opts.identity ?? (yield* landingIdentitySteps("task-files", opts, net))),
       ownedDir: shardDir,
       commitMessage: taskFilesCommitMessage,
       prBody: () => "",
