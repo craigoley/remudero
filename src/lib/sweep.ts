@@ -8274,8 +8274,8 @@ function standingRiskStop(lines: ReadonlyArray<Record<string, unknown>>, pr: Ope
   return { prNumber: pr.prNumber, prUrl: pr.prUrl, key, headSha: pr.headSha, findings,
     ...(typeof decision.input_digest === "string" ? { inputDigest: decision.input_digest } : {}),
     taskId, stoppedBy: decision.served_model, ...(change === undefined ? {} : { change }),
-    // Low risk, and stopped only because the judge was unsure: no fault is claimed yet that a fix round could act on.
-    ...(decision.verdict === "low" && said === undefined ? { beforeFix: true } : {}),
+    // W1-T19952, W1-T20658: whatever the verdict, one model's word is not a fault yet, so another company's is asked before a round is spent on it.
+    ...(said === undefined ? { beforeFix: true } : {}),
     ...(said?.label === "confirmed" || said?.label === "false_alarm" ? { opinion: { label: said.label, faults: Array.isArray(said.faults) ? said.faults.map(String) : [] } } : {}),
     dropAsked: lines.some((line) => line.step === RISK_STOP_DROP_STEP && line.task_id === taskId) };
 }
@@ -34582,12 +34582,12 @@ async function runSweepPinned(
             appendLine(deps.ledgerPath, { ...row, escalated: false, reason: String((e as Error)?.message ?? e) });
           }
         }
-        // W1-T18283: a stopped head goes to its PR's one fix round first. Only the fix route below reads this, never the arm.
+        // W1-T18283: a stopped head has one fix round in its PR, after the second model was asked. Only the fix route below reads this, never the arm.
         const riskStopFix = refused && !armedByGitHub ? riskStopFixRead(ledgerLines, pr, deps.runId) : undefined;
         const riskStopFixRefused = riskStopFix === undefined ? undefined : "refused" in riskStopFix ? riskStopFix.refused
           : overrideUnread ? "whether an operator override stands could not be read"
           : deps.dryRun || !mergeActionable || deps.lightPassScope !== undefined ? "this pass starts no fix round" : undefined;
-        // A low-risk stop that the judge was only unsure of names no fault to repair, so the second model is asked before the round.
+        // Most stops are false alarms, so the second model is asked before the round; a confirmed fault then goes to that round with its place.
         const askFirst = riskStopFix !== undefined && riskStopFixRefused === undefined && hold === undefined && deps.settleStandingStop !== undefined &&
           standingRiskStop(ledgerLines, pr)?.beforeFix === true;
         // W1-T20006: while another round runs on this head it is not asked yet, and its own round is not due either (#25560).
