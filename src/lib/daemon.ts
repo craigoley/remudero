@@ -1976,7 +1976,9 @@ export interface DaemonDeps {
       by_caller?: unknown[]; unnamed_ms?: number; // W1-T9577: the interval's callers by total, and the rest
       async_spawn_sync_ms?: number; async_by_caller?: unknown[] }; // W1-T9754: the async spawns' fork time
     /** W1-T7746: each tick's lag, the history the loop-stall profiler's bound is a quantile of. */
-    observeLoopLag?: (reading: { lagMs: number; intervalMs: number }, log: StallLog) => void };
+    observeLoopLag?: (reading: { lagMs: number; intervalMs: number }, log: StallLog) => void;
+    /** W1-T9554: the loop's ordinary delay learned from the closed windows' p99s; undefined until learned. */
+    learnedLagBoundMs?: () => number | undefined };
   /** W1-T6782: payload-free memory fields for `daemon.alive`; throws become `mem_telemetry`. W1-T7092: `afterRow` starts heap reads for the NEXT row, never awaited. */
   readMemoryTelemetry?: (() => Record<string, unknown>) & { afterRow?: () => void };
   /** W1-T15181: in-flight container shedding seam; default uses this cgroup and sweep children, ending through abortRunChild under `fleetLane.stateDir`. */
@@ -2258,6 +2260,8 @@ export interface DaemonDeps {
   sweep?: (continueReviewAdmissions?: ReviewAdmissionGate) => Promise<SweepCycleOutcome | void> | SweepCycleOutcome | void;
   /** Poll the target's security alerts, on an idle tick past the interval. A throw costs one logged row (W1-T14551). */
   alertPoll?: (target: AlertPollTarget) => Promise<AlertPollReport>;
+  /** W1-T16426: `policy.alertPoll.enabled`, as daemonCommand loaded it. Absent means on; false never calls `alertPoll` or writes `ops.alert_poll`. */
+  alertPollEnabled?: boolean;
   /** Boot's orphan sweep each poll too: finds runs ending between polls within one cycle. Best-effort, optional (W1-T117 part ii). */
   sweepOrphans?: () => Promise<OrphanSweepReport> | OrphanSweepReport;
   /** Boot's feedback landing sweep each poll too: otherwise feedback captured during landing outages or on hosts with no later capture stays off
@@ -3275,11 +3279,17 @@ export function reportTickLag(deps: Pick<DaemonDeps, "readLoopTelemetry">, sampl
   } catch (error) {
     log("daemon.loop_stall_profile_failed", { reason: `observe: ${String((error as Error)?.message ?? error).slice(0, 160)}` });
   }
-  reportLoopLag(sample, log);
+  let learnedBoundMs: number | undefined;
+  try {
+    learnedBoundMs = deps.readLoopTelemetry?.learnedLagBoundMs?.();
+  } catch (error) {
+    void error; // Reason: an unread bound falls back to the interval, the bound in force before W1-T9554.
+  }
+  reportLoopLag({ ...sample, learnedBoundMs }, log);
 }
 
-/** W1-T4041: report a late tick and the phase in force after a shared event-loop stall (timer lanes once froze 34 minutes). Only when a whole interval was
- * missed beyond due; swallow all errors. */
+/** W1-T4041: report a late tick and the phase in force after a shared event-loop stall (timer lanes once froze 34 minutes). Only when the lag is past
+ * the bound: the loop's learned ordinary delay, else the interval, and never above the interval (W1-T9554); swallow all errors. */
 export function reportLoopLag(
   sample: { phase: string; dueAtMs: number; observedAtMs: number; intervalMs: number; lastStepBeforeBlock?: string;
     /** W1-T5718: the longest synchronous spawn of the interval this lag closes (W1-T7745: its own interval's). */
@@ -3287,17 +3297,24 @@ export function reportLoopLag(
     /** W1-T7745: the synchronous spawn time of that same interval, so a row says how much of its lag was spawn. */
     syncSpawnMs?: number; syncSpawnByCaller?: unknown[]; syncSpawnUnnamedMs?: number; // W1-T9577
     /** W1-T9754: the same interval's async spawns: the time each held the loop inside its own spawn call. */
-    asyncSpawnSyncMs?: number; asyncSpawnByCaller?: unknown[] },
+    asyncSpawnSyncMs?: number; asyncSpawnByCaller?: unknown[];
+    /** W1-T9554: the loop's learned ordinary delay (read-plane's `learnedLagBoundMs`); absent until learned. */
+    learnedBoundMs?: number },
   log: (step: string, extra?: Record<string, unknown>) => void,
 ): void {
   try {
     const lagMs = sample.observedAtMs - sample.dueAtMs;
-    if (!(lagMs > sample.intervalMs)) return;
+    const learned = sample.learnedBoundMs ?? Infinity;
+    const basis = learned >= 0 && learned < sample.intervalMs ? "learned" : "interval";
+    const boundMs = basis === "learned" ? learned : sample.intervalMs;
+    if (!(lagMs > boundMs)) return;
     log("daemon.loop_lag", {
       phase: sample.phase,
       lag_ms: Math.round(lagMs),
       interval_ms: sample.intervalMs,
       missed_ticks: Math.floor(lagMs / sample.intervalMs),
+      bound_ms: Math.round(boundMs),
+      bound_basis: basis,
       last_step_before_block: sample.lastStepBeforeBlock,
       ...(sample.syncSpawnTop === undefined ? {} : { sync_spawn_top: sample.syncSpawnTop }),
       ...(sample.syncSpawnMs === undefined ? {} : { sync_spawn_ms: sample.syncSpawnMs }),
@@ -5310,7 +5327,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     log(ALERT_POLL_STEP, { repo: repository, state: "failed", error: String((error as Error)?.message ?? error) });
   };
   const pollAlertsWhenDue = (minIntervalMinutes = ALERT_POLL_MIN_INTERVAL_MINUTES): Promise<void> | undefined => {
-    if (!alertPoll || !inbox || !repository) return undefined;
+    if (deps.alertPollEnabled === false || !alertPoll || !inbox || !repository) return undefined;
     try {
       const now = clockFromDateFn(deps.now).date();
       if (!alertPollLedgerRead) {
@@ -5318,7 +5335,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
         alertPollLedgerRead = true;
       }
       const decision = decideAlertPoll({
-        enabled: true,
+        enabled: deps.alertPollEnabled ?? true,
         idle: true,
         now,
         lastPollIso: alertPollAttemptIso,

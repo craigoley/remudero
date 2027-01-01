@@ -673,7 +673,7 @@ export const ENV_REGISTRY: readonly EnvRegistryEntry[] = [
   envEntry("RMD_SERVE_READ_DEADLINE_MS", "Sets the serve read deadline in milliseconds. Defaults to 4000 when unset or invalid.", ["src/lib/serve-read-deadline.ts"]),
   envEntry("RMD_SERVE_READY_SOCKET", "Names the private unix socket a supervised standby serve answers readiness on.", ["src/lib/serve-generation.ts"]),
   envEntry("RMD_SERVE_ROLE", "Set to standby by the serve supervisor so serve warms and waits for promotion before binding its port.", ["src/lib/serve-generation.ts"]),
-  envEntry("RMD_SPAWN_HELPER", "Switch for the daemon's small long-lived spawn helper, which awaited child spawns route through; the boot starts it unless the value is off, and off keeps every spawn direct.", ["src/lib/daemon.ts"]),
+  envEntry("RMD_SPAWN_HELPER", "Switch for the small long-lived spawn helper that the daemon and each run child start, which awaited child spawns route through; it starts unless the value is off, and off keeps every spawn direct.", ["src/lib/daemon.ts"]),
   envEntry("RMD_SRE_LANE", "Opts a daemon instance into running the SRE lane.", ["src/run-task.ts"]),
   envEntry("RMD_TASK_PRECONDITION_READ", "Set to 1 on a task precondition read subprocess so a nested precondition check refuses as recursive-read instead of spawning again.", ["src/lib/plan.ts"]),
   envEntry("RMD_WORKER_EGRESS", "Selects the worker egress mode when the spawn arguments do not specify one.", ["src/lib/worker.ts"]),

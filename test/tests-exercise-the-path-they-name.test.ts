@@ -175,6 +175,21 @@ test("a test file that calls the refusing stub without opting in fails at exit",
   );
 });
 
+test("a file that fails for a refused gh call names each distinct call, and says how many more there were", () => {
+  const calls = [["api", "one"], ["api", "one"], ["api", "x".repeat(300)], ["issue", "list"], ["api", "four"], ["api", "five"], ["api", "six"]];
+  const { output } = runFixture([
+    "import { test } from 'node:test';",
+    "import { spawnSync } from 'node:child_process';",
+    "test('swallows every refusal', () => {",
+    `  for (const argv of ${JSON.stringify(calls)}) spawnSync('gh', argv, { stdio: 'pipe' });`,
+    "});",
+    "",
+  ].join("\n"));
+  assert.match(output, /refusal stub 7 time\(s\)/);
+  const named = output.split("\n").map((line) => /^#?\s*(gh (?:api|issue) .*|and \d+ more)$/.exec(line)?.[1]).filter((line) => line !== undefined);
+  assert.deepEqual(named, ["gh api one", `gh api ${"x".repeat(196)}…`, "gh issue list", "gh api four", "gh api five", "and 1 more"]);
+});
+
 test("a test file that opts in by name may still call its own stub", () => {
   const optedIn = [`import { allowGhRefusals } from ${JSON.stringify(HYGIENE_HREF)};`, 'allowGhRefusals("W1-T4226 proof fixture — deliberately exercises the shared refusal");', SHELL_OUT_TO_GH].join(
     "\n",

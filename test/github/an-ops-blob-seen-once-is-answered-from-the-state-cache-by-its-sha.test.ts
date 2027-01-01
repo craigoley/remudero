@@ -163,6 +163,9 @@ test("W1-T13970 criterion 1: the cache keeps only the blobs the newest read boun
   const up = remote(CATALOG);
   assert.equal((await readOpsCatalogSnapshotAsync(target, up.instance().api, { stateDir: state })).outcome, "ok");
   const before = cachedShas(state);
+  // W1-T14240: a prune leaves files written since its read began, so the first read's files are dated before the next.
+  const past = new Date(Date.now() - 60_000);
+  for (const name of before) fs.utimesSync(join(opsCatalogBlobCacheDir(state, REPOSITORY_ID), name), past, past);
   up.move({ ...CATALOG, shards: { ...CATALOG.shards, "b.yaml": taskYaml("OPS-T4") } });
   const moved = up.instance();
   const snap = await readOpsCatalogSnapshotAsync(target, moved.api, { stateDir: state });

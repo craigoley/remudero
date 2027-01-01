@@ -215,7 +215,7 @@ import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type B
 import { inspectCapabilityDecision, replayCapabilityDecisions, compareCapabilityReplays,
   loadCapabilityInspectionSource, readInspectionJson } from "./lib/capability-inspection.js";
 import { revisionedRead, type ReadGeneration } from "./lib/read-plane.js";
-import { fixRoundClaimId, mergedRiskStops, type ClosedPrFact } from "./lib/sweep.js";
+import { fixRoundClaimId, mergedRiskStops, commandVerbsAddedByDiff, isVerbRegistrationPath, type ClosedPrFact } from "./lib/sweep.js";
 import { reportReviewPhase, trackInboxDraftBatch } from "./lib/sweep.js";
 import { LANDING_REVIEW_KIND, trackInFlightReview } from "./lib/sweep.js";
 import {
@@ -20452,6 +20452,9 @@ export const WORKTREE_REAP_BOOT_CONTRACT_VERSION = "v1";
 // NARROWS what a worker's prompt carries (design (v)'s "can only refuse" direction, correctly
 // aligned) — wiring Law 5 for it is a separate operator decision this task's design never asked for, not a call this diff makes on the design's behalf.
 export const WORKER_RULE_HEADLINES_CONTRACT_VERSION = "v1";
+// W1-T16426: `alertPoll` joins GATED_RUNGS with its `.enabled` origin entry. Like `workerRuleHeadlines`, it is
+// deliberately NOT wired to a live `ratificationPinCheck`: the off direction only narrows work.
+export const ALERT_POLL_CONTRACT_VERSION = "v1";
 
 /** Rung name (as {@link GATED_RUNGS} spells it) -> its contract-version constant above — the one
  *  registry `rmd ratify <rung>` and every `ratificationPinCheck(...)` call site resolve against,
@@ -20474,6 +20477,7 @@ export const RUNG_CONTRACT_VERSIONS: Readonly<Record<string, string>> = {
   headroom: HEADROOM_CONTRACT_VERSION,
   worktreeReapBoot: WORKTREE_REAP_BOOT_CONTRACT_VERSION,
   workerRuleHeadlines: WORKER_RULE_HEADLINES_CONTRACT_VERSION,
+  alertPoll: ALERT_POLL_CONTRACT_VERSION,
   // W1-T3092: GATED_RUNGS is DERIVED from EXPECTED_ORIGIN_KIND, so adding `objectReap.enabled`
   // to the policy schema enrols the rung here automatically and the walk over GATED_RUNGS then
   // refuses it as unpinnable until this entry exists. That guard working is what caught it.
@@ -30611,8 +30615,31 @@ export function commitWorkerEdits(
     candidates: changed.filter((path) => !pathIsUnderDeclaredSurface(path, declaredPaths)),
     baseTracked: () => runGit(["ls-tree", "-r", "--name-only", "-z", "HEAD", "--", "test/"]).split("\0").filter(Boolean),
   }).admitted;
-  const registrationChanges = declaredPaths.every(isInPlanScope) ? [] :
-    readRegistrationChanges(repoDir, changed.filter((path) => !pathIsUnderDeclaredSurface(path, declaredPaths)), undefined, runGit, options.priorHeadSha);
+  const registrationPaths = changed.filter((path) => !pathIsUnderDeclaredSurface(path, declaredPaths));
+  let registrationChanges = declaredPaths.every(isInPlanScope) ? [] :
+    readRegistrationChanges(repoDir, registrationPaths, undefined, runGit, options.priorHeadSha);
+  if (registrationChanges.some((change) => isVerbRegistrationPath(change.path) && change.before !== change.after)) {
+    if (!pathIsUnderDeclaredSurface("src/run-task.ts", declaredPaths)) {
+      registrationChanges = registrationChanges.map((change) => isVerbRegistrationPath(change.path)
+        ? { ...change, error: "PR verb evidence unreadable: src/run-task.ts is outside the declared commit surface" }
+        : change);
+    } else try {
+      const head = options.priorHeadSha ?? "HEAD";
+      const base = runGit(["merge-base", "origin/main", head]).trim();
+      const beforeCommands = runGit(["show", `${base}:src/run-task.ts`]);
+      const afterCommands = readFileSync(join(repoDir, "src/run-task.ts"), "utf8");
+      const prAddedVerbs = commandVerbsAddedByDiff(beforeCommands, afterCommands);
+      registrationChanges = registrationChanges.map((change) => isVerbRegistrationPath(change.path)
+        ? prAddedVerbs === undefined
+          ? { ...change, error: "PR verb evidence unreadable: COMMANDS in src/run-task.ts has a row with no name" }
+          : { ...change, prAddedVerbs }
+        : change);
+    } catch (error) {
+      registrationChanges = registrationChanges.map((change) => isVerbRegistrationPath(change.path)
+        ? { ...change, error: `PR verb evidence unreadable: ${String(error)}` }
+        : change);
+    }
+  }
   const admittedRegistrations = registrationChanges.filter(isAdditiveRegistrationChange).map((change) => change.path);
   const declared = changed.filter((path) => pathIsUnderDeclaredSurface(path, declaredPaths) ||
     regenerable.includes(path) || proofMatchedTests.includes(path) || admittedTests.includes(path) || computedPlacementTests.has(path) ||

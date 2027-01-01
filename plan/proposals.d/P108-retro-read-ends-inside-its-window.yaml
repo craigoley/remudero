@@ -28,6 +28,16 @@
 # G-17's table is built from the same rows: reviewer rows total 286 in R167 and R168, 201 of them for one model, whose kept quota is 200.
 # Forecast: 200 runs took 22.3 hours and the next marker is near 2026-12-31T04:24Z, so a retro that starts after about 02:40Z on 1 January loses its
 # start again. This is read from printed tables and the code; this worker cannot open the ledger.
+# R169: the start was not lost. The marker is 2026-12-31T04:24:25Z and the earliest run printed started at 04:25:40Z. This pass started at 02:08Z on
+# 1 January, 32 minutes inside the limit R168 forecast, and the weekly-burn table again counts exactly 200 runs. Nothing was repaired (DR-18(i)).
+# The gather now prints an earlier pass's read row: 13 rotations opened, 29 skipped, 102,626 of 116,767 lines kept. It still does not say whether the
+# unread rows fall after the marker.
+# Forecast: the next marker is near 09:35Z on 2026-12-31 and 200 runs reached back 21.7 hours here, so a retro that starts after about 07:20Z on
+# 1 January loses its start again.
+# R170: the start was not lost. The marker is 2026-12-31T09:31:58Z, the earliest run printed started at 09:33:41Z, and this pass started at 03:31Z on
+# 1 January, 18.0 hours behind (R169: 21.7). Weekly burn again counts exactly 200 runs, and nothing was repaired (DR-18(i)).
+# Forecast: the next marker is near 14:45Z on 2026-12-31. The reach was at least 18.0 hours here and 21.7 at R169, so a retro that starts before about
+# 08:45Z on 1 January should be safe, and one that starts after about 12:25Z should expect a loss.
 id: P108
 title: 'The retro''s bounded ledger read can end inside its own window, and the marker then moves past runs it never saw'
 status: open

@@ -11,6 +11,9 @@
 # cap. The turn column is bimodal too: eight of the 77 new ships hold 431 of 512 turns and the other 69 print two or fewer.
 # R166: the run tables again describe 40 runs (08:01Z to about 12:03Z) beside ship lists that reach 04:13Z the next day, and `runsDeferred` is still
 # not printed. The turn column stays bimodal: six of the 52 new ships hold 418 of 473 turns, and the other 46 print one or two.
+# R170: a ship's price covers only the run that merged it. Five builds were ended by a container recycle and finished by a second run from the same
+# branch (see P57), so their ship rows leave out the first run's spend, and the calibration counts that spend under runs that did not merge. Nothing
+# printed says so. The 13 unmerged implement runs carry $19.139 of $45.293.
 id: P72
 title: 'Coverage stamps must follow every derived column''s input population'
 status: open

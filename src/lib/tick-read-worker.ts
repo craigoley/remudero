@@ -3128,7 +3128,13 @@ async function fetchTickOpenPrsGraphql(owner: string, repo: string, read: GhApiF
         list.cutOff = { read: seen.size, reason: `GraphQL page ${page} added no new pull requests` };
         break;
       }
-      if (pageInfo === undefined || pageInfo?.hasNextPage === false) break;
+      if (pageInfo === undefined) {
+        if (nodes.length >= OPEN_PRS_PAGE_SIZE) {
+          list.cutOff = { read: seen.size, reason: `GraphQL page ${page} was full and did not supply pageInfo` };
+        }
+        break;
+      }
+      if (pageInfo?.hasNextPage === false) break;
       const cursor = pageInfo?.endCursor;
       if (pageInfo?.hasNextPage !== true || typeof cursor !== "string" || cursor === "" || cursors.has(cursor)) {
         list.cutOff = { read: seen.size, reason: `GraphQL page ${page} did not supply a new cursor` };
