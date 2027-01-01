@@ -3311,7 +3311,7 @@ export function handedOffHeadRiskJudge(
 }
 import { applyCorrection } from "./lib/correct.js";
 import { projectHeldTaskQuestionGates, renderHeldTaskQuestions } from "./lib/human-gate.js";
-import { DEFAULT_PRUNE_GRACE_MS, ghJson, parseFollowups, parseReport, pruneStaleRuns, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, dispatchLaneWriteFields, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, linkWorktreeToolchain, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type WorkerResult, openUsageProbeSession, type UsageProbeQueryFn, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, JUDGE_SHADOW_TRIAL_ID, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
+import { DEFAULT_PRUNE_GRACE_MS, ghJson, parseFollowups, parseReport, pruneStaleRuns, pruneStaleRunsAsync, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, dispatchLaneWriteFields, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, linkWorktreeToolchain, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type WorkerResult, openUsageProbeSession, type UsageProbeQueryFn, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, JUDGE_SHADOW_TRIAL_ID, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
 import { healedReviewerTreeTools, readTaskInputAnswer, matchTreePackages, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
 import {
   QuietRoundEndedError, createQuietBoundHistory,
@@ -33806,14 +33806,14 @@ async function landTriageStatusOutcome(i: {
   if (landing.queued !== undefined) {
     log("triage.closure_queued", { feedback_id: feedbackId, action: decision.action });
     say(`triage ${decision.action}: status ${decision.status} waits for the next shared feedback landing`);
-    worktreeRemove(i.repoDir, i.worktreePath);
+    await worktreeRemoveAsync(i.repoDir, i.worktreePath);
     return 0;
   }
   if (!landing.landed) {
     const cause = landing.error ?? (landing.refused?.length ? `refused: ${JSON.stringify(landing.refused)}` : "nothing was landed");
     log("triage.error", { error: `feedback landing refused: ${cause}`, action: decision.action, landing_pr: landing.prUrl ?? null });
     say(`triage ${decision.action}: the feedback landing refused the status change (${cause}); feedback#${feedbackId} stays new`);
-    worktreeRemove(i.repoDir, i.worktreePath);
+    await worktreeRemoveAsync(i.repoDir, i.worktreePath);
     return 1;
   }
   // `pr.opened` keyed to TRIAGE-<id>: the daemon's in-flight guard and the failed-fire backoff read it.
@@ -33833,7 +33833,7 @@ async function landTriageStatusOutcome(i: {
   } catch (error) {
     log("triage.escalation_response", { feedback_id: feedbackId, state: "unknown", reason: String((error as Error)?.message ?? error) });
   }
-  worktreeRemove(i.repoDir, i.worktreePath);
+  await worktreeRemoveAsync(i.repoDir, i.worktreePath);
   return 0;
 }
 
@@ -33914,7 +33914,7 @@ async function followUpBatchLocked(_rest: string[], opts: NonNullable<Parameters
   } finally {
     if (worktreePath !== undefined) {
       removeRunLock(worktreePath);
-      worktreeRemove(repoDir, worktreePath);
+      await worktreeRemoveAsync(repoDir, worktreePath);
     }
     if (claim.anchor !== undefined) await releaseTriageClaimWithLogging(log, FOLLOW_UP_BATCH_ID, reserver, claim.anchor);
   }
@@ -33989,7 +33989,7 @@ async function triageCommandLocked(
     // Adopt receipts written before persistent holds existed BEFORE the stale-run sweep.
     holdPrivateTriagePublication(publication, true);
   }
-  const pruned = pruneStaleRuns(repoDir, worktreesDir(config), { graceMs: DEFAULT_PRUNE_GRACE_MS });
+  const pruned = await pruneStaleRunsAsync(repoDir, worktreesDir(config), { graceMs: DEFAULT_PRUNE_GRACE_MS });
   if (pruned.worktrees.length || pruned.branches.length || pruned.skipped.length) log("worktree.prune", { ...pruned });
   // W1-T12213: a receipt resumes its own public lane. A fresh run with `task` on is cut in the plan destination.
   const filingTarget = publication === undefined ? await openArchitectFilingTarget(config, owner, repo, repoDir, runId, log) : { owner, repo, checkoutDir: repoDir };
@@ -34000,12 +34000,12 @@ async function triageCommandLocked(
   }
   const view = filingTarget.publicView;
   const { branch, worktreePath } = publication ?? await addLaneWorktree(filingTarget.checkoutDir, worktreesDir(config), runId, log)
-    .catch((err: unknown) => { closePublicView(repoDir, view); throw err; }); // W1-T2528
+    .catch(async (err: unknown) => { await closePublicView(repoDir, view); throw err; }); // W1-T2528
   // The feedback entry, the id mint and the id reservations stay on the public repository.
   const entryRoot = view?.worktreePath ?? worktreePath;
-  const removeLane = (): void => { worktreeRemove(filingTarget.checkoutDir, worktreePath); closePublicView(repoDir, view); };
+  const removeLane = async (): Promise<void> => { await worktreeRemoveAsync(filingTarget.checkoutDir, worktreePath); await closePublicView(repoDir, view); };
   const source = view && await copySourceIntoLane(view.worktreePath, worktreePath, hostWorktreeGitAsync)
-    .catch((err: unknown) => { removeLane(); throw err; });
+    .catch(async (err: unknown) => { await removeLane(); throw err; });
 
   // W1-T348: the decision-summary rung, resolved ONCE and reused at both sites this run may
   // reach a human/operator — the GRILL escalation below and the proposal write further down.
@@ -34053,13 +34053,13 @@ async function triageCommandLocked(
         landing_pr: landingPrUrl ?? null,
       });
       say(missingFeedbackMessage(feedbackId, { existsLocally, landingPrUrl }));
-      removeLane();
+      await removeLane();
       return 2;
     }
     if (entry.status !== "new") {
       log("triage.error", { error: `feedback#${feedbackId} is not status:new (already ${entry.status})` });
       say(`feedback#${feedbackId} is already ${entry.status} — refusing to re-triage; nothing to do`);
-      removeLane();
+      await removeLane();
       return 1;
     }
     await observeFeedbackInputs(config.contributorAdmission, entry.contribution ? [entry.contribution] : [], "triage-adoption", log);
@@ -34075,7 +34075,7 @@ async function triageCommandLocked(
       landedStatus: (id) => readLandedFeedbackEntry(repoDir, id)?.status });
     if (!triageClaim.proceed) {
       say(`REFUSED — ${triageClaim.reason}`);
-      removeLane();
+      await removeLane();
       return 2;
     }
 
@@ -34116,7 +34116,7 @@ async function triageCommandLocked(
     if (namespace.kind === "refused") {
       log("triage.error", { error: namespace.reason });
       say(`triage refused — ${namespace.reason}`);
-      removeLane();
+      await removeLane();
       return 1;
     }
     const mint = namespace.kind === "product" ? undefined : await mintNextTaskIdWithHistoryAsync({
@@ -34274,7 +34274,7 @@ async function triageCommandLocked(
       triageEnding = `not started: ${loop.notStarted}`;
       log("triage.not_run", { feedback_id: feedbackId, not_started: loop.notStarted, reason: "the triage worker never started" });
       say(`triage not run — the worker never started (${loop.notStarted}); feedback#${feedbackId} stays new for the next pass`);
-      removeLane();
+      await removeLane();
       return 1;
     }
     const { decision, changedFiles } = loop.decision;
@@ -34283,7 +34283,7 @@ async function triageCommandLocked(
       if (!await publicViewUnchanged(view)) {
         log("triage.error", { error: "the worker wrote to the public checkout" });
         say("triage refused — the worker wrote to the public checkout; leaving no PR");
-        removeLane();
+        await removeLane();
         return 1;
       }
       setTreeWritable(view.worktreePath, true);
@@ -34315,20 +34315,20 @@ async function triageCommandLocked(
         violations: loop.violations.map((v) => v.message),
       });
       say(reason);
-      removeLane();
+      await removeLane();
       return 1;
     }
     const unlinted = await unlintedFilingRefusal("triage", changedTaskLint, lintFiledPlan, reservedIds, log);
     if (unlinted !== undefined) {
       say(unlinted);
-      removeLane();
+      await removeLane();
       return 1;
     }
 
     if (decision.action === "error") {
       log("triage.error", { error: decision.reason, changed_files: changedFiles, subtype: worker.subtype });
       say(`triage inconsistent — ${decision.reason}; leaving no PR`);
-      removeLane();
+      await removeLane();
       return 1;
     }
 
@@ -34356,7 +34356,7 @@ async function triageCommandLocked(
     if (decision.action === "no_task" || decision.action === "grill") {
       const landed = await landTriageStatusOutcome({ worktreePath: entryRoot, repoDir, feedbackId, entry, decision, grillIssueUrl,
         repository: `${owner}/${repo}`, threadStorePath: inboxThreadStorePath(config.root), queue, log, say });
-      if (view !== undefined) removeLane();
+      if (view !== undefined) await removeLane();
       return landed;
     }
 
@@ -34372,7 +34372,7 @@ async function triageCommandLocked(
         const reason = String((e as Error)?.message ?? e);
         log("triage.error", { error: `proposed plan does not load: ${reason}` });
         say(`triage PROPOSED an unloadable plan — ${reason}; leaving no PR`);
-        removeLane();
+        await removeLane();
         return 1;
       }
     }
@@ -34482,7 +34482,7 @@ async function triageCommandLocked(
     const prUrl = runGhPrCreate(prCreate, branch, log, say).prUrl;
     if (!prUrl) {
       log("triage.error", { error: "no PR opened" });
-      removeLane();
+      await removeLane();
       return 1;
     }
 
@@ -34492,7 +34492,7 @@ async function triageCommandLocked(
     if (ownership) {
       log("verdict", ownership.ledger);
       say(`verdict: pr_attribution_failed — claimed PR ${prUrl} is not this triage's own branch (${branch})`);
-      removeLane();
+      await removeLane();
       return 1;
     }
     ensureTaskTrailer(prUrl, taskId, log);
@@ -34522,13 +34522,13 @@ async function triageCommandLocked(
     if (strayFiles.length > 0) {
       log("triage.error", { error: "triage PR is NOT plan-only", stray_files: strayFiles });
       say(`triage PR touched non-plan file(s) (${strayFiles.join(", ")}) — leaving PR OPEN for inspection`);
-      removeLane();
+      await removeLane();
       return 1;
     }
     if (decision.action === "propose" && !diffCitesFeedback(diff, feedbackId, proposalTaskPath)) {
       log("triage.error", { error: "proposed diff missing feedback# provenance" });
       say(`triage PROPOSED but the diff never cites feedback#${feedbackId} — leaving PR OPEN for inspection`);
-      removeLane();
+      await removeLane();
       return 1;
     }
     if (proposalTaskPath === undefined) log("pr.opened", { pr_url: prUrl, plan_only: true, action: decision.action });
@@ -34550,7 +34550,7 @@ async function triageCommandLocked(
       const ci = ciGateState(await waitForCiGreen(prUrl, (s, extra) => log(s, extra)));
       if (ci !== "green") {
         say(`ci ${ci} — PR left OPEN: ${prUrl}`);
-        removeLane();
+        await removeLane();
         return 1;
       }
 
@@ -34581,13 +34581,13 @@ async function triageCommandLocked(
       say(`triage PR gated — ${armReportPhrase(armOutcome, priorArm)} (review ${reviewCode === 0 ? "success" : "failure"}): ${prUrl}`);
       gatedCode = Math.max(gatedCode, reviewCode);
     }
-    removeLane();
+    await removeLane();
     return gatedCode;
   } catch (e) {
     log("triage.error", { error: String((e as Error)?.message ?? e) });
     triageEnding = `errored: ${String((e as Error)?.message ?? e).slice(0, 160)}`;
     try {
-      if (publication === undefined) removeLane();
+      if (publication === undefined) await removeLane();
     } catch {
       /* best-effort */
     }
@@ -34647,7 +34647,7 @@ async function openArchitectFilingTarget(config: Config, owner: string, repo: st
   if (destination.outcome === "unreadable") return { refused: destination.reason };
   if (destination.outcome !== "destination") return { owner, repo, checkoutDir: repoDir };
   if (!existsSync(destination.checkoutDir)) return { refused: "the plan destination checkout is missing" };
-  pruneStaleRuns(destination.checkoutDir, worktreesDir(config), { graceMs: DEFAULT_PRUNE_GRACE_MS });
+  await pruneStaleRunsAsync(destination.checkoutDir, worktreesDir(config), { graceMs: DEFAULT_PRUNE_GRACE_MS });
   const view = await addLaneWorktree(repoDir, worktreesDir(config), `${runId}-source`, log);
   const commit = (await hostWorktreeGitAsync(view.worktreePath, ["rev-parse", "HEAD"])).trim();
   setTreeWritable(view.worktreePath, false);
@@ -34655,12 +34655,12 @@ async function openArchitectFilingTarget(config: Config, owner: string, repo: st
 }
 
 /** Remove the public view. It is made writable first, because a read-only directory cannot be emptied. */
-function closePublicView(repoDir: string, view: ArchitectPublicView | undefined): void {
+async function closePublicView(repoDir: string, view: ArchitectPublicView | undefined): Promise<void> {
   if (view === undefined) return;
   removeRunLock(view.worktreePath);
   if (!existsSync(view.worktreePath)) return;
   setTreeWritable(view.worktreePath, true);
-  worktreeRemove(repoDir, view.worktreePath);
+  await worktreeRemoveAsync(repoDir, view.worktreePath);
 }
 
 /** The worker may read the public view and may not write it. Any change to the view refuses the filing. */
@@ -34902,7 +34902,7 @@ export async function planCommand(
   }
   const view = filingTarget.publicView;
   const { branch, worktreePath } = await addLaneWorktree(filingTarget.checkoutDir, worktreesDir(config), runId, log)
-    .catch(async (err: unknown) => { closePublicView(repoDir, view); await credLane.close(); throw err; }); // W1-T2528
+    .catch(async (err: unknown) => { await closePublicView(repoDir, view); await credLane.close(); throw err; }); // W1-T2528
   // The id mint and the id reservations stay on the public repository.
   const idCwd = view?.worktreePath ?? worktreePath;
 
@@ -34919,15 +34919,15 @@ export async function planCommand(
     });
   };
   // The managed clone is never wired, so a wired lane gives its ids back from its own worktree BEFORE removing it.
-  const removePlanWorktree = (): void => {
+  const removePlanWorktree = async (): Promise<void> => {
     credLane.retire(idCwd, releasePlanHeld);
-    worktreeRemove(filingTarget.checkoutDir, worktreePath);
-    closePublicView(repoDir, view);
+    await worktreeRemoveAsync(filingTarget.checkoutDir, worktreePath);
+    await closePublicView(repoDir, view);
   };
 
   try {
     const unwired = (view === undefined ? undefined : credLane.wire(view.worktreePath)) ?? credLane.wire(worktreePath);
-    if (unwired !== undefined) { say(`plan refused — ${unwired}`); removePlanWorktree(); return 1; }
+    if (unwired !== undefined) { say(`plan refused — ${unwired}`); await removePlanWorktree(); return 1; }
     const source = view && await copySourceIntoLane(view.worktreePath, worktreePath, hostWorktreeGitAsync);
     await copyPlayReportIntoLane(join(config.root, "state"), brief, worktreePath, hostWorktreeGitAsync);
     // ID MINT + BLOCK RESERVATION (impl-DV), the SAME ordering triage uses at :10222-:10240: mint
@@ -34937,7 +34937,7 @@ export async function planCommand(
     const namespace: TaskIdNamespace = view === undefined
       ? taskIdNamespace(idCwd, { owner, repo })
       : { kind: "core" };
-    if (namespace.kind === "refused") { log("plan.error", { error: namespace.reason }); say(`plan refused — ${namespace.reason}`); removePlanWorktree(); return 1; }
+    if (namespace.kind === "refused") { log("plan.error", { error: namespace.reason }); say(`plan refused — ${namespace.reason}`); await removePlanWorktree(); return 1; }
     // Same non-throwing runner over `worktreePath` triage's own remote reserve uses — a
     // rejected push is NORMAL here (contention), so a throwing runner would make it indistinguishable from an unreachable remote.
     const planRemoteReserver = gatedRemoteRefReserver({
@@ -35040,7 +35040,7 @@ export async function planCommand(
       planEnding = `not started: ${loop.notStarted}`;
       log("plan.not_run", { not_started: loop.notStarted, reason: "the plan worker never started" });
       say(`plan not run — the worker never started (${loop.notStarted}); nothing filed`);
-      removePlanWorktree();
+      await removePlanWorktree();
       return 1;
     }
 
@@ -35050,7 +35050,7 @@ export async function planCommand(
     if (view !== undefined && !await publicViewUnchanged(view)) {
       log("plan.error", { error: "the worker wrote to the public checkout" });
       say("plan refused — the worker wrote to the public checkout; leaving no PR");
-      removePlanWorktree();
+      await removePlanWorktree();
       return 1;
     }
 
@@ -35075,13 +35075,13 @@ export async function planCommand(
         violations: loop.violations.map((v) => v.message),
       });
       say(reason);
-      removePlanWorktree();
+      await removePlanWorktree();
       return 1;
     }
     const unlinted = await unlintedFilingRefusal("plan", changedTaskLint, lintFiledPlan, reservedIds, log);
     if (unlinted !== undefined) {
       say(unlinted);
-      removePlanWorktree();
+      await removePlanWorktree();
       return 1;
     }
 
@@ -35101,14 +35101,14 @@ export async function planCommand(
     if (decision.action === "error") {
       log("plan.error", { error: decision.reason, changed_files: changedFiles, subtype: worker.subtype });
       say(`plan inconsistent — ${decision.reason}; leaving no PR`);
-      removePlanWorktree();
+      await removePlanWorktree();
       return 1;
     }
 
     if (decision.action === "no_action") {
       log("plan.verdict", { action: "no_action", detail: decision.detail });
       say(formatPlanVerdictLine(mode, decision));
-      removePlanWorktree();
+      await removePlanWorktree();
       return 0;
     }
 
@@ -35145,7 +35145,7 @@ export async function planCommand(
           error: String((err as Error)?.message ?? err),
         });
       }
-      removePlanWorktree();
+      await removePlanWorktree();
       return 0;
     }
 
@@ -35185,7 +35185,7 @@ export async function planCommand(
         const reason = String((err as Error)?.message ?? err);
         log("plan.error", { error: reason, changed_files: planPrFiles });
         say(`plan PR not opened — ${reason}`);
-        removePlanWorktree();
+        await removePlanWorktree();
         return 1;
       }
       const pushedBefore = planPushed;
@@ -35204,7 +35204,7 @@ export async function planCommand(
         if (!write.ok) {
           log("plan.pr_write_credential_failed", { branch, reason: write.reason });
           say(`plan PR not opened — ${write.reason}`);
-          removePlanWorktree();
+          await removePlanWorktree();
           return 1;
         }
         const exec: NonNullable<Parameters<typeof runGhPrCreate>[4]> = opts.prCreateExec ?? execFileSync;
@@ -35215,7 +35215,7 @@ export async function planCommand(
       }
       if (!prUrl) {
         log("plan.error", { error: "no PR opened" });
-        removePlanWorktree();
+        await removePlanWorktree();
         return 1;
       }
 
@@ -35225,7 +35225,7 @@ export async function planCommand(
       if (ownership) {
         log("verdict", ownership.ledger);
         say(`verdict: pr_attribution_failed — claimed PR ${prUrl} is not this plan run's own branch (${branch})`);
-        removePlanWorktree();
+        await removePlanWorktree();
         return 1;
       }
       // DETERMINISTIC GUARDS: a plan PR is PLAN-ONLY (plan/** or MASTER-PLAN.md), and an EXPAND
@@ -35236,13 +35236,13 @@ export async function planCommand(
       if (strayFiles.length > 0) {
         log("plan.error", { error: "plan PR is NOT plan-only", stray_files: strayFiles });
         say(`plan PR touched file(s) outside plan scope (${strayFiles.join(", ")}) — leaving PR OPEN for inspection`);
-        removePlanWorktree();
+        await removePlanWorktree();
         return 1;
       }
       if (mode === "expand" && side === sides[0] && !diffCitesResearchSource(diff)) {
         log("plan.error", { error: "expand diff missing a research-source citation" });
         say(`plan --mode=expand PROPOSED but the diff cites no research source (URL) — leaving PR OPEN for inspection`);
-        removePlanWorktree();
+        await removePlanWorktree();
         return 1;
       }
       log("pr.opened", { pr_url: prUrl, plan_only: true, mode });
@@ -35257,7 +35257,7 @@ export async function planCommand(
       const ci = ciGateState(await waitForCiGreen(prUrl, (s, extra) => log(s, extra)));
       if (ci !== "green") {
         say(`ci ${ci} — PR left OPEN: ${prUrl}`);
-        removePlanWorktree();
+        await removePlanWorktree();
         return 1;
       }
       const prNum = prUrl.match(/\/pull\/(\d+)/)?.[1] ?? prUrl;
@@ -35285,13 +35285,13 @@ export async function planCommand(
       say(`plan PR gated — ${armReportPhrase(armOutcome, priorArm)} (review ${reviewCode === 0 ? "success" : "failure"}): ${prUrl}`);
       gatedCode = Math.max(gatedCode, reviewCode);
     }
-    removePlanWorktree();
+    await removePlanWorktree();
     return gatedCode;
   } catch (e) {
     log("plan.error", { error: String((e as Error)?.message ?? e) });
     planEnding = `errored: ${String((e as Error)?.message ?? e).slice(0, 160)}`;
     try {
-      removePlanWorktree();
+      await removePlanWorktree();
     } catch {
       /* best-effort */
     }
