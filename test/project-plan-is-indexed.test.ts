@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import {
   buildLedgerIndex,
   dispatchesEver,
@@ -205,13 +205,13 @@ const ledgerArb = fc
     fc.subarray(rows, { maxLength: Math.min(rows.length, 12) }).map((dupes) => [...rows, ...dupes]),
   );
 
-test("R-23 (a) the indexed projection is deep-equal to the pre-index whole-ledger scan", () => {
+test("R-23 (a) the indexed projection is deep-equal to the pre-index whole-ledger scan", async () => {
   const p = plan([
     task(PLAN_IDS[0]),
     task(PLAN_IDS[1], { pr: 9 }),
     task(PLAN_IDS[2], { verify: "human" }),
   ]);
-  fc.assert(
+  await fc.assert(
     fc.property(ledgerArb, (rows) => {
       const { indexed, unindexed } = bothProjections(p, rows);
       assert.deepEqual(normalize(indexed), normalize(unindexed));
@@ -321,8 +321,8 @@ const INDEXED_HELPERS: ReadonlyArray<{
   { name: "latestEscalationLine", run: (r, id, i) => latestEscalationLine(r, id, i) },
 ];
 
-test("R-23 (a3) every indexed helper answers identically with and without the index", () => {
-  fc.assert(
+test("R-23 (a3) every indexed helper answers identically with and without the index", async () => {
+  await fc.assert(
     fc.property(ledgerArb, (rows) => {
       const index = buildLedgerIndex(rows);
       // A DELIBERATELY MISMATCHED index (built over a COPY, so `index.rows !== rows`) must be
