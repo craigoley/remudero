@@ -1,3 +1,4 @@
+import { measurementReportLines } from "./build-measurement.js";
 import { visibleCriteria, type AcceptanceCriterion, type Task } from "./plan.js";
 import { checkpointCommitSubject } from "./unfinished-checkpoint.js";
 
@@ -278,7 +279,7 @@ function harnessCheckLines(): string[] {
  * name a commit subject; the harness commits, pushes and opens the PR. Reporting, follow-ups,
  * learnings and ALREADY_SATISFIED remain required; forge authority stays with the harness.
  */
-export function outputContractLines(taskId: string, harnessCommits = false, recordDelivery: "pointer" | "inline" = "pointer"): string[] {
+export function outputContractLines(taskId: string, harnessCommits = false, recordDelivery: "pointer" | "inline" = "pointer", design?: string): string[] {
   return [
     "# OUTPUT CONTRACT",
     // Check scope before editing, including in the shell-less variant (IMPLEMENT_CASH_TOOLS).
@@ -310,6 +311,7 @@ export function outputContractLines(taskId: string, harnessCommits = false, reco
     "  should take — goes in a '## Follow-ups' section of your REPORT, NEVER into",
     "  the diff. One typed entry per line, its own one-line why included inline:",
     "  `research: <what, and why>` | `task: <what, and why>` | `action: <what, and why>`.",
+    ...measurementReportLines(design),
     "- If a filename/approach choice is needed, FIRST emit a DECISION_REQUEST",
     "  (exactly two options, one marked RECOMMENDED, a reversibility note, and a line",
     "  `FALSIFIER: <what you would observe if RECOMMENDED is the wrong choice>`) and STOP.",
@@ -422,7 +424,7 @@ export const PAPERCUT_REPORT_CONTRACT = [
  * the empty default preserves existing two-argument callers' output.
  */
 export function renderAnchorBlock(
-  task: Pick<Task, "id" | "title" | "prompt" | "acceptance">,
+  task: Pick<Task, "id" | "title" | "prompt" | "acceptance"> & Partial<Pick<Task, "design">>,
   runId: string,
   ruleHeadlinesPart = "",
   // W1-T3696: match turn 0 or compaction tells a shell-less worker to commit again.
@@ -448,7 +450,7 @@ export function renderAnchorBlock(
     criteria || "(none declared)",
     "",
     ...(recordDelivery === "inline" && inlineContract ? ["## INLINE TASK CONTRACT", inlineContract, ""] : []),
-    ...outputContractLines(task.id, harnessCommits, recordDelivery),
+    ...outputContractLines(task.id, harnessCommits, recordDelivery, task.design),
   ].join("\n");
 }
 

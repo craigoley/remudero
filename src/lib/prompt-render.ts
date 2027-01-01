@@ -8,6 +8,7 @@ import {
   GH_PR_EDIT_FALLBACK_LINES,
 } from "./compaction.js";
 import { selfServeBaselinePromptLine } from "./baseline-self-serve.js";
+import { BUILD_MEASUREMENT_RE } from "./build-measurement.js";
 import { EXTERNAL_DATA_REPORT_KEY, speaksOfFetching } from "./block-reason.js";
 import type { CapabilityReceipt } from "./capability-grant.js";
 import { GENERATED_LEDGER_CLASSES, isCompanionPath } from "./companion-paths.js";
@@ -412,14 +413,13 @@ export const FIX_CLASS_NOT_PROBE_LINES: readonly string[] = [
 /** W1-T14113: a fix worker cannot reach the host ledger a build measured, so it must not stand down for want of it.
  *  Many STOP clauses limit the edit itself ("never raise the ceiling"), so the line keeps those in force. */
 export const BUILD_MEASUREMENT_ANSWERED_LINE =
-  "This design's MEASURE FIRST step and any STOP and report clause were the build round's: it ran them before writing source, and its result is in the PR body. " +
+  "This design's MEASURE FIRST step and any STOP and report clause were the build round's: it ran them before writing source, and its result is kept on the host for the safety judges, never in the PR body. " +
   "This round answers the review findings and CI reds of this head. " +
   "A host ledger, history window or measurement you cannot reach is not a NEEDS_DESIGN blocker. " +
   "If a finding or red truly needs a new measurement, or shows that a STOP condition is met, NEEDS_DESIGN may name that finding or red. " +
   "A limit the design sets on an edit still binds yours.";
 
-/** A record's block text wraps, so either phrase may span a line break. */
-export const BUILD_MEASUREMENT_RE = /\bMEASURE\s+FIRST\b|\bSTOP\s+and\s+report\b/i;
+export { BUILD_MEASUREMENT_RE };
 
 /** W1-T17143: a reviewer-unmet round records how it answered each finding (parsed by `anchoredFindingDispositions`,
  *  lib/fix-outcome.ts). Rendered ahead of the findings, because the check comes before the first edit. */
@@ -1657,7 +1657,7 @@ export function renderImplementPromptWithParts(
     // MASTER-PLAN §8B / W1-T36) — ONE source of literal text so the anchor
     // re-injected after a compaction is provably byte-identical to what the
     // worker was told at turn 0, never a re-derived/paraphrased copy.
-    ...outputContractLines(task.id, harnessCommits, recordDelivery),
+    ...outputContractLines(task.id, harnessCommits, recordDelivery, task.design),
     ...(harnessCommits ? filedTextProofLines(visibleCriteria(task.acceptance ?? [])) : []),
   ].join("\n");
   return { prompt, parts };

@@ -1,4 +1,5 @@
 /** The fix verb and its exclusive helpers, moved from the entrypoint (W1-T9337). */
+import { measurementReportLines } from "../../lib/build-measurement.js";
 import { catalogTaskContract, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult, type CatalogTaskContract } from "../../lib/task-lookup.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
 import { GENERIC_EXIT_CODE, RmdError } from "../../lib/errors.js";
@@ -6620,6 +6621,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(ledgerEvidenceBlock ? ["", "# LEDGER EVIDENCE", ledgerEvidenceBlock] : []),
       ...(githubEvidenceBlock ? ["", "# GITHUB EVIDENCE", githubEvidenceBlock] : []),
       ...(codeMapLine ? ["", "# CODE MAP", codeMapLine] : []),
+      ...measurementReportLines(opts.task.design),
       ...(scopeRecoveryEvidence ? [scopeRecoveryEvidence] : []),
       ...(reproductionReview && reproduction && priorReproduction
         ? [renderFixReproductionRequired(priorReproduction.decision, reproductionReview)] : []),
@@ -7973,6 +7975,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       worktreePath: opts.worktreePath,
       log: deps.log,
       say: deps.say,
+      measurement: { stateDir: dirname(deps.ledgerPath), taskId: opts.task.id, worker: fixResult },
     };
     host.harvestFollowupsFromReport(workerTranscript(fixResult), harvestContext);
 
