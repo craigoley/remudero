@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { outputContractLines, ratchetContractLines } from "#src/lib/compaction.js";
+import { CENSUS_CONTRACT_ANCHORS, outputContractLines, ratchetContractLines } from "#src/lib/compaction.js";
 
 // W1-T2997 — A WORKER RUNS THE CHEAP GATES BEFORE IT PUSHES.
 //
@@ -13,6 +13,8 @@ import { outputContractLines, ratchetContractLines } from "#src/lib/compaction.j
 
 const CHEAP = ["comment-load-signal", "source-size-ratchet"];
 const NO_ALLOWLIST = ["negative-reachability-ratchet", "catch-erasure-ratchet", "source-text-assertion-census"];
+const [notFullPreflight, ownDiff] = CENSUS_CONTRACT_ANCHORS;
+const collapseWhitespace = (text: string): string => text.replace(/\s+/g, " ").trim();
 
 test("W1-T2997: the implement contract names the ratchets it must run before pushing", () => {
   const contract = outputContractLines("W1-TEST").join("\n");
@@ -65,10 +67,10 @@ test("W1-T2997: the contract does not reinstate the full ci-parity step", () => 
  */
 
 test("W1-T3039: the contract routes a worker to the census suites its own diff joins", () => {
-  const text = ratchetContractLines().join("\n");
+  const text = collapseWhitespace(ratchetContractLines().join("\n"));
   assert.match(text, /rmd census-membership/, "the verb that computes the map must be named");
   assert.match(text, /WALKS a population/i, "and why those suites are invisible to a symbol grep");
-  assert.match(text, /your OWN diff can move/i, "scoped to the diff, never the whole tree");
+  assert.ok(text.includes(ownDiff), "scoped to the diff, never the whole tree");
 });
 
 test("W1-T3039: it is stated as NARROWING the gap, not closing it — instrument-surface is not in the map", () => {
@@ -80,7 +82,34 @@ test("W1-T3039: it is stated as NARROWING the gap, not closing it — instrument
 });
 
 test("W1-T3039: it still does not resurrect the full preflight W1-T464 removed", () => {
-  const text = ratchetContractLines().join("\n");
+  const text = collapseWhitespace(ratchetContractLines().join("\n"));
   assert.doesNotMatch(text, /rmd preflight --ci-parity/, "W1-T464's own guard, restated here");
-  assert.match(text, /NOT the full preflight/i);
+  assert.ok(text.includes(notFullPreflight));
+});
+
+test("W1-T20600 criterion 1: every exported census-contract anchor appears in the whitespace-collapsed contract", () => {
+  const contract = ratchetContractLines().join("\n");
+  const rewrapped = contract.split(/\s+/).join("\n");
+  for (const text of [contract, rewrapped]) {
+    for (const anchor of CENSUS_CONTRACT_ANCHORS) {
+      assert.ok(collapseWhitespace(text).includes(collapseWhitespace(anchor)), `missing census-contract anchor: ${anchor}`);
+    }
+  }
+});
+
+test("W1-T20600 criterion 2: the anchor list names the not-the-full-preflight and own-diff phrases", () => {
+  assert.ok(CENSUS_CONTRACT_ANCHORS.includes("NOT the full preflight"));
+  assert.ok(CENSUS_CONTRACT_ANCHORS.includes("your OWN diff can move"));
+});
+
+test("W1-T20600 criterion 3: the contract still says NOT the full preflight", () => {
+  const text = collapseWhitespace(ratchetContractLines({ shellless: false }).join("\n"));
+  assert.ok(text.includes("NOT the full preflight"));
+});
+
+test("W1-T20600 criterion 4: the contract never spells the removed command", () => {
+  for (const shellless of [false, true]) {
+    const text = collapseWhitespace(ratchetContractLines({ shellless }).join("\n"));
+    assert.ok(!text.includes("rmd preflight --ci-parity"));
+  }
 });
