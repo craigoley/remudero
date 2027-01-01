@@ -164,7 +164,7 @@ test("W1-T14352 criterion 3: a dismissed incident does not reopen on the same ro
   assert.ok(reopened, "the later regressed sha opened an incident");
   assert.notEqual(reopened.id, incident.id);
   assert.equal(reopened.reopenedFrom, incident.id, "it names the dismissed incident");
-  assert.equal(reopened.closedReason, undefined);
+  assert.equal((reopened as unknown as Record<string, unknown>).closedReason, undefined);
   assert.equal((reopened as unknown as Record<string, unknown>).dismissedAtSeq, undefined, "the dismissal's seq is not inherited");
   assert.equal(h.state().closed.some((c) => c.id === incident.id), false, "the dismissed record is consumed by the reopening");
 });
