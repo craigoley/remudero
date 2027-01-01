@@ -159,14 +159,17 @@ test("W1-T17671 criterion 2: the recycler env keeps an operator wait and carries
   const restart = deploy.restartBackends!().find(b => b.name === "recycle-container")!.restart;
 
   restart();
+  process.env.RMD_RECYCLE_WAIT_S = "";
+  restart();
   process.env.RMD_RECYCLE_WAIT_S = "1900";
   restart();
   process.env.RMD_DEPLOY_STEP_ENDS_AT = String(NOW / 1_000 + 960);
   writeFileSync(join(f.stateRoot, "state", "DEPLOY_FIT_DEFERRAL"), JSON.stringify({ since_ms: NOW - 4_000_000 }));
   restart();
 
-  assert.deepEqual(seen, ["1200", "1900", "200"]);
-  assert.deepEqual(calls, ["1200", "1900", "200"].map(wait => ({ cmd: "bash", args: [f.recycler, "--instance", "core"], wait })));
+  const waits = ["1200", "1200", "1900", "200"];
+  assert.deepEqual(seen, waits);
+  assert.deepEqual(calls, waits.map(wait => ({ cmd: "bash", args: [f.recycler, "--instance", "core"], wait })));
 });
 
 test("W1-T17671 criterion 3: a selected registry launch binds through env and forwards the session and pin", async t => {
@@ -249,23 +252,29 @@ test("W1-T17671 criterion 4: the drift readers pass hostile values through env a
   const baselinePolicy = readResourcePolicyDrift(exec, install, "build", "same-policy-daemon", state);
   assert.ok(baselinePolicy?.length);
   assert.deepEqual(readResourcePolicyDrift(exec, install, "build", container, state), baselinePolicy);
-  assert.equal(shellCalls[0]!.args.at(-1), shellCalls[1]!.args.at(-1), "the policy script is the same for either container");
+  const policyLaunch = shellCalls.at(-1)!;
+  assert.equal(policyLaunch.args.at(-1), shellCalls[0]!.args.at(-1), "the policy script is the same for either container");
   const safeContainer = "mount-plan-daemon";
   const mounts = readMountPlanDrift(exec, install, state, safeContainer);
   assert.deepEqual(mounts?.find(drift => drift.target === "/tmp"), {
     target: "/tmp", expected: join(scratch, "rmd", basename(state).replace(/[^A-Za-z0-9_.-]/g, "_"), "containers", safeContainer, "tmp"),
     actual: undefined,
   });
+  const ordinaryInstall = join(f.root, "ordinary-install");
+  mkdirSync(join(ordinaryInstall, "deploy"), { recursive: true });
+  copyFileSync(join(install, "deploy", "scratch-mounts.sh"), join(ordinaryInstall, "deploy", "scratch-mounts.sh"));
+  assert.deepEqual(readMountPlanDrift(exec, ordinaryInstall, state, safeContainer), mounts);
   assert.equal(readMountPlanDrift(exec, install, state, container), undefined, "scratch_plan rejects an invalid Docker name");
-  assert.deepEqual(dockerCalls, ["same-policy-daemon", container, safeContainer, container]);
+  const mountLaunch = shellCalls.at(-1)!;
+  assert.equal(mountLaunch.args.at(-1), shellCalls.at(-2)!.args.at(-1), "the mount script is the same for either install and container");
+  assert.deepEqual(dockerCalls, ["same-policy-daemon", container, safeContainer, safeContainer, container]);
   inspectFails = true;
   assert.equal(readResourcePolicyDrift(exec, install, "build", container, state), undefined);
   assert.equal(readMountPlanDrift(exec, install, state, container), undefined);
   assert.equal(readResourcePolicyDrift(exec, f.root, "build", container, state), undefined);
   assert.equal(readMountPlanDrift(exec, f.root, state, container), undefined);
   assert.equal(existsSync(marker), false);
-  const launches = [shellCalls[1]!, shellCalls[3]!];
-  for (const { cmd, args } of launches) {
+  for (const { cmd, args } of [policyLaunch, mountLaunch]) {
     assert.equal(cmd, "env");
     assert.deepEqual(args.slice(-3, -1), ["bash", "-c"]);
     assert.ok(args.slice(0, -3).some(arg => arg.endsWith(`=${container}`)));
