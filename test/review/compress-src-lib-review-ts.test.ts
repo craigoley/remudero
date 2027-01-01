@@ -236,3 +236,20 @@ test("W1-T20339: the compressed file keeps its executable tokens", () => {
     'const REVIEW_CONTEXT = "changed-review-context"'));
   assert.throws(() => assertSameExecutableCode(changed, previous), /executable tokens/);
 });
+
+test("W1-T20633: comment compression preserves executable code", (t) => {
+  assertMeasurablyCompressed(t, "W1-T20633: comment compression preserves executable code");
+});
+
+test("W1-T20633: the compressed file keeps its executable tokens", () => {
+  const sourcePath = "src/lib/review.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const previous = snapshot(before);
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  assertSameExecutableCode(snapshot(source), previous);
+
+  const changed = snapshot(source.replace('const REVIEW_CONTEXT = "remudero-review"',
+    'const REVIEW_CONTEXT = "changed-review-context"'));
+  assert.throws(() => assertSameExecutableCode(changed, previous), /executable tokens/);
+});
