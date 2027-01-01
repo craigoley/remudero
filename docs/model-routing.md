@@ -297,7 +297,7 @@ normal auction then, which weighs both subscriptions by headroom and time to res
 A build can go on from code on the branch `start-<task id>`, but only when the router picks the lab that wrote it.
 `.remudero/draft-trial.json` names a trial in which Claude is asked first for a draft that Claude wrote.
 
-- `tasks` is the most tasks that get a turn. **The shipped value is 0: the trial is off.** No task gets one after `until`.
+- `tasks` is the most tasks that get a turn. **It is 15, the number the operator approved on 2027-01-01.** No task gets one after `until`.
 - The operator's own preference, the reserve and every capacity rule stand above it. Without room on Claude, the build goes
   where it would have gone, and starts from main.
 - The row `implement.handed_start` with outcome `trial_turn` numbers each turn.
