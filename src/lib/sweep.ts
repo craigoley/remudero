@@ -20207,10 +20207,6 @@ function fleetWithheldStageIntervals(rows: ReadonlyArray<Record<string, unknown>
   return held;
 }
 
-/** The run-boundary step the stall clock reads from the archive reader; rotation already keeps it for rendering, and
- *  a named constant states that this read is not a decision row to retain (DECISION_RELEVANT_LEDGER_STEPS is not widened). */
-const STAGE_STALL_RUN_START_STEP = "daemon.start";
-
 function stageStallInstanceHold(row: Readonly<Record<string, unknown>>): boolean {
   return row.step === "daemon.boot_held" ||
     ((row.step === "daemon.admission_held" || row.step === "daemon.sweep_light.held") &&
@@ -20221,18 +20217,21 @@ function stageStallUnheld(row: Readonly<Record<string, unknown>>): boolean {
   return row.step === "daemon.boot" || (row.step === "sweep.pass" && row.surface !== "light" && row.light_pass_scope === undefined);
 }
 
-/** Archive digests keep run boundaries (including the last arbitrary row) and every PR pass the clock reads. */
+/** Archive digests keep each run's first and last arbitrary rows and every PR pass the clock reads. */
 function stageStallEvidence(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  const first = new Map<string, Record<string, unknown>>();
   const last = new Map<string, Record<string, unknown>>();
   const evidence = new Set<Record<string, unknown>>();
   for (const row of rows) {
     if (row.step === "sweep.disposed") evidence.add(row);
     if (typeof row.run_id !== "string" || !row.run_id.startsWith("DAEMON-") || !Number.isFinite(Date.parse(String(row.ts)))) continue;
+    const earliest = first.get(row.run_id);
+    if (!earliest || Date.parse(String(row.ts)) < Date.parse(String(earliest.ts))) first.set(row.run_id, row);
     const prior = last.get(row.run_id);
     if (!prior || Date.parse(String(prior.ts)) <= Date.parse(String(row.ts))) last.set(row.run_id, row);
-    if (row.step === STAGE_STALL_RUN_START_STEP || stageStallInstanceHold(row) || stageStallUnheld(row)) evidence.add(row);
+    if (stageStallInstanceHold(row) || stageStallUnheld(row)) evidence.add(row);
   }
-  return [...new Set([...evidence, ...last.values()])];
+  return [...new Set([...evidence, ...first.values(), ...last.values()])];
 }
 
 let stageStallHistory: ReturnType<typeof createEscalationTriageHistoryReader> | undefined;
@@ -20266,7 +20265,7 @@ function stageStallExcludedMs(rows: ReadonlyArray<Record<string, unknown>>, stag
       }
     }
     if (held !== undefined) kinds.instance_held.push([held, end]);
-    nextStart = run.find(({ row }) => row.step === STAGE_STALL_RUN_START_STEP)?.at ?? nextStart;
+    nextStart = run[0].at;
   }
   const covered: StageInterval[] = [];
   const excluded = { pr_withheld: 0, instance_down: 0, instance_held: 0 };
@@ -29724,7 +29723,7 @@ async function runSweepPinned(
       try {
         stageStallHistory ??= createEscalationTriageHistoryReader({ slice: {
           holder: "sweep-stage-stall", steps: [], rawPattern: /"DAEMON-|"sweep\.disposed"/,
-          sharedSnapshot: true, reduce: stageStallEvidence,
+          version: "first-and-last-run-rows-v2", sharedSnapshot: true, reduce: stageStallEvidence,
         } });
         const archived = await stageStallHistory.rotations(dirname(deps.ledgerPath));
         if (!archived.ok) throw new Error(`stage clock history unreadable: ${archived.unread.join(", ")}`);

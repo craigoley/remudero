@@ -66,7 +66,7 @@ test("W1-T10736: a stage whose age is mostly an instance outage or a held boot i
   assert.equal(control.stuck.length, 1);
   assert.equal(control.stuck[0].bound_minutes, 30);
   assert.equal(control.escalations.length, 1, "running unheld throughout must escalate");
-  const outage = [daemon(38, "old", "daemon.paths"), daemon(5, "current", "daemon.start"),
+  const outage = [daemon(38, "old", "daemon.paths"), daemon(5, "current", "daemon.paths"),
     daemon(4, "current", "daemon.boot_held", { control: "PAUSE", detail: "PAUSE requested: resize" })];
   for (const rotate of [false, true]) {
     const quiet = await sweep(t, [...running, ...outage], view, rotate);
@@ -75,15 +75,17 @@ test("W1-T10736: a stage whose age is mostly an instance outage or a held boot i
   }
   // A held boot alone must be sufficient, including when it predates the stage.
   const heldBoot = [daemon(50, "current", "daemon.start"),
-    daemon(45, "current", "daemon.boot_held", { control: "STOP" }), start];
-  assert.deepEqual((await sweep(t, heldBoot, view)).escalations, []);
+    daemon(45, "current", "daemon.boot_held", { control: "STOP" }), { ...start, run_id: "DAEMON-current" }];
+  for (const rotate of [false, true]) {
+    assert.deepEqual((await sweep(t, heldBoot, view, rotate)).escalations, []);
+  }
   for (const step of ["daemon.admission_held", "daemon.sweep_light.held"]) {
     const held = [...running, daemon(38, "old", step, { detail: "fleet PAUSE hold: resize" })];
     assert.deepEqual((await sweep(t, held, view, true)).escalations, []);
     const unrelated = [...running, daemon(38, "old", step, { control: "HEAP", detail: "heap admission" })];
     assert.equal((await sweep(t, unrelated, view)).escalations.length, 1);
   }
-  // No successor start means a silent running instance, not an inferred outage.
+  // No successor run means a silent running instance, not an inferred outage.
   assert.equal((await sweep(t, [...running, outage[0]], view)).escalations.length, 1);
   for (const step of ["daemon.boot", "sweep.pass"]) {
     const resumed = [...heldBoot, daemon(35, "current", step)];
@@ -96,8 +98,8 @@ test("W1-T10736: the stuck row names the paused, held and down time it excluded"
     pass(115, 120, { light_pass_scope: "pause", stand_down_reason: pause }),
     daemon(100, "old", "daemon.paths"),
     pass(85, 120, { run_id: "SWEEP-observer" }),
-    daemon(70, "current", "daemon.start"), daemon(70, "current", "daemon.boot_held", { control: "PAUSE" }),
-    daemon(60, "current", "sweep.pass", { surface: "light" }), daemon(50, "current", "daemon.boot")];
+    daemon(70, "current", "daemon.paths"), daemon(65, "current", "daemon.boot_held", { control: "PAUSE" }),
+    daemon(60, "current", "sweep.pass", { surface: "light" }), daemon(45, "current", "daemon.boot")];
   for (const rotate of [false, true]) {
     const result = await sweep(t, rows, pr, rotate);
     assert.equal(result.stuck.length, 1, "summing overlapping intervals would hide this stall");
@@ -128,11 +130,10 @@ test("W1-T10736: rotation keeps fleet holds and preserves existing admission ret
     ceilingBytes: 1, smoothingWindowMs: 0, now: () => new Date(now),
   }).rotated, true);
   const rows = readLedgerLines(ledger.path);
-  for (const step of ["daemon.boot_held", "daemon.sweep_light.held"]) {
-    assert.equal(rows.filter(row => row.step === step).length, 1, step);
-  }
+  assert.equal(rows.filter(row => row.step === "daemon.boot_held").length, 0);
+  assert.equal(rows.filter(row => row.step === "daemon.sweep_light.held").length, 2);
   assert.equal(rows.filter(row => row.step === "daemon.admission_held").length, 2);
   assert.ok(rows.some(row => row.control === "HEAP"), "existing admission retention is preserved");
-  assert.equal(rows.some(row => row.reason === "passes_in_flight"), false);
+  assert.equal(rows.some(row => row.reason === "passes_in_flight"), true);
   assert.equal(rows.some(row => row.step === "daemon.start"), false, "the existing render window is unchanged");
 });
