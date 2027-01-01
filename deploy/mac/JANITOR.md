@@ -187,8 +187,8 @@ RSS alone also omits compressed memory; use Activity Monitor's pressure and swap
 observations when investigating a capacity refusal:
 <https://support.apple.com/guide/activity-monitor/view-memory-usage-actmntr1004/mac>.
 
-The installer also installs `cache-reclaim.py` in both layouts.
-The installer does not install `retire-legacy-sweeper.py`, which stays in the repository, uninstalled, until it moves to the home repo.
+The installer also installs `cache-reclaim.py` and `preserve-retire.py` in both layouts.
+`install-janitor.sh` copies these two helpers with and without `--shared`.
 
 The scan includes `~/Remudero`, nested disposable checkouts below the protected
 operator checkout `~/Remudero/remudero`, `~/rmd-work`, and temporary roots.
