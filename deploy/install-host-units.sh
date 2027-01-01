@@ -47,6 +47,8 @@
 #   deploy/install-host-units.sh              # CHECK (default): report drift, change nothing, exit 1 if any
 #   deploy/install-host-units.sh --instance site
 #   sudo deploy/install-host-units.sh --install
+#   deploy/install-host-units.sh --verify     # commissioning inventory; never writes
+#   sudo deploy/install-host-units.sh --install-missing  # additive commissioning only
 #
 # OVERRIDES (all optional; the *_DIR ones exist so the test suite can run this against a temp tree)
 #   RMD_STATE_DIR RMD_IMAGE RMD_SERVICE_USER RMD_NODE_MAX_OLD_SPACE_MB
@@ -83,16 +85,20 @@ done
 set -- ${registry_shadow_argv[@]+"${registry_shadow_argv[@]}"}
 
 MODE="check"
+VERIFY_ONLY=0
 INSTANCE_NAME=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --install) MODE="install"; shift ;;
+    --verify) MODE="verify"; VERIFY_ONLY=1; shift ;;
+    --install-missing) MODE="install-missing"; shift ;;
     --check) MODE="check"; shift ;;
     --instance) INSTANCE_NAME="${2:?--instance needs a value}"; shift 2 ;;
     --help) sed -n '1,72p' "$0"; exit 0 ;;
     *) echo "install-host-units: unknown argument '$1' (try --help)" >&2; exit 2 ;;
   esac
 done
+if [ "$VERIFY_ONLY" = 1 ]; then MODE="verify"; fi
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" 2>/dev/null && pwd)"
 DEFAULT_INSTANCE_REGISTRY="${SCRIPT_DIR%/deploy}/.remudero/daemon-instances.yaml"
@@ -2433,6 +2439,42 @@ effective_directives() {
   printf '%s\n' "$1" | sed -e 's/[[:space:]]*$//' -e '/^[[:space:]]*#/d' -e '/^[[:space:]]*$/d'
 }
 
+stronger_guards() { # $1 = installed text, $2 = render; report guards the render would remove
+  local installed_heap rendered_heap
+  awk '
+    /^[[:space:]]*\[/ { section=$0; gsub(/^[[:space:]]+|[[:space:]]+$/, "", section) }
+    /^[[:space:]]*(After|Requires|RequiresMountsFor|Persistent)[[:space:]]*=/ {
+      line=$0; sub(/^[[:space:]]*/, "", line); key=line; sub(/[[:space:]]*=.*/, "", key)
+      sub(/^[^=]*=[[:space:]]*/, "", line)
+      id=section ":" key
+      if (NR == FNR) {
+        if (line == "" || key == "Persistent") desired[id]=line; else desired[id]=desired[id] " " line
+        next
+      }
+      if (line == "" || key == "Persistent") { actual[id]=line; next }
+      actual[id]=actual[id] " " line
+    }
+    END {
+      for (id in actual) {
+        n=split(actual[id], words, /[[:space:]]+/)
+        for (j=1; j<=n; j++) {
+          word=words[j]; if (word == "") continue
+          if (id == "[Timer]:Persistent") {
+            if (word !~ /^(true|yes|1|on)$/) continue
+            if ((" " desired[id] " ") ~ / (true|yes|1|on)( |$)/) continue
+          } else if (index(" " desired[id] " ", " " word " ")) continue
+          print id "=" word
+        }
+      }
+    }
+  ' <(printf '%s\n' "$2") <(printf '%s\n' "$1")
+  installed_heap="$(effective_directives "$1" | grep -oE -- '--max-old-space-size=[0-9]+' | cut -d= -f2 | sort -nr | head -1)" || installed_heap=""
+  rendered_heap="$(effective_directives "$2" | grep -oE -- '--max-old-space-size=[0-9]+' | cut -d= -f2 | sort -nr | head -1)" || rendered_heap=""
+  if [ -n "$installed_heap" ] && { [ -z "$rendered_heap" ] || [ "$installed_heap" -gt "$rendered_heap" ]; }; then
+    echo "heap ceiling ${installed_heap} MiB (render ${rendered_heap:-absent})"
+  fi
+}
+
 render_session_reaper_bin() { cat "${SCRIPT_DIR}/rmd-session-reaper.sh"; }
 
 # The hourly session and process reaper (deploy/rmd-session-reaper.sh) runs as root. Its log sits
@@ -2492,6 +2534,67 @@ ${BIN_DIR}/rmd-session-reaper:render_session_reaper_bin:0755
 ${UNIT_DIR}/rmd-session-reaper.service:render_session_reaper_service:0644
 ${UNIT_DIR}/rmd-session-reaper.timer:render_session_reaper_timer:0644
 "
+fi
+
+commission_host_units() {
+  local row path rest fn mode want installed guards tmp findings=0
+  for row in $UNITS; do
+    [ -n "$row" ] || continue
+    path="${row%%:*}"; rest="${row#*:}"; fn="${rest%%:*}"; mode="${rest##*:}"
+    want="$("$fn")"
+    if [ ! -e "$path" ] && [ ! -L "$path" ]; then
+      if [ "$MODE" = verify ]; then
+        echo "install-host-units: MISSING $path"
+        findings=$(( findings + 1 ))
+      else
+        mkdir -p "$(dirname "$path")"
+        tmp="$(mktemp "${path}.commission.XXXXXX")"
+        # Exclusive publication also refuses a file created since the absence check.
+        if printf '%s\n' "$want" > "$tmp" && chmod "$mode" "$tmp" && ln -T "$tmp" "$path"; then
+          echo "install-host-units: INSTALLED $path (added)"
+        else
+          echo "install-host-units: REFUSED $path (write failed or path appeared during commissioning)" >&2
+          findings=$(( findings + 1 ))
+        fi
+        rm -f "$tmp"
+      fi
+    elif [ ! -f "$path" ] || [ ! -r "$path" ] || ! installed="$(cat "$path")"; then
+      echo "install-host-units: DIFFERS-FROM-RENDER $path (unreadable or not a regular file; refusing overwrite)"
+      findings=$(( findings + 1 ))
+    elif [ "$(effective_directives "$installed")" = "$(effective_directives "$want")" ]; then
+      echo "install-host-units: INSTALLED $path"
+    else
+      echo "install-host-units: DIFFERS-FROM-RENDER $path (refusing overwrite)"
+      guards="$(stronger_guards "$installed" "$want")"
+      if [ -n "$guards" ]; then
+        printf 'install-host-units: STRONGER %s: %s\n' "$path" "$guards"
+      fi
+      findings=$(( findings + 1 ))
+    fi
+  done
+  echo 'install-host-units: MOUNTED-SOURCE restart = daemon freshness exit / checkout fast-forward; no image change.'
+  echo 'install-host-units: BAKED-IMAGE recycle = deploy-run through recycle-container.sh, only for VERIFIED baked-path drift: origin/main fetched, baked sha known and differing, baked paths actually changed; publication, drain, health, rollback and restart-rate guards still apply.'
+  echo 'install-host-units: BAKED-IMAGE unverified: no action — this unit inventory neither fetches origin/main nor measures a running image; use the watchdog deploy-run decision for live drift proof.'
+  [ "$findings" -eq 0 ]
+}
+
+# Commissioning never enters package, cron, registry-shadow, bootstrap or systemd convergence.
+if [ "$MODE" = verify ] || [ "$MODE" = install-missing ]; then
+  commission_host_units
+  exit $?
+fi
+
+if [ "$MODE" = install ]; then
+  for row in $UNITS; do
+    [ -n "$row" ] || continue
+    path="${row%%:*}"; rest="${row#*:}"; fn="${rest%%:*}"
+    [ -f "$path" ] && [ -r "$path" ] || continue
+    guards="$(stronger_guards "$(cat "$path")" "$("$fn")")"
+    if [ -n "$guards" ]; then
+      printf 'install-host-units: STRONGER %s: %s; REFUSING overwrite.\n' "$path" "$guards" >&2
+      exit 2
+    fi
+  done
 fi
 
 host_apt() {

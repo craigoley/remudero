@@ -30,6 +30,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { CHILD_ENTRY_SPAWNED_STEP, childEntryArgv, childEntrySpawnedRow } from "./child-entry-argv.js";
 import { CENSUS_COUNTS_STEP_JOB, LIGHT_GATE_SKIPPED_JOBS } from "./ci-parity.js";
+import { isWipSubject, normalizeSubjectCase } from "./commit-message.js";
 import { runPushGate, type PushGateKeyFields, type PushGateOutcome } from "./git-push.js";
 import { systemClock, type Clock } from "./clock.js";
 import { childHeapPolicyArgs } from "./daemon-memory-policy.js";
@@ -161,7 +162,7 @@ export type PreopenGateResult = (
   producerAudit?: ProducerAudit;
   /** W1-T20311: generated files the harness regenerated and committed before this answer. */
   regenerated?: string[];
-  /** W1-T20458: how many commit subjects the harness reworded for commitlint before this answer. */
+  /** How many commit subjects the harness reworded before this answer. */
   reworded?: number };
 
 /**
@@ -908,6 +909,9 @@ function retainedGateDetail(detail: string, home: string): string {
 const LINT_PLAN_STEP = "lint-plan";
 const LINT_PLAN_ARGS = ["--import", "tsx", "scripts/lint-plan-offline.mjs"];
 const LINT_PLAN_SCRIPT = ["node", ...LINT_PLAN_ARGS, "--base", "origin/main", "--merge-base"].join(" ");
+const CONSOLE_PARITY_STEP = "ci-checks:console-parity";
+const CONSOLE_PARITY_REPORT = /^(?:console-parity: (?:\d+ COMMANDS verb|REFUSING)|UNMAPPED —|ADDED to the cli-only set)/m;
+const CONSOLE_PARITY_PASS = /^console-parity: [1-9]\d* COMMANDS verb\(s\) — .* 0 unmapped\.$/m;
 
 /** The worktree cut records its main SHA before the worker runs. Use it only to move a stale comparison forward. */
 async function lintPlanRecheckBase(cwd: string, compared: string, signal?: AbortSignal): Promise<string | undefined> {
@@ -941,6 +945,27 @@ function applyLintPlanRecheck(run: GateRun, summary: Exclude<GateSummary, { unre
       environmentSteps: otherSteps(summary.environmentSteps ?? []), offlineSteps: otherSteps(summary.offlineSteps ?? []) },
     stepLog: Array.isArray(run.stepLog) ? run.stepLog.map((record) => record.job === LINT_PLAN_STEP && record.ok === false
       ? { ...record, ok: true } : record) : run.stepLog,
+  };
+}
+
+function applyConsoleParityRecheck(run: GateRun, summary: Exclude<GateSummary, { unreadable: string }>): GateRun {
+  const otherSteps = (steps: string[]) => steps.filter((name) => name !== CONSOLE_PARITY_STEP);
+  const failedSteps = otherSteps(summary.failedSteps);
+  const failedDetail = { ...summary.failedDetail };
+  delete failedDetail[CONSOLE_PARITY_STEP];
+  const environmentLine = { ...summary.environmentLine };
+  delete environmentLine[CONSOLE_PARITY_STEP];
+  return {
+    ...run, exitCode: failedSteps.length === 0 ? 0 : 1,
+    summary: { ...summary, failedSteps, failedDetail, environmentLine,
+      environmentSteps: otherSteps(summary.environmentSteps ?? []), offlineSteps: otherSteps(summary.offlineSteps ?? []) },
+    stepLog: Array.isArray(run.stepLog) ? run.stepLog.map((record) => {
+      if (record.ok !== false) return record;
+      if (record.job === CONSOLE_PARITY_STEP) return { ...record, ok: true };
+      if (record.phase !== "ci-checks" || !Array.isArray(record.failed) || !record.failed.includes(CONSOLE_PARITY_STEP)) return record;
+      const failed = otherSteps(record.failed);
+      return { ...record, failed, ok: failed.length === 0 };
+    }) : run.stepLog,
   };
 }
 
@@ -1000,6 +1025,24 @@ export function defaultRunGate(
           const passed = await launch(process.execPath, [...LINT_PLAN_ARGS, "--base", base])
             .then(() => true, () => false);
           if (passed && !stopped()) result = applyLintPlanRecheck(result, summary);
+        }
+      }
+      // A launcher failure can leave parity without a ratchet verdict. Ask only that check again, in the same sandbox.
+      const current = result.summary;
+      const parity = summary.failedDetail?.[CONSOLE_PARITY_STEP];
+      if (current && !("unreadable" in current) && parity?.startsWith(`${CONSOLE_PARITY_STEP}: FAIL — predicts CI:`) &&
+          !CONSOLE_PARITY_REPORT.test(parity) && !stopped()) {
+        const passed = await launch("npm", ["run", "--silent", "console-parity"]).then(
+          ({ stdout }) => CONSOLE_PARITY_PASS.test(stdout) && /^OK (?:— unchanged\.|\(with a recordable shrink above\)\.)$/m.test(stdout),
+          () => false, // The original failure stands when the check still fails or cannot run.
+        );
+        if (passed && !stopped()) {
+          const recovered = applyConsoleParityRecheck(result, current);
+          const verdict = classifyGateRun(recovered, 0);
+          const light = recovered.stepLog && deriveLightGate(recovered.stepLog, verdict, true);
+          if (!lightMode || lightGateVerdict(verdict, light).kind !== "unmeasured") {
+            result = recovered;
+          }
         }
       }
       const paths = summary.unwritableTypecheckBuildInfo;
@@ -1133,6 +1176,7 @@ async function regenerateStaleApiClient(cwd: string, result: PreopenGateResult, 
 
 /** The two subject rules a rewording satisfies without judging what the subject says. */
 const REWORDABLE_RULE = /\[subject-(?:case|full-stop)\]/;
+const EMITTER_SUBJECT_CASE = /^commit \d+\/\d+ \(subject-case\): subject does not start lower-case: /m;
 
 /** `message` with a lower-case start and no closing full stop on its Conventional Commits subject; otherwise unchanged. */
 function rewordedMessage(message: string): string {
@@ -1144,17 +1188,21 @@ function rewordedMessage(message: string): string {
   });
 }
 
+function rewordedEmitterMessage(message: string): string {
+  return message.replace(/^([a-z][a-z0-9-]*(?:\([^\n)]*\))?!?:[^\S\n]*)(\S[^\n]*)/,
+    (header: string, prefix: string, subject: string) => isWipSubject(header) ? header : prefix + normalizeSubjectCase(subject));
+}
+
 /**
- * W1-T20458: a subject commitlint refuses for its capital or full stop needs no model. Each such commit of the build is
+ * A case refusal from emitter-checks or a case or full stop refusal from commitlint needs no model. Each affected commit is
  * written again with the same tree, parents and author; index and files are not touched. A commit any remote holds is
  * never rewritten. Returns how many were reworded; only a second gate run says whether that healed anything.
  */
 async function rewordRefusedSubjects(cwd: string, result: PreopenGateResult, signal?: AbortSignal): Promise<number> {
   if (result.kind !== "fail" || signal?.aborted) return 0;
-  const refusal = result.failedDetail?.commitlint;
-  // No commitlint detail: that step did not fail, so there is no subject to reword.
-  if (refusal === undefined) return 0;
-  if (!REWORDABLE_RULE.test(refusal)) return 0;
+  const commitlint = REWORDABLE_RULE.test(result.failedDetail?.commitlint ?? "");
+  const emitter = result.failedSteps.includes("emitter-checks") && EMITTER_SUBJECT_CASE.test(result.failedDetail?.["emitter-checks"] ?? "");
+  if (!commitlint && !emitter) return 0;
   const git = (args: string[], extra: { env?: NodeJS.ProcessEnv; input?: string } = {}) => hostWorktreeGitAsync(cwd, args, { signal, ...extra });
   const lines = (text: string) => text.split("\n").filter(Boolean);
   try {
@@ -1168,7 +1216,8 @@ async function rewordRefusedSubjects(cwd: string, result: PreopenGateResult, sig
       const headers = raw.slice(0, split).split("\n");
       const message = raw.slice(split + 2);
       const parents = headers.filter((line) => line.startsWith("parent ")).map((line) => line.slice("parent ".length));
-      const next = rewordedMessage(message);
+      const rewordedForCommitlint = commitlint ? rewordedMessage(message) : message;
+      const next = emitter && parents.length <= 1 ? rewordedEmitterMessage(rewordedForCommitlint) : rewordedForCommitlint;
       if (next === message && !parents.some((parent) => rewritten.has(parent))) continue;
       if (!local.has(sha)) return 0;
       const author = /^author (.*) <(.*)> (\d+ [+-]\d{4})$/m.exec(headers.join("\n"))!;

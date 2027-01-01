@@ -94,22 +94,33 @@ test("invariant:week-window-honored — a run whose start falls outside its UTC 
   assert.equal(rows.reduce((sum, row) => sum + row.costUsdThisWeek, 0), 4.1);
 });
 
-test("invariant:burn-is-turns-not-dollars — a row's share is its turns over the week's turns; costUsd never enters a share.", () => {
+test("W1-T20620 criterion 1: weekly burn shares use three-decimal precision", () => {
+  assert.deepEqual(gatherWeeklyBurn().map((row) => row.shareOfWeeklyBurn), [0.133, 0.667, 0.2]);
+});
+
+test("W1-T20620 criterion 2: burn shares use turns rather than dollars", () => {
   const rows = gatherWeeklyBurn();
   assert.deepEqual(rows.map(({ model, costUsdThisWeek, shareOfWeeklyBurn }) => [model, costUsdThisWeek, shareOfWeeklyBurn]), [
-    ["gpt-6.2-sol", 0.1, 4 / 30],
-    ["sonnet", 3, 20 / 30],
-    ["unattributed", 1, 6 / 30],
+    ["gpt-6.2-sol", 0.1, 0.133],
+    ["sonnet", 3, 0.667],
+    ["unattributed", 1, 0.2],
   ]);
 });
 
-test("invariant:shares-partition-the-week — a week's row shares sum to one whenever the week has turns.", () => {
+test("W1-T20620 criterion 3: rounded shares partition the week within their rounding error", () => {
   const records = parseLedger(LEDGER);
   const runs = gatherRuns(records).filter((run) => ["A", "B", "D"].includes(run.runId));
-  const equalTurnRuns = runs.map((run) => ({ ...run, numTurns: 1 }));
-  const rows = aggregateWeeklyBurnByModelClass(equalTurnRuns, runModelAttribution(records), NOW);
-  assert.equal(rows.length, 3);
-  assert.equal(rows.reduce((sum, row) => sum + row.shareOfWeeklyBurn, 0), 1);
+  for (const { turns, shares } of [
+    { turns: [1, 1, 1], shares: [0.333, 0.333, 0.333] },
+    { turns: [1, 1, 4], shares: [0.167, 0.167, 0.667] },
+    { turns: [1, 2, 4], shares: [0.143, 0.286, 0.571] },
+  ]) {
+    const mixedRuns = runs.map((run, index) => ({ ...run, numTurns: turns[index] }));
+    const rows = aggregateWeeklyBurnByModelClass(mixedRuns, runModelAttribution(records), NOW);
+    assert.deepEqual(rows.map((row) => row.shareOfWeeklyBurn), shares);
+    const sum = rows.reduce((total, row) => total + row.shareOfWeeklyBurn, 0);
+    assert.ok(Math.abs(sum - 1) <= rows.length * (0.0005 + Number.EPSILON));
+  }
 });
 
 test("invariant:empty-week-reads-zero — a week with no runs returns an empty list and never divides by zero.", () => {

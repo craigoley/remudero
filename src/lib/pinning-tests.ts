@@ -290,7 +290,7 @@ function onlyForwards(text: string, symbol: string): boolean {
  */
 export async function movedFunctions(tasks: readonly PinningTask[], codeRoot: string, rev: string): Promise<MovedFunction[]> {
   const named = tasks.map((task) => ({ task, src: declaredSrcPaths(task),
-    symbols: designSymbols({ ...task, title: "", rationale: undefined }).filter((w) => /^[a-z]/.test(w)) }));
+    symbols: designSymbols({ ...task, title: "", rationale: undefined }) }));
   const symbols = new Set(named.flatMap((n) => n.src.length > 0 ? n.symbols : []));
   if (symbols.size === 0) return [];
   let out = "";

@@ -3,11 +3,13 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "
 import { dirname, join, relative } from "node:path";
 
 import { systemClock } from "./clock.js";
-import { landingIdentity, landTaskFilesAsync, type TaskFileInput, type TaskFileRefusal, type TaskFilesLandingResult } from "./feedback-landing.js";
+import { landingIdentity, landTaskFilesAsync, type LandingIdentity, type LandTaskFilesOpts,
+  type TaskFileInput, type TaskFileRefusal, type TaskFilesLandingResult } from "./feedback-landing.js";
 import type { GardenAction, GardenCheckout, GardenerDeps, GardenSpec } from "./gardener.js";
 import { bestNearDuplicate } from "./knowledge-dedup.js";
 import { listedLedgerFiles, openLedgerUnion, realLedgerFs } from "./ledger-union.js";
 import { readOpsCatalogSnapshotAsync, type OpsCatalogApi } from "./ops-catalog-source.js";
+import { OwnerRepoUnresolvableError, resolveOwnerRepoAt } from "./owner-repo.js";
 import { loadPlan, loadPlanAtRefAsync, readBlobsAtRefAsync, type MergedResolver, type Plan, type RetirementReason, type Task } from "./plan.js";
 import { heldRebuildOf } from "./parked-pr-remedy.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
@@ -182,32 +184,34 @@ function codeTrailerCommits(log: string): Map<string, string> {
 const OPS_TRAILER_LOG_ARGS = ["log", "--grep=^Remudero-Task:", "--format=%x1e%H%n%B%x1d", "--name-only"];
 
 interface UpstreamPlanInventory {
+  pin?: string;
   taskIds?: readonly string[];
   trailerIds: ReadonlySet<string>;
 }
 
-/** Both upstream reads use the same commit even if a concurrent fetch advances origin/main. */
+/** Keep the commit for moved-function detection even if a concurrent fetch advances origin/main. */
 async function upstreamPlanInventory(repoRoot: string): Promise<UpstreamPlanInventory> {
   const runGit = (args: string[], input?: string, opts?: { maxBuffer?: number }) =>
     hostWorktreeGitAsync(repoRoot, args, { input, maxBuffer: opts?.maxBuffer ?? TRAILER_LOG_MAX_BUFFER });
   const ref = "refs/remotes/origin/main";
+  let pin: string | undefined;
   let trailerIds = new Set<string>();
   try {
     const refs = await runGit(["for-each-ref", "--format=%(refname) %(objectname)", ref]);
     const row = refs.split("\n").find(line => line.startsWith(`${ref} `));
     if (!row) return { taskIds: [], trailerIds };
-    const tip = row.slice(ref.length + 1);
-    trailerIds = trailerTaskIds(await runGit([...TRAILER_LOG_ARGS, tip]));
+    pin = row.slice(ref.length + 1);
+    trailerIds = trailerTaskIds(await runGit([...TRAILER_LOG_ARGS, pin]));
     const monolith = relative(repoRoot, resolveRepoLayout(repoRoot).planMonolith);
     const shardDir = join(dirname(monolith), "tasks.d");
-    const listing = await runGit(["ls-tree", "-r", "--name-only", "-z", tip, "--", shardDir]);
+    const listing = await runGit(["ls-tree", "-r", "--name-only", "-z", pin, "--", shardDir]);
     const paths = [monolith, ...listing.split("\0").filter(file => /\.ya?ml$/.test(file))];
-    const texts = await readBlobsAtRefAsync(runGit, tip, paths);
-    const taskIds = texts.flatMap((blob, index) => planTextTaskIds(blob, `${tip}:${paths[index]}`));
-    return { taskIds, trailerIds };
+    const texts = await readBlobsAtRefAsync(runGit, pin, paths);
+    const taskIds = texts.flatMap((blob, index) => planTextTaskIds(blob, `${pin}:${paths[index]}`));
+    return { pin, taskIds, trailerIds };
   } catch {
     // A present but unreadable upstream plan cannot prove that a dependency is unknown.
-    return { trailerIds };
+    return { pin, trailerIds };
   }
 }
 
@@ -694,11 +698,12 @@ export function planStateAgreementGarden(
   };
 }
 
-/** W1-T20473: read at origin/main, as the ops catalog's own reads are; a failed read is named on the scorecard. */
-async function codeThatMoved(inv: PlanInventory, repoRoot: string, claimedIds: NonNullable<PlanGardenOps["claimedIds"]>): Promise<PlanInventory["moved"]> {
+/** Read code at the upstream plan pin. The scorecard names failed reads. */
+async function codeThatMoved(inv: PlanInventory, repoRoot: string, pin: string | undefined, claimedIds: NonNullable<PlanGardenOps["claimedIds"]>): Promise<PlanInventory["moved"]> {
+  if (pin === undefined) return { unreadable: "origin/main commit is unavailable" };
   try {
     const waiting = inv.open.filter((t) => t.type === "implement");
-    const [functions, claimed] = await Promise.all([movedFunctions(waiting, repoRoot, "refs/remotes/origin/main"), claimedIds()]);
+    const [functions, claimed] = await Promise.all([movedFunctions(waiting, repoRoot, pin), claimedIds()]);
     return { functions, claimed };
   } catch (error) {
     return { unreadable: String((error as Error)?.message ?? error) };
@@ -729,7 +734,7 @@ export function planGardenSpec(deps: GardenerDeps, opsSeam?: PlanGardenOps): Gar
       const [opsRead, upstream] = await Promise.all([opsSeam.read(), upstreamPlanInventory(deps.repoRoot)]);
       const reserved = opsSeam.reservedIds ? (await opsSeam.reservedIds()) ?? "unreadable" : undefined;
       const inv = inventoryOf(opsRead, reserved, upstream);
-      if (opsSeam.claimedIds) inv.moved = await codeThatMoved(inv, deps.repoRoot, opsSeam.claimedIds);
+      if (opsSeam.claimedIds) inv.moved = await codeThatMoved(inv, deps.repoRoot, upstream.pin, opsSeam.claimedIds);
       return inv;
     } } : {}),
     fingerprint: (inv) => `${inv.all.length}:${inv.open.map((t) => t.id).join(",")}${repointCandidates(inv).map((a) => `:${a.target}+${a.addFiles!.join("+")}`).join("")}`,
@@ -851,11 +856,11 @@ function opsLandingOutcomes(result: TaskFilesLandingResult): Array<Record<string
 }
 
 export async function landOpsPlanTaskFiles(
-  o: Omit<ProductionPlanGardenOpsOptions, "api" | "stateDir">,
+  o: Omit<ProductionPlanGardenOpsOptions, "api" | "stateDir"> & Pick<LandTaskFilesOpts, "identity">,
   destination: PlanDestinationRepository, inputs: readonly TaskFileInput[], pin: string,
 ): Promise<TaskFilesLandingResult> {
   return (o.landTaskFiles ?? landTaskFilesAsync)(destination.checkoutDir, inputs, {
-    stateRoot: o.stateRoot, targetRepository: { owner: destination.owner, repo: destination.repo }, log: o.log, lane: "plan",
+    stateRoot: o.stateRoot, targetRepository: { owner: destination.owner, repo: destination.repo }, identity: o.identity, log: o.log, lane: "plan",
     planPrPreflight: opsPlanLandingPreflight({
       checkoutDir: destination.checkoutDir, pin, carriedPaths: inputs.map((i) => i.relPath), codeRoot: o.repoRoot, log: o.log,
       ...(o.planPrPreflight ? { inner: o.planPrPreflight } : {}),
@@ -865,6 +870,22 @@ export async function landOpsPlanTaskFiles(
 
 export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): PlanGardenOps & { settled: () => Promise<void> } {
   const landings: Promise<void>[] = [];
+  const identities = new Map<string, LandingIdentity>();
+  const identityFor = ({ owner, repo }: PlanDestinationRepository): LandingIdentity => {
+    const key = `${owner}/${repo}`;
+    const existing = identities.get(key);
+    if (existing !== undefined) return existing;
+    let sourceRepository;
+    try {
+      sourceRepository = resolveOwnerRepoAt(o.repoRoot);
+    } catch (error) {
+      // An unreadable source checkout cannot establish a same-repository landing.
+      if (!(error instanceof OwnerRepoUnresolvableError)) throw error;
+    }
+    const identity = landingIdentity({ family: "task-files", targetRepository: { owner, repo }, sourceRepository });
+    identities.set(key, identity);
+    return identity;
+  };
   // One `ls-remote` of the reservation namespace; a read that fails is unknown, never "no reservations".
   const reservedIds = async (): Promise<ReadonlySet<string> | undefined> => {
     try {
@@ -927,7 +948,8 @@ export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): Plan
       o.log("plan.ops_landing_skipped", { reason: `plan-destination-${destination.outcome}`, records: inputs.length });
       return;
     }
-    landings.push(landOpsPlanTaskFiles(o, destination, inputs, pin).then((result) => {
+    const identity = identityFor(destination);
+    landings.push(landOpsPlanTaskFiles({ ...o, identity }, destination, inputs, pin).then((result) => {
       o.log("plan.ops_landing", { records: inputs.length, pr_url: result.prUrl ?? null, landed: result.landed.length, waiting: result.waiting.length, refused: result.refused.length, ...(result.error ? { error: result.error } : {}), outcomes: opsLandingOutcomes(result) });
     }, (error: unknown) => {
       o.log("plan.ops_landing_failed", { records: inputs.length, error: String((error as Error)?.message ?? error) });
@@ -936,8 +958,12 @@ export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): Plan
   // A landing's failure is logged where it happens, so waiting on the landings never throws.
   const landingBranch = (): string | undefined => {
     const destination = planDestinationRepository(o.stateDir);
-    return destination.outcome === "named"
-      ? landingIdentity({ family: "task-files", targetRepository: { owner: destination.owner, repo: destination.repo } }).branch : undefined;
+    return destination.outcome === "named" ? identityFor(destination).branch : undefined;
   };
-  return { read, land, reservedIds, claimedIds, landingBranch, settled: async () => void (await Promise.all(landings.splice(0))) };
+  const settled = async (): Promise<void> => {
+    const pending = landings.splice(0);
+    identities.clear();
+    await Promise.all(pending);
+  };
+  return { read, land, reservedIds, claimedIds, landingBranch, settled };
 }
