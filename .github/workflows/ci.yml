@@ -262,6 +262,16 @@ jobs:
             BROWSER="true"
             echo "date_ahead=${DATE_AHEAD}" >> "$GITHUB_OUTPUT"
           fi
+          # W1-T20500: a test file that gains such a date runs alone once more, on the first shard.
+          DATED_TESTS=""
+          if [ -s admission-files.txt ] && [ "${{ matrix.shard }}" = "1" ]; then
+            DATED_TESTS="$(node scripts/date-ahead.mjs --tests --base "origin/${GITHUB_BASE_REF}")" || echo "::warning::The dates this change adds to tests could not be read; those tests run at today's time only."
+          fi
+          if [ -n "$DATED_TESTS" ]; then
+            SETUP="true"
+            BROWSER="true"
+            echo "dated_tests=${DATED_TESTS}" >> "$GITHUB_OUTPUT"
+          fi
           echo "setup=${SETUP}" >> "$GITHUB_OUTPUT"
           echo "browser=${BROWSER}" >> "$GITHUB_OUTPUT"
           echo "left_out=${LEFT_OUT}" >> "$GITHUB_OUTPUT"
@@ -767,6 +777,43 @@ jobs:
             echo "::error::These tests pass today and fail just past ${DATE_AHEAD}, a date this pull request adds under src/. Merged as it is, it would turn main red at that time. Run one here with: FK_SHIFT_DAYS=${FK_SHIFT_DAYS} node --test --import tsx --import ./test/setup/tmp-hygiene.ts --import ./scripts/clock-shift.mjs <file>"
             exit "$CODE"
           fi
+      - name: Run a test again, just past the last date this pull request adds to it (W1-T20500)
+        # A test file's own date came in at 2027-01-01T00:00Z and turned main red, with no merge to blame (#25288). Only the
+        # files that gain such a date run here, each past its own.
+        if: ${{ steps.admission.outputs.dated_tests != '' }}
+        timeout-minutes: 15
+        env:
+          DATED_TESTS: ${{ steps.admission.outputs.dated_tests }}
+        run: |
+          RED=0
+          for DATED in $DATED_TESTS; do
+            FILE="${DATED%%=*}"
+            DATE="${DATED#*=}"
+            FK_SHIFT_DAYS="$(node scripts/date-ahead.mjs --shift-past "$DATE")"
+            export FK_SHIFT_DAYS
+            echo "${FILE} runs with its clock ${FK_SHIFT_DAYS} days ahead, just past ${DATE}."
+            set +e
+            node scripts/test-with-retry.mjs \
+              node --test --test-reporter=tap --test-force-exit --import tsx --import ./test/setup/tmp-hygiene.ts --import ./scripts/clock-shift.mjs "$FILE" \
+              2>&1 | tee dated-test-output.log
+            CODE="${PIPESTATUS[0]}"
+            MAINS=1
+            if [ "$CODE" -ne 0 ]; then
+              MAINS=0
+              node scripts/main-owns-red.mjs --output dated-test-output.log > dated-test-main.log 2>&1 || MAINS=$?
+              cat dated-test-main.log
+            fi
+            set -e
+            if [ "$CODE" -eq 0 ]; then
+              echo "- W1-T20500: ${FILE} also passes just past ${DATE}, the last date this pull request adds to it." >> "$GITHUB_STEP_SUMMARY"
+            elif [ "$MAINS" -eq 0 ]; then
+              echo "::warning::${FILE}, just past ${DATE}: $(tail -n 1 dated-test-main.log)"
+            else
+              echo "::error::${FILE} fails just past ${DATE}, a date this pull request adds to it. Merged as it is, it can turn main red when a date in it comes. Look for code it drives that reads the real clock, and give that code the test's own. Run it here with: FK_SHIFT_DAYS=${FK_SHIFT_DAYS} node --test --import tsx --import ./test/setup/tmp-hygiene.ts --import ./scripts/clock-shift.mjs ${FILE}"
+              RED=1
+            fi
+          done
+          exit "$RED"
       - name: Upload this shard's flake-retry evidence (best-effort input to ci-required's per-test aggregator, W1-T2904)
         if: ${{ always() }}
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
