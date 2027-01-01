@@ -1,10 +1,14 @@
 // @source-text-subject: the five test declarations' verbatim titles are the compatibility surface.
 // @census-reads: test/cost-governor.test.ts test/daemon-crashloop-wiring.test.ts test/run-task.test.ts test/host-update-reclaim.test.ts test/fleet-heartbeat.test.ts
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
+import { isolatedCheckout } from "#test/helpers/isolated-checkout.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+
+const PIN_FILE = "test/ci/pin-pre-clock-fix-test-titles.test.ts";
 
 const PINNED_TEST_TITLES = [
   {
@@ -38,5 +42,25 @@ function assertDeclaration(source: string, file: string, title: string): void {
 test("W1-T20635 criterion 1: every pinned test title appears verbatim in its declared test file", () => {
   for (const { file, title } of PINNED_TEST_TITLES) {
     assertDeclaration(readFileSync(join(REPO_ROOT, file), "utf8"), file, title);
+  }
+});
+
+// The reads go to a disposable clone that fetches this repository's real origin/main, never to the live checkout.
+// Until main holds this file, every pin must match main. After that, a file this change edits is left to criterion 1:
+// main still has the old title there, so comparing it would refuse every rename that also edits the pin.
+test("W1-T20635 criterion 2: the pinned titles match the origin/main text of each test", () => {
+  const fixture = isolatedCheckout(REPO_ROOT);
+  try {
+    const git = (...args: string[]) =>
+      execFileSync("git", ["-C", fixture.root, ...args], { encoding: "utf8", maxBuffer: 64 * 1024 * 1024 }).trim();
+    git("fetch", "--quiet", "--no-tags", REPO_ROOT, "+refs/remotes/origin/main:refs/remotes/origin/main");
+    const mainEntry = (path: string) => git("ls-tree", "refs/remotes/origin/main", "--", path);
+    const pinnedOnMain = mainEntry(PIN_FILE) !== "";
+    for (const { file, title } of PINNED_TEST_TITLES) {
+      if (pinnedOnMain && !mainEntry(file).includes(git("hash-object", "--no-filters", join(REPO_ROOT, file)))) continue;
+      assertDeclaration(git("show", `refs/remotes/origin/main:${file}`), `origin/main:${file}`, title);
+    }
+  } finally {
+    fixture.cleanup();
   }
 });
