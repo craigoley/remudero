@@ -44,7 +44,7 @@ import { performance } from "node:perf_hooks";
 import { parseArgs } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 // By its file, as src/lib/typescript-scanner.ts explains: the daemon's bundle hoists this import to its own start.
-import { createScanner, SyntaxKind } from "../node_modules/typescript/dist/ast/index.js";
+import { createScanner, NodeFlags, SyntaxKind } from "../node_modules/typescript/dist/ast/index.js";
 import { API } from "../node_modules/typescript/dist/api/sync/api.js";
 import { isMainModule } from "./lib/argv.mjs";
 import { git } from "./lib/git.mjs";
@@ -309,7 +309,7 @@ function testRepoRootViolations({ changed, readHead, readBase }) {
 }
 
 /** Parse tracked src TypeScript files, or supplied texts, without creating a type-checking program. */
-export function bareIdentifierCensus({ root = process.cwd(),
+export function bareIdentifierCensus({ root = process.cwd(), ignoreParseErrors = false,
   files = gitOut(root, ["ls-files", "-z", "--", "src/*.ts", "src/**/*.ts"]).split("\0").filter(Boolean),
   read = (path) => readFileSync(join(root, path), "utf8") } = {}) {
   const api = new API({ cwd: root });
@@ -320,14 +320,19 @@ export function bareIdentifierCensus({ root = process.cwd(),
       const retained = api.createSourceFile(resolve(root, file), read(file));
       try {
         const source = retained.sourceFile;
-        const visit = (node) => {
-          if (node.kind === SyntaxKind.ExpressionStatement && node.expression.kind === SyntaxKind.Identifier) {
-            const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
-            violations.push(`${file}:${line}`);
-          }
-          node.forEachChild(visit);
-        };
-        visit(source);
+        // TypeScript recovery can synthesize identifier statements from malformed text. The
+        // direct census exposes those nodes for its parser-recovery positive control; enforcement
+        // comparisons ignore them because recovery nodes are not source statements.
+        if (!ignoreParseErrors || (source.flags & NodeFlags.ThisNodeOrAnySubNodesHasError) === 0) {
+          const visit = (node) => {
+            if (node.kind === SyntaxKind.ExpressionStatement && node.expression.kind === SyntaxKind.Identifier) {
+              const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+              violations.push(`${file}:${line}`);
+            }
+            node.forEachChild(visit);
+          };
+          visit(source);
+        }
         parsed++;
       } finally {
         retained.dispose();
@@ -339,10 +344,13 @@ export function bareIdentifierCensus({ root = process.cwd(),
   }
 }
 
-function bareIdentifierViolations({ changed, readHead, readBase }) {
+function bareIdentifierViolations({ changed, readHead, readBase, ignoreBareIdentifierParseErrors = false }) {
   const paths = changed.filter((path) => /^src\/.*\.ts$/.test(path));
   if (paths.length === 0) return [];
-  const scan = (read) => bareIdentifierCensus({ files: paths.filter((path) => read(path) !== null), read }).violations;
+  const scan = (read) => bareIdentifierCensus({
+    files: paths.filter((path) => read(path) !== null), read,
+    ignoreParseErrors: ignoreBareIdentifierParseErrors,
+  }).violations;
   const before = scan(readBase);
   const remaining = new Map(paths.map((path) => [path, before.filter((hit) => hit.startsWith(`${path}:`)).length]));
   return scan(readHead).filter((hit) => {
@@ -3636,6 +3644,7 @@ function* mainSteps(argv, { measure = measureViaChild, admitted = listAdmittedCe
       reportHouseLayoutSplit: (line) => console.log(line),
       reportCommentSignal: (finding) => console.log(`comment-load-signal-json: ${JSON.stringify(finding)}`),
       ...readers,
+      ignoreBareIdentifierParseErrors: true,
       measuredFiles: snapshot ? snapshotPaths.filter((p) => MEASURED_ROOTS.some((dir) => p.startsWith(`${dir}/`))) : listMeasuredFiles(root),
       negativePaths: snapshot ? [...new Set([...snapshotPaths, ...snapshot.basePaths])]
         : gitOut(root, ["ls-files", "-z", "--", "src", "test"]).split("\0").filter(Boolean),
