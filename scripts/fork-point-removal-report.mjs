@@ -4,7 +4,6 @@
 import { parseSync } from "@swc/core";
 import { gitOrThrow } from "./lib/git.mjs";
 import { isMainModule } from "./lib/argv.mjs";
-import { REPO_ROOT } from "./lib/repo-root.mjs";
 
 export function exportedSymbols(source, path = "module.ts") {
   const symbols = new Set();
@@ -48,13 +47,13 @@ export function removedMainAdditions(base, main, branch, path) {
   return [...added].filter((symbol) => !before.has(symbol) && !retained.has(symbol)).sort();
 }
 
-export function reportRemovals(mainRef = "origin/main", branchRef = "HEAD", root = REPO_ROOT, runGit = gitOrThrow) {
+export function reportRemovals(mainRef = "origin/main", branchRef = "HEAD", root = process.cwd(), runGit = gitOrThrow) {
   const readGit = (args) => runGit(args, { cwd: root });
   const commit = (ref) => readGit(["rev-parse", "--verify", "--end-of-options", `${ref}^{commit}`]);
   const main = commit(mainRef);
   const branch = commit(branchRef);
   const mergeBase = readGit(["merge-base", main, branch]);
-  const paths = (ref) => new Set(readGit(["ls-tree", "-rz", "--name-only", ref]).split("\0").filter(Boolean));
+  const paths = (ref) => new Set(readGit(["ls-tree", "-rz", "--full-tree", "--name-only", ref]).split("\0").filter(Boolean));
   const basePaths = paths(mergeBase);
   const branchPaths = paths(branch);
   const changed = readGit(["diff", "--no-renames", "--name-only", "-z", main, branch, "--"]).split("\0").filter(Boolean);
