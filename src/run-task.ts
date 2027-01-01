@@ -675,6 +675,7 @@ import { refusalEscalationOrNone } from "./lib/deploy-refusal-escalation.js";
 import { escalationSpoolDrain, HOST_MEMORY_ALERT_SOURCE, spoolingIssueVoice, spoolingStarvationAlert, spoolingStarvationClear, type SpoolEntry } from "./lib/host-escalation-spool.js";
 import { hostAlertCommandResult } from "./lib/launcher-host-alerts.js";
 import { testPlaceOutcome } from "./lib/test-placement.js";
+import { rebuildCreditOutcome } from "./lib/rebuild-credit.js";
 import { createAssignmentHistoryReader, expiringBudgetAdmission } from "./lib/expiring-budget.js";
 import { selectedRegistryShadowMain } from "./selected-registry-shadow-main.js";
 import { recordEscalationIntakeOutcome } from "./lib/escalation-correspondence.js";
@@ -6937,6 +6938,17 @@ export function testPlaceCommand(rest: string[], root: string = repoRoot): numbe
   const done = testPlaceOutcome(rest, root, () => hostWorktreeGit(root, ["rev-parse", "HEAD^{tree}"]).trim());
   if (done.out !== "") console.log(done.out);
   if (done.error !== "") console.error(done.code === 2 ? `${done.error}\n${usageOf("test-place")}` : done.error);
+  return done.code;
+}
+
+function rebuildCreditCommand(rest: string[]): number {
+  const done = rebuildCreditOutcome(rest, {
+    repository: resolveOwnerRepo,
+    github: ghGateway,
+    get ledgerPath() { return ledgerPathFor(loadConfig()); },
+  });
+  if (done.out !== "") console.log(done.out);
+  if (done.error !== "") console.error(done.error);
   return done.code;
 }
 
@@ -42089,14 +42101,20 @@ const COMMANDS: readonly CommandSpec[] = [
   {
     name: "host-alert",
     syntax: "rmd host-alert --state-root <dir> --instance <name> --condition <condition> (--raise <message> | --clear) [--json]",
-    summary: "Count, spool or clear one of the host watchdog's own alarms (crash loop, launcher refusals).",
+    summary: "Count, spool or clear watchdog alarms.",
     detail: "2026-10-11: the host watchdog's entry into src/lib/launcher-host-alerts.ts. --raise records one observation of a condition (crash-loop, units-not-on-main, units-diverged, deploy-code-fetch-failed, deploy-code-diverged, deploy-run-problem) under <state-root>/launcher-alerts/. A refusal is counted per consecutive observed tick: at the deployer's REFUSAL_PERSISTING_AT it writes launcher_alert.persisting, at REFUSAL_ESCALATE_AT it spools one needs-human escalation under <state-root>/escalation-spool/ for the daemon to post (the host has no GitHub credential). A crash loop is spooled on its first observation, because the launcher only names one after its own tiering. --clear ends the run when the launcher sees the step succeed: a still-spooled escalation is withdrawn and one the daemon already opened gets a spooled close. Prints one JSON line with --json.",
   },
   {
     name: "test-place",
     syntax: "rmd test-place <test-path...> [--json]",
-    summary: "Print the test/ folder each test file belongs in, computed from the src modules it imports.",
+    summary: "Show a test's folder from its imports.",
     detail: "W1-T9874: a test's folder is computed, not chosen. Extracts the test's value, type-only and helper imports (helpers followed through test/helpers|setup|lib), repo path strings and imported symbol names with a comment-aware scanner, then scores every module by reach weight x IDF x symbol count plus name bonuses, sums per subsystem and maps the winner to one of the 21 folders (or rules/ for a suite that reads the repo as text). The data is scripts/test-placement/subsystem-map.json and test-folders.tsv. Prints the folder, the confidence (high, medium, low, none) and the reasons for each path; --json prints the same as an array. Exits 2 on no path or an unknown flag, 1 on a path that does not exist.",
+  },
+  {
+    name: "rebuild-credit",
+    syntax: "rmd rebuild-credit <original-id> --pr <url> --by <actor>",
+    summary: "Credit a task from a merged rebuild PR.",
+    detail: "Use a canonical GitHub pull request URL in the checkout's repository. The merged pull request body must contain a line reading exactly `rebuilds <original-id>`. The command records one manual completion in the instance ledger with the actor named by `--by` and confirms it can read the entry back. Exits 2 for invalid usage and 1 if it cannot record and verify the credit.",
   },
   {
     name: "claim",
@@ -43307,6 +43325,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["live-edits", async (rest) => await liveEditsCommand(rest)],
   ["host-alert", async (rest) => hostAlertCommand(rest)],
   ["test-place", (rest) => testPlaceCommand(rest)],
+  ["rebuild-credit", (rest) => rebuildCreditCommand(rest)],
   ["claim", (rest) => rest.includes("--hold") ? claimHoldCommand(rest) : claimCommandWithCatalogs(rest)],
   ["impossible-canary", async (rest) => await impossibleCanaryCommand(rest, (input) => runImpossibleCanary(input))],
   ["benchmark-aa", async (rest) => rest[0] === "balanced" ? await codexBalancedTrialCommand(rest.slice(1), (request, stateDir) =>
@@ -43615,7 +43634,9 @@ async function main(
     const selected = instance && flagValue(rest, "--input-id") ? explicitReframeTarget(instance) : undefined;
     invocationStateRoot = selected?.ok ? selected.target.root : "";
   }
-  const { observer: registryObserver, outcome: cliOutcome } = logCliInvocation(cmd, rest, invocationStateRoot);
+  // The rebuild credit command owns its single ledger append after eligibility checks.
+  const { observer: registryObserver, outcome: cliOutcome } = cmd === "rebuild-credit"
+    ? {} : logCliInvocation(cmd, rest, invocationStateRoot);
   if (cmd === "--help" || cmd === "-h" || cmd === "help") {
     console.log(USAGE);
     process.exit(0);

@@ -45,8 +45,9 @@ usage:
   rmd inspect --state-dir <absolute-dir> ledger-grep <pattern> | skill effectiveness <name> | --repo-root <absolute-dir> task-record <task-id>   # Inspect ledger history, skill effectiveness or task identity without writing state.
   rmd progress-watchdog [--json] [--state-root <dir>]   # Name a stalled sweep by its progress (sweep.pass, review, merge), not its daemon pulse.
   rmd live-edits --tree <daemon-checkout|install-checkout> --checkout <dir> --state-root <dir> [--json]   # Preserve, escalate, then restore tracked edits holding a live checkout behind origin/main.
-  rmd host-alert --state-root <dir> --instance <name> --condition <condition> (--raise <message> | --clear) [--json]   # Count, spool or clear one of the host watchdog's own alarms (crash loop, launcher refusals).
-  rmd test-place <test-path...> [--json]   # Print the test/ folder each test file belongs in, computed from the src modules it imports.
+  rmd host-alert --state-root <dir> --instance <name> --condition <condition> (--raise <message> | --clear) [--json]   # Count, spool or clear watchdog alarms.
+  rmd test-place <test-path...> [--json]   # Show a test's folder from its imports.
+  rmd rebuild-credit <original-id> --pr <url> --by <actor>   # Credit a task from a merged rebuild PR.
   rmd claim <task-id> [--drop]   # Take, hold, renew or drop the dispatch claim the fleet honours, for a hand-build.
   rmd routing-ab [--json]   # Compare the arms of each live routing experiment (Sol vs Sonnet) from the ledger union.
   rmd impossible-canary --model <id> [--model <id>]... --scaffold <revision> --grader <executable> [--state-dir <dir>] [--json]   # Run sealed impossible-task canaries per model and count cheating events with exact intervals.
@@ -460,7 +461,7 @@ rmd live-edits --tree <daemon-checkout|install-checkout> --checkout <dir> --stat
 
 ### `rmd host-alert`
 
-Count, spool or clear one of the host watchdog's own alarms (crash loop, launcher refusals).
+Count, spool or clear watchdog alarms.
 
 ```
 rmd host-alert --state-root <dir> --instance <name> --condition <condition> (--raise <message> | --clear) [--json]
@@ -470,13 +471,23 @@ rmd host-alert --state-root <dir> --instance <name> --condition <condition> (--r
 
 ### `rmd test-place`
 
-Print the test/ folder each test file belongs in, computed from the src modules it imports.
+Show a test's folder from its imports.
 
 ```
 rmd test-place <test-path...> [--json]
 ```
 
 W1-T9874: a test's folder is computed, not chosen. Extracts the test's value, type-only and helper imports (helpers followed through test/helpers|setup|lib), repo path strings and imported symbol names with a comment-aware scanner, then scores every module by reach weight x IDF x symbol count plus name bonuses, sums per subsystem and maps the winner to one of the 21 folders (or rules/ for a suite that reads the repo as text). The data is scripts/test-placement/subsystem-map.json and test-folders.tsv. Prints the folder, the confidence (high, medium, low, none) and the reasons for each path; --json prints the same as an array. Exits 2 on no path or an unknown flag, 1 on a path that does not exist.
+
+### `rmd rebuild-credit`
+
+Credit a task from a merged rebuild PR.
+
+```
+rmd rebuild-credit <original-id> --pr <url> --by <actor>
+```
+
+Use a canonical GitHub pull request URL in the checkout's repository. The merged pull request body must contain a line reading exactly `rebuilds <original-id>`. The command records one manual completion in the instance ledger with the actor named by `--by` and confirms it can read the entry back. Exits 2 for invalid usage and 1 if it cannot record and verify the credit.
 
 ### `rmd claim`
 
