@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { createFixtureIdleSignal, currentFixtureIdleSignal } from "./fixture-idle-signal.js";
 import { rawCallSites } from "./raw-call-sites.js";
-import { startLoopStallProfiler, type LoopLagReading, type LoopStallProfiler, type LoopStallProfilerOptions,
+import { startLoopStallProfiler, LOOP_STALL_LAG_HISTORY, LOOP_STALL_LAG_QUANTILE, type LoopLagReading, type LoopStallProfiler, type LoopStallProfilerOptions,
   type StallLog, type LagIntervalReading, type SyncSpawnEntry, type SyncSpawnCallerTotal } from "./loop-stall-profiler.js";
 export type { LagIntervalReading, SyncSpawnEntry, SyncSpawnCallerTotal } from "./loop-stall-profiler.js";
 
@@ -28,9 +28,19 @@ export interface ReadPlaneSample {
 /** The sampler is handed to the daemon unbound. Calling it closes the `daemon.alive` window. `takeLagInterval`
  *  reads and closes a SEPARATE window, one per `consumer` key, so each `daemon.loop_lag` row names only the
  *  spawns made since that consumer's previous reading and `daemon.alive` keeps its own reset (W1-T7745).
- *  `observeLoopLag` hands each tick's lag to the loop-stall profiler, whose bound it moves (W1-T7746). */
+ *  `observeLoopLag` hands each tick's lag to the loop-stall profiler, whose bound it moves (W1-T7746).
+ *  `learnedLagBoundMs` is {@link learnedLagBoundMs} over the closed windows' p99s (W1-T9554). */
 export type ReadPlaneSampler = (() => ReadPlaneSample) & { takeLagInterval(consumer?: string): LagIntervalReading;
-  observeLoopLag(reading: LoopLagReading, log: StallLog): void };
+  observeLoopLag(reading: LoopLagReading, log: StallLog): void; learnedLagBoundMs(): number | undefined };
+
+/** W1-T9554: the loop's ordinary delay, the {@link LOOP_STALL_LAG_QUANTILE} quantile of the closed `daemon.alive`
+ *  windows' `loop_delay_p99_ms` (the newest {@link LOOP_STALL_LAG_HISTORY}). Undefined until a single window
+ *  cannot be that quantile, so one bad window never sets it. */
+export function learnedLagBoundMs(p99sMs: readonly number[]): number | undefined {
+  const sorted = p99sMs.filter((ms) => Number.isFinite(ms) && ms >= 0).slice(-LOOP_STALL_LAG_HISTORY).sort((a, b) => a - b);
+  const rank = Math.ceil(LOOP_STALL_LAG_QUANTILE * sorted.length) - 1;
+  return rank >= 1 && rank < sorted.length - 1 ? sorted[rank] : undefined;
+}
 
 /** The lag-window consumer the loop-stall profiler's heartbeat reads, one heartbeat at a time (W1-T7746). */
 const STALL_PROFILE_CONSUMER = "loop_stall_profile";
@@ -172,6 +182,7 @@ export function startReadPlaneTelemetry(options: { clock?: Clock; stallProfiler?
   const sinceStart = freshWindow();
   let asyncMs = 0;
   let asyncCallers: CallerTotals = new Map();
+  const p99Digest: number[] = []; // W1-T9554: one p99 per closed window that measured any delay
   const names = ["execFileSync", "execSync", "spawnSync"] as const;
   const originals = names.map((name) => childProcess[name]);
   const tally = (totals: CallerTotals, who: Omit<SyncSpawnCallerTotal, "total_ms" | "calls">, key: string,
@@ -263,6 +274,7 @@ export function startReadPlaneTelemetry(options: { clock?: Clock; stallProfiler?
       loop_delay_p99_ms: histogram.count ? histogram.percentile(99) / 1e6 : 0, sync_spawn_ms: syncMs,
       sync_spawn_top: top, sync_spawn_by_caller: share.by_caller, sync_spawn_unnamed_ms: share.unnamed_ms,
       async_spawn_sync_ms: Math.round(asyncMs), async_spawn_sync_by_caller: namedShare(asyncCallers, asyncMs).by_caller };
+    if (histogram.count > 0 && p99Digest.push(out.loop_delay_p99_ms) > LOOP_STALL_LAG_HISTORY) p99Digest.shift();
     histogram.reset();
     syncMs = 0;
     top = [];
@@ -280,6 +292,7 @@ export function startReadPlaneTelemetry(options: { clock?: Clock; stallProfiler?
       return window.ms > 0 ? { ...reading, ...namedShare(window.callers, window.ms) } : reading;
     },
     observeLoopLag: (reading: LoopLagReading, log: StallLog): void => stallProfiler.observe(reading, log),
+    learnedLagBoundMs: (): number | undefined => learnedLagBoundMs(p99Digest),
   });
   // W1-T7746: idle until the daemon reports its first tick, which gives it the interval its bound is made of.
   const stallProfiler = startLoopStallProfiler({
