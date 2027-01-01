@@ -5664,7 +5664,8 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
         loadHeadroomHistory(at);
         return;
       }
-      const { delivering } = await hostHeadroom.observe(at, { ...gate, freeLanes, dispatchable });
+      const { delivering, closing } = await hostHeadroom.observe(at, { ...gate, freeLanes, dispatchable });
+      if (closing) trackHeadroomRecovery(closing);
       headroomDelivery = delivering?.catch(headroomFailure).finally(() => { headroomDelivery = undefined; });
     })().catch(headroomFailure).finally(() => { headroomObservation = undefined; });
     return headroomObservation;
