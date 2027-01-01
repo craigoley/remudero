@@ -19,21 +19,15 @@
 # written from a partial read. Distinct from P54 (two windows differ): here one window has a hole at its start. P70 is the opposite, a repeat.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
 # identifier is a proposed name, so a remedy shipped under another name must update this record.
-# R168: the start was lost again. The marker is 2026-12-30T18:36Z and the earliest run printed started at 23:26Z, so the runs of four hours and fifty
-# minutes are in no run table. Of the 86 ships R167 expected again, 63 came back; the other 23 were already logged.
-# The cause is narrower than the mint says. Rotation keeps the newest 200 `run.start` rows (MAX_RETAINED_LINES_PER_STEP in src/lib/ledger.ts), and the
-# weekly-burn table counts 200 to 202 runs in R162, R163, R164, R166, R167 and here. So the retro sees about its last 200 runs, wherever its marker is.
-# The archives add little. `retro.ledger_read` and `retro.synthesized` are not kept by rotation, and this gather holds neither the read row R167's run
-# wrote near 17:09Z, 4.6 hours earlier, nor any retro's spend. That also explains the $2.83 row above, which a lost start alone does not.
-# G-17's table is built from the same rows: reviewer rows total 286 in R167 and R168, 201 of them for one model, whose kept quota is 200.
-# R169 to R173: the start was not lost in any of the five. Nothing was repaired (DR-18(i)); the retro caught up, and ran 21.7, 18.0, 15.5, 13.9 and 12.9 hours
-# behind its marker. Weekly burn counted 200 runs in the first four and 201 in R173, so the reach is still about the last 200 runs.
-# R174: the gather now prints where the complete rows begin. D-10's window line gives an oldest kept timestamp of 2027-01-01T14:55:29Z, which is 12.8
-# hours after the marker (02:08Z) and 3.7 hours before this pass. `oldestKeptTs` is the first row of the oldest archive that was read, not the oldest row,
-# and the run tables do hold runs from 02:31Z. So before 14:55Z the retro sees only the steps rotation carries forward. The start was not lost: weekly
-# burn counts 200 runs again and this pass is 16.4 hours behind its marker. The next marker is near 08:17Z on 1 January, so by the same reach a retro
-# that starts before about 02:15Z on 2 January should be safe, and one that starts after about 06:00Z should expect a loss.
-# This also narrows the remedy: compare `oldestKeptTs` with the marker, which the reader already has, and print the gap.
+# R168: the start was lost again, and the cause is narrower than the mint says. Rotation keeps the newest 200 `run.start` rows (MAX_RETAINED_LINES_PER_STEP in
+# src/lib/ledger.ts), so the retro sees about its last 200 runs wherever its marker is, and the archives add little. Weekly burn counts 200 to 202 runs in
+# every cycle read since R162. G-17's table is built from the same rows, and about 200 of its reviewer rows are one model's kept quota.
+# R169 to R175: the start was not lost. Nothing was repaired (DR-18(i)); the retro caught up, and ran between 12.9 and 21.7 hours behind its marker.
+# R174: `oldestKeptTs`, printed on D-10's window line, is the first row of the oldest archive read. Before it the retro sees only what rotation carries.
+# This narrows the remedy: compare `oldestKeptTs` with the marker, which the reader already has, and print the gap. In R175 it is 9.0 hours after the marker.
+# R175: the reach, measured. W1-T8889's run of 23:52Z on 12-31 is in this gather, and W1-T11143's of 23:05Z is not, though it merged inside the window
+# (see P65). The newest row is 21:08Z on 1 January, so the reach is between 21.3 and 22.1 hours at this pace. The next marker is near 11:33Z, so a
+# retro that starts before about 05:30Z on 2 January should be safe, and one that starts after about 08:50Z should expect a loss.
 id: P108
 title: 'The retro''s bounded ledger read can end inside its own window, and the marker then moves past runs it never saw'
 status: open

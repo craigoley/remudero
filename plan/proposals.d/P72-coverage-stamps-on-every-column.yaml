@@ -11,6 +11,13 @@
 # closure prints how many merges have a priced run (88 of 104 for src), so its cost per merge is no longer divided over unmatched merges (R172). The
 # class table prints its input rows too. Still open: the task-type table states no inputs, and `runsDeferred` is not printed.
 # The two groups of turn counts that earlier cycles saw are the two units of P114.
+# R175: an unpriced run is counted as free. W1-T20541's ship reads $0.000 and 0 turns. A run handed off at a restart writes its verdict with no cost field
+# (`freshnessYieldRows` in src/cli/commands/run-task-verb.ts). `gatherRuns` marks a run with no price `costSource: none` only when the verdict names
+# codex; any other verdict with no cost becomes 0. Run at 3c3b2f641c, the real function gives 0 and no mark for a handed-off verdict with no cost, and
+# `none` for the same row with provider codex. Closure then counts it as a priced merge: its six unmatched src merges are the six runs that started before
+# the marker. That W1-T20541 is such a run is inferred from these readings; its ledger row is not in the gather. The repair is to leave the price undefined.
+# The input stamp has a fault too. It counts completion rows, not runs, and a run may have two. This window's src row prints 31 inputs for 31 runs, one of
+# which has no turns. Count the runs that carried the value.
 id: P72
 title: 'Coverage stamps must follow every derived column''s input population'
 status: open
