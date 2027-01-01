@@ -220,6 +220,49 @@ test("W1-T2969 a candidate census suite is NAMED on the verb's output, never sil
   assert.match(r.out, /test\/rule-efficacy\.test\.ts/, "and the suite is named, not counted");
 });
 
+test("W1-T15885 census membership names unmapped suites without running them", () => {
+  // The supplied snapshot replaces the git diff, and the only process is the discovery grep: no named suite is run.
+  const calls: string[][] = [];
+  const discoveryOnly = ((cmd: string, argv: string[]) => {
+    assert.equal(cmd, "git", "only discovery may spawn a process");
+    assert.equal(argv[0], "grep");
+    calls.push(argv);
+    return { status: 0, stdout: "test/rule-efficacy.test.ts\n", stderr: "" };
+  }) as never;
+  const r = captured(() =>
+    censusMembershipCommand(["--paths", "src/lib/policy.ts,test/x.test.ts"], {
+      spawn: discoveryOnly,
+      readFile: () => 'const files = globSync("src/**/*.ts");',
+      readers: () => [],
+    }),
+  );
+  assert.equal(r.code, 0, "naming an unmodelled suite is a report, never a refusal");
+  assert.match(r.out, /2 changed path\(s\) from the supplied snapshot/);
+  assert.match(r.out, /policy-surface-census/);
+  assert.match(r.out, /source-text-census/);
+  assert.match(r.out, /CANDIDATE census suite\(s\)/);
+  assert.match(r.out, /test\/rule-efficacy\.test\.ts/, "and the suite is named, not counted");
+  assert.match(r.out, /INCOMPLETE:/);
+  assert.equal(calls.length, 1, "one discovery grep, and nothing after it");
+});
+
+test("W1-T15885 a malformed changed-path snapshot is refused with exit 2, never read as a clean one", () => {
+  const d = { spawn: noExtraCandidates, readers: () => [] };
+  for (const args of [
+    ["--paths"],
+    ["--paths", "--files"],
+    ["--paths", "src/a.ts,,src/b.ts"],
+    ["--paths", "src/a.ts", "--base", "origin/main"],
+  ]) {
+    const r = captured(() => censusMembershipCommand(args, d));
+    assert.equal(r.code, 2, args.join(" "));
+    assert.match(r.out, /--paths needs one comma-separated path list/, args.join(" "));
+  }
+  const whole = captured(() => censusMembershipCommand(["--paths", "src/a.ts"], d));
+  assert.equal(whole.code, 0);
+  assert.doesNotMatch(whole.out, /INCOMPLETE/, "control: a snapshot with every suite placed carries no such line");
+});
+
 test("W1-T2969 a src/ change is told it joins the config-reader-seams census", () => {
   // THE FIFTH MEASURED MISS, found the same day by this very task's sibling PR: W1-T2971's fourth
   // cadence hook builder added one seamed policy read and took that suite's exact count 25 -> 26.
