@@ -10,10 +10,16 @@ models on purpose, and the watch edits neither table and opens no repository pul
 
 ## Decision
 
+**2027-01-01 second Codex economy model (W1-T20598).** The three Codex economy rows and their built-in
+fallback list `gpt-6-luna` first and `gpt-5.6-luna` second, so economy work stays on Codex while
+`gpt-6-luna` is unavailable. The account still offers `gpt-5.6-luna` (model list read 2027-01-01), and
+OpenAI names no retirement date for it. This holds for Codex only: the mount ranks, capabilities and
+cash (Azure) tables stay without it. Its price row values finished Codex runs and admits no cash request.
+
 **2026-12-31 Codex retirement cleanup.** Codex candidate rows and their built-in fallbacks omit
 `gpt-5.4-mini` (retired 2026-08-31), `gpt-5.3-codex-spark` (2026-09-14), `gpt-5.5` (2026-10-14),
 and `gpt-5.6-sol` (removed 2026-12-02; automatic switching began 2026-12-23). The remaining order
-is unchanged: economy has only `gpt-6-luna`; balanced and frontier keep `gpt-6.2-sol`, `gpt-6.1-sol`,
+was unchanged: economy kept only `gpt-6-luna` (a second model returned on 2027-01-01, above); balanced and frontier keep `gpt-6.2-sol`, `gpt-6.1-sol`,
 then `gpt-6-sol`. Existing price rows remain for historical receipts. The dated routing decisions
 below describe their original rows.
 
@@ -256,8 +262,8 @@ economy rows, and Terra was phased out:
 - `gpt-6-astra` is visible on the account (and is its default) but is not routed.
 
 **W1-T4081 follow-up: retired models are historical evidence only.** The shipped mount ranks,
-capabilities, Codex rows and default fallbacks, and cash request tables exclude `gpt-5.6-luna`
-and `gpt-5.6-terra`. The Azure rank entries use `gpt-6-luna` and `gpt-6.1-terra`.
+capabilities and cash request tables exclude `gpt-5.6-luna` and `gpt-5.6-terra`. The Codex rows and
+default fallbacks exclude Terra; Luna trails on the economy rows since 2027-01-01 (above). The Azure rank entries use `gpt-6-luna` and `gpt-6.1-terra`.
 
 The earlier Luna-first balanced experiment preferred `gpt-5.6-luna`, then `gpt-5.6-terra`.
 Historical assignments, ledger entries, telemetry and experiment receipts keep their original

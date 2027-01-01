@@ -1147,7 +1147,7 @@ interface CodexModelListResult {
 /** W1-T2573: last-resort candidates ONLY when mounts' capabilities are unavailable/omitted.
  * Real routing uses {@link CapabilityLadder.codex}; missing data preserves fail-soft dispatch. */
 const FALLBACK_CODEX_MODELS: Record<CodexModelTier, string[]> = {
-  economy: ["gpt-6-luna"],
+  economy: ["gpt-6-luna", "gpt-5.6-luna"],
   balanced: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"],
   frontier: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"],
 };
@@ -4830,6 +4830,8 @@ export const CODEX_NOTIONAL_PRICES: Readonly<Record<string, OpenWeightPrice>> = 
   "gpt-6-sol": { inputUsdPerMillion: 2, outputUsdPerMillion: 10, cachedInputUsdPerMillion: 0.2, readAt: "2026-10-08" },
   // https://developers.openai.com/api/docs/models/gpt-5.6-sol
   "gpt-5.6-sol": { inputUsdPerMillion: 4, outputUsdPerMillion: 20, cachedInputUsdPerMillion: 0.4, readAt: "2026-10-08" },
+  // https://developers.openai.com/api/docs/models/gpt-5.6-luna (Codex only: no Azure price row)
+  "gpt-5.6-luna": { inputUsdPerMillion: 0.2, outputUsdPerMillion: 1.2, cachedInputUsdPerMillion: 0.02, readAt: "2027-01-01" },
 };
 
 /** Separate protocol and provider, but the same atomic cash allowance. */
