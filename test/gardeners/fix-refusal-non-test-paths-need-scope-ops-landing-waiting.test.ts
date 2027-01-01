@@ -216,6 +216,26 @@ test("W1-T20529: a failure the remedy does not heal still gets its fix round", a
   }
 });
 
+test("W1-T20572 criterion 2: a refusal does not suppress a subsequent fix round", async t => {
+  const f = await queued(t);
+  const workers = f.observedWorkerFiles.length;
+  const roundStart = f.rows.length;
+  let landings = 0;
+  await f.round({ landTaskFiles: async (_dir, files) => {
+    if (landings++ === 0) {
+      assert.equal(f.observedWorkerFiles.length, workers, "reconcile the queued amendment before dispatch");
+      assert.equal(files[0]!.relPath, recordPath);
+    }
+    return landed({ landed: [], refused: [{ path: recordPath, reason: "repair within scope" }] });
+  } });
+  const rows = f.rows.slice(roundStart);
+  const refusal = rows.findIndex(row => row.step === "fix.scope_amendment" && row.catalog === "ops" &&
+    row.outcome === "refused" && row.reason === "ops-landing-refused" && row.detail === "repair within scope");
+  assert.ok(refusal >= 0, "the real amendment writer records the landing refusal");
+  assert.ok(rows.findIndex(row => row.step === "fix.dispatch") > refusal, "dispatch follows the refusal");
+  assert.ok(f.observedWorkerFiles.length > workers, "the subsequent fix worker runs");
+});
+
 test("W1-T20529: queued pin amendments retain their ruling and all saved work", async t => {
   const f = fixture(t);
   const testPath = pinnedTest;
