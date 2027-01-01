@@ -532,6 +532,10 @@ export { GARDEN_BRANCH_FORM, GARDEN_BRANCH_RE, GARDEN_NAMES, RUN_BRANCH_UNFILED_
  * neither form named here (and carries no trailer), so the contract is bound on both the telling side and the refusing side. */
 export const BRANCH_NAME_CONTRACT_PART = [
   "",
+  "# TASK RECORD",
+  "- If your task has no record in this worktree and the ops catalog holds its authoritative record,",
+  "  read the copy of that ops catalog record supplied inline before starting any implementation work.",
+  "",
   "# BRANCH NAME CONTRACT",
   `- Name this session's branch \`${RUN_BRANCH_FILED_FORM}\` when you are building a filed task.`,
   `- Name it \`${RUN_BRANCH_UNFILED_FORM}\` when the work has no filed task to embed an id from`,
@@ -8866,17 +8870,10 @@ export function workerErrorVerdict(
 
 /** The verdict + ledger payload for a terminal-SUCCESS worker that produced NO PR. */
 
-/** Terminal verdict for a worker that reached a SUCCESS subtype but committed nothing and opened no PR — a SILENT NO-OP (run W1-T12a-1784117152056:
- * subtype:success, num_turns:10, no pr.opened). It gets its OWN honest, distinct verdict `no_pr` with a truthful reason — NEVER `verdict:failed` with a
- * contradictory "worker error … : success" reason — so the unattended daemon can reason about it rather than choke on a self-contradicting label. BLOCK vs
- * RETRIABLE (decided + justified): `no_pr` is a NON-MERGED verdict, so it stops the drain (stop-on-block), like every other non-merged terminal state. A
- * no-op success is anomalous — the worker believed it was done yet produced nothing to merge — and a blind auto-retry carries NO new information, so under
- * the unattended daemon it risks an unbounded no-op loop; halting with a DISTINCT verdict is safer than silent retry. The distinct label is exactly what
- * the future block-reasoner (W1-T46) needs to later classify retry-vs-escalate. `commitsAheadCount` (W1-T407) is the SAME value the SILENT NO-OP GUARD's
- * own predicate just computed at the call site — appended LAST, after `stage`, so no existing positional caller shifted
- * (`test/no-pr-verdict-shape.test.ts`). `reason` distinguishes a worker that left its own account of why (a report to read, riding the row via {@link
- * noPrReportExcerpt} as `report_excerpt`) from one that said nothing at all — the fixed sentence this function used to return unconditionally is now
- * reserved for the genuinely silent case. */
+/** A successful worker with no commit or PR is a terminal `no_pr` outcome, not a failure or retry.
+ * Retrying a silent no-op adds no information and can loop forever. `commitsAheadCount` is the
+ * guard's call-site value (W1-T407); `reason` preserves a worker report, while the default sentence
+ * is reserved for silence. See `test/no-pr-verdict-shape.test.ts` and W1-T12a-1784117152056. */
 
 export function noPrVerdict(
   r: WorkerResult,
@@ -40393,17 +40390,10 @@ async function projectCommand(rest: string[]): Promise<number> {
   return 0;
 }
 
-/** `rmd onboard <target-dir> --phase inventory [--owner <o> --repo <r>]` — phase 1 of the four-phase `rmd onboard` family (MASTER-PLAN ★P24(1), W1-T82): a
- * DETERMINISTIC, NO-LLM repo inventory over a TARGET checkout — languages, build/CI systems, docs presence, branch-protection state, issue/milestone
- * counts, test-signal presence — via policy-as-data detector tables (src/lib/onboard/inventory.ts) plus `gh api` reads. Read-only against the target
- * checkout + GitHub; the ONLY write is `<target-dir>/plan/onboarding/inventory.json`. GitHub facts this command could not resolve (auth/network failure)
- * render as the literal `"unknown"` — never guessed or silently defaulted. `--phase` is REQUIRED; `inventory` (this function's own body), `recon` ({@link
- * reconCommand}), and `session` ({@link sessionCommand}) — both routed to BELOW before inventory.ts's own parser ever runs — its `KNOWN_ONBOARD_PHASES`
- * stays `["inventory"]` exactly as W1-T82 shipped it — are implemented; synthesis is W1-T85, a separate future task not built here; any other `--phase`
- * value fails loud (usage + non-zero exit, zero work done) before any fs/gh call, the same `parseProjectInitArgs`-style validate-first discipline `rmd
- * project init` already applies (Standing rule / LEARNINGS.md control-surface-fail-loud-stop-one-shot). `--owner`/`--repo` override auto-detection;
- * omitted, they are derived from the target checkout's own `git remote.origin.url` ({@link resolveTargetOwnerRepo}) — unresolved leaves every GitHub fact
- * `"unknown"` rather than guessing an owner/repo to query. */
+/** `rmd onboard ... --phase inventory` reads a target checkout and GitHub, then writes only
+ * `<target-dir>/plan/onboarding/inventory.json`. Unresolved GitHub facts stay `"unknown"`.
+ * `--phase` is required and invalid values fail before I/O; owner/repo default to the target's
+ * origin remote. Recon and session route to their own handlers. W1-T82, MASTER-PLAN ★P24(1). */
 interface OnboardCommandDeps {
   fs?: OnboardFsDeps;
   gh?: OnboardGhGateway;
@@ -42114,7 +42104,7 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "field-trials",
-    syntax: "rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] [--consent <file>] [--case-files <file>] [--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--daily-field-note] [--json] [--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]",
+    syntax: "rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] [--consent <file>] [--case-files <file>] [--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--daily-field-note] [--guidance] [--json] [--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]",
     summary: "Join the ledger union and GitHub history into observational field-trials aggregates.",
     detail: "W1-T4574: one operator-invoked, resumable snapshot pass. For each source repository (default config.fleetRepos as core, site and console; only core's ledger is on this host unless --ledger names another) it reads the audited three-form ledger union and GitHub pull requests, main commits, deployments and per-PR reviews, commits and first-commit check runs until the pass's work is done, waiting out the installation rate limit and checkpointing as it goes (W1-T14778; --max-pages is an optional operator override with no built-in maximum); an interrupted sweep resumes from its stored page and only a completed sweep advances its watermark. PRs link to plan tasks by the trailer, branch and ledger credit paths separately; unmatched and ambiguous links are counted. It derives five observational families by source, week and task class: model adoption (requested, selected and served models apart; source merge, runtime boot and first exposure apart), the automation funnel with missing-join and human-review counts per stage, PR repair and correctness signals with an unknown bucket, flow and recovery times with open work censored (Kaplan-Meier) and DORA commit-to-deploy lead time, and learning-loop yield. A merge is never a deployment and a green check is never correctness. The snapshot is private under --out-dir (default <root>/state/field-trials). With --consent it writes a dated, pseudonymised candidate release that withholds small cells and is refused if any private join key appears; --revoke withdraws one. W1-T10831: --field-note <out> reads the latest private snapshot without refreshing it and writes a candidate-unreviewed envelope for the site's model-field-note-v1 importer: rows per selected model and task class over whole UTC days from the end of the last exported window, under the site's own disclosure rule and row limit, from sources with a live --consent receipt that are active aggregate-public in the pinned site registry (--site-registry names a newer revision); it never stamps a review. A failed refresh keeps the last known good release. W1-T10830: --refresh-step carries routing-review, case-files and snapshot exit states; --refresh-script-blob identifies the running collector. Refresh metadata appends one field-trials.refresh outcome through recordFieldTrialsRefresh; --refresh-record-only records a failed snapshot without rebuilding it. Consecutive step failures raise deduplicated alerts and recovery resolves them. W1-T10832: after a good refresh pass with --consent and online, it derives the day's aggregates and, only with --daily-field-note (W1-T19424: the owner dropped the daily note on 2026-12-27), exports the field-note candidate and runs the site's own --daily-stage importer, in a fresh checkout of craigoley/remudero-site main; on staged, once a token scoped to the site proves the App installation holds Contents and Pull requests write (else site-grant-missing names the grant), it keeps ONE ready import PR open over REST, on branch consented-field-trials-data/daily when every staged file is a kind of data the owner approved for standing publication, else on field-trials/daily-field-note (opened, or updated in place), on unchanged or refused it opens nothing, and every outcome is carried in the field-trials.refresh row. Core never stamps reviewedBy or reviewedAt and never arms, approves or merges, and the sweep holds every field-trials/ head for its owner's merge, while the fleet merges the approved-data branch once its checks and review pass. It gates no PR, changes no routing and spends nothing.",
   },

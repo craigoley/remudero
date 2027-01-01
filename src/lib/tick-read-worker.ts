@@ -25,7 +25,7 @@ import { createBoardSnapshotCache } from "./board-snapshot-cache.js";
 import { createChangedFilesCache } from "./changed-files-cache.js";
 import { readFileIfExists } from "./fs-race-safe.js";
 import { escalationIssueClass, escalationListingIsRouted, escalationRecommendedNoEffect, escalationTaskId, issueGatewayRepository, issueUrlRepository, pooledIssueIsCodeRepositorys, ghIssueGateway, ghIssueGatewayAsync, ghIssueGatewayGraphql, type AsyncIssueGateway, type IssueGateway, type OpenIssue, prReferentFromIssueText, escalationHeadSha } from "./escalate.js";
-import { checkRunsRestArgs, rememberCheckRunPages, createGhCallPacer, fetchOpenPrsRest, fetchOpenPrsRestSteps, type OpenPrRest, hydrateMergeConflictEvidenceSteps, hydratePlanFilingFilesSteps, hydrateSupersessionVerdictsSteps, hydrateWorkflowRunsSteps, runsWithUnfinishedJobs, hydrateMergeStateObservationsSteps, hydrateScannerBlockerObservationsSteps, hydrateCodeqlHeadAlertsSteps, codeqlCheckFailed, securityMergePolicyRefusal, isHumanHoldCandidate, isScannerBlockerCandidate, isReviewQueueHoldCandidate, classifyChangesRequested, pullReviewsRestArgs, paceGhEntryAsync, hydrateReviewReuseFactsSteps, type GhApiFetcher, type GhCallPacer, createPlanFilingFileCache, loadPlanFilingFileCache, PLAN_FILING_FILE_CACHE_MAX_ENTRIES, derivePlanFilingFileMissCap, planFilingFileReadCost, type PlanFilingFileCache, type PlanFilingFileObservation, combinedStatusRestArgs, openPrsRestArgs, MERGE_STATE_HYDRATION_CAP, SCANNER_BLOCKER_HYDRATION_CAP, REVIEW_QUEUE_HOLD_READ_CAP, CODEQL_HEAD_ALERT_HYDRATION_CAP, WORKFLOW_RUN_HYDRATION_CAP, type MergeStateObservation, createHeadReadGate, recordHeadReadCounts, withHeadsInView, type HeadReadGate, headRepositoryRefusal, ownHeadRows, type LeftToPerson, type RestPullRow } from "./open-prs-rest.js";
+import { checkRunsRestArgs, rememberCheckRunPages, createGhCallPacer, fetchOpenPrsRest, fetchOpenPrsRestSteps, openPrPageFailure, type OpenPrList, type OpenPrListCutOff, type OpenPrRest, hydrateMergeConflictEvidenceSteps, hydratePlanFilingFilesSteps, hydrateSupersessionVerdictsSteps, hydrateWorkflowRunsSteps, runsWithUnfinishedJobs, hydrateMergeStateObservationsSteps, hydrateScannerBlockerObservationsSteps, hydrateCodeqlHeadAlertsSteps, codeqlCheckFailed, securityMergePolicyRefusal, isHumanHoldCandidate, isScannerBlockerCandidate, isReviewQueueHoldCandidate, classifyChangesRequested, pullReviewsRestArgs, paceGhEntryAsync, hydrateReviewReuseFactsSteps, type GhApiFetcher, type GhCallPacer, createPlanFilingFileCache, loadPlanFilingFileCache, PLAN_FILING_FILE_CACHE_MAX_ENTRIES, derivePlanFilingFileMissCap, planFilingFileReadCost, type PlanFilingFileCache, type PlanFilingFileObservation, combinedStatusRestArgs, MERGE_STATE_HYDRATION_CAP, SCANNER_BLOCKER_HYDRATION_CAP, REVIEW_QUEUE_HOLD_READ_CAP, CODEQL_HEAD_ALERT_HYDRATION_CAP, WORKFLOW_RUN_HYDRATION_CAP, type MergeStateObservation, createHeadReadGate, recordHeadReadCounts, withHeadsInView, type HeadReadGate, headRepositoryRefusal, type LeftToPerson, type RestPullRow, OPEN_PRS_PAGE_SIZE } from "./open-prs-rest.js";
 import { leftToPersonRecorder } from "./left-to-person.js";
 import { peekChangedHeads, pruneAcknowledgedChangedHeads } from "./github-event-wake.js";
 import { readDrainLock } from "./drain-lock.js";
@@ -82,7 +82,8 @@ export function attachPostedGateIds<T extends object>(
   return rollup;
 }
 
-export function* openPrsWithPostedIdsSteps(owner: string, repo: string, fetch: GhApiFetcher, left?: LeftToPerson): Steps<OpenPrRest[]> {
+export function* openPrsWithPostedIdsSteps(owner: string, repo: string, fetch: GhApiFetcher, left?: LeftToPerson,
+  prefetch?: (rows: RestPullRow[]) => void): Steps<OpenPrList> {
   const checkRuns = new Map<string, unknown>();
   const combined = new Map<string, unknown>();
   const prs = yield* fetchOpenPrsRestSteps(owner, repo, (args, onRateLimit) => {
@@ -93,7 +94,7 @@ export function* openPrsWithPostedIdsSteps(owner: string, repo: string, fetch: G
     };
     const response = fetch(args, onRateLimit);
     return response instanceof Promise ? response.then(remember) : remember(response);
-  }, left);
+  }, left, prefetch);
   for (const pr of prs) {
     if (pr.statusCheckRollup) {
       attachPostedGateIds(pr.statusCheckRollup, checkRuns.get(checkRunsRestArgs(owner, repo, pr.headRefOid)[1]));
@@ -305,11 +306,17 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     let key = args.join("\0");
     if (endpoint?.includes("/pulls?") && endpoint.includes("state=open")) {
       const url = new URL(endpoint, "https://api.github.com/");
-      url.searchParams.delete("sort");
-      url.searchParams.delete("direction");
       if (!url.searchParams.has("page")) url.searchParams.set("page", "1");
       url.searchParams.sort();
       key = url.pathname + url.search;
+      if (url.searchParams.get("page") === "1") {
+        url.searchParams.delete("sort");
+        url.searchParams.delete("direction");
+        const shared = url.pathname + url.search;
+        const held = reads.get(shared);
+        // A short first page holds the same PRs in either order. Full pages must stay in their own order.
+        if (!Array.isArray(held) || held.length < OPEN_PRS_PAGE_SIZE) key = shared;
+      }
     }
     return { endpoint, key };
   };
@@ -361,12 +368,17 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     generationClock++;
     github.resetFailureFlags?.();
     let openPrRows: OpenPrRest[] | undefined;
+    let openPrListState: { openPrRowsWhole?: true; openPrRowsCutOff?: OpenPrListCutOff } = {};
     let openPrError: string | undefined;
     if (purpose === undefined) {
       await headReadSweeper.begin(config.root, checkoutRoot, io.headReads);
       // W1-T15341: the list read starts where this stage ends; openPrListReadStart dates it from here.
       lap("before_open_pr_list");
-      try { openPrRows = await fetchTickOpenPrs(owner, repo, fetchAsync, pacer, headReadGate, leftToPersonRecorder(ledgerPath, "listing")); }
+      try {
+        const list = await fetchTickOpenPrs(owner, repo, fetchAsync, pacer, headReadGate, leftToPersonRecorder(ledgerPath, "listing"));
+        openPrRows = list;
+        openPrListState = list.cutOff === undefined ? { openPrRowsWhole: true } : { openPrRowsCutOff: list.cutOff };
+      }
       catch (error) {
         openPrError = String(error);
         log("read_plane.open_failed", { reason: openPrError });
@@ -417,7 +429,7 @@ export function createTickReadProducer(options: TickReadOptions, io: {
       .map(([id, after]) => ({ id, before: creditBefore[id], after }));
     // The dispatch-only projection must not consume review cohorts, head reads or stage reuse.
     if (purpose !== undefined) {
-      return { plan, projection: [...projection], openBranches, openPrRows, openPrError, projectionPhases, readStageMs,
+      return { plan, projection: [...projection], openBranches, openPrRows, ...openPrListState, openPrError, projectionPhases, readStageMs,
         openPrViews: [], creditUpdates: purpose === "lane-refill" ? changedCredits() : [], creditCandidates: [], escalationCandidates: [], boardItems: [],
         staleGateWorkflowsByPr: new Map<number, readonly string[]>(), behindMainByPr: new Map<number, number>(),
         baseChangedFilesByPr: new Map<number, BaseChangedFiles>(), mergedFixPrNumbers: [] as number[],
@@ -476,7 +488,7 @@ export function createTickReadProducer(options: TickReadOptions, io: {
     const creditUpdates = changedCredits();
     const closedPrs: ClosedPrFact[] = closedPrFacts(closedRows, closedAt, new Set(openPrRows?.map((pr) => pr.number)));
     lap("assembly");
-    return { plan, projection: [...projection], openBranches, openPrRows, openPrViews, openPrError, creditUpdates,
+    return { plan, projection: [...projection], openBranches, openPrRows, ...openPrListState, openPrViews, openPrError, creditUpdates,
       creditCandidates, escalationCandidates, escalationIntake, boardItems,
       staleGateWorkflowsByPr, behindMainByPr, baseChangedFilesByPr, mergedFixPrNumbers, postFixCiFailuresByPr, closedPrs, projectionPhases,
       readStageMs };
@@ -2317,6 +2329,7 @@ export function* openPrViewSteps(
   // APPENDED LAST and defaulted so positional callers don't shift; injectable so tests can reach the merge-state wiring.
   deps: {
     openPrRows?: OpenPrRest[];
+    observeOpenPrList?: (list: OpenPrList) => void;
     fetch?: GhApiFetcher;
     requiredContexts?: (owner: string, repo: string) => string[] | undefined;
     /**
@@ -2369,7 +2382,9 @@ export function* openPrViewSteps(
   const assessPendingOwner =
     deps.assessPendingOwner ??
     ((record: PendingReviewStatusRecord) => assessPendingReviewOwner(record, { isPidAlive: defaultIsPidAlive }));
-  const raw = (deps.openPrRows ?? (yield* step(io.openPrRows))) as RawOpenPr[];
+  const list = (deps.openPrRows ?? (yield* step(io.openPrRows))) as OpenPrList;
+  deps.observeOpenPrList?.(list);
+  const raw: RawOpenPr[] = list;
   lap("open_pr_list");
   let baseTip: string | undefined;
   let baseTipUnreadable: string | undefined;
@@ -3010,11 +3025,11 @@ export function* openPrViewSteps(
 type OpenPrCiFailureRead = (owner: string, repo: string, rollup: RollupCheck[] | undefined) => Promise<CiFailure[]>;
 
 const TICK_OPEN_PRS_QUERY =
-  "query($owner:String!,$name:String!){repository(owner:$owner,name:$name){" +
-  "pullRequests(states:OPEN,first:100,orderBy:{field:CREATED_AT,direction:DESC}){" +
-  "nodes{number url headRefName headRefOid createdAt updatedAt body isDraft isCrossRepository autoMergeRequest{enabledAt}}}}}";
+  "query($owner:String!,$name:String!,$after:String){repository(owner:$owner,name:$name){" +
+  "pullRequests(states:OPEN,first:" + OPEN_PRS_PAGE_SIZE + ",after:$after,orderBy:{field:CREATED_AT,direction:DESC}){" +
+  "pageInfo{hasNextPage endCursor} nodes{number url headRefName headRefOid createdAt updatedAt body isDraft isCrossRepository autoMergeRequest{enabledAt}}}}}";
 
-async function fetchTickOpenPrs(owner: string, repo: string, read: GhApiFetcher, pacer: GhCallPacer, gate: HeadReadGate, left: LeftToPerson): Promise<OpenPrRest[]> {
+async function fetchTickOpenPrs(owner: string, repo: string, read: GhApiFetcher, pacer: GhCallPacer, gate: HeadReadGate, left: LeftToPerson): Promise<OpenPrList> {
   try {
     return await fetchOpenPrsWithPostedIdsAsync(owner, repo, read, pacer, gate, left);
   } catch (restError) {
@@ -3022,35 +3037,71 @@ async function fetchTickOpenPrs(owner: string, repo: string, read: GhApiFetcher,
     const admission = githubInstallationBudget().admit();
     if (admission.ok || admission.reason !== "reserve") throw restError;
     try {
-      // GraphQL has its own budget. This read supplies fresh PRs; REST-only check evidence stays unknown.
-      return await paceGhEntryAsync(pacer, isGhRateLimitError, async () => {
-        const answer = await read(["api", "graphql", "-f", `query=${TICK_OPEN_PRS_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${repo}`]) as {
-          data?: { repository?: { pullRequests?: { nodes?: Array<OpenPrRest | null> } } };
-          errors?: unknown;
-        } | null;
-        if (answer?.errors !== undefined) throw new Error("GraphQL open PR list returned errors");
-        const nodes = answer?.data?.repository?.pullRequests?.nodes;
-        if (!Array.isArray(nodes)) throw new Error("GraphQL open PR list carried no nodes");
-        return nodes.flatMap((node) => {
-          if (!node || !Number.isSafeInteger(node.number) || node.number <= 0 || typeof node.url !== "string" ||
-              typeof node.headRefName !== "string" || typeof node.headRefOid !== "string" || !node.headRefOid ||
-              typeof node.updatedAt !== "string" || typeof node.createdAt !== "string" || typeof node.body !== "string" ||
-              typeof node.isDraft !== "boolean" || node.autoMergeRequest === undefined) {
-            throw new Error("GraphQL open PR list returned incomplete PR metadata");
-          }
-          const refusal = headRepositoryRefusal(node, owner, repo);
-          if (refusal !== undefined) {
-            left({ number: node.number, url: node.url, headSha: node.headRefOid }, refusal);
-            return [];
-          }
-          const { number, url, headRefName, headRefOid, createdAt, updatedAt, body, isDraft, autoMergeRequest } = node;
-          return [{ number, url, headRefName, headRefOid, createdAt, updatedAt, body, isDraft, autoMergeRequest, rollupUnreadable: true as const }];
-        });
-      });
+      return await fetchTickOpenPrsGraphql(owner, repo, read, pacer, left);
     } catch (graphqlError) {
       throw new Error(`${restError.message}. GraphQL fallback failed: ${String(graphqlError)}`, { cause: graphqlError });
     }
   }
+}
+
+/** The fallback uses GraphQL's budget. REST check evidence stays unknown. */
+async function fetchTickOpenPrsGraphql(owner: string, repo: string, read: GhApiFetcher, pacer: GhCallPacer, left: LeftToPerson): Promise<OpenPrList> {
+  const args = ["api", "graphql", "-f", `query=${TICK_OPEN_PRS_QUERY}`, "-f", `owner=${owner}`, "-f", `name=${repo}`];
+  const cursors = new Set<string>();
+  const seen = new Set<number>();
+  const list: OpenPrList = [];
+  let after: string | undefined;
+  for (let page = 1; ; page++) {
+    const before = seen.size;
+    try {
+      const answer = await paceGhEntryAsync(pacer, isGhRateLimitError, async () =>
+        read(after === undefined ? args : [...args, "-f", `after=${after}`])) as {
+        data?: { repository?: { pullRequests?: {
+          nodes?: Array<OpenPrRest | null>; pageInfo?: { hasNextPage: boolean; endCursor: string | null };
+        } } };
+        errors?: unknown;
+      } | null;
+      if (answer?.errors !== undefined) throw new Error("GraphQL open PR list returned errors");
+      const connection = answer?.data?.repository?.pullRequests;
+      const nodes = connection?.nodes;
+      if (!Array.isArray(nodes)) throw new Error("GraphQL open PR list carried no nodes");
+      const valid = nodes.map((node) => {
+        if (!node || !Number.isSafeInteger(node.number) || node.number <= 0 || typeof node.url !== "string" ||
+            typeof node.headRefName !== "string" || typeof node.headRefOid !== "string" || !node.headRefOid ||
+            typeof node.updatedAt !== "string" || typeof node.createdAt !== "string" || typeof node.body !== "string" ||
+            typeof node.isDraft !== "boolean" || node.autoMergeRequest === undefined) {
+          throw new Error("GraphQL open PR list returned incomplete PR metadata");
+        }
+        return node;
+      });
+      for (const node of valid) {
+        const { number, url, headRefName, headRefOid, createdAt, updatedAt, body, isDraft, autoMergeRequest } = node;
+        if (seen.has(number)) continue;
+        seen.add(number);
+        const refusal = headRepositoryRefusal(node, owner, repo);
+        if (refusal !== undefined) left({ number, url, headSha: headRefOid }, refusal);
+        else list.push({ number, url, headRefName, headRefOid, createdAt, updatedAt, body, isDraft, autoMergeRequest, rollupUnreadable: true });
+      }
+      const pageInfo = connection?.pageInfo;
+      if (seen.size === before && (valid.length > 0 || pageInfo?.hasNextPage === true)) {
+        list.cutOff = { read: seen.size, reason: `GraphQL page ${page} added no new pull requests` };
+        break;
+      }
+      if (pageInfo === undefined || pageInfo?.hasNextPage === false) break;
+      const cursor = pageInfo?.endCursor;
+      if (pageInfo?.hasNextPage !== true || typeof cursor !== "string" || cursor === "" || cursors.has(cursor)) {
+        list.cutOff = { read: seen.size, reason: `GraphQL page ${page} did not supply a new cursor` };
+        break;
+      }
+      cursors.add(cursor);
+      after = cursor;
+    } catch (error) {
+      if (page === 1) throw error;
+      list.cutOff = { read: seen.size, reason: openPrPageFailure("GraphQL", page, error) };
+      break;
+    }
+  }
+  return list;
 }
 
 export function fetchOpenPrsWithPostedIdsAsync(
@@ -3060,42 +3111,43 @@ export function fetchOpenPrsWithPostedIdsAsync(
   pacer: GhCallPacer | undefined,
   gate?: HeadReadGate,
   left?: LeftToPerson,
-): Promise<OpenPrRest[]> {
+): Promise<OpenPrList> {
   const gated = gate ? gate.wrap(read) : read;
-  return paceGhEntryAsync(pacer, isGhRateLimitError,
-    () => runStepsAsync(openPrsWithPostedIdsSteps(owner, repo, rollupPrefetchRead(owner, repo, gated, pacer, gate), left)));
+  return paceGhEntryAsync(pacer, isGhRateLimitError, () => {
+    const early = rollupPrefetchRead(owner, repo, gated, pacer, gate);
+    return runStepsAsync(openPrsWithPostedIdsSteps(owner, repo, early.read, left, early.start));
+  });
 }
 
-/** W1-T12530: when the open-PR list arrives, every head's check-run/status reads start at once through the pacer.
+/** W1-T12530: once the list walk ends, every head's check-run and status reads start through the pacer.
  *  W1-T14809: a head the gate answers from its kept rollup reads nothing and waits on no pacer. */
-function rollupPrefetchRead(owner: string, repo: string, read: GhApiFetcher, pacer: GhCallPacer | undefined, gate?: HeadReadGate): GhApiFetcher {
+function rollupPrefetchRead(owner: string, repo: string, read: GhApiFetcher, pacer: GhCallPacer | undefined, gate?: HeadReadGate) {
   type Held = Promise<{ ok: true; value: unknown } | { ok: false; error: unknown }>;
   const early = new Map<string, Held>();
-  const list = openPrsRestArgs(owner, repo).join("\0");
   const start = (args: string[]) => {
+    const key = args.join("\0");
+    if (early.has(key)) return;
     const kept = gate?.answer(args);
-    if (kept) return early.set(args.join("\0"), Promise.resolve({ ok: true as const, value: kept.value }));
-    return early.set(args.join("\0"), paceGhEntryAsync(pacer, isGhRateLimitError, async () => read(args))
+    if (kept) early.set(key, Promise.resolve({ ok: true as const, value: kept.value }));
+    else early.set(key, paceGhEntryAsync(pacer, isGhRateLimitError, async () => read(args))
       .then((value) => ({ ok: true as const, value }), (error: unknown) => ({ ok: false as const, error })));
   };
-  return (args, onRateLimit) => {
-    const key = args.join("\0");
-    const held = early.get(key);
-    if (held !== undefined) {
-      early.delete(key);
-      return held.then((answer) => { if (answer.ok) return answer.value; throw answer.error; });
-    }
-    const answer = read(args, onRateLimit);
-    if (key !== list) return answer;
-    return Promise.resolve(answer).then((rows) => {
-      for (const row of Array.isArray(rows) ? ownHeadRows(rows as RestPullRow[], owner, repo) : []) {
-        const sha = row?.head?.sha;
+  return {
+    start: (rows: RestPullRow[]) => {
+      for (const row of rows) {
+        const sha = row.head?.sha;
         if (typeof sha !== "string" || sha === "") continue;
         start(checkRunsRestArgs(owner, repo, sha));
         start(combinedStatusRestArgs(owner, repo, sha));
       }
-      return rows;
-    });
+    },
+    read: ((args, onRateLimit) => {
+      const key = args.join("\0");
+      const held = early.get(key);
+      if (held === undefined) return read(args, onRateLimit);
+      early.delete(key);
+      return held.then((answer) => { if (answer.ok) return answer.value; throw answer.error; });
+    }) satisfies GhApiFetcher,
   };
 }
 
