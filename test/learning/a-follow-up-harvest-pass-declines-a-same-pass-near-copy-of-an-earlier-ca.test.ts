@@ -5,6 +5,7 @@ import { loadProposalRegistry } from "#src/lib/inbox.js";
 import {
   mineFollowups, recordFollowupHarvest, renderFollowupCandidates, routeFollowupsToRegistry, type LedgerRecord,
 } from "#src/lib/retro.js";
+import { parseFollowups } from "#src/lib/worker.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const OPEN_TITLE = "Add coverage for interrupted registry writes";
@@ -93,4 +94,25 @@ test("W1-T20499 criterion 8: re-mining a pass with a declined near-copy is a no-
   assert.deepEqual(firstPass.harvestLines.map(({ step }) => step), ["followup.harvested", "followup.deduped"]);
   recordFollowupHarvest(firstPass, { ledgerPath: "unused", writeLedger: (_path, row) => { records.push(row); } });
   assert.deepEqual(mineFollowups(records), { candidates: [], deduped: [], harvestLines: [] });
+});
+
+test("record lookups with distinct second actions survive same-pass deduplication", (t) => {
+  const lookup = "Locate W1-T13590’s task record, because the supplied path is absent from this checkout";
+  const repair = `${lookup}. Fix the dispatcher that supplied it.`;
+  const coverage = `${lookup}. Test the dispatcher that supplied it.`;
+  const requests = [lookup, repair, coverage, repair];
+  const records = siblingReports(...requests).map((record, i) => ({
+    ...record,
+    entries: parseFollowups(`## Follow-ups\n\nresearch: ${requests[i]}`),
+  }));
+  const harvest = mineFollowups(records);
+  assert.deepEqual(harvest.candidates.map(({ text }) => text), [lookup, repair, coverage]);
+  assert.deepEqual(harvest.deduped.map(({ siblingOf }) => siblingOf), [SECOND_ENTRY]);
+
+  const { dir } = ownedFixtureDir(t, "followup-lookup-routing");
+  const outcomes = routeFollowupsToRegistry(harvest, { registryPath: join(dir, "inbox-proposals.json") });
+  assert.deepEqual(outcomes.filter(({ routed }) => routed).map(({ candidate }) => candidate.text), [repair, coverage]);
+  const lookupOutcome = outcomes.find(({ candidate }) => candidate.entryId === FIRST_ENTRY);
+  assert.ok(lookupOutcome && !lookupOutcome.routed);
+  assert.equal(lookupOutcome.arm, "record-lookup");
 });

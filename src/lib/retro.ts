@@ -2981,8 +2981,10 @@ function decorativeStatusFlipReason(text: string): string | undefined {
 }
 
 function dedupeWithinPass(candidate: FollowupCandidate, accepted: readonly FollowupCandidate[]): string | undefined {
-  // Keep distinct request types apart because routing handles them differently.
-  const peers = accepted.filter((entry) => entry.type === candidate.type);
+  const lookupShaped = hasRecordLookupShape(candidate.text);
+  // A record lookup's shared wording can hide a second action, even in its reason clause.
+  const peers = accepted.filter((entry) => entry.type === candidate.type &&
+    (entry.text === candidate.text || (!lookupShaped && !hasRecordLookupShape(entry.text))));
   const decision = mergeOrKeep(
     { id: candidate.entryId, text: candidate.text },
     peers.map(({ entryId, text }) => ({ id: entryId, text })),
@@ -3256,6 +3258,11 @@ function dispatchOnlyReferent(candidate: FollowupCandidate): string | undefined 
 const TASK_ID_MENTION = /\bW1-T\d+\b/g;
 const LOCATE_VERB = /\b(?:locat(?:e|es|ed|ing)|recover(?:s|ed|ing)?)\b/i;
 const RECORD_NOUN = /\b(?:records?|yaml|shard|acceptance criteria|catalog)\b/i;
+
+function hasRecordLookupShape(text: string): boolean {
+  return LOCATE_VERB.test(text) && RECORD_NOUN.test(text);
+}
+
 const RECORD_CORRECTION_VERBS = [/\bcorrect\b/i, /\brepair\b/i, /\bre-point\b/i, /\bre-path\b/i];
 const RECORD_CORRECTION_TASK_ID_MENTION = new RegExp(`\\b${MINTED_TASK_ID_RE.source.slice(1, -1)}\\b`, "g");
 /** Reporting verbs only say where the answer goes, so they may open a clause. */
@@ -3332,7 +3339,7 @@ function recordLookupReferent(written: string): string | undefined {
   const reasonAt = text.search(REASON_OPENS);
   const asked = reasonAt === -1 ? text : text.slice(0, reasonAt);
   if (reasonAt !== -1 && !absence(text.slice(reasonAt).replace(REASON_OPENS, ""))) return undefined;
-  if (!LOCATE_VERB.test(asked) || !RECORD_NOUN.test(asked)) return undefined;
+  if (!hasRecordLookupShape(asked)) return undefined;
   let ask = withoutPlaces(asked);
   const second = SECOND_CLAUSE.exec(ask);
   if (second && absence(ask.slice(second.index + second[0].length))) ask = ask.slice(0, second.index);
