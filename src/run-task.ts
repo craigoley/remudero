@@ -2250,13 +2250,10 @@ async function inPerAttemptTree<T>(repoDir: string, deps: FreshTreeTools, prefix
   }
 }
 
-/** W1-T9065 — THE FLEET'S `rmd approve`/`rmd reframe` RUN FROM A TREE AT origin/main, as the reviewer does. The daemon's checkout is detached and behind,
- * where the CLI's self-sync guard refused every lane approve before the verb ran, and setting the guard there would classify against a stale plan. Here the
- * child's repoRoot IS origin/main, so its plan, policy and grep reads are fresh by construction. The tree is leased until `action` settles; every failure
- * is rethrown with credentials scrubbed. ONE TREE PER ATTEMPT, REMOVED WHEN IT SETTLES. A path keyed on the sha alone is shared by every approve and
- * reframe at that sha, in the daemon AND in serve, which share the worktree root: a refused approve left `approve-<sha12>` behind and the next approve at
- * that sha died on `git worktree add … already exists` (2026-11-18, W1-T12032). A per-attempt name cannot collide with a leftover, a concurrent attempt or
- * another process's tree, and the attempt's own removal stops the leak. */
+/** W1-T9065: approve/reframe use a leased origin/main tree for fresh plan, policy and grep reads;
+ * the detached daemon checkout triggered self-sync refusals. Failures rethrow with credentials scrubbed.
+ * One tree per attempt, removed when it settles: shared sha-only paths left refused approves blocking
+ * the next add with `git worktree add … already exists` (2026-11-18, W1-T12032), including across serve/daemon. */
 export function freshOriginMainTreeRunner(
   repoDir: string,
   deps: FreshTreeTools & { mainTip?: (repoDir: string) => Promise<string> },
@@ -5269,10 +5266,8 @@ export function runGhPrCreate(
   }
 }
 
-/** The subject line of the worktree's actual last commit — read back from git, never re-derived — for the two `ghPrCreateFillCommand` call sites (implement,
- * retro) where a worker LLM authored the commit and no harness-computed subject variable exists to pass instead. Returns undefined (never throws) on any
- * git failure, which is exactly the "no title available" case {@link ghPrCreateFillCommand}'s own doc comment decides: the caller then falls back to the
- * branch name as the title. */
+/** Read the worker-authored last subject from git for implement/retro's `ghPrCreateFillCommand`.
+ * Git failure returns undefined without throwing; the caller falls back to the branch name. */
 export function lastCommitSubject(worktreePath: string): string | undefined {
   try {
     const subject = hostWorktreeGit(worktreePath, ["log", "-1", "--format=%s"]).trim();
@@ -5305,12 +5300,11 @@ export function branchPrTitle(worktreePath: string, task?: { id: string; title?:
 /** Where {@link restoreBoundaryCheckpoint} left a fresh run's branch: on current main, or on the checkpoint with main's
  *  conflicting merge open (`reconciled: "merge"`, naming those paths, or why the merge could not be read). */
 
-/** A restart checkpoint is RESTORED BY MERGE, never replayed: the fresh branch becomes the checkpoint's head with current main merged in (the checkpoint is
- * the first parent, so its commits keep their shas). When main conflicts, main is merged for real (`--no-commit`) and the conflict stays in the worktree
- * for the worker to resolve (W1-T10752); the run never resumes on the checkpoint's own stale base. A checkpoint whose changes main already carries
- * (tree-equal, blobs-equal, or this task credited on a later main commit) is dropped as superseded and the run starts from main. Why: a cherry-pick onto a
- * moved main conflicted and ended W1-T7806 and W1-T7766 `restart_checkpoint_restore_failed`, stranding paid work, and a stale base later failed
- * CONSOLE-T127's PR open. An absent head is recovered or dropped; a moved head still refuses replay of someone else's work. */
+/** Restore by merging current main into the checkpoint, preserving its first-parent shas. Leave real
+ * `--no-commit` conflicts for the worker (W1-T10752); never resume on a stale base. Drop checkpoints
+ * already on main by tree/blob equality or later task credit. Cherry-pick conflicts stranded W1-T7806
+ * and W1-T7766 as `restart_checkpoint_restore_failed`; a stale base blocked CONSOLE-T127's PR open.
+ * Recover or drop absent heads; refuse moved heads to avoid replaying someone else's work. */
 export async function restoreBoundaryCheckpoint(
   checkpoint: { branch: string; headSha: string },
   taskId: string,
@@ -5350,27 +5344,20 @@ export function appendTaskTrailerToCommit(worktreePath: string, taskId: string):
   }
 }
 
-/** W1-T947: bare unified-diff walk — JUST ENOUGH to build risk-score.ts's own {@link DiffFileChange} shape (a path plus its added/removed line text) for
- * {@link reversibilityFactor}. Deliberately a SECOND, narrower walk rather than exporting lib/review.ts's private `walkDiff` for this one caller — that
- * function's plan-only / instrument-entanglement machinery is not needed here, and this file already keeps its own copy of the same "diff paths only" shape
- * a few lines above (the W1-T142 scope guard's `diffFiles`), for the identical reason: each consumer reads git/the diff on its own terms. */
+/** W1-T947: a narrow unified-diff walk builds risk-score.ts's {@link DiffFileChange} for
+ * {@link reversibilityFactor}, avoiding lib/review.ts's plan/instrument machinery, like W1-T142's `diffFiles`. */
 
-/** W1-T947: whether the diff `diffText` unifies to is classified IRREVERSIBLE, per risk-score.ts's OWN diff-derived `reversibilityFactor` (§4B) — this task
- * ROUTES that existing signal to the arm path rather than inventing a second classifier (its only consumer before this task was the specialist panel). */
+/** W1-T947: route risk-score.ts's existing `reversibilityFactor` (§4B) IRREVERSIBLE signal to the arm path. */
 export function diffIsClassifiedIrreversible(diffText: string): boolean {
   return runTaskCommandHelpers(runTaskCommandHost()).diffIsClassifiedIrreversible(diffText);
 }
 
-/** W1-T947: the git-plumbing wrapper `diffIsClassifiedIrreversible` above needs to reach a real diff from a real worktree — split out so the classifier
- * itself stays a pure, string-in/boolean-out unit fixture. An unreadable diff says nothing about the work (mirrors the W1-T434 scope-guard reasoning a few
- * hundred lines up in this same file) and is never itself grounds for refusing to arm — it degrades to `false`, the pre-existing behavior every caller had
- * before this task. */
+/** W1-T947: keep git reads outside the pure diff classifier. An unreadable diff returns false,
+ * preserving arm behavior: read failure is no evidence against the work (W1-T434). */
 
-/** W1-T1215 — the arm's OWN `run_id`, read off the ledger rows `logArmAttribution` already writes. PURE, and deliberately not a GitHub read: when a refused
- * verdict merged anyway, the ruling needs to know WHICH lane armed it, and that fact is already on the `automerge.armed` row (this file's
- * `logArmAttribution` puts `pr_url` on every one, and the ledger appender stamps `run_id`). Newest wins — a PR armed, disarmed and re-armed reports the arm
- * that was standing when the merge landed. Returns `undefined` rather than guessing when no such row is present, which an escalation renders as
- * "unattributed" instead of asserting a lane that did not arm. */
+/** W1-T1215: read the newest arm's `run_id` from `logArmAttribution`'s `automerge.armed` rows by `pr_url`,
+ * without GitHub. Newest wins across disarm/re-arm; missing attribution returns undefined, rendered
+ * as "unattributed" rather than blaming a lane that did not arm. */
 export function armRunIdFromLedger(
   lines: ReadonlyArray<Record<string, unknown>>,
   prUrl: string,
@@ -5378,23 +5365,17 @@ export function armRunIdFromLedger(
   return runTaskCommandHelpers(runTaskCommandHost()).armRunIdFromLedger(lines, prUrl);
 }
 
-/** W1-T1215 — the MERGE commit's sha, read only on the lost-race path. `isPrMergedNow` answers WHETHER; a ruling also needs WHICH COMMIT, because that is
- * the thing an operator would have to reason about. Same shape as that function — `prUrlTarget`, one REST read, `fetch` appended LAST and defaulted so the
- * sole production caller passes `prUrl` alone — and the same swallow-and-report-nothing posture: this runs while an escalation is already being built, so
- * it must never throw and mask the escalation itself. `merge_commit_sha` is on the single-PR REST payload; `RestPullRow` does not declare it (it has no
- * other consumer), so it is read off the raw row rather than by widening a type this task does not own. */
+/** W1-T1215: on a lost race, read `merge_commit_sha` from the raw single-PR REST row via `prUrlTarget`.
+ * Defaulted trailing `fetch` lets production pass only `prUrl`. Never throw and mask the escalation. */
 export function mergeShaNow(
   ...args: Parameters<ReturnType<typeof runTaskCommandHelpers>["mergeShaNow"]>
 ): string | undefined {
   return runTaskCommandHelpers(runTaskCommandHost()).mergeShaNow(...args);
 }
 
-/** W1-T1215 — the escalation a LOST RACE produces: `HARD_STOP`, never `BLOCKED`. WHY HARD_STOP AND NOT BLOCKED. `BLOCKED` says "this cannot proceed until
- * someone acts"; the whole point here is that it ALREADY proceeded. A verdict that REFUSED a change, on a change that MERGED anyway, is the strongest
- * signal this system can emit, and `HARD_STOP` is the only class `escalate`'s own `notify()` gate pages an operator for (the other being `MANUAL`) — a lost
- * race that lands as an unread `BLOCKED` row is the same silence this task exists to end. IT ACTS ON NOTHING, AND THAT IS THE DESIGN (shard clause iv). No
- * revert, no reopen, no force-push, no branch restoration. Whether a merged commit is backed out is an OPERATOR RULING; an escalation that acted would be a
- * second unattended write on top of the first one. Every option below is therefore something a PERSON does. */
+/** W1-T1215: a refused change that merged raises `HARD_STOP`, never `BLOCKED`: `notify()` pages only
+ * HARD_STOP/MANUAL, so BLOCKED would silently lose the race. No revert, reopen, force-push or branch
+ * restoration (shard clause iv); backing out the merge and every offered action require an operator ruling. */
 export function lostRaceEscalation(input: {
   prUrl: string;
   taskId: string;

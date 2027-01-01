@@ -305,6 +305,32 @@ test("W1-T20320: the compressed file keeps its executable tokens", (t) => {
   t.diagnostic(`Pre-compression source matched all ${actual.tokens.length} tokens and parsed syntax`);
 });
 
+test("W1-T20603: comment compression preserves executable code", (t) => {
+  const before = compressionPinBase("src/run-task.ts", import.meta.url);
+  if (before === undefined) return;
+  const original = snapshot(before);
+  const actual = snapshot(readFileSync(join(REPO_ROOT, "src/run-task.ts"), "utf8"));
+  assertSameTokens(actual.tokens, original.tokens, "all executable token kinds and spellings survive");
+  assert.equal(actual.syntax, original.syntax, "newline-sensitive syntax remains unchanged");
+  assert.ok(actual.commentLines < original.commentLines, "comment lines decrease from the PR base");
+  assert.ok(actual.commentBytes < original.commentBytes, "comment bytes decrease from the PR base");
+  t.diagnostic(`comments: ${original.commentLines} -> ${actual.commentLines} lines, ` +
+    `${original.commentBytes} -> ${actual.commentBytes} bytes`);
+});
+
+test("W1-T20603: the compressed file keeps its executable tokens", () => {
+  const before = compressionPinBase("src/run-task.ts", import.meta.url);
+  if (before === undefined) return;
+  const actual = snapshot(readFileSync(join(REPO_ROOT, "src/run-task.ts"), "utf8"));
+  const original = snapshot(before);
+  assertSameTokens(actual.tokens, original.tokens, "the compressed file keeps its executable tokens");
+  assert.equal(actual.syntax, original.syntax, "newline-sensitive syntax remains unchanged");
+  const changed = snapshot(readFileSync(join(REPO_ROOT, "src/run-task.ts"), "utf8")
+    .replace("const freshTreeCuts = new Map", "const freshTreeCuts = new WeakMap"));
+  assert.throws(() => assertSameTokens(changed.tokens, original.tokens,
+    "a changed statement must fail the comparator"), assert.AssertionError);
+});
+
 test("W1-T20430: comment compression preserves executable code", (t) => {
   const before = compressionPinBase("src/run-task.ts", import.meta.url);
   if (before === undefined) {

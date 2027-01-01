@@ -33,11 +33,15 @@ export function keptHere(opts: Options): number {
   if (opts.keptHere) return opts.keptHere();
   return 1;
 }
+export function FixRound(): number {
+  return upper.FixRound();
+}
 `;
 const CODE: Record<string, string> = {
   "src/main.ts": OLD,
   "src/cli/fix.ts": "export async function fixRound(opts: Options, host: Host): Promise<number> {\n  return host.count + 1;\n}\n",
   "src/cli/title.ts": "function titleOf(task: Task): string {\n  return task.title.trim();\n}\n",
+  "src/cli/upper.ts": "export function FixRound(): number {\n  return 4;\n}\n",
   "src/lib/a.ts": "export function parseBoth(text: string): string[] {\n  return [text];\n}\n",
   "src/lib/b.ts": "export function parseBoth(text: string): string[] {\n  return text.split(\"\");\n}\nexport function onlyCalled(): number {\n  return 2;\n}\n",
   "src/lib/kept.ts": "export function keptHere(): number {\n  return 3;\n}\n",
@@ -79,6 +83,32 @@ async function garden(t: TestContext, records: Record<string, Spec>, seams: Part
   return { actions, landed, opened, dir: clone.dir, sources, fingerprint: spec.fingerprint(inventory),
     scorecard: spec.scorecard(inventory, plan) as Record<string, unknown> };
 }
+
+test("W1-T20625 criterion 1: moved functions are resolved at the plan pin", async (t) => {
+  const { dir } = ownedFixtureDir(t, "moved-code-pin");
+  const path = "plan/tasks.d/W1-T1-x.yaml";
+  const { clone } = originWithClone(dir, { scope: t, seed: { ...CODE, "plan/tasks.yaml": "[]\n",
+    [path]: record("W1-T1", { design: "Change fixRound." }) } });
+  clone.git("rm", "src/cli/fix.ts");
+  clone.git("commit", "-m", "Remove the moved function's destination");
+  const spec = planGardenSpec({ repoRoot: clone.dir, stateDir: join(clone.dir, "state") } as GardenerDeps, {
+    read: () => ({ outcome: "off" }), land: () => {}, claimedIds: async () => new Set(),
+    reservedIds: async () => {
+      // The gardener has already read the upstream plan when it checks reservations.
+      clone.git("fetch", ".", "HEAD:refs/remotes/origin/main");
+      return new Set();
+    },
+  });
+  const inventory = await spec.inventoryAsync!();
+  assert.deepEqual(spec.candidates(inventory, () => 0.5), [{ class: "repoint", target: "W1-T1", addFiles: ["src/cli/fix.ts"],
+    reason: "fixRound moved from src/main.ts to src/cli/fix.ts." }]);
+});
+
+test("W1-T20625 criterion 2: an uppercase design name identifies its moved function", async (t) => {
+  const { actions } = await garden(t, { "W1-T1": { design: "Change FixRound." } });
+  assert.deepEqual(actions, [{ class: "repoint", target: "W1-T1", addFiles: ["src/cli/upper.ts"],
+    reason: "FixRound moved from src/main.ts to src/cli/upper.ts." }]);
+});
 
 test("W1-T20473 criterion 1: a waiting record gets the one other file that now holds its named function", async (t) => {
   const { actions, landed, fingerprint } = await garden(t, {

@@ -47,7 +47,7 @@ export const PLACEHOLDER_DECISION_KEY = /^[a-z]+$/;
  *  record only: nothing reads the flag to decide. */
 export const JUDGE_REPLAY_STALE_DAYS = 7;
 /** W1-T14853: part of every judge unit's digest, so a change to the cell's shape rebuilds the family once. */
-export const JUDGE_TRIAL_CELL_VERSION = "judge-trial-cell-v3" as const;
+export const JUDGE_TRIAL_CELL_VERSION = "judge-trial-cell-v4" as const;
 /** A replay answer whose replay wrote no corpus digest (the batch lane, or a replay that has not finished). */
 export const JUDGE_CORPUS_DIGEST_UNRECORDED = "unrecorded";
 
@@ -70,6 +70,7 @@ export interface JudgeTrialProjection {
   /** W1-T14853: the decision-model request this row belongs to (judge-calibration's decisionRequestOf), private. A
    *  decision-arm judge_shadow row and the live decision.answered row of the same request share it. */
   request?: { key: string; side: "decision" | "shadow" };
+  side?: "primary";
   /** W1-T15908: the primary judge's own answer a judge row carries (judge-calibration's judgePrimaryAnswerOf): its role,
    *  model, surface, answer and dollars, read whatever the shadow beside it did. */
   primary?: { role: string; model: string; modelSurface: ModelSurface; answer: string; settledUsd: number | null };
@@ -101,6 +102,7 @@ export function projectJudgeTrialRow(row: Record<string, unknown>): JudgeTrialPr
   const refused = row.step === JUDGE_SHADOW_REFUSED_STEP ? judgeShadowRowIdentity(row)
     : arm && isJudgeShadowArmRefusal(row) ? judgeShadowArmIdentity(row) : undefined;
   const request = decisionRequestOf(row);
+  const servedAsPrimary = row.served_as_primary === true;
   const primary = judgePrimaryAnswerOf(row);
   return {
     basis: replay ? "replay" : "live", finished, corpusDigest: replay ? text(row.corpus_digest) : null,
@@ -111,7 +113,9 @@ export function projectJudgeTrialRow(row: Record<string, unknown>): JudgeTrialPr
     decisionKey: text(row.decision_key) ?? pullDecisionKey(row),
     answers: Array.isArray(typed) ? typed.flatMap((answer) => { const read = readTypedAnswer(answer); return read ? [read] : []; }) : [],
     ...(refused ? { refused } : {}),
-    ...(request ? { request } : {}),
+    // A primary skip can replace its own receipt, including a distribution that failed the threshold.
+    ...(request ? { request: servedAsPrimary ? { ...request, key: `primary:${request.key}` } : request } : {}),
+    ...(servedAsPrimary ? { side: "primary" as const } : {}),
     ...(primary !== undefined ? { primary: { role: primary.role, model: primary.model, modelSurface: primary.provider === "decisions" ? "decisions" as const : "text" as const,
       answer: primary.answer, settledUsd: primary.costUsd ?? null } } : {}),
   };
@@ -136,7 +140,7 @@ export interface JudgeTrialRow {
   /** W1-T15908: a live answer of a settled role: the class that really happened, or null while unsettled. Absent for
    *  every other row. A class, never a key: no pull request number, head or sha enters it. */
   settledOutcome?: string | null;
-  /** W1-T15908: the primary judge's own answer to a settled judgment, read once per judgment from its shadow rows. */
+  /** The primary judge's own attempt, from a decision receipt or a row recording the judge's ruling. */
   side?: "primary";
 }
 
@@ -349,7 +353,7 @@ export function judgeTrialRows(source: string, rows: readonly JudgeTrialSourceRo
       const { role, model, modelSurface, head, inputDigest } = judge.refused;
       for (const key of [inputDigest, head]) if (key !== null) privateKeys.add(key);
       out.push({ source, ts: row.ts, fingerprint: row.fingerprint, basis: judge.basis, corpusDigest, role, model, modelSurface,
-        latencyMs: null, settledUsd: null, answers: [], refused: true });
+        latencyMs: null, settledUsd: null, answers: [], refused: true, ...(judge.side ? { side: judge.side } : {}) });
     }
     const groups = new Map<string, TypedAnswerRow[]>();
     for (const answer of judge.answers) {
@@ -365,7 +369,7 @@ export function judgeTrialRows(source: string, rows: readonly JudgeTrialSourceRo
         ? { settledOutcome: evidence === undefined ? null : settledOutcomeOf(first.role, judge.decisionKey, row.ts, evidence) } : {};
       out.push({ source, ts: row.ts, fingerprint: row.fingerprint, basis: judge.basis, corpusDigest, role: first.role, model: first.model,
         modelSurface: first.modelSurface, latencyMs: index === 0 ? judge.latencyMs : null, settledUsd: index === 0 ? judge.settledUsd : null, answers, refused: false,
-        ...settled });
+        ...settled, ...(judge.side ? { side: judge.side } : {}) });
     });
     // W1-T15908: the primary's own answer, once per judge invocation, whatever its shadow did (answered, abstained,
     // refused or absent), so the primary judge has a settled cell of its own. An invocation writes one judge row (a
