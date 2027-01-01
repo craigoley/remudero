@@ -80,6 +80,7 @@ import type { ChildEntryStoreOptions } from "../../lib/child-entry-argv.js";
 import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, failingWithoutLeftOutFiles, keepSuiteProofPasses, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
 import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter.js";
 import { brokenOlderTests, buildMayAskForTests, buildTestsToAskFor } from "../../lib/build-test-scope.js";
+import { readDraftTrial, takeDraftTurn } from "../../lib/draft-trial.js";
 import { HANDED_START_STEP, handedStartBranch, handedStartPrompt, readHandedStart, removeHandedStart, startInBuild, type HandedStart, type StartInBuild } from "../../lib/handed-start.js";
 import { buildScopeSourceCommit, findTaskShard, isUngrantableInstrumentPath, requestOpsScopeAmendment, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, scopeRecoveryNotes, keepScopeRecoveryNotes, restoreBuildScopeRecovery, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
@@ -1067,6 +1068,8 @@ export interface RunTaskBodyOptions extends ProbeAdmissionOptions {
   maskRules?: boolean;
   noMerge?: boolean;
   reapStartupObjects?: typeof reapGitObjectsAsync;
+  /** W1-T20593: reads the draft trial's setting; production reads the committed file. */
+  readDraftTrial?: typeof readDraftTrial;
   /** W1-T17007: a generated wipe-test subject's record text; the review reads it in place of the base's copy. */
   sealedSubjectRecord?: string;
   onArmWorktreeProvisioned?: (worktreePath: string) => void;
@@ -4562,6 +4565,7 @@ export async function runTask(
     pairedTrial?: Partial<PairedTrialInput>;
     pairedTrialHost?: "daemon";
     reapStartupObjects?: RunTaskBodyOptions["reapStartupObjects"];
+    readDraftTrial?: RunTaskBodyOptions["readDraftTrial"];
     /** W1-T18702: why the daemon has no worker free for this build's comparison copies. */
     comparisonHold?: string;
     /** W1-T20385: green pull requests that waited for a review when the daemon let this build in. */
@@ -5531,6 +5535,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   let reopenedRefusedBuild = false;
   let handedStart: HandedStart | undefined;
   let draft: StartInBuild | undefined;
+  /** W1-T20593: the provider asked first for a task with a turn in the draft trial. */
+  let draftProvider: WorkerProviderId | undefined;
   let reconcilePrompt = "";
   let modePrompt = "\nMode: STARTING FRESH. No checkpoint of earlier work was restored into your worktree.\n";
   /** W1-T10752: the install-input hash `node_modules` was last provisioned for. Set once the worktree exists. */
@@ -6182,6 +6188,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       try {
         handedStart = await readHandedStart(taskId, task.files ?? [], (args) => hostWorktreeGitAsync(worktreePath, args));
         if (handedStart?.outcome === "ready") {
+          const turn = takeDraftTurn((opts.readDraftTrial ?? readDraftTrial)(), task, handedStart, join(config.root, "state"), systemClock.now());
+          if (turn) log(HANDED_START_STEP, { outcome: "trial_turn", branch: handedStart.branch, source_head_sha: handedStart.headSha, ...turn });
+          draftProvider = turn?.provider;
           draft = startInBuild(handedStart, (args) => hostWorktreeGit(worktreePath, args), (row) => log(HANDED_START_STEP, row));
         } else if (handedStart) log(HANDED_START_STEP, { ...handedStart, source_head_sha: handedStart.headSha });
       } catch (error) {
@@ -6703,6 +6712,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
               onDecision: (reason: string) => { lunaStart = reason; } } } : {}),
           // W1-T7B acceptance #1: append the DIAGNOSE report verbatim to the retry prompt.
           prompt: withFindings(prompt),
+          ...(draftProvider ? { draftProvider } : {}),
           ...(draft ? { promptFor: (route: { provider: WorkerProviderId }) => withFindings(promptForRoute(route)) } : {}),
         }),
       );

@@ -1300,6 +1300,9 @@ export interface SpawnWorkerArgs {
   logWorkerSpawnWithheld?: (row: Record<string, unknown>) => void;
   /** W1-T20385: green pull requests that waited for a review when this build was let in; undefined when nobody could tell. */
   reviewsWaiting?: number;
+  /** W1-T20593: the provider whose lab wrote the draft this build finishes, for a task with a turn in the draft trial (draft-trial.ts). It is
+   *  asked first, before the capability's preference. The operator's own preference and every capacity rule stand above it. */
+  draftProvider?: WorkerProviderId;
   /** Enables the implement lane's read-only rule lookup, with a ledger sink for every call. */
   ruleLookup?: {
     onPulled: WorkerRulePulledSink;
@@ -3226,6 +3229,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
     try {
       const auction: ReturnType<typeof policyForCapability> = startsOnEconomy
         ? { policy: { ...routingPolicy, preference: "codex" } }
+        : args.draftProvider !== undefined && routingPolicy.preference === "automatic" && routingPolicy.routableProviders.includes(args.draftProvider)
+        ? { policy: { ...routingPolicy, preference: args.draftProvider } }
         : policyForCapability(
           routingPolicy,
           requestedCapability,

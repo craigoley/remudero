@@ -286,6 +286,17 @@ normal auction then, which weighs both subscriptions by headroom and time to res
   word is the reason a build could not move.
 - To roll back, set `share` to 0. Change `id` for a new sample.
 
+### A handed draft goes to the lab that wrote it, for a counted trial
+
+A build can go on from code on the branch `start-<task id>`, but only when the router picks the lab that wrote it.
+`.remudero/draft-trial.json` names a trial in which Claude is asked first for a draft that Claude wrote.
+
+- `tasks` is the most tasks that get a turn. **The shipped value is 0: the trial is off.** No task gets one after `until`.
+- The operator's own preference, the reserve and every capacity rule stand above it. Without room on Claude, the build goes
+  where it would have gone, and starts from main.
+- The row `implement.handed_start` with outcome `trial_turn` numbers each turn.
+- To end it early, set `tasks` to 0.
+
 ## What is measured
 
 Every worker assignment already writes an immutable `worker.assignment` ledger event before the
