@@ -29,6 +29,7 @@ import {
   REPO_TELEMETRY_MIN_AGE_MS,
   REPO_TELEMETRY_WINDOW_MS,
   repoSummarySync,
+  repoRegistryTextAt,
   type RepoDashboardOptions,
   type RepoDashboardResult,
   type RepoShadowFacts,
@@ -47,7 +48,7 @@ export const REPOSITORIES_SOURCES_FILE = "repositories-sources.json";
 /** The options each instance's summary route is built with, as serve's main thread resolved them. */
 export type RepositoriesInstanceOptions = Pick<
   RepoDashboardOptions,
-  "root" | "instanceRepository" | "repoRegistryPath" | "ownInstance" | "controlRoot" | "incidentsDir" | "ledgerPath" | "planPath"
+  "root" | "instanceRepository" | "repoRegistryPath" | "repoRegistryDigest" | "ownInstance" | "controlRoot" | "incidentsDir" | "ledgerPath" | "planPath"
 >;
 
 export interface RepositoriesSources {
@@ -101,11 +102,13 @@ export function groupRepositoryProjects(repos: ReadonlyArray<RepositoriesProject
   });
 }
 
-function readRegistry(path: string): { instances: RegistryInstance[] } | { reason: string } {
+function readRegistry(path: string, digest?: string): { instances: RegistryInstance[] } | { reason: string } {
   try {
-    return { instances: parseInstanceRegistry(readFileSync(path, "utf8")).instances.filter((i) => i.live) };
+    const text = repoRegistryTextAt(path, digest);
+    if (text === undefined) return { reason: "the selected instance registry changed" };
+    return { instances: parseInstanceRegistry(text).instances.filter((i) => i.live) };
   } catch (error) {
-    return { reason: `the instance registry could not be parsed: ${(error as Error).message}` };
+    return { reason: digest === undefined ? `the instance registry could not be parsed: ${(error as Error).message}` : "the selected instance registry is unreadable" };
   }
 }
 
@@ -585,7 +588,7 @@ export function createRepositoriesReadModelView<S extends { instance: string; ti
         sources.push(summarySource(instanceId, current));
         data.instances.push({ instanceId, ...(current.summary ? { summary: unstampedSummary(current.summary) } : {}), ...(current.reason ? { reason: current.reason } : {}) });
       }
-      Object.assign(data, repositoriesPortfolio(at.sources, data, (path) => (pair.registry = { read: registryFile(path) }).read));
+      Object.assign(data, repositoriesPortfolio(at.sources, data, (path, digest) => (pair.registry = { read: digest === undefined ? registryFile(path) : readRegistry(path, digest) }).read));
       // A carried summary has no shadow facts or reads of this run's to pair: its body is not sampled.
       const carrying = at.sources.instances.some(({ instanceId }) => computed.get(instanceId)?.carried === true);
       if (!carrying) shown.set(data, pair);
@@ -609,10 +612,14 @@ function fileIdentity(path: string): string[] | null {
 export function repositoriesPortfolio(
   published: RepositoriesSources,
   data: Pick<RepositoriesData, "instances">,
-  registryFile: (path: string) => ReturnType<typeof readRegistry> | undefined = readOnMtimeChange(readRegistry),
+  registryFile?: (path: string, digest?: string) => ReturnType<typeof readRegistry> | undefined,
 ): Pick<RepositoriesData, "projects" | "projectsReason"> {
-  const path = published.instances.find((i) => i.options.repoRegistryPath)?.options.repoRegistryPath;
-  const registry = path === undefined ? { reason: "no instance names a registry" } : registryFile(path) ?? { reason: `the instance registry ${path} is unreadable` };
+  const registryOptions = published.instances.find((i) => i.options.repoRegistryPath)?.options;
+  const path = registryOptions?.repoRegistryPath;
+  const digest = registryOptions?.repoRegistryDigest;
+  const read = registryFile ?? (digest === undefined ? readOnMtimeChange(readRegistry) : readRegistry);
+  const registry = path === undefined ? { reason: "no instance names a registry" } :
+    read(path, digest) ?? { reason: digest === undefined ? `the instance registry ${path} is unreadable` : "the selected instance registry is unreadable" };
   const rows = "instances" in registry ? registry.instances : [];
   const projectOf = new Map(rows.map((i) => [i.repo.toLowerCase(), i.project]));
   const repoOf = new Map(rows.map((i) => [i.name, i.repo]));

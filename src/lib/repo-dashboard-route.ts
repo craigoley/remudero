@@ -21,6 +21,7 @@
  */
 
 import { threadName } from "./thread-names.js";
+import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -28,6 +29,7 @@ import { Worker, isMainThread, parentPort, workerData } from "node:worker_thread
 import { bundledWorkerUrl } from "./child-entry-argv.js";
 import type { Route } from "./service.js";
 import { observeSelectedRegistry, observeSelectedRegistrySync, type SelectedRegistryObserver } from "./selected-registry-consumers.js";
+import { runtimeInstanceRegistryText } from "./instance-registry-selection.js";
 import { sendJson } from "./panel-actions.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { RmdError } from "./errors.js";
@@ -698,6 +700,7 @@ export interface RepoDashboardOptions {
   instanceRepository?: ManagedRepo;
   /** The same repo-tracked registry path served by GET /v1/registry; optional for standalone callers. */
   repoRegistryPath?: string;
+  repoRegistryDigest?: string;
   /** The registry instance whose repository this serve operates when no `instanceRepository` is given. */
   ownInstance?: string;
   /** The instance's fleet-control root and incident state directory; absent = no pause or alert signals. */
@@ -838,6 +841,15 @@ function dashboardResult(deps: RepoDashboardOptions, resolved: Resolved, outcome
   };
 }
 
+export function repoRegistryTextAt(path: string, digest?: string): string | undefined {
+  if (digest === undefined) return readFileSync(path, "utf8");
+  return registryTextWithDigest(readFileSync(path), digest);
+}
+
+function registryTextWithDigest(bytes: Buffer, digest: string): string | undefined {
+  return createHash("sha256").update(bytes).digest("hex") === digest ? bytes.toString("utf8") : undefined;
+}
+
 /**
  * `GET /v1/repos/summary`'s body computed synchronously in the calling thread, with the same identities,
  * telemetry and projection. The read-model worker calls it with `readLedger` over its `repo_row` table.
@@ -856,7 +868,7 @@ export function repoSummarySync(deps: RepoDashboardOptions, nowMs: number):
     if (replay?.registry !== undefined) text = replay.registry ?? undefined;
     else {
       try {
-        text = readFileSync(deps.repoRegistryPath, "utf8");
+        text = runtimeInstanceRegistryText() ?? repoRegistryTextAt(deps.repoRegistryPath, deps.repoRegistryDigest);
       } catch {
         // deliberate: an unreadable registry is named `unreadable` by parseRegistryRepos, as the route names it.
         text = undefined;
@@ -931,7 +943,9 @@ export function buildRepoDashboardRoutes(deps: RepoDashboardOptions): Route[] {
     if (deps.instanceRepository || !deps.repoRegistryPath) return resolveIdentities(deps, undefined);
     let text: string | undefined;
     try {
-      text = await readFile(deps.repoRegistryPath, "utf8");
+      text = runtimeInstanceRegistryText() ?? (deps.repoRegistryDigest === undefined
+        ? await readFile(deps.repoRegistryPath, "utf8")
+        : registryTextWithDigest(await readFile(deps.repoRegistryPath), deps.repoRegistryDigest));
     } catch {
       // deliberate: an unreadable registry is named `unreadable` by parseRegistryRepos, beside a malformed one.
       text = undefined;

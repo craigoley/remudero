@@ -4,36 +4,10 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R39: five tasks named the unreachable scripts/source-size-baseline.json. R123: W1-T15816 needs a coverage-test
 # entry its scope forbids.
-# R126: W1-T14053 trips canonical-task-scope-exceeded on scripts/write-only-ledger-step-baseline.json, and W1-T16794's
-# harvest asks for a scope amendment to the same baseline file.
-# R142: fix rounds of W1-T12053 (src/lib/review.ts), W1-T15961 (scripts/census-precheck-parity-baseline.json) and W1-T15976
-# (scripts/bound-kind-baseline.json) each ask for a scope amendment; W1-T15611 asks the operator to pick fixture edits or a weaker invariant.
-# R146: W1-T9876's new suite under test/rules/ needs a PRECHECK_PARITY row in scripts/census-precheck.mjs, outside its
-# scope, so CI census parity fails; W1-T16370's review refuses its edit to src/lib/producer-identity.ts as out of scope.
-# R150: harvest asks scope amendments for census remedies outside the task's files across independent tasks: W1-T19231 and W1-T17172
-# (ledger registration and cold-reader census), W1-T15859 (cold-reader census) and W1-T16931 (mkdtemp callsite census fixtures).
-# R161: W1-T8266 (#25389) needs `intervention.share` in ledger rotation retention and the cold-reader registry before
-# its censuses pass; W1-T11791 (#25387) needs a retention ending for `provider.refusal_hold` in src/lib/ledger.ts;
-# W1-T19702 (#25351) needs the broker source list and the acr-build.yml trigger paths; W1-T19798 (#25371) needs a
-# placement count in a test outside its scope.
-# R162: W1-T19122 (#25497) needs two step classifications in test/every-live-ledger-decision-step-survives-rotation.test.ts, and
-# W1-T19954 (#25472) needs two contract digests pinned in tests outside its scope, before their checks can pass.
-# R163: W1-T19902's fix round (#25478) asks for a scope amendment covering one test file, then a second review of the unchanged head.
-# R164: W1-T12030 (#25605) must wire its new gate through package.json and a workflow, both outside its scope. Fix rounds on
-# W1-T12039 (#25588), W1-T11155 (#25595), W1-T19888 (#25581) and W1-T11966 (#25638) each ask for an amendment covering a test file.
-# R165: W1-T13760 (#25654) needs an amendment adding test/workspace-retirement-safety.test.ts, whose installer assertion contradicts its
-# criterion 2, and W1-T19991 (#25670) needs the MASTER-PLAN index line for the record it settles.
-# R166: eight tasks ask for a file outside their scope in one pass. Five change behaviour that a named test still pins: W1-T18499 (#25720, the
-# auto-mode receipt), W1-T13399 (#25730, the friction gardener's escalation), W1-T13765 (#25732, the pointer's reader list), W1-T13206 (#25726,
-# a one-write assertion) and W1-T13385 (#25735, five ledger suites). The others are W1-T20189 (#25716, the host-capability fixture list), W1-T11165
-# (#25721, retention in src/lib/ledger.ts) and W1-T13766 (daemon, serve and host-script companions). A pinned expectation is readable at filing:
-# search test/ for the declared symbols and name each suite that asserts the old value, before the first run is paid for.
-# R167: five more tasks need a file or a pinned test outside their scope. W1-T9736 (#25812) must convert landing producers in src/run-task.ts,
-# src/lib/feedback.ts and src/lib/ops.ts; W1-T11775 (#25841) needs src/lib/ledger.ts so that test/ledger-rotation.test.ts passes unchanged;
-# W1-T12119 (#25818) and W1-T13659 (#25816) each need test paths admitted; W1-T14208 (#25805) had to change an assertion its criterion 2 froze.
-# R168: seven tasks need a file outside their scope. W1-T20260 (#25865) needs src/lib/plan-gardener.ts, W1-T20339 (#25860) src/lib/review.ts, W1-T9824
-# (#25867) src/lib/ledger.ts, W1-T16021 src/lib/judge-shadow.ts, W1-T11753 the callers of an awaited read, and W1-T13761 a runbook with four test files.
-# W1-T19029 (#25905) needs test/gardeners/a-same-price-codex-release-is-adopted-without-a-person.test.ts, because its fixture needs the same repair.
+# R126 to R168: in most cycles between one and eight tasks asked for a file outside their scope: a baseline or census entry, ledger retention in src/lib/ledger.ts,
+# a caller or producer of the changed value, or a test that pins the old value. Git holds the tasks: `git show 3c3b2f641c:plan/proposals.d/P63-gate-remedy-outside-scope.yaml`.
+# R166's lesson stands. A pinned expectation is readable at filing: search test/ for the declared symbols and name each suite that asserts the old value,
+# before the first run is paid for.
 # R170: five tasks with open PRs need a file outside their scope. W1-T8889 (#25963) needs deploy/resource-policy.sh and asked twice, W1-T20490 (#25977)
 # src/run-task.ts and src/lib/preopen-gate.ts and asked twice, W1-T16426 (#25978) src/cli/commands/daemon.ts, which its own design step 5 requires,
 # W1-T14240 (#25959) two test files the review refuses its head without, and W1-T11158 (#25964) one map entry in a production file.
@@ -44,6 +18,8 @@
 # R174: five more tasks need a file outside their scope. W1-T14017 (#26096) needed seven caller and fixture paths before its tested change could be
 # published, W1-T13467 (#26106) needs src/lib/rule-suites.ts and a census test that pins the old text, W1-T8953 the writer and the reader it changes,
 # W1-T12118 (#26116) one sweep test, and W1-T18624 (#26053) three paths, where a merged amendment then had no effect (P116).
+# R175: two more. W1-T19642 (#26124) had to change a gate test that pinned the record it removed, and W1-T20628 (#26120) needed src/lib/panel-graph.ts to
+# share one batch of open PRs. Both have merged with those files.
 id: P63
 title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open

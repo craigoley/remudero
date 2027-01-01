@@ -12,9 +12,10 @@ import {
 } from "./typecheck-buildinfo.js";
 import { combinedObservation, newDiagnostics, planTypecheckPartsAsync } from "./typecheck-parts.js";
 import { typecheckAdmissionPeak, typecheckPeakWriter } from "./typecheck-run.js";
-import { acquireTestSlotAsync, admitStaticWorkAsync, readMemoryHeadroom, writeTestSlotLedgerRow, type StaticAdmission, type StaticPlace, type TestSlotOptions } from "./test-slot.js";
+import { acquireTestSlotAsync, admitStaticWorkAsync, readMemoryHeadroom, writeTestSlotLedgerRow, StaticPlace, type StaticAdmission, type TestSlotOptions } from "./test-slot.js";
 import { rankChildForOutOfMemory } from "./run-child.js";
 import { pinWorktreeGit } from "./worktree-git.js";
+import { systemClock, type Clock } from "./clock.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
 import { hasCapturedMergeConflictEvidence, lastKnownMergeStateFromLedger, mergeInheritanceRefused, type HeadMergeProbe, type OpenPrView } from "./sweep.js";
 import type { MergeConflictEvidence } from "./merge-state.js";
@@ -263,7 +264,8 @@ export type HeadFailureOrigin = { round: true; startSha: string } | { round: fal
  * `head_fails` means HEAD itself does not compile; {@link fixPushTypecheckVerdict} says which answers refuse.
  */
 export type MergedTypecheckResult =
-  | { outcome: "passes"; mainSha: string }
+  /** `mainAgeMs` is set when the check ran early, beside the round's suites: how old its reading of main was. */
+  | { outcome: "passes"; mainSha: string; mainAgeMs?: number }
   | { outcome: "merged_fails"; mainSha: string; text: string }
   | { outcome: "head_fails"; mainSha: string; text: string; origin?: HeadFailureOrigin }
   /** `errors` is set when a fix round's head did fail and nothing could say whose failure it is. */
@@ -273,7 +275,7 @@ export const FIX_PUSH_TYPECHECK_STEP = "fix.push_typecheck";
 
 /** W1-T13421: what a fix round's push does with the answer: refuse it under a named check, or push and leave a row. */
 export function fixPushTypecheckVerdict(result: MergedTypecheckResult): { refuse: { check: string; text: string } } | { row: Record<string, unknown> } | undefined {
-  if (result.outcome === "passes") return undefined;
+  if (result.outcome === "passes") return result.mainAgeMs === undefined ? undefined : { row: { outcome: "passes", main_age_ms: result.mainAgeMs } };
   if (result.outcome === "skipped") return result.errors === undefined ? undefined : { row: result };
   if (result.outcome === "merged_fails") {
     const check = "merged-tree-typecheck";
@@ -305,7 +307,12 @@ export type MergedTypecheckPorts = {
   testSlot?: Omit<TestSlotOptions, "sleep">;
   /** The memory place this check shares with the merge checks in line behind it. */
   place?: StaticPlace;
+  clock?: Clock;
 };
+
+/** W1-T20609: a memory place two checks of one repair share, one after the other. It waits in line as any other work does:
+ *  only a merge check goes ahead of reviews and repairs. */
+export class RepairPlace extends StaticPlace {}
 
 /** W1-T6155: the harness's OWN typescript, found from this module's location — never from a worktree, whose
  *  `node_modules` entry the worker owns. TS 7's `bin/tsc` is a launcher that execs the native compiler resolved from
@@ -370,9 +377,10 @@ export function harnessTypecheck(
     // W1-T14145: a cold check takes a slot; a warm one waits on memory headroom alone, at the learned warm peak.
     // W1-T18591: a merge check takes the memory place the one before it in line left; a cold one gives it back first.
     if (!warm) place?.release();
+    const merge = place !== undefined && !(place instanceof RepairPlace) ? { holdsMerge: true as const } : {};
     const room: StaticAdmission | undefined = warm
-      ? place?.take(peak) ?? await admitStaticWorkAsync("typecheck:merge-probe", { memoryBytes: peak, ...(place ? { holdsMerge: true } : {}), ...testSlot }) : undefined;
-    const slot = room ?? await acquireTestSlotAsync("typecheck:merge-probe", { memoryBytes: peak, ...(place ? { holdsMerge: true } : {}), ...testSlot });
+      ? place?.take(peak) ?? await admitStaticWorkAsync("typecheck:merge-probe", { memoryBytes: peak, ...merge, ...testSlot }) : undefined;
+    const slot = room ?? await acquireTestSlotAsync("typecheck:merge-probe", { memoryBytes: peak, ...merge, ...testSlot });
     try {
       if (slot.executionAllowed === false) return { status: null, output: `typecheck NOT_RUN (${slot.note})`, timedOut: false };
       const tight = lowMemoryTypecheckArgs((testSlot?.memoryHeadroom ?? readMemoryHeadroom)(), peak);
@@ -566,6 +574,61 @@ export async function typecheckPartialRepair(
   }
 }
 
+/** BACKSTOP (W1-T20609) on how old the reading of main may be when a check that ran early lets a push go. */
+export const EARLY_MERGED_TYPECHECK_MAX_AGE_MS = 45 * 60_000;
+
+/** The early checks by worktree and commit. A commit names its content, so an answer never covers other code. */
+const earlyMergedTypechecks = new Map<string, { mainReadMs: number; passed: Promise<string | undefined> }>();
+
+/**
+ * W1-T20609: compile `headSha` merged with main now, in the memory place the head's own typecheck just left, while the round
+ * runs its suites. The push then finds the answer instead of waiting for memory again. Only a pass is kept: whatever else
+ * happened, {@link mergedHeadTypechecks} runs its whole check at the push. The place is given back in every case.
+ */
+export function startEarlyMergedTypecheck(wt: string, headSha: string, ports: MergedTypecheckPorts & { place: StaticPlace }): void {
+  const key = passedTreeKey(wt, headSha);
+  const passed = mergedTreePasses(wt, headSha, ports).catch((error: unknown) => {
+    // Collapses every failure into "no pass": the push then runs the full check, which names the reason itself.
+    console.error(`early merged typecheck of ${headSha.slice(0, 9)} gave no answer: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
+    return undefined;
+  }).finally(() => ports.place.release());
+  earlyMergedTypechecks.set(key, { mainReadMs: (ports.clock ?? systemClock).now(), passed });
+  if (earlyMergedTypechecks.size > PASSED_TREES_MAX) earlyMergedTypechecks.delete(earlyMergedTypechecks.keys().next().value as string);
+}
+
+/** The main sha `headSha` typechecks merged with; undefined when it does not, or when nothing could say so. */
+async function mergedTreePasses(wt: string, headSha: string, ports: MergedTypecheckPorts): Promise<string | undefined> {
+  const git = ports.git ?? defaultMergeProbeGit(wt);
+  const main = await git(["rev-parse", ports.mainRef ?? "origin/main"]);
+  const mainSha = main.stdout.trim();
+  if (main.status !== 0 || mainSha === "") return undefined;
+  // A head that holds main needs no merge, and the push already accepts the pass its own typecheck left.
+  if ((await git(["merge-base", "--is-ancestor", mainSha, headSha])).status === 0) return undefined;
+  const probe = await probeMerge({ headSha, mainSha, git });
+  const inputs = probe.verdict === "clean" ? typecheckInputs(wt) : undefined;
+  if (probe.verdict !== "clean" || inputs === undefined || "reason" in inputs) return undefined;
+  const root = mkdtempSync(join(tmpdir(), "rmd-merged-typecheck-"));
+  try {
+    const { materialise, typecheck } = materializedTypecheck(wt, inputs, git, root, ports, true);
+    const dir = await materialise(probe.tree, "tree");
+    const run = dir === undefined ? undefined : await typecheck(dir, join(dir, "node_modules"));
+    return run?.status === 0 && !run.timedOut ? mainSha : undefined;
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+/** The early pass for this exact commit, once, while its reading of main is fresh enough. */
+async function earlyMergedPass(wt: string, headSha: string, clock: Clock): Promise<{ mainSha: string; mainAgeMs: number } | undefined> {
+  const key = passedTreeKey(wt, headSha);
+  const early = earlyMergedTypechecks.get(key);
+  earlyMergedTypechecks.delete(key);
+  const mainSha = await early?.passed;
+  if (early === undefined || mainSha === undefined) return undefined;
+  const mainAgeMs = clock.now() - early.mainReadMs;
+  return mainAgeMs <= EARLY_MERGED_TYPECHECK_MAX_AGE_MS ? { mainSha, mainAgeMs } : undefined;
+}
+
 /**
  * W1-T5658: would CI's `refs/pull/N/merge` — this head merged with main — still typecheck? Two sides can add
  * the same import at different lines (#9085: TS2300), which git merges with no textual conflict, so a head that
@@ -590,6 +653,8 @@ export async function mergedHeadTypechecks(wt: string, ports: MergedTypecheckPor
     if (head.status !== 0 || main.status !== 0 || headSha === "" || mainSha === "") return { outcome: "skipped", reason: `${mainRef} unreadable` };
     if (headSha === mainSha) return { outcome: "skipped", reason: "head is main" };
     const { fixRound } = ports;
+    const early = fixRound === undefined ? undefined : await earlyMergedPass(wt, headSha, ports.clock ?? systemClock);
+    if (early !== undefined) return { outcome: "passes", ...early };
     const containsMain = (await git(["merge-base", "--is-ancestor", mainSha, headSha])).status === 0;
     if (containsMain && fixRound === undefined) return { outcome: "skipped", reason: "head contains main" };
     const probe = containsMain ? undefined : await probeMerge({ headSha, mainSha, git });

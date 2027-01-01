@@ -1,0 +1,25 @@
+# P117 — minted by R175 (RETRO-1798838648803). Highest prior id was P116 across the records and the MASTER-PLAN index.
+# The scout files a task for a recurring failure step. Its first criterion says the cause is fixed, and its proof is a search for a line of test source:
+# `grep: test("<task id>: <step> no longer recurs" in <test path>` (`scoutShardOver` in src/lib/scout-gardener.ts). The second proof is a search for
+# another title. A worker that writes a test of present behaviour under both titles meets every criterion with no change to the cause.
+# R175 evidence:
+#   - W1-T20599 (#26098, merged 2027-01-01T16:07Z) adds one test file for `daemon.headroom.unavailable`. Its test replaces a sign-in and sees the rows stop.
+#     Its own report asks a person to sign in again, which is the real remedy;
+#   - W1-T20648 (#26136, open) does the same for `usage.credential_heal_refused`. Its review says the test would pass on main and that only an operator's
+#     sign-in ends the rows, and lists that as a follow-up finding. R175 ran both test files at 3c3b2f641c, where no source was changed: 4 pass, 0 fail;
+#   - of the 113 scout merges since 2026-12-01, five filed as fixes changed only a test: W1-T18732, W1-T19100, W1-T19150, W1-T19669 and W1-T20599. Some may
+#     be honest, because an earlier merge had fixed the cause. Nothing in the record or the proof says which.
+# Cost: a merged task covers its step or cause for SCOUT_MERGED_COVERAGE_MS (7 days), so a live fault is not filed again in that time. And `scoutSurvival`
+# credits the task when the rows fall after the merge, so a person's sign-in would be credited to the test.
+# Remedy: when a scout fix changes only tests, do not accept the title as proof. Require it to name the merge that fixed the cause, or to end as a request
+# to a person. Do not count the second kind as coverage or credit.
+# Distinct from P103 (one fix covers every cause of a step) and P97 (a correct verdict read as a failure): here the step and cause are right and nothing is
+# fixed. Distinct from P93 (a proof that skips its producer): here the proof reads no behaviour at all. P77 covers the remedy only a person can give; this
+# is why such a task looks finished.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
+# identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P117
+title: 'A scout fix is proved by the title of a test, so a task that fixes nothing merges and is credited'
+status: open
+falsifier: 'grep: testOnlyScoutFix in src/lib/scout-gardener.ts'
+source: 'R175 mint; review finding on #26136'

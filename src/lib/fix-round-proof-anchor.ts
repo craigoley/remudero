@@ -8,12 +8,15 @@
  *
  * INVARIANT held-proofs-keep-todays-gates: a round that loses no matching grep proof meets exactly the hook it met before.
  * EXEMPT: a proof the round's report amends with a `grep:` pattern and path that match at the candidate.
+ *
+ * W1-T20656 adds the same protection for a `unit test:` proof, as its own guard: {@link readProofTestLossRefusal}.
  */
 import { parseProofAmendmentProposal } from "./proof-amendment.js";
-import { parseWhitelistedProof } from "./review.js";
+import { parseWhitelistedProof, workerProofTitles } from "./review.js";
 import { hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-git.js";
 
 export const PROOF_ANCHOR_LOST = "fix-round-proof-anchor-lost:";
+export const PROOF_TEST_LOST = "fix-round-proof-test-lost:";
 
 function grepProofTarget(proof: string): { pattern: string; path: string } | undefined {
   const parsed = parseWhitelistedProof(proof);
@@ -26,11 +29,11 @@ function grepProofTarget(proof: string): { pattern: string; path: string } | und
 /** Whether the target matches at `ref` (the worktree, untracked files included, when `ref` is undefined).
  *  Undefined means git could not answer. */
 async function grepProofMatches(
-  worktree: string, ref: string | undefined, { pattern, path }: { pattern: string; path: string },
+  worktree: string, ref: string | undefined, { pattern, path }: { pattern: string; path: string }, form: "-G" | "-F" = "-G",
 ): Promise<boolean | undefined> {
   const args = ref === undefined
-    ? ["grep", "-q", "-G", "--text", "--untracked", "-e", pattern, "--", path]
-    : ["grep", "-q", "-G", "--text", "-e", pattern, ref, "--", path];
+    ? ["grep", "-q", form, "--text", "--untracked", "-e", pattern, "--", path]
+    : ["grep", "-q", form, "--text", "-e", pattern, ref, "--", path];
   try {
     await hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26 });
     return true;
@@ -71,6 +74,40 @@ export async function readProofAnchorRefusal(
   } catch {
     // grepProofMatches answers every git failure itself and rethrows only WorktreePointerRefusedError, so only that
     // reaches here: a worktree that became unreadable during a worker run is handled by the existing scope and push guards.
+    return undefined;
+  }
+}
+
+/**
+ * W1-T20656: the refusal for a round that removes the test one of the task's `unit test:` proofs names, or undefined. A round
+ * that answers a red check by deleting that test turns the check green and leaves the reviewer with no test to run.
+ *
+ * The title is searched as literal text in every file under test/, as the executor reads it. A proof that names a test file's
+ * path is the test-deletion guard's, and prose names no test. A PROOF_AMENDMENT whose new proof matches at the candidate answers it.
+ *
+ * INVARIANT a-moved-proof-test-is-kept: a round that moves the named test to another file under test/ loses nothing.
+ */
+export async function readProofTestLossRefusal(
+  worktree: string, base: string, head: "HEAD" | undefined, proofs: readonly string[], report: string = "",
+): Promise<string | undefined> {
+  if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/i.test(base)) return undefined;
+  const holds = (ref: string | undefined, proof: string): Promise<boolean | undefined> => {
+    const grep = grepProofTarget(proof);
+    if (grep) return grepProofMatches(worktree, ref, grep);
+    const title = workerProofTitles([{ claim: "", proof }])[0];
+    return title === undefined ? Promise.resolve(undefined) : grepProofMatches(worktree, ref, { pattern: title, path: "test" }, "-F");
+  };
+  const amendments = parseProofAmendmentProposal(report);
+  try {
+    for (const proof of new Set(proofs.map((text) => text.trim()))) {
+      if (grepProofTarget(proof) || await holds(base, proof) !== true || await holds(head, proof) !== false) continue;
+      const answers = await Promise.all(amendments.filter((entry) => entry.oldProof.trim() === proof).map((entry) => holds(head, entry.newProof)));
+      if (answers.includes(true)) continue;
+      return `${PROOF_TEST_LOST} the round removes the test the acceptance proof "${proof}" names, which a file under test/ held at the round's start`;
+    }
+    return undefined;
+  } catch {
+    // As above: only an unreadable worktree reaches here, and the scope and push guards own it.
     return undefined;
   }
 }

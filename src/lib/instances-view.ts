@@ -20,6 +20,7 @@
  * view's shadow side. `data` carries no clock: `liveness.since` is a row's own time, stable while down.
  */
 import { closeSync, existsSync, fstatSync, lstatSync, openSync, readFileSync, statSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { join } from "node:path";
 import { fixedClock } from "./clock.js";
 import { QUIET_PULSE_BOUND_MS, STALE_HEARTBEAT_POLL_MULTIPLE } from "./fleet-liveness.js";
@@ -142,13 +143,17 @@ export function registryFromInstances(data: InstancesData): RegistryRouteAnswer 
   return { status: 200, body: { ...projectRegistry({ instances }), source: "repo", hostRegistry: data.hostRegistry, ...(drift ? { drift } : {}) } };
 }
 
-function readFile(path: string | undefined): RegistryRead & { mtimeMs?: number } {
+function readFile(path: string | undefined, digest?: string): RegistryRead & { mtimeMs?: number } {
   if (path === undefined) return { ok: false, code: "unreadable" };
   let fd: number | undefined;
   try {
     fd = openSync(path, "r");
     const mtimeMs = fstatSync(fd).mtimeMs;
-    return { ok: true, text: readFileSync(fd, "utf8"), mtimeMs };
+    const bytes = readFileSync(fd);
+    if (digest !== undefined && createHash("sha256").update(bytes).digest("hex") !== digest) {
+      return { ok: false, code: "digest_mismatch" };
+    }
+    return { ok: true, text: bytes.toString("utf8"), mtimeMs };
   } catch {
     // deliberate: an absent registry is a single-instance install; the code says so without the path.
     return { ok: false, code: "unreadable" };
@@ -183,6 +188,7 @@ export interface InstancesViewOptions<S extends ProjectedState> {
   instances: ReadonlyArray<{ name: string; ledgerDir: string; repo?: string }>;
   /** The repo-tracked registry `GET /v1/registry` answers from. */
   repoPath?: string;
+  repoDigest?: string;
   /** The fleet host's copy, compared against it. */
   hostPath?: string;
   ledgerSource: (state: S, now: number) => ViewSource;
@@ -250,7 +256,7 @@ export function createInstancesView<S extends ProjectedState>(opts: InstancesVie
       return beat ? fixedClock(Number(beat.last_ms)).iso() : null;
     },
     materialize: ({ now, instances }) => {
-      const read = readFile(opts.repoPath);
+      const read = readFile(opts.repoPath, opts.repoDigest);
       const parsed = parseRegistryRead(read);
       const live = "registry" in parsed ? parsed.registry.instances.filter((i) => i.live) : [];
       const { hostRegistry, drift } = hostRegistryDrift(live.map((i) => i.name), hostText());
@@ -303,7 +309,7 @@ export function createInstancesView<S extends ProjectedState>(opts: InstancesVie
         ...("code" in parsed ? { registryError: parsed.code } : {}),
       };
       const mounts = revalidate.map(check => check.mounted());
-      const again = readFile(opts.repoPath);
+      const again = readFile(opts.repoPath, opts.repoDigest);
       if (read.ok && again.ok && again.text === read.text) for (const [index, check] of revalidate.entries()) if (mounts[index]) check.qualify();
       return [{ key: "", data, sources: [registrySource(read, parsed), ...instances.map(({ state }) => opts.ledgerSource(state, now)), ...capabilitySources] }];
     },
@@ -311,7 +317,7 @@ export function createInstancesView<S extends ProjectedState>(opts: InstancesVie
     legacy: (_key, now, data) => {
       const view = data as InstancesData;
       const unregistered = view.instances.filter((i) => !i.registered);
-      const legacy = legacyRegistryBody(readFile(opts.repoPath), hostText());
+      const legacy = legacyRegistryBody(readFile(opts.repoPath, opts.repoDigest), hostText());
       if (legacy.status === 503) return { data: { instances: unregistered, hostRegistry: view.hostRegistry, ...(view.drift ? { drift: view.drift } : {}), registryError: legacy.body.reason }, asOfMs: now };
       const byId = new Map(view.instances.map((i) => [i.id, i]));
       const registered = legacy.body.projects.flatMap((p) => p.repos.flatMap((r) => r.instances.map((i): InstanceEntry => {

@@ -38,7 +38,12 @@ if [ -n "$registry_shadow_session" ]; then
 fi
 umask 077
 
-REGISTRY="${RMD_INSTANCE_REGISTRY:-/home/craigoleyagent/rmd-state2/daemon-install/.remudero/daemon-instances.yaml}"
+REGISTRY="${RMD_SELECTED_INSTANCE_REGISTRY-${RMD_INSTANCE_REGISTRY:-/home/craigoleyagent/rmd-state2/daemon-install/.remudero/daemon-instances.yaml}}"
+if [ "${RMD_SELECTED_INSTANCE_REGISTRY+x}" = x ]; then
+  DIGEST="${RMD_INSTANCE_REGISTRY_DIGEST:-}"
+  ACTUAL="$(sha256sum < "$REGISTRY" 2>/dev/null | awk '{print $1}')" || ACTUAL=""
+  [[ "$DIGEST" =~ ^[a-f0-9]{64}$ && "$ACTUAL" = "$DIGEST" ]] || { echo "field-trials-refresh: selected registry does not match its digest" >&2; exit 2; }
+fi
 # W1-T14778: no page bound. The snapshot pass reads until its work is done, paced by the installation's
 # rate limit, and checkpoints its GitHub store so a killed pass resumes where it stopped.
 test -r "$REGISTRY" || { echo "field-trials-refresh: instance registry unreadable" >&2; exit 2; }
