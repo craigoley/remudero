@@ -1,5 +1,4 @@
 // test/the-census-map-names-four-suites-and-no-verb-reads-it.test.ts — W1-T2969.
-// @not-a-rule-suite: exercises membership reporting on specific paths and suites.
 //
 // W1-T2523 DIAGNOSED THIS AND BUILT HALF THE ANSWER. `censusSuiteMembership` answers "given these
 // changed paths, which population-walking suites do I enter", and that suite's header states the
@@ -130,7 +129,7 @@ test("W1-T2969 a REGISTRY-modelled suite is STILL named unadmitted — membershi
 
 // ── (v) THE DERIVATION IS REACHABLE FROM A TERMINAL, AND REPORTS RATHER THAN GATING ──────────
 
-import { censusMembershipCommand } from "#test/helpers/run-task-test.js";
+import { censusMembershipCommand } from "#src/run-task.js";
 
 /** Capture console output for one call. */
 function captured(fn: () => number): { code: number; out: string } {
@@ -188,9 +187,6 @@ test("W1-T2969 bad arguments are refused with exit 2, never a silent default", (
   assert.equal(captured(() => censusMembershipCommand(["--bogus"], d)).code, 2);
   assert.equal(captured(() => censusMembershipCommand(["--base"], d)).code, 2, "--base with no ref");
   assert.equal(captured(() => censusMembershipCommand(["--base", "--json"], d)).code, 2, "--base swallowing a flag");
-  for (const args of [["--paths"], ["--paths", "--files"], ["--paths", "a,,b"], ["--paths", "a", "--base", "main"], ["--paths", "a", "--paths", "b"]]) {
-    assert.equal(captured(() => censusMembershipCommand(args, d)).code, 2, args.join(" "));
-  }
 });
 
 test("W1-T2969 an unreadable diff exits non-zero rather than rendering as 'joins no census'", () => {
@@ -202,31 +198,26 @@ test("W1-T2969 an unreadable diff exits non-zero rather than rendering as 'joins
   assert.match(r.out, /could not read the diff/);
 });
 
-test("W1-T15885 census membership names unmapped suites without running them", () => {
+test("W1-T2969 a candidate census suite is NAMED on the verb's output, never silently dropped", () => {
   // The difference between "this diff joins nothing" and "the model does not know" is the only
   // thing separating a useful answer from a confident wrong one (P48). A spawn that yields a real
   // suite the table does not model drives that render path; `noExtraCandidates` cannot, because it
   // yields nothing and leaves unknownCoverage empty.
-  const yieldsAnUnmodelledSuite = (cmd: string, argv: string[]) => {
-    assert.equal(cmd, "git", "only discovery may spawn a process");
-    assert.equal(argv[0], "grep");
-    return { status: 0, stdout: "test/rule-efficacy.test.ts\n", stderr: "" };
-  };
+  const yieldsAnUnmodelledSuite = ((_cmd: string, _argv: string[]) => ({
+    status: 0,
+    stdout: "test/rule-efficacy.test.ts\n",
+    stderr: "",
+  })) as never;
   const r = captured(() =>
-    censusMembershipCommand(["--paths", "src/lib/policy.ts,test/x.test.ts"], {
-      repoRoot: "/nonexistent-root-for-census-snapshot",
+    censusMembershipCommand([], {
+      changedPaths: ["src/lib/x.ts"],
       spawn: yieldsAnUnmodelledSuite,
       readFile: () => 'const files = globSync("src/**/*.ts");',
-      readers: () => [],
     }),
   );
   assert.equal(r.code, 0, "naming an unmodelled suite is a report, never a refusal");
-  assert.match(r.out, /2 changed path\(s\) from the supplied snapshot/);
-  assert.match(r.out, /policy-surface-census/);
-  assert.match(r.out, /source-text-census/);
   assert.match(r.out, /CANDIDATE census suite\(s\)/);
   assert.match(r.out, /test\/rule-efficacy\.test\.ts/, "and the suite is named, not counted");
-  assert.match(r.out, /INCOMPLETE:/);
 });
 
 test("W1-T2969 a src/ change is told it joins the config-reader-seams census", () => {

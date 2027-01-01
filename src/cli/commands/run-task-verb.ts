@@ -6536,7 +6536,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       }
     }
     const promptInMode = (mode: string): string =>
-      `${renderedImplementPrompt}${reconcilePrompt}${mode}${scopeRecoveryPrompt}${ruleToolPointer}${censusPart}\n${implementContractTail}${publicationRestriction}`;
+      `${renderedImplementPrompt}${censusPart}${reconcilePrompt}${mode}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
     let prompt = promptInMode(modePrompt);
     /** A handed draft enters the worktree only once a worker of the lab that wrote it is chosen, so the prompt follows the route. */
     const promptForRoute = ({ provider }: { provider: WorkerProviderId }): string => {
