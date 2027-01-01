@@ -26,10 +26,11 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 // prepaid credits on the same bucket. `credits` is spelled as the installed app-server's own
 // generated `CreditsSnapshot` (`codex app-server generate-ts`): hasCredits, unlimited, balance.
 const CAPABILITIES = loadMounts(mountsPath(REPO_ROOT)).capabilities!;
+CAPABILITIES.codex.economy.low = ["fixture-spark", "gpt-6-luna"];
 const CONFIG = { claudeBin: "/unused", root: REPO_ROOT, workerProviders: { enabled: ["claude" as const, "codex" as const], reservePercent: 5 } };
 const SPARK: CodexModelInfo = {
-  id: "gpt-5.3-codex-spark",
-  displayName: "GPT-5.3-Codex-Spark",
+  id: "fixture-spark",
+  displayName: "Fixture Spark",
   defaultReasoningEffort: "low",
   supportedReasoningEfforts: [{ reasoningEffort: "low" }],
 };

@@ -10,10 +10,11 @@ import { workerSelectionAssignment } from "#src/lib/worker.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const CAPABILITIES = loadMounts(mountsPath(REPO_ROOT)).capabilities!;
+CAPABILITIES.codex.economy.low = ["fixture-spark", "gpt-6-luna"];
 const CONFIG = { claudeBin: "/unused", root: REPO_ROOT, workerProviders: { enabled: ["codex" as const], reservePercent: 5 } };
 const SPARK: CodexModelInfo = {
-  id: "gpt-5.3-codex-spark",
-  displayName: "GPT-5.3-Codex-Spark",
+  id: "fixture-spark",
+  displayName: "Fixture Spark",
   defaultReasoningEffort: "low",
   supportedReasoningEfforts: [{ reasoningEffort: "low" }],
 };
@@ -23,7 +24,7 @@ const reading = (used: number) => ({
   rateLimitsByLimitId: {
     spark: {
       limitId: "spark",
-      limitName: "GPT-5.3-Codex-Spark",
+      limitName: "Fixture Spark",
       primary: { usedPercent: used, windowDurationMins: 300 },
       secondary: { usedPercent: 95, windowDurationMins: 10080 },
     },
@@ -87,7 +88,7 @@ test("W1-T10383: an unreadable codex probe still reads unreadable", async (t) =>
   const missing = select({});
   assert.equal(missing.exhausted, undefined);
   assert.deepEqual(providerEligibility(missing, 5), { eligible: false, reason: "unreadable", headroomPercent: null });
-  const unreadable = select({ rateLimitsByLimitId: { spark: { limitId: "spark", limitName: "GPT-5.3-Codex-Spark" } } });
+  const unreadable = select({ rateLimitsByLimitId: { spark: { limitId: "spark", limitName: "Fixture Spark" } } });
   assert.equal(unreadable.modelDecision?.options.find((option) => option.id === SPARK.id)?.reason, "quota-unreadable");
   for (const capacity of [failed, missing, unreadable]) {
     assert.equal(capacity.readable, false);

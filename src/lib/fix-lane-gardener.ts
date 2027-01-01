@@ -1347,6 +1347,21 @@ function promptLessonsShadow(deps: GardenerDeps, readTranscripts: PromptLessonRe
   }
 }
 
+/**
+ * W1-T16509: the fields of a ladder line that a reader of a `fix-lane.scorecard` row reads. The gardener overseer reads a line's
+ * cause, state and price (`gardener-overseer.ts` PRICE_LINE_FIELDS); a refused line's `reason` is the record that its filing was
+ * refused (W1-T20379). No reader reads a line's rung, origin or effect, and the effect of a remedy in flight was most of the 28
+ * of the 51 KB that a ladder was in a scorecard row on 2026-12-31. The garden's own report is written from the inventory, not the row.
+ */
+const SCORECARD_LADDER_FIELDS = ["cause", "key", "state", "minutes", "hours", "reason"] as const;
+
+/** The scorecard row of a pass, its ladder lines cut to {@link SCORECARD_LADDER_FIELDS}. Every other field is kept whole. */
+function fixLaneScorecardRow(card: Record<string, unknown>): Record<string, unknown> {
+  if (!Array.isArray(card.ladder)) return card;
+  return { ...card, ladder: card.ladder.map((line: Record<string, unknown>) =>
+    Object.fromEntries(SCORECARD_LADDER_FIELDS.filter(field => line[field] !== undefined).map(field => [field, line[field]]))) };
+}
+
 /** The fix-lane garden: once per UTC day, clusters the lane's defects and files one remedy for the top-priced class. */
 export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
   const clock = deps.clock ?? systemClock;
@@ -1396,7 +1411,7 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
     shadowInputs.set(inventory, readTranscripts);
     return inventory;
   };
-  return ladderGardenSpec(deps, {
+  const spec = ladderGardenSpec(deps, {
     kind: FIX_LANE_LADDER, sources, bucket: c => Math.floor(c.now() / DAY),
     inventory: (_fileable, refusedAt) => {
       if (ops.needed()) return ops.unavailable("ops-async-read-required");
@@ -1451,4 +1466,5 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
       writeFileSync(join(deps.stateDir, FIXLANE_REPORT_FILE), summaryOf(full, now) + promptLessonsShadow(deps, shadowInputs.get(inv)!));
     },
   });
+  return { ...spec, scorecard: (...read: Parameters<typeof spec.scorecard>) => fixLaneScorecardRow(spec.scorecard(...read)) };
 }

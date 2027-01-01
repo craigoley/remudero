@@ -1669,8 +1669,10 @@ import {
   type RiskPolicy,
   withoutRiskJudgePatches,
   answeringModel,
+  scrubRiskJudgeText,
 } from "./lib/risk-judge.js";
 import { captureSettledRiskInput } from "./lib/judge-replay-settled-corpus.js";
+import { keepBuildMeasurement, measurementForJudges, type MeasurementHarvest } from "./lib/build-measurement.js";
 import { withSettledDraftFailure } from "./lib/inbox-draft-settled.js";
 import { pullRequestHeadFiles } from "./lib/pull-request-head-files.js";
 import { outsideRunMode } from "./lib/risk-judgment-gate.js";
@@ -3143,7 +3145,9 @@ export function standingRiskStopSettler(
         let spent = 0;
         let answeredBy = "";
         const operatorRuling = recordedOperatorRuling(plan.byId.get(stop.taskId));
-        const said = await settleStandingStop({ ...stop, ...(operatorRuling === undefined ? {} : { operatorRuling }) }, {
+        const measurement = measurementForJudges(dirname(ledgerPath), plan.byId.get(stop.taskId));
+        const said = await settleStandingStop({ ...stop, ...(operatorRuling === undefined ? {} : { operatorRuling }),
+          ...(measurement === undefined ? {} : { measurement }) }, {
           view: (prUrl) => changeViewAsync(prUrl, over.github ?? ghJsonAsync),
           main: { read: pullRequestHeadFiles(stop.prUrl, stop.headSha), commit: async () => stop.headSha },
           ask: async (prompt) => {
@@ -3235,6 +3239,7 @@ export function handedOffHeadRiskJudge(
     const readViewOnce = (): Promise<RiskJudgeChangeView> => (viewRead ??= (async () => readChangeView(pr.prUrl))());
     let ruledOn: string | undefined;
     const headFiles = pullRequestHeadFiles(pr.prUrl, pr.headSha);
+    const measurement = measurementForJudges(dirname(ledgerPath), task);
     return {
       input: {
         change: { description: `${task?.title ?? `PR #${pr.prNumber}`} — ${pr.prUrl}`, files: task?.files },
@@ -3242,6 +3247,7 @@ export function handedOffHeadRiskJudge(
           checks_state: pr.checksState === "pending" ? "still running; this head merges only if every required check passes" : pr.checksState },
         planContext: riskJudgePlanContext(pr.taskId, task),
         planContextDigest: riskJudgePlanContextDigest(task),
+        ...(measurement === undefined ? {} : { measurement }),
       },
       config: (() => {
         const riskPolicy = readRiskPolicy(policyPath(repoRoot));
@@ -3951,6 +3957,14 @@ export function buildWorkerStateSensor(
   args: Parameters<ReturnType<typeof runTaskCommandHelpers>["buildWorkerStateSensor"]>[0],
 ): WorkerStateSensor {
   return runTaskCommandHelpers(runTaskCommandHost()).buildWorkerStateSensor(args);
+}
+
+/** W1-T20472: the observer that writes one repair worker's worker.activity rows, with a build's fields and limits. */
+export function fixWorkerActivityObserver(
+  at: { ledgerPath: string; runId: string; taskId: string }, spawn: Pick<SpawnWorkerArgs, "model" | "mountProvider" | "cwd">,
+  assignment: () => WorkerSelectionAssignment | undefined,
+): WorkerStreamObserver {
+  return dispatchStreamObserver(buildWorkerStateSensor(at).observer, spawn, assignment);
 }
 
 /** Retention window {@link sweepStaleWorkerTails} ages a `.tail` file out on — generously above
@@ -7922,8 +7936,8 @@ export function fixWorkerReceipt(
       throw error;
     }
   }, workerBoundaryStack, work);
-  // Tail ONLY: the capped ring and its best-effort write, never the per-event worker.activity rows a
-  // build's full sensor appends, so a frequent fix lane adds no ledger volume for this.
+  // Tail ONLY: the capped ring and its best-effort write. The worker.activity rows of a round come from
+  // {@link fixWorkerActivityObserver}, with a build's fields and limits.
   const tailRoot = typeof tail?.root === "string" && tail.root.length > 0 ? tail.root : undefined;
   const tailPath = tailRoot ? join(tailRoot, "state", "runs", `${workerRunId}.tail`) : undefined;
   const tailField = tailPath ? { worker_tail: join("state", "runs", `${workerRunId}.tail`) } : {};
@@ -9058,12 +9072,16 @@ export function harvestFollowupsFromReport(
     seen?: Set<string>;
     readHeadSha?: () => string;
     worktreePath?: string;
+    /** W1-T20354: where a build's or a repair's '## Measurement' section is kept; a recon has none. */
+    measurement?: MeasurementHarvest;
   },
 ): void {
-  const followups = parseFollowups(text);
-  if (!followups) return;
+  const unkept = ctx.measurement === undefined ? undefined
+    : keepBuildMeasurement(ctx.measurement, { runId: ctx.runId, prUrl: ctx.prUrl, scrub: (section) => scrubRiskJudgeText(section).text });
+  const followups = parseFollowups(text) ?? [];
+  if (followups.length === 0 && unkept === undefined) return;
   const seen = ctx.seen ?? writtenFollowupDigests;
-  const digest = followupSetDigest(ctx.label, ctx.prUrl, followups, ctx.runId);
+  const digest = followupSetDigest(ctx.label, ctx.prUrl, unkept === undefined ? followups : [followups, unkept], ctx.runId);
   if (seen.has(digest)) {
     // W1-T3234 — SUPPRESSED, AND SAID ONCE. MEASURED 2026-09-09 over the ledger union: 22,082
     // `report.followups` rows on 2026-09-07 carrying 80 DISTINCT payloads (276:1), rising from
@@ -9092,8 +9110,9 @@ export function harvestFollowupsFromReport(
     ctx.log("followup.head_unreadable", { reason: String(error) });
   }
   ctx.log("report.followups", { ...(ctx.prUrl ? { pr_url: ctx.prUrl } : {}),
-    ...(headSha ? { head_sha: headSha } : {}), entries: followups });
-  ctx.say(`${ctx.label} follow-ups declared: ${followups.map((f) => f.type).join(", ")}`);
+    ...(headSha ? { head_sha: headSha } : {}), entries: followups, ...(unkept === undefined ? {} : { measurement_not_kept: unkept }) });
+  if (unkept !== undefined) ctx.say(`${ctx.label} measurement not kept: ${unkept}`);
+  if (followups.length > 0) ctx.say(`${ctx.label} follow-ups declared: ${followups.map((f) => f.type).join(", ")}`);
 }
 
 /** Commits on the worktree's HEAD ahead of `base` (0 ⇒ the worker committed nothing). */
@@ -42104,7 +42123,7 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "field-trials",
-    syntax: "rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] [--consent <file>] [--case-files <file>] [--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--daily-field-note] [--json] [--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]",
+    syntax: "rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] [--consent <file>] [--case-files <file>] [--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--daily-field-note] [--guidance] [--json] [--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]",
     summary: "Join the ledger union and GitHub history into observational field-trials aggregates.",
     detail: "W1-T4574: one operator-invoked, resumable snapshot pass. For each source repository (default config.fleetRepos as core, site and console; only core's ledger is on this host unless --ledger names another) it reads the audited three-form ledger union and GitHub pull requests, main commits, deployments and per-PR reviews, commits and first-commit check runs until the pass's work is done, waiting out the installation rate limit and checkpointing as it goes (W1-T14778; --max-pages is an optional operator override with no built-in maximum); an interrupted sweep resumes from its stored page and only a completed sweep advances its watermark. PRs link to plan tasks by the trailer, branch and ledger credit paths separately; unmatched and ambiguous links are counted. It derives five observational families by source, week and task class: model adoption (requested, selected and served models apart; source merge, runtime boot and first exposure apart), the automation funnel with missing-join and human-review counts per stage, PR repair and correctness signals with an unknown bucket, flow and recovery times with open work censored (Kaplan-Meier) and DORA commit-to-deploy lead time, and learning-loop yield. A merge is never a deployment and a green check is never correctness. The snapshot is private under --out-dir (default <root>/state/field-trials). With --consent it writes a dated, pseudonymised candidate release that withholds small cells and is refused if any private join key appears; --revoke withdraws one. W1-T10831: --field-note <out> reads the latest private snapshot without refreshing it and writes a candidate-unreviewed envelope for the site's model-field-note-v1 importer: rows per selected model and task class over whole UTC days from the end of the last exported window, under the site's own disclosure rule and row limit, from sources with a live --consent receipt that are active aggregate-public in the pinned site registry (--site-registry names a newer revision); it never stamps a review. A failed refresh keeps the last known good release. W1-T10830: --refresh-step carries routing-review, case-files and snapshot exit states; --refresh-script-blob identifies the running collector. Refresh metadata appends one field-trials.refresh outcome through recordFieldTrialsRefresh; --refresh-record-only records a failed snapshot without rebuilding it. Consecutive step failures raise deduplicated alerts and recovery resolves them. W1-T10832: after a good refresh pass with --consent and online, it derives the day's aggregates and, only with --daily-field-note (W1-T19424: the owner dropped the daily note on 2026-12-27), exports the field-note candidate and runs the site's own --daily-stage importer, in a fresh checkout of craigoley/remudero-site main; on staged, once a token scoped to the site proves the App installation holds Contents and Pull requests write (else site-grant-missing names the grant), it keeps ONE ready import PR open over REST, on branch consented-field-trials-data/daily when every staged file is a kind of data the owner approved for standing publication, else on field-trials/daily-field-note (opened, or updated in place), on unchanged or refused it opens nothing, and every outcome is carried in the field-trials.refresh row. Core never stamps reviewedBy or reviewedAt and never arms, approves or merges, and the sweep holds every field-trials/ head for its owner's merge, while the fleet merges the approved-data branch once its checks and review pass. It gates no PR, changes no routing and spends nothing.",
   },
@@ -44189,6 +44208,7 @@ export function fixCommandHost(readFile?: DiffAnchorFileReader): FixCommandHost 
     get readWorktreeHeadReflog() { return readWorktreeHeadReflog; },
     get requeueActionsJobSteps() { return requeueActionsJobSteps; },
     get spawnFixWorkerBounded() { return spawnFixWorkerBounded; },
+    get fixWorkerActivityObserver() { return fixWorkerActivityObserver; },
     get startShellLessMergeConflictMerge() { return startShellLessMergeConflictMerge; },
     get updatePrBodyViaGh() { return updatePrBodyViaGh; },
     get withPredecessorTranscriptCopies() { return withPredecessorTranscriptCopies; },
