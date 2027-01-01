@@ -3,8 +3,8 @@
 Each section is one pass of the knowledge gardener (W1-T4095): what it changed and how the knowledge base scored.
 
 
-## Pass 2026-12-28T07:14:52.918Z
+## Pass 2027-01-01T15:57:23.550Z
 
-- retire a-roster-error-needs-a-second-derivation: Workers offered it have rarely used it, compared with other learnings.
+- retire harness-assumptions-stale: Workers offered it have rarely used it, compared with other learnings.
 
 Learnings used when offered: 22%. Dangling Why pointers: 1.
