@@ -221,6 +221,7 @@ export const LIMITS_FILES_THAT_REFRESH: ReadonlyMap<string, string> = new Map([
   ["scripts/assertion-discrimination-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
   ["scripts/claude-md-budget-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
   ["scripts/clock-sweep-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
+  ["scripts/cold-tsx-spawn-timeout-baseline.json", "New file, no merged-tree suite was chosen for it yet."],
   ["scripts/comment-load-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
   ["scripts/coverage-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
   ["scripts/credential-reach-baseline.json", "Main has not changed this file since 2026-12-05, so no suite was chosen."],
