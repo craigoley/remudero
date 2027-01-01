@@ -229,6 +229,19 @@ export const OPEN_PR_RECEIPT_STEPS: ReadonlyMap<string, (row: Record<string, unk
   ["sweep.update_branch.updated", isOwnFileRefreshRow],
 ]);
 
+/** PRIMARY CONTROL: how long a row of {@link AGED_AFTER_MERGE_STEPS} stays once its pull request has merged. A refusal amendment looks three days back. */
+const AGED_AFTER_MERGE_KEPT_MS = 3 * 24 * 60 * 60 * 1000;
+
+/** W1-T20691: steps whose rows leave {@link AGED_AFTER_MERGE_KEPT_MS} after they were written, and only once their pull request has
+ *  merged. Their live readers ask about an open pull request, one head, the newest lifetime or a task's last three days; the gardeners, trials and
+ *  learners read the archives. The steps readFixRungEnd folds by task stay: a task's later pull request would read a gap
+ *  in them as another end. */
+export const AGED_AFTER_MERGE_STEPS: ReadonlySet<string> = new Set([
+  "fix.base_refreshed", "fix.exhausted", "fix.needs_design", "fix.strike_refunded", "fix.superseded", "review.in_process_reclaimed", "review.post_refused", "review.semantic_incomplete",
+  "review.skipped_closed_lifecycle", "shadow.review.semantic_incomplete", "sweep.base_fixed.refresh", "sweep.base_red.refresh",
+  "sweep.fix.checkout_claim_declined",
+]);
+
 /** How the rows of a carried step leave the live log: their pull request merges, a newer row takes their place, a set time
  *  passes, or the step's newest-N cap drops the oldest. */
 export type CarriedStepEnd = "merge" | "newer_row" | "age" | "count";
@@ -270,7 +283,7 @@ export const AGE_ENDED_STEPS: ReadonlyMap<string, string> = new Map([
 
 /** When the rows of `step` leave the live log, or undefined when nothing says so. `endsByAge` is ledger.ts's own time bounds. */
 export function carriedStepEnd(step: string, endsByAge: (step: string) => boolean): CarriedStepEnd | undefined {
-  if (MERGED_PR_SPENT_STEPS.has(step) || OPEN_PR_RECEIPT_STEPS.has(step) || OWN_MERGE_RULE_STEPS.has(step)) return "merge";
+  if (MERGED_PR_SPENT_STEPS.has(step) || AGED_AFTER_MERGE_STEPS.has(step) || OPEN_PR_RECEIPT_STEPS.has(step) || OWN_MERGE_RULE_STEPS.has(step)) return "merge";
   if (LATEST_ROW_LEDGER_STEPS.has(step)) return "newer_row";
   if (AGE_ENDED_STEPS.has(step) || endsByAge(step)) return "age";
   return COUNT_ENDED_STEPS.has(step) ? "count" : undefined;
@@ -279,7 +292,7 @@ export function carriedStepEnd(step: string, endsByAge: (step: string) => boolea
 /** W1-T20685: every step whose rows a merge ends, so that a merged pull request they name belongs on the sweep's list. Beside the
  *  spent steps: a checked stop, which stays {@link RISK_STOP_CHECKED_KEPT_MS}, and a round that yielded, which ledger.ts keeps by its
  *  surface. It voids a dispatch row of one head of an open pull request; adaptive-wip.ts reads the archives. */
-const MERGE_ENDED_STEPS: ReadonlySet<string> = new Set([...MERGED_PR_SPENT_STEPS, "sweep.fix.claim_yielded", "risk_judge.stop_checked"]);
+const MERGE_ENDED_STEPS: ReadonlySet<string> = new Set([...MERGED_PR_SPENT_STEPS, ...AGED_AFTER_MERGE_STEPS, "sweep.fix.claim_yielded", "risk_judge.stop_checked"]);
 
 export const stepEndsAtMerge = (step: string): boolean => MERGE_ENDED_STEPS.has(step);
 
@@ -564,6 +577,9 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[], nowMs
     if (row.step === RISK_STOP_CHECKED_STEP) {
       const ended = row.json.decided_by === "main_check" || merged.has(prKeyOf(row.json) ?? ""); // main is asked about a merge only
       return !(ended && nowMs - Date.parse(String(row.json.ts)) > RISK_STOP_CHECKED_KEPT_MS);
+    }
+    if (AGED_AFTER_MERGE_STEPS.has(row.step)) {
+      return !(merged.has(prKeyOf(row.json) ?? "") && nowMs - Date.parse(String(row.json.ts)) > AGED_AFTER_MERGE_KEPT_MS);
     }
     const receipt = isOpenPrReceiptRow(row.json);
     if (stepEndsAtMerge(row.step) && !receipt) {
