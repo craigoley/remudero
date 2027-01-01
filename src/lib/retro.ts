@@ -318,21 +318,33 @@ export function reportRetroLedgerTruncation(
   return true;
 }
 
-function unreadRotationNote(read: ReportableRetroLedgerRead): string {
+function unreadRotationNote(read: { unreadRotations?: number }): string {
   const count = read.unreadRotations ?? 0;
   return count > 0 ? ` ${count} older rotation(s) were not read.` : "";
 }
 
+/** Identify the input to a fold. A cutoff alone does not tell us what the reader discarded. */
+export function windowIdentity(read: Pick<ReportableRetroLedgerRead, "sinceTs"> &
+  Partial<Pick<ReportableRetroLedgerRead, "rowsKept" | "droppedRows" | "droppedBytes" | "unreadRotations" | "oldestKeptTs">>) {
+  const { sinceTs, rowsKept, droppedRows, droppedBytes, oldestKeptTs } = read;
+  const unreadRotations = rowsKept === undefined ? undefined : read.unreadRotations ?? 0;
+  return {
+    label: sinceTs === undefined ? "the whole ledger corpus" : `the ledger since ${sinceTs}`,
+    complete: sinceTs === undefined && droppedRows === 0 && droppedBytes === 0 && unreadRotations === 0,
+    rowsKept, droppedRows, droppedBytes, unreadRotations, oldestKeptTs,
+  };
+}
+
 /** Label {@link RetroLedgerRead.ndjson}'s scope: ratifyTelemetry's denominator covers this window only. */
 export function retroLedgerScopeNote(read: ReportableRetroLedgerRead): string {
-  const window = read.sinceTs === undefined ? "the whole ledger corpus" : `the ledger since ${read.sinceTs}`;
+  const window = windowIdentity(read);
   const truncation =
-    read.droppedRows > 0
-      ? ` ${read.droppedRows} older row(s) (${read.droppedBytes} bytes) were DROPPED to stay under the ` +
+    window.droppedRows !== undefined && window.droppedRows > 0
+      ? ` ${window.droppedRows} older row(s) (${window.droppedBytes} bytes) were DROPPED to stay under the ` +
         `${RETRO_LEDGER_MAX_BYTES}-byte and ${RETRO_LEDGER_MAX_ROWS}-row read budgets, so this window is itself ` +
         `incomplete at its old end.`
       : "";
-  return `\n_Scope: counted over ${window} — ${read.rowsKept} row(s), not over all history._${truncation}${unreadRotationNote(read)}`;
+  return `\n_Scope: counted over ${window.label} — ${window.rowsKept} row(s), not over all history._${truncation}${unreadRotationNote(window)}`;
 }
 
 /** The reduced summary of ONE run (all lines sharing a run_id). */
@@ -1729,9 +1741,10 @@ export interface MutationGateLifetimeReport {
   survived: number;
   escapeCount: number;
   escapes: MutationGateEscape[];
+  window?: ReturnType<typeof windowIdentity>;
 }
 
-/** READ ONLY; folds the FULL `records`, since marker scoping would truncate "lifetime". */
+/** Fold every supplied verdict, including verdicts before the gather marker. */
 export function mutationGateLifetime(records: LedgerRecord[]): MutationGateLifetimeReport {
   const verdicts = records.filter((r) => r.step === MUTATION_GATE_VERDICT_STEP);
   if (verdicts.length === 0) {
@@ -1755,11 +1768,22 @@ export function mutationGateLifetime(records: LedgerRecord[]): MutationGateLifet
 
 /** Render the mutation-gate-lifetime section — THE section D-10 waited seven cycles for. */
 export function renderMutationGateLifetime(r: MutationGateLifetimeReport): string {
+  const window = r.window?.complete ? undefined : r.window;
+  const suffix = window ? ` - folded over ${window.label}, not all history` : "";
+  const windowLines = window
+    ? [window.rowsKept === undefined
+      ? "Window: truncation not reported."
+      : `Window: kept ${window.rowsKept} row(s), dropped ${window.droppedRows} older row(s) (${window.droppedBytes} bytes), ` +
+        `${window.unreadRotations} older rotation(s) unread, oldest kept timestamp ${window.oldestKeptTs ?? "unavailable"}.`]
+    : [];
   if (!r.positiveControl) {
     return [
-      "## Mutation gate lifetime (D-10, W1-T393) — NO POSITIVE CONTROL: 0 verdicts recorded",
+      `## Mutation gate lifetime (D-10, W1-T393) — NO POSITIVE CONTROL: 0 verdicts recorded${suffix}`,
+      ...windowLines,
       "",
-      "This is NOT \"zero escapes\" — it is an unmeasured history (P48: no naked zero). No " +
+      window
+        ? `No \`${MUTATION_GATE_VERDICT_STEP}\` ledger line was found in this window. The escape count is unmeasured.`
+        : "This is NOT \"zero escapes\" — it is an unmeasured history (P48: no naked zero). No " +
         `\`${MUTATION_GATE_VERDICT_STEP}\` ledger line has ever been recorded — this rung starts ` +
         "now, N=0, a stated limitation, never an empty result. The CI-side emission call site " +
         "(inside `scripts/mutation-ratchet.mjs`/`ci.yml`, after a real `npx stryker run`) is a " +
@@ -1770,9 +1794,11 @@ export function renderMutationGateLifetime(r: MutationGateLifetimeReport): strin
     ? r.escapes.map((e) => `- ${e.runId}${e.prUrl ? ` → ${e.prUrl}` : ""}`)
     : ["- (none)"];
   return [
-    `## Mutation gate lifetime (D-10, W1-T393): ${r.runCount} run(s) recorded`,
+    `## Mutation gate lifetime (D-10, W1-T393): ${r.runCount} run(s) recorded${suffix}`,
+    ...windowLines,
     "",
-    `Has \`mutation-ratchet\` EVER concluded FAILURE on a PR: ${r.escapeCount > 0 ? "YES" : "NO"} (${r.escapeCount} escape(s))`,
+    `Has \`mutation-ratchet\`${window ? "" : " EVER"} concluded FAILURE on a PR${window ? " in this window" : ""}: ` +
+      `${r.escapeCount > 0 ? "YES" : "NO"} (${r.escapeCount} escape(s))`,
     `Killed ${r.killed} / survived ${r.survived} (supporting totals — never a stand-in for the escape count above)`,
     "",
     "Escapes:",
@@ -1903,7 +1929,7 @@ export interface RetroGather {
   findingNextActions?: ReturnType<typeof findingNextActionStates>;
   /** Read failures in the retained window, including before publication advanced the marker. */
   followupRecordCheckErrors?: string[];
-  /** Lifetime mutation kill/survive/escape record over the FULL ledger (W1-T393/D-10). */
+  /** Mutation kill/survive/escape record over all retained rows (W1-T393/D-10). */
   mutationGateLifetime: MutationGateLifetimeReport;
   /** Golden replay pass-rate for THIS cycle ({@link replayPassRateForCycle}, W1-T165). */
   replay: ReplayCalibration;
@@ -1921,6 +1947,7 @@ export interface RetroGather {
 /** The deterministic gather. Pure over injected `github`; without it `shipped` is ledger-only, unasserted. */
 export function buildGather(opts: {
   ledgerNdjson: string;
+  ledgerRead?: RetroLedgerRead;
   learningsMd: string;
   sinceTs?: string;
   creditedKeys?: ReadonlySet<string>;
@@ -1948,6 +1975,10 @@ export function buildGather(opts: {
   priorGuardZeroStreak?: Record<string, number>;
 }): RetroGather {
   const records = parseLedger(opts.ledgerNdjson);
+  const mutationGate = mutationGateLifetime(records);
+  if (opts.ledgerRead || opts.sinceTs !== undefined) {
+    mutationGate.window = windowIdentity(opts.ledgerRead ?? { sinceTs: opts.sinceTs });
+  }
   const followupRecords = opts.followupLedgerNdjson !== undefined ? parseLedger(opts.followupLedgerNdjson) : records;
   const priorRead = latestRetroLedgerRead(records);
   const priorLedgerRead = priorRead && [priorRead.rotations_opened, priorRead.unread_rotations, priorRead.rows_read,
@@ -2043,8 +2074,7 @@ export function buildGather(opts: {
     followups,
     findingNextActions,
     ...(followupRecordCheckErrors.length > 0 ? { followupRecordCheckErrors } : {}),
-    // FULL `records`: a LIFETIME figure truncated to one cycle is not a lifetime figure (D-10).
-    mutationGateLifetime: mutationGateLifetime(records),
+    mutationGateLifetime: mutationGate,
     // `opts.sinceTs`-scoped, unlike `mutationGateLifetime`: W1-T165 asks for a per-cycle figure.
     replay: replayPassRateForCycle(records, opts.sinceTs),
     // FULL `records`: a measurement of the fleet's own allocation must not truncate (W1-T2239).

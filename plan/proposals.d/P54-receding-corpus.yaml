@@ -29,6 +29,6 @@
 # inside that window, and R165 read a $3.74 row for R164; neither run has a row now. The window's stated ends are not its coverage.
 id: P54
 title: 'A rolling window labelled historical is not the same measurement twice'
-status: open
+status: adopted
 falsifier: 'grep: windowIdentity in src/lib/retro.ts'
 source: 'R29 mint; ratified by R30'
