@@ -61,6 +61,71 @@ function passes(t: TestContext, costMs = 100) {
     failFiles: () => { failFiles = true; } };
 }
 
+test("W1-T20560 criterion 1: the plan filing cap uses remaining installation reads", async (t) => {
+  const h = passes(t);
+  h.budget.record({ remaining: 14, limit: 100, reset: Math.floor(systemClock.now() / 1000) + 2 });
+  for (let i = 0; i < 3; i++) assert.equal(h.budget.claimRead().ok, true);
+  assert.equal(h.budget.allowance(), 4);
+  assert.equal(h.budget.admit().ok, true);
+
+  await h.run();
+  assert.equal(h.reads.length, 1);
+  assert.equal(h.bounds()[0].inputs.quotaReads, 1);
+  assert.equal(h.bounds()[0].fallback_bound, 1);
+
+  await h.run();
+  assert.equal(h.reads.length, 2);
+  assert.equal(h.bounds()[1].basis, "learned");
+  assert.equal(h.bounds()[1].bound, 1);
+  assert.equal(h.bounds()[1].inputs.quotaReads, 1);
+});
+
+test("W1-T20560 criterion 2: cadence and read gap still bound the plan filing cap", async (t) => {
+  const h = passes(t);
+  await h.run();
+  h.budget.record({ remaining: 18, limit: 100, reset: Math.floor(systemClock.now() / 1000) + 4 });
+  assert.equal(h.budget.claimRead().ok, true);
+  const firstGap = h.budget.readGapMs();
+  await h.run();
+  assert.equal(h.reads.length, 5);
+  assert.deepEqual(h.bounds()[1].inputs, {
+    uncachedHeads: 9, readCostMs: 100, cadenceMs: 1000, readGapMs: firstGap, quotaReads: 7,
+  });
+  assert.equal(h.bounds()[1].bound, 2);
+
+  process.env.RMD_GH_COOLDOWN_S = "2";
+  const secondGap = h.budget.readGapMs();
+  const expected = Math.floor(2000 / secondGap);
+  assert.ok(expected > 2 && expected < 7);
+  await h.run();
+  assert.equal(h.reads.length, 5 + expected);
+  assert.equal(h.bounds()[2].bound, expected);
+});
+
+test("W1-T20560 criterion 3: refused admission gives the plan filing cap zero quota reads", async (t) => {
+  const h = passes(t);
+  const reset = Math.floor(systemClock.now() / 1000) + 60;
+  h.budget.record({ remaining: 10, limit: 100, reset });
+  assert.equal(h.budget.admit().ok, false);
+  await h.run();
+  assert.equal(h.bounds()[0].inputs.quotaReads, 0);
+  assert.equal(h.bounds()[0].bound, 0, "the cold fallback still honors a refusal");
+  assert.deepEqual(h.reads, []);
+
+  h.budget.record({ remaining: 90, limit: 100, reset });
+  await h.run();
+  assert.equal(h.reads.length, 3);
+  h.budget.record({ remaining: 11, limit: 100, reset });
+  assert.equal(h.budget.claimRead().ok, true);
+  assert.equal(h.budget.admit().ok, false);
+  const views = await h.run();
+  assert.equal(h.bounds()[2].inputs.quotaReads, 0);
+  assert.equal(h.bounds()[2].basis, "learned");
+  assert.equal(h.bounds()[2].bound, 0);
+  assert.equal(h.reads.length, 3);
+  assert.equal(views.filter((view) => view.isPlanFiling).length, 3, "cached file lists remain available");
+});
+
 test("W1-T9824: the per-pass read budget follows the uncached backlog and measured read cost", async (t) => {
   const h = passes(t);
   await h.run();
@@ -121,14 +186,14 @@ test("W1-T9824: the bound row names each input and its source", async (t) => {
   assert.equal(rows[1].bound, 2);
   assert.deepEqual(rows[1].inputs, {
     uncachedHeads: 9, readCostMs: 400, cadenceMs: 1000,
-    readGapMs: h.budget.readGapMs(), quotaReads: h.budget.allowance(),
+    readGapMs: h.budget.readGapMs(), quotaReads: h.budget.remainingAllowance(),
   });
   assert.deepEqual(rows[1].sources, {
     uncachedHeads: "open PR heads minus emitter receipts and head-keyed planFilingFileCache.entries",
     readCostMs: "sweep.plan_filing_file_bound ledger read_timing: plan_filing_files hydration elapsed_ms / reads",
     cadenceMs: "ghReadCadenceWindowS()",
     readGapMs: "githubInstallationBudget().readGapMs()",
-    quotaReads: "githubInstallationBudget().admit() and allowance()",
+    quotaReads: "githubInstallationBudget().admit() and remainingAllowance()",
   });
   assert.deepEqual(rows[1].fallback_inputs, []);
   assert.equal(rows[1].fallback_bound, null);

@@ -23,6 +23,8 @@
 # the marker and divides it by every merge credited after the marker. 16 of the 73 merges came from runs started before it, so their spend is missing.
 # `plan-lint` prints $0.002 over four merges because W1-T20511's $0.009 is the whole of its spend. Nothing printed says how many merges are unmatched.
 # R171's turn forecast held: its 11 ships printed 26 turns and print 21 here, at the same prices.
+# R173: the turn loss stops after the first cycle. R169's 21 ships still print 153 turns and R170's eight still print 146, the same as in R171. The two
+# groups of turn counts that R164 and R166 saw (a few ships hold most turns, the rest print one or two) are probably the two units of P114.
 id: P72
 title: 'Coverage stamps must follow every derived column''s input population'
 status: open

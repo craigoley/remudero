@@ -558,7 +558,7 @@ export function resolveWipeTestArmPermission(noMerge: boolean): WipeTestArmDecis
  *  a fixed bias into scatter. Pure: `pairIndex` is the caller's own ledgered-pair count
  *  (parity decides order; it never changes which arm is "A" vs "B"). Why:
  *  docs/forensics/wipe-test.md#resolvewipetestarmorder. */
-export function resolveWipeTestArmOrder(pairIndex: number): [WipeTestArm, WipeTestArm] {
+function resolveWipeTestArmOrder(pairIndex: number): [WipeTestArm, WipeTestArm] {
   return pairIndex % 2 === 0 ? ["A", "B"] : ["B", "A"];
 }
 

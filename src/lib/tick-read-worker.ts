@@ -2515,10 +2515,11 @@ export function* openPrViewSteps(
     readCostMs: planFilingFileReadCost(ledger, `${owner}/${repo}`),
     cadenceMs: ghReadCadenceWindowS() * 1000,
     readGapMs: installation.readGapMs(),
-    quotaReads: installation.admit().ok ? installation.allowance() : 0,
+    quotaReads: installation.admit().ok ? installation.remainingAllowance() : 0,
   };
   const learned = derivePlanFilingFileMissCap(inputs);
-  const missCap = deps.planFilingFileMissCap ?? learned.bound;
+  const quotaCap = inputs.quotaReads ?? Infinity;
+  const missCap = Math.min(deps.planFilingFileMissCap ?? learned.bound, quotaCap);
   const planFilingFiles = yield* hydratePlanFilingFilesSteps(
     owner, repo, filingCandidates, fetch, planFilingFileCache, { missCap },
   );
@@ -2535,11 +2536,11 @@ export function* openPrViewSteps(
       readCostMs: "sweep.plan_filing_file_bound ledger read_timing: plan_filing_files hydration elapsed_ms / reads",
       cadenceMs: "ghReadCadenceWindowS()",
       readGapMs: "githubInstallationBudget().readGapMs()",
-      quotaReads: "githubInstallationBudget().admit() and allowance()",
+      quotaReads: "githubInstallationBudget().admit() and remainingAllowance()",
     },
     basis: deps.planFilingFileMissCap !== undefined ? "explicit" : learned.fallback.length > 0 ? "fallback" : "learned",
     fallback_inputs: learned.fallback,
-    fallback_bound: learned.fallback.length > 0 ? learned.bound : null,
+    fallback_bound: learned.fallback.length > 0 ? Math.min(learned.bound, quotaCap) : null,
   });
   const dependencyMainIdentities = yield* hydrateDependencyMainIdentitiesSteps(
     owner, repo, raw, planFilingFiles, io.dependencyIdentityRead ?? fetch, planFilingFileCache,

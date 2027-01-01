@@ -412,6 +412,8 @@ const EXEMPTIONS: readonly Exemption[] = [
   { reader: "run-task.ts:pendingReservationReaps", class: "union", steps: ["task_id.reservation_reap_pending"], reason: ARCHIVED },
   { reader: "run-task.ts:readAutoTriageRefusalRowsAsync", class: "union", steps: ["auto_triage.refusal_repeated", "triage.commit_refused", "triage.refusal_cleared"], reason: ARCHIVED },
   { reader: "run-task.ts:splitReviewerCalibrationRows", class: "union", steps: ["review.calibration.case", "review.calibration.result"], reason: ARCHIVED },
+  { reader: "lib/serve-policy-convergence.ts:judgeServeSourceHandoff", class: "union", steps: ["serve.handoff_aborted", "serve.handoff_done", "serve.handoff_failed", "serve.handoff_skipped"], through: "lib/serve-policy-convergence.ts:realServePolicyDeps", reason: ARCHIVED },
+  { reader: "lib/serve-policy-convergence.ts:realServePolicyDeps", class: "union", steps: ["serve.handoff_ask_acked"], reason: ARCHIVED },
 ];
 
 /** Step constants the scan cannot resolve to a string. */
