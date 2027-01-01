@@ -218,7 +218,12 @@ REVIVAL_LOG="${RMD_REVIVAL_LOG:-/home/${SERVICE_USER}/rmd-revivals.log}"
 SERVICE_UNIT_NAME="rmd-fleet.service"
 WATCHDOG_SERVICE_NAME="rmd-fleet-watchdog.service"
 WATCHDOG_TIMER_NAME="rmd-fleet-watchdog.timer"
-REGISTRY_FILE="${RMD_INSTANCE_REGISTRY:-}"
+REGISTRY_FILE="${RMD_SELECTED_INSTANCE_REGISTRY-${RMD_INSTANCE_REGISTRY:-}}"
+if [ "${RMD_SELECTED_INSTANCE_REGISTRY+x}" = x ]; then
+  DIGEST="${RMD_INSTANCE_REGISTRY_DIGEST:-}"
+  ACTUAL="$(sha256sum < "$REGISTRY_FILE" 2>/dev/null | awk '{print $1}')" || ACTUAL=""
+  [[ -n "$REGISTRY_FILE" && "$DIGEST" =~ ^[a-f0-9]{64}$ && "$ACTUAL" = "$DIGEST" ]] || { echo "install-host-units: selected registry does not match its digest" >&2; exit 2; }
+fi
 # W1-T4863: empty = no registry names an owner, so nothing is overlaid read-only.
 CREDENTIAL_OWNER_DIR=""
 CREDENTIAL_READONLY_SOURCE=""

@@ -517,7 +517,12 @@ fi
 if [ "${CHECK_STATE_ROOTS}" -eq 1 ] || [ -n "${RELOCATE_INSTANCE}" ]; then
   PERSISTENT_ROOT="${RMD_PERSISTENT_ROOT:-/mnt/rmd}"
   EPHEMERAL_ROOT="${RMD_EPHEMERAL_ROOT:-/mnt/scratch}"
-  SR_REGISTRY="${RMD_INSTANCE_REGISTRY:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." 2>/dev/null && pwd)/.remudero/daemon-instances.yaml}"
+  SR_REGISTRY="${RMD_SELECTED_INSTANCE_REGISTRY-${RMD_INSTANCE_REGISTRY:-$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")/.." 2>/dev/null && pwd)/.remudero/daemon-instances.yaml}}"
+  if [ "${RMD_SELECTED_INSTANCE_REGISTRY+x}" = x ]; then
+    DIGEST="${RMD_INSTANCE_REGISTRY_DIGEST:-}"
+    ACTUAL="$(sha256sum < "$SR_REGISTRY" 2>/dev/null | awk '{print $1}')" || ACTUAL=""
+    [[ "$DIGEST" =~ ^[a-f0-9]{64}$ && "$ACTUAL" = "$DIGEST" ]] || { echo "host-update: selected registry does not match its digest" >&2; exit 2; }
+  fi
   registry_shadow_observe host-update "$RELOCATE_INSTANCE" "" host "$SR_REGISTRY|$RELOCATE_DEST"
   fs_device() { df -P "$1" 2>/dev/null | awk 'NR==2 {print $1}'; }
   resolve_dir() { (cd "$1" 2>/dev/null && pwd -P); }
