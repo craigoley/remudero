@@ -201,8 +201,8 @@ import {
   type IncrementalUnionPass, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationMemo, type LedgerRotationRecords, type LedgerUnionRecordRead,
 } from "./ledger-union.js";
 import {
-  isMergedLedgerRow, isOutsideRunStop, MERGED_PR_SPENT_STEPS, mergedPrListKeys, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, REVIEW_PROVIDER_SEED_STEP, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_OUTCOME_STEP, RISK_STOP_OVERDUE_STEP,
-  riskStopFindings, SWEEP_MERGED_PRS_STEP,
+  isMergedLedgerRow, isOutsideRunStop, mergedPrListKeys, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, REVIEW_PROVIDER_SEED_STEP, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_OUTCOME_STEP, RISK_STOP_OVERDUE_STEP,
+  riskStopFindings, stepEndsAtMerge, SWEEP_MERGED_PRS_STEP,
 } from "./ledger-carry.js";
 import type { SecondOpinionPorts, StandingRiskStop } from "./risk-stop-second-opinion.js";
 import type { MergedRiskStop } from "./risk-stop-check.js";
@@ -43490,7 +43490,7 @@ function collectPrTerminalKeys(cursor: PrTerminalLiveCursor, rows: Iterable<Reco
     if (row.step === RISK_STOP_CHECKED_STEP && row.decided_by !== "second_opinion") cursor.riskChecked.add(String(row.pull_request));
     if (row.step === SWEEP_MERGED_PRS_STEP) cursor.listedMerged.set(String(row.repo), new Set(mergedPrListKeys(row)));
     const key = prUrlKey(row.pr_url);
-    if (MERGED_PR_SPENT_STEPS.has(String(row.step))) cursor.spentNamed.add(key ?? Number(row.pr_number));
+    if (stepEndsAtMerge(String(row.step))) cursor.spentNamed.add(key ?? Number(row.pr_number));
     if (key === undefined) continue;
     if (row.step === "risk_judge.decision" || row.step === RISK_RECORDED_STEP) cursor.riskRuled.add(`${key}@${String(row.head_sha)}`);
     const findings = riskStopFindings(row);

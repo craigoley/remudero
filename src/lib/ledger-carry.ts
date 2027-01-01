@@ -144,6 +144,11 @@ export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
   // W1-T20049: the first is read from the archives only, the others by one open pull request or its head, and by gardens from the archives.
   // `fix.commit_refused` and `fix.stood_down` stay: they end a TASK's round (sweep.ts's readFixRungEnd), whose `fix.dispatch` row stays too.
   "fix.self_check", "fix.learnings_outcome", "fix.pin_request", "sweep.fix.dispatch_failed",
+  // W1-T20685: each live reader looks these up by an open pull request, its head or its url; the other readers take the archives.
+  "automerge.direct_merge_updated", "sweep.update_branch.updated", "sweep.update_branch.attempted",
+  "sweep.update_branch.pending_guard", "sweep.update_head_confirmed", "fix.live_round_resumed", "sweep.task_hold_comment",
+  "sweep.contract_amended.refresh", "sweep.head_contract_refresh.attempted", "sweep.repeat_review_held",
+  "sweep.repeat_review_hold_ended", "sweep.ci_gate_reaggregated", "sweep.base_red.stood_down",
 ]);
 
 /** review.ts's re-review request, named here because review.ts reaches this module through ledger.ts. */
@@ -157,6 +162,10 @@ export const PR_TERMINAL_STEP = "pr.terminal";
  * open (or closed, then reopened) pull request's routes; the retro's ownership and harvest read the archives too.
  */
 const FINDING_ROUTED_STEP = "review.finding_routed";
+
+/** W1-T20685: a round that yielded voids a dispatch row of one head of an open pull request; adaptive-wip.ts reads the archives.
+ *  adaptive-wip.ts names the step too, and reaches this module through ledger.ts. */
+const CLAIM_YIELDED_STEP = "sweep.fix.claim_yielded";
 
 const CLEARED_BLOCKER_STEP = "sweep.blocker_cleared";
 
@@ -230,7 +239,7 @@ export type CarriedStepEnd = "merge" | "newer_row" | "age" | "count";
 
 /** Steps that {@link pruneCarriedRows} ends at the merge by a rule of their own, beside {@link MERGED_PR_SPENT_STEPS}. */
 const OWN_MERGE_RULE_STEPS: ReadonlySet<string> = new Set(["sweep.disposed", "review.posted", REVIEW_REQUEUED_STEP, "fix.ci_wait_handoff",
-  FINDING_ROUTED_STEP]);
+  FINDING_ROUTED_STEP, CLAIM_YIELDED_STEP, "risk_judge.stop_checked"]);
 
 /**
  * W1-T19726: steps whose rows only the newest-N cap ends, each with why no merge, newer row or age may end them. A new
@@ -247,6 +256,10 @@ export function carriedStepEnd(step: string, endsByAge: (step: string) => boolea
   if (endsByAge(step)) return "age";
   return COUNT_ENDED_STEPS.has(step) ? "count" : undefined;
 }
+
+/** W1-T20685: does a merge end the rows of this step, so that a merged pull request they name belongs on the sweep's list? */
+export const stepEndsAtMerge = (step: string): boolean =>
+  MERGED_PR_SPENT_STEPS.has(step) || step === CLAIM_YIELDED_STEP || step === RISK_STOP_CHECKED_STEP;
 
 /** A row {@link OPEN_PR_RECEIPT_STEPS} keeps for its PR's open life. */
 export function isOpenPrReceiptRow(row: Record<string, unknown>): boolean {
@@ -296,6 +309,11 @@ export function riskStopFindings(row: Readonly<Record<string, unknown>>): string
 
 /** How long after its merge a pull request may still get its ruling for the record (sweep.ts's `recordMergedRulings`). */
 export const RISK_RECORD_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** W1-T20685 — how long a checked stop outlives its merge. {@link RISK_RECORD_WINDOW_MS} after a merge no stop is checked again
+ *  (sweep.ts's `mergedRiskStops`), and the daily summary counts one day. Every other reader takes the archives.
+ *  BACKSTOP: twice that window. */
+export const RISK_STOP_CHECKED_KEPT_MS = 2 * RISK_RECORD_WINDOW_MS;
 
 /**
  * W1-T19157 — which of `rows` the count of stopped pull requests still needs, as a test over one row: a stop until its pull
@@ -492,7 +510,7 @@ export function mergedPrListKeys(row: Readonly<Record<string, unknown>>): string
 }
 
 /** Rows the next live file need not carry: merged PRs' sweep and review rows, and superseded latest-only rows. */
-export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] {
+export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[], nowMs = Date.now()): T[] {
   const merged = new Set<string>();
   // W1-T5759: a CLOSED terminal row covers only the PR's rows that precede it in file order, because a closed
   // PR can be reopened and the rows the sweep writes while it is open again are live. A merge cannot be undone.
@@ -517,10 +535,14 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] 
     if (row.step === FINDING_ROUTED_STEP) return !merged.has(prUrlKey(row.json.pr_url) ?? "");
     const keyOf = LATEST_ROW_LEDGER_STEPS.get(row.step);
     if (keyOf) return latestByKey.get(`${row.step}\u0000${keyOf(row.json)}`) === row;
-    if (MERGED_PR_SPENT_STEPS.has(row.step)) {
-      return !merged.has(prKeyOf(row.json) ?? "") && !(CLOSED_PR_SPENT_STEPS.has(row.step) && longClosed(row.json));
+    if (row.step === RISK_STOP_CHECKED_STEP) {
+      const ended = row.json.decided_by === "main_check" || merged.has(prKeyOf(row.json) ?? ""); // main is asked about a merge only
+      return !(ended && nowMs - Date.parse(String(row.json.ts)) > RISK_STOP_CHECKED_KEPT_MS);
     }
     const receipt = isOpenPrReceiptRow(row.json);
+    if (stepEndsAtMerge(row.step) && !receipt) {
+      return !merged.has(prKeyOf(row.json) ?? "") && !(CLOSED_PR_SPENT_STEPS.has(row.step) && longClosed(row.json));
+    }
     // W1-T17990: a `sweep.review_requeued` row releases one head's verdict, so it leaves with its PR's `review.posted` rows.
     if (row.step !== "sweep.disposed" && row.step !== "review.posted" && row.step !== REVIEW_REQUEUED_STEP && !receipt) return true;
     const key = sweepPrKey(row.json);
