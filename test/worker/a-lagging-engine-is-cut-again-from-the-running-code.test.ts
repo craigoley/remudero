@@ -10,8 +10,10 @@ import { join } from "node:path";
 import { after, test } from "node:test";
 
 import type { StoreBuildResult } from "#src/lib/child-entry-store.js";
-import { refreshEngineFromCodeTree, type EngineGit } from "#src/lib/engine-tree.js";
-import { refreshEngineWhen, spawnRunChild, startRunChildProbe, type RunChildProbeInput, type SpawnRunChildInput } from "#src/lib/run-child.js";
+import { listEngines, refreshEngineFromCodeTree, type EngineGit } from "#src/lib/engine-tree.js";
+import { daemonOwnedProcess } from "#src/lib/host-memory-learning.js";
+import { refreshEngineWhen, spawnRunChild, startRunChildProbe, type EngineRefresh, type RunChildProbeInput, type SpawnRunChildInput } from "#src/lib/run-child.js";
+import { createRunChildModeTracker, runChildModeFor, RUN_CHILD_ADOPTION_PASS_STEP } from "#src/lib/run-child-mode.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
@@ -128,6 +130,9 @@ function engineFixture(sha: string): string {
 const probeInput = (state: string): RunChildProbeInput => ({
   taskId: "W1-T1", stateRoot: state, repoDir: "/repo", root: state, plan: Promise.resolve(undefined), options: {} as RunChildProbeInput["options"], log: () => {},
 });
+const spawnInput = (state: string): SpawnRunChildInput => ({
+  ...probeInput(state), plan: async () => { throw new Error("unused"); },
+});
 async function probeAsks(engineSha: string): Promise<{ engineSha: string | null; mainSha: string }[]> {
   const state = engineFixture(engineSha);
   const asked: { engineSha: string | null; mainSha: string }[] = [];
@@ -172,11 +177,7 @@ async function spawnAsks(engineSha: string): Promise<{ engineSha: string | null;
   const state = engineFixture(engineSha);
   const asked: { engineSha: string | null; mainSha: string }[] = [];
   let launched = 0;
-  const input = {
-    taskId: "W1-T1", stateRoot: state, repoDir: "/repo", root: state, plan: async () => { throw new Error("unused"); },
-    options: {} as SpawnRunChildInput["options"], log: () => {},
-  } as SpawnRunChildInput;
-  await spawnRunChild(input, {
+  await spawnRunChild(spawnInput(state), {
     mainSha: async () => MAIN,
     engine: { isCurrent: () => true, git: async () => "" },
     refreshEngine: (_input, lag) => { asked.push(lag); return undefined; },
@@ -189,4 +190,107 @@ async function spawnAsks(engineSha: string): Promise<{ engineSha: string | null;
 test("a run child spawned on an engine behind main asks for a current engine; one at main does not", TIMEOUT, async () => {
   assert.deepEqual(await spawnAsks(ENGINE), [{ engineSha: ENGINE, mainSha: MAIN }]);
   assert.deepEqual(await spawnAsks(MAIN), []);
+});
+
+const NO_ENGINE = "no engine tree has been built yet";
+
+test("W1-T20664 criterion 1: a probe that finds no engine tree asks for the first one and is skipped as before", TIMEOUT, async () => {
+  const state = tmp("first-probe");
+  const { rows, log } = recorder();
+  const requests: unknown[] = [];
+  const pending = new Promise<void>(() => {});
+  const result = await startRunChildProbe({ ...probeInput(state), log }, {
+    readMode: () => "shadow",
+    mainSha: async () => `${MAIN}\n`,
+    refreshEngine: ({ stateRoot, root }, lag) => {
+      requests.push({ stateRoot, root, ...lag });
+      return pending;
+    },
+  });
+  assert.deepEqual(requests, [{ stateRoot: state, root: state, engineSha: null, mainSha: MAIN }]);
+  assert.deepEqual(result, { started: false, reason: NO_ENGINE });
+  assert.deepEqual(rows, [{ step: "run_child.shadow_skipped", extra: { task_id: "W1-T1", reason: NO_ENGINE } }]);
+});
+
+test("W1-T20664 criterion 2: a build that finds no engine tree asks for the first one and falls back as before", TIMEOUT, async () => {
+  const state = tmp("first-build");
+  const { rows, log } = recorder();
+  const requests: unknown[] = [];
+  const result = await spawnRunChild({ ...spawnInput(state), log }, {
+    mainSha: async () => MAIN,
+    refreshEngine: ({ stateRoot, root }, lag) => {
+      requests.push({ stateRoot, root, ...lag });
+      return new Promise<void>(() => {});
+    },
+  });
+  assert.deepEqual(requests, [{ stateRoot: state, root: state, engineSha: null, mainSha: MAIN }]);
+  assert.deepEqual(result, { started: false, reason: NO_ENGINE });
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]?.step, "run_child.fallback");
+  assert.equal(rows[0]?.extra?.reason, NO_ENGINE);
+});
+
+test("W1-T20664 criterion 3: outside a daemon no engine is cut when there is none", TIMEOUT, async () => {
+  const state = tmp("first-engine-gate");
+  const { rows, log } = recorder();
+  let checks = 0;
+  const refreshEngine = refreshEngineWhen(() => {
+    checks++;
+    return daemonOwnedProcess();
+  });
+  assert.equal(daemonOwnedProcess(), false);
+  const ports = { mainSha: async () => MAIN, refreshEngine };
+  await startRunChildProbe({ ...probeInput(state), log }, { ...ports, readMode: () => "shadow" });
+  await spawnRunChild({ ...spawnInput(state), log }, ports);
+
+  assert.equal(checks, 2, "both empty-tree requests reach the daemon guard");
+  assert.deepEqual(listEngines(state), []);
+  assert.deepEqual(rows.map((row) => row.step), ["run_child.shadow_skipped", "run_child.fallback"]);
+});
+
+test("W1-T20664 criterion 4: a first engine alone leaves auto in shadow", TIMEOUT, async () => {
+  const state = tmp("first-engine-auto");
+  const { rows, log } = recorder();
+  const tracker = createRunChildModeTracker([]);
+  tracker.observe("daemon.start");
+  tracker.observe("daemon.start");
+  tracker.observe(RUN_CHILD_ADOPTION_PASS_STEP, { live: 0, adopted: 0 });
+  let pass: Promise<void> | undefined;
+  const result = await startRunChildProbe({
+    ...probeInput(state),
+    log: (step, extra) => {
+      log(step, extra);
+      tracker.observe(step, extra);
+    },
+  }, {
+    readMode: () => "auto",
+    mainSha: async () => CODE,
+    refreshEngine: (input, lag, logRefresh) => {
+      pass = refreshEngineFromCodeTree("/code", input.stateRoot, "/store", lag, logRefresh, {
+        git: headIs(CODE),
+        buildIntoStore: async () => ({ kind: "present", hash: HASH }),
+        afterStore: async (_tree, stateRoot) => { publish(stateRoot); },
+      });
+      return pass;
+    },
+  });
+  assert.deepEqual(result, { started: false, reason: NO_ENGINE });
+  assert.ok(pass, "the probe requested the first engine");
+  await pass;
+  assert.deepEqual(listEngines(state).map((engine) => engine.sha), [CODE]);
+  assert.ok(rows.some((row) => row.step === "engine.refresh_done"));
+  const mode = runChildModeFor("auto", tracker.evidence());
+  assert.equal(mode.mode, "shadow");
+  assert.match(mode.decision!.reason, /nothing round-tripped/);
+});
+
+test("an unreadable main tip leaves the empty-engine skip and fallback reasons intact", TIMEOUT, async () => {
+  const state = tmp("no-main-tip");
+  const requests: unknown[] = [];
+  const refreshEngine: EngineRefresh = (_input, lag) => { requests.push(lag); return undefined; };
+  const probe = await startRunChildProbe({ ...probeInput(state), repoDir: state }, { readMode: () => "shadow", refreshEngine });
+  const build = await spawnRunChild({ ...spawnInput(state), repoDir: state }, { refreshEngine });
+  assert.deepEqual(probe, { started: false, reason: NO_ENGINE });
+  assert.deepEqual(build, { started: false, reason: NO_ENGINE });
+  assert.deepEqual(requests, []);
 });
