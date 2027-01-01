@@ -810,6 +810,7 @@ export interface FixRebaseDecision {
 
 /** W1-T1266/W1-T2403: per-head retrigger BACKSTOP, separate from `fixStrikeCap`; escalation names persistent reds. */
 export const DEFAULT_FIX_RETRIGGER_CAP = 2;
+const REPRODUCTION_FOLLOW_UP_CAP = 2;
 
 /** W1-T12714: what a NEEDS_DESIGN report waits on. Each kind has its own remedy; only `design` asks a person. */
 export type NeedsDesignKind = "environment" | "capability" | "contract" | "design";
@@ -8708,7 +8709,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const head: string = expectedHeadShaForPush;
         measured = { head, outcome };
         decision = await checkReproduction(reproduction, head, turn);
-        if (decision.state !== "not-reproduced") break;
+        if (decision.state !== "not-reproduced" || turn >= REPRODUCTION_FOLLOW_UP_CAP) break;
         const reproduced = new Set(decision.criteria.flatMap((criterion, position) => criterion.state === "reproduced" ? [position] : []));
         if (previousReproduced && (reproduced.size <= previousReproduced.size ||
             [...previousReproduced].some((index) => !reproduced.has(index)))) break;
@@ -8757,7 +8758,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (answeredByCi) outcome = measured.outcome;
       if (!renameRefusal && decision.state === "not-reproduced" && !answeredByCi) {
         pendingReproduction = { reviewedHead: priorHeadSha, decision, criteria: reproduction };
-        progressRoundReason = "The proof-named tests did not reproduce the review failure and the round made no further reproduction progress.";
+        progressRoundReason = turn >= REPRODUCTION_FOLLOW_UP_CAP
+          ? `The proof-named tests did not reproduce the review failure after reaching the reproduction follow-up cap (${REPRODUCTION_FOLLOW_UP_CAP}).`
+          : "The proof-named tests did not reproduce the review failure and the round made no further reproduction progress.";
         logFixDoneRow(undefined, undefined, undefined, { fix_outcome: "NEEDS_REPRODUCTION",
           worker_fix_outcome: outcome?.kind ?? "unstated", unpushed_head_sha: expectedHeadShaForPush, reason: progressRoundReason });
         recordFixLearningsOutcome("no_push");
