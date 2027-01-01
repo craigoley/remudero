@@ -1301,6 +1301,7 @@ export const MODEL_ATTRIBUTION_LEDGER_STEPS: ReadonlySet<string> = new Set(["imp
 
 /** Keep all worker measurements for each retained run start, including retries and resumptions. */
 export const RETRO_COMPLETION_LEDGER_STEPS: ReadonlySet<string> = new Set(["recon.done", "implement.done", "implement.resumed"]);
+const RUN_START_LEDGER_STEP = "run.start";
 
 function isModelAttributionStep(step: string): boolean {
   return MODEL_ATTRIBUTION_LEDGER_STEPS.has(step);
@@ -2546,7 +2547,7 @@ function rotateLedgerLocked(
 
   // Restore file order by filtering `originalOrder` by identity.
   const survivors = new Set(capped);
-  const retainedRuns = new Set(capped.filter((p) => p.step === "run.start").map((p) => p.json?.run_id));
+  const retainedRuns = new Set(capped.filter((p) => p.step === RUN_START_LEDGER_STEP).map((p) => p.json?.run_id));
   for (const p of candidates) {
     if (RETRO_COMPLETION_LEDGER_STEPS.has(p.step ?? "") && retainedRuns.has(p.json?.run_id)) survivors.add(p);
   }
