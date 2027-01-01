@@ -16,6 +16,12 @@ const closedRows = `${refillBranch}\ttrue\n`;
 const pollIntervalMs = 1000;
 const fresh = { stale: false } as const;
 
+function deferred<T>() {
+  let resolve!: (value: T) => void;
+  const promise = new Promise<T>(done => { resolve = done; });
+  return { promise, resolve };
+}
+
 async function settle() {
   // The in-flight ticker yields before starting its dispatch step and while the step settles.
   for (let turn = 0; turn < 4; turn++) await nextTurn();
@@ -23,12 +29,12 @@ async function settle() {
 
 async function inGapRefillPick(t: TestContext) {
   const started: string[] = [];
-  const workers = new Map<string, ReturnType<typeof Promise.withResolvers<RunResult>>>();
+  const workers = new Map<string, ReturnType<typeof deferred<RunResult>>>();
   const merged = new Set<string>();
   const isMerged = (id: string) => merged.has(id);
   const sleepers: Array<() => void> = [];
-  const closedRead = Promise.withResolvers<string>();
-  const tickFreshness = Promise.withResolvers<DaemonFreshness>();
+  const closedRead = deferred<string>();
+  const tickFreshness = deferred<DaemonFreshness>();
   const rows: Array<{ step: string; fields: Record<string, unknown> }> = [];
   let closedReads = 0;
   let selections = 0;
@@ -86,7 +92,7 @@ async function inGapRefillPick(t: TestContext) {
     log: (step, fields = {}) => { rows.push({ step, fields }); },
     runOne: (id) => {
       started.push(id);
-      const worker = Promise.withResolvers<RunResult>();
+      const worker = deferred<RunResult>();
       workers.set(id, worker);
       return worker.promise;
     },
