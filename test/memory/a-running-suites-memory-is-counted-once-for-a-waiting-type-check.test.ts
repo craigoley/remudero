@@ -6,7 +6,8 @@
  * needs, so one suite was taken off twice and the check waited for room that was free. Every reading here is injected.
  */
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import fs, { mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { beforeEach, test, type TestContext } from "node:test";
 
@@ -172,6 +173,20 @@ test("two runs under one slot are added up, and the joint memory model names non
   assert.deepEqual(suiteSlotCoversOf({ entries: [entry, entry] }), [{ name: "slot-1.json", ownerNonce: "n", coveredBytes: 2000 * MIB }]);
   assert.deepEqual(suiteSlotCoversOf({ entries: [{ ...entry, resident: { mib: 400, complete: false } }] }), []);
   assert.deepEqual(suiteSlotCoversOf({ entries: [entry], jointClaim: {} as never }), []);
+});
+
+test("a slot released while the slots are being read is left out, and the others are still read", (t) => {
+  const b = bed(t);
+  b.slot(1, 20);
+  b.slot(2, 21);
+  const lstat = fs.lstatSync;
+  const mock = t.mock.method(fs, "lstatSync", ((path: string, ...rest: []) => {
+    if (path === join(b.dir, "slot-1.json")) rmSync(path);
+    return lstat(path, ...rest);
+  }) as never);
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+  assert.deepEqual(readLiveSuiteSlots(b.dir).map((slot) => slot.name), ["slot-2.json"]);
 });
 
 test("only a readable, shared slot record with a holder and a peak is read as a suite's slot", (t) => {
