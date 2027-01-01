@@ -68,7 +68,7 @@ import { DAEMON_PID_ENV, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { createLiveLedgerTail, type LiveLedgerTail } from "./live-ledger-tail.js";
 import { installPolicyPath } from "./policy.js";
-import { readLiveStaticWork, type LiveStaticWork } from "./test-slot.js";
+import { readLiveStaticWork, type LiveStaticWork, type LiveSuiteSlot, type SuiteSlotCover } from "./test-slot.js";
 
 export const SHADOW_STEP = "memory_budget.shadow";
 export const SHADOW_ERROR_STEP = "memory_budget.shadow_error";
@@ -260,6 +260,8 @@ export interface ShadowEntryInput {
   survival?: Survival;
   /** W1-T14155: its test runner is live (it is one, or holds one), so its tail is claimed beside the one allowance. */
   validating?: true;
+  /** The suite slot this live test run works under, when {@link ShadowMemoryPorts.readSuiteSlots} could tell. */
+  suiteSlot?: Pick<LiveSuiteSlot, "name" | "ownerNonce">;
 }
 
 export interface ShadowInputs {
@@ -535,6 +537,35 @@ const DETAIL_CAP = 8;
 /** BACKSTOP on the claims a row lists; a ledger holds a handful of live reservations. */
 const CLAIMS_CAP = 32;
 
+/** One tree's claim: its remaining growth to the p90 (`share`), how much of that is typical, and both scaled by its
+ *  class's survival at its age (`factor`). */
+function treeClaimOf(estimateMib: number, typicalMib: number | undefined, resident: number, released: boolean, factor = 1):
+  { share: number; typical: number; charged: number; chargedTail: number } {
+  if (released) return { share: 0, typical: 0, charged: 0, chargedTail: 0 };
+  const share = Math.max(0, estimateMib - resident);
+  const typical = Math.min(share, Math.max(0, Math.min(typicalMib ?? estimateMib, estimateMib) - resident));
+  return { share, typical, charged: typical * factor, chargedTail: (share - typical) * factor };
+}
+
+/**
+ * What {@link evaluateShadowMemory} has already taken off for each suite slot's own test run: the memory the run holds, which
+ * MemAvailable no longer shows, and the claim on what it may still take. A run that was not measured whole covers nothing.
+ */
+export function suiteSlotCoversOf(inputs: Pick<ShadowInputs, "entries" | "jointClaim">): SuiteSlotCover[] {
+  const covers = new Map<string, SuiteSlotCover>();
+  if (inputs.jointClaim !== undefined) return []; // The joint model names no claim per run.
+  for (const entry of inputs.entries) {
+    const slot = entry.suiteSlot;
+    if (slot === undefined || entry.status === "uncertain" || entry.walkComplete !== true || "unread" in entry.resident || !entry.resident.complete) continue;
+    const { charged, chargedTail } = treeClaimOf(entry.estimateMib, entry.typicalMib, entry.resident.mib, false,
+      decayOf(entry.survival, false, entry.ageMs).factor ?? 1);
+    const cover = covers.get(slot.ownerNonce) ?? { ...slot, coveredBytes: 0 };
+    cover.coveredBytes += Math.floor((entry.resident.mib + charged + chargedTail) * MIB);
+    covers.set(slot.ownerNonce, cover);
+  }
+  return [...covers.values()];
+}
+
 /** Decide the counterfactual from one snapshot. Pure: no clock, no fs. */
 export function evaluateShadowMemory(inputs: ShadowInputs, policy: HostMemoryBudgetPolicy): ShadowVerdict {
   const named = new Map<string, ShadowUncertainty>();
@@ -569,14 +600,6 @@ export function evaluateShadowMemory(inputs: ShadowInputs, policy: HostMemoryBud
   let orphanMib = 0;
   let orphanMargins = 0;
   const claims: ShadowClaim[] = [];
-  /** One tree's claim: its remaining growth to the p90 (`share`), how much of that is typical, and both scaled by its
-   *  class's survival at its age (`factor`). */
-  const claim = (estimateMib: number, typicalMib: number | undefined, resident: number, released: boolean, factor = 1) => {
-    if (released) return { share: 0, typical: 0, charged: 0, chargedTail: 0 };
-    const share = Math.max(0, estimateMib - resident);
-    const typical = Math.min(share, Math.max(0, Math.min(typicalMib ?? estimateMib, estimateMib) - resident));
-    return { share, typical, charged: typical * factor, chargedTail: (share - typical) * factor };
-  };
   for (const entry of inputs.entries) {
     let resident = 0;
     if ("unread" in entry.resident) widen("tree-unread", 0, `${entry.id}: ${entry.resident.unread}`);
@@ -590,7 +613,7 @@ export function evaluateShadowMemory(inputs: ShadowInputs, policy: HostMemoryBud
     const orphanCharge = released && "mib" in entry.resident && entry.resident.basis === "orphans" && entry.resident.complete
       ? Math.min(margin, entry.resident.mib) : undefined;
     const decay = decayOf(entry.survival, released, entry.ageMs);
-    const { share, typical, charged, chargedTail } = claim(entry.estimateMib, entry.typicalMib, resident, released, decay.factor ?? 1);
+    const { share, typical, charged, chargedTail } = treeClaimOf(entry.estimateMib, entry.typicalMib, resident, released, decay.factor ?? 1);
     unrealized += share;
     typicalAll += charged;
     oneTail = Math.max(oneTail, chargedTail);
@@ -638,7 +661,7 @@ export function evaluateShadowMemory(inputs: ShadowInputs, policy: HostMemoryBud
     inputs.entries.some((entry) => entry.id === inputs.start.reservationId);
   if (!startSeen) {
     // The start's own claim is counted in full even when the ledger cannot show it: never zero reservations.
-    const own = claim(inputs.start.estimateMib, inputs.start.typicalMib, 0, false);
+    const own = treeClaimOf(inputs.start.estimateMib, inputs.start.typicalMib, 0, false);
     unrealized += own.share;
     typicalAll += own.typical;
     oneTail = Math.max(oneTail, own.share - own.typical);
@@ -1223,6 +1246,8 @@ export interface ShadowMemoryPorts {
   /** W1-T15179: live static records, and /proc names. */
   readStaticWork?: () => { records: LiveStaticWork[] } | { unread: string };
   listProc?: () => string[];
+  /** The live suite slots, read only where the projection is published for waiting type checks. */
+  readSuiteSlots?: () => LiveSuiteSlot[];
 }
 
 let installedSink: ShadowMemoryPorts["write"];
@@ -2265,6 +2290,36 @@ function innermostPidOf(read: ShadowMemoryPorts["readFile"], pid: number): numbe
   }
 }
 
+/** BACKSTOP on a climb through /proc; a process tree is a few levels deep, and a climb also ends at a parent of 0. */
+const SUITE_HOLDER_CLIMB = 64;
+
+/** Per entry, the suite slot a live test run works under: the nearest process at or above its root that holds one. The daemon is
+ *  above every run, and a process with two slots does not say which one a run uses, so neither is ever the answer. */
+function suiteSlotsOf(ports: ShadowMemoryPorts,
+  entries: ReadonlyArray<{ workerClass: WorkerClass; path: string; occupancyReleased?: boolean }>): (ShadowEntryInput["suiteSlot"])[] {
+  const all = ports.readSuiteSlots?.() ?? [], daemonPid = ports.daemonPid();
+  const holder = (slot: LiveSuiteSlot): string => `${slot.pid} ${slot.processStart}`;
+  const slots = all.filter((slot) => all.filter((other) => holder(other) === holder(slot)).length === 1);
+  if (slots.length === 0) return [];
+  return entries.map((entry) => {
+    if (entry.workerClass !== "test" || entry.occupancyReleased) return undefined;
+    const recorded = recordedTree(ports.readFile, entry.path);
+    const root = "unread" in recorded ? undefined : recorded.roots[0];
+    try {
+      for (let pid = root?.pid ?? 0, left = SUITE_HOLDER_CLIMB; pid > 0 && pid !== daemonPid && left > 0; left -= 1) {
+        const stat = parseProcStat(ports.readFile(`/proc/${pid}/stat`));
+        if (stat === undefined || (pid === root!.pid && stat.start !== root!.start)) return undefined;
+        const held = slots.find((slot) => slot.processStart === stat.start && (innermostPidOf(ports.readFile, pid) ?? pid) === slot.pid);
+        if (held) return { name: held.name, ownerNonce: held.ownerNonce };
+        pid = stat.parent;
+      }
+    } catch (error) {
+      void error; // The run or a parent has exited: nothing is recognised, so its slot keeps its full charge.
+    }
+    return undefined;
+  });
+}
+
 type ListedProcs = ReadonlyMap<number, { parent: number; start: string }>;
 
 /** The holder here: `r.pid` if its start matches, else an unclaimed same-start process with NSpid `r.pid`. */
@@ -2384,6 +2439,7 @@ export function gatherShadowInputs(start: ShadowStart, ports: ShadowMemoryPorts,
   const residents = residentsOf(readResident, recorded.map((entry) => entry.path), undefined, { includeRss: true });
   const orphans = orphanResidentsOf(readResident, recorded, residents);
   const validating = validatingTreesOf(ports.readFile, recorded);
+  const suiteSlots = suiteSlotsOf(ports, recorded);
   // A measured estimate's class also has a learned median; an unmeasured one claims its whole estimate as typical.
   const typical = (workerClass: WorkerClass, estimateMib: number): { typicalMib?: number } => {
     const median = typicalOf(ports, workerClass);
@@ -2403,6 +2459,7 @@ export function gatherShadowInputs(start: ShadowStart, ports: ShadowMemoryPorts,
     ...(entry.occupancyReleased ? { occupancyReleased: true } : {}),
     ...(entry.holdReason ? { holdReason: entry.holdReason } : {}),
     ...(validating[i] ? { validating: true } : {}),
+    ...(suiteSlots[i] ? { suiteSlot: suiteSlots[i] } : {}),
     ...(entry.estimateSource.kind === "measured" ? typical(entry.workerClass, entry.estimateMib) : {}),
     ...(entry.estimateSource.kind === "measured" && !entry.occupancyReleased
       ? { survival: survivalOf(ports, entry.workerClass, entry.ageMs) } : {}),

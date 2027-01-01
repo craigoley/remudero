@@ -12,7 +12,7 @@
  *
  * 1. WHAT A REMEDY IS. A drafted task names the code that OWNS its cause ({@link locateCiFrictionOwner}:
  *    the source that raises a refusal's reason, the script behind a CI check, the file a main merge
- *    conflicts on), a new regression test, and an evidence pack of real rounds. A docs-only record is
+ *    conflicts on), a regression proof, and an evidence pack of real rounds. A docs-only record is
  *    rung 0 and never counts as a remedy.
  * 2. WHETHER IT WORKED ({@link ciFrictionRemedyEffect}). The cause's SHARE of all priced fix rounds,
  *    in equal windows before and after the remedy's BUILD merged (its `Remudero-Task:` trailer, never
@@ -24,6 +24,7 @@
  *    cause one rung up (`ci-friction:<cause>#r<N>`), carrying what the last rung tried and measured; the
  *    third failed rung goes to a person instead of a fourth task.
  */
+import { basename, extname } from "node:path";
 import { fixedClock } from "./clock.js";
 import { testSourcePaths } from "./flake-incident-gardener.js";
 
@@ -331,6 +332,8 @@ export interface OwnerSearch {
   filesContaining: (term: string) => Array<{ file: string; hits: number }>;
   fileExists: (file: string) => boolean;
   readSource?: (file: string) => string | undefined;
+  /** Tracked test suites containing a literal candidate import name, from the same tree as `readSource`. */
+  testFilesContaining?: (term: string) => string[];
   pin?: () => OwnerSearch;
   workflowOwner?: (family: string) => CiFrictionOwner | undefined;
   /** The checks `workflowOwner` resolved to no owner because a workflow could not be read or told apart, and why. */
@@ -352,6 +355,16 @@ export interface CiFrictionOwner {
   why: string[];
   /** A failing test the cause's rounds name, when they name one — evidence, not a file to edit. */
   failingTest?: string;
+}
+
+/** Prefer the failing suite when it exercises the effective owner, then search the pinned suites. */
+export function remedyProofSuite(owner: CiFrictionOwner, search: OwnerSearch): string | undefined {
+  const file = owner.files[0]!;
+  const importsOwner = (suite: string): boolean => /^test\/(?!fixtures\/)[\w./-]+\.test\.ts$/.test(suite) &&
+    testSourcePaths(suite, search.readSource?.(suite), { runtimeOnly: true }).includes(file);
+  const failing = owner.failingTest;
+  if (failing && search.fileExists(failing) && importsOwner(failing)) return failing;
+  return search.testFilesContaining?.(basename(file, extname(file))).find(importsOwner);
 }
 
 const OWNER_LIMIT = 2;
