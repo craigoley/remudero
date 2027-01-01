@@ -7,9 +7,15 @@ umask 077
 fail() { echo "cost-export-copy: $1" >&2; exit "${2:-1}"; }
 
 ACCOUNT_FILE="${XDG_CONFIG_HOME:-$HOME/.config}/remudero/cost-export-account"
-REGISTRY="${RMD_INSTANCE_REGISTRY:-/home/craigoleyagent/rmd-state2/daemon-install/.remudero/daemon-instances.yaml}"
+REGISTRY="${RMD_SELECTED_INSTANCE_REGISTRY-${RMD_INSTANCE_REGISTRY:-/home/craigoleyagent/rmd-state2/daemon-install/.remudero/daemon-instances.yaml}}"
 CONTAINER=cost-exports
 PREFIX=remudero/
+
+if [ "${RMD_SELECTED_INSTANCE_REGISTRY+x}" = x ]; then
+  DIGEST="${RMD_INSTANCE_REGISTRY_DIGEST:-}"
+  ACTUAL="$(sha256sum < "$REGISTRY" 2>/dev/null | awk '{print $1}')" || ACTUAL=""
+  [[ "$DIGEST" =~ ^[a-f0-9]{64}$ && "$ACTUAL" = "$DIGEST" ]] || fail "selected registry does not match its digest" 2
+fi
 
 test -r "$ACCOUNT_FILE" || fail "no storage account name in $ACCOUNT_FILE" 2
 ACCOUNT="$(tr -d '[:space:]' < "$ACCOUNT_FILE")"

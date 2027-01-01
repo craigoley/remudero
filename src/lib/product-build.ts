@@ -5,6 +5,7 @@ import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import type { TargetJobAdmission, TargetJobRead, TargetJobRecord } from "./drain.js";
 import { systemClock, type Clock } from "./clock.js";
+import { runtimeInstanceRegistryText } from "./instance-registry-selection.js";
 import { daemonInstanceRegistryPath } from "./deployer.js";
 import { dispatchClaimRef } from "./dispatch-claim.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
@@ -193,11 +194,13 @@ export interface ProductBuildOptions {
  */
 export function registryDaemonRoot(coreRoot: string | undefined, options: ProductBuildInstances & { repoRoot?: string }): (repository: BuildRepository) => DaemonRootRead {
   return (repository) => {
+    const selected = runtimeInstanceRegistryText();
     const path = options.registryPath ?? (options.repoRoot === undefined ? undefined : daemonInstanceRegistryPath(options.repoRoot));
-    if (path === undefined) return { state: "unreadable" };
     let instances: RegistryInstance[];
     try {
-      instances = parseInstanceRegistry((options.readText ?? ((file: string) => readFileSync(file, "utf8")))(path)).instances;
+      const text = selected ?? (path === undefined ? undefined : (options.readText ?? ((file: string) => readFileSync(file, "utf8")))(path));
+      if (text === undefined) return { state: "unreadable" };
+      instances = parseInstanceRegistry(text).instances;
     } catch (error) {
       // An unreadable or malformed registry is an unknown daemon, which the caller refuses; it is never "no daemon".
       void error; return { state: "unreadable" };
@@ -572,7 +575,7 @@ export function nativeTargetAdmission(repoName: string, options: ProductBuildIns
   let managed: { owner: string; repo: string }[];
   try {
     const path = options.registryPath ?? daemonInstanceRegistryPath(options.repoRoot);
-    registry = parseInstanceRegistry((options.readText ?? ((file: string) => readFileSync(file, "utf8")))(path)).instances;
+    registry = parseInstanceRegistry(runtimeInstanceRegistryText() ?? (options.readText ?? ((file: string) => readFileSync(file, "utf8")))(path)).instances;
     managed = loadManagedRepos(options.repoRoot);
   } catch (error) {
     // An unreadable registry or malformed managed set is an unknown route, never "no daemon" and never "not enrolled".

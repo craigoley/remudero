@@ -3498,7 +3498,7 @@ export interface ReadModelWorkerData {
   instances: ReadModelInstance[];
   tickMs: number;
   /** The repo and host instance registries the `instances` view joins with the mounts (instances-view.ts). */
-  registry?: { repoPath?: string; hostPath?: string };
+  registry?: { repoPath?: string; repoDigest?: string; hostPath?: string };
   /** `[0]` is set by the main thread to ask for a stop; `[1]` by the worker once its leases are released. */
   signal: SharedArrayBuffer;
   /** `owner/name` the oracle's escalations are filed on; the worker builds its own issue gateway. */

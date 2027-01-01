@@ -1532,6 +1532,10 @@ test("private registry selection defaults and falsifiers forbid live effects", a
     assert.equal(reader.instanceMode("owner/repo", fixture.legacy), "live");
     await runtimeRegistryRunner()(() => {
       assert.equal(reader.readInstanceRegistryText(fixture.root), registry("shadow"), "the actual default reads selected bytes");
+      // The shared path resolver also names the selected file, so only a revision separates bound bytes from a re-read.
+      writeFileSync(fixture.selected, registry("live"));
+      assert.equal(reader.readInstanceRegistryText(fixture.root), registry("shadow"),
+        "the actual default reads selected bytes as bound, never a later revision of the file");
       assert.equal(reader.instanceMode("owner/repo", fixture.legacy), "shadow", "selected mode overrides contradictory public bytes");
     }, { envPath: fixture.selected });
   };

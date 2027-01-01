@@ -282,7 +282,8 @@ mht_json_escape() { printf '%s' "$1" | tr -d '"\\' | tr '\n\t' '  '; }
 # Read container identities even when a registry's state mount has moved. Live Docker
 # inspection supplies the mount paths separately.
 mht_cpu_registry_rows() {
-  local registry="${RMD_INSTANCE_REGISTRY-${RMD_RESOURCE_POLICY_REGISTRY:-}}"
+  local registry
+  registry="$(resource_policy_registry_path)" || return 1
   [ -n "${registry}" ] && [ -r "${registry}" ] || return 0
   awk '
     function flush() {
