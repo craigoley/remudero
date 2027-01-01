@@ -65,8 +65,11 @@ export const REVIEWER_SHADOW_FLAG = "--reviewer-shadow";
 export const REVIEWER_INCIDENT_FLAG = "--reviewer-incident";
 
 const ATTRIBUTION_STEPS = ["review.ran_from_fresh_tree", "daemon.boot"] as const;
+/** W1-T14352: an operator's recorded answer to an incident's issue. Read for its own incident, never an outcome. */
+export const OPERATOR_ANSWER_STEP = "panel.question_answered";
 export const REVIEWER_HEALTH_READ_STEPS: readonly string[] = [
   ...REVIEWER_HEALTH_STEPS,
+  OPERATOR_ANSWER_STEP,
   ...REVIEWER_HEALTH_STEPS.map((step) => `${REVIEWER_SHADOW_STEP_PREFIX}${step}`),
   `${REVIEWER_SHADOW_STEP_PREFIX}${REVIEWER_SHADOW_VERDICT_STEP}`,
   ...ATTRIBUTION_STEPS,
@@ -173,7 +176,10 @@ export interface ReviewerIncident {
 export type ReviewerCloseBlockedReason = "no-counted-outcomes";
 
 /** Older records omit the close reason and represent a return to baseline. */
-export type ReviewerIncidentCloseReason = "returned-to-baseline" | "blame-cleared" | "no-heal-not-regressed";
+export type ReviewerIncidentCloseReason = "returned-to-baseline" | "blame-cleared" | "no-heal-not-regressed" | "operator-dismissed";
+
+/** The newest operator answer recorded for one incident id: when it was written, what it said, and where it came from. */
+export interface ReviewerOperatorAnswer { at: string; answer: string; origin?: string }
 
 export interface ReviewerHealthCursor {
   afterRotation?: string;
@@ -197,7 +203,10 @@ export interface ReviewerHealthState {
   /** Carry records track the first SHA and the latest post for each head and failure reason. */
   carriedFailures?: Record<string, Record<string, { sha: string; at: string; postedAt?: string }>>;
   incident: ReviewerIncident | null;
-  closed: Array<ReviewerIncident & { closedAt: string; closedReason?: ReviewerIncidentCloseReason; repeatedReasons?: string[] }>;
+  /** `dismissedAtSeq` is `seq` at an operator dismissal: a sha recorded at or before it cannot reopen that signature. */
+  closed: Array<ReviewerIncident & { closedAt: string; closedReason?: ReviewerIncidentCloseReason; repeatedReasons?: string[]; dismissedAtSeq?: number }>;
+  /** W1-T14352: newest recorded operator answer per reviewer-regression incident id. */
+  answers?: Record<string, ReviewerOperatorAnswer>;
   operatorHeal: { withPr: number; at: string } | null;
   coverage: { rows: number; unattributed: number };
   /** Eviction keeps model decisions keyed by sha so cursor re-reads dedupe and late verdicts can join. */
@@ -542,9 +551,51 @@ function pool(state: ReviewerHealthState, log?: ReviewerHealthLog): void {
   }
 }
 
+const REVIEWER_INCIDENT_ID_PREFIX = "reviewer-regression-";
+/** BACKSTOP: answers kept; an incident's answer is newer than any of the oldest ones dropped. */
+const MAX_KEPT_OPERATOR_ANSWERS = 64;
+const FALSE_ALARM_LABEL = "Close as a false alarm";
+
+/** Keep the newest answer row per reviewer-regression id. It is no outcome: no count, no baseline, no sha. */
+function noteOperatorAnswer(state: ReviewerHealthState, row: Record<string, unknown>): void {
+  const id = str(row.task_id);
+  const answer = str(row.answer);
+  const at = str(row.ts);
+  if (id === undefined || !id.startsWith(REVIEWER_INCIDENT_ID_PREFIX) || answer === undefined || at === undefined) return;
+  if ((state.answers?.[id]?.at ?? "") >= at) return;
+  const origin = str(row.origin);
+  const kept = state.answers ??= {};
+  kept[id] = { at, answer, ...(origin === undefined ? {} : { origin }) };
+  const ids = Object.keys(kept);
+  if (ids.length > MAX_KEPT_OPERATOR_ANSWERS) delete kept[ids.sort((a, b) => kept[a]!.at.localeCompare(kept[b]!.at))[0]!];
+}
+
+/** An answer that leads with the false-alarm label, in any letter case; the label later in the text is another reply. */
+function dismissesAsFalseAlarm(answer: string): boolean {
+  const text = answer.trimStart();
+  return text.toLowerCase().startsWith(FALSE_ALARM_LABEL.toLowerCase()) && !/[\p{L}\p{N}]/u.test(text.charAt(FALSE_ALARM_LABEL.length));
+}
+
+/** W1-T14352: the operator's false-alarm answer to this open incident, written after it opened; else undefined. */
+function operatorDismissal(state: ReviewerHealthState, incident: ReviewerIncident): ReviewerOperatorAnswer | undefined {
+  const answer = Object.hasOwn(state.answers ?? {}, incident.id) ? state.answers![incident.id] : undefined;
+  return answer !== undefined && answer.at > incident.openedAt && dismissesAsFalseAlarm(answer.answer) ? answer : undefined;
+}
+
+/** A sha recorded before an operator dismissed this signature is no recurrence of it. */
+function predatesDismissal(state: ReviewerHealthState, rec: ReviewerShaRecord): boolean {
+  const signature = signatureOf(rec);
+  return state.closed.some((c) => c.closedReason === "operator-dismissed" && c.dismissedAtSeq !== undefined && rec.seq <= c.dismissedAtSeq
+    && c.signature.some((s) => signature.includes(s)));
+}
+
 export function ingestReviewerHealthRows(state: ReviewerHealthState, rows: Iterable<Record<string, unknown>>, log?: ReviewerHealthLog): string[] {
   const touched = new Set<string>();
   for (const row of rows) {
+    if (row.step === OPERATOR_ANSWER_STEP) {
+      noteOperatorAnswer(state, row);
+      continue;
+    }
     const c = classifyReviewerHealthRow(row);
     if (c === undefined) continue;
     state.coverage.rows += 1;
@@ -3160,8 +3211,8 @@ export async function evaluateReviewerHealthNow(
       // W1-T13393: the healed-tree record and its escalation belong to the closed incident, never its reopening.
       const { closedAt: _closedAt, closedReason: _closedReason, revertPrUrl: _url, revertRefused: _refused,
         offendingUnavailable: _oldUnavailable, healedTree: _healedTree, conflictEscalatedAt: _escalated, conflictIssueUrl: _conflictIssue,
-        healedDeathEscalatedFor: _deathEscalated, repeatedReasons: _repeated, ...rest } = prior;
-      void [_closedAt, _closedReason, _url, _refused, _oldUnavailable, _healedTree, _escalated, _conflictIssue, _deathEscalated, _repeated];
+        healedDeathEscalatedFor: _deathEscalated, repeatedReasons: _repeated, dismissedAtSeq: _dismissedAt, ...rest } = prior;
+      void [_closedAt, _closedReason, _url, _refused, _oldUnavailable, _healedTree, _escalated, _conflictIssue, _deathEscalated, _repeated, _dismissedAt];
       incident = { ...rest, id: `reviewer-regression-${rec.sha.slice(0, 12)}`, openedAt: clock.iso(),
         regressedSha: rec.sha, regressedSeq: rec.seq, openingRunFrom: runFrom, bootHeadSha, ...attribution,
         signature: [...new Set([...rest.signature, ...signature])].sort(), evidence: judgment, reopenedFrom: prior.id };
@@ -3214,14 +3265,16 @@ export async function evaluateReviewerHealthNow(
   let closedLive = false;
   const issuesClosedHere = new Set<string>();
   const closeIncident = async (judgment: ReviewerShaJudgment, live: boolean, cleared?: ReviewerBlameEvidence, unhealed?: true,
-    test?: ReviewerCloseTest): Promise<void> => {
+    test?: ReviewerCloseTest, dismissal?: ReviewerOperatorAnswer): Promise<void> => {
     const incident = state.incident!;
     // A closed incident is blocked on nothing. The check after the close passes no longer sees it, so clear it here.
     recordCloseBlocker(incident, null, input.originMainSha);
-    const closedReason: ReviewerIncidentCloseReason | undefined = cleared !== undefined ? "blame-cleared" : unhealed ? "no-heal-not-regressed" : undefined;
+    const closedReason: ReviewerIncidentCloseReason | undefined = dismissal !== undefined ? "operator-dismissed"
+      : cleared !== undefined ? "blame-cleared" : unhealed ? "no-heal-not-regressed" : undefined;
     // The closed record keeps its signature either way, so a recurrence is matched as before.
     state.closed = [...state.closed, { ...incident, closedAt: clock.iso(),
       ...(closedReason === undefined ? {} : { closedReason }),
+      ...(dismissal === undefined ? {} : { dismissedAtSeq: state.seq }),
       ...(cleared?.repeated === undefined ? {} : { repeatedReasons: cleared.repeated.reasons }) }].slice(-MAX_CLOSED_REVIEWER_INCIDENTS);
     if (cleared?.repeated !== undefined) markRepeated(state, cleared.repeated.reasons);
     state.incident = null;
@@ -3235,7 +3288,11 @@ export async function evaluateReviewerHealthNow(
         revertPr = "unread"; // deliberate: an unread PR is left open, never closed blind
       }
     }
-    const comment = cleared?.repeated !== undefined
+    const comment = dismissal !== undefined
+      ? `The operator answered "${FALSE_ALARM_LABEL}" (${dismissal.origin ?? "an answer recorded on the ledger"}), so this incident closes as a false alarm. ` +
+        `Reviewer code ${judgment.sha.slice(0, 12)} reads ${judgment.k} of ${judgment.n} not posted against ${judgment.baseline.k} of ${judgment.baseline.n} ` +
+        "before. The detector keeps measuring, and a regression on later reviewer code opens a new incident (W1-T14352)."
+      : cleared?.repeated !== undefined
       ? `The healed reviewer (origin/main with ${incident.offending?.sha.slice(0, 12) ?? "the blamed merge"} reverted) refused the same pull request ` +
         `heads as today's reviewer for the same reason (${cleared.repeated.reasons.join(", ")}): ${cleared.repeated.pairs} of ${cleared.repeated.pairs} ` +
         "heads both judged. So the blamed merge is not the cause and the blame is cleared. A refusal for that reason no longer counts against reviewer code (W1-T17692)."
@@ -3256,7 +3313,7 @@ export async function evaluateReviewerHealthNow(
           : ".");
     if (incident.revertPrUrl !== undefined && revertPr === "open" && lane.closePr) {
       try {
-        await lane.closePr(incident.revertPrUrl, `${comment} A fix made this revert unnecessary.`);
+        await lane.closePr(incident.revertPrUrl, dismissal === undefined ? `${comment} A fix made this revert unnecessary.` : comment);
       } catch (error) {
         log("reviewer.regression_revert_close_failed", { incident_id: incident.id, revert_pr: incident.revertPrUrl, error: String((error as Error)?.message ?? error) });
       }
@@ -3273,6 +3330,7 @@ export async function evaluateReviewerHealthNow(
     log("reviewer.regression_closed", { incident_id: incident.id, current_reviewer_code_sha: judgment.sha, k: judgment.k, n: judgment.n,
       baseline_k: judgment.baseline.k, baseline_n: judgment.baseline.n, revert_pr: incident.revertPrUrl ?? null, revert_pr_state: revertPr,
       closed_reason: closedReason ?? "returned-to-baseline",
+      ...(dismissal === undefined ? {} : { answer_origin: dismissal.origin ?? null }),
       ...(test === undefined ? {} : { close_test: test.kind }),
       ...(test?.kind === "sequential" ? { close_log_evidence: test.logEvidence, close_log_threshold: test.logThreshold, close_level_lower: test.levelLower } : {}) });
   };
@@ -3409,6 +3467,8 @@ export async function evaluateReviewerHealthNow(
       if (judgment.state !== "regressed") continue;
       rec.regressedAt = clock.iso();
       if (judgment.run !== undefined) rec.regressedRun = { k: judgment.k, n: judgment.n, ...judgment.run };
+      // W1-T14352: the judgment stands, but a sha the operator's dismissal already covered opens nothing.
+      if (state.incident === null && predatesDismissal(state, rec)) continue;
       if (state.incident === null) {
         await openIncident(rec, judgment, live);
         if (live) await raiseIncident(state.incident!);
@@ -3418,6 +3478,13 @@ export async function evaluateReviewerHealthNow(
       state.incident.signature = [...new Set([...state.incident.signature, ...signatureOf(rec)])].sort();
       if (live) log("reviewer.regression_extended", { incident_id: state.incident.id, reviewer_code_sha: rec.sha,
         k: judgment.k, n: judgment.n, signature: state.incident.signature });
+    }
+    // W1-T14352: the operator's answer to this very incident, read from the ledger, closes it as a false alarm.
+    if (live && state.incident !== null) {
+      const dismissal = operatorDismissal(state, state.incident);
+      if (dismissal !== undefined) {
+        await closeIncident(judgeReviewerSha(state, current ?? state.incident.regressedSha), live, undefined, undefined, undefined, dismissal);
+      }
     }
     // A sequential close waits behind W1-T13393's no-heal close, so an incident that close takes keeps its reason.
     let sequentialClose: ReturnType<typeof returnedToBaseline> | undefined;
