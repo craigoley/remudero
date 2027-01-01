@@ -15781,6 +15781,12 @@ export function reviewDispatchModeFor(pr: OpenPrView, disposition: Disposition):
   return { kind: "full-review" };
 }
 
+/** W1-T12275 — whether the review of `pr` writes its outbox entry before it posts (`outboxBeforePost`), so the next boot
+ *  settles it if an exit cuts it. Only the review command does; a kept verdict is re-posted without an entry. */
+function reviewWritesOutboxEntry(pr: OpenPrView): boolean {
+  return reviewReuseVerdict(reviewReuseInputsFrom(pr)).kind === "full-review";
+}
+
 /** W1-T9047 — what main's move could reach, read when a review would otherwise be `discriminate-only`. */
 export interface ReviewReuseReach {
   mainChangedFiles: readonly string[];
@@ -20873,7 +20879,7 @@ export interface SweepDeps {
    *  every consumer in the pass reads it, and its owner writes the pass's one host_memory.shared row. */
   sharedMemoryPass?: SharedHostMemoryPass;
   /** W1-T2584 — time-bounded gate for a next review admission; it never interrupts a running reviewer. */
-  continueReviewAdmissions?: ((reviewClass?: ReviewLaneClass) => boolean) & {
+  continueReviewAdmissions?: ((reviewClass?: ReviewLaneClass, outboxBeforePost?: boolean) => boolean) & {
     restartDecided?: () => boolean;
     conflictGarden?: SweepConflictGarden;
   };
@@ -20886,7 +20892,7 @@ export interface SweepDeps {
   fixDispatchFleetHold?: () => string | undefined;
   /** W1-T13750: the stuck-state registry's probe for a fix-dispatch cause it names; undefined for any other cause. */
   fixDispatchCauseProbe?: (cause: string, reading?: { pressure: FixHostPressure; activeWorkers: number }) => Promise<"clear" | "present" | undefined>;
-  restartAdmission?: ((kind: ReviewLaneClass, surface?: "light" | "light-refill") => boolean) & { readonly heldBy?: string; readonly recycleWait?: true;
+  restartAdmission?: ((kind: ReviewLaneClass, surface?: "light" | "light-refill", lengthMs?: number, outboxBeforePost?: boolean) => boolean) & { readonly heldBy?: string; readonly recycleWait?: true;
     /** W1-T19780: a restart is decided ({@link startEligibilityRefreshes} then asks nothing new). */
     readonly decided?: true };
   /** W1-T11148: the head diff (reviewer's source) and the plan-lane bound's readings; absent: code lane, review-width bound. */
@@ -37510,8 +37516,11 @@ async function runSweepPinned(
       return undefined;
     }
     if (deps.continueReviewAdmissions) {
+      const next = lane.jobs[index];
+      // With no job left nothing starts, so there is no outbox entry to name.
+      const outboxBeforePost = next !== undefined && next.mode.kind === "full-review";
       try {
-        if (!deps.continueReviewAdmissions(lane.cls)) {
+        if (!deps.continueReviewAdmissions(lane.cls, outboxBeforePost)) {
           lane.stop = "review admission continuation gate closed — re-derived next pass";
           return undefined;
         }
@@ -40425,7 +40434,8 @@ async function runSweepLightPassCore(
     : "not admitted this pass: restart latched, and the review would outlast its drain";
   const admitAfterLatch = (pr: OpenPrView): boolean => {
     if (reviewIntakeHeldBy() === undefined
-      && deps.restartAdmission?.(reviewsInPlanLane(pr) ? "plan-review" : "review", "light") !== false) return true;
+      && deps.restartAdmission?.(reviewsInPlanLane(pr) ? "plan-review" : "review", "light", undefined,
+        reviewWritesOutboxEntry(pr)) !== false) return true;
     latchHeld.add(pr.prNumber);
     recordReviewStartRefused(deps, pr, openReviewPickTrace(pr, now), latchHoldReason());
     return false;
@@ -41158,7 +41168,11 @@ async function runSweepLightPassCore(
     const epoch = lightPassRefillEpoch;
     const refillsClosed = (): boolean => lightPassRefillsClosed || epoch !== lightPassRefillEpoch;
     const askedAtAdmit = deps.restartAdmission?.recycleWait === true && recycleRefillDetail() !== undefined;
-    if (providerFloorMet || (!askedAtAdmit && deps.restartAdmission?.("review", "light-refill") === false)) return false;
+    if (providerFloorMet || (!askedAtAdmit && deps.restartAdmission?.("review", "light-refill", undefined,
+      refillTail.some(reviewWritesOutboxEntry)) === false)) return false;
+    // W1-T12275: the latch answered for a review that writes an outbox entry. A head whose review writes none needs its own yes.
+    const latchAdmits = (pr: OpenPrView): boolean => askedAtAdmit || reviewWritesOutboxEntry(pr) ||
+      deps.restartAdmission?.("review", undefined, undefined, false) !== false;
     if (refillHeldForRetirement() || refillHeldForRecycle()) return false;
     // Read the queue only when a lane is actually free, so a refill that admits nothing reads nothing.
     const freeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
@@ -41187,7 +41201,7 @@ async function runSweepLightPassCore(
     const share = reviewExpediteShare(width);
     for (const head of carriedHeadKeys(refillTail, carriesOver)) carriedHeads.add(head);
     const expeditedInFlight = expeditedReviewsInFlight(carriedHeads);
-    const reservable = refillTail.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)));
+    const reservable = refillTail.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)) && latchAdmits(pr));
     if (reservable.length === 0) {
       waitForAnyLane();
       return false;
