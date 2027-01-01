@@ -180,16 +180,33 @@ test("W1-T9813: a restart that fires writes one completed row", async t => {
   await waitFor(() => h.started.length === 1, "the lane never started");
   await h.latch(1);
   h.at(4);
+  h.pause();
+  h.settle("A");
+  await h.tick();
+  h.resume();
+  for (let i = 0; i < 10 && !h.started.includes("B"); i++) await h.tick();
+  assert.ok(h.started.includes("B"), "the pause never lifted");
+  await h.latch(6, 2);
+  h.at(8);
   h.review.resolve();
   h.action.resolve();
   await flush();
-  h.settle("A");
+  h.settle("B");
   assert.equal((await h.daemon).stopReason, "stale");
+  const [withdrawn, fired] = h.step("daemon.freshness_drain.started");
   const completed = h.step("daemon.freshness_drain.completed");
+  const abandoned = h.step("daemon.freshness_drain.abandoned");
+  assert.notEqual(withdrawn!.latched_at, fired!.latched_at);
   assert.equal(completed.length, 1);
-  assert.equal(completed[0]!.latched_at, h.step("daemon.freshness_drain.started")[0]!.latched_at);
-  assert.equal(completed[0]!.duration_ms, 3 * minute);
-  assert.equal(h.step("daemon.freshness_drain.abandoned").length, 0);
+  assert.equal(completed[0]!.latched_at, fired!.latched_at);
+  assert.equal(completed[0]!.duration_ms, 2 * minute);
+  assert.equal(abandoned.filter(row => row.latched_at === fired!.latched_at).length, 0);
+  assert.deepEqual(abandoned.map(row => ({ latched_at: row.latched_at, reason: row.reason })),
+    [{ latched_at: withdrawn!.latched_at, reason: "pause" }]);
+  for (const started of [withdrawn!, fired!]) {
+    assert.equal([...completed, ...abandoned].filter(row => row.latched_at === started.latched_at).length, 1,
+      "each latch has exactly one closing row after the restart fires");
+  }
 });
 
 for (const reason of ["error", "blocked"] as const) {
