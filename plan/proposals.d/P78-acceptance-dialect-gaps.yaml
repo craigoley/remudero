@@ -10,6 +10,10 @@
 # the merge base, each after a full implement run.
 # R166: W1-T20189's comment-count test (#25716) passes on the merge base too, so its review grades the proof as a regression guard only: a third
 # case with no non-regression form to write it in.
+# R169: W1-T20490's recon counts 49 `stale-proof` rows in seven days: filed proofs that already pass at the merge base. Two reviews this cycle report
+# the same of W1-T20492's criterion 3 (#25945) and W1-T20495's criterion 2 (#25967).
+# W1-T20491 (#25955) finds the grep target gap too: `grepProofTargetNamesNoFile` refuses a file with no extension that the task itself will create,
+# such as `Dockerfile`, because a missing target is judged by its name alone.
 id: P78
 title: 'The acceptance dialect lacks a non-regression form, an in-scope grep target and a resolvable unit-test title'
 status: open

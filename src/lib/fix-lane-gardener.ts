@@ -72,7 +72,7 @@ export const OPERATOR_INTERVENTION_HOURS = 4;
  */
 export function fixLaneClassKey(key: string): string {
   return key
-    .replace(/^(commit-refused:fix-round-[a-z-]+):.*$/s, "$1")
+    .replace(/^(commit-refused:(?:fix-round-[a-z-]+|census-rename-dodge)):.*$/s, "$1")
     // The refusal can carry more text after its bracket, such as the repairs a partial round pushed.
     .replace(/^(commit-refused:non-test paths need scope \([a-z-]+):.*$/s, "$1)")
     .replace(/^(stood-down:rung\.needs_design):.*$/s, "$1");
@@ -719,21 +719,26 @@ export interface FixLaneInventory extends Inventory {
   handRepairs?: HandRepairBook;
 }
 
+/** What held a pull request at a moment, in the words of its newest sweep row: the row an action's class is read from. */
+const heldAt = (rows: readonly LedgerRecord[], at: number): string => {
+  const row = rows.findLast(r => tsOf(r) <= at);
+  return `the pull request was held by ${String(row?.blocker ?? "nothing on record")}${row?.reason ? `: ${String(row.reason).split("\n", 1)[0]!.slice(0, 200)}` : ""}`;
+};
+
 /** W1-T19795: a hand push whose change is known is a cause of its own. Charged to the last defect before it, as it was until
  *  then, it raised the price of a class that may have nothing to do with what the hand had to do. */
 function interventionCauseOf(events: readonly DefectEvent[], sweeps: ReadonlyMap<number, readonly LedgerRecord[]>, i: OperatorIntervention,
-  laneOf: (pr: number) => readonly LedgerRecord[]): { cause?: DefectEvent; key: string; repair?: string } {
+  laneOf: (pr: number) => readonly LedgerRecord[]): { cause?: DefectEvent; key: string; repair?: string; held?: string } {
   const at = Date.parse(i.at);
   if (i.kind === "push" && i.change !== undefined) {
     const lane = laneBefore(laneOf(i.pr), at), files = i.evidence?.files ?? [];
-    const red = (sweeps.get(i.pr) ?? []).findLast(r => tsOf(r) <= at);
     return { key: handRepairKey(i.change, lane), repair: `${i.detail} by hand, changing ${i.change} (${files.slice(0, 5).join(", ")}${files.length > 5 ? ", …" : ""}); ` +
-      `before it, ${lane}; the pull request was held by ${String(red?.blocker ?? "nothing on record")}${red?.reason ? `: ${String(red.reason).split("\n", 1)[0]!.slice(0, 200)}` : ""}` };
+      `before it, ${lane}; ${heldAt(sweeps.get(i.pr) ?? [], at)}` };
   }
   const handBuild = i.kind === HAND_BUILD_ACTION;
   const cause = handBuild ? undefined : events.findLast(e => e.pr === i.pr && i.pr > 0 && e.at <= at);
   const key = cause?.key ?? (handBuild ? i.cause_class : undefined) ?? prCauseClass(sweeps.get(i.pr) ?? [], i.pr, at);
-  return { cause, key };
+  return { cause, key, ...(cause === undefined && !handBuild ? { held: heldAt(sweeps.get(i.pr) ?? [], at) } : {}) };
 }
 
 /** Builds the fix-lane episodes (one per defect event, plus the fix-lane-owned sweep blockers) and runs the shared ladder. */
@@ -761,10 +766,10 @@ export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Para
   const list = classified.filter(({ i }) => i.kind !== HAND_BUILD_ACTION);
   const episodes: Episode[] = [];
   const weight = new Map<DefectEvent, number>();
-  const standalone: Array<{ i: OperatorIntervention; key: string; repair?: string }> = [];
-  for (const { i, cause, key, repair } of list) {
+  const standalone: Array<{ i: OperatorIntervention; key: string; repair?: string; held?: string }> = [];
+  for (const { i, cause, key, repair, held } of list) {
     if (cause) weight.set(cause, (weight.get(cause) ?? 0) + 1);
-    else standalone.push({ i, key, repair });
+    else standalone.push({ i, key, repair, held });
     byClass.set(key, (byClass.get(key) ?? 0) + 1);
   }
   const recorded = new Map(records.flatMap(r => { const row = interventionFromLedgerRow(r); return row ? [[interventionKey(row), row] as const] : []; }));
@@ -784,12 +789,12 @@ export function fixLaneInventoryOf(records: readonly LedgerRecord[], tasks: Para
     const charge: Charge = { pr: e.pr, key: e.key, start: e.at, end, hours, reason: e.evidence, owner: "fix-lane" };
     episodes.push({ pr: e.pr, key: e.key, owner: "fix-lane", start: e.at, end, outcome: "cleared", eligible: true, charges: [charge] });
   }
-  for (const { i, key, repair } of standalone) {
+  for (const { i, key, repair, held } of standalone) {
     // expiring-fixture: exempt -- `now` only caps the span; intervention fixtures pass a fixed now, so no outcome ages with the calendar.
     const at = Date.parse(i.at);
     // The wait after a hand repair is not its cost: the repair ended it.
     const end = repair !== undefined ? at : Math.min(Math.max(at, terminal.get(i.pr) ?? at), now);
-    const charge: Charge = { pr: i.pr, key, start: at, end, hours: (end - at) / HOUR + OPERATOR_INTERVENTION_HOURS, reason: repair ?? `${i.actor}: ${i.detail}`, owner: "fix-lane",
+    const charge: Charge = { pr: i.pr, key, start: at, end, hours: (end - at) / HOUR + OPERATOR_INTERVENTION_HOURS, reason: repair ?? `${i.actor}: ${i.detail}; ${held}`, owner: "fix-lane",
       ...(repair !== undefined ? { files: i.evidence?.files ?? [] } : {}) };
     episodes.push({ pr: i.pr, key, owner: "fix-lane", start: at, end, outcome: "cleared", eligible: true, charges: [charge] });
   }
@@ -1342,6 +1347,21 @@ function promptLessonsShadow(deps: GardenerDeps, readTranscripts: PromptLessonRe
   }
 }
 
+/**
+ * W1-T16509: the fields of a ladder line that a reader of a `fix-lane.scorecard` row reads. The gardener overseer reads a line's
+ * cause, state and price (`gardener-overseer.ts` PRICE_LINE_FIELDS); a refused line's `reason` is the record that its filing was
+ * refused (W1-T20379). No reader reads a line's rung, origin or effect, and the effect of a remedy in flight was most of the 28
+ * of the 51 KB that a ladder was in a scorecard row on 2026-12-31. The garden's own report is written from the inventory, not the row.
+ */
+const SCORECARD_LADDER_FIELDS = ["cause", "key", "state", "minutes", "hours", "reason"] as const;
+
+/** The scorecard row of a pass, its ladder lines cut to {@link SCORECARD_LADDER_FIELDS}. Every other field is kept whole. */
+function fixLaneScorecardRow(card: Record<string, unknown>): Record<string, unknown> {
+  if (!Array.isArray(card.ladder)) return card;
+  return { ...card, ladder: card.ladder.map((line: Record<string, unknown>) =>
+    Object.fromEntries(SCORECARD_LADDER_FIELDS.filter(field => line[field] !== undefined).map(field => [field, line[field]]))) };
+}
+
 /** The fix-lane garden: once per UTC day, clusters the lane's defects and files one remedy for the top-priced class. */
 export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
   const clock = deps.clock ?? systemClock;
@@ -1391,7 +1411,7 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
     shadowInputs.set(inventory, readTranscripts);
     return inventory;
   };
-  return ladderGardenSpec(deps, {
+  const spec = ladderGardenSpec(deps, {
     kind: FIX_LANE_LADDER, sources, bucket: c => Math.floor(c.now() / DAY),
     inventory: (_fileable, refusedAt) => {
       if (ops.needed()) return ops.unavailable("ops-async-read-required");
@@ -1446,4 +1466,5 @@ export function fixLaneGardenSpec(deps: GardenerDeps, sources: FixLaneSources) {
       writeFileSync(join(deps.stateDir, FIXLANE_REPORT_FILE), summaryOf(full, now) + promptLessonsShadow(deps, shadowInputs.get(inv)!));
     },
   });
+  return { ...spec, scorecard: (...read: Parameters<typeof spec.scorecard>) => fixLaneScorecardRow(spec.scorecard(...read)) };
 }

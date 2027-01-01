@@ -485,3 +485,29 @@ test("W1-T17575 criterion 2: an all-same-class queue fires on its oldest entry w
   assert.equal(d.fire && d.feedbackId, "incident-aaaaaaaaaaaaaaaa", d.reason);
   assert.doesNotMatch(d.reason, /precedes later classes/);
 });
+
+test("W1-T20429: the daemon's triage takes a newer alarm first, then the oldest ordinary report, then the next alarm", async () => {
+  const { root, config } = w1t17575Root([["incident-b0", "2026-12-01T00:00:00.000Z"], ["incident-b1", "2026-12-02T00:00:00.000Z"]]);
+  const dir = join(root, "plan", "feedback");
+  for (const [id, day] of [["incident-a0", "18"], ["incident-a1", "19"]]) {
+    writeFileSync(join(dir, `${id}.yaml`), `id: ${id}\nts: 2026-12-${day}T00:00:00.000Z\nstatus: new\nraw_text: |-\n  Incident\n  Classification: invariant.serve-cpu-budget\n`);
+  }
+  let now = new Date("2026-12-20T21:00:00.000Z");
+  const taken: string[] = [];
+  const hooks = buildAutoTriageDaemonHooks({ config, feedbackRoot: root, now: () => now, ratifications: new Map(),
+    policy: policyFixture({ enabled: true, minIntervalMinutes: 1, maxPerDay: 50 }),
+    runTriage: async (id: string) => { taken.push(id); rmSync(join(dir, `${id}.yaml`)); return 0 as never; } } as never);
+  try {
+    for (let i = 0; i < 4; i++) {
+      const d = await hooks.checkAutoTriage({ deferralPending: true, dispatchCount: 1, laneBudget: 1 });
+      assert.equal(d.fire, true, d.reason);
+      if (!d.fire) return;
+      if (i === 0) assert.match(d.reason, /core's own alarms and ordinary reports take turns/);
+      await hooks.runAutoTriage(d.feedbackId);
+      now = new Date(now.getTime() + 10 * 60_000);
+    }
+    assert.deepEqual(taken, ["incident-a0", "incident-b0", "incident-a1", "incident-b1"]);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

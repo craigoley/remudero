@@ -427,6 +427,8 @@ export interface QueueJudgeAnswerReading {
   moves: JudgeMove[];
   /** Rows the judge wrote that are not a move: refused one by one, the rest of the answer still stands (W1-T12028). */
   malformedRows: Array<{ index: number; id: string | undefined; field: string }>;
+  /** What each malformed row held at its field, in the same order: a kind such as "missing" or "string", never its text. */
+  malformedKinds: string[];
   shape?: QueueJudgeAnswerShape;
 }
 
@@ -464,6 +466,12 @@ function malformedMoveField(v: Record<string, unknown>): string | undefined {
   return undefined;
 }
 
+/** What a malformed row holds at `field`: its kind, never its text. */
+function malformedValueKind(row: unknown, field: string): string {
+  const value = field === "row" ? row : field.split(".").reduce<unknown>((v, key) => (v as Record<string, unknown>)[key], row);
+  return value === undefined ? "missing" : value === null ? "null" : Array.isArray(value) ? "array" : typeof value;
+}
+
 /**
  * Reads a judge's answer (W1-T12028). OBSERVED 2026-11-06 to 11-10: 12 queue-judge passes failed on "malformed judge
  * answer" beside 14 predictions, and the ledger held nothing about why. An answer with prose around its JSON is read,
@@ -471,23 +479,24 @@ function malformedMoveField(v: Record<string, unknown>): string | undefined {
  */
 export function readQueueJudgeAnswer(text: string): QueueJudgeAnswerReading {
   const parsed = judgeAnswerJson(text);
-  if (parsed === undefined) return { moves: [], malformedRows: [], shape: "not-json" };
+  if (parsed === undefined) return { moves: [], malformedRows: [], malformedKinds: [], shape: "not-json" };
   const value = parsed.value;
   const list = Array.isArray(value) ? value : value && typeof value === "object" ? (value as Record<string, unknown>).moves : undefined;
-  if (!Array.isArray(list)) return { moves: [], malformedRows: [], shape: "no-moves-list" };
+  if (!Array.isArray(list)) return { moves: [], malformedRows: [], malformedKinds: [], shape: "no-moves-list" };
   const moves: JudgeMove[] = [];
   const malformedRows: QueueJudgeAnswerReading["malformedRows"] = [];
+  const malformedKinds: string[] = [];
   list.forEach((m, index) => {
-    if (!m || typeof m !== "object" || Array.isArray(m)) { malformedRows.push({ index, id: undefined, field: "row" }); return; }
+    if (!m || typeof m !== "object" || Array.isArray(m)) { malformedRows.push({ index, id: undefined, field: "row" }); malformedKinds.push(malformedValueKind(m, "row")); return; }
     const v = m as Record<string, unknown>;
     const field = malformedMoveField(v);
-    if (field !== undefined) { malformedRows.push({ index, id: typeof v.id === "string" ? v.id : undefined, field }); return; }
+    if (field !== undefined) { malformedRows.push({ index, id: typeof v.id === "string" ? v.id : undefined, field }); malformedKinds.push(malformedValueKind(v, field)); return; }
     const o = v.expected_outcome as Record<string, unknown>;
     moves.push({ id: v.id as string, priority: v.priority as number, reason: (v.reason as string).replace(/\s+/g, " ").trim(), evidence: v.evidence as string[],
       expected_cost_of_delay: v.expected_cost_of_delay as number,
       expected_outcome: { unblocks_tasks: o.unblocks_tasks as string[], ends_incidents: o.ends_incidents as string[], unsticks_prs: o.unsticks_prs as number[], starts_within: o.starts_within as number } });
   });
-  return { moves, malformedRows };
+  return { moves, malformedRows, malformedKinds };
 }
 
 /**
@@ -823,7 +832,11 @@ export function fitJudgePrompt(packs: readonly EvidencePack[], records: readonly
   return { prompt: judgePrompt(kept, records, bound), kept, leftOut: byPriority.slice(n) };
 }
 
-const START_WINDOW_INSTRUCTION = "In expected_outcome, give starts_within as a positive number of hours.";
+/** The whole shape of an answer. Placeholders, never sample values a judge could copy as its estimate. */
+const ANSWER_SHAPE = '{"moves":[{"id":"<task id>","priority":<number>,"reason":"<one line>","evidence":["<facts[].ref>"],"expected_cost_of_delay":<number, 0 or more>,"expected_outcome":{"starts_within":<your estimate in hours, a number above 0>,"unblocks_tasks":[],"ends_incidents":[],"unsticks_prs":[]}}]}';
+/** The one sentence a retry replaces, so a retry keeps the same evidence and is never longer than the prompt it repeats. */
+const START_WINDOW_INSTRUCTION = "In expected_outcome, give starts_within as a positive number of hours: your own estimate of how soon the task starts, as a plain number and never as text, null or 0. No task lists a value for it, so there is nothing to copy. A move that lacks it, or lacks any other key shown above, is refused.";
+const malformedRetry = (fields: ReadonlySet<string>): string => `Retry: ${[...fields].join(", ")} did not have that shape.`;
 
 export function judgePrompt(packs: readonly EvidencePack[], records: readonly ClassRecordReport[], bound: BoundReport): string {
   const record = records.map((r) => `${r.class}: ${r.hits} hit(s), ${r.misses} miss(es), ${r.notRanking} not_ranking; posterior mean ${r.mean.toFixed(2)} against the prior ${r.priorMean.toFixed(2)}; allowance ${r.allowance}${r.shadow ? "; in shadow (no PR opens until hits earn it back)" : ""}`).join("\n");
@@ -843,12 +856,15 @@ export function judgePrompt(packs: readonly EvidencePack[], records: readonly Cl
     'Answer with one JSON object containing a "moves" array. Use {"moves":[]} if no move is justified.',
     "A move id must be copied from the top-level id of a JSON object under QUEUED TASKS in this prompt. IDs mentioned only in facts or allowed_outcomes.unblocks_tasks are evidence, not move targets. Do not invent IDs or target tasks omitted from this prompt; if none of the listed tasks merits a move, return {\"moves\":[]}.",
     "Each move needs the task's exact string id, numeric priority, nonempty one-line reason, evidence array of ref strings, numeric expected_cost_of_delay (at least 0), and an expected_outcome object.",
-    `${START_WINDOW_INSTRUCTION} For each of unblocks_tasks, ends_incidents, and unsticks_prs, look up the matching allowed_outcomes array in the JSON object whose top-level id equals the move id. Copy only justified elements, preserving their JSON types.`,
+    `For each of unblocks_tasks, ends_incidents, and unsticks_prs, look up the matching allowed_outcomes array in the JSON object whose top-level id equals the move id. Copy only justified elements, preserving their JSON types.`,
     "If an allowed_outcomes array is empty, the matching expected_outcome array must be empty. Also use [] if none of its elements is justified.",
     "Do not copy task IDs, incident fingerprints, or PR numbers from titles, facts, or other task packs into expected_outcome. Before returning a move, check each claimed value against its matching array on that move's task.",
     "",
     "QUEUED TASKS, one JSON object per line:",
     ...packs.map(packLine),
+    // W1-T20449: last, after every task: with only the start window named and tens of thousands of tokens above it, the judge left it out.
+    `END OF QUEUED TASKS. Every key of this shape is required in every move: ${ANSWER_SHAPE}`,
+    START_WINDOW_INSTRUCTION,
   ].join("\n");
 }
 
@@ -1013,15 +1029,14 @@ export async function queueJudgeInventory(sources: QueueJudgeSources, deps: Pick
       deps.log(UNAVAILABLE_STEP, { reason: "the judge's answer was not the strict JSON shape; nothing is written and it is asked again", shape: reading.shape, answer_chars: answer.length });
       throw new QueueJudgeUnavailableError("malformed judge answer");
     }
-    const malformed = reading.malformedRows.map((r) => ({ id: r.id, reason: `malformed row ${r.index}: ${r.field}` }));
-    for (const r of malformed) deps.log("queue_judge.row_refused", { ...(r.id !== undefined ? { task_id: r.id } : {}), reason: r.reason });
+    const malformed = reading.malformedRows.map((r, i) => ({ id: r.id, reason: `malformed row ${r.index}: ${r.field}`, got: reading.malformedKinds[i] }));
+    for (const r of malformed) deps.log("queue_judge.row_refused", { ...(r.id !== undefined ? { task_id: r.id } : {}), reason: r.reason, got: r.got });
     return { ...reading, malformed };
   };
   let reading = await ask(fit.prompt);
-  if (reading.moves.length === 0 && reading.malformedRows.length > 0 &&
-      reading.malformedRows.every((r) => r.field === "expected_outcome.starts_within")) {
-    // Replace the instruction in place to keep the same evidence and stay within the prompt bound.
-    reading = await ask(fit.prompt.replace(START_WINDOW_INSTRUCTION, 'Retry: expected_outcome.starts_within must be numeric hours > 0.'));
+  if (reading.moves.length === 0 && reading.malformedRows.length > 0) {
+    // One retry, naming every field that was wrong. Replace the instruction in place to keep the same evidence and stay within the prompt bound.
+    reading = await ask(fit.prompt.replace(START_WINDOW_INSTRUCTION, malformedRetry(new Set(reading.malformedRows.map((r) => r.field)))));
   }
   const { moves: proposed, malformed } = reading;
   const checked = checkMoves(proposed, packs, judged);

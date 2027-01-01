@@ -181,7 +181,7 @@ test("W1-T18879 criterion 5: the scorecard row keeps its existing top-level keys
   assert.equal(events.length, 1);
   const row = events[0]!;
   assert.equal(row.step, "ci-friction.scorecard");
-  assert.deepEqual(Object.keys(row.fields).sort(), ["causes", "mode", "priced", "repository", "total_minutes"]);
+  assert.deepEqual(Object.keys(row.fields).sort(), ["causes", "mode", "priced", "priced_minutes", "repository", "total_minutes"]);
   assert.deepEqual([row.fields.repository, row.fields.mode, row.fields.causes, row.fields.total_minutes], ["acme/repo", "shadow", 1, 2]);
   const [priced] = row.fields.priced as Array<Record<string, unknown>>;
   assert.deepEqual(priced?.sources, [{ pr: 42, pr_url: prUrl, head_sha: head, job_ids: ["1234"] }]);

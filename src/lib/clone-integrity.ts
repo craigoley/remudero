@@ -1,6 +1,7 @@
-import { readFile, readdir, realpath, stat } from "node:fs/promises";
+import { readFile, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
+import { acquireDrainLock, DrainLockError, type DrainLockHandle } from "./drain-lock.js";
 import { escalateAsync, NEEDS_HUMAN_LABEL, type AsyncIssueGateway } from "./escalate.js";
 import { parseInflightLockInfo } from "./inflight-lock.js";
 import { execFileRouted } from "./spawn-helper.js";
@@ -59,6 +60,7 @@ const ATTRIBUTION_BUDGET_MS = 120_000;
 const FETCH_BUDGET_MS = 120_000;
 const OID = "[0-9a-f]{40}(?:[0-9a-f]{24})?";
 const MISSING = new RegExp(`^(?:missing | {2,}to )\\s*(blob|tree|commit|tag|unknown) (${OID})(?: \\((.*)\\))?$`);
+const UNLISTED_TIP = new RegExp(`: invalid (?:sha1 pointer|reflog entry) (${OID})$`);
 const ORIGIN = "refs/remotes/origin/";
 
 async function runGit(dir: string, args: readonly string[], budgetMs: number): Promise<GitReading> {
@@ -162,11 +164,81 @@ function objectAt(object: MissingObject, from: string, root: string, ref?: strin
   return { oid: object.oid, type: object.type, ref, name };
 }
 
+/**
+ * True when every object a scan reported missing or unlisted is in the store now, and Git's only complaints were about those objects. The scan lists the
+ * store's objects first and reads refs minutes later, so a commit another lane makes in between reads as missing (2026-12-31).
+ */
+async function arrivedDuringScan(git: RunGit, dir: string, scan: GitReading, objects: readonly MissingObject[]): Promise<boolean> {
+  const complaints = `${scan.stdout}\n${scan.stderr}`.split("\n").filter((line) => line.trim());
+  // A ref whose commit the scan did not list is "invalid" to it, with or without a `missing` line for the commit.
+  const oids = new Set([...objects.map(({ oid }) => oid), ...complaints.flatMap((line) => UNLISTED_TIP.exec(line)?.[1] ?? [])]);
+  if (oids.size === 0 || !complaints.every((line) => [...oids].some((oid) => line.includes(oid)))) return false;
+  for (const oid of oids) {
+    if ((await git(dir, ["cat-file", "-e", oid], 10_000)).code !== 0) return false;
+  }
+  return (await readTips(git, dir, [...oids])) === undefined;
+}
+
+/** Reads the commits at `tips` and every tree and blob they check out, never their history. Undefined when all are present, else Git's words. */
+async function readTips(git: RunGit, dir: string, tips: readonly string[]): Promise<string | undefined> {
+  const reading = await git(dir, ["rev-list", "--objects", "--no-walk", "--missing=print", ...tips], ATTRIBUTION_BUDGET_MS);
+  if (reading.code !== 0 || reading.stderr.trim()) return gitWords(reading);
+  const absent = reading.stdout.split("\n").filter((line) => line.startsWith("?"));
+  return absent.length ? `missing ${absent.slice(0, 20).map((line) => line.slice(1)).join(", ")}` : undefined;
+}
+
+/** Whether this lane can check out what it needs: the seconds-long check a build makes while it holds the checkout lock (W1-T20453). */
+export async function neededRefsReadable(dir: string, neededRefs: readonly string[], deps: IntegrityScanOptions = {}): Promise<boolean> {
+  const git = deps.runGit ?? runGit;
+  const listed = await git(dir, ["for-each-ref", "--format=%(objectname)", ...neededRefs], 10_000);
+  const tips = listed.stdout.split("\n").filter(Boolean);
+  return listed.code === 0 && !listed.stderr.trim() && tips.length > 0 && (await readTips(git, dir, tips)) === undefined;
+}
+
+type StoreScan = { host: string; kind: Preflight["kind"]; reason?: string };
+
+export async function lastStoreScan(path: string): Promise<StoreScan | undefined> {
+  try {
+    const scan = JSON.parse(await readFile(path, "utf8")) as StoreScan;
+    return scan.host === hostname() && ["clean", "missing", "unreadable"].includes(scan.kind) ? scan : undefined;
+  } catch {
+    // Absent or torn reads as "not scanned", which makes a scan due; it never reads as clean.
+    return undefined;
+  }
+}
+
+/**
+ * The full scan of a store, once for each container that has not read it clean. It takes minutes, so the lane that finds it due runs it before it
+ * asks for the checkout lock, and every other lane goes on (W1-T20453).
+ */
+export async function scanStoreWhenDue(dir: string, scanPath: string, deps: IntegrityRepairOptions): Promise<void> {
+  if ((await lastStoreScan(scanPath))?.kind === "clean") return;
+  let claim: DrainLockHandle;
+  try {
+    claim = acquireDrainLock(`${scanPath}.lock`);
+  } catch (error) {
+    if (error instanceof DrainLockError) return; // another lane is scanning
+    throw error;
+  }
+  try {
+    if ((await lastStoreScan(scanPath))?.kind === "clean") return;
+    const startedAt = performance.now();
+    let reading = await cloneIntegrityPreflight(dir, deps);
+    if (reading.kind === "missing") reading = await repairMissingObjects(reading, deps);
+    const reason = reading.kind === "clean" ? undefined : deps.scrub?.(reading.reason) ?? reading.reason;
+    deps.log("clone_integrity.scanned", { kind: reading.kind, ms: Math.round(performance.now() - startedAt), reason });
+    await writeFile(scanPath, JSON.stringify({ host: hostname(), kind: reading.kind, reason } satisfies StoreScan));
+  } finally {
+    claim.release();
+  }
+}
+
 export async function cloneIntegrityPreflight(dir: string, deps: IntegrityScanOptions = {}): Promise<Preflight> {
   const git = deps.runGit ?? runGit;
   const scan = await git(dir, FSCK, FSCK_BUDGET_MS);
   const objects = missingObjects(scan);
   if (scan.code === 0 && !scan.stderr.trim() && !scan.stdout.trim()) return { kind: "clean" };
+  if (scan.code >= 0 && await arrivedDuringScan(git, dir, scan, objects)) return { kind: "clean" };
   if (scan.code < 0 || objects.length === 0) return { kind: "unreadable", reason: gitWords(scan) };
 
   const common = await git(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 10_000);

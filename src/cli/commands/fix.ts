@@ -1,4 +1,5 @@
 /** The fix verb and its exclusive helpers, moved from the entrypoint (W1-T9337). */
+import { measurementReportLines } from "../../lib/build-measurement.js";
 import { catalogTaskContract, findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult, type CatalogTaskContract } from "../../lib/task-lookup.js";
 import { planDestinationRepository } from "../../lib/plan-destination.js";
 import { GENERIC_EXIT_CODE, RmdError } from "../../lib/errors.js";
@@ -116,7 +117,7 @@ import { fleetAdmissionHold } from "../../lib/fleet-control.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, WorktreePointerRefusedError } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
 import { recordInstrumentGrantShadow } from "../../lib/instrument-grant.js";
-import { declaredGateGrants, gateGrantFile, gateLooseningRefusal, isGateJudgedPath, mergedJudgeSettled, readPrConversation, type PrConversation } from "../../lib/fix-round-gate-loosening.js";
+import { declaredCommentGrants, declaredGateGrants, gateGrantFile, gateLooseningRefusal, isGateJudgedPath, mergedJudgeSettled, readPrConversation, type PrConversation } from "../../lib/fix-round-gate-loosening.js";
 import type { MergeConflictEvidence } from "../../lib/merge-state.js";
 import { runStepsAsync, runStepsSync } from "../../lib/git-push.js";
 import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS, judgeResolutionKeepsThePr, RESOLUTION_EMPTIED_DIFF_REASON } from "../../lib/fix-fence.js";
@@ -196,6 +197,9 @@ export interface FixCommandHost {
   readonly readWorktreeHeadReflog: RunTaskCommandHost["readWorktreeHeadReflog"];
   readonly requeueActionsJobSteps: HostFn;
   readonly spawnFixWorkerBounded: RunTaskCommandHost["spawnFixWorkerBounded"];
+  /** W1-T20472: the observer that writes one repair worker's worker.activity rows. */
+  readonly fixWorkerActivityObserver: (at: { ledgerPath: string; runId: string; taskId: string }, spawn: SpawnWorkerArgs,
+    assignment: () => WorkerAssignment | undefined) => NonNullable<SpawnWorkerArgs["streamObserver"]>;
   readonly startShellLessMergeConflictMerge: RunTaskCommandHost["startShellLessMergeConflictMerge"];
   readonly updatePrBodyViaGh: HostFn;
   readonly dispatchBodyProofRepair: HostFn;
@@ -3545,13 +3549,29 @@ async function priorFixDispatchHold(opts: FixRungOptions, host: FixCommandHost):
     : `could not verify the prior abandoned fix worker is gone: ${marker.unreadable}` };
 }
 
+type WorkerAssignment = Parameters<NonNullable<SpawnWorkerArgs["onSelectionAssignment"]>>[0];
+
 /** W1-T15758: the bounded spawn, whose abandonment row also names the PR and the worker's last activity, for
- *  {@link priorFixDispatchHold}. */
+ *  {@link priorFixDispatchHold}. W1-T20472: each event also goes to the build's activity sensor until the spawn settles. */
 function spawnFixWorkerWithActivity(opts: FixRungOptions, host: FixCommandHost): FixCommandHost["spawnFixWorkerBounded"] {
   const subject = { branch: opts.branch, pr_url: opts.prUrl };
   return async (deps, args, ctx) => {
     let abandoned = false;
     let lastActivityMs: number | undefined;
+    let assignment: WorkerAssignment | undefined;
+    let recordActivity: SpawnWorkerArgs["streamObserver"];
+    const record: NonNullable<SpawnWorkerArgs["streamObserver"]> = (event) => {
+      try {
+        recordActivity?.(event);
+      } catch (error) {
+        // Telemetry never fails a repair.
+        stopRecording(error);
+      }
+    };
+    const stopRecording = (error: unknown): void => {
+      recordActivity = undefined;
+      opts.deps.say(`fix: this worker's later tool calls are not recorded: ${String((error as Error)?.message ?? error)}`);
+    };
     const noteAbandonment = (fields: Record<string, unknown>) => {
       abandoned = true;
       deps.log(FIX_SPAWN_ABANDONED, { ...subject, ...fields, last_activity_ms: lastActivityMs ?? systemClock.now() });
@@ -3559,13 +3579,26 @@ function spawnFixWorkerWithActivity(opts: FixRungOptions, host: FixCommandHost):
     const track: NonNullable<SpawnWorkerArgs["streamObserver"]> = (event) => {
       lastActivityMs = event.tsMs;
       args.streamObserver?.(event);
+      record(event);
       if (abandoned) deps.log(FIX_SPAWN_LATE_ACTIVITY, { ...subject, run_id: ctx.runId, task_id: ctx.taskId, last_activity_ms: lastActivityMs });
     };
     try {
-      // A follow-up spawn without an observer keeps its provider's default.
+      recordActivity = host.fixWorkerActivityObserver({ ledgerPath: opts.deps.ledgerPath, runId: ctx.runId, taskId: ctx.taskId }, args, () => assignment);
+    } catch (error) {
+      // An observer that cannot start never stops the repair it would have watched.
+      stopRecording(error);
+    }
+    try {
       return await host.spawnFixWorkerBounded({ ...deps,
         log: (step, fields) => step === FIX_SPAWN_ABANDONED ? noteAbandonment(fields ?? {}) : deps.log(step, fields),
-      }, ctx.fixRound || args.streamObserver ? { ...args, streamObserver: track } : args, ctx);
+      }, {
+        ...args,
+        streamObserver: ctx.fixRound || args.streamObserver ? track : record,
+        onSelectionAssignment: (selected) => {
+          assignment = selected;
+          args.onSelectionAssignment?.(selected);
+        },
+      }, ctx);
     } catch (error) {
       if (!(error instanceof WorkerAbandonedError)) throw error;
       const { evidence } = error;
@@ -3573,6 +3606,8 @@ function spawnFixWorkerWithActivity(opts: FixRungOptions, host: FixCommandHost):
       noteAbandonment({ run_id: ctx.runId, task_id: ctx.taskId, reason: error.message, reason_class: error.reasonClass,
         elapsed_ms: evidence.elapsedMs, bound_ms: evidence.boundMs });
       throw error;
+    } finally {
+      recordActivity = undefined; // a worker that outlives its round writes only the late-activity rows above
     }
   };
 }
@@ -4409,6 +4444,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       // W1-T17632: a filed task's declared files: entry grants its own non-security gate paths; the operator's typed grant
       // still covers the rest, and a run-unfiled PR (whose files are its own diff) gets no declared grant.
       grantedPaths: async () => [...((await unfiledGrantNow())?.paths ?? []), ...(unfiledScope ? [] : declaredGateGrants(opts.task.files))],
+      commentGrants: unfiledScope ? [] : declaredCommentGrants(opts.task.files),
       unjudged: (why) => deps.log("fix.gate_read_error", { site, read: "round_candidate", error: why }),
       mainCarried: gateMainCarried,
       judgedElsewhere: (files) => mergedJudgeSettled({ files, worktree: opts.worktreePath, roundStartSha: gateRoundStartSha,
@@ -6580,12 +6616,18 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const declaredGatePaths = declaredGateGrants(roundDeclaredFiles());
     const protectedGatePaths = (roundDeclaredFiles() ?? []).filter(path =>
       isGateJudgedPath(path) && !declaredGatePaths.includes(path));
+    const commentOnlyPaths = unfiledScope ? [] : declaredCommentGrants(roundDeclaredFiles());
     const prompt = [
       ...(protectedGatePaths.length > 0 ? [
         `PROTECTED GATE PATHS: ${protectedGatePaths.join(", ")}. Listing these paths in files: does not grant ` +
         `permission to change their gates. Without an existing exact-path operator grant or an applicable merged ` +
         `self-serve judge, do not loosen them. If the requested repair requires such a change, report ` +
         `FIX_OUTCOME: NEEDS_DESIGN naming the protected path and required authorization, and save no unauthorized edit.`,
+      ] : []),
+      ...(commentOnlyPaths.length > 0 ? [
+        `COMMENT EDITS ALLOWED: ${commentOnlyPaths.join(", ")}. This task declares the file, so you may repair its ` +
+        `comments without a grant. Leave every line of code as it is, and add or move no comment that a tool obeys, ` +
+        `such as @ts-expect-error or diff-cov. The push is refused otherwise.`,
       ] : []),
       renderFixPrompt({
         harnessCommits: fixHarnessOwnsGit,
@@ -6613,6 +6655,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       ...(ledgerEvidenceBlock ? ["", "# LEDGER EVIDENCE", ledgerEvidenceBlock] : []),
       ...(githubEvidenceBlock ? ["", "# GITHUB EVIDENCE", githubEvidenceBlock] : []),
       ...(codeMapLine ? ["", "# CODE MAP", codeMapLine] : []),
+      ...measurementReportLines(opts.task.design),
       ...(scopeRecoveryEvidence ? [scopeRecoveryEvidence] : []),
       ...(reproductionReview && reproduction && priorReproduction
         ? [renderFixReproductionRequired(priorReproduction.decision, reproductionReview)] : []),
@@ -7966,6 +8009,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       worktreePath: opts.worktreePath,
       log: deps.log,
       say: deps.say,
+      measurement: { stateDir: dirname(deps.ledgerPath), taskId: opts.task.id, worker: fixResult },
     };
     host.harvestFollowupsFromReport(workerTranscript(fixResult), harvestContext);
 

@@ -36,7 +36,7 @@ const LADDER: CapabilityLadder = {
   codex: {
     economy: { low: ["gpt-econ"], medium: ["gpt-econ"], high: ["gpt-econ"] },
     balanced: { low: ["gpt-bal"], medium: ["gpt-bal"], high: ["gpt-bal"] },
-    frontier: { low: ["gpt-5.6-sol", "gpt-5.5"], medium: ["gpt-5.6-sol", "gpt-5.5"], high: ["gpt-5.6-sol", "gpt-5.5"] },
+    frontier: { low: ["fixture-frontier", "fixture-frontier-backup"], medium: ["fixture-frontier", "fixture-frontier-backup"], high: ["fixture-frontier", "fixture-frontier-backup"] },
   },
 };
 
@@ -66,7 +66,7 @@ test("resolveCodexCapability reports an unreadable capability table as a DISTINC
 test("selectCodexModel marks modelDecision.capabilityFallbackReason ONLY when the table is unavailable, naming the requested model and the candidate list taken", () => {
   const models: CodexModelInfo[] = [
     { id: "gpt-5.6-terra", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] },
-    { id: "gpt-5.5", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] },
+    { id: "fixture-frontier-backup", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] },
   ];
   const config = { claudeBin: "/unused", root: "/tmp", workerProviders: { enabled: ["codex"] as Array<"codex"> } };
 
@@ -75,7 +75,7 @@ test("selectCodexModel marks modelDecision.capabilityFallbackReason ONLY when th
   assert.equal(fallback.modelDecision?.capabilityFallbackReason, "capability-table-unavailable");
   assert.equal(fallback.modelDecision?.requestedModel, "claude-opus-5");
   assert.equal(fallback.modelDecision?.requestedCapability, "balanced", "the exact silent downgrade: frontier resolves to balanced");
-  assert.deepEqual(fallback.modelDecision?.mappedCandidates, ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"]);
+  assert.deepEqual(fallback.modelDecision?.mappedCandidates, ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"]);
 
   // A loaded table that simply has no row for this model takes the SAME "balanced" default, but
   // carries no fallback reason — the documented, intended case this must stay distinct from.
@@ -171,7 +171,7 @@ test("a Codex worker whose capability table is unreadable still spawns (fail-sof
     "balanced",
     "a frontier lane silently served under 'balanced' is exactly the defect W1-T3097 reports",
   );
-  assert.deepEqual(result.codexCapabilityFallback?.candidates, ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"]);
+  assert.deepEqual(result.codexCapabilityFallback?.candidates, ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"]);
   assert.ok(result.codexCapabilityFallback?.searchedPaths.length > 0, "names where the table was looked for");
 
   // Criterion 2: a ledger ROW, not merely a field nobody reads — a console-carried JSON line naming
@@ -188,7 +188,7 @@ test("a Codex worker whose capability table is unreadable still spawns (fail-sof
   assert.ok(ledgerEvent, "the fallback must be reported as a ledger row, never silent");
   assert.equal(ledgerEvent?.requested_model, "claude-opus-5");
   assert.equal(ledgerEvent?.capability_used, "balanced");
-  assert.deepEqual(ledgerEvent?.candidates, ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"]);
+  assert.deepEqual(ledgerEvent?.candidates, ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"]);
 
   // Criterion 4: the SAME evidence rides the shared per-call ledger telemetry every worker/brain-
   // plane call spreads — so an arm built from `served_model` is attributable, not poisoned.
@@ -209,11 +209,11 @@ test("a Codex worker served BY a real capability table carries no missing-table 
     workerProviders: { enabled: ["claude", "codex"] as Array<"claude" | "codex">, codexBin: "/bin/sh" },
   };
   const visibleFrontierModels: CodexModelInfo[] = [
-    { id: "gpt-5.6-sol", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] },
+    { id: "fixture-frontier", defaultReasoningEffort: "medium", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] },
   ];
   const frontierHeadroom = {
     rateLimitsByLimitId: {
-      "gpt-5.6-sol": { limitId: "gpt-5.6-sol", limitName: "gpt-5.6-sol", primary: { usedPercent: 10 } },
+      "fixture-frontier": { limitId: "fixture-frontier", limitName: "fixture-frontier", primary: { usedPercent: 10 } },
     },
   };
 
@@ -244,7 +244,7 @@ test("a Codex worker served BY a real capability table carries no missing-table 
 
   assert.equal(result.provider, "codex");
   assert.equal(result.model, "claude-opus-5");
-  assert.equal(result.routedModel, "gpt-5.6-sol", "the committed table's own frontier row was actually reached");
+  assert.equal(result.routedModel, "fixture-frontier", "the committed table's own frontier row was actually reached");
   assert.equal(result.codexCapabilityFallback, undefined, "a table-served spawn must carry no fallback attribution");
   assert.equal(workerLedgerFields(result).codex_capability_fallback, undefined);
 

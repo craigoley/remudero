@@ -143,6 +143,7 @@ import { type DispatchGovernorDeps } from "../../lib/dispatch-governor.js";
 import { focusGateFor } from "../../lib/focus-gardener.js";
 import { captureHeavyNewBuildStartupGate } from "../../lib/heavy-ready-startup.js";
 import { hostWorktreeGitAsync } from "../../lib/worktree-git.js";
+import { keepCommonDirPointer } from "../../lib/common-dir-pointer.js";
 import { startHoldReadinessObserver } from "../../lib/hold-readiness.js";
 import { askedOnce, startHoldRelease, type HoldReleasePorts } from "../../lib/hold-release.js";
 import { latestViewRetirementReport } from "../../lib/view-retirement-gate.js";
@@ -2299,6 +2300,7 @@ export async function daemonCommand(
         mkdirSync(dirname(repoDir), { recursive: true });
         ghExec(["repo", "clone", `${target.owner}/${target.repo}`, repoDir], { stdio: "inherit" });
       } else {
+        keepCommonDirPointer(join(repoDir, ".git")); // a worker killed with the last daemon may have left an empty one
         execFileSync("git", ["-C", repoDir, "fetch", "--quiet", "origin"], { stdio: "pipe" });
         execFileSync("git", ["-C", repoDir, "reset", "--hard", "--quiet", "origin/main"], { stdio: "pipe" });
       }
@@ -3786,6 +3788,8 @@ export async function daemonCommand(
         readReviewMedianMs: readObservedReviewMedianMs,
         // W1-T117/W1-T356: per-poll half of the boot's orphan sweep.
         sweepOrphans,
+        // W1-T16426: the operator's alert-poll switch, read from the loaded policy at start.
+        alertPollEnabled: policy.values.alertPoll.enabled,
         repositoryMaintenanceRunning: () => repositoryMaintenanceRunning(),
         maintenanceRetryDueAtMs: () => maintenanceRetryDueAt(config.root, policy.values.objectReap),
         repositoryMaintenance: (context) => runRepositoryMaintenanceRung(config, log, context, policy.values.objectReap),

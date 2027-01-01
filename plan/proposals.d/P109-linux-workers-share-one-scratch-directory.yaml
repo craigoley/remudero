@@ -1,0 +1,21 @@
+# P109 — minted by R169 (RETRO-1798769302956). Highest prior id was P108 across the records and the MASTER-PLAN index.
+# The Claude CLI gives each sandboxed worker TMPDIR=/tmp/claude-<uid>. Every worker on a host runs as one user, so on Linux they all share that
+# directory, and the sandbox lets each of them write anywhere in it. `ownDarwinSpawnTmpdir` (src/lib/worker.ts, W1-T16452) gives a worker a directory
+# of its own, but only on macOS. Its comment says Linux needs none because no socket grant is written there, which answers a different question.
+# R169 evidence:
+#   - W1-T13766's build asks that each worker get its own TMPDIR, because workers share /tmp/claude-1000 and can overwrite each other's logs;
+#   - R169's worker listed its own $TMPDIR and found directories of four other recent sessions: the builds of W1-T15685 and W1-T20488 and the fix rounds
+#     of W1-T16509 and W1-T20458.
+# Why it matters: a worker that picks a plain name such as $TMPDIR/test.log can read another task's output as its own evidence. Worker prompts such as this pass's also
+# tell a worker to delete its own scratch before it finishes, and a plain name does not say whose file it is.
+# Not known: whether a collision has already changed a result. None was seen here; the shared directory is what was checked.
+# Remedy: make one directory per spawn on Linux as on macOS, set CLAUDE_CODE_TMPDIR to it, and remove it when the worker ends.
+# Distinct from P66 (two lanes work one task): here unrelated tasks meet in one directory. Distinct from P41 (refuted; the isolation probe's volume):
+# that probe checks the worker's HOME, not its scratch.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
+# identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P109
+title: 'Every Claude worker on a Linux host shares one scratch directory, so one worker can overwrite or delete another''s files'
+status: open
+falsifier: 'grep: ownSpawnTmpdir in src/lib/worker.ts'
+source: 'R169 mint'

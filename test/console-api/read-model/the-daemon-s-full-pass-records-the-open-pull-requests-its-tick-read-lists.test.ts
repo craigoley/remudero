@@ -18,14 +18,15 @@ import type { TickReadFacts } from "#src/lib/tick-read-worker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { buildSweepHook, servedTickRead } from "#test/helpers/run-task-test.js";
+import { settlePassUpkeep } from "#test/helpers/sweep-test.js";
 
 const DECISION = "review.replay_input";
 const url = (number: number) => `https://github.com/o/r/pull/${number}`;
 
-function published(generation: number, open: number[] | undefined): ReadGeneration<TickReadFacts> {
+function published(generation: number, open: number[] | undefined, whole?: true): ReadGeneration<TickReadFacts> {
   const readStartedAtMs = Date.now() - 1_000;
   const facts = {
-    plan: { tasks: [], byId: new Map() }, openPrViews: [], openPrRows: open?.map((number) => ({ number, html_url: url(number) })),
+    plan: { tasks: [], byId: new Map() }, openPrViews: [], openPrRows: open?.map((number) => ({ number, html_url: url(number) })), openPrRowsWhole: whole,
     projection: [], creditUpdates: [], creditCandidates: [], escalationCandidates: [], boardItems: [],
     staleGateWorkflowsByPr: new Map(), behindMainByPr: new Map(), baseChangedFilesByPr: new Map(), mergedFixPrNumbers: [],
     postFixCiFailuresByPr: new Map(), closedPrs: [],
@@ -54,7 +55,11 @@ function daemonPasses(t: TestContext, rows: Array<Record<string, unknown>>) {
   let generation = 0;
   return {
     path, sources,
-    pass: async (open: number[] | undefined) => { current = published(++generation, open); await hook(); },
+    pass: async (open: number[] | undefined, whole?: true) => {
+      current = published(++generation, open, whole);
+      await hook();
+      await settlePassUpkeep(join(root, "ledger.ndjson"));
+    },
     lists: () => readLedgerLines(path).filter((row) => row.step === "sweep.open_prs").map((row) => row.open_prs),
   };
 }
@@ -78,6 +83,17 @@ test("W1-T20056: after a daemon pass a rotation keeps every decision row of an o
   assert.equal(rotateLedger(daemon.path, { ceilingBytes: 200_000, smoothingWindowMs: 0 }).rotated, true);
   const kept = (number: number) => readLedgerLines(daemon.path).filter((row) => row.step === DECISION && row.pr_url === url(number)).length;
   assert.deepEqual([kept(7), kept(8)], [count, MAX_RETAINED_LINES_PER_STEP]);
+});
+
+test("W1-T20452: a full pass marks the list whole only when its tick read says so", async (t) => {
+  const daemon = daemonPasses(t, []);
+  await daemon.pass([7]);
+  await daemon.pass([7], true);
+  await daemon.pass([7], true);
+  await daemon.pass([7]);
+  await daemon.pass([9]);
+  const marks = readLedgerLines(daemon.path).filter((row) => row.step === "sweep.open_prs").map((row) => [row.open_prs, row.whole]);
+  assert.deepEqual(marks, [[["o/r#7"], undefined], [["o/r#7"], true], [["o/r#9"], undefined]], "the same list is written again only to say that it is whole");
 });
 
 test("W1-T20056: a tick read without a list records nothing", async (t) => {
