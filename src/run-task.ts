@@ -234,8 +234,7 @@ import {
 import { createReadyPrCompareReader } from "./lib/light-pass-compare.js";
 import { readPlaneWorkerInput } from "./lib/read-plane.worker.js";
 import { chmodSync, renameSync } from "node:fs";
-// W1-T2888: doctorCommand's exclusive lib/doctor.js imports moved to src/lib/report-commands.ts;
-// shared symbols remain here for other callers.
+// W1-T2888: report-commands.ts owns doctorCommand; shared imports stay here.
 import { loadProposalRecords, retroProposalParityRefusal } from "./lib/plan-proposals.js";
 import { retryPollRead } from "./lib/poll-read-retry.js";
 import { claimRetroAttempt, recordRecycleYield, recycleYieldDetail, recyclePauseDetail, recycleYieldSignal, stampRetroAttempt, undoRetroAttempt, type RetroAttemptClaim, runAfterRetro, type AfterRetroWork } from "./lib/recycle-yield.js";
@@ -300,8 +299,7 @@ import {
   workerZdotdir,
   type Config,
 } from "./lib/config.js";
-// W1-T2884: this compatibility surface imports from the lib/ledger-path" module; NodeNext keeps
-// the runtime specifier below on its emitted `.js` form.
+// W1-T2884: compatibility import from lib/ledger-path" uses NodeNext's `.js` form.
 import { LEDGER_FILENAME, ledgerPathFor, nextLaneEpochMs } from "./lib/ledger-path.js";
 export { LEDGER_FILENAME, ledgerPathFor, nextLaneEpochMs };
 import { ledgerCompactCommand, type LedgerCompactCommandDeps } from "./lib/ledger-compact.js";
@@ -340,14 +338,9 @@ export {
   escalateStarvation,
   escalateStarvationCleared,
 };
-// W1-T4678: the cheap-lane read BEFORE `escalateCircuitBreak` above — see stall-verifier.ts's
-// own doc for why this reads the evidence rather than paging straight from a tripped breaker.
+// W1-T4678: read stall-verifier.ts's evidence before escalateCircuitBreak pages.
 import { judgeDispatchBreak, stallShardFingerprint, verifyStalledTask, type DispatchBreakJudge, type MainEvidenceReader } from "./lib/stall-verifier.js";
-// Compatibility re-export target: lib/arm-auto-merge" (W1-T2887) — the auto-merge arm cluster
-// (armAutoMerge/armAutoMergeDetailed/attemptArm/armAutoMergeAtOpen/disarmAutoMerge/
-// armIfVerdictPermits/realArmDeps and their classifiers) moved to src/lib/arm-auto-merge.ts;
-// every existing call site below and every existing test importing from "../src/run-task.js"
-// keeps resolving to these same functions via this import + the re-export immediately after it.
+// Compatibility re-export target: lib/arm-auto-merge" (W1-T2887) preserves existing callers.
 import {
   ArmSeamRequiredError,
   requireExplicitArmSeam,
@@ -654,9 +647,7 @@ import { REVIEWER_INCIDENT_FLAG, REVIEWER_SHADOW_FLAG, buildHealedReviewerTree, 
 import {
   REVIEW_CALIBRATION_CASE_STEP, REVIEW_CALIBRATION_RESULT_STEP, calibrationPorts, scoreReviewersAgainstKnownAnswers, type ReviewerCalibrationPorts,
 } from "./lib/reviewer-calibration.js";
-// W1-T372: the daemon-tick counterpart to daemon-health.ts's own pull-only rate-limit display
-// (readGhRateLimitRemaining, unrelated cadence, unchanged) — reads BOTH gh api rate_limit
-// buckets off one exec call for runDaemon's own `readGhQuota` dep, wired below.
+// W1-T372: runDaemon's readGhQuota reads both rate-limit buckets in one call.
 import {
   DAEMON_GONE_AFTER_MS,
   goneDaemonLastSeen,
@@ -665,8 +656,7 @@ import {
   type GhRateLimitBuckets,
   type GhRateLimitProvenance,
 } from "./lib/daemon-health.js";
-// W1-T117/W1-T356: the orphan sweep's own exported defaults — see the shared `sweepOrphans`
-// closure below (daemonCommand), wired into BOTH daemonBoot's boot-time param and DaemonDeps.sweepOrphans.
+// W1-T117/W1-T356: sweepOrphans shares these defaults between daemonBoot and DaemonDeps.
 import { defaultListCandidates, defaultReadMarkers, killProcessGroup, type OrphanSweepDeps } from "./lib/worker-containment.js";
 import { makeTempDir, removeOwnedTree, sweepStaleTempDirs, sweepStaleTempDirsAsync, type TempSweepOpts, type TempSweepSummary } from "./lib/tmp.js";
 import { DAEMON_LABEL, generateLaunchdPlist, generateServeLaunchdPlist, generateSupervisorLaunchdPlist, launchctlGuiTarget, launchdPlistPath, SERVE_LABEL, serveLogPaths, SUPERVISOR_LABEL } from "./lib/launchd.js";
@@ -874,8 +864,7 @@ import {
   type FeedbackReconcileRoot,
   type ReconcileFeedbackLandingResult,
 } from "./lib/feedback-reconcile.js";
-// renderTraceChain/traceForward/traceReverse: only traceCommand read them, and it moved to
-// src/lib/report-commands.ts (W1-T2888); ghTraceGateway has a second caller here and stays.
+// W1-T2888: report-commands.ts owns traceCommand; ghTraceGateway remains shared here.
 import { ghTraceGateway } from "./lib/trace.js";
 import { inCheckout, runSessionDraftPass, sessionDraftGit, sessionDraftsDue, type SessionDraftPorts } from "./lib/triage-session-drafts.js";
 import { CONVENTIONAL_LIMITS, checkCommitMessage, defaultPreflightSpawn, fitConventionalTitle, runPreflight, shapeCommitMessage, wrapBodyLines, type PreflightDeps, type PreflightSpawn } from "./lib/commit-message.js";
@@ -910,9 +899,8 @@ import {
 } from "./lib/ci-parity.js";
 import { startAheadChecks } from "./lib/preflight-ahead.js";
 import { discoverSourceTextReaders, readerJoins, SOURCE_TEXT_READER_PROBE_ARGV, type SourceTextReader } from "./lib/source-text-readers.js";
-// W1-T4434 — `rmd census fix`'s own orchestrator: applies each census red's registered
-// MECHANICAL remedy (a new file's baseline row, never a raised ceiling) before the implement
-// worker's final commit. See {@link commitWorkerEditsWithCensusFix} below for the call site.
+// W1-T4434: commitWorkerEditsWithCensusFix applies registered mechanical census remedies,
+// including new-file baseline rows, never raised ceilings, before committing.
 import { runCensusFix, type CensusFixResult } from "./lib/census-fix.js";
 import { judgeWriteOnlyBaselineEdit, RATCHET_SOURCE_RE, readSrcAt, recordOnlyStepsToCheck, WRITE_ONLY_LEDGER_BASELINE, type StepPresence } from "./lib/baseline-self-serve.js";
 import { ratchetEmittedSteps, scanLedgerStepsInWorker } from "./lib/merged-ratchet-worker.js";
@@ -920,9 +908,7 @@ import {
   COVERAGE_FIX_PUSH_SITE, COVERAGE_SOURCE_FILE, coverageNarrowRowFields, coverageNarrowSuites, coverageVerdictRefuses, judgeCoverage, judgeOwnSuites,
   SCOPED_COVERAGE_SUITE_CEILING, scopedCoverageBoundMs, type CoverageJudgement, type SuiteRerun,
 } from "./lib/coverage-narrow.js";
-// W1-T4108 — the same suite selector CI's shadow selector and `--coverage`'s report-only step
-// already share (affectedSuitesStep, lib/ci-parity.ts), reused here so the new scoped-coverage
-// default step can never independently derive a second notion of "which suites reach a changed src module".
+// W1-T4108: scoped coverage shares CI's affectedSuitesStep selector (lib/ci-parity.ts).
 import {
   affectedSelectionOrFullAsync,
   readAffectedSuitesInput,
@@ -1456,8 +1442,7 @@ import { movePlanTask } from "./lib/plan-task-move.js";
 import { PR_TERMINAL_STEP, RISK_STOP_DROP_STEP, terminalBlockerHistory } from "./lib/ledger-carry.js";
 import { blockerClearedRow, blockerEpisodes } from "./lib/pr-blocker.js";
 import { auditLedgerUnion, ledgerLineDigests, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
-// meaningOfStep: only ledgerGrepCommand read it, and it moved to src/lib/report-commands.ts
-// (W1-T2888), which imports it directly.
+// W1-T2888: report-commands.ts imports meaningOfStep for ledgerGrepCommand.
 import { escalateRepeatingRules, ruleEfficacyReport, type RuleSignature } from "./lib/rule-efficacy.js";
 import {
   buildAuthorityReport,
@@ -1828,8 +1813,7 @@ export type { DiffAnchor, DiffAnchorUnavailableReason } from "./lib/main-repair-
 import { alertFixBodyDeps, judgeOpenedAlertFixBody, type AlertFixAcceptanceCheck, type AlertFixBodyRead } from "./lib/alert-fix-body.js";
 import { planPrPreflightAtCommitAsync } from "./lib/plan-pr-emitter.js";
 import { ciLearningDestination, ciLearningStagedOrigins, fileCiLearningInDestination, withDestinationLessons, type CiLearningDestinationFiling } from "./lib/ci-learning-destination.js";
-// receipt.js / ledger-replay.js: only receiptCommand/replayCommand read these, and both moved to
-// src/lib/report-commands.ts (W1-T2888), which imports them directly.
+// W1-T2888: report-commands.ts owns receiptCommand/replayCommand and their imports.
 import {
   DEP_REVIEW_ENGINE_REVISION,
   DEPENDABOT_IGNORE_MAJOR_COMMAND,
@@ -1895,8 +1879,7 @@ import { isReviewLaneDisposition, terminalUnionScans } from "./lib/sweep.js";
 import { type DaemonFootprint } from "./lib/daemon-footprint.js";
 import { reclaimLedgerFields } from "./lib/daemon-memory-policy.js";
 import { workerThreads, type TrackedWorker } from "./lib/worker-heaps.js";
-// Compatibility exports: W1-T2789 moved the shared exact-path decision into the sweep leaf so
-// the sweep and fix rung cannot disagree, while existing callers of run-task.ts keep their API.
+// W1-T2789: compatibility exports share sweep's exact-path decision with the fix rung.
 export {
   decideRedBaseRefresh,
   defaultSweepGhRun,
@@ -1914,9 +1897,7 @@ export {
   uncreditableHeadReason,
 } from "./lib/sweep.js";
 export type { BuildSweepEffectsDeps, RedBaseRefreshDecision, RedBaseRefreshFacts, UncreditableHeadReason } from "./lib/sweep.js";
-// W1-T2891 (decomposition step 8): the four fix-rung classifiers moved to
-// lib/fix-rung-classify.js — this compatibility surface imports and re-exports them so every
-// existing caller/test resolves the same names it always did. Proof token: "lib/fix-rung-classify".
+// W1-T2891: compatibility exports preserve the four classifiers from "lib/fix-rung-classify".
 import {
   classifyUpdateBranchFailure,
   detectReviewFalseBlock,
