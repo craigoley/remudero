@@ -797,9 +797,9 @@ export { IMAGE_BAKED_PATHS };
  *  resolves the SAME path, so the script and its only automated caller agree on the registry. */
 export const DAEMON_INSTANCE_REGISTRY_BASENAME = "daemon-instances.yaml";
 
-/** The registry on a given deploy checkout, resolved through the house layout. */
+/** The bound registry, or the registry on the deploy checkout when no selection is active. */
 export function daemonInstanceRegistryPath(installPath: string): string {
-  return join(resolveRepoLayout(installPath).stateDir, DAEMON_INSTANCE_REGISTRY_BASENAME);
+  return runtimeInstanceRegistryPrivateFile() ?? join(resolveRepoLayout(installPath).stateDir, DAEMON_INSTANCE_REGISTRY_BASENAME);
 }
 
 /**

@@ -24,7 +24,7 @@ import type { Server } from "node:http";
 import { createOrReadPublished, HEX_SECRET_RE, InvalidSecretFileError } from "./fs-race-safe.js";
 import { readOperatorGithubLogins } from "./operator-github-logins.js";
 import { captureInstanceRegistryRuntimeProjection, InstanceRegistryRuntimeError,
-  readSelectedInstanceRegistry, type RegistrySelectionInput, type RegistryFileIO } from "./instance-registry-selection.js";
+  readSelectedInstanceRegistry, runtimeInstanceRegistryDigest, runtimeInstanceRegistryPrivateFile, runtimeInstanceRegistryText, type RegistrySelectionInput, type RegistryFileIO } from "./instance-registry-selection.js";
 import { createSelectedRegistryObserver, observeSelectedRegistry, type SelectedRegistryConsumerOptions, type SelectedRegistryObserver, type RegistryConsumerTarget } from "./selected-registry-consumers.js";
 import {
   assertWriteTiersComplete,
@@ -2055,7 +2055,7 @@ export function buildOnboardingReadinessRoute(deps: OnboardingReadinessRouteInpu
       await observeSelectedRegistry(selected, "serve-readiness", { repository: repoParam }, async () => {
         let registry: OnboardingRegistryRead;
         try {
-          const parsed = parseInstanceRegistry(await readText(deps.repoRegistryPath));
+          const parsed = parseInstanceRegistry(runtimeInstanceRegistryText() ?? await readText(deps.repoRegistryPath));
           registry = { repos: parsed.instances.filter((i) => i.live).map((i) => i.repo) };
         } catch (error) {
           registry = { unreadable: error instanceof InstanceRegistryError ? error.code : "unreadable" };
@@ -2096,7 +2096,7 @@ export function buildOnboardingGoLiveRoutes(deps: ServeDeps,
   const registryPath = deps.registry?.repoRegistryPath ?? deps.instances?.registryPath ?? daemonInstanceRegistryPath(deps.questionsRoot);
   let registry;
   try {
-    registry = parseInstanceRegistry((deps.instances?.readText ?? ((path) => readFileSync(path, "utf8")))(registryPath));
+    registry = parseInstanceRegistry(runtimeInstanceRegistryText() ?? (deps.instances?.readText ?? ((path) => readFileSync(path, "utf8")))(registryPath));
   } catch (error) {
     deps.log?.("serve.onboarding_registry_unavailable", { reason: String(error) });
     return [];
@@ -3153,7 +3153,8 @@ function assembleServeRoutes(
     ...buildRepoDashboardRoutes({
       selectedRegistryObserver,
       root: deps.questionsRoot,
-      repoRegistryPath: deps.registry?.repoRegistryPath ?? daemonInstanceRegistryPath(deps.questionsRoot),
+      repoRegistryPath: runtimeInstanceRegistryPrivateFile() ?? deps.registry?.repoRegistryPath ?? daemonInstanceRegistryPath(deps.questionsRoot),
+      repoRegistryDigest: runtimeInstanceRegistryDigest(),
       ownInstance: deps.instances?.coreInstance ?? CORE_INSTANCE,
       controlRoot: deps.fleetControlRoot,
       incidentsDir: deps.incidents?.stateDir ?? dirname(deps.ledgerPath),
@@ -3617,12 +3618,17 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
   // SERVE_CHILDREN_UNDER_GROWTH_POLICY to true.
   const childHeapArgs = deps.readModel && SERVE_CHILDREN_UNDER_GROWTH_POLICY
     ? recordChildHeapGrowingPercent(readDaemonMemoryPolicy(policyPath(deps.questionsRoot)).policy) : [];
+  const registryDigest = runtimeInstanceRegistryDigest();
   const readModel = deps.readModel && withNeedsYouView(createReadModelWorker({ stateDir: dirname(deps.ledgerPath), instances: readModelInstances(deps), log: deps.log, escalationRepository: deps.assistantRepository,
     childHeapArgs,
     // W1-T18790: the read-model process collects as early as the daemons do; serve's own heap keeps V8's default.
     processHeapGrowingPercent: readDaemonMemoryPolicy(policyPath(deps.questionsRoot)).policy.heapGrowingPercent,
     selectedRegistryObservation: deps.selectedRegistryObservation,
-    registry: { repoPath: deps.registry?.repoRegistryPath ?? daemonInstanceRegistryPath(deps.questionsRoot), hostPath: deps.registry?.hostRegistryPath ?? DEFAULT_HOST_INSTANCE_REGISTRY_PATH },
+    registry: {
+      repoPath: runtimeInstanceRegistryPrivateFile() ?? deps.registry?.repoRegistryPath ?? daemonInstanceRegistryPath(deps.questionsRoot),
+      ...(registryDigest === undefined ? {} : { repoDigest: registryDigest }),
+      hostPath: deps.registry?.hostRegistryPath ?? DEFAULT_HOST_INSTANCE_REGISTRY_PATH,
+    },
     ...(keepWarm ? { github: { serve: keepWarm, ...walk } } : {}), ...deps.readModel, modelApprovalConfig }), systemClock, {
     // W1-T14172: held task questions from the plan, for when core's now body is switched off or absent.
     heldTasks: planHeldTasks(() => deps.board.plan, readTaskInputAnswer(deps.questionsRoot, deps.ledgerPath),
@@ -3917,9 +3923,11 @@ export function readModelInstances(deps: Pick<ServeDeps, "ledgerPath" | "questio
 
 export function repositoriesSources(deps: ServeDeps): RepositoriesSources["instances"] {
   const core = deps.instances?.coreInstance ?? CORE_INSTANCE;
+  const registryDigest = runtimeInstanceRegistryDigest();
   return [
     { instanceId: core, evidenceRepository: deps.assistantRepository, options: {
-      root: deps.questionsRoot, repoRegistryPath: deps.registry?.repoRegistryPath ?? daemonInstanceRegistryPath(deps.questionsRoot), ownInstance: core,
+      root: deps.questionsRoot, repoRegistryPath: runtimeInstanceRegistryPrivateFile() ?? deps.registry?.repoRegistryPath ?? daemonInstanceRegistryPath(deps.questionsRoot),
+      ...(registryDigest === undefined ? {} : { repoRegistryDigest: registryDigest }), ownInstance: core,
       controlRoot: deps.fleetControlRoot, incidentsDir: deps.incidents?.stateDir ?? dirname(deps.ledgerPath), ledgerPath: deps.ledgerPath, planPath: deps.panelGraph.planPath,
     } },
     ...livenessInstances({ registryPath: daemonInstanceRegistryPath(deps.questionsRoot), ...deps.instances }).map((instance) => {
