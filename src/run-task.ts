@@ -3959,6 +3959,14 @@ export function buildWorkerStateSensor(
   return runTaskCommandHelpers(runTaskCommandHost()).buildWorkerStateSensor(args);
 }
 
+/** W1-T20472: the observer that writes one repair worker's worker.activity rows, with a build's fields and limits. */
+export function fixWorkerActivityObserver(
+  at: { ledgerPath: string; runId: string; taskId: string }, spawn: Pick<SpawnWorkerArgs, "model" | "mountProvider" | "cwd">,
+  assignment: () => WorkerSelectionAssignment | undefined,
+): WorkerStreamObserver {
+  return dispatchStreamObserver(buildWorkerStateSensor(at).observer, spawn, assignment);
+}
+
 /** Retention window {@link sweepStaleWorkerTails} ages a `.tail` file out on — generously above
  *  any realistic drain cadence, so a still-relevant tail (W1-T945's future `rmd peek`, an
  *  operator re-reading a just-finished run) is never reclaimed out from under a live read;
@@ -7928,8 +7936,8 @@ export function fixWorkerReceipt(
       throw error;
     }
   }, workerBoundaryStack, work);
-  // Tail ONLY: the capped ring and its best-effort write, never the per-event worker.activity rows a
-  // build's full sensor appends, so a frequent fix lane adds no ledger volume for this.
+  // Tail ONLY: the capped ring and its best-effort write. The worker.activity rows of a round come from
+  // {@link fixWorkerActivityObserver}, with a build's fields and limits.
   const tailRoot = typeof tail?.root === "string" && tail.root.length > 0 ? tail.root : undefined;
   const tailPath = tailRoot ? join(tailRoot, "state", "runs", `${workerRunId}.tail`) : undefined;
   const tailField = tailPath ? { worker_tail: join("state", "runs", `${workerRunId}.tail`) } : {};
@@ -44200,6 +44208,7 @@ export function fixCommandHost(readFile?: DiffAnchorFileReader): FixCommandHost 
     get readWorktreeHeadReflog() { return readWorktreeHeadReflog; },
     get requeueActionsJobSteps() { return requeueActionsJobSteps; },
     get spawnFixWorkerBounded() { return spawnFixWorkerBounded; },
+    get fixWorkerActivityObserver() { return fixWorkerActivityObserver; },
     get startShellLessMergeConflictMerge() { return startShellLessMergeConflictMerge; },
     get updatePrBodyViaGh() { return updatePrBodyViaGh; },
     get withPredecessorTranscriptCopies() { return withPredecessorTranscriptCopies; },
