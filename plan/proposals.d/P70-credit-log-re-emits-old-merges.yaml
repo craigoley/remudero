@@ -46,6 +46,6 @@
 # printed to R171.
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'
-status: open
-falsifier: 'grep: idempotency in src/lib/retro.ts'
+status: adopted
+falsifier: 'grep: credited_keys in src/lib/retro.ts'
 source: 'R47 mint; DEBT (3)'

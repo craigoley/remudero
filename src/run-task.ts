@@ -1206,6 +1206,7 @@ import {
   evaluateRetroTrigger,
   gatherRuns,
   loadMastMapping,
+  markerForPublishedGather,
   mineFollowups,
   mineGitLogCitations,
   mineLedgerCitations,
@@ -1226,6 +1227,8 @@ import {
   readRetroLedgerNdjson,
   retroLedgerWindowSince,
   retroLedgerScopeNote,
+  retroCreditsForPass,
+  retroRunWindow,
   reportRetroLedgerTruncation,
   escalateRetroPublicationFailure,
   retireSettledFollowups,
@@ -1634,7 +1637,6 @@ import { reapGitObjectsAsync, runRepositoryMaintenance, maintenanceStores, activ
  *  daemon's own checkout is reaped beside the managed one. */
 export const OBJECT_REAP_CONTRACT_VERSION = "2";
 import { deriveTaskClass } from "./lib/task-class.js";
-import { guardZeroStreakRecord } from "./lib/retro-closure.js";
 import {
   buildDispatchValueContext,
   costOfDelayReadyRow,
@@ -20314,6 +20316,8 @@ interface RetroTriggerContext {
   policy: Policy;
   records: ReturnType<typeof parseLedger>;
   runs: ReturnType<typeof gatherRuns>;
+  deferredRunIds: ReadonlySet<string>;
+  creditedKeys: ReadonlySet<string>;
   taskIdsWithRuns: Set<string>;
   github: ShippedGithub;
   lastAttempt: RetroAttemptRecord | undefined;
@@ -20341,6 +20345,8 @@ function retroTriggerPrelude(
   // merge with no worker run still counts); this branch supplies the SINGLE PARSE and
   // `followupsPending`, which the caller below reads and which exists nowhere on main.
   const runs = gatherRuns(records);
+  const { deferredRunIds } = retroRunWindow(runs, marker?.ts);
+  const creditedKeys = new Set(marker?.credited_keys);
   const taskIdsWithRuns = new Set(runs.map((r) => r.taskId));
 
   const backoffPolicy = retroBackoffPolicyFor(policy);
@@ -20362,7 +20368,8 @@ function retroTriggerPrelude(
     if (!backoff.eligible) {
       const cached = github.cachedMerged?.();
       if (cached !== undefined) {
-        const cachedCount = shippedSince(runs, marker?.ts, { ...cached, mergedCommits: () => commits }).shipped.length + runlessMergesEarly.length;
+        const cachedShipped = shippedSince(runs, marker?.ts, { ...cached, mergedCommits: () => commits }).shipped;
+        const cachedCount = retroCreditsForPass(cachedShipped, deferredRunIds, creditedKeys).length + runlessMergesEarly.length;
         if (cachedCount > mergesProxy) { mergesProxy = cachedCount; basis = "cached-shipped-plus-runless"; }
         backoff = evaluateRetroBackoff(lastAttempt, mergesProxy, marker?.ts, now, backoffPolicy);
       }
@@ -20372,7 +20379,7 @@ function retroTriggerPrelude(
       return { decided: undefined };
     }
   }
-  return { ledgerPath, marker, policy, records, runs, taskIdsWithRuns, github, lastAttempt, backoffPolicy };
+  return { ledgerPath, marker, policy, records, runs, deferredRunIds, creditedKeys, taskIdsWithRuns, github, lastAttempt, backoffPolicy };
 }
 
 /** The GitHub-backed rest of {@link retroTriggerCheckAsync}, given the probe's answer (`undefined` when GitHub is usable):
@@ -20412,7 +20419,7 @@ function retroTriggerProbeDeclined(now: Date, ctx: RetroTriggerContext, githubUn
 function retroTriggerDecide(now: Date, ctx: RetroTriggerContext, shipped: ShippedRecord[]): RetroTriggerDecision | undefined {
   const { marker, policy, records, taskIdsWithRuns, github } = ctx;
   const runlessMerges = runlessMergesSince(github.mergedCommits?.() ?? [], marker?.ts, taskIdsWithRuns);
-  const mergesSinceMarker = shipped.length + runlessMerges.length;
+  const mergesSinceMarker = retroCreditsForPass(shipped, ctx.deferredRunIds, ctx.creditedKeys).length + runlessMerges.length;
   // A stale hint can open the refreshed read, never a retry. Shared by both trigger paths.
   const backoff = evaluateRetroBackoff(ctx.lastAttempt, mergesSinceMarker, marker?.ts, now, ctx.backoffPolicy);
   if (!backoff.eligible) {
@@ -22693,6 +22700,7 @@ async function retroCommand(
     followupLedgerNdjson,
     learningsMd,
     sinceTs: marker?.ts,
+    creditedKeys: new Set(marker?.credited_keys),
     learningsAtMarker: marker?.learnings_count,
     github,
     mastMapping,
@@ -22958,13 +22966,8 @@ async function retroCommand(
   // remainder to the next one, and stamping `now()` would jump past runs this pass never read.
   const markerForThisGather = (nowIso: string): RetroDraft["marker"] => {
     const priorTs = marker?.ts;
-    return {
-      ts: gather.consumedThroughTs && (priorTs === undefined || gather.consumedThroughTs > priorTs) ? gather.consumedThroughTs : nowIso,
-      learnings_count: gather.learningsNow,
-      runs_seen: gather.totalRuns,
-      mast_category_counts: gather.mast.byCategory,
-      guard_zero_streak: guardZeroStreakRecord(gather.guardFireCounts),
-    };
+    const ts = gather.consumedThroughTs && (priorTs === undefined || gather.consumedThroughTs > priorTs) ? gather.consumedThroughTs : nowIso;
+    return markerForPublishedGather(gather, ts);
   };
   let resumedDraft: RetroDraft | undefined;
   try {
