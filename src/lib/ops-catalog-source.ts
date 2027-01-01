@@ -504,7 +504,7 @@ function writeBlobFile(files: BlobFiles, blobSha: string, bytes: Uint8Array): vo
   }
 }
 
-/** Observe all repository caches before the first GET, which supplies the repository id. Temporary files stay private. */
+/** Observe all repository cache files, including temporary writes, before the first GET supplies the repository id. */
 function blobFilesBeforeRead(stateDir: string | undefined): ReadonlyMap<string, fs.BigIntStats> {
   const found = new Map<string, fs.BigIntStats>();
   if (stateDir === undefined) return found;
@@ -515,7 +515,7 @@ function blobFilesBeforeRead(stateDir: string | undefined): ReadonlyMap<string, 
     return found;
   }
   for (const entry of entries) {
-    if (!entry.isFile() || !SHA.test(entry.name)) continue;
+    if (!entry.isFile()) continue;
     const path = join(entry.parentPath, entry.name);
     try { found.set(path, fs.lstatSync(path, { bigint: true })); }
     catch (error) {
