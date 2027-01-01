@@ -45,6 +45,9 @@ export const LATEST_ROW_LEDGER_STEPS: ReadonlyMap<string, (row: Record<string, u
   ["dispatch.cost_of_delay.ready", () => ""],
   ["dispatch.cost_of_delay.fallback", () => ""],
   ["plan.move.stand_down", (row: Record<string, unknown>) => String(row.reason)],
+  // W1-T9824: planFilingFileReadCost takes a repository's newest row that timed a read, so a pass that read nothing never replaces it.
+  ["sweep.plan_filing_file_bound", (row: Record<string, unknown>) =>
+    `${String(row.repository)} ${(row.read_timing as { reads?: unknown } | undefined)?.reads === 0 ? "idle" : "timed"}`],
   // W1-T20049: the refresh pacing takes the newest admission and the newest one that asked GitHub for a refresh, which its
   // entries' outcomes tell, so the newest row of each set of outcomes answers both.
   ["sweep.base_red.refresh_admission", (row: Record<string, unknown>) => outcomeSet(row.admitted)],
@@ -119,7 +122,7 @@ export function neededReviewerCalls<T extends CarriedRow>(rows: readonly T[], ne
  * `sweep.blocker_cleared` (each blocker's dwell), `fix.dispatch`, `fix.done`, `verdict` (a task's own history).
  * W1-T19725: nor may `ratify.approved` leave, by which a proposal is known to be filed, nor `fix.scope_amendment`, by
  * which a task's amendment is found again after its pull request merged.
- * A CLOSED pull request keeps its rows: it can be reopened on the same head.
+ * A CLOSED pull request keeps its rows: it can be reopened on the same head. {@link CLOSED_PR_SPENT_STEPS} are the exception.
  */
 export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
   "pr.recovery.opened", "pr.recovery.acted", "pr.recovery.woke", "pr.recovery.terminal",
@@ -414,10 +417,10 @@ function liveCiWaitHandoffs<T extends CarriedRow>(rows: readonly T[], merged: Re
 }
 
 /**
- * W1-T18004: is this row about a merged pull request? By its url; a row that carries only a number is matched when the
+ * W1-T18004: which pull request is this row about? By its url; a row that carries only a number is matched when the
  * rows name exactly one pull request with that number, so a number two repositories share decides nothing.
  */
-function mergedPrTest(rows: readonly CarriedRow[], merged: ReadonlySet<string>): (row: Record<string, unknown>) => boolean {
+function rowPrKeyOf(rows: readonly CarriedRow[]): (row: Record<string, unknown>) => string | undefined {
   const byNumber = new Map<number, Set<string>>();
   for (const { json } of rows) {
     const key = json === undefined ? undefined : prUrlKey(json.pr_url);
@@ -426,9 +429,52 @@ function mergedPrTest(rows: readonly CarriedRow[], merged: ReadonlySet<string>):
     byNumber.set(number, (byNumber.get(number) ?? new Set()).add(key));
   }
   return (row) => {
-    if (row.pr_url !== undefined) return merged.has(prUrlKey(row.pr_url) ?? "");
+    if (row.pr_url !== undefined) return prUrlKey(row.pr_url);
     const named = typeof row.pr_number === "number" ? byNumber.get(row.pr_number) : undefined;
-    return named?.size === 1 && [...named].every((key) => merged.has(key));
+    return named?.size === 1 ? [...named][0] : undefined;
+  };
+}
+
+/**
+ * W1-T20452: how long a pull request that is no longer open keeps its {@link CLOSED_PR_SPENT_STEPS} rows, from the last row
+ * that names it. Of 104 closed without a merge in the 11 days to 2026-12-31, three were reopened: after 9 minutes, 28 minutes
+ * and 7 h 46 min. BACKSTOP: a later reopening finds its rows in the archives only, and each reader asks its question again.
+ */
+export const CLOSED_PR_ROWS_KEPT_MS = 24 * 3_600_000;
+
+/**
+ * W1-T20452: the {@link MERGED_PR_SPENT_STEPS} that also leave a day after a pull request closed, merged or not. No merge,
+ * review or repair limit reads them from the live log: the `fix.*` readers take the archives, the next two are keyed by
+ * main's commit and asked again, `sweep.review_eligible` is a place in the review queue, and a stuck pull request is
+ * reported again after a day. Every other step stays, because a reopened pull request without it would read as new.
+ */
+export const CLOSED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
+  "fix.learnings_shadow", "fix.learnings_outcome", "fix.self_check", "fix.remedy_path_execution",
+  "refresh.clearance", "sweep.merge_probe", "sweep.review_eligible", "pr.stuck", "pr.stuck.resolved",
+]);
+
+/**
+ * Is this row about a pull request that closed over {@link CLOSED_PR_ROWS_KEPT_MS} ago? Its own end row (`pr.terminal`)
+ * leaves by its step's count within a day, so the sweep's newest list of open ones decides: the list is `whole`, the pull
+ * request is not on it, and the newest row that names the pull request is that much older than the list. A list that may
+ * be cut off at GitHub's page limit is not `whole`, and a failed read writes none; both let nothing go.
+ */
+function longClosedPrTest(rows: readonly CarriedRow[], keyOf: (row: Record<string, unknown>) => string | undefined): (row: Record<string, unknown>) => boolean {
+  const lists = new Map<string, { open: ReadonlySet<unknown>; whole: boolean; atMs: number }>();
+  const lastNamedMs = new Map<string, number>();
+  for (const { step, json } of rows) {
+    if (json === undefined) continue;
+    if (step === SWEEP_OPEN_PRS_STEP && typeof json.repo === "string" && Array.isArray(json.open_prs)) {
+      lists.set(json.repo, { open: new Set(json.open_prs), whole: json.whole === true, atMs: Date.parse(String(json.ts)) });
+    }
+    const key = keyOf(json);
+    // A row with no readable time could be new: NaN stays, and its pull request keeps every row.
+    if (key !== undefined) lastNamedMs.set(key, Math.max(lastNamedMs.get(key) ?? -Infinity, Date.parse(String(json.ts))));
+  }
+  return (row) => {
+    const key = keyOf(row);
+    const list = key === undefined ? undefined : lists.get(key.slice(0, key.lastIndexOf("#")));
+    return list?.whole === true && !list.open.has(key) && list.atMs - lastNamedMs.get(key!)! > CLOSED_PR_ROWS_KEPT_MS;
   };
 }
 
@@ -449,14 +495,17 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] 
     if (keyOf) latestByKey.set(`${row.step}\u0000${keyOf(row.json)}`, row);
   }
   const ciWaits = liveCiWaitHandoffs(rows, merged);
-  const aboutMerged = mergedPrTest(rows, merged);
+  const prKeyOf = rowPrKeyOf(rows);
+  const longClosed = longClosedPrTest(rows, prKeyOf);
   const carried = rows.filter((row, index) => {
     if (!row.json || row.step === undefined) return true;
     if (row.step === "fix.ci_wait_handoff") return ciWaits.has(row);
     if (row.step === FINDING_ROUTED_STEP) return !merged.has(prUrlKey(row.json.pr_url) ?? "");
     const keyOf = LATEST_ROW_LEDGER_STEPS.get(row.step);
     if (keyOf) return latestByKey.get(`${row.step}\u0000${keyOf(row.json)}`) === row;
-    if (MERGED_PR_SPENT_STEPS.has(row.step)) return !aboutMerged(row.json);
+    if (MERGED_PR_SPENT_STEPS.has(row.step)) {
+      return !merged.has(prKeyOf(row.json) ?? "") && !(CLOSED_PR_SPENT_STEPS.has(row.step) && longClosed(row.json));
+    }
     const receipt = isOpenPrReceiptRow(row.json);
     // W1-T17990: a `sweep.review_requeued` row releases one head's verdict, so it leaves with its PR's `review.posted` rows.
     if (row.step !== "sweep.disposed" && row.step !== "review.posted" && row.step !== REVIEW_REQUEUED_STEP && !receipt) return true;

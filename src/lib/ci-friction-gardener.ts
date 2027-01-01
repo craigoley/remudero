@@ -508,16 +508,42 @@ export function readCiFrictionLedgerRecords(
  *  own dedupe and no two different rows are taken for one. */
 export function cutLedgerRows(cut: (row: Record<string, unknown>) => Record<string, unknown>): {
   rows: Array<Record<string, unknown>>; options: { dedupe: false; where: (row: Record<string, unknown>) => false };
+  keptArchives: (stateDir: string, store: { holder: string; reducerVersion: string; rawPattern: RegExp },
+    share?: (kept: Record<string, unknown>) => void) => LedgerRotationHook;
 } {
   const rows: Array<Record<string, unknown>> = [];
   const seen = new Set<string>();
-  return { rows, options: { dedupe: false, where: (row) => {
-    const digest = createHash("sha256").update(JSON.stringify(row)).digest("base64");
-    if (seen.has(digest)) return false;
-    seen.add(digest);
-    rows.push(cut(row));
-    return false;
-  } } };
+  const digestOf = (row: Record<string, unknown>): string => createHash("sha256").update(JSON.stringify(row)).digest("base64");
+  /** The rows that came out of the store, each with what it does to the row it holds. */
+  const stored = new WeakMap<object, (kept: Record<string, unknown>) => void>();
+  return {
+    rows,
+    options: { dedupe: false, where: (row) => {
+      const share = stored.get(row);
+      const digest = share === undefined ? digestOf(row) : String(row.whole);
+      if (seen.has(digest)) return false;
+      seen.add(digest);
+      if (share === undefined) rows.push(cut(row));
+      else {
+        const kept = row.row as Record<string, unknown>;
+        share(kept);
+        rows.push(kept);
+      }
+      return false;
+    } },
+    /** The read's `rotationRecords`: each archive's cut rows are kept beside it, with the digest of each whole row, so the
+     *  next process opens only archives it has not seen. `store.reducerVersion` must change with `cut` and the pattern.
+     *  `share` is run on each row taken from the store, for a `cut` that holds one copy of a text its rows repeat. */
+    keptArchives: (stateDir, store, share = () => {}) => {
+      const digests = ledgerRotationDigests(stateDir, (archive) => archive,
+        { ...store, projectLine: (row) => ({ ts: row.ts, whole: digestOf(row), row: cut(row) }) });
+      return (entry, parse) => {
+        const read = digests.rotationRecords(entry, parse);
+        for (const kept of read.rows) stored.set(kept, share);
+        return read;
+      };
+    },
+  };
 }
 
 /** W1-T18785: the fields {@link ciFrictionRoundsFromLedger} reads of any row but a sweep's. */
@@ -2723,6 +2749,17 @@ export type CiFrictionStage = typeof CI_FRICTION_STAGES[number];
 /** How many of the costliest causes the ladder reports and the pass considers. */
 const LADDER_DEPTH = 8;
 
+/** Keep one price beyond the ladder so the overseer can find a growing cause when the whole ladder is settled. */
+export function ciFrictionScorecardPrices(priced: readonly CiFrictionCausePrice[]) {
+  const pricedMinutes = priced.reduce((sum, price) => sum + price.minutes, 0);
+  return {
+    causes: priced.length,
+    total_minutes: Math.round(pricedMinutes * 10) / 10,
+    priced: priced.slice(0, LADDER_DEPTH + 1),
+    priced_minutes: pricedMinutes,
+  };
+}
+
 /** What building one remedy costs, in the unit causes are priced in. */
 export interface CiFrictionCostFloor {
   /** The median PR minutes a merged remedy's pull request spent open. */
@@ -3209,8 +3246,7 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
         prevention_sources: inv.preventionSources?.registrations ?? [],
         prevention_source_unavailable: inv.preventionSources?.unavailable ?? null,
         prevention_source_scope: "owning-file-build-not-runtime-or-efficacy",
-        causes: inv.priced.length,
-        total_minutes: Math.round(inv.priced.reduce((s, p) => s + p.minutes, 0) * 10) / 10,
+        ...ciFrictionScorecardPrices(inv.priced),
         // The receipt key: the cause and, above rung 1, its rung — `landedCiFrictionOrigins` reads it back.
         untracked: inv.next ? inv.next.origin.slice("ci-friction:".length) : null,
         next: inv.next ? { origin: inv.next.origin, rung: inv.next.rung, decision: inv.next.decision.kind } : null,
@@ -3220,7 +3256,6 @@ export function ciFrictionGardenSpec(deps: GardenerDeps, sources: CiFrictionGard
         conflict_files_total: conflicts.length,
         hand_fixes: inv.handFixState ?? { state: "unmeasured", count: null },
         hand_fix_observations: inv.handFixObservations ?? [],
-        priced: inv.priced,
         ...(inv.costFloor ? { cost_floor: inv.costFloor } : {}),
         ...(inv.coverageShards ? { coverage_shards: inv.coverageShards } : {}),
         ...(inv.workflowGaps ? { workflow_ownership_unresolved: inv.workflowGaps } : {}),

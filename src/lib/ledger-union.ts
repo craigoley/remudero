@@ -1967,7 +1967,8 @@ export interface LedgerRotationMemo {
   /** The JSON text, unpacked, of every digest this memo's loads read or wrote. */
   digestBytes: () => number;
   retention: () => { archives: number; rows: number; tornRows: number; failedArchives: number;
-    digestHits?: number; digestMisses?: number; digestOutcomes?: Record<string, number>; digestErrors?: Record<string, string> };
+    digestHits?: number; digestMisses?: number; digestBytes?: number; archiveBytes?: number;
+    digestOutcomes?: Record<string, number>; digestErrors?: Record<string, string> };
   reportRetention: (stateDir: string, instance?: string, log?: MemoRetentionLog) => void;
   /** Drops the kept rows if a digest on disk can give them back and no load is running. Returns the milliseconds this memo
    *  spent loading since it was last dropped, or undefined when it keeps its rows. */
@@ -2176,8 +2177,8 @@ function rotationDigestCodec<T>(operation: DigestCodecRequest["operation"], valu
 }
 
 export type ValidatedRotationDigest =
-  /** `bytes` is the JSON text's length; `unpacked` is that text when it is large and was stored plain. */
-  | { kind: "hit"; read: LedgerRotationRecords; bytes: number; unpacked?: Buffer }
+  /** `bytes` is the JSON text's length; `storedBytes` counts the file read; `unpacked` is large text stored plain. */
+  | { kind: "hit"; read: LedgerRotationRecords; bytes: number; storedBytes: number; unpacked?: Buffer }
   | { kind: "missing" | "unreadable" | "corrupt" | "identity" | "version"; error?: string };
 
 /** The async reader's ONE digest validator, also used by cost admission. Parsing stays in its existing worker. */
@@ -2192,6 +2193,7 @@ export async function readValidatedRotationDigest(
     const reason = (error as NodeJS.ErrnoException).code ?? (error as Error).name;
     return { kind: reason === "ENOENT" ? "missing" : "unreadable", error: reason };
   }
+  const storedBytes = raw.length;
   const unpacked = isUnpackedLargeDigest(raw) ? raw : undefined;
   let digest: Record<string, unknown> | undefined;
   try {
@@ -2203,7 +2205,7 @@ export async function readValidatedRotationDigest(
   if (!digest) return { kind: "corrupt" };
   if (digest.holder !== identity.holder || digest.archive !== identity.archive || digest.key !== identity.key) return { kind: "identity" };
   if (digest.reducerVersion !== identity.reducerVersion) return { kind: "version" };
-  return { kind: "hit", read: digest.read as LedgerRotationRecords, bytes: raw.length, ...(unpacked ? { unpacked } : {}) };
+  return { kind: "hit", read: digest.read as LedgerRotationRecords, bytes: raw.length, storedBytes, ...(unpacked ? { unpacked } : {}) };
 }
 
 /**
@@ -2246,6 +2248,7 @@ export function createLedgerRotationMemo(
   const loading = new Map<string, Promise<void>>();
   const reported = new Map<string, string>();
   let digestHits = 0, digestMisses = 0, digestBytes = 0;
+  let digestReadBytes = 0, archiveBytes = 0;
   let activeLoads = 0;
   let loadMs = 0;
   const digestOutcomes: Record<string, number> = {};
@@ -2266,6 +2269,7 @@ export function createLedgerRotationMemo(
       return undefined;
     }
     digestHits++;
+    digestReadBytes += digest.storedBytes;
     if (digest.unpacked) await storeDigest(entry, async () => digest.unpacked!, "packed");
     return { read: digest.read, bytes: digest.bytes };
   };
@@ -2384,6 +2388,7 @@ export function createLedgerRotationMemo(
       if (io.readFile) {
         // Preserve the existing injected-buffer seam; real files use bounded streaming below.
         const raw = await readFile(entry.path);
+        archiveBytes += raw.length;
         const buf = entry.form === "gzip" ? await gunzipAsync(raw) : raw;
         if (entry.form === "gzip") bookRotationRead(memoReadSite, raw.length, buf.length);
         for (let at = 0; at < buf.length; ) {
@@ -2429,12 +2434,16 @@ export function createLedgerRotationMemo(
         const source = nodeCreateReadStream(entry.path);
         // pipeline propagates source/decompressor errors and closes both on failure; no partial
         // memo is installed. Keep the existing failed-marker/inline-retry behavior below.
-        if (entry.form === "gzip") {
-          let inflated = 0;
-          await pipeline(source, createGunzip(), (input: AsyncIterable<Buffer>) => consume(countedBytes(input, (bytes) => { inflated += bytes; })));
-          bookRotationRead(memoReadSite, source.bytesRead, inflated);
+        try {
+          if (entry.form === "gzip") {
+            let inflated = 0;
+            await pipeline(source, createGunzip(), (input: AsyncIterable<Buffer>) => consume(countedBytes(input, (bytes) => { inflated += bytes; })));
+            bookRotationRead(memoReadSite, source.bytesRead, inflated);
+          }
+          else await pipeline(source, consume);
+        } finally {
+          archiveBytes += source.bytesRead;
         }
-        else await pipeline(source, consume);
       }
       const read = { rows, torn, tornLines };
       const kept: MemoEntry = { key, read };
@@ -2497,7 +2506,8 @@ export function createLedgerRotationMemo(
         tornRows += entry.read.torn;
       }
       return { archives: memo.size, rows, tornRows, failedArchives,
-        ...(io.durableDigest ? { digestHits, digestMisses, digestOutcomes: { ...digestOutcomes }, digestErrors: { ...digestErrors } } : {}) };
+        ...(io.durableDigest ? { digestHits, digestMisses, digestBytes: digestReadBytes, archiveBytes,
+          digestOutcomes: { ...digestOutcomes }, digestErrors: { ...digestErrors } } : {}) };
     },
     forget: () => {
       if (!io.durableDigest || activeLoads > 0) return undefined;
@@ -3102,13 +3112,17 @@ interface IncrementalLiveState extends IncrementalReadPart {
 const openLiveRows = (live: IncrementalLiveState | undefined): number =>
   live === undefined ? 0 : live.pieces.reduce((sum, piece) => sum + piece.read.rows.length, live.read.rows.length);
 
+interface RotationPlace { path: string; key: string | undefined; rowsBefore: number }
+
 interface IncrementalUnionState {
   rotations: Map<string, IncrementalReadPart & { key: string }>;
   live?: IncrementalLiveState;
   /** Normally aliases the parts; only an uncommitted fragment or an unstattable part adds rows. */
   last?: { signature: string; result: LedgerUnionRecordRead; extraSizes: MemoSize[];
     archives: string;
-    liveCommitted: boolean };
+    liveCommitted: boolean;
+    /** Each rotation in the order read, then the live file: how many of `result.rows` came before its own. Absent with `packBy`. */
+    places?: readonly RotationPlace[] };
   /** W1-T18941: the texts of every row above, and how many rows left since they were started. */
   texts: KeptTexts;
   leftRows: number;
@@ -3133,6 +3147,22 @@ function answerGrownBy(prior: LedgerUnionRecordRead, added: LedgerRotationRecord
   const result = { ...prior, rows: bookedRecordRead(rows, { entries: rows.length, bytes: 0 }), torn: prior.torn + added.torn };
   Object.defineProperty(result, "tornLines", { value: [...(prior.tornLines ?? []), ...added.tornLines], enumerable: false });
   Object.freeze(result.rows);
+  return result;
+}
+
+/** What a whole read answers when its oldest `reads` stand as the last answer read them: `later` holds what every other file gave,
+ *  and `settled` the last answer's rows from those. A rotation adds one archive to hundreds, and the rows of all the others were
+ *  compared with each other again each time. `later`'s own `places` then count from the start of the rows put together. */
+function answerAfterSettled(settled: ReadonlyArray<Record<string, unknown>>, reads: readonly LedgerRotationRecords[], later: LedgerUnionRecordRead,
+  places: readonly RotationPlace[]): LedgerUnionRecordRead {
+  const added = newRowsAfter(settled, later.rows);
+  const isAdded = new Set(added);
+  const before = [settled.length]; // how many rows stand before each of `later`'s, and after its last
+  for (const row of later.rows) before.push(before.at(-1)! + (isAdded.has(row) ? 1 : 0));
+  for (const place of places) place.rowsBefore = before[place.rowsBefore]!;
+  const rows = [...settled, ...added];
+  const result = { ...later, rows: bookedRecordRead(rows, { entries: rows.length, bytes: 0 }), torn: reads.reduce((sum, read) => sum + read.torn, later.torn) };
+  Object.defineProperty(result, "tornLines", { value: [...reads.flatMap((read) => read.tornLines), ...(later.tornLines ?? [])], enumerable: false });
   return result;
 }
 
@@ -3448,18 +3478,33 @@ export function createIncrementalLedgerUnion(
       }
     }
     let liveInResult = false;
+    const places: RotationPlace[] = [];
+    let rowsRead = 0;
+    const placeAt = (path: string): void => void places.push({ path, key: keys.get(path), rowsBefore: rowsRead });
     const liveOnce = (path: string): LedgerRotationRecords => {
       const ahead = liveAhead;
       liveAhead = undefined;
       if (ahead !== undefined && "error" in ahead) throw ahead.error;
       const read = ahead === undefined ? liveRecords(path) : ahead.read;
       liveInResult = true;
+      placeAt(path);
       return askedOf(read());
+    };
+
+    // The oldest rotations that stand as the last answer read them: their rows are taken from it, in the order they had.
+    const lastPlaces = cacheable ? prior?.places ?? [] : [];
+    const changedAt = lastPlaces.findIndex(({ path, key }, i) => key === undefined || rotations[i]?.path !== path || keys.get(path) !== key);
+    const settled = new Map(lastPlaces.slice(0, Math.max(0, changedAt)).map((place) => [place.path, place]));
+    const placedRecords: LedgerRotationHook = (entry, parse) => {
+      placeAt(entry.path);
+      const read = rotationRecords(entry, parse);
+      return settled.has(entry.path) ? { ...read, rows: [], torn: 0, tornLines: [] } : read;
     };
 
     const tornLines: string[] = [];
     const fingerprints = new Set<unknown>();
-    const result = readLedgerUnionRecordsSync(stateDir, { step, refuseIncomplete, requireArchives, rotationWindowMs, minRotations, rotationRecords, liveRecords: liveOnce,
+    const later = readLedgerUnionRecordsSync(stateDir, { step, refuseIncomplete, requireArchives, rotationWindowMs, minRotations, liveRecords: liveOnce,
+      rotationRecords: opts.packBy === undefined ? placedRecords : rotationRecords, onRecord: () => { rowsRead += 1; },
       pattern: opts.rawPattern, projectRotationLine: projectLine, onTorn: (line) => void tornLines.push(line),
       ...(projectLine === undefined ? {} : { dedupe: false, where: (row) => {
         const fingerprint = row[LEDGER_LINE_FINGERPRINT];
@@ -3469,7 +3514,14 @@ export function createIncrementalLedgerUnion(
       } }),
     }, fsDeps);
     // W1-T13185: a caller that judges what each torn line could have been reads them here, with no second read.
-    Object.defineProperty(result, "tornLines", { value: tornLines, enumerable: false });
+    Object.defineProperty(later, "tornLines", { value: tornLines, enumerable: false });
+    // The read lists the directory itself, so an archive replaced since may stand among the settled ones: its rows are read like
+    // any other's, and the next read starts over.
+    const inOrder = [...settled.keys()].every((path, i) => places[i]?.path === path);
+    const result = settled.size === 0 ? later
+      : answerAfterSettled(later.ok ? prior!.result.rows.slice(0, lastPlaces[changedAt]!.rowsBefore) : [],
+        [...settled.keys()].map((path) => state.rotations.get(path)!.read), later, places);
+    places.splice(0, settled.size, ...settled.values());
     Object.freeze(result.rows);
     for (const [path, part] of state.rotations) if (kept.get(path) !== part) state.leftRows += part.read.rows.length;
     state.rotations = kept;
@@ -3477,7 +3529,8 @@ export function createIncrementalLedgerUnion(
     extraSizes.push(openedSize);
     // Every packed row at once is never kept open.
     state.last = cacheable && result.unread.length === 0 && (opts.packBy === undefined || asked !== null)
-      ? { signature, result, extraSizes, archives, liveCommitted: liveInResult && liveDelta?.fragment === 0 }
+      ? { signature, result, extraSizes, archives, liveCommitted: liveInResult && liveDelta?.fragment === 0,
+        ...(opts.packBy === undefined && inOrder && liveInResult ? { places } : {}) }
       : undefined;
     // Outside the union's read catches, just as the old set-time measurement was: a size error must
     // not turn a successful read into an unread archive. Only new parts/tails are visited here.

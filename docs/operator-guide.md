@@ -2438,8 +2438,9 @@ export rows and have no unclassified meter. It is measured each day, never a con
 - `reconciled`: every meter is inside the band.
 - `diverged`: a meter is outside the band; the row names the meter, the metered and billed dollars,
   and the band.
-- `unreconcilable`: unclassified meter, no traffic that day, no control deployment that day, no
-  export rows for it, or incomplete receipts. A reconciliation never sends a request to make
+- `unreconcilable`: unclassified meter, no traffic that day, not counted, no control deployment that
+  day, no export rows for it, or incomplete receipts. "Not counted" means that Azure billed the
+  deployment, or the day's paid requests name it, but core has no metered figure to compare. A reconciliation never sends a request to make
   traffic. A receipt is also incomplete when it adds up several requests, passes the model's
   long-context line only in total, and does not say which requests did: Azure picks that rate per
   request. Receipts written since W1-T20106 say so in `tokens.longContext`.
@@ -2473,7 +2474,9 @@ daemon's state directory; subdirectories are read too). The measurement cadence 
 newest `.csv` there (by modification time), once per day and file, and writes
 `cash.invoice.reconcile_failed` with the reason when it cannot. It takes the newest day before today,
 but never the file's own newest day: Azure writes the file in the middle of that day, so its bill is
-not whole yet. To run it by hand for any day:
+not whole yet. A month's last day is the exception, because no later day follows it in its file. It is
+taken from a file named `whole-month-<YYYYMMDD>_...csv`, which only the copy job below writes. Do not
+give a file that name by hand. To run it by hand for any day:
 
 ```bash
 rmd cash-reconcile --day 2026-11-16 --export <state>/cost-exports/<file>.csv
@@ -2487,7 +2490,9 @@ deploy/install-cost-export-copy.sh --install --account <storage-account>
 ```
 
 It adds one cron line. Four times a day the job signs in as the machine, finds the newest export and copies it to
-`<state>/cost-exports/`. A file that is already there is not fetched again. The account name stays in
+`<state>/cost-exports/`. A file that is already there is not fetched again. In the first days of a month Azure also
+rewrites the finished month. The job copies that file too, once Azure has written it a full day after the month
+ended, and names it `whole-month-<last day>_...csv`. The account name stays in
 `~/.config/remudero/cost-export-account` on the host, and the job's log is `~/.local/state/remudero/cost-export-copy.log`.
 `deploy/install-cost-export-copy.sh --check` says whether the job is installed and current.
 

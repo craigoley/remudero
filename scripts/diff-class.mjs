@@ -674,6 +674,8 @@ export function clonesTheRepository(content, testDir, root) {
 // the verb `"ls" + "-files"`. The suite names no walk and the one-hop arm above follows no helper, so
 // a src diff reached coverage-shard with the census unrun (#24329, #24087, #24233).
 
+/** Each name a text calls, as {@link calls} finds one name. */
+const CALLED_NAME = /(?<![\w$.])([A-Za-z_$][\w$]*)\s*\(/g;
 const TOP_LEVEL_FUNCTION = /^(?:export\s+)?(?:(?:async\s+)?function\b\s*\*?\s*|const\s+)([A-Za-z_$][\w$]*)/gm;
 
 /** The name and body of each top-level function of comment-free `code`. */
@@ -686,14 +688,13 @@ function topLevelBodies(code) {
 /** The functions of `bodies` that pass `test`, and every one that calls such a function, at any depth. */
 function withCallers(bodies, test) {
   const reached = new Set(bodies.filter(([name, body]) => test(body, name)).map(([name]) => name));
-  for (let grew = reached.size > 0; grew;) {
-    grew = false;
-    for (const [name, body] of bodies) {
-      if (reached.has(name) || ![...reached].some((r) => calls(body, r))) continue;
-      reached.add(name);
-      grew = true;
-    }
+  if (reached.size === 0) return reached;
+  const callers = new Map(bodies.map(([name]) => [name, []]));
+  for (const [name, body] of bodies) {
+    for (const [, called] of body.matchAll(CALLED_NAME)) callers.get(called)?.push(name);
   }
+  // A Set hands out what is added while it is walked, so this follows callers of callers to the end.
+  for (const name of reached) for (const caller of callers.get(name)) reached.add(caller);
   return reached;
 }
 
@@ -729,19 +730,20 @@ const sourceSpellings = (abs) => [abs.replace(/\.(m?)js$/, ".$1ts"), abs];
 /** One module's walkers, kept while its text and the areas stay the same: hundreds of suites import one. */
 const walkersByModule = new Map();
 function walkersOf(rel, text, find, areas) {
-  const key = [find.name, ...[...areas].sort()].join(" ");
-  const kept = walkersByModule.get(rel);
-  if (kept !== undefined && kept.text === text && kept.key === key) return kept.walkers;
+  const key = [rel, find.name, ...[...areas].sort()].join(" ");
+  const kept = walkersByModule.get(key);
+  if (kept?.text === text) return kept.walkers;
   const walkers = find(runOrReadScanner().stripComments(text), areas);
-  walkersByModule.set(rel, { text, key, walkers });
+  walkersByModule.set(key, { text, walkers });
   return walkers;
 }
 
-/** Whether `code` calls `name` with the repository itself as the first argument. */
-function callsOnTheRepository(code, name) {
-  const escapedName = name.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-  return new RegExp(`(?<![\\w$.])${escapedName}\\s*\\(\\s*(?:REPO_ROOT\\b|repoRoot\\s*\\(\\s*\\)|process\\.cwd\\s*\\(\\s*\\))`).test(code);
-}
+// The name stands in a lookbehind, so the search starts at the few parentheses and not at every word.
+const CALL_ON_THE_REPOSITORY =
+  /(?<=(?<![\w$.])([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)\s*)\(\s*(?:REPO_ROOT\b|repoRoot\s*\(\s*\)|process\.cwd\s*\(\s*\))/g;
+
+/** The names `code` calls with the repository itself as the first argument. */
+const calledOnTheRepository = (code) => new Set([...code.matchAll(CALL_ON_THE_REPOSITORY)].map(([, name]) => name));
 
 /**
  * Whether the suite `content` (in `testDir`) calls a function it imports from a `test/helpers/`
@@ -751,13 +753,14 @@ function callsOnTheRepository(code, name) {
  */
 export function callsHelperWalker(content, testDir, root, areas) {
   const { stripComments } = runOrReadScanner();
+  const onTheRepository = calledOnTheRepository(content);
   for (const m of content.matchAll(/\bimport\s*\{([^}]*)\}\s*from\s*["']([.#][^"']+)["']/g)) {
     const abs = repoImportPath(m[2], testDir, root);
     const rel = abs === undefined ? "" : relative(root, abs).split(sep).join("/");
     const isHelper = rel.startsWith("test/helpers/");
     if (!isHelper && !/^(?:scripts|src|bin)\//.test(rel)) continue;
     const names = m[1].split(",").map((specifier) => specifier.trim().split(/\s+as\s+/));
-    const called = isHelper ? names : names.filter(([imported, local = imported]) => callsOnTheRepository(content, local));
+    const called = isHelper ? names : names.filter(([imported, local = imported]) => onTheRepository.has(local));
     if (called.length === 0) continue;
     let helper;
     // A source module under its own spelling is importedWalkerWalksArea's.
@@ -773,9 +776,8 @@ export function callsHelperWalker(content, testDir, root, areas) {
     const walkers = walkersOf(rel, helper, isHelper ? trackedFileWalkers : sourceTreeWalkers, areas);
     if (walkers.size === 0) continue;
     const code = stripComments(content);
-    for (const [imported, local = imported] of called) {
-      if (walkers.has(imported) && (isHelper ? calls : callsOnTheRepository)(code, local)) return true;
-    }
+    const isCalled = isHelper ? (local) => calls(code, local) : (local) => calledOnTheRepository(code).has(local);
+    if (called.some(([imported, local = imported]) => walkers.has(imported) && isCalled(local))) return true;
   }
   return false;
 }
@@ -809,6 +811,8 @@ export function callsLoadedWalker(content, root, areas) {
   if (!/\bimport\s*\(\s*[^"'\s]/.test(content)) return false;
   const code = runOrReadScanner().stripComments(content);
   const paths = enumerationCalls(code, LOADED_MODULE);
+  if (paths.length === 0) return false;
+  const onTheRepository = calledOnTheRepository(code);
   return [...code.matchAll(LOADED_MODULE)].some(([, bound], i) => {
     const rel = spelledModule(paths[i], code);
     const file = rel && sourceSpellings(join(root, rel)).find((path) => fs.existsSync(path));
@@ -817,7 +821,7 @@ export function callsLoadedWalker(content, root, areas) {
     const names = bound.startsWith("{")
       ? bound.slice(1, -1).split(",").map((name) => name.trim().split(/\s*:\s*/))
       : [...walkers].map((name) => [name, `${bound}.${name}`]);
-    return names.some(([name, local = name]) => walkers.has(name) && callsOnTheRepository(code, local));
+    return names.some(([name, local = name]) => walkers.has(name) && onTheRepository.has(local));
   });
 }
 
