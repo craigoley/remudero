@@ -13747,6 +13747,15 @@ function opsAmendmentRepairOwed(lines: readonly Record<string, unknown>[], pr: O
     !lines.slice(asked + 1).some(row => row.step === "fix.dispatch" && atHead(row) && startedAfterAsk(row));
 }
 
+/** W1-T20591: why a merge of main alone has to wait for a repair of this head that is queued or running. Moving the head under it refuses
+ *  its push, so a finished repair is thrown away (core 26033 and 26053, 2027-01-01). The repair takes main in with its own push. */
+function repairHoldsContractRefresh(
+  pr: OpenPrView, lines: readonly Record<string, unknown>[], deps: Pick<SweepDeps, "fixRoundHoldsBranch">, nowMs: number,
+): string | undefined {
+  return liveFixOfHead(pr, nowMs) ??
+    (deps.fixRoundHoldsBranch?.(pr, lines) === true ? "a live fix round holds this branch" : undefined);
+}
+
 /** W1-T16835: the paths a failing review's merge-base scope refusal cites, when every one is already declared in the
  *  task's current ops record. Review reads an ops task's scope at the PR merge base, so only a head that took main lets
  *  it read that declaration; the revision keys the refresh to the cited paths, once per head. */
@@ -13770,7 +13779,7 @@ function reviewScopeRefusalRevision(pr: OpenPrView, readCatalog: () => OpsCatalo
 export async function lightPassHeadContractRefresh(
   prs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "readHeadContractRefreshHistory" | "readTaskContractRevision" | "updateBranch" |
-    "readMainTip" | "now" | "log">,
+    "readMainTip" | "now" | "log" | "fixRoundHoldsBranch">,
 ): Promise<Pick<SweepDeps, "headContractRefreshFor" | "headContractHoldEvidenceFor" |
   "headContractOpsScopeRefreshFor" | "opsAmendmentRepairFor" | "readHeadContractRefreshHistory">> {
   if (!deps.updateBranch || headContractRefreshInFlight) return {};
@@ -13815,7 +13824,8 @@ export async function lightPassHeadContractRefresh(
       for (const revisionFor of [opsRevisionFor, reviewRevisionFor]) {
         for (const candidate of sorted) {
           const revision = revisionFor(candidate);
-          if (revision === undefined || headContractRefreshAttempted(lines, candidate, revision, mainTip) || repairOwed(candidate)) continue;
+          if (revision === undefined || headContractRefreshAttempted(lines, candidate, revision, mainTip) || repairOwed(candidate) ||
+              repairHoldsContractRefresh(candidate, live, deps, nowMs) !== undefined) continue;
           return {
             ...repair,
             readHeadContractRefreshHistory: deps.readHeadContractRefreshHistory,
@@ -34799,7 +34809,10 @@ async function runSweepPinned(
             acted = false;
             spent = false;
             const { revision, updateBranch, isCurrent } = opsScopeRefresh;
-            standDownReason = await selectedContractRefresh(revision, async () => {
+            // The repair can have started since this pass chose the head.
+            const repairing = repairHoldsContractRefresh(pr, readLedger(deps.ledgerPath), deps, passClockMs());
+            standDownReason = repairing !== undefined ? `ops scope amendment declared in the catalog — main is not merged alone: ${repairing}` :
+              await selectedContractRefresh(revision, async () => {
               const outcome = await updateAmendedContract(updateBranch, { contract_revision: revision,
                 ...(mainTipSha === undefined ? {} : { main_sha: mainTipSha }) });
               acted = outcome === "updated" || outcome === "head-moved";
