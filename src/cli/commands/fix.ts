@@ -810,6 +810,7 @@ export interface FixRebaseDecision {
 
 /** W1-T1266/W1-T2403: per-head retrigger BACKSTOP, separate from `fixStrikeCap`; escalation names persistent reds. */
 export const DEFAULT_FIX_RETRIGGER_CAP = 2;
+const REPRODUCTION_FOLLOW_UP_CAP = 2;
 
 /** W1-T12714: what a NEEDS_DESIGN report waits on. Each kind has its own remedy; only `design` asks a person. */
 export type NeedsDesignKind = "environment" | "capability" | "contract" | "design";
@@ -1466,7 +1467,15 @@ async function fixRungStandDownReason(
     previousFailure: { gateKey: string; snapshot: WorktreeSnapshot } | undefined;
     currentSnapshot: WorktreeSnapshot | undefined;
   },
-  foreignTree?: { round: number; branch: string; currentWorktreePath: string; birthSnapshot: WorktreeSnapshot | undefined; currentSnapshot: WorktreeSnapshot | undefined; registeredWorktrees?: readonly RegisteredWorktree[] },
+  foreignTree?: {
+    round: number;
+    branch: string;
+    currentWorktreePath: string;
+    birthSnapshot: WorktreeSnapshot | undefined;
+    currentSnapshot: WorktreeSnapshot | undefined;
+    refreshCurrentSnapshot?: () => Promise<WorktreeSnapshot | undefined>;
+    registeredWorktrees?: readonly RegisteredWorktree[];
+  },
   /** W1-T2799: probe duplicate escalations last. W1-T3579 shares the contract revision with {@link openEscalationStandDownReason}. */
   openEscalation?: {
     headSha: string;
@@ -1547,8 +1556,6 @@ async function fixRungStandDownReason(
     if (unchanged) return { ...unchanged, unchangedTree: true };
   }
 
-  if (foreignTree) { const foreign = foreignTreeStandDownReason(foreignTree); if (foreign) return { reason: foreign.reason, foreignTree: foreign }; }
-
   if (openEscalation) {
     // Check every match so a released issue that fails to close cannot hide an unanswered one.
     for (const candidate of openEscalation.find(openEscalation.key)) {
@@ -1577,6 +1584,23 @@ async function fixRungStandDownReason(
         : atHeldHead && openEscalation.current ? clearedConflictEscalationCause(candidate.body, openEscalation.current) : undefined;
       if (clearedCause) openEscalation.resolve?.(candidate, clearedCause);
     }
+  }
+
+  // Re-read only a reading that would stand down: an unreadable or clean pre-read already fails open, and a
+  // second capture there would only repeat its `fix.gate_read_error` (or manufacture a stand-down it never saw).
+  if (foreignTree && foreignTreeStandDownReason(foreignTree)) {
+    let currentSnapshot = foreignTree.currentSnapshot;
+    if (foreignTree.refreshCurrentSnapshot) {
+      try {
+        const refreshedSnapshot = await foreignTree.refreshCurrentSnapshot();
+        if (refreshedSnapshot) currentSnapshot = refreshedSnapshot;
+        else log("fix.gate_read_error", { site, read: "worktree_snapshot", error: "snapshot unavailable" });
+      } catch (error) {
+        log("fix.gate_read_error", { site, read: "worktree_snapshot", error: String(error) });
+      }
+    }
+    const foreign = foreignTreeStandDownReason({ ...foreignTree, currentSnapshot });
+    if (foreign) return { reason: foreign.reason, foreignTree: foreign };
   }
 
   return undefined;
@@ -4864,7 +4888,17 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ? { prNumber, readMergeFacts: deps.readMergeFacts }
         : undefined,
       deps.captureWorktreeSnapshot && consecutiveMergeRefusalReasons.length === 0 ? { gateKey, previousFailure: lastGateSnapshot, currentSnapshot: currentTreeSnapshot } : undefined,
-      opts.birthWorktreeSnapshot && !workerTurnTaken ? { round: strikes + retriggers + 1, branch: opts.branch, currentWorktreePath: opts.worktreePath, birthSnapshot: opts.birthWorktreeSnapshot, currentSnapshot: currentTreeSnapshot, registeredWorktrees } : undefined,
+      opts.birthWorktreeSnapshot && !workerTurnTaken ? {
+        round: strikes + retriggers + 1,
+        branch: opts.branch,
+        currentWorktreePath: opts.worktreePath,
+        birthSnapshot: opts.birthWorktreeSnapshot,
+        currentSnapshot: currentTreeSnapshot,
+        refreshCurrentSnapshot: deps.captureWorktreeSnapshot
+          ? async () => deps.captureWorktreeSnapshot!(opts.worktreePath)
+          : undefined,
+        registeredWorktrees,
+      } : undefined,
       // W1-T2799: share the false-block escalation's dedup key. Include `opts.prUrl` for `extractPrRef`.
       deps.issues.listOpen
         ? {
@@ -8675,7 +8709,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         const head: string = expectedHeadShaForPush;
         measured = { head, outcome };
         decision = await checkReproduction(reproduction, head, turn);
-        if (decision.state !== "not-reproduced") break;
+        if (decision.state !== "not-reproduced" || turn >= REPRODUCTION_FOLLOW_UP_CAP) break;
         const reproduced = new Set(decision.criteria.flatMap((criterion, position) => criterion.state === "reproduced" ? [position] : []));
         if (previousReproduced && (reproduced.size <= previousReproduced.size ||
             [...previousReproduced].some((index) => !reproduced.has(index)))) break;
@@ -8724,7 +8758,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (answeredByCi) outcome = measured.outcome;
       if (!renameRefusal && decision.state === "not-reproduced" && !answeredByCi) {
         pendingReproduction = { reviewedHead: priorHeadSha, decision, criteria: reproduction };
-        progressRoundReason = "The proof-named tests did not reproduce the review failure and the round made no further reproduction progress.";
+        progressRoundReason = turn >= REPRODUCTION_FOLLOW_UP_CAP
+          ? `The proof-named tests did not reproduce the review failure after reaching the reproduction follow-up cap (${REPRODUCTION_FOLLOW_UP_CAP}).`
+          : "The proof-named tests did not reproduce the review failure and the round made no further reproduction progress.";
         logFixDoneRow(undefined, undefined, undefined, { fix_outcome: "NEEDS_REPRODUCTION",
           worker_fix_outcome: outcome?.kind ?? "unstated", unpushed_head_sha: expectedHeadShaForPush, reason: progressRoundReason });
         recordFixLearningsOutcome("no_push");

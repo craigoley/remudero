@@ -281,7 +281,7 @@ parentPort.on("message", (msg) => {
       say("fixture.blocked", { view: msg.view, instance: msg.instance });
       Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0);
     }
-    if (msg.view !== "stuck") { built.add(msg.view + key); parentPort.postMessage(body(msg.view, key, {})); }
+    if (msg.view !== "stuck" && !existsSync(workerData.stateDir + "/defer-" + msg.view + "-" + msg.instance)) { built.add(msg.view + key); parentPort.postMessage(body(msg.view, key, {})); }
     parentPort.postMessage({ type: "view_unit", view: msg.view, instance: msg.instance, phase: "end" });
     say("fixture.lane", { view: msg.view, ...(msg.instance ? { instance: msg.instance } : {}) });
   }
@@ -289,6 +289,10 @@ parentPort.on("message", (msg) => {
     parentPort.postMessage({ type: "shadow_prepared", request: { ...msg.request, paired: { ...body(msg.request.view, msg.request.key, {}).entry, legacy: { data: {}, asOfMs: 0 } } } });
   }
   if (msg.type === "shadow") say("fixture.compared", { view: msg.request.view, requests: msg.request.requests });
+  if (msg.type === "want" && lane === "heavy" && msg.view === "return") {
+    const [view, instance] = JSON.parse(msg.key);
+    parentPort.postMessage({ type: "view_lane", view, ...(instance ? { instance } : {}), heavy: false, dueAt: 0, costMs: 1 });
+  }
   if (msg.type === "want" && lane === "heavy" && ["build", "built"].includes(msg.view)) {
     parentPort.postMessage({ type: "view_unit", view: "workstreams", phase: msg.view === "build" ? "start" : "end" });
     say("fixture.want", { view: msg.view });
@@ -448,6 +452,68 @@ test("W1-T18498 criterion 1: a sleeping lane wakes once an hour for an unproven 
   r.advance(1);
   r.check();
   assert.equal(r.heavyThreads().length, 1, "and wakes again then");
+});
+
+test("W1-T19900 criterion 1: a turn drops a built key when its unit returns to fast and counts only the keys that stayed", async (t) => {
+  const r = await asleep(t, "compare-return-built", { now: "auto" }, []);
+  r.advance(READ_MODEL_COMPARE_EVERY_MS);
+  r.check();
+  await until(() => r.handed().length === 2, "both Now units built their keys");
+  r.lanes.shadow({ view: "now", key: "instance=core", requests: 1 });
+  await until(() => r.said("fixture.compared").length === 1, "the staying key was compared");
+  r.lanes.want("return", JSON.stringify(["now", "site"]));
+  await until(() => r.rows("read_model.view_lane_moved").some((row) => row.to === "fast"), "site returned to fast");
+  r.advance(READ_MODEL_SWITCH_RECHECK_MS);
+  r.check();
+  await until(() => r.ended().length === 1, "the turn ended without waiting for site's sample");
+  assert.equal(r.ended()[0]!.reason, "compared");
+  assert.equal(r.ended()[0]!.awakeMs, READ_MODEL_SWITCH_RECHECK_MS);
+  assert.equal(r.ended()[0]!.keys, 1);
+  assert.equal(r.ended()[0]!.compared, 1);
+});
+
+test("W1-T19900 criterion 1: an unbuilt unit returned to fast no longer holds the turn open and its held traffic reaches the next sample", async (t) => {
+  const r = await asleep(t, "compare-return-held", { now: "auto" }, []);
+  writeFileSync(join(r.options.data.stateDir, "defer-now-site"), "");
+  r.advance(READ_MODEL_COMPARE_EVERY_MS);
+  r.check();
+  r.lanes.shadow({ view: "now", key: "instance=site", requests: 2 });
+  r.lanes.shadow({ view: "now", key: "instance=site", requests: 3 });
+  await until(() => r.handed().length === 2, "core built and site has not posted a body");
+  r.lanes.shadow({ view: "now", key: "instance=core", requests: 1 });
+  await until(() => r.said("fixture.compared").length === 1, "core was compared");
+  r.lanes.want("return", JSON.stringify(["now", "site"]));
+  await until(() => r.rows("read_model.view_lane_moved").some((row) => row.to === "fast"), "the unbuilt unit returned to fast");
+  r.lanes.shadow({ view: "now", key: "instance=site", requests: 4 });
+  await until(() => r.said("fixture.compared").length === 2, "fast received site's next sample");
+  assert.deepEqual(r.said("fixture.compared").map((row) => row.requests), [1, 9]);
+  r.advance(READ_MODEL_SWITCH_RECHECK_MS);
+  r.check();
+  await until(() => r.ended().length === 1, "no unbuilt unit remains to hold the turn open");
+  assert.equal(r.ended()[0]!.reason, "compared");
+  assert.equal(r.ended()[0]!.keys, 1);
+  assert.equal(r.ended()[0]!.compared, 1);
+});
+
+test("W1-T19900 criterion 2: every staying key is compared before the turn ends early", async (t) => {
+  const r = await asleep(t, "compare-return-staying", { now: "auto" }, []);
+  r.advance(READ_MODEL_COMPARE_EVERY_MS);
+  r.check();
+  await until(() => r.handed().length === 2, "both units built their keys");
+  r.lanes.want("return", JSON.stringify(["now", "site"]));
+  await until(() => r.rows("read_model.view_lane_moved").some((row) => row.to === "fast"), "only site returned to fast");
+  r.advance(READ_MODEL_SWITCH_RECHECK_MS);
+  r.check();
+  assert.equal(r.heavyThreads().length, 1, "core's built but uncompared key keeps the turn open");
+  assert.deepEqual(r.ended(), []);
+  r.lanes.shadow({ view: "now", key: "instance=core", requests: 1 });
+  await until(() => r.said("fixture.compared").length === 1, "core's sample was prepared and compared");
+  r.advance(READ_MODEL_SWITCH_RECHECK_MS);
+  r.check();
+  await until(() => r.ended().length === 1, "the turn ends once the staying key is compared");
+  assert.equal(r.ended()[0]!.reason, "compared");
+  assert.equal(r.ended()[0]!.keys, 1);
+  assert.equal(r.ended()[0]!.compared, 1);
 });
 
 test("W1-T18498 criterion 1: a wake that compares nothing ends inside three minutes", async (t) => {

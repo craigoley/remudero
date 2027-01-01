@@ -163,6 +163,11 @@ const UNRECORDABLE_RATCHET_LINES: readonly string[] = [
   "  this task's one concern, say so in your REPORT's '## Follow-ups' rather than silencing it.",
 ];
 
+export const CENSUS_CONTRACT_ANCHORS = [
+  "NOT the full preflight",
+  "your OWN diff can move",
+] as const;
+
 /**
  * W1-T2997: cheap pre-push ratchets, not the removed full preflight. The fix rung failed
  * to close fleet PRs (#4330, #4324, #4343, #4333); workers need the rule in their prompt

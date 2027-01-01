@@ -152,7 +152,22 @@ export interface PrQueueSnapshot {
   lastGoodAt?: string;
 }
 
+export interface BoardSnapshotLedger {
+  lastActivityAt(taskId: string): string | undefined;
+  liveSpend(taskId: string): ReturnType<typeof import("./status-stream-publisher.js").liveRunSpend>;
+  prRows(): Array<Record<string, unknown>>;
+  glanceRows(nowMs: number): ReadonlyArray<Record<string, unknown>>;
+}
+
+/** Steps the PR sections and queue read from the projection's retained rows. */
+export const BOARD_SNAPSHOT_PR_STEPS: ReadonlySet<unknown> = new Set([
+  "sweep.disposed", "automerge.hold_engaged", "automerge.hold_released", "review.provider_provenance", "fix.dispatch",
+  FIX_DEFERRED_REVIEW_IN_FLIGHT_STEP, REVIEW_IN_PROCESS_RECLAIMED_STEP, REVIEW_LANE_ABORTED_STEP,
+  ...REVIEW_RUN_SETTLED_STEPS, ...REVIEW_HELD_PASS_STEPS,
+]);
+
 interface BoardComputeOptions {
+  snapshotLedger?: BoardSnapshotLedger;
   /** Captured private input for one materialized body; null deliberately means no overlay. */
   catalog?: BoardCatalogContext | null;
   lastGoodPrQueueAt?: string;
@@ -425,7 +440,8 @@ function derivePrQueue(
 /** W1-T14632/W1-T14650: the glance spend, today's and the week's figures read from every rotation of their window
  *  when the snapshot read the live ledger itself (the default reader or the cache's tail); a caller injecting
  *  `readLedger` keeps its rows' figures. */
-function glanceSpendFor(deps: BoardDeps, lines: ReadonlyArray<Record<string, unknown>>, nowMs: number, readsLiveTail: boolean): GlanceSpend {
+function glanceSpendFor(deps: BoardDeps, lines: ReadonlyArray<Record<string, unknown>>, nowMs: number, readsLiveTail: boolean, snapshotLedger?: BoardSnapshotLedger): GlanceSpend {
+  if (snapshotLedger) return computeGlanceSpend(snapshotLedger.glanceRows(nowMs), nowMs);
   if (deps.readLedger !== undefined && !readsLiveTail) return computeGlanceSpend(lines, nowMs);
   const stateDir = dirname(deps.ledgerPath);
   return computeGlanceSpend(lines, nowMs, readLedgerDayRows(stateDir, nowMs).rows, readLedgerWeekRows(stateDir, nowMs).rows);
@@ -460,8 +476,9 @@ export function computeBoardSnapshot(deps: BoardDeps, options: BoardComputeOptio
     : projectPlan(plan, effectiveDeps);
   options.captureProjections?.(byId);
   options.lap?.("project");
-  const lastActivity = lastActivityByTask(lines);
-  const liveSpend = liveRunSpendByTask(lines, [...byId.values()].filter((p) => p.phase).map((p) => p.taskId));
+  const ledger = options.snapshotLedger;
+  const lastActivity = ledger ? undefined : lastActivityByTask(lines);
+  const liveSpend = ledger ? undefined : liveRunSpendByTask(lines, [...byId.values()].filter((p) => p.phase).map((p) => p.taskId));
   const tasks: BoardRow[] = [...byId.values()].map((p) => {
     // Task-less escalations have no plan Task: fall back to their title/id and default risk
     // rather than crashing the snapshot with a non-null assertion (W1-T283).
@@ -475,10 +492,10 @@ export function computeBoardSnapshot(deps: BoardDeps, options: BoardComputeOptio
       title: task ? task.title : (p.escalationTitle ?? p.taskId),
       risk: task ? task.risk : DEFAULT_RISK,
     };
-    const ts = lastActivity.get(p.taskId)?.ts;
+    const ts = ledger ? ledger.lastActivityAt(p.taskId) : lastActivity?.get(p.taskId)?.ts;
     if (ts) row.lastActivityAt = ts;
     if (p.phase) {
-      const spend = liveSpend.get(p.taskId);
+      const spend = ledger ? ledger.liveSpend(p.taskId) : liveSpend?.get(p.taskId);
       if (spend?.hasData) {
         row.liveSpendUsd = spend.spendUsd;
         row.liveTurns = spend.turns;
@@ -496,9 +513,10 @@ export function computeBoardSnapshot(deps: BoardDeps, options: BoardComputeOptio
   const github_unreachable = safeReadFailed(effectiveDeps.github);
   const now = deps.now ?? Date.now;
   const generatedAt = new Date(now()).toISOString();
-  const { blockedPrs, blockedPrsUnverifiedReason, mergeHeld } = deriveBoardStatusSections(effectiveDeps, lines);
+  const prRows = ledger?.prRows() ?? lines;
+  const { blockedPrs, blockedPrsUnverifiedReason, mergeHeld } = deriveBoardStatusSections(effectiveDeps, prRows);
   options.lap?.("sections");
-  const prQueue = derivePrQueue(effectiveDeps, lines, tasks, mergeHeld, generatedAt, options.lastGoodPrQueueAt, prQueueIndex);
+  const prQueue = derivePrQueue(effectiveDeps, prRows, tasks, mergeHeld, generatedAt, options.lastGoodPrQueueAt, prQueueIndex);
   options.lap?.("queue");
   const githubFactsAgeMs = safeFactsAgeMs(effectiveDeps.github);
   return {
@@ -509,7 +527,7 @@ export function computeBoardSnapshot(deps: BoardDeps, options: BoardComputeOptio
     github_unreachable,
     ...(githubFactsAgeMs !== undefined ? { github_facts_age_ms: githubFactsAgeMs, github_facts_status: safeFactsStale(effectiveDeps.github) ? "stale" : "fresh" } : {}),
     counts: summarizeCounts(tasks, github_unreachable),
-    spend: glanceSpendFor(deps, lines, now(), options.readsLiveTail === true),
+    spend: glanceSpendFor(deps, lines, now(), options.readsLiveTail === true, ledger),
     tasks,
     blockedPrs,
     blockedPrsUnverifiedReason,

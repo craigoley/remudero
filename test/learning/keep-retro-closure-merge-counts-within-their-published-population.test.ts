@@ -19,7 +19,7 @@ test("W1-T20011 criterion 1: in-window gate-side merges are included in a compat
       rows.push({ ts: before, run_id: runId, step: "verdict", verdict: "blocked_review", pr_url: prUrl });
       rows.push({ ts: after, run_id: "sweep", task_id: taskId, step: "verdict.merged", pr_url: prUrl });
     } else if (i < 6) {
-      rows.push({ ts: after, run_id: runId, step: "verdict", verdict: "merged", pr_url: prUrl });
+      rows.push({ ts: after, run_id: runId, step: "verdict", verdict: "merged", cost_usd: i + 1, pr_url: prUrl });
     }
   }
   const gather = buildGather({ ledgerNdjson: rows.map((row) => JSON.stringify(row)).join("\n"), learningsMd: "", sinceTs: marker });
@@ -27,6 +27,10 @@ test("W1-T20011 criterion 1: in-window gate-side merges are included in a compat
   const [row] = gather.closureByClass;
   assert.equal(row.taskClass, "docs");
   assert.equal(row.merged, 6);
+  assert.equal(row.costInputRuns, 4);
+  assert.equal(row.matchedMerges, 4);
+  assert.equal(row.costPerMerge, 4.5);
   assert.deepEqual(row.mergeRate, { kind: "rate", value: 0.857, merged: 6, denominator: 7 });
   assert.match(renderClosureByClass(gather.closureByClass), /\| docs \| not supplied \| 6 \| 0 \| 0\.857 \(6 of 7 attempts\)/);
+  assert.match(renderClosureByClass(gather.closureByClass), /\$4\.500 \(unpriced: 1\) \(input runs: 4; matched merges: 4 of 6\)/);
 });

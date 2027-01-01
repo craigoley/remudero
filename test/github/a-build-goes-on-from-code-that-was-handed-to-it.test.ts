@@ -7,6 +7,7 @@ import { basename, dirname, join } from "node:path";
 import { test } from "node:test";
 import { runTask } from "#test/helpers/run-task-test.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
+import type { DraftTrial } from "#src/lib/draft-trial.js";
 import { startInBuild } from "#src/lib/handed-start.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import type { WorkerResult, spawnWorker } from "#src/lib/worker.js";
@@ -82,9 +83,9 @@ function fixture() {
 }
 
 type Provider = "claude" | "codex";
-interface Turn { cwd: string; prompt: string; excludeProviders?: readonly string[] }
+interface Turn { cwd: string; prompt: string; excludeProviders?: readonly string[]; draftProvider?: string }
 /** One real build. `routes` are the providers the router would choose for a turn, in order; as in spawnWorker the prompt follows the choice. `implement` stands in for the worker that writes; the harness commits what lies in the worktree. */
-async function build(f: ReturnType<typeof fixture>, implement: (args: Turn) => void, provisioned?: () => void, routes: Provider[] = ["claude"]) {
+async function build(f: ReturnType<typeof fixture>, implement: (args: Turn) => void, provisioned?: () => void, routes: Provider[] = ["claude"], trial?: DraftTrial) {
   let calls = 0;
   const path = process.env.PATH;
   const opened = new Error("the fixture ends the run once its pull request is open");
@@ -110,7 +111,7 @@ async function build(f: ReturnType<typeof fixture>, implement: (args: Turn) => v
     config: { claudeBin: "/bin/true", root: f.root, installRoot: process.cwd(), workerProviders: { harnessCommitsImplement: true } },
     github: { prByRef: () => null, findMergedByTrailer: () => null, headRefName: () => undefined, prBody: () => undefined },
     claimReserver: { mintAnchor: () => "handed-start-anchor", attempt: () => "created", holder: () => undefined, drop: () => true },
-    spawn, implementPush: async () => {}, onArmWorktreeProvisioned: provisioned,
+    readDraftTrial: () => trial, spawn, implementPush: async () => {}, onArmWorktreeProvisioned: provisioned,
     readHeadShaForProvenance: () => "a".repeat(40),
     externalWaitFreshness: () => { if (f.rows().some((row) => row.step === "pr.opened")) throw opened; return undefined; },
     containmentExec: async (token) => ({ transcript: `touch ../${token}: Operation not permitted`, outsideWriteCreated: false, insideWriteCreated: true, costUsd: 0 }),
@@ -257,4 +258,18 @@ test("W1-T20436: edits that an earlier worker left in the way keep the draft out
   assert.equal(draft.routedTo("claude"), false);
   assert.equal(draft.routedTo("claude"), false, "it is not tried again");
   assert.deepEqual(rows.map((row) => row.reason), ["worktree_not_clean"]);
+});
+
+test("W1-T20593 criterion 4: a build with a turn in the draft trial asks for the draft's provider, and the row numbers the turn", async () => {
+  const trial = { id: "fixture", repo: "remudero", tasks: 1, until: "9999-01-01T00:00:00Z" };
+  for (const [given, asked] of [[trial, "claude"], [{ ...trial, tasks: 0 }, undefined]] as const) {
+    const f = fixture();
+    try {
+      const head = f.handOver({ "lib/added.ts": DRAFT });
+      await build(f, ({ draftProvider }) => assert.equal(draftProvider, asked), undefined, ["claude"], given);
+      const turns = f.starts().filter((row) => row.outcome === "trial_turn");
+      assert.deepEqual(turns.map((row) => [row.trial, row.turn, row.provider, row.source_head_sha]), asked ? [["fixture", 1, "claude", head]] : []);
+      assert.ok(f.starts().some((row) => row.outcome === "used"));
+    } finally { f.cleanup(); }
+  }
 });

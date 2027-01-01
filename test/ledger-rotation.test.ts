@@ -53,6 +53,7 @@ import { verifyStalledTask, type StallEvidence } from "#src/lib/stall-verifier.j
 import { affectedSelectionOrFull, readAffectedSuitesInput } from "#src/lib/affected-suites.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { aggregateByClass, gatherRuns, parseLedger, readRetroLedgerNdjson } from "#src/lib/retro.js";
 
 // ── W1-T209: "the ledger grows unbounded with no archival, and any rotation that hides a
 // decision-relevant line silently zeroes the dispatch breaker it also backs" (RECON R-9,
@@ -88,6 +89,39 @@ function padPastCeiling(ledgerPath: string, ceiling: number): void {
   const paddingIterations = Math.ceil(ceiling / (noiseLine(0).length + 1)) + 50;
   writeFileSync(ledgerPath, Array.from({ length: paddingIterations }, (_, n) => noiseLine(n) + "\n").join(""), { flag: "a" });
 }
+
+test("W1-T20574 criterion 1: rotation preserves retro turn and output-token inputs", async (t) => {
+  const dir = ownedFixtureDir(t, "retro-completion-retention").dir;
+  const ledgerPath = join(dir, "ledger.ndjson");
+  const runCount = Math.floor(MAX_RETAINED_LINES_PER_STEP / 2) + 1;
+  const ts = new Date(Date.now() - 2 * 24 * 60 * 60_000).toISOString();
+  for (let i = 0; i < runCount; i++) {
+    const identity = { run_id: `run-${i}`, task_id: `W1-ROTATION-${i}`, ts };
+    const rows = [
+      { step: "run.start", type: "implement", task_class: "docs" },
+      { step: "recon.done", attempt: 1, num_turns: 2, tokens: { output: 20 } },
+      { step: "recon.done", attempt: 2, num_turns: 3, tokens: { output: 30 } },
+      { step: "implement.done", num_turns: 5, tokens: { output: 50 } },
+      { step: "implement.resumed", num_turns: 7, tokens: { output: 70 } },
+      { step: "verdict", verdict: "merged", cost_usd: 4 },
+    ];
+    for (const row of rows) appendLedger(ledgerPath, { ...identity, ...row }, { ceilingBytes: Number.MAX_SAFE_INTEGER });
+  }
+  const before = aggregateByClass(gatherRuns(parseLedger(readFileSync(ledgerPath, "utf8"))));
+  assert.equal(before[0].avgTurns, 17);
+  assert.equal(before[0].totalOutputTokens, runCount * 170);
+  const ceiling = statSync(ledgerPath).size * 2;
+  padPastCeiling(ledgerPath, ceiling);
+  for (let rotation = 0; rotation < 2; rotation++) {
+    assert.equal(rotateLedger(ledgerPath, { ceilingBytes: ceiling, smoothingWindowMs: 0 }).rotated, true);
+    const live = readFileSync(ledgerPath, "utf8");
+    assert.ok(!parseLedger(live).some((row) => row.step === "ci.polling"));
+    assert.deepEqual(aggregateByClass(gatherRuns(parseLedger(live))), before);
+    const read = await readRetroLedgerNdjson(dir, { maxRows: parseLedger(live).length });
+    assert.deepEqual(aggregateByClass(gatherRuns(parseLedger(read.ndjson))), before);
+    if (rotation === 0) padPastCeiling(ledgerPath, ceiling);
+  }
+});
 
 test("the padding passes a ceiling measured on a machine with a long name", (t) => {
   const ledgerPath = join(ownedFixtureDir(t, "long-machine-name").dir, "ledger.ndjson");
