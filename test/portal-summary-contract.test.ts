@@ -45,11 +45,11 @@ async function fixture(t: TestContext, host: "healthy" | "drift" = "healthy") {
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, "[]\n");
   const github = fakeGitHub();
-  const panelGraph: ServeDeps["panelGraph"] = {
+  const panelGraph = {
     root, planPath, ledgerPath, github: { prView: () => null }, statusGithub: github,
     inboxMainSha: () => "a".repeat(40), inboxGrepAnchor: () => true,
     ratify: { approve: () => undefined, reframe: () => undefined },
-  };
+  } satisfies ServeDeps["panelGraph"];
   const inboxAt = Date.now() - 1000;
   const fleetAsOf = fixedClock(inboxAt - 1000).iso();
   const fleetPath = fleetRuntimeHealthPath(root);
