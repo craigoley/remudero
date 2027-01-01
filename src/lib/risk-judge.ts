@@ -444,6 +444,18 @@ export function riskJudgePlanContextDigestFor(plan: { byId: ReadonlyMap<string, 
   return (pr) => riskJudgePlanContextDigest(pr.taskId === undefined ? undefined : plan.byId.get(pr.taskId));
 }
 
+export function boundMeasurementText(text: string, room: number): { text: string; escapedChars: number } {
+  let end = 0;
+  let escapedChars = 0;
+  for (const character of text) {
+    const cost = JSON.stringify(character).length - 2;
+    if (escapedChars + cost > room) break;
+    escapedChars += cost;
+    end += character.length;
+  }
+  return { text: text.slice(0, end), escapedChars };
+}
+
 /**
  * W1-T9799 — bound the plan text to the room `budget` leaves beside the rest of the rendered prompt (the mount's own input
  * budget, {@link riskJudgeDiffInputBudget}; no fixed size). The origin is kept first, then the design, then the rationale,
@@ -455,16 +467,24 @@ export function boundRiskJudgePlanText(input: RiskJudgeInput, budget: (promptCha
   const measured = input.measurement?.state === "recorded" ? input.measurement : undefined;
   if (fields.length === 0 && measured === undefined) return input;
   const frame = Object.fromEntries(Object.entries(context).filter(([key]) => !(fields as string[]).includes(key)));
-  let room = Math.max(0, budget(buildRiskJudgePrompt({ ...withoutMeasurementText(input), planContext: frame }).length));
+  const frameChars = buildRiskJudgePrompt({ ...withoutMeasurementText(input), planContext: frame }).length;
+  const initialRoom = Math.max(0, budget(frameChars));
+  let room = initialRoom;
   const bounded: Record<string, unknown> = { ...context };
   const cut: Record<string, string> = {};
   let measurement = measured;
   // W1-T20354: the measurement answers the design, so it is kept after it and before the rationale.
   const keepMeasurement = (): void => {
     if (measured === undefined) return;
-    const kept = measured.text.slice(0, room);
-    room -= kept.length;
-    if (kept.length < measured.text.length) measurement = { ...measured, text: kept, cut: `${kept.length} of ${measured.text.length}` };
+    let kept = boundMeasurementText(measured.text, room);
+    if (kept.text.length < measured.text.length) {
+      const cut = `${kept.text.length} of ${measured.text.length}`;
+      const noticeChars = measurementNote({ ...measured, cut }).length - measurementNote(measured).length;
+      room = Math.max(0, room - Math.max(0, initialRoom - budget(frameChars + noticeChars)));
+      kept = boundMeasurementText(measured.text, room);
+      measurement = { ...measured, text: kept.text, cut: `${kept.text.length} of ${measured.text.length}` };
+    }
+    room -= kept.escapedChars;
   };
   for (const field of PLAN_TEXT_FIELDS) {
     if (field === "rationale") keepMeasurement();
