@@ -279,7 +279,6 @@ export interface CodexInstallPorts {
 export async function installCodexLogins(ports: CodexInstallPorts): Promise<void> {
   const clock = ports.clock ?? systemClock;
   const scratchRoot = ports.scratchRoot ?? tmpdir();
-  // stale-proof-cleanup: installCodexLogins test/routing/the-leftover-proof-folder-is-removed-by-the-install-pass.test.ts
   try {
     for (const name of existsSync(scratchRoot) ? readdirSync(scratchRoot) : []) {
       if (!name.startsWith(PROOF_PREFIX)) continue;
@@ -291,7 +290,7 @@ export async function installCodexLogins(ports: CodexInstallPorts): Promise<void
     }
   } catch (error) {
     void error; // deliberate: cleanup errors quote paths; leave scratch for a later pass and keep installing logins.
-    (ports.report ?? console.error)("codex-login: scratch cleanup failed");
+    (ports.report ?? console.error)("codex-login: scratch cleanup failed; see installCodexLogins test/routing/the-leftover-proof-folder-is-removed-by-the-install-pass.test.ts");
   }
   const parent = loginParent(ports.realHome);
   sweepCodexLogins(ports.realHome, clock);

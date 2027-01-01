@@ -84,7 +84,10 @@ test("W1-T20573 criterion 1: a scratch cleanup error does not prevent pending lo
         assert.equal(existsSync(`${dir}.claimed`), false);
       }
       assert.equal(readFileSync(join(codexHome, "auth.json"), "utf8"), staged);
-      assert.deepEqual(lines, ["codex-login: scratch cleanup failed", "codex-login: installed", "codex-login: installed"]);
+      assert.deepEqual(lines, [
+        "codex-login: scratch cleanup failed; see installCodexLogins test/routing/the-leftover-proof-folder-is-removed-by-the-install-pass.test.ts",
+        "codex-login: installed", "codex-login: installed",
+      ]);
       assert.equal(existsSync(f.stale), true);
       await f.install();
       assert.equal(existsSync(f.stale), false, "a later pass retries stale scratch cleanup");
