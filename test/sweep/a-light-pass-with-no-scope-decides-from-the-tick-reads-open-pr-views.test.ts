@@ -12,7 +12,6 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { servedOpenPrViews } from "#src/cli/commands/daemon.js";
 import type { LightPassScope } from "#src/lib/daemon.js";
@@ -25,6 +24,7 @@ import type { BuildSweepEffectsDeps, LiveStateResult, OpenPrView, SweepDeps } fr
 import type { TickReadFacts } from "#src/lib/tick-read-worker.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim, type GhShim } from "#test/helpers/gh-shim.js";
+import { drainGhShim, fixtureWork } from "#test/setup/gh-shim-drain.js";
 import { buildSweepLightHook } from "#test/helpers/run-task-test.js";
 
 const BOOT: LightPassScope = { reviewOnly: true, scope: "boot" };
@@ -79,6 +79,7 @@ function fixture(prNumber: number, liveHead: string, nowMs = TICK_STARTED_AT + 3
   ], { kind: "t13831" });
   const keys = ["PATH", "RMD_GH_CACHE_HOME", "RMD_GH_TRANSPORT_FLOOR", "RMD_GH_SHARED_READ_GAP_MS", LIVE_WRITE_OVERRIDE_ENV] as const;
   const oldEnv = keys.map((key) => [key, process.env[key]] as const);
+  const work = fixtureWork();
   process.env.PATH = `${gh.dir}:${process.env.PATH}`;
   process.env.RMD_GH_CACHE_HOME = join(root, "gh-cache");
   process.env.RMD_GH_TRANSPORT_FLOOR = "advisory";
@@ -112,18 +113,12 @@ function fixture(prNumber: number, liveHead: string, nowMs = TICK_STARTED_AT + 3
     clock: { now: () => nowMs },
     pacer: createGhCallPacer({ minGapMs: 0, rateLimitGapMs: 0, sleep: async () => {} }),
   };
-  const hook = buildSweepLightHook("o", repo, { root } as never, effects.ledgerPath, "T13831", { tasks: [], byId: new Map() },
+  const hook = work.wrap(buildSweepLightHook("o", repo, { root } as never, effects.ledgerPath, "T13831", { tasks: [], byId: new Map() },
     (step, extra = {}) => { logs.push({ step, ...extra }); }, undefined, () => false, () => ({ tasks: [], byId: new Map() }),
-    undefined, undefined, io);
+    undefined, undefined, io));
   const count = (calls: string[], part: string) => calls.filter((call) => call.includes(part)).length;
   const settle = async () => {
-    for (let quiet = 0, rounds = 0; quiet < 40 && rounds < 600; rounds++) {
-      const before = gh.events();
-      await sleep(50);
-      const after = gh.events();
-      const open = after.filter((event) => event.phase === "start").length - after.filter((event) => event.phase === "end").length;
-      quiet = open === 0 && after.length === before.length ? quiet + 1 : 0;
-    }
+    await drainGhShim(gh, work);
   };
   return { atPost, builds, effects, gh, hook, live, logs, port, posted, repo, rows, settle,
     publish(next: ReadGeneration<TickReadFacts> | undefined) { published = next; },
