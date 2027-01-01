@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { reconcileExternalEffect } from "./action-reconciliation.js";
 import { fixedClock } from "./clock.js";
 import type { EscalationCause } from "./escalate.js";
 import { PR_BLOCKERS, PR_BLOCKER_OWNERS, type PrBlocker } from "./pr-blocker.js";
@@ -9,6 +10,9 @@ type TerminalOutcome = typeof TERMINAL_OUTCOMES[number];
 type RecoveryPr = { repo: string; pr_number: number };
 type RecoveryHead = RecoveryPr & { head_sha: string };
 export type RecoveryKey = RecoveryHead & { failure_class: RecoveryClass };
+type RecoveryPair = { head_sha: string; base_sha: string };
+export type RecoveryEvidence = RecoveryPair & { observed_at: string };
+export type RecoveryPrRead = RecoveryPr & RecoveryPair & { state: "open" | "closed" | "merged" };
 
 export type RecoveryObservation = (RecoveryPr & {
   state: "merged" | "closed";
@@ -17,6 +21,8 @@ export type RecoveryObservation = (RecoveryPr & {
 }) | (RecoveryHead & {
   state: "open";
   evidence: string;
+  pair?: RecoveryEvidence;
+  conflictPair?: RecoveryEvidence;
   // Missing means this pass could see the head but could not judge its blockers.
   failures?: RecoveryFailure[];
 });
@@ -42,6 +48,7 @@ type Opened = {
   evidence: string;
 };
 type Transition = Opened
+  | ({ step: "pr.recovery.evidence" } & RecoveryEvidence)
   | { step: "pr.recovery.acted"; action: string; outcome: string }
   | { step: "pr.recovery.woke"; at: string; action?: string; deadline_at?: string }
   | { step: "pr.recovery.terminal"; outcome: TerminalOutcome; evidence: string; issue_number?: number };
@@ -49,12 +56,30 @@ type RecoveryRow = Transition & { key: RecoveryKey; transition_id: string };
 type RecoveryState = {
   key: RecoveryKey;
   opened?: Opened;
+  evidence?: RecoveryEvidence;
   woke?: { at: string; deadline_at?: string };
   actedAfterWake?: boolean;
   terminal?: TerminalOutcome;
+  operations?: Map<string, RecoveryOperationReceipt>;
 };
 
-export const RECOVERY_STEPS = ["pr.recovery.opened", "pr.recovery.acted", "pr.recovery.woke", "pr.recovery.terminal"] as const;
+const OPERATION_STEP = "pr.recovery.operation";
+export const RECOVERY_STEPS = ["pr.recovery.opened", "pr.recovery.evidence", "pr.recovery.acted",
+  "pr.recovery.woke", "pr.recovery.terminal", OPERATION_STEP] as const;
+const RECOVERY_ACTIONS = ["fix-dispatch", "update-branch", "rerun", "escalate"] as const;
+export type RecoveryAction = typeof RECOVERY_ACTIONS[number];
+const OPERATION_PHASES = ["pending", "applied", "refused", "stale", "unobservable"] as const;
+export type RecoveryOperationReceipt = {
+  step: typeof OPERATION_STEP;
+  key: RecoveryKey;
+  base_sha: string | null;
+  action: string;
+  transition_id: string;
+  phase: typeof OPERATION_PHASES[number];
+  ts?: string;
+  reason?: string;
+  evidence?: string;
+};
 const ESCALATION_CAUSES: readonly EscalationCause[] = ["stage-stall", "ci", "review", "conflict"];
 const HEAD_SHA = /^[0-9a-f]{40}$/i;
 const iso = (ms: number) => fixedClock(ms).iso();
@@ -73,6 +98,8 @@ function isRecoveryStep(value: unknown): value is typeof RECOVERY_STEPS[number] 
 
 const prKey = (pr: RecoveryPr) => JSON.stringify([pr.repo.toLowerCase(), pr.pr_number]);
 const recordKey = (key: RecoveryKey) => JSON.stringify([prKey(key), key.head_sha.toLowerCase(), key.failure_class]);
+const operationKey = (op: Pick<RecoveryOperationReceipt, "key" | "base_sha" | "action" | "transition_id">) =>
+  JSON.stringify([recordKey(op.key), op.base_sha, op.action, op.transition_id]);
 
 function isRecoveryKey(key: unknown): key is RecoveryKey {
   if (typeof key !== "object" || key === null) return false;
@@ -87,24 +114,46 @@ function isRecoveryDate(value: unknown): value is string {
   return typeof value === "string" && Number.isFinite(Date.parse(value));
 }
 
-export function readRecoveryRecords(priorRows: readonly Record<string, unknown>[]) {
+export function readRecoveryRecords(priorRows: readonly Record<string, unknown>[], { allowUnidentifiedOpenings = false } = {}) {
   const records = new Map<string, RecoveryState>();
   const seen = new Set<string>();
+  let unidentifiedOpening = false;
   for (const row of priorRows) {
     if (!isRecoveryStep(row.step)) continue;
-    if (!isRecoveryKey(row.key) || typeof row.transition_id !== "string" || !/^[0-9a-f]{64}$/.test(row.transition_id)) {
-      return undefined;
+    if (!isRecoveryKey(row.key)) {
+      if (!allowUnidentifiedOpenings || row.step !== "pr.recovery.opened") return undefined;
+      unidentifiedOpening = true;
+      continue;
     }
-    if (seen.has(row.transition_id)) continue;
-    seen.add(row.transition_id);
+    if (typeof row.transition_id !== "string" || !/^[0-9a-f]{64}$/.test(row.transition_id)) return undefined;
     const id = recordKey(row.key);
+    if (row.step !== OPERATION_STEP && seen.has(row.transition_id)) continue;
     const state: RecoveryState = records.get(id) ?? { key: row.key };
     records.set(id, state);
+    if (row.step === OPERATION_STEP) {
+      if ((row.base_sha !== null && (typeof row.base_sha !== "string" || !HEAD_SHA.test(row.base_sha))) ||
+          typeof row.action !== "string" || !OPERATION_PHASES.includes(row.phase as RecoveryOperationReceipt["phase"]) ||
+          (row.phase === "applied" && typeof row.evidence !== "string") ||
+          ((row.phase === "pending" || row.phase === "applied") &&
+            (row.base_sha === null || !RECOVERY_ACTIONS.includes(row.action as RecoveryAction)))) return undefined;
+      const receipt = row as RecoveryOperationReceipt;
+      const operations = state.operations ??= new Map();
+      const op = operationKey(receipt);
+      const prior = operations.get(op);
+      if (prior?.phase !== "applied" && (prior?.phase !== "pending" || receipt.phase === "applied")) operations.set(op, receipt);
+      continue;
+    }
+    seen.add(row.transition_id);
     if (row.step === "pr.recovery.opened") {
       if (!isRecoveryDate(row.observed_at) || (row.wake_at !== null && !isRecoveryDate(row.wake_at)) ||
           (row.deadline_at !== null && !isRecoveryDate(row.deadline_at)) || typeof row.owner !== "string" ||
           typeof row.action !== "string" || typeof row.evidence !== "string") return undefined;
       state.opened ??= row as Opened;
+    }
+    if (row.step === "pr.recovery.evidence") {
+      if (typeof row.base_sha !== "string" || !HEAD_SHA.test(row.base_sha) || row.head_sha !== state.key.head_sha ||
+          !isRecoveryDate(row.observed_at)) return undefined;
+      if (!state.evidence || Date.parse(row.observed_at) >= Date.parse(state.evidence.observed_at)) state.evidence = row as RecoveryEvidence;
     }
     if (row.step === "pr.recovery.acted") {
       if (typeof row.action !== "string" || typeof row.outcome !== "string") return undefined;
@@ -120,11 +169,88 @@ export function readRecoveryRecords(priorRows: readonly Record<string, unknown>[
     }
   }
   if ([...records.values()].some(state => state.opened === undefined)) return undefined;
-  return { records, seen };
+  return { records, seen, unidentifiedOpening };
 }
 
 export function recoveryRecordFor(read: ReturnType<typeof readRecoveryRecords>, key: RecoveryKey) {
   return read?.records.get(recordKey(key));
+}
+
+export function matchesRecoveryPr(key: RecoveryPr, live: RecoveryPrRead): boolean {
+  return prKey(key) === prKey(live);
+}
+
+/** The caller holds the recovery lock from the history read through the receipt append. */
+export async function fencedRecoveryAction(record: { key: RecoveryKey; evidence?: RecoveryEvidence }, {
+  action, transitionId, readPr, act, readPostcondition, priorReceipts, writeReceipt, nowMs, baseSha = record.evidence?.base_sha ?? null,
+}: {
+  action: string;
+  transitionId: string;
+  readPr: () => Promise<RecoveryPrRead | undefined>;
+  act?: () => unknown | Promise<unknown>;
+  readPostcondition: () => Promise<string | undefined>;
+  priorReceipts: ReadonlyMap<string, RecoveryOperationReceipt> | undefined;
+  writeReceipt: (receipt: RecoveryOperationReceipt) => void;
+  nowMs: number;
+  baseSha?: string | null;
+}): Promise<RecoveryOperationReceipt | undefined> {
+  const op = { step: OPERATION_STEP, key: record.key, base_sha: baseSha, action, transition_id: transitionId } as const;
+  const id = operationKey(op);
+  const prior = priorReceipts?.get(id);
+  const write = (phase: RecoveryOperationReceipt["phase"], fields: Pick<RecoveryOperationReceipt, "reason" | "evidence"> = {}) => {
+    if (prior?.phase === phase && prior.reason === fields.reason && prior.evidence === fields.evidence) return prior;
+    const receipt = { ...op, phase, ...fields };
+    writeReceipt(receipt);
+    return receipt;
+  };
+  if (prior?.phase === "applied") return prior;
+  let pending = prior;
+  let attemptFailure: { reason: string } | undefined;
+  if (pending?.phase !== "pending") {
+    if (!act) return prior;
+    if (!RECOVERY_ACTIONS.includes(action as RecoveryAction)) return write("refused", { reason: "recovery_action_not_allowed" });
+    const observed = record.evidence;
+    if (!observed || !baseSha || !HEAD_SHA.test(baseSha) || !isRecoveryDate(observed.observed_at)) {
+      return write("unobservable", { reason: "recovery_evidence_unobservable" });
+    }
+    if (observed.head_sha !== record.key.head_sha || observed.base_sha !== baseSha || Date.parse(observed.observed_at) > nowMs) {
+      return write("stale", { reason: "recovery_evidence_pair_mismatch" });
+    }
+    const live = await Promise.resolve().then(readPr).catch((error: unknown) =>
+      ({ error: error instanceof Error ? error.name : "unknown" }));
+    if (!live || "error" in live || !HEAD_SHA.test(live.head_sha) || !HEAD_SHA.test(live.base_sha)) {
+      return write("unobservable", { reason: "recovery_pr_read_unobservable" });
+    }
+    if (!matchesRecoveryPr(record.key, live)) return write("stale", { reason: "recovery_pr_identity_moved" });
+    if (live.state !== "open") return write("stale", { reason: `recovery_pr_${live.state}` });
+    if (live.head_sha !== observed.head_sha) return write("stale", { reason: "recovery_pr_head_moved" });
+    if (live.base_sha !== observed.base_sha) return write("stale", { reason: "recovery_pr_base_moved" });
+    pending = write("pending");
+    try {
+      await act();
+    } catch (error) {
+      attemptFailure = { reason: `recovery_action_failed: ${error instanceof Error ? error.name : "unknown"}` };
+    }
+  }
+  const at = iso(nowMs);
+  const authority = { capabilityGrantId: "pr-recovery", expiresAt: at, budgetUsd: 0, spentUsd: 0, retryCostUsd: 0 };
+  let evidence: string | undefined;
+  const result = await reconcileExternalEffect({
+    originatingActionId: transitionId, originatingReceiptId: id, idempotencyKey: id,
+    capabilityGrantId: authority.capabilityGrantId, authority, connector: "pr-recovery",
+    targetIdentity: recordKey(record.key), requestedOperation: action,
+    preconditionSnapshot: { head_sha: record.key.head_sha, base_sha: baseSha },
+    expectedPostconditions: [{ path: "verified", equals: true }],
+    attempt: { outcome: "applied", attemptNumber: 1, maxAttempts: 1, idempotent: false },
+    freshnessMs: 0, now: fixedClock(nowMs).date,
+    observe: async () => {
+      evidence = await readPostcondition();
+      return { observedAt: at, observedState: { verified: evidence !== undefined } };
+    },
+  });
+  return result.safeToComplete ? write("applied", { evidence }) : {
+    ...pending, reason: "recovery_postcondition_pending", ...attemptFailure,
+  };
 }
 
 export function recoveryTransition(key: RecoveryKey, transition: Transition, cause: string): RecoveryRow {
@@ -181,7 +307,7 @@ export function reconcilePrRecoveries({ priorRows, observed, nowMs }: {
     .map(pr => [prKey(pr), pr]));
   for (const state of records.values()) {
     const pr = observations.get(prKey(state.key));
-    if (state.terminal || !pr) continue;
+    if (state.terminal || !pr || hasUnsettledRecoveryOperation(state)) continue;
     if (pr.state !== "merged" && (pr.state === "open" ? nowMs : pr.atMs) < Date.parse(state.opened!.observed_at)) continue;
     if (pr.state !== "open") end(state, pr.state, pr.evidence);
     else if (pr.head_sha.toLowerCase() !== state.key.head_sha.toLowerCase()) {
@@ -210,10 +336,16 @@ export function reconcilePrRecoveries({ priorRows, observed, nowMs }: {
         emit(key, state.opened, String(failure.sinceMs));
         records.set(id, state);
       }
+      const pair = failure.failureClass === "conflict" ? pr.conflictPair : pr.pair;
+      if (ownsEscalation(key.failure_class) && pair?.head_sha === key.head_sha && pair.base_sha !== state.evidence?.base_sha &&
+          HEAD_SHA.test(pair.base_sha) && isRecoveryDate(pair.observed_at) &&
+          (!state.evidence || Date.parse(pair.observed_at) >= Date.parse(state.evidence.observed_at))) {
+        emit(key, { step: "pr.recovery.evidence", ...pair }, JSON.stringify([pair.base_sha, pair.observed_at]));
+      }
       if (failure.acted) {
         emit(key, { step: "pr.recovery.acted", action: failure.action, outcome: failure.acted.outcome }, failure.acted.id);
       }
-      if (failure.escalated !== undefined) end(state, "escalated_to_human", failure.escalated);
+      if (failure.escalated !== undefined && !hasUnsettledRecoveryOperation(state)) end(state, "escalated_to_human", failure.escalated);
       else if (!ownsEscalation(failure.failureClass) && !state.woke &&
           state.opened.wake_at !== null && nowMs >= Date.parse(state.opened.wake_at)) {
         emit(key, { step: "pr.recovery.woke", at: iso(nowMs) }, state.opened.wake_at);
@@ -222,4 +354,8 @@ export function reconcilePrRecoveries({ priorRows, observed, nowMs }: {
     }
   }
   return { transitions };
+}
+
+function hasUnsettledRecoveryOperation(state: RecoveryState): boolean {
+  return [...(state.operations?.values() ?? [])].some(op => op.phase === "pending" || op.phase === "applied");
 }

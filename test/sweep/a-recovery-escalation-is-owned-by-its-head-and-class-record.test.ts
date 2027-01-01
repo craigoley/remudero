@@ -30,7 +30,9 @@ function reviewRow(pr: OpenPrView, decision: string) {
 
 function fixture(t: TestContext, { seed = true, damaged = false, refreshSucceeds = false,
   failureClass = "review" as RecoveryClass, owner = "fix-lane" } = {}) {
+  const pair = { head_sha: PR.headSha, base_sha: "d".repeat(40), observed_at: at(START) };
   const observation: RecoveryObservation = { repo: "owner/repo", pr_number: PR.prNumber, head_sha: PR.headSha,
+    pair, conflictPair: pair,
     state: "open", evidence: "recorded failure", failures: [{ failureClass, owner,
       action: "repair the current head", sinceMs: START, sloMs: WINDOW, evidence: "review failed" }] };
   const initial = reconcilePrRecoveries({ priorRows: [], observed: [observation], nowMs: START }).transitions;
@@ -54,6 +56,9 @@ function fixture(t: TestContext, { seed = true, damaged = false, refreshSucceeds
   };
   let now = START;
   let refreshes = 0;
+  let livePrHead = PR.headSha;
+  let livePrConflicted = false;
+  const refreshedHeads = new Map<string, string>();
   const effects = buildSweepEffects({ owner: "owner", repo: "repo", repoRoot: ledger.dir,
     config: { root: ledger.dir, claudeBin: "claude" } as Config, ledgerPath: ledger.path, runId: "recovery",
     plan: { tasks: [], byId: new Map() } as unknown as Plan, log: () => {}, issuesImpl: issues,
@@ -67,13 +72,27 @@ function fixture(t: TestContext, { seed = true, damaged = false, refreshSucceeds
     close: () => assert.fail("unexpected close"), arm: () => assert.fail("unexpected arm"),
     dispatchFix: () => assert.fail("unexpected fix"), postReview: () => assert.fail("unexpected review"),
     readLiveState: async pr => ({ ok: true, state: "OPEN", headSha: pr.headSha }),
+    readRecoveryPr: async key => ({ repo: key.repo, pr_number: key.pr_number, state: "open",
+      head_sha: refreshedHeads.get(livePrHead) ?? livePrHead, base_sha: "d".repeat(40),
+      conflicted: livePrConflicted,
+      readHeadParents: async () => [livePrHead, "d".repeat(40)] }),
+    readOpenEscalations: () => created.filter(issue => issue.labels.includes(NEEDS_HUMAN_LABEL)),
     readMainRepair: async () => ({ sha: "d".repeat(40), committedAt: at(START) }),
-    updateBranch: async () => { refreshes++; return refreshSucceeds ? "updated" : "error"; },
+    updateBranch: async pr => {
+      refreshes++;
+      if (refreshSucceeds) {
+        refreshedHeads.set(pr.headSha, "e".repeat(40));
+        return "updated";
+      }
+      return "error";
+    },
     escalate: effects.escalate, observePrRecoveries: recorder.observe,
   };
   const policy = { ...DEFAULT_SWEEP_POLICY, repeatDispositionBound: Infinity, staleAfterDays: Infinity };
   async function pass(ms: number, pr = PR, mayAct = true, overrides?: Partial<SweepDeps>) {
     now = ms;
+    livePrHead = pr.headSha;
+    livePrConflicted = pr.mergeState === "dirty";
     const result = await runSweep([pr], { ...deps, actionable: () => mayAct, ...overrides }, policy);
     await recorder.settled();
     return result.actions[0];
