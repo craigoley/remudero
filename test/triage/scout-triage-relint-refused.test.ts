@@ -194,3 +194,12 @@ test("W1-T20491: the symptom is still recorded when its failure occurs", async (
   assert.deepEqual(loop.violations.map((v) => v.check), ["design-invariant-proof"]);
   assert.match(relintRefusalMessage("triage", ["W1-T9999"], loop.violations, loop.attempts, loop.stop), /W1-T9999/);
 });
+
+test("W1-T20611 criterion 1: the triage lane relint refusal writes its refusal ledger row", async (t) => {
+  const { exitCode, rows } = await runExhaustedTriage(t);
+  assert.equal(exitCode, 1);
+  const refusalRows = rows.filter((row) => row.step === "triage.relint_refused");
+  assert.equal(refusalRows.length, 1);
+  assert.deepEqual(refusalRows.map((row) => row.stop), ["exhausted"]);
+  assert.ok(!rows.some((row) => row.step === "pr.opened"));
+});

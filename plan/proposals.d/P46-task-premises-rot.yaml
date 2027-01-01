@@ -15,4 +15,4 @@ id: P46
 title: 'Task premises rot between filing and dispatch, and nothing re-checks them'
 status: open
 falsifier: 'grep: premise in src/lib/drain.ts'
-source: 'R14 mint'
+source: "R14 mint. The operator ruled to keep the ops landing after W1-T18881's premise proved false on main."

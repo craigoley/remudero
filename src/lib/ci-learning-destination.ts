@@ -5,7 +5,7 @@
  */
 import { join } from "node:path";
 import { readMergedCiLessonsAsync, type FiledCiLessonsRead } from "./ci-lesson-recurrence.js";
-import { ciLearningShardRelDir, ciLearningShardRelPath, stagedTaskFileOrigins, taskFilesLandingBranchAsync, type CiLearningFiledShard,
+import { ciLearningShardRelDir, ciLearningShardRelPath, landingIdentity, landingRepositoryFromCheckoutAsync, stagedTaskFileOrigins, type CiLearningFiledShard,
   type CiLearningFilingResult, type CiLearningShardDraft, type TaskFileInput } from "./feedback-landing.js";
 import { landOpsPlanTaskFiles, type ProductionPlanGardenOpsOptions } from "./plan-gardener.js";
 import { planDestinationRepository, type PlanDestinationRepository } from "./plan-destination.js";
@@ -47,7 +47,8 @@ export async function withDestinationLessons(lessons: FiledCiLessonsRead, at: Pl
 export async function fileCiLearningInDestination(
   drafts: readonly CiLearningShardDraft[], at: PlanDestinationRepository, planOrigins: readonly string[], deps: CiLearningDestinationFiling,
 ): Promise<CiLearningFilingResult> {
-  const branch = await taskFilesLandingBranchAsync({ owner: at.owner, repo: at.repo });
+  const identity = landingIdentity({ family: "task-files", targetRepository: { owner: at.owner, repo: at.repo },
+    sourceRepository: await landingRepositoryFromCheckoutAsync(deps.repoRoot) });
   const shardDir = ciLearningShardRelDir(at.checkoutDir);
   const held = new Set([...planOrigins, ...ciLearningStagedOrigins(deps.stateRoot)]);
   const skipped: string[] = [];
@@ -66,7 +67,7 @@ export async function fileCiLearningInDestination(
       refused.push({ findingId, reason: verdict.reason });
       continue;
     }
-    const taskId = await deps.mintTaskId(branch);
+    const taskId = await deps.mintTaskId(identity.branch);
     const relPath = ciLearningShardRelPath(draft, taskId, shardDir);
     inputs.push({ relPath, content: deps.renderShard(draft, taskId), newFile: true,
       claim: `the lesson for ${findingId} is filed as ${taskId}`, proof: `grep: id: ${taskId} in ${relPath}` });
@@ -75,7 +76,7 @@ export async function fileCiLearningInDestination(
   }
   if (inputs.length === 0) return { filed: [], skipped, refused };
   const pin = (await hostWorktreeGitAsync(at.checkoutDir, ["rev-parse", "refs/remotes/origin/main"])).trim();
-  const landing = await (deps.land ?? landOpsPlanTaskFiles)({ repoRoot: deps.repoRoot, stateRoot: deps.stateRoot, log: deps.log }, at, inputs, pin);
+  const landing = await (deps.land ?? landOpsPlanTaskFiles)({ repoRoot: deps.repoRoot, stateRoot: deps.stateRoot, log: deps.log, identity }, at, inputs, pin);
   const kept = new Set([...landing.landed, ...landing.waiting]);
   const reasons = new Map([...landing.refused, ...landing.setAside].map((r) => [r.path, r.reason]));
   for (const lost of offered.filter((o) => !kept.has(o.relPath))) {

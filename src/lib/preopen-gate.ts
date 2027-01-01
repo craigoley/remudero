@@ -30,6 +30,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 
 import { CHILD_ENTRY_SPAWNED_STEP, childEntryArgv, childEntrySpawnedRow } from "./child-entry-argv.js";
 import { CENSUS_COUNTS_STEP_JOB, LIGHT_GATE_SKIPPED_JOBS } from "./ci-parity.js";
+import { isWipSubject, normalizeSubjectCase } from "./commit-message.js";
 import { runPushGate, type PushGateKeyFields, type PushGateOutcome } from "./git-push.js";
 import { systemClock, type Clock } from "./clock.js";
 import { childHeapPolicyArgs } from "./daemon-memory-policy.js";
@@ -161,7 +162,7 @@ export type PreopenGateResult = (
   producerAudit?: ProducerAudit;
   /** W1-T20311: generated files the harness regenerated and committed before this answer. */
   regenerated?: string[];
-  /** W1-T20458: how many commit subjects the harness reworded for commitlint before this answer. */
+  /** How many commit subjects the harness reworded before this answer. */
   reworded?: number };
 
 /**
@@ -1175,6 +1176,7 @@ async function regenerateStaleApiClient(cwd: string, result: PreopenGateResult, 
 
 /** The two subject rules a rewording satisfies without judging what the subject says. */
 const REWORDABLE_RULE = /\[subject-(?:case|full-stop)\]/;
+const EMITTER_SUBJECT_CASE = /^commit \d+\/\d+ \(subject-case\): subject does not start lower-case: /m;
 
 /** `message` with a lower-case start and no closing full stop on its Conventional Commits subject; otherwise unchanged. */
 function rewordedMessage(message: string): string {
@@ -1186,17 +1188,21 @@ function rewordedMessage(message: string): string {
   });
 }
 
+function rewordedEmitterMessage(message: string): string {
+  return message.replace(/^([a-z][a-z0-9-]*(?:\([^\n)]*\))?!?:[^\S\n]*)(\S[^\n]*)/,
+    (header: string, prefix: string, subject: string) => isWipSubject(header) ? header : prefix + normalizeSubjectCase(subject));
+}
+
 /**
- * W1-T20458: a subject commitlint refuses for its capital or full stop needs no model. Each such commit of the build is
+ * A case refusal from emitter-checks or a case or full stop refusal from commitlint needs no model. Each affected commit is
  * written again with the same tree, parents and author; index and files are not touched. A commit any remote holds is
  * never rewritten. Returns how many were reworded; only a second gate run says whether that healed anything.
  */
 async function rewordRefusedSubjects(cwd: string, result: PreopenGateResult, signal?: AbortSignal): Promise<number> {
   if (result.kind !== "fail" || signal?.aborted) return 0;
-  const refusal = result.failedDetail?.commitlint;
-  // No commitlint detail: that step did not fail, so there is no subject to reword.
-  if (refusal === undefined) return 0;
-  if (!REWORDABLE_RULE.test(refusal)) return 0;
+  const commitlint = REWORDABLE_RULE.test(result.failedDetail?.commitlint ?? "");
+  const emitter = result.failedSteps.includes("emitter-checks") && EMITTER_SUBJECT_CASE.test(result.failedDetail?.["emitter-checks"] ?? "");
+  if (!commitlint && !emitter) return 0;
   const git = (args: string[], extra: { env?: NodeJS.ProcessEnv; input?: string } = {}) => hostWorktreeGitAsync(cwd, args, { signal, ...extra });
   const lines = (text: string) => text.split("\n").filter(Boolean);
   try {
@@ -1210,7 +1216,8 @@ async function rewordRefusedSubjects(cwd: string, result: PreopenGateResult, sig
       const headers = raw.slice(0, split).split("\n");
       const message = raw.slice(split + 2);
       const parents = headers.filter((line) => line.startsWith("parent ")).map((line) => line.slice("parent ".length));
-      const next = rewordedMessage(message);
+      const rewordedForCommitlint = commitlint ? rewordedMessage(message) : message;
+      const next = emitter && parents.length <= 1 ? rewordedEmitterMessage(rewordedForCommitlint) : rewordedForCommitlint;
       if (next === message && !parents.some((parent) => rewritten.has(parent))) continue;
       if (!local.has(sha)) return 0;
       const author = /^author (.*) <(.*)> (\d+ [+-]\d{4})$/m.exec(headers.join("\n"))!;
