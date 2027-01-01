@@ -39,6 +39,7 @@ import {
   type BoardProjection, type BoardProjectionOptions, type GithubReadLog, type Row,
   savedBoardIsOld,
 } from "./board-projection.js";
+import { savedBoardTrails } from "./board-resume.js";
 import { boardOpenSnapshotPath, boardSnapshotPath, createBoardSnapshotReader, OPEN_SNAPSHOT_RESAVE_MS, readOpenBoardSnapshot, type SharedBoardSnapshotRows } from "./board-snapshot-cache.js";
 import { changedFilesCachePath, createChangedFilesCache } from "./changed-files-cache.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
@@ -1182,8 +1183,9 @@ const tsIsNewer = (a: unknown, b: unknown): boolean => {
   return !Number.isFinite(pb) || pa > pb;
 };
 /** The `now` view as the read-model worker materializes it: one body per instance, keyed `instance=<name>`. */
-/** W1-T18973: whether the next build of this instance's board reads all its facts, because other code saved it. */
-export const nowBoardIsOld = (db: ReadModelDb): boolean => savedBoardIsOld(db, savedRecentActivity.code());
+/** W1-T18973: whether the next build of this instance's board has a long read of facts ahead: other code saved it, or its last
+ *  load ended partway (W1-T20493). */
+export const nowBoardIsOld = (db: ReadModelDb): boolean => savedBoardIsOld(db, savedRecentActivity.code()) || savedBoardTrails(db);
 
 export function createNowView(opts: NowViewOptions): {
   name: string;

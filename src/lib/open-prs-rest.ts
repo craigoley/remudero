@@ -1805,12 +1805,12 @@ export function activeCiRerunEvidence(raw: unknown, headSha: string): WorkflowRu
  * W1-T18622: the workflow runs of a head whose loaded checks still show an unfinished job. A job is a check run, so a
  * finished run that is not named here has no job left to stall, and its jobs need no read. OBSERVED 2026-12-23/24: these
  * jobs reads were most of the largest stage of every open-PR read, 27% of 248 passes.
- * Undefined, and every finished run is read as before, when the checks cannot answer: none were given, an unfinished one
- * names no workflow run, or they fill GitHub's page of 100, so there may be more.
+ * Undefined, and every finished run is read as before, when the checks cannot answer: none were given, or an unfinished
+ * one names no workflow run. A rollup of 100 checks or more answers too: since W1-T19024 every page of it is read.
  */
 export function runsWithUnfinishedJobs(rollup: readonly RestRollupEntry[] | undefined): ReadonlySet<number> | undefined {
   const checks = rollup?.filter((entry) => entry.context === undefined);
-  if (checks === undefined || checks.length === 0 || checks.length >= 100) return undefined;
+  if (checks === undefined || checks.length === 0) return undefined;
   const runs = new Set<number>();
   for (const check of checks) {
     if (check.status === "COMPLETED") continue;

@@ -1810,6 +1810,15 @@ workerRuleHeadlines:
     value: true
     origin: "net-new"
 
+# W1-T16426 — the operator's off switch for the daemon's security-alert poll. The poll read a
+# hardcoded `enabled: true` (src/lib/daemon.ts); this row lifts it. `true` keeps today's behaviour,
+# and an absent block loads as true. `false` means the daemon never calls the poll and writes no
+# `ops.alert_poll` row. A running daemon reads it at start, so an edit applies after the next restart.
+alertPoll:
+  enabled:
+    value: true
+    origin: "lifted:src/lib/daemon.ts:5227 (pollAlertsWhenIdle's enabled: true literal)"
+
 # W1-T4050 — RISK LEVELS ARE RUNTIME POLICY, not a source literal. OPERATOR'S WORDS: "I don't
 # want strictness, I want risk levels and rules that can be configured in the console."
 #

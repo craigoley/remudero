@@ -17,6 +17,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { buildSweepHook, runInflightLockSweepRung } from "#src/run-task.js";
 import type { Config } from "#src/lib/config.js";
+import { settlePassUpkeep } from "#test/helpers/sweep-test.js";
 
 // Keep synthetic dead holders outside the OS PID range. A recycled small PID can belong to an
 // unrelated runner process, making the stale-lock fixture intermittently look live.
@@ -124,6 +125,7 @@ test("cadence: buildSweepHook (the daemon's per-poll sweep) reaps a stale lock â
       log,
     );
     await hook();
+    await settlePassUpkeep(ledgerPath);
 
     assert.equal(
       existsSync(join(root, "state", "inflight", "W1-T902.lock")),

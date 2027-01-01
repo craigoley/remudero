@@ -20,6 +20,10 @@
 # R167: sixteen more merges that name a task are in neither ship list: twelve before the gather's newest row (#25739, #25762, #25783, #25786,
 # #25794, #25796, #25810, #25820, #25822, #25825, #25829, #25831) and four that R166's sweep missed (#25689, #25697, #25706, #25740). The
 # classifier has not shipped.
+# R168: thirty more merges that name a task are in neither ship list, from #25833 to #25903, beside 32 new gathered ships. R168's SHIPPED entry names
+# each one. The classifier has not shipped.
+# R170: four more merges that name a task are in neither ship list (#25966, #25967, #25969, #25970), beside 8 new gathered ships. The classifier has not
+# shipped.
 id: P65
 title: 'Classify merges by changed files, because the run lane is no longer the whole shipping surface'
 status: open

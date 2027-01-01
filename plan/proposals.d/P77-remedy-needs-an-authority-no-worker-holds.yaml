@@ -23,9 +23,14 @@
 # R166: W1-T13399's fix round (#25730) could finish only after an operator withdrew one constraint and added a `replaces_pinned` entry to the task
 # record; no worker may do either.
 # R167: W1-T13424 (#25806) must put a ledger mismatch count in the PR body; its worker can read neither the live ledger nor edit that body.
+# R168: W1-T11753 needs Mac tool and timing evidence from outside its worker. Since W1-T20422 (#25878) the falsifier below matches code that
+# has already landed, so it reads as met while the three operator-only remedies are unbuilt. It must name one of those before it can settle this record.
+# R169: W1-T14010 (#25968) must measure `read_model.consistency` rows, and its worker asks for a ledger extract it cannot read.
+# R169 replaced the falsifier. The old one (`pinsThatAdmit in src/lib/fix-pin-request.ts`) matched code that had already landed. The new one names what
+# the remaining remedies share: a task that declares it needs an operator's authority, and a dispatcher that holds it until that authority acts.
 id: P77
 title: 'A gate whose remedy needs an authority no worker holds is a deadlock re-dispatch cannot clear'
 status: open
-falsifier: 'grep: pinsThatAdmit in src/lib/fix-pin-request.ts'
+falsifier: 'grep: remedyAuthority in src/lib/drain.ts'
 note: 'The replaces_pinned remedy landed as pinsThatAdmit (src/lib/fix-pin-request.ts, wired from src/cli/commands/fix.ts); it is a trial ending 2027-01-16, after which a repair asks for no replaced value again. The operator-only remedies (Azure export, template policy choice, operator-withdrawn constraint) are unbuilt, so status stays open.'
 source: 'R54 mint; DEBT (7)'

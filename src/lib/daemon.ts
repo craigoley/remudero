@@ -2258,6 +2258,8 @@ export interface DaemonDeps {
   sweep?: (continueReviewAdmissions?: ReviewAdmissionGate) => Promise<SweepCycleOutcome | void> | SweepCycleOutcome | void;
   /** Poll the target's security alerts, on an idle tick past the interval. A throw costs one logged row (W1-T14551). */
   alertPoll?: (target: AlertPollTarget) => Promise<AlertPollReport>;
+  /** W1-T16426: `policy.alertPoll.enabled`, as daemonCommand loaded it. Absent means on; false never calls `alertPoll` or writes `ops.alert_poll`. */
+  alertPollEnabled?: boolean;
   /** Boot's orphan sweep each poll too: finds runs ending between polls within one cycle. Best-effort, optional (W1-T117 part ii). */
   sweepOrphans?: () => Promise<OrphanSweepReport> | OrphanSweepReport;
   /** Boot's feedback landing sweep each poll too: otherwise feedback captured during landing outages or on hosts with no later capture stays off
@@ -4891,6 +4893,8 @@ export type LanePoolControl<R = unknown, T = { id: string }> = {
   /** W1-T13695: set by the pool. The lanes below `laneCount` it is not running or deciding: each one past the first wave it never started, and each lane
    * whose refill or re-admission took nothing; none once it settled, closed, detached or faulted. */
   unstarted?: (laneCount: number) => number[];
+  /** W1-T20495: set by the pool. The lanes whose refill, re-admission or offer has not answered yet. */
+  undecided?: () => number;
   /** W1-T13695: set by the pool. Offers one of those lanes a promised task, counted as a refill while `decide` resolves;
    *  the task starts through `admit` as a refill does. False, and `decide` is never called, for any other lane. */
   offer?: (lane: number, decide: () => Promise<T | undefined>, after?: (started: boolean) => void) => boolean;
@@ -5066,6 +5070,7 @@ export function runLanePool<T extends { id: string }, R>(
         }
         return free;
       };
+      if (control) control.undecided = () => refilling;
       if (control) control.offer = (lane, decide, after) => {
         if (!control.unstarted!(lane + 1).includes(lane)) return false;
         retired.delete(lane);
@@ -5307,7 +5312,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     log(ALERT_POLL_STEP, { repo: repository, state: "failed", error: String((error as Error)?.message ?? error) });
   };
   const pollAlertsWhenDue = (minIntervalMinutes = ALERT_POLL_MIN_INTERVAL_MINUTES): Promise<void> | undefined => {
-    if (!alertPoll || !inbox || !repository) return undefined;
+    if (deps.alertPollEnabled === false || !alertPoll || !inbox || !repository) return undefined;
     try {
       const now = clockFromDateFn(deps.now).date();
       if (!alertPollLedgerRead) {
@@ -5315,7 +5320,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
         alertPollLedgerRead = true;
       }
       const decision = decideAlertPoll({
-        enabled: true,
+        enabled: deps.alertPollEnabled ?? true,
         idle: true,
         now,
         lastPollIso: alertPollAttemptIso,
@@ -11491,6 +11496,26 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       }
       return new Promise<Task | undefined>((wake) => parkedLanes.push({ lane, finished, wake }));
     };
+    // W1-T20495: a phase past its bound kept each freed lane empty until its last build ended, up to an hour. Builds that run as children outlive a phase, so
+    // the phase ends and the next one starts with them in their lanes, as a boot does. Everything done once per phase still runs in between.
+    let phaseCarried = false;
+    let boundHeldGrow = false;
+    const carryPhase = (): void => {
+      const holds = inFlightTasks.size > 0 && !refillClosed && phaseBoundHolds();
+      if (!holds) boundHeldGrow = false;
+      if (phaseCarried || !holds || !measuredRefillBound || (parkedLanes.length === 0 && !boundHeldGrow)) return;
+      if (signalHoldReason() || deps.checkStop?.() || deps.checkPause?.()) return;
+      // A lane still choosing its task belongs to this phase, and so does a build in this process or one whose child has not started.
+      if (poolControl.undecided?.() !== parkedLanes.length) return;
+      const running = [...inFlightTasks];
+      if (!running.every((task) => { const child = batchChildren.get(task); return child !== undefined && children.has(child.runId); })) return;
+      // A governor that holds new builds would leave the next phase nothing to start.
+      if (checkDispatchGovernors(deps, dailyCostCeilingUsd)) return;
+      phaseCarried = true;
+      log("dispatch.phase_carried", { phase_age_ms: daemonClock.now() - dispatchPhaseStartedAtMs, refill_bound_ms: refillBoundMs,
+        carried: running.map((task) => task.id), waiting_lanes: parkedLanes.length });
+      poolControl.detach?.(outOfProcess);
+    };
     const wakeParkedLanes = (): void => {
       if (inFlightTasks.size > 0 && !refillClosed && phaseBoundHolds()) return;
       const waking = parkedLanes.splice(0, parkedLanes.length);
@@ -11610,7 +11635,10 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       // With no history no sibling can ever read slow, so parking could only end as a hold: hold now (W1-T5761).
       if (phaseBound && measuredRefillBound && inFlightTasks.size > 0) {
         timing.write();
-        if (grow) return holdGrow(lane, phaseBound, { phase_age_ms: phaseAgeMs, refill_bound_ms: refillBoundMs });
+        if (grow) {
+          boundHeldGrow = true;
+          return holdGrow(lane, phaseBound, { phase_age_ms: phaseAgeMs, refill_bound_ms: refillBoundMs });
+        }
         log("dispatch.lane_parked", { lane, finished_task: finished!.id, reason: phaseBound, phase_age_ms: phaseAgeMs,
           refill_bound_ms: refillBoundMs, waiting_on: [...inFlightTasks].map((t) => t.id) });
         sampleLaneChange();
@@ -11960,6 +11988,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     const growsOnTick = laneGovernorMode === "enforce" && laneCount >= 2 && deps.refreshMergedAsync !== undefined;
     let growsDeciding = 0;
     const growIdleLanes = (): void => {
+      carryPhase();
       if (!growsOnTick || inFlightTasks.size === 0) return;
       const target = enforcedLaneTarget(occupiedPoolLanes(), deps.readQueueAdmission?.()?.wipLimit);
       const idle = poolControl.unstarted?.(laneCount) ?? [];
@@ -12347,6 +12376,8 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       catch (reason) { phaseFaults.push({ phase: "dispatch.settled_set", reason: reason }); }
     } finally {
       repositoryMaintenanceQueueBusy = false;
+      // Carried builds still use the repository, so its maintenance goes on counting them until the next phase takes them.
+      if (phaseCarried) repositoryMaintenanceLaneCount = unsettledChildCount;
       await held("stop_ticker", stopTicker());
       markSettle("stop_ticker");
     }
@@ -12375,9 +12406,9 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       markSettle("new_build_hold");
       continue;
     }
-    // Lanes are empty here; the next tick's sample names what holds them, and an unnamed interval reads unknown.
+    // Lanes are empty here, but for carried builds; the next tick's sample names what holds them, and an unnamed interval reads unknown.
     resetIdleLaneTick();
-    try { sampleIdleLane(0, false); }
+    try { sampleIdleLane(phaseCarried ? unsettledChildCount() : 0, false); }
     catch (reason) { phaseFaults.push({ phase: "dispatch.sample_idle_lane", reason: reason }); }
 
     // Classify every lane's settlement before this tick decides anything, mirroring `runDrainLanes`. A positively transient gh transport failure and a

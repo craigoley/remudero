@@ -765,11 +765,8 @@ function resolveRoutingDraw(source: number | RoutingDrawSeed): { value: number; 
 }
 
 /**
- * Select across eligible subscriptions in proportion to squared usable tight-window headroom.
- * When measured headroom would expire, weigh it by the time left to spend it.
- * Unreadable providers and providers at the reserve boundary are excluded before weighting. The
- * pick is ONE draw over those weights (see {@link ROUTING_DRAW_METHOD}); a number is taken as the
- * drawn value itself, which is the test seam and the single-candidate path.
+ * Draw once across eligible subscriptions, weighted by squared usable tight-window headroom and,
+ * when measured headroom would expire, by time left to spend it. See {@link ROUTING_DRAW_METHOD}.
  */
 export function selectWorkerProvider(
   capacities: ProviderCapacity[],
@@ -900,9 +897,8 @@ export interface PipelineValueShadow extends PipelineValueAdvantage {
 }
 
 /**
- * The advantage the newest concluded `routing.experiment.result` row gives each provider on `pipeline`. A review's rate
- * counts FAILED reviews, so its complement is the measure there. A decided result is written again every day, so
- * several experiments share the newest day: the spawn's own capability and effort then come first.
+ * Use the newest concluded `routing.experiment.result` row. For reviews, use the complement of the
+ * failure rate. If several experiments share the newest day, prefer the spawn's capability and effort.
  */
 export function pipelineValueAdvantage(rows: readonly Record<string, unknown>[], pipeline: RoutingPipeline,
   cell: { capability?: string; effort?: string } = {}): PipelineValueAdvantage {
@@ -1110,10 +1106,8 @@ interface CodexRateLimitResult {
   rateLimitResetCredits?: CodexResetCreditsBlock | null;
 }
 
-/** The `rateLimitResetCredits` block as the app-server sends it. `credits[].id` is an actionable
- *  handle for `account/rateLimitResetCredit/consume`; this module never calls that method and
- *  {@link parseResetCredits} never carries the id out, so a leaked status file cannot become a
- *  spend. Only `expiresAt` is read from a credit. */
+/** App-server reset credits are for readiness. {@link parseResetCredits} reads `expiresAt` and
+ * never exposes the actionable id for `account/rateLimitResetCredit/consume`. */
 interface CodexResetCreditsBlock {
   availableCount?: unknown;
   credits?: Array<{ id?: unknown; status?: unknown; expiresAt?: unknown }> | null;
@@ -1153,9 +1147,9 @@ interface CodexModelListResult {
 /** W1-T2573: last-resort candidates ONLY when mounts' capabilities are unavailable/omitted.
  * Real routing uses {@link CapabilityLadder.codex}; missing data preserves fail-soft dispatch. */
 const FALLBACK_CODEX_MODELS: Record<CodexModelTier, string[]> = {
-  economy: ["gpt-6-luna", "gpt-5.3-codex-spark", "gpt-5.4-mini"],
-  balanced: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol"],
-  frontier: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.5"],
+  economy: ["gpt-6-luna"],
+  balanced: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"],
+  frontier: ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"],
 };
 const SAFE_CODEX_MODEL_ID = /^[A-Za-z0-9][A-Za-z0-9._:@-]{0,95}$/;
 // Use Codex's deployment-id grammar: Azure embeds it in a URL, so typos could change the target.
@@ -1206,9 +1200,8 @@ export function codexCapabilityBelow(capabilities: CapabilityLadder | undefined,
   return below;
 }
 
-/** Why {@link resolveCodexCapability} fell back to "balanced" for this request. Exactly one member today: the two OTHER
- *  ways a request can land on "balanced" — a genuinely unmapped model, or `requestedModel` itself being absent — are the
- *  documented default and carry no reason at all (W1-T3097). */
+/** W1-T3097: only an unreadable table gets a fallback reason. An unmapped or missing model
+ * defaults to balanced without a reason. */
 export type CodexCapabilityFallbackReason = "capability-table-unavailable";
 
 /** Resolved Codex capability tier, paired with WHY a fallback was taken when one was. */
@@ -1331,13 +1324,10 @@ export function openWeightEstimatedTokens(requestBodyBytes: number): number {
 }
 
 /**
- * W1-T10856 -- THE SECOND FIT CEILING: A DEPLOYMENT'S PER-MINUTE TOKEN LIMIT, LEARNED, NEVER DECLARED.
- *
- * Azure enforces tokens-per-minute as a PER-REQUEST ceiling, for partner models too (measured 2026-10-27),
- * so waiting cannot help an oversized request. Responses FILL this table from `x-ratelimit-limit-tokens` and
- * `x-ratelimit-renewalperiod-tokens`: a deployment with no row is gated by its context window alone.
- *
- * Keyed by resolved endpoint AND deployment id: moving a deployment must not carry its old quota.
+ * W1-T10856: Azure applies per-minute token limits to each request (measured 2026-10-27).
+ * Learn the limit from `x-ratelimit-limit-tokens` and `x-ratelimit-renewalperiod-tokens`.
+ * Key it by endpoint and deployment id so a moved deployment does not inherit its old quota.
+ * An unmeasured deployment is gated by its context window alone.
  */
 export interface LearnedCashCapacity {
   readonly limitTokens: number;
@@ -1783,10 +1773,8 @@ function solModelTrialFor(config: Config, input: {
 }
 
 /**
- * Pick an account-visible model using its own quota bucket. W1-T2573 resolves the Claude
- * model's tier through {@link codexCapabilityForRequestedModel} and uses the requested
- * effort in {@link codexCandidatesForCapability}. The operator's per-tier
- * `workerProviders.codexModels` override takes precedence regardless of effort.
+ * W1-T2573: pick an account-visible model by quota bucket, capability and effort.
+ * The operator's per-tier `workerProviders.codexModels` override takes precedence over effort.
  */
 export function selectCodexModel(
   models: CodexModelInfo[],
@@ -1988,10 +1976,8 @@ export function selectCodexModel(
 }
 
 /**
- * Re-read the quota bucket for the concrete model that already crossed a worker attribution
- * boundary. This is measurement, not another routing decision: a model that was eligible when
- * selected must remain attributable if its reserve or supported-effort state changes while the
- * worker is running.
+ * Re-read the selected model's bucket for attribution even if its reserve or supported effort
+ * changed during the run. Keep the original routing decision.
  */
 function selectCodexAttributionModel(
   models: CodexModelInfo[],
@@ -4890,25 +4876,14 @@ export function foundryClaudeLadder(
 export const FOUNDRY_CLAUDE_DAILY_CAP_USD = { normal: 5, squeezed: 10 } as const;
 
 /**
- * Per-deployment request TEMPERATURE, because a deployment may REFUSE a value rather than clamp it
- * (measured 2026-09-15: `gpt-5-nano` answers `temperature: 0` with HTTP 400; `gpt-oss-120b` with 200).
- *
- * `null` means OMIT THE FIELD ENTIRELY, not "send 1": never assert an unmeasured temperature. W1-T3608.
- *
- * KEYED EXACTLY AS {@link OPENWEIGHT_PRICES}, by TABLE LOOKUP, never a prefix or substring match
- * (W1-T2573): `gpt-5-nano` and `gpt-5.4-nano` may not share behaviour.
+ * W1-T3608: omit temperature for a null row. On 2026-09-15, `temperature: 0` returned 400 on
+ * gpt-5-nano and 200 on gpt-oss-120b. Match exact deployment ids as in {@link OPENWEIGHT_PRICES}
+ * (W1-T2573).
  */
 /**
- * Which structured-output modes each deployment can actually honour.
- *
- * MEASURED, NOT ASSUMED, with the adapter's own URL and api-version:
- *   gpt-oss-120b   returns MALFORMED JSON under the same field (the measurement that put
- *                  "Do not add `response_format` here" on spawnOpenWeightWorker)
- *   gpt-5-nano     unmeasured, so it declares nothing and may not be asked
- *
- * A DEPLOYMENT WITH NO ROW SUPPORTS NOTHING, and an unmeasured one is exactly that: the refusal
- * below is what stops a lane silently receiving prose where it required JSON, which is the failure
- * gpt-oss-120b already demonstrated.
+ * A deployment without a measured structured-output mode cannot be asked for one. On the adapter's
+ * route, gpt-oss-120b returned malformed JSON (see spawnOpenWeightWorker's response_format note).
+ * gpt-5-nano was unmeasured.
  */
 export const OPENWEIGHT_RESPONSE_FORMATS: Readonly<Record<string, readonly string[]>> = {
   // Clean json_object measured on the adapter's Azure route; Kimi remains undeclared.
@@ -4999,10 +4974,8 @@ export class OpenWeightUnshapedDeploymentError extends RmdError {
 }
 
 /**
- * The `temperature` fragment of a request body for one deployment: `{ temperature: n }` when the
- * deployment accepts an explicit value, and `{}` when it accepts only its own default. Spread into
- * the body so "omit" is expressible at all -- a deployment that refuses the field is not satisfied
- * by a null, and `temperature: undefined` still reads as an asserted key at some call sites.
+ * Spread the temperature fragment into the request body. An empty fragment omits the key for
+ * deployments that accept only their own default, even at call sites that preserve undefined keys.
  */
 export function openWeightTemperatureField(deployment: string): { temperature?: number } {
   if (!Object.prototype.hasOwnProperty.call(OPENWEIGHT_TEMPERATURE, deployment)) {
@@ -5277,10 +5250,8 @@ async function cashRequestJson<T>(input: {
 export const OPENWEIGHT_ABSENT_TTL_MS = 30 * 60_000;
 
 /**
- * W1-T12420: the surface a request uses on one model id. `text` is a Responses or chat reply with
- * output text (every worker path). `decisions` is a reply that gives a probability for each
- * declared option and no text (lib/decision-model.ts). One deployment name can serve both, so
- * state and figures are keyed by the model id AND its surface (docs/model-routing.md "Model surfaces").
+ * W1-T12420: key absence and figures by model id and surface. Workers use `text` (Responses or chat).
+ * `decisions` returns option probabilities (see docs/model-routing.md, "Model surfaces").
  */
 export type ModelSurface = "text" | "decisions";
 export const MODEL_SURFACES: readonly ModelSurface[] = ["text", "decisions"];
@@ -5289,9 +5260,8 @@ export const MODEL_SURFACES: readonly ModelSurface[] = ["text", "decisions"];
 export interface OpenWeightAbsenceScope { surface?: ModelSurface; route?: string }
 
 /**
- * THE ONE KEY of the absence mark. A 404 on one surface never marks the other surface absent. The
- * text surface with no route keys by the deployment name alone, so every worker path reads and
- * writes the same entry it did before surfaces existed.
+ * A 404 on one surface leaves the other available. For unrouted text, keep the original deployment-only key
+ * shared by worker paths.
  */
 export function openWeightAbsenceKey(deployment: string, surface: ModelSurface, route?: string): string {
   if (surface === "text" && route === undefined) return deployment;
@@ -5334,8 +5304,8 @@ export type CashRequestOutcome =
 export async function sendCashRequest(config: Config, input: CashTransportOptions & {
   deployment: string; path: string; body: string; source: string;
   outputTokenCeiling: number; env?: NodeJS.ProcessEnv;
-  /** W1-T12416: a caller that resolved its own endpoint and key, its own price row and its own
-   *  reading of the reply's usage. Its 404 marks only this endpoint and path absent. */
+  /** W1-T12416: a caller supplies its own resolved endpoint, key, price and usage reader.
+   * A 404 marks only that endpoint and path absent. */
   target?: { endpoint: string; key: string }; price?: OpenWeightPrice;
   usageUsd?: (envelope: unknown) => number | undefined;
   /** W1-T12420: the model surface this request uses; its 404 marks and its check read only that
@@ -5439,10 +5409,8 @@ export async function sendCashRequest(config: Config, input: CashTransportOption
   }
 }
 
-/** READY = priced, shaped and context-sized, and not known absent. A successor can lead a ladder row
- *  before any of that is true; until it is, selection passes over it as if it were not listed.
- *  W1-T12420: readiness is a reading of the text surface, the one every worker and cash row uses, so
- *  a 404 on the decisions surface of the same deployment name never takes it out of selection. */
+/** Skip successors until priced, shaped and context-sized. W1-T12420: readiness checks absence
+ * on the text surface, so a decisions-surface 404 leaves worker selection intact. */
 export function openWeightDeploymentReady(deployment: string, nowMs = systemClock.now()): boolean {
   return (
     Object.prototype.hasOwnProperty.call(OPENWEIGHT_PRICES, deployment) &&
@@ -5475,9 +5443,8 @@ export class OpenWeightUnpricedDeploymentError extends RmdError {
   }
 }
 
-/** The one lookup. Every consumer of a price — the ledger's cost, the cap's reservation, its
- *  settlement — resolves through here, so none of them can quietly disagree about what a
- *  deployment costs. An absent row FAILS CLOSED; it never falls back to another row. */
+/** Resolve the ledger cost, reservation and settlement through the same price row.
+ * A missing row refuses the deployment. */
 export function openWeightPriceFor(deployment: string): OpenWeightPrice {
   const row = isFoundryClaudeDeployment(deployment) ? FOUNDRY_CLAUDE_PRICES[deployment] : OPENWEIGHT_PRICES[deployment];
   if (row === undefined) throw new OpenWeightUnpricedDeploymentError(deployment);
@@ -5532,8 +5499,7 @@ export function openWeightUtcDay(atIso: string): string {
   return day;
 }
 
-/** One day's committed allowance. Unknown requests count at their full reservation.
- */
+/** One day's committed allowance. Unknown requests count at their full reservation. */
 export interface OpenWeightAllowanceState {
   utcDay: string;
   fleetCapUsd?: number;
@@ -5608,11 +5574,8 @@ export function openWeightReservationUsd(
   outputTokenCeiling = OPENWEIGHT_MAX_COMPLETION_TOKENS,
   price: OpenWeightPrice = openWeightPriceFor(deployment),
 ): number {
-  // `extraInputTokens` is input the request BODY does not contain, and it exists because the
-  // byte-bound argument above holds only while the body is the whole input. A server-side tool —
-  // `web_search` is the first — makes the provider fetch pages we never sent and bill them as
-  // input, so a caller that turns one on MUST declare a ceiling for what it may retrieve or the
-  // reservation silently stops being an upper bound. W1-T3558.
+  // W1-T3558: server-side tools such as web_search can bill input absent from the body.
+  // The caller must give a ceiling for that input to keep the reservation an upper bound.
   const inputTokenCeiling = requestBodyBytes + Math.max(0, extraInputTokens);
   const rate = price.longContext && inputTokenCeiling > price.longContext.thresholdInputTokens ? price.longContext : price;
   return (inputTokenCeiling * (rate.reservationInputUsdPerMillion ?? price.reservationInputUsdPerMillion ?? rate.inputUsdPerMillion) + outputTokenCeiling * rate.outputUsdPerMillion) / 1_000_000;
@@ -5621,9 +5584,8 @@ export function openWeightReservationUsd(
 /** One worker's previous cash request: the body it sent and the usage the provider reported for it. */
 interface CashTurnPredecessor { body: string; inputTokens: number; outputTokens: number }
 
-/** W1-T10385: a later turn's input ceiling in tokens: what the provider measured for the previous turn, plus one token
- *  per byte this body adds to it. Undefined, so the whole body is priced, unless this body is the previous one with
- *  messages appended: a trimmed or rewritten history was never measured. */
+/** W1-T10385: for append-only history, use the previous measured input plus one token per
+ * added byte. Trimmed or rewritten history falls back to pricing the whole body. */
 function cashLaterTurnInputTokens(body: string, previous: CashTurnPredecessor | undefined): number | undefined {
   // A zero input count for a request that had a body measures nothing.
   if (previous === undefined || previous.inputTokens === 0 || body.length < previous.body.length) return undefined;
@@ -5738,9 +5700,8 @@ function keptCashDays(days: unknown, utcDay: string): OpenWeightAllowanceState["
   return kept.length === 0 ? undefined : Object.fromEntries(kept) as OpenWeightAllowanceState["cashDaily"];
 }
 
-/** W1-T20107: the paid requests of one day's reservations, per deployment. Folded from the rows, so a settlement is
- *  counted once, and one that an instance on older code recorded shows as `unmetered`. A request sent to
- *  Anthropic's own API is left out: it is on another bill. */
+/** W1-T20107: fold paid requests by deployment, counting each settlement once. Older rows
+ * without usage appear as `unmetered`. Direct Anthropic requests belong to a separate bill. */
 export function cashDayTotals(reservations: OpenWeightAllowanceState["reservations"]): Record<string, CashDayTotal> {
   const totals: Record<string, CashDayTotal> = {};
   const tallies: Record<string, ReturnType<typeof longContextTally>> = {};
@@ -5954,10 +5915,8 @@ function mutateOpenWeightAllowance<T>(
     const state = parseOpenWeightAllowance(snapshot, path, utcDay, requireFleetCap, preserveDay);
 
     const { next, result } = mutate(state);
-    // TEST-ONLY seam, in the shape {@link import("./fs-race-safe.js").reclaimStaleLock}'s own
-    // `beforeDelete` already uses: a test runs a PEER's entire reservation here, inside this
-    // attempt's read-to-rename window, so the compare-and-swap below is exercised deterministically
-    // rather than by hoping two real processes happen to interleave.
+    // Test seam: let a peer reserve inside the read-to-rename window to exercise the same race
+    // deterministically as fs-race-safe's `beforeDelete` seam.
     beforeCommit?.();
     const committed = writeAtomic(path, `${JSON.stringify(next)}\n`, {
       // The stage replaces the inode on every reservation and settlement. Preserve the private
@@ -6173,20 +6132,14 @@ export interface OpenWeightSpawnArgs {
   writeScope?: readonly string[];
   runId?: string;
   taskId?: string;
-  /** Opt-in structured output, e.g. "json_object". Honoured only by a deployment that
-   *  DECLARES it (OPENWEIGHT_RESPONSE_FORMATS); asking an undeclared one REFUSES before transport
-   *  rather than sending a field it mishandles. Absent means prose, which is every lane's default
-   *  and must stay so -- forcing JSON on a prose lane is the mistake OPENWEIGHT_OUTPUT_CONTRACT
-   *  already warns about. */
+  /** Optional structured output. The deployment must declare the requested mode in
+   * OPENWEIGHT_RESPONSE_FORMATS. Prose stays the default (see OPENWEIGHT_OUTPUT_CONTRACT). */
   responseFormat?: string;
   /** Test-only override; production uses the global fetch implementation. */
   fetchImpl?: typeof fetch;
   signal?: AbortSignal;
   streamObserver?: CodexSpawnArgs["streamObserver"];
-  /** The request deadline, defaulting to {@link OPENWEIGHT_REQUEST_TIMEOUT_MS}. A seam ONLY so a
-   *  test can reach the aborted arm of the catch below: with the real 180s bound, covering it means
-   *  a test that waits three minutes, and an uncovered catch arm is how a refusal quietly stops
-   *  refusing. Production passes nothing and gets the constant. */
+  /** Test deadline override for the abort catch. Production uses {@link OPENWEIGHT_REQUEST_TIMEOUT_MS}. */
   requestTimeoutMs?: number;
   /** Test-only override; production reads the daemon process environment. */
   env?: NodeJS.ProcessEnv;
@@ -6194,16 +6147,11 @@ export interface OpenWeightSpawnArgs {
   workerEnv?: Record<string, string>;
   /** Test-only check port for hosts without bubblewrap; production runs fixed argv in fresh user/network namespaces. */
   runCheck?: (input: OpenWeightCheckInput) => string | Promise<string>;
-  /** Test-only clock port; production records duration from the system clock. `iso` rides beside
-   *  `now` because the daily allowance keys on a UTC calendar day, which is read off the ISO
-   *  instant rather than re-derived from milliseconds. */
+  /** Test clock. The production duration uses the system clock, and the allowance reads its UTC day from `iso`. */
   clock?: Pick<Clock, "now" | "iso">;
   /**
-   * W1-T3880: when this spawn is USING a capability grant rather than a credential this lane
-   * already holds by default, the caller passes the grant store and the structured (never
-   * content-derived) use request here. Verified BEFORE `env`/the API key are even read below —
-   * "the last responsible moment" this file's own boundary can enforce. Absent for every existing
-   * caller, which is unaffected: no store, no verification, no change in behaviour.
+   * W1-T3880: a lane using a grant supplies a grant store and a structured request independent of input content.
+   * Verify the grant before reading the environment or API key.
    */
   capabilityGrant?: { store: CapabilityGrantStore; request: CapabilityUseRequest };
   /** Reconcile a bounded provider action against connector truth before returning the worker result. */
@@ -6246,11 +6194,8 @@ async function privateRegistryCashInvocation(
 }
 
 /**
- * W1-T3880: thrown by {@link spawnOpenWeightWorker} when a caller-supplied `capabilityGrant` use
- * request fails {@link verifyCapabilityGrant} — expired, revoked, replayed, wrong-audience, or an
- * operation outside the grant's own allowlist. `kind: "usage"` follows this file's own convention
- * for a request refused before anything is spawned (see `OpenWeightRequestTooLargeError` above),
- * so the process boundary's exit-code lookup needs no new case.
+ * W1-T3880: an invalid capability grant refuses the spawn with the existing usage exit code.
+ * This covers expired, revoked, replayed and wrong-audience grants, and operations outside the allowlist.
  */
 export class CapabilityGrantRefusedError extends RmdError {
   readonly code: string;
@@ -6261,9 +6206,7 @@ export class CapabilityGrantRefusedError extends RmdError {
 }
 
 export interface OpenWeightWorkerResult {
-  // W1-T3607: the canonical runtime provider id — "cash", never the deprecated "openweight" config
-  // spelling. No out-of-scope caller asserts this literal value (only import symbol names, which stay
-  // unchanged; see this task's PR body for the deliberate scoping).
+  // W1-T3607: use the canonical runtime id "cash". See #5672 for the openweight rename.
   provider: "cash";
   /** W1-T4079: the deployment this attempt found absent (HTTP 404). */
   openWeightDeploymentAbsent?: string;
@@ -6303,10 +6246,8 @@ export interface OpenWeightWorkerResult {
   compactionConfigured: false;
   qualitySuspect: false;
   workerDurationMs: number;
-  /** Brokered web search, metered apart from conversation tokens (W1-T3558). `webSearchUsd` is
-   *  INCLUDED in `costUsd` and in `budgetSettledUsd` — it is a breakdown of the bill, not an
-   *  addition to it. A refused search still counts in `webSearchRefused` and still costs, because
-   *  the provider billed the attempt whatever we decided to do with its answer. */
+  /** W1-T3558: web search is metered separately and included in `costUsd` and `budgetSettledUsd`.
+   * A refused search still counts in `webSearchRefused` and costs money because the provider billed it. */
   webSearchAttempted: number;
   webSearchAccepted: number;
   webSearchRefused: number;
@@ -6330,9 +6271,8 @@ export interface OpenWeightWorkerResult {
 
 type OpenWeightMessage = Record<string, unknown>;
 
-/** W1-T15906: one cash turn's request body, as the transport sends and sizes it: a Responses deployment's body from its
- *  conversation, else the chat body. The worker's turn loop builds every turn here, and the judge shadow's fit check
- *  builds the first turn here ({@link cashFirstTurnBody}), so both measure the same bytes. */
+/** W1-T15906: build the wire body for a Responses or chat turn. The judge shadow's fit check
+ * uses the same builder through {@link cashFirstTurnBody}, so it measures the same bytes. */
 export function openWeightTurnBody(model: string, effort: string, messages: readonly OpenWeightMessage[], tools: Array<Record<string, unknown>>,
   responseFormat: string | undefined, responses: CashResponsesConversation | undefined,
   fields: { temperatureField: Record<string, unknown>; responseFormatField: Record<string, unknown> } = {

@@ -24,7 +24,7 @@ import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CHILD_ENTRY_SPAWNED_STEP, childEntryArgv, childEntrySpawnedRow } from "./child-entry-argv.js";
 import { checkoutHeadStamp } from "./checkout-head.js";
-import { CI_FRICTION_LEDGER_STEPS, ciFrictionRoundsFromLedger, ciFrictionShadowJournalName, gitCiFrictionOwnerSearch, journaledAddedByPr, priceCiFrictionCauses, readCiFrictionLedgerRecords, readGateFireRateReport, withoutBirthRounds, type CiFrictionGit } from "./ci-friction-gardener.js";
+import { CI_FRICTION_LEDGER_STEPS, ciFrictionRoundsFromLedger, ciFrictionScorecardPrices, ciFrictionShadowJournalName, gitCiFrictionOwnerSearch, journaledAddedByPr, priceCiFrictionCauses, readCiFrictionLedgerRecords, readGateFireRateReport, withoutBirthRounds, type CiFrictionGit } from "./ci-friction-gardener.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { GARDEN_LEDGER_BUCKET_MS, gardenLedgerBucket, gardenPassDue, type GardenerDeps } from "./gardener.js";
 import { ghJsonAsync, ghTextAsync } from "./github-transport.js";
@@ -1274,8 +1274,7 @@ export function ciFrictionShadowPass(stateDir: string, checkout: string, reposit
       const history = gitCiFrictionOwnerSearch(git, ref);
       const rounds = withoutBirthRounds(ciFrictionRoundsFromLedger(records), journaledAddedByPr(history, stateDir, ciFrictionShadowJournalName(repository), log));
       const priced = priceCiFrictionCauses(rounds, readGateFireRateReport(stateDir), clock.now());
-      log("ci-friction.scorecard", { repository, mode: "shadow", causes: priced.length,
-        total_minutes: Math.round(priced.reduce((total, cause) => total + cause.minutes, 0) * 10) / 10, priced });
+      log("ci-friction.scorecard", { repository, mode: "shadow", ...ciFrictionScorecardPrices(priced) });
       recordGardenPacing(stateDir, name, true, { clock, inputs, repository });
     } catch (error) {
       log("ci-friction.gardener_failed", { repository, error: String((error as Error)?.message ?? error) });
