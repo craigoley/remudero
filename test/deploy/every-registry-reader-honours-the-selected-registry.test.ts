@@ -158,6 +158,7 @@ test("standalone host scripts read the selected registry and refuse bytes that d
   ].join("\n"), { mode: 0o755 });
   writeFileSync(join(root, "config", "remudero", "cost-export-account"), "abc123\n");
   writeFileSync(overlay, readFileSync(overlay, "utf8").replace("  selected:", "  core:"));
+  const fallback = readFileSync(core, "utf8").replace("container_name: remudero-legacy", "container_name: remudero-selected");
   writeFileSync(core, "instances:\n");
   select(overlay);
   const run = (script: string, args: string[] = []) => spawnSync("bash", [join(REPO_ROOT, script), ...args], {
@@ -166,22 +167,37 @@ test("standalone host scripts read the selected registry and refuse bytes that d
       PATH: `${join(root, "bin")}:${process.env.PATH}` },
   });
   // The selected `core` row names a state directory that does not exist; the legacy file has no row at all.
-  assert.ok(run("deploy/cost-export-copy.sh").stderr.includes(`state directory absent: ${root}/selected/state`));
-  assert.ok(run("deploy/field-trials-refresh.sh").stderr.includes(`ledger directory absent: ${root}/selected/state`));
-  const unit = '. "$1"; resource_policy_instance_state_dir remudero-selected';
+  const cost = run("deploy/cost-export-copy.sh");
+  assert.equal(cost.status, 2, cost.stderr);
+  assert.equal(cost.stderr.trimEnd(), `cost-export-copy: state directory absent: ${root}/selected/state`);
+  const trials = run("deploy/field-trials-refresh.sh");
+  assert.equal(trials.status, 2, trials.stderr);
+  assert.equal(trials.stderr.trimEnd(), `field-trials-refresh: ledger directory absent: ${root}/selected/state`);
   mkdirSync(join(root, "selected", "state"), { recursive: true });
   const checked = run("deploy/host-update.sh", ["--check-state-roots"]);
   assert.equal(checked.status, 0, checked.stderr);
   assert.match(checked.stdout, /core.*ok — on the persistent data disk/);
   assert.match(run("deploy/install-host-units.sh", ["--instance", "core"]).stderr, /missing required field 'repo'/);
-  const stateDir = () => spawnSync("bash", ["-c", unit, "x", join(REPO_ROOT, "deploy/resource-policy.sh")], { encoding: "utf8", env: { ...process.env, BASH_ENV: "" } });
-  assert.equal(stateDir().stdout, join(root, "selected", "state"));
-  process.env.RMD_INSTANCE_REGISTRY_DIGEST = "0".repeat(64);
-  assert.equal(stateDir().status, 1);
+  const shellReader = (command: string) => spawnSync(
+    "bash", ["-c", `source "$1"; ${command}`, "registry-readers", join(REPO_ROOT, "deploy/memory-high-tuner.sh")],
+    { encoding: "utf8", env: { ...process.env, BASH_ENV: "", RMD_INSTANCE_REGISTRY: core, RMD_MEMORY_HIGH_TUNED_DIR: "" } },
+  );
+  const stateDir = "resource_policy_instance_state_dir remudero-selected";
+  assert.equal(shellReader(stateDir).stdout, join(root, "selected", "state"));
+  assert.equal(shellReader("mht_cpu_registry_rows").stdout.trimEnd(), "daemon remudero-selected");
+
+  writeFileSync(overlay, "# revised after selection\n", { flag: "a" });
   for (const [script, args] of [["deploy/cost-export-copy.sh", []], ["deploy/field-trials-refresh.sh", []],
     ["deploy/host-update.sh", ["--check-state-roots"]], ["deploy/install-host-units.sh", ["--instance", "core"]]] as const) {
     const refused = run(script, [...args]);
     assert.equal(refused.status, 2, `${script}: ${refused.stderr}`);
     assert.match(refused.stderr, /does not match its digest/, script);
+  }
+  mkdirSync(join(root, "legacy", "state"), { recursive: true });
+  writeFileSync(core, fallback);
+  for (const command of [stateDir, "mht_cpu_registry_rows"]) {
+    const refused = shellReader(command);
+    assert.equal(refused.status, 1, `${command}: ${refused.stderr}`);
+    assert.equal(refused.stdout, "", command);
   }
 });
