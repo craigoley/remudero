@@ -121,12 +121,15 @@ test("a stall row names the arrow functions of a bundle, and places an inline ca
 test("W1-T20578 criterion 1: a pause of the profiled thread is charged to run and run is a source name", async (t) => {
   const { profile } = await profiled(t);
   const run = profile.nodes.find((node) => node.callFrame.functionName === "run");
+  const declared = profile.nodes.find((node) => node.callFrame.functionName === "declared");
   assert.ok(run);
-  assert.ok(profile.samples && profile.timeDeltas);
+  assert.ok(declared);
+  // Keep the captured call tree and give the spin and pause fixed durations.
+  const spinUs = 120_000;
   const pauseUs = 400_000;
-  profile.samples.push(run.id, run.id);
-  profile.timeDeltas.push(0, pauseUs);
-  profile.endTime += pauseUs;
+  profile.samples = [declared.id, declared.id, run.id, run.id];
+  profile.timeDeltas = [0, spinUs, 0, pauseUs];
+  profile.endTime = profile.startTime + spinUs + pauseUs;
 
   const row = await stallRow(profile);
   const held = row.top_callers as Frame[];
