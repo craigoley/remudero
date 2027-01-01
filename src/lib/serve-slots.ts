@@ -3,7 +3,7 @@
  * generation is checked out and installed while the current one keeps serving.
  *
  * Two slots, `a` and `b`, are git worktrees of the serve clone (the disk rule: never more than two).
- * Preparing one fetches main only, checks out its newest sha, and makes the slot's `node_modules`
+ * Preparing one fetches main only, checks out the target sha or newest main, and makes the slot's `node_modules`
  * match its lockfile BEFORE any swap:
  *   - the slot already matches its lockfile hash: reused as is;
  *   - W1-T19328: only scripts changed that an install never runs: reused as is, and marked with the new hash;
@@ -272,20 +272,21 @@ async function slotUnfit(dir: string, repoDir: string, run: RunCommand): Promise
 }
 
 /**
- * Prepares the slot that is not `activeDir` at origin's newest main; ledgers whether the slot was reused or (re)created, and why.
+ * Prepares the slot that is not `activeDir` at `targetSha` or origin's newest main; ledgers reuse or (re)creation and why.
  * Before the fetch, stale maintenance leftovers of a killed gc are removed (src/lib/git-lock-reclaim.ts): left in place they
  * make every fetch's automatic maintenance a silent no-op (2026-10-06: 40,208 loose objects, 1.54 GiB, in a week).
  */
-export function createSlotPreparer(opts: { repoDir: string; gensDir: string; run?: RunCommand; log?: ServeSupervisorOptions["log"]; lockReclaim?: StaleLockReclaimOptions }): (activeDir: string) => Promise<PreparedSlot> {
+export function createSlotPreparer(opts: { repoDir: string; gensDir: string; run?: RunCommand; log?: ServeSupervisorOptions["log"]; lockReclaim?: StaleLockReclaimOptions }): (activeDir: string, targetSha?: string) => Promise<PreparedSlot> {
   const run = opts.run ?? runCommand;
   const log = opts.log ?? (() => undefined);
-  return async (activeDir) => {
+  return async (activeDir, targetSha) => {
+    if (targetSha !== undefined && (targetSha.length !== 40 || !/^[0-9a-f]{40}$/i.test(targetSha))) throw new Error("target sha must be a full 40-hex sha");
     const gitDir = resolve(opts.repoDir, (await run("git", ["-C", opts.repoDir, "rev-parse", "--git-common-dir"], opts.repoDir)).trim());
     const reclaim = await reclaimStaleGitLocks(gitDir, opts.lockReclaim);
     if (reclaim.removed.length > 0 || reclaim.failed !== undefined) log("serve.slot_git_lock_reclaimed", { git_dir: gitDir, removed: reclaim.removed, failed: reclaim.failed });
     if (reclaim.refused !== undefined) log("serve.slot_git_lock_reclaim_refused", { git_dir: gitDir, ...reclaim.refused });
     await run("git", ["-C", opts.repoDir, "fetch", "--quiet", "origin", "+refs/heads/main:refs/remotes/origin/main"], opts.repoDir);
-    const sha = (await run("git", ["-C", opts.repoDir, "rev-parse", "refs/remotes/origin/main"], opts.repoDir)).trim();
+    const sha = (await run("git", ["-C", opts.repoDir, "rev-parse", targetSha === undefined ? "refs/remotes/origin/main" : `${targetSha}^{commit}`], opts.repoDir)).trim();
     const dir = SLOT_NAMES.map((name) => join(opts.gensDir, name)).find((candidate) => resolve(candidate) !== resolve(activeDir)) as string;
     const unfit = await slotUnfit(dir, opts.repoDir, run);
     log("serve.slot_prepare", { slot: dir, sha, path: unfit === undefined ? "reused" : unfit.reason === "absent" ? "created" : "recreated", reason: unfit?.reason, detail: unfit?.detail });

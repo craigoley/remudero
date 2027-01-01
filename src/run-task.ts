@@ -215,7 +215,7 @@ import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type B
 import { inspectCapabilityDecision, replayCapabilityDecisions, compareCapabilityReplays,
   loadCapabilityInspectionSource, readInspectionJson } from "./lib/capability-inspection.js";
 import { revisionedRead, type ReadGeneration } from "./lib/read-plane.js";
-import { fixRoundClaimId, mergedRiskStops, type ClosedPrFact } from "./lib/sweep.js";
+import { fixRoundClaimId, mergedRiskStops, commandVerbsAddedByDiff, isVerbRegistrationPath, type ClosedPrFact } from "./lib/sweep.js";
 import { reportReviewPhase, trackInboxDraftBatch } from "./lib/sweep.js";
 import { LANDING_REVIEW_KIND, trackInFlightReview } from "./lib/sweep.js";
 import {
@@ -30621,8 +30621,31 @@ export function commitWorkerEdits(
     candidates: changed.filter((path) => !pathIsUnderDeclaredSurface(path, declaredPaths)),
     baseTracked: () => runGit(["ls-tree", "-r", "--name-only", "-z", "HEAD", "--", "test/"]).split("\0").filter(Boolean),
   }).admitted;
-  const registrationChanges = declaredPaths.every(isInPlanScope) ? [] :
-    readRegistrationChanges(repoDir, changed.filter((path) => !pathIsUnderDeclaredSurface(path, declaredPaths)), undefined, runGit, options.priorHeadSha);
+  const registrationPaths = changed.filter((path) => !pathIsUnderDeclaredSurface(path, declaredPaths));
+  let registrationChanges = declaredPaths.every(isInPlanScope) ? [] :
+    readRegistrationChanges(repoDir, registrationPaths, undefined, runGit, options.priorHeadSha);
+  if (registrationChanges.some((change) => isVerbRegistrationPath(change.path) && change.before !== change.after)) {
+    if (!pathIsUnderDeclaredSurface("src/run-task.ts", declaredPaths)) {
+      registrationChanges = registrationChanges.map((change) => isVerbRegistrationPath(change.path)
+        ? { ...change, error: "PR verb evidence unreadable: src/run-task.ts is outside the declared commit surface" }
+        : change);
+    } else try {
+      const head = options.priorHeadSha ?? "HEAD";
+      const base = runGit(["merge-base", "origin/main", head]).trim();
+      const beforeCommands = runGit(["show", `${base}:src/run-task.ts`]);
+      const afterCommands = readFileSync(join(repoDir, "src/run-task.ts"), "utf8");
+      const prAddedVerbs = commandVerbsAddedByDiff(beforeCommands, afterCommands);
+      registrationChanges = registrationChanges.map((change) => isVerbRegistrationPath(change.path)
+        ? prAddedVerbs === undefined
+          ? { ...change, error: "PR verb evidence unreadable: COMMANDS in src/run-task.ts has a row with no name" }
+          : { ...change, prAddedVerbs }
+        : change);
+    } catch (error) {
+      registrationChanges = registrationChanges.map((change) => isVerbRegistrationPath(change.path)
+        ? { ...change, error: `PR verb evidence unreadable: ${String(error)}` }
+        : change);
+    }
+  }
   const admittedRegistrations = registrationChanges.filter(isAdditiveRegistrationChange).map((change) => change.path);
   const declared = changed.filter((path) => pathIsUnderDeclaredSurface(path, declaredPaths) ||
     regenerable.includes(path) || proofMatchedTests.includes(path) || admittedTests.includes(path) || computedPlacementTests.has(path) ||
