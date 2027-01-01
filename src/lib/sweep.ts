@@ -1018,9 +1018,8 @@ export function fixRungWantsHeadContract(pr: { taskId?: string }): pr is { taskI
   return pr.taskId !== undefined && !NEVER_A_PLAN_TASK_ID.test(pr.taskId);
 }
 
-/** W1-T4073, #6630/#6627: resolve the PR-head contract for prompt, scope guard and commit.
- * Unresolved SHA, resolver failure or divergence stands down, NEVER falls back. A readable
- * plan missing the id keeps `fixRungTaskWithPlanReload`; a present record replaces the contract. */
+/** W1-T4073, #6630/#6627: use the PR-head contract for prompt, scope and commit. Unresolved SHA, resolver failure or divergence stands down.
+ * A present record replaces the contract. A readable plan missing the ID keeps `fixRungTaskWithPlanReload`. */
 export function fixRungTaskAtHead(
   current: { task: FixRungTask; synthetic: boolean },
   taskId: string,
@@ -1753,9 +1752,7 @@ export interface BuildSweepEffectsDeps {
     args: readonly string[],
     opts?: { encoding?: BufferEncoding },
   ) => string;
-  /** Same coverage seam for the worktree this rung cuts — the real implementation lives in
-   *  worker.ts (registered with the worktree-sites census); injectable here only so a test
-   *  observes the call instead of cutting a real one. */
+  /** Test seam for worktree creation. The worker.ts implementation is registered with the worktree-sites census. */
   worktreeAddImpl?: typeof worktreeAdd;
   /** Same coverage seam for the branch push this rung performs. */
   gitPushRunBranchImpl?: (worktreePath: string, opts?: Parameters<typeof gitPushRunBranchAsync>[1]) => void | Promise<void>;
@@ -2891,9 +2888,8 @@ interface ArmVerdictHistory {
   ms: number;
 }
 
-/** W1-T13288: the arm decision's archive and live verdict history, loaded off the loop through the slice reader. `complete` is judged like the resolveLedgerUnion
- * result: read ok, at least one rotation, nothing unread or unclassified. A failed read is incomplete, so W1-T14317 refuses the arm. The process keeps one reader, so
- * later passes read only new rotations. */
+/** W1-T13288: load verdict history off the loop and reuse the reader to load only new rotations.
+ * W1-T14317 refuses arms unless the read includes a rotation and leaves nothing unread or unclassified. */
 async function readArmVerdictHistory(stateDir: string): Promise<ArmVerdictHistory> {
   const started = systemClock.now();
   const history = armVerdictHistoryReader ??= createEscalationTriageHistoryReader({ slice: ARM_VERDICT_HISTORY_SLICE });
@@ -3811,9 +3807,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   const effectsProgressJudge = deps.productionProgressJudge ? productionFixProgressJudge({ cwd: repoRoot,
     settingsFile: join(repoRoot, "settings", "worker.json"), log: (step, fields) => log(step, fields) }) : undefined;
   sweepEffectsWiringObserver?.(effectsProgressJudge ? "production" : "former_bound_stand_in");
-  // W1-T2609: the SAME per-task lock directory `liveInflightRuns`/`acquireInflightLock` already
-  // use everywhere else in this file (see e.g. sweepCommand's own `inflightDir`, above) — the fix
-  // rung's per-(repo, branch) exclusive claim (dispatchFix, below) reuses this directory rather than a second lock location.
+  // W1-T2609: the fix rung claims (repo, branch) in the same lock directory as the per-task claims.
   /** W1-T14810: this poll's due listings, so a failed one can restore its stamp. */
   const listingRollbacks = new Map<ArtifactListingKind, () => void>();
   const inflightDir = join(config.root, "state", "inflight");
@@ -4407,9 +4401,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // W1-T449: `armAndLogOutcome` records `automerge.armed` or `automerge.arm_skipped` in the sweep lane.
     // W1-T516: `sweepArmImpl` can mint the review lane's `PR-<n>` identity for session PRs when `armSessionPrs` is enabled.
 
-    // W1-T1117: capture the raw failure from the single `sweepArmImpl` attempt for `armFailureAction`.
-    // Retryable failures leave dedup unset so the base or transport can recover. Unknown failures seed it.
-    // Return outcomes without captured errors unchanged, including the plain outcome used by test doubles.
+    // W1-T1117: give armFailureAction the captured error. Retryable errors leave dedup unset and unknown errors seed it.
+    // Pass outcomes through when no error was captured.
     arm: async (pr, mode, openPrs) => observeSelectedMode(selectedModeQualification, "sweep-arm", async () => {
       if (config.contributorAdmission !== undefined || deps.contributorAdmissionImpl !== undefined) await observePr(pr, "auto-merge");
       if (repoMode === "shadow") {
@@ -5727,9 +5720,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       };
       try {
         const terminalKey = terminalUncreditableHeadKey(pr.prNumber, pr.headSha);
-        // A delivered terminal decision is final for THIS SHA and requires no fresh network read.
-        // If delivery failed, retain the ordinary live-state preflight below before retrying only
-        // the escalation; the expensive/unchangeable head lookup is never repeated either way.
+        // A delivered terminal decision is final for this SHA. Failed delivery retries only escalation after live-state preflight.
         if (terminalState.heads.get(terminalKey)?.escalated) return;
 
         // W1-T177 SITE (v): an INDEPENDENT fresh live-state read, via the SAME `readLiveState`/`ghLiveState` fail-open contract every other
@@ -6413,9 +6404,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const budgetUsd = task.budget_usd ?? defaultBudgetUsd;
 
         const fixWorktree = worktreePath;
-        // W1-T11170, operator-approved scope widening: the worker's real fix-rung push path must
-        // enforce the session-head rule itself. The serialized dispatch carries only the session
-        // classification; this process-local closure re-reads ownership against the live repo and exempts only the branch claim this exact fix round holds.
+        // W1-T11170: the worker push path enforces session ownership. The dispatch carries only the classification.
+        // Re-read live ownership here and exempt only this round’s branch claim.
         const ownedConflictPushGuard = evidence.ownedConflictHead?.kind === "session" ? {
           prHeadSha: pr.headSha,
           verifyOwnership: async (): Promise<string | undefined> => {
@@ -7831,9 +7821,8 @@ export const REARM_EXHAUSTED_STEP = "automerge.rearm_exhausted";
 const rowsAtHead = (lines: ReadonlyArray<Record<string, unknown>>, step: string, pr: OpenPrView) =>
   lines.filter((line) => line.step === step && line.pr_number === pr.prNumber && line.head_sha === pr.headSha);
 
-/** W1-T6404: a green head GitHub still calls failed. The daemon judges the latest run of each required check ({@link dedupeRollupByLatestAttempt}); GitHub's `blocked`
- * verdict counts superseded failed runs on the same sha, so a direct merge is refused until the sha changes (#10010). The refresh mints that fresh sha ONCE PER PR,
- * not per head; a second refusal escalates instead of looping. */
+/** W1-T6404: GitHub can reject a head for superseded failures even when its latest required attempts are green (#10010).
+ * Refresh to mint a new SHA once per PR. Escalate a second refusal. */
 export const STALE_ROLLUP_REFRESHED_STEP = "automerge.stale_rollup_refreshed";
 export const STALE_ROLLUP_REFRESH_EXHAUSTED_STEP = "automerge.stale_rollup_refresh_exhausted";
 
@@ -8400,9 +8389,8 @@ function reviewSetupRefusalHolds(pr: OpenPrView, policy: SweepPolicy, ageDays: n
   return DISPOSITION_RULES.slice(self + 1).find((rule) => rule.when(pr, policy, ageDays, now, facts))?.disposition === "post-review";
 }
 
-/** W1-T13945 rung 4 — true when the next matching rule would admit a review for an input whose every eligible evaluator
- *  has already withheld its verdict. The review is not admitted: the hold is escalated once (see
- *  {@link REVIEW_WITHHELD_EXHAUSTED_STEP}) and holds until the head or the review input digest changes. */
+/** W1-T13945 rung 4: when all eligible reviewers withhold, escalate once via {@link REVIEW_WITHHELD_EXHAUSTED_STEP}
+ * and hold until the head or review input digest changes. */
 function reviewWithheldExhaustedHolds(pr: OpenPrView, policy: SweepPolicy, ageDays: number, now: number, facts?: DispositionFacts): boolean {
   if (withheldLadderOf(pr)?.rung !== 4) return false;
   const self = DISPOSITION_RULES.findIndex((rule) => rule.when === reviewWithheldExhaustedHolds);
@@ -8482,9 +8470,8 @@ function withheldLadderOf(pr: OpenPrView): ReviewWithheldLadder | undefined {
   return (pr as SweepPrView).reviewWithheld;
 }
 
-/** W1-T14035 — the view producer's own process proof that the pending owner is dead: the producer's `owner-pid-dead`, or
- *  the sweep-local {@link SweepPrView} flag where a hold cause has since taken the cause field. A derived cause alone
- *  (a refusal, a promise harvest, host load) also sets `reviewPendingOwnerDead` but proves no death. */
+/** W1-T14035: owner death needs the producer’s `owner-pid-dead` or its saved sweep-local flag.
+ * A refusal, promise harvest or host-load cause can also set `reviewPendingOwnerDead`. */
 function producerProvedOwnerDead(
   pr: Pick<SweepPrView, "reviewPendingOwnerDead" | "reviewPendingOwnerGone" | "reviewPendingOwnerPidProven">,
 ): boolean {
@@ -8580,9 +8567,8 @@ export function holdReviewOfHead(pr: Pick<OpenPrView, "headSha" | "prUrl">, scop
   return release;
 }
 
-/** W1-T15005: positive liveness of a review claimed by ANOTHER process on the same ledger: the claim row's owner identity judged by {@link assessPendingReviewOwner}
- * (same host, pid alive, not reused). A claim THIS process wrote is never judged by pid, only by its mutex key ({@link reviewOfHeadRunningHere}). A legacy claim with
- * no owner identity, or from another host, proves nothing and is not live. */
+/** W1-T15005: another process’s claim is live only with a verified same-host PID and no PID reuse.
+ * This process’s claims use the mutex via {@link reviewOfHeadRunningHere}. */
 export function reviewClaimOwnerLiveElsewhere(
   claim: Record<string, unknown>,
   assess: (record: PendingReviewStatusRecord) => PendingReviewOwnerAssessment =
@@ -9044,9 +9030,7 @@ export type Disposition =
   // effector — GitHub refuses auto-merge on a draft — and, like "wait", seeds no dedup key so an
   // unchanged draft is held again on every later pass instead of silently promoting once.
   | "held-draft"
-  // W1-T3704 (design ii) — a push orphaned the review, but {@link reviewReuseVerdict} finds the
-  // PR's own diff AND merge base both unchanged since the recorded verdict: the no-op push. The
-  // reviewer re-posts that SAME conclusion rather than re-deriving it, naming the head it originally judged so the reuse is auditable (acceptance criterion 4).
+  // W1-T3704: a push orphaned the review. When the diff and merge base are unchanged, re-post the verdict with its original head.
   | "review-reused"
   // W1-T3704 (design iii) — the "update branch" shape: the PR's own diff is unchanged but the
   // merge base moved, so only discrimination (W1-T273/W1-T362) can differ. Re-runs discrimination alone rather than the whole review.
@@ -9089,10 +9073,8 @@ export interface CiFailure {
   /** Actions job id parsed from the check's details URL or external id. The bounded retry refuses to guess when
    * this is absent. */
   jobId?: string;
-  /** The commit sha this failure is attributable to when the read identifies one (W1-T186);
-   *  `undefined` in the ordinary case, where the check failed against the PR's own head.
-   *  // Why: commitlint lints the whole base..head RANGE, so a required check can be tripped by a
-   *  // commit that is not the PR's own (#420) — docs/forensics/sweep.md. */
+  /** W1-T186: an identified failure SHA. Commitlint scans base..head, so another commit can trip it (#420, docs/forensics/sweep.md).
+   * Undefined means the failure is attributed to the PR head. */
   sha?: string;
   /** True when {@link sha} is OBSERVED to be outside this PR's own commit range — the #420 shape.
    *  Never asserted without positive evidence: merely unknown fails toward "assume it is the PR's
@@ -9215,9 +9197,7 @@ export function coverageLedgerChoiceName(runId: number): string {
 const COVERAGE_RATCHET_CHECK = "coverage-ratchet";
 const COVERAGE_LEDGER_CHECK = "coverage-ledger";
 
-/** W1-T11164: the failing coverage-ratchet check when a named coverage-ledger cancellation is the ONLY red
- *  cause at this head: every other failure is ci-gate aggregating it (its FAILED list, when its tail holds
- *  one, names nothing else), the only cancellation is coverage-ledger's, and no other required check is red. */
+/** W1-T11164: coverage-ledger must be the sole cancellation and cause of red, with ci-gate allowed only as its aggregate. */
 export function coverageLedgerCancellationOnly(
   failures: readonly CiFailure[],
   redNames: readonly string[],
@@ -9636,9 +9616,7 @@ export function decideRedBaseRefresh(
   };
 }
 
-/** W1-T7445: the head-side line numbers one unified-diff `patch` adds — each hunk header's `+start`
- *  advances over context and `+` lines; `-` lines exist only on the base side. Undefined when the
- *  patch carries no hunk header, so an unparseable patch reads as unknown rather than "adds none". */
+/** W1-T7445: added head-side lines from a unified patch. A missing hunk header leaves the result unknown. */
 export function addedLinesFromPatch(patch: string): number[] | undefined {
   const added: number[] = [];
   let next: number | undefined;
@@ -10009,10 +9987,8 @@ function coversEveryConflictPath(evidence: MergeConflictEvidence): boolean {
   return evidence.files.length > 0 && evidence.files.every((f) => paths.has(f.path));
 }
 
-/** W1-T3273 — REDUNDANT-REFIX is a THIRD admission arm: resolving every conflicting path to
- *  main's bytes must have been performed already and recorded as byte evidence. This predicate
- *  refuses every prose/semantic lookalike by construction; task ids, commit subjects and
- *  similarity never enter the decision. */
+/** W1-T3273: REDUNDANT-REFIX requires recorded byte evidence that every conflicting path already matched main.
+ * Task IDs, commit subjects and similarity cannot prove it. */
 export function isRedundantRefixConflict(evidence: MergeConflictEvidence | undefined): boolean {
   return (
     evidence?.redundantRefix?.compared === "bytes" &&
@@ -10207,9 +10183,7 @@ export interface SweepPolicy {
    *  beyond it the escalate path. A fixture proves this is data by lowering it and flipping a wait
    *  with no code change. A check still pending past it IS ambiguity, not merely in-flight. */
   pendingCeilingMinutes: number;
-  /** How long an otherwise-mergeable PR may sit with a COMPLETELY EMPTY check rollup before the
-   *  absent-check-suite remedy fires — the ABSENT-vs-PENDING discriminator's time half. See
-   *  {@link absentChecksRepushDecision} for why a time bound is required at all. */
+  /** How long a mergeable PR can have an empty rollup before repush. See {@link absentChecksRepushDecision}. */
   absentCeilingMinutes: number;
   /** Retry threshold for ONE UNCHANGED review input, never a lifetime budget over historical heads:
    *  only completed judgments for the exact PR URL + head + body digest count, a new commit or body
@@ -10358,9 +10332,7 @@ export function validateReviewCapacityPolicy(raw: unknown): ReviewCapacityPolicy
   return output;
 }
 
-/** The review policy the two rows give. The runtime ceiling `laneMax` is the host worker budget: the
- *  `reviewLanes` row's own `max` bounds only edits of the base value. A base value above the budget
- *  is refused, never clamped (rule 2). Split from the file read so a test can reach the refusal. */
+/** The row’s max bounds edits and the host worker budget bounds runtime lanes. Refuse an over-budget base value under rule 2. */
 export function reviewPolicyFromRows(
   sweep: { reviewLanes?: unknown; reviewCapacity?: unknown } | undefined,
 ): { value: number; min: number; laneMax: number; capacity: ReviewCapacityPolicy } {
@@ -10461,9 +10433,7 @@ export interface InstrumentEntanglementPaths {
 const MAX_INSTRUMENT_ENTANGLEMENT_PATHS = 64;
 const MAX_INSTRUMENT_ENTANGLEMENT_PATH_LENGTH = 512;
 
-/** Validate ledger-originated Rule-25 path evidence at every routing boundary. The ledger is
- * durable input, not trusted TypeScript memory: malformed, empty, or unbounded data must fail
- * closed to the existing ambiguous disposition rather than launch a worker with invented scope. */
+/** Validate ledger-originated Rule-25 paths at each routing boundary. Invalid evidence leaves scope ambiguous. */
 export function usableInstrumentEntanglementPaths(value: unknown): value is InstrumentEntanglementPaths {
   if (value === null || typeof value !== "object") return false;
   const candidate = value as Partial<InstrumentEntanglementPaths>;
@@ -10510,10 +10480,8 @@ export interface OpenPrView {
    *  Absent for a blocked/retired reason. {@link projectMergedTaskCandidates} re-checks exactly
    *  these against the pass's fresh merge credit before the close is allowed to stand. */
   planResequenceUnmetDependencies?: readonly string[];
-  /** W1-T4633 — set when an unmet-dependency close was WITHHELD because the pass's merge-credit read
-   *  could not speak for a dependency (no read, or a dependency outside the read's plan), or (W1-T13226)
-   *  when every unmet dependency is in flight in its own open implementation PR. The PR is
-   *  left open; runSweep logs this reason as `sweep.plan_resequence_close.held`. */
+  /** W1-T4633: withhold unmet-dependency closes when credit cannot speak for a dependency.
+   * W1-T13226 also withholds when every unmet dependency has an open implementation PR. */
   planResequenceHeld?: string;
   reviewState: "success" | "failure" | "pending" | "none";
   checksState: "green" | "red" | "pending" | "none";
@@ -10554,10 +10522,8 @@ export interface OpenPrView {
   reviewPendingStatusId?: number;
   /** The combined status and another GitHub read disagree about the pending post. */
   reviewPendingStatusConflict?: true;
-  /** W1-T2299 — when the current `reviewState` reading was posted, read off the same rollup entry
-   *  already scanned. NOT A BODY-EDIT TIMESTAMP, and must never be documented as one: GitHub
-   *  exposes no body-specific time field, so this detects ACTIVITY AFTER A VERDICT and a gaming
-   *  edit buys a re-judgement, not a pass. `undefined` fails closed. */
+  /** W1-T2299: time the rollup posted the verdict. GitHub exposes no body-edit timestamp.
+   * Later activity earns re-judgment. An absent timestamp fails closed. */
   reviewVerdictPostedAt?: string;
   /** The unmet acceptance criteria from a failing review, `[]` otherwise. For a task-id-less PR,
    *  `buildOpenPrViews` populates this from the ledger under the same synthetic `PR-<n>` id
@@ -10649,9 +10615,7 @@ export interface OpenPrView {
    *  (W1-T100, the #170 fix). Populated when required CI is red, including a terminally failed CI matrix child while its required parent or ci-gate aggregate remains pending.
    *  `[]`/undefined degrades the fix prompt to "no detail captured", never a crash. */
   ciFailures?: CiFailure[];
-  /** W1-T1223 — required checks whose LATEST attempt is CANCELLED with no later attempt on this
-   *  head, distinct from a genuine failure ({@link ciFailures} names both). Never makes
-   *  `checksState` anything but "red" — see {@link CancelledRequiredCheck}. */
+  /** W1-T1223: latest-attempt cancellations are distinct from failures but still make required checks red. */
   cancelledRequiredChecks?: CancelledRequiredCheck[];
   /** W1-T2504/W1-T2599 — red required checks or failed CI matrix children awaiting their required parent. */
   redRequiredChecks?: string[];
@@ -10712,10 +10676,8 @@ export interface OpenPrView {
     scopeAmendmentRetry?: { headSha: string; paths: readonly string[] };
     /** W1-T15393: the fleet's unstick judge wrote the newest part of the constraint ({@link UNSTICK_ANSWERED_STEP}). */
     fleetAnswered?: true };
-  /** W1-T176 — true when the ledger already carries a refusal for this exact task/PR/head/body
-   *  input. It separates a FIRST-SEEN zero-runs required check, which still routes to post-review,
-   *  from a SECOND absence for the unchanged input, which escalates. A transient `gh` error
-   *  deliberately does NOT set this, and a new commit or body edit re-earns one attempt. */
+  /** W1-T176: a second zero-runs refusal for the same task, PR, head and body escalates.
+   * Transient errors do not count. A new commit or body edit earns another attempt. */
   reviewPostRefused?: boolean;
   /** W1-T176 — true when THIS pass could not read branch protection's required-contexts list, which
    *  gates the zero-runs discriminator rows OFF: without that list we cannot POSITIVELY confirm the
@@ -10747,9 +10709,7 @@ export interface OpenPrView {
   /** W1-T13193 — the review setup refusals at this exact input by the running reviewer code, set only when one
    *  reason reached {@link REVIEW_INPUT_ADMISSION_BACKSTOP}. Undefined: no hold, the review is admitted as before. */
   reviewSetupRefused?: ReviewSetupRefusal;
-  /** Most recent completed `review.posted` timestamp for the same exact input counted above.
-   *  Refusals never move this clock, having judged no content. Undefined means no completed
-   *  attempt is known, and {@link reviewInputBackoffElapsed} then fails toward escalation. */
+  /** Last completed `review.posted` for the same input. Refusals leave the clock unchanged. An absent timestamp favors escalation. */
   reviewInputLastAttemptAt?: string;
   /** Versioned digest of the current head+body review input. Real gateway views always populate
    * it; omitted test/legacy callers retain the historical per-head outcome-dedup behavior. */
@@ -11070,9 +11030,7 @@ export function checksStateFromRollup(
     if (REQUIRED_CHECK_FAIL.has(s)) return "red";
     if (!ok.has(s)) anyPending = true;
   }
-  // W1-T11606: a present green member does not settle the gate while another configured context
-  // has not registered on this head yet. Branch protection requires every named context; treating
-  // only the present subset as green let an early status merge a PR before ci-gate appeared.
+  // W1-T11606: every required context must register before green. An early status once let a PR merge before ci-gate appeared.
   return anyPending || missingRequired ? "pending" : "green";
 }
 
@@ -11297,9 +11255,7 @@ function firstStalledJob(runs: readonly WorkflowRunObservation[] | undefined): {
 /** W1-T2947 — the stalled-run rung's reason always begins with this; runSweep keys the pinned-job requeue on it. */
 export const STALLED_RUN_REASON_PREFIX = "stalled, not pending — ";
 
-/** W1-T2947 — the one job a terminal run pinned non-terminal, WITH the identity the single-job requeue needs.
- *  `undefined` when nothing is stalled OR the pinned job carries no name or no id: a job we cannot name
- *  authorizes no mutation, so the caller keeps the existing escalation. */
+/** W1-T2947: return a stalled job only with its name and ID. Without identity the caller keeps the escalation. */
 export function stalledRunPinnedJob(runs: readonly WorkflowRunObservation[] | undefined): { name: string; jobId: string } | undefined {
   const found = firstStalledJob(runs);
   const name = found?.job.name?.trim();
@@ -12255,9 +12211,7 @@ export interface MainHealthEscalationDecision {
   readonly reason: string;
 }
 
-/** A red trunk produces an escalation inside the existing taxonomy and NOTHING else: never a
- *  merge, never a revert, just a decision object (Q3). Anything short of "red", "undetermined"
- *  included, does not escalate — an in-flight or vacuous rollup is an incomplete read. */
+/** Escalate only a red trunk under Q3. An in-flight or vacuous rollup is incomplete. */
 export function mainHealthEscalationDecision(observation: MainHealthObservation): MainHealthEscalationDecision {
   if (observation.state !== "red") {
     return {
@@ -12482,9 +12436,7 @@ export function ciGateReaggregateDecision(alreadyReaggregated: boolean): CiGateR
 /** The ledger step {@link reaggregatedCiGateKeysFromLedger} reads back — one row per recompute. */
 export const CI_GATE_REAGGREGATE_STEP = "sweep.ci_gate_reaggregated";
 
-/** W1-T1275 — every transition key the ledger already records a {@link CI_GATE_REAGGREGATE_STEP}
- *  row for. `runSweep` writes the row BEFORE calling `deps.reaggregateCiGate`, the ordering
- *  {@link requeuedCheckKeysFromLedger} uses for the same reason. */
+/** W1-T1275: fold transition keys from {@link CI_GATE_REAGGREGATE_STEP}, written before the effect like requeue keys. */
 export function reaggregatedCiGateKeysFromLedger(lines: Array<Record<string, unknown>>): Set<string> {
   const out = new Set<string>();
   for (const l of lines) {
@@ -12982,9 +12934,7 @@ export function actionableGateFailuresFromReasons(reasons: readonly string[]): A
  * `gate-conflict` is unsatisfiable (Standing rule 25), `environment` is a near-total failure ratio inside one check, and only `in-diff` goes to the fix rung. */
 export type RedCause = "base-caused" | "gate-conflict" | "environment" | "in-diff";
 
-/** The Standing rule 25 refusal text `renderReviewSummary` emits. Matched as TEXT because the
- *  structured `ReviewVerdict.instrumentEntangled` boolean is not carried on {@link OpenPrView} —
- *  see {@link namesUnsatisfiableGate} for what that costs and why it is still safe. */
+/** The Standing rule 25 refusal text. {@link OpenPrView} lacks the structured `instrumentEntangled` field. */
 const UNSATISFIABLE_GATE_MARKER = /entangled: instrument path\(s\)/i;
 
 /** A log tail shorter than this cannot establish a ratio — too few lines to be near-total. */
@@ -13833,9 +13783,8 @@ function repairHoldsContractRefresh(
     (deps.fixRoundHoldsBranch?.(pr, lines) === true ? "a live fix round holds this branch" : undefined);
 }
 
-/** W1-T16835: the paths a failing review's merge-base scope refusal cites, when every one is already declared in the
- *  task's current ops record. Review reads an ops task's scope at the PR merge base, so only a head that took main lets
- *  it read that declaration; the revision keys the refresh to the cited paths, once per head. */
+/** W1-T16835: refresh only for cited paths already in the current ops scope. Review reads scope at the PR merge base.
+ * The scope revision keys a refresh for those paths once per head. */
 function reviewScopeRefusalRevision(pr: OpenPrView, readCatalog: () => OpsCatalogShadowInput | undefined,
   readPublicPlan: (() => Plan | undefined) | undefined): string | undefined {
   if (pr.taskId === undefined || pr.reviewState !== "failure") return undefined;
@@ -14840,9 +14789,8 @@ function inheritedRedRefresh(
   return { signature: "base-red", action: "refresh", check: inherited.join(", "), cause: "inherited" };
 }
 
-/** Signature (a)'s cure on the lane's OWN branch: each held id the PR's ADDED plan files declare
- *  exactly once is re-minted, the shard renamed, every self-reference in those files, the title
- *  and the body rewritten, and the commit pushed with a lease on the head the sweep observed. */
+/** Signature (a): re-mint held IDs declared exactly once in added plan files, then update names and references.
+ * Push to the lane’s branch with a lease on the observed head. */
 export async function renumberPlanPrIds(
   pr: OpenPrView,
   heldIds: readonly string[],
@@ -15687,10 +15635,8 @@ function reviewPendingLimitMinutes(pr: OpenPrView, policy: SweepPolicy): number 
     : policy.pendingCeilingMinutes;
 }
 
-/** W1-T913 — is a currently-PENDING review old enough that the sweep should stop trusting it and
- *  offer this head to the post-review lane again? Reuses `policy.pendingCeilingMinutes` rather than
- *  a second threshold that could drift. UNDATED READS STALE — the OPPOSITE direction from the
- *  re-push remedy's caution, because a redundant pending post is a no-op. */
+/** W1-T913: re-offer an old pending review using `policy.pendingCeilingMinutes`. Undated reads count as stale here
+ * because a redundant pending post is a no-op. */
 function reviewPendingIsStale(pr: OpenPrView, policy: SweepPolicy, now: number): boolean {
   if ((pr as SweepPrView).reviewCappedPassHeld === true) return false;
   // W1-T14872 (invariant live-claim-waits): a claim whose reviewer still beats is never stale, however old.
@@ -23856,9 +23802,7 @@ export type TerminalFixDesignHandoff =
   | { kind: "unavailable"; reason: string }
   | { kind: "handoff"; reason: string; roundId: string; producer: Readonly<Record<string, unknown>> };
 
-/** W1-T11013 — rotation keeps `fix.needs_design` rows longer than the round's `fix.dispatch`/`fix.done`, so a live-only
- * read of an old round says "unavailable" and the PR holds forever. `archive` supplies the archive∪live rows (or
- * undefined when that corpus is incomplete); it also recovers a question that left the live file entirely. */
+/** W1-T11013: archive∪live history recovers rotated questions and round boundaries. Use undefined for an incomplete corpus. */
 export function terminalFixDesignHandoff(
   pr: Pick<OpenPrView, "taskId" | "prNumber" | "prUrl" | "headSha">,
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -24177,9 +24121,8 @@ export function fixRungInputsUnchanged(row: Record<string, unknown>, current: Fi
   return true;
 }
 
-/** W1-T10653 — WHEN DID THIS HEAD'S RUNG FIRST STAND DOWN ON AN ALREADY-OPEN ESCALATION, and has nothing dispatched since?
- *  {@link fixRungInputsUnchanged} refuses to call that stand-down a hold (the issue closing must release it), so the held
- *  SLO never aged it: PR #14195 waited 4.5h on a question no one answered. The age starts at the FIRST consecutive row. */
+/** W1-T10653: age an unanswered escalation from its first consecutive stand-down. A closed issue releases the rung.
+ * PR #14195 waited 4.5h when this age was unset. */
 export function openEscalationStandDownSince(
   lines: ReadonlyArray<Record<string, unknown>>, taskId: string | undefined, headSha: string, prNumber?: number,
 ): string | undefined {
@@ -24935,9 +24878,7 @@ export function sameHeadRedFixRefusal(
 
 // W1-T905: Fold existing `sweep.disposed` rows across PRs to identify recurring repairs for a §7B entry.
 
-/** The dispositions {@link priorActionsFromLedger}'s switch treats as an actual REPAIR verb having
- *  fired. `mergeable` is the HEALTHY outcome, not a defect. Scoped to exactly these four so a PR
- *  arming fifteen times — ordinary throughput — never floods the §7B inbox. */
+/** Four dispositions count as dispatched repairs in {@link priorActionsFromLedger}. Ordinary arming must stay out of the §7B inbox. */
 const REPAIR_SURFACE_DISPOSITIONS: ReadonlySet<Disposition> = new Set(["blocked-fixable", "blocked-ambiguous", "stale", "conflicted"]);
 
 /** One PR's own repair, as read off its `sweep.disposed` row — never invented (design v). */
@@ -25037,10 +24978,7 @@ export interface RepairFilingCapture {
   raw: string;
 }
 
-/** Render ONE due surface's evidence body: the classified surface, the window and threshold that
- *  triggered filing, and per repaired PR the number, url, head sha and the disposition `reason`
- *  already ledgered. NEVER invents a cause — root cause is stated as unobserved, since this fold
- *  only ever reports RECURRENCE. */
+/** Report the recurrence window, threshold and ledgered per-PR evidence for one surface. The root cause remains unobserved. */
 export function renderRepairFilingRaw(filing: RepairFilingRecurrence): string {
   const lines = filing.instances.map(
     (i) => `- PR #${i.prNumber} (${i.prUrl || "url not captured"}) at ${i.headSha ? i.headSha.slice(0, 7) : "sha not captured"}, ${i.ts}: ${i.reason}`,
@@ -25628,9 +25566,8 @@ export function detachedSweepActionCount(): number {
   return detachedSweepActions.size;
 }
 
-/** W1-T10054: detached actions a restart would INTERRUPT — the worker and admission phases, the same set
- * {@link restartDrainInventory} lists and the freshness drain awaits (one predicate, so busy and the drain cannot
- * disagree about what a restart loses). Best-effort cadences and CI waits are released at once and lose nothing. */
+/** W1-T10054: the restart inventory and freshness drain share this worker/admission predicate.
+ * Best-effort cadences and CI waits are released immediately. */
 function isRestartInterruptible(action: DetachedSweepActionRegistration): boolean {
   return (action.phase === "worker" || action.phase === "admission") && !outlastsWalkLimit(action);
 }
@@ -26509,9 +26446,7 @@ async function runRecheckedFixDispatchChild(decided: FixDispatchEnvelope, deps: 
     const { ledgerHistoryReady } = deps;
     if (ledgerHistoryReady) await timedFixStage(deps.log, deps.stageClock, envelope.pr, "child-ledger-history", ledgerHistoryReady);
     refuseOnHold("before the fix dispatch");
-    // W1-T15111: an owned-conflict round hosted here records its worker round as the in-process round does.
-    // An adopted head's conflict paths were never read: the sweep's paths describe the head it decided on, so the round row
-    // names that head instead of carrying its paths under the adopted SHA into the next head's progress history.
+    // W1-T15111: conflict paths belong to the head the sweep judged. Record that head even when the round adopts a new SHA.
     const ownedRound = envelope.evidence.ownedConflictRound === undefined || rechecked.adopted === undefined
       ? envelope.evidence.ownedConflictRound
       : (({ paths: _decidedPaths, ...rest }) => ({ ...rest, decided_head_sha: decided.pr.headSha }))(envelope.evidence.ownedConflictRound);
@@ -27221,9 +27156,7 @@ function readSweepFlowState(path: string): SweepFlowState {
   }
 }
 
-/** All sweep processes use one host plan through its freshness window, even when publishers advance
- * their snapshots at different times. Cadence belongs to the host store so a one-shot reader can
- * use the same plan as the daemon. Renewing a plan preserves the slots live workers already hold. */
+/** All sweep processes share the host plan until it expires. Renewal preserves the slots live workers already hold. */
 export function readSweepFlowPlan(input: {
   now: number;
   snapshots: readonly ObservedFlowSnapshot[];
@@ -28412,9 +28345,7 @@ export function conflictBlockedCost(
   dependents: number,
   nowMs: number,
 ): { conflict_age_ms: number; dependents: number; blocked_cost: number; conflict_since: string } {
-  // The first observation survives rotation by riding forward: every conflicted row at this head carries the
-  // `conflict_since` its predecessor carried, and rotation keeps the newest row per head. Only a head whose rows predate
-  // the field falls back to its earliest live row; a head never seen before starts its clock now.
+  // Carry `conflict_since` forward through rotation. Older rows use the earliest live row and new heads start now.
   const atHead = ledgerLines.filter((row) => row.step === "sweep.disposed" && row.pr_number === pr.prNumber &&
     row.head_sha === pr.headSha && row.blocker === "conflict");
   const carried = atHead.findLast((row) => typeof row.conflict_since === "string" &&
@@ -31087,9 +31018,7 @@ async function runSweepPinned(
       error: String((error as Error)?.message ?? error),
     }),
   );
-  // `prIndex` -> this PASS's own streak, and whether the one-time repeat escalation fires this
-  // pass. A Map keyed by index rather than two positional parameters threaded through all four of
-  // `finalizeDisposition`'s call sites, three of which are reached only from the deferred post-review batch, well after the walk that computes this.
+  // Key by PR index so the deferred review batch can recover its walk-time streak and escalation decision.
   const repeatMeta = new Map<number, { streak: number; escalated: boolean }>();
 
   deps.markPrelude?.("stale_releases");
@@ -32218,10 +32147,8 @@ async function runSweepPinned(
   // A full pass that hands its reviews off waits for each one's disposition row, never for the review itself.
   const dispositionWritten = new Map<number, () => void>();
 
-  /** The tail every disposition shares once `acted`, `actionError` and `standDownReason` are known —
-   *  factored out so the synchronous walk and the concurrent review batch ledger and log IDENTICALLY.
-   *  Unconditional counting matches the original inline placement: a deduped PR reaches here with
-   *  `acted:false` and no error, so neither counter moves. W1-T1061: `armOutcome` rides alongside. */
+  /** Ledger and count walk and batched review outcomes identically. Deduped PRs have no action or error to count.
+   * W1-T1061: record `armOutcome` here too. */
   async function finalizeDisposition(
     index: number,
     pr: OpenPrView,
@@ -33760,9 +33687,8 @@ async function runSweepPinned(
       const bodyRepairOnly = !carriesTaskTrailer(pr);
       if (bodyRepairOnly) { bodyProofRepairPrs.add(pr.prNumber); proofDiscrimination.bodyRepair = true; }
       else planProofBlockedPrs.add(pr.prNumber);
-      // W1-T7837: a verdict whose EVERY proof hit a host gap (runner absent, worktree reclaimed, runtime broken,
-      // no exec context) says nothing about the body, so a body or shard repair cannot help it. It is re-reviewed.
-      // A grade with NO recorded skip reason (a row predating W1-T305, or a base_unreadable proof) cannot be shown to be a host gap, so it keeps today's body-repair route.
+      // W1-T7837: re-review when every proof skipped for a host gap.
+      // An absent skip reason cannot prove a host gap and keeps the body-repair route.
       const hostGapOnly = proofDiscrimination.proofs.every((proof) =>
         proof.proofSkip !== undefined && isHostGapCriterion({ proof_exec: proof.proofExec, proof_skip: proof.proofSkip }));
       if (hostGapOnly) {
@@ -34590,9 +34516,7 @@ async function runSweepPinned(
           retryableReviewThrowBackoffReason(prior.reviewRetryableThrows, reviewKey, policy, now, prior.reviewRetryableThrowCounts) ??
           await freshnessBackoff(prior.reviewFreshnessRefusals, pr);
         alreadyDone = reviewDelivered || pendingClaimDedup || reviewDurablyRefused || retryBackoff !== undefined;
-        // W1-T2427 — THE SENTENCE MUST SEPARATE FOUR STATES THAT OTHERWISE LOOK IDENTICAL: this
-        // dedup firing, `deps.postReview` never being wired, the light-pass admission being lost to
-        // another PR, or a dry run. Only the first is this arm, and only this arm can say so.
+        // W1-T2427: only this dedup arm can say it fired. Unwired post-review, lost admission and dry runs have their own outcomes.
         if (alreadyDone) {
           dedupStandDownReason = reviewDelivered
             ? `a verdict was already DELIVERED for ${reviewKey} — the re-post is deduped by this ` +
@@ -34839,9 +34763,8 @@ async function runSweepPinned(
         standDownReason = standDownFor(disposition);
       } else {
         try {
-          // W1-T5749: the snapshot can outlive its head (#9138 armed, #9155 escalated on dead heads).
-          // W1-T5922: a light pass reads the live head for its arm only (W1-T12755: every lane on a last good list).
-          // W1-T7734: a view read during this pass (the re-derive below) needs no second live read.
+          // W1-T5749: stale snapshots acted on dead heads (#9138, #9155). Re-read for arms (W1-T5922)
+          // and all last-good-list lanes (W1-T12755). A fresh read in this pass suffices (W1-T7734).
           const guardHead = !rederivedIndices.has(prIndex) && (deps.repairAdmissionSurface !== "light" || disposition === "mergeable" || deps.guardEveryHeadAtAct === true);
           const liveAtAct = guardHead ? await deps.readLiveStateAtAct?.(pr, true) : undefined;
           const liveHead = !guardHead ? undefined : deps.readLiveStateAtAct
@@ -36956,9 +36879,8 @@ async function runSweepPinned(
                 // W1-T13193: acted stays false, so a later escalation at this head for another cause is not deduped by this one.
                 const held = pr.reviewSetupRefused!;
                 if (deps.parkedPr) {
-                  // No pull request waits on the operator (W1-T13045): the hold opens no needs-human issue. It takes one
-                  // parked-PR remedy row per head and digest; the row carries the digest, so a fix-on-pr row of another
-                  // body does not stand for this one. A held task, once filed, is reused per pull request and cause.
+                  // W1-T13045: this hold opens no needs-human issue. Record one remedy per head and body digest.
+                  // Reuse the held task per PR and cause.
                   const cause = reviewSetupRefusalCause(held.reason);
                   const facts = await parkedPrFacts(pr, { redChecks: redCheckNames(pr).filter(r => !r.startsWith("review:")),
                     fixModelOrder: policy.fixModelOrder ?? DEFAULT_FIX_MODEL_ORDER }, ledgerLines, deps.parkedPr);
@@ -38278,9 +38200,8 @@ async function runSweepPinned(
         selected_refresh_head: target?.headSha ?? null,
       });
     }
-    // W1-T7735 — the slot's ONE candidate settles its value (asking the judge at most once). A PR
-    // whose CI is in flight takes the slot only on a judge's `overlap`. With no rung candidate, ONE
-    // paced refresh request is consumed, closest to merge first, so a board-wide request never fans out.
+    // W1-T7735: judge one candidate. In-flight CI needs an overlap verdict.
+    // With no rung candidate, consume one paced refresh, closest to merge first.
     const viewOf = (c: ArmedStalledPr): OpenPrView => refreshPrs.find((pr) => pr.prNumber === c.prNumber)!;
     if (target !== undefined) {
       if (!(await valueGate.settle(target, viewOf(target), "general"))) target = undefined;
@@ -38858,10 +38779,8 @@ function fixRoundReviewHold(
     "the review waits for it to end";
 }
 
-/** W1-T14315/W1-T15400 — the ONE live re-read every refresh slot makes immediately before its
- *  update-branch write: the open-PR snapshot predates the base facts, so a PR that merged, closed
- *  or was pushed since must stand down rather than be written. A thrown or rejected read is an
- *  unread one (`ok: false`), and an unread one refreshes as before (fail-open). */
+/** W1-T14315/W1-T15400: re-read just before update-branch. Stand down if the PR closed, merged or changed head.
+ * An unreadable live result fails open. */
 function readLiveBeforeRefresh(
   readLiveState: SweepDeps["readLiveState"], pr: OpenPrView,
 ): Promise<LiveStateResult | undefined> {
@@ -39834,9 +39753,8 @@ const walksStillActing = new Map<string, { work: LeavableWork; sinceMs: number }
 const heldByOlderWalk = (pr: OpenPrView): boolean => walksStillActing.has(pr.prUrl);
 const passedAndGreen = (pr: OpenPrView): boolean => pr.reviewState === "success" && pr.checksState === "green";
 
-/** Whether an action still waiting for memory holds this head. W1-T18797: a head that has passed since that action began
- *  (its review waits here while another reviewer passes it) is not held, so a pass merges it; an action begun on a passed
- *  head, such as the judge asked before a merge, holds it until it settles. */
+/** W1-T18797: a head that passes while an action waits for memory can merge.
+ * An action begun on an already-passed head holds it until settlement. */
 function heldByMemoryWait(pr: OpenPrView): boolean {
   const hold = lightPassMemoryWaits.get(lightPassHeadKey(pr));
   return hold !== undefined && (hold.passed || !passedAndGreen(pr));
@@ -41474,9 +41392,7 @@ async function runSweepLightPassCore(
       flushLateSharedHostMemoryPass(memoryPass);
     }
   });
-  // W1-T17809: any lane that frees wakes a waiting tail, whichever pass holds it: a pass that found every lane busy owns no
-  // review, so no lane of its own could ever wake it. The wake can come long after the pass ended, so only a pass that reads
-  // its open pull requests again before it refills may wait: an old list must never start a review.
+  // W1-T17809: any released lane wakes the waiting tail. Only a pass that re-reads open PRs before refilling may wait.
   const waitForFreedLane = (): void => {
     if (refillTail.length > 0 && deps.readOpenPrsForRefill !== undefined) waitForAnyLane();
   };
@@ -42193,9 +42109,7 @@ export function selectReviewAdmissions(
   expedited?: ReviewExpedited,
   expeditedSlots: number = reviewExpediteShare(reviewWidth),
 ): { spawning: OpenPrView[]; planFilings: OpenPrView[] } {
-  // W1-T2583: selection and execution must agree on outcome-keyed eligibility, so the caller folds
-  // both sets once from the same reader `runSweep` uses and filters here before either lane ranks.
-  // The action-time lookup stays in `runSweep` as the boundary for a verdict racing this snapshot.
+  // W1-T2583: fold outcome keys once for both lanes before ranking. `runSweep` checks again for verdicts racing the snapshot.
   const eligible = openPrs.filter((pr) =>
     reviewerCodeAdmissionDue(pr, policy, now, ledgerLines) &&
     !reviewAdmissionOutcomeKnown(pr, outcomes, policy, now));
@@ -42508,10 +42422,7 @@ export function reviewAdmissionKey(pr: Pick<OpenPrView, "createdAt" | "lastActiv
   return pr.lastActivityAt;
 }
 
-/** THE OLDEST-HEAD-FIRST COMPARATOR ITSELF, lifted out of {@link selectReviewAdmission} so
- *  W1-T528's disjoint `update-branch` selection CONSUMES it rather than shipping a second ordering
- *  that could silently disagree. Byte-identical logic to what that function always ran — see its
- *  doc for the starvation argument, which applies to any `{prNumber, lastActivityAt}` population. */
+/** W1-T528: refresh selection shares review admission’s oldest-head-first ordering and starvation protection. */
 export function oldestActivityFirst<T extends { prNumber: number; lastActivityAt: string }>(
   candidates: readonly T[],
   now: number,
@@ -42795,10 +42706,7 @@ export function expeditePastWipHistoryReader(ledgerPath: string): () => Promise<
 // W1-T148: Sixty runs burned about $206 below their individual caps. The daily budget bounds intake
 // while allowing in-flight work to drain, like the queue governor above.
 
-/** Sums ONE ledgered dollar figure per RUN, for every run with at least one line inside the window,
- *  then totals them. {@link deriveDayCostUsd} and {@link deriveWeekCostUsd} are both this ONE
- *  reduction over a different window. PER-RUN, NOT PER-LINE, WHICH AVOIDS DOUBLE-COUNTING: a run's
- *  `verdict` line, or absent one its first cost-bearing line, already carries its RUNNING TOTAL. */
+/** Sum one running total per run in the day or week window. Prefer the verdict line, falling back to the first cost-bearing line. */
 export function deriveWindowCostUsd(
   lines: ReadonlyArray<Record<string, unknown>>,
   windowStartMs: number,
@@ -42948,9 +42856,7 @@ export function checkCostGovernor(
   };
 }
 
-/** A throttled pass is NOT silent: the dispatch path calls this exactly when
- *  {@link checkCostGovernor} defers, writing one ledger line naming the day-cost and ceiling — so a
- *  quiet daemon stays distinguishable from a BUDGET-THROTTLED one. */
+/** Record the day cost and ceiling on a governor deferral so the ledger distinguishes throttling from an idle pass. */
 export function logCostGovernorDeferral(
   result: CostGovernorResult,
   appendLine: (path: string, line: Record<string, unknown> & { run_id: string; task_id: string; step: string }) => void,
@@ -43682,9 +43588,7 @@ export interface EscalationReconcileCandidate {
   issueUrl: string;
   issueNumber?: number;
   taskId: string;
-  /** W1-T347: the ask-type classification for this issue, when the caller can supply it from the
-   *  issue's own label. `"question"` routes a terminal-referent close through {@link renderMootedCloseComment}; `"action"` or omitted — the untyped legacy corpus — keeps
-   *  today's close path byte-identical. */
+  /** W1-T347: the issue’s question label routes terminal closes through {@link renderMootedCloseComment}. Action and legacy labels keep the ordinary path. */
   askType?: AskType;
   condition?: EscalationConditionEvidence;
   fleetDefault?: { option: string; openedAtMs: number };
@@ -43919,10 +43823,7 @@ async function applyFleetDefault(
   }
 }
 
-/** Reconcile OPEN needs-human issues against their referent's CURRENT derived state. A separate
- *  entry point mirroring {@link runCreditBackfill}: its input domain is one OPEN issue per
- *  candidate, disjoint from `runSweep`'s open PRs. Best-effort and per-issue throw-contained, so
- *  one failed close never strands the rest — the W1-T99 lesson. */
+/** Reconcile open needs-human issues against current referent state. W1-T99: contain each close failure so the rest can proceed. */
 export async function runEscalationReconcile(
   candidates: EscalationReconcileCandidate[],
   deps: EscalationReconcileDeps,
@@ -44078,9 +43979,7 @@ export interface StaleEscalationRejudgeCandidate {
   escalation: Escalation;
   /** Milliseconds since the issue opened — the sole admission-gate input (design clause i). */
   ageMs: number;
-  /** Prose describing the referent's state RIGHT NOW — e.g. "PR #4532 still open, unchanged since
-   *  this issue opened" or "PR #4532 still open, 3 commits pushed since". Design clause iii's
-   *  second required evidence item. */
+  /** Clause iii’s second evidence item: the referent’s current state and changes since the issue opened. */
   referentStateNow: string;
   /** Other OPEN escalations naming the SAME referent (design clause iii's third evidence item —
    *  "whether sibling escalations name the same condition"). Empty when this issue stands alone. */
@@ -44900,9 +44799,7 @@ export interface RedriveResult {
 /** Injected effects for {@link runPostFixReverification} — mirrors {@link runCreditBackfill} and
  *  {@link runEscalationReconcile}'s shape, so all three reconciler rungs behave identically. */
 export interface PostFixReverificationDeps {
-  /** Re-drive the PR's matched required check for the given class. Whether that means re-requesting
-   *  the check-run in place or pushing a refresh commit is the effect's own decision; this module
-   *  never calls gh or git directly. */
+  /** Re-drive the matched check. The effect chooses between re-requesting it and pushing a refresh commit. */
   redrive: (pr: OpenPrView, fixClass: FixClass) => RedriveResult | Promise<RedriveResult>;
   /** Only a positively absent fix permits a new head. Unknown ancestry holds this rung. */
   fixInHead?: (pr: OpenPrView, fixClass: FixClass) => boolean | undefined | Promise<boolean | undefined>;
