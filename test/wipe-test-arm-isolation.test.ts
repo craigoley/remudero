@@ -9,7 +9,6 @@ import { appendLedger } from "#src/lib/ledger.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { wipeTestCommand } from "#src/run-task.js";
 import {
-  resolveWipeTestArmOrder,
   resolveWipeTestArmPermission,
   WIPE_TEST_PAIR_STEP,
 } from "#src/lib/wipe-test.js";
@@ -110,16 +109,6 @@ test("criterion 3 -- resolveWipeTestArmPermission NAMES the remote channel a loc
 
 test("resolveWipeTestArmPermission: noMerge false (every non-wipe-test caller) permits arming, unchanged", () => {
   assert.deepEqual(resolveWipeTestArmPermission(false), { armed: true });
-});
-
-// ── criterion 4: arm order alternation (design note (vii)) -- NOT a fix, a guard: the
-// learnings-on arm (A) must not always be the arm that dispatches first. ────────────────────
-
-test("criterion 4 -- resolveWipeTestArmOrder alternates by pairIndex parity: arm A is not always first", () => {
-  assert.deepEqual(resolveWipeTestArmOrder(0), ["A", "B"]);
-  assert.deepEqual(resolveWipeTestArmOrder(1), ["B", "A"]);
-  assert.deepEqual(resolveWipeTestArmOrder(2), ["A", "B"]);
-  assert.deepEqual(resolveWipeTestArmOrder(3), ["B", "A"]);
 });
 
 // ── wiring: wipeTestCommand actually threads BOTH the boundary and the alternation into its

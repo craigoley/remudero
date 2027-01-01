@@ -1766,7 +1766,7 @@ function lastAlertPollIso(lines: readonly string[], repository: string): string 
   return last;
 }
 
-export type ReviewAdmissionGate = ((reviewClass?: "review" | "plan-review") => boolean) & {
+export type ReviewAdmissionGate = ((reviewClass?: "review" | "plan-review", outboxBeforePost?: boolean) => boolean) & {
   workerAdmissionHold?: (kind?: "review") => string | undefined;
   restartDecided?: () => boolean;
   /** W1-T18194: a due restart is deferred, so the pass starts no draft batch that would hold it longer. */
@@ -3077,9 +3077,12 @@ export function isRepairTurnDisposition(disposition: string): boolean {
   return disposition === "blocked-fixable" || disposition === "conflicted";
 }
 
-/** W1-T9808: a latched restart's admission predicate. A call without `surface` is a probe: no hold row, no count. */
+/** W1-T9808: a latched restart's admission predicate. A call without `surface` is a probe: no hold row, no count.
+ * W1-T12275: `outboxBeforePost` says the review writes its outbox entry before it posts, so the next boot settles it if the
+ * exit cuts it. Only such a review is admitted past the deadline once the drain of the exit has begun. */
 export type RestartAdmission = ((
   kind: "review" | "plan-review" | "fix-dispatch" | "dispatch-refill", surface?: "light" | "light-refill" | "full-sweep", lengthMs?: number,
+  outboxBeforePost?: boolean,
 ) => boolean) & { readonly heldBy?: string; readonly recycleWait?: true;
   /** W1-T19780: a restart is decided, not only likely, so a pass starts no question a restart would have to wait for. */
   readonly decided?: true };
@@ -3447,7 +3450,8 @@ export function startInterphaseReviewClock(
             log("daemon.review_clock.held", { trigger, ...scopeTag, detail: paused, reason: "recycle_pause" });
             continue;
           }
-          if (passAdmit && !passAdmit("review") && !passAdmit("plan-review")) {
+          // The pass asks again for each review; here it is enough that one with an outbox entry may start.
+          if (passAdmit && !passAdmit("review", undefined, undefined, true) && !passAdmit("plan-review", undefined, undefined, true)) {
             held += 1;
             if (repairTurnDue) holdRepairTurn("restart_latch", passAdmit.heldBy);
             continue;
@@ -3872,8 +3876,7 @@ function recycleWaitPassAdmission(
   }
   if (recycle === undefined || (!recycle("review") && !recycle("plan-review"))) return undefined;
   if (admit === undefined) return recycle;
-  const both = (kind: Parameters<RestartAdmission>[0], surface?: Parameters<RestartAdmission>[1], lengthMs?: number): boolean =>
-    admit(kind, surface, lengthMs) && recycle(kind, surface, lengthMs);
+  const both = (...args: Parameters<RestartAdmission>): boolean => admit(...args) && recycle(...args);
   return Object.assign(both, { recycleWait: true as const, heldBy: admit.heldBy ?? recycle.heldBy });
 }
 
@@ -4327,8 +4330,8 @@ async function runGatedSweep(
     log("daemon.sweep.started", { bound_ms: bound.boundMs, bound_basis: bound.basis, samples: bound.samples });
     // W1-T15427 (#21395 review): a top-of-tick pass carries no latch, so a signal drain closes it here too.
     const latched = (): RestartAdmission | undefined => signalAdmissionHolds.get(deps) ?? latchedAdmission?.();
-    const continueReviewAdmissions = ((reviewClass: "review" | "plan-review" = "review") => deps.checkStop?.() === undefined &&
-      deps.checkPause?.() === undefined && latched()?.(reviewClass, "full-sweep") !== false && !heldForOverdueRestart(deps, reviewClass) &&
+    const continueReviewAdmissions = ((reviewClass: "review" | "plan-review" = "review", outboxBeforePost?: boolean) => deps.checkStop?.() === undefined &&
+      deps.checkPause?.() === undefined && latched()?.(reviewClass, "full-sweep", undefined, outboxBeforePost) !== false && !heldForOverdueRestart(deps, reviewClass) &&
       !heapHoldWhileLatched(deps, "full-sweep", log)) as ReviewAdmissionGate;
     const workerAdmissionHold = (kind?: "review"): string | undefined => {
       const signalHold = signalAdmissionHolds.get(deps);
@@ -5664,7 +5667,8 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
         loadHeadroomHistory(at);
         return;
       }
-      const { delivering } = await hostHeadroom.observe(at, { ...gate, freeLanes, dispatchable });
+      const { delivering, closing } = await hostHeadroom.observe(at, { ...gate, freeLanes, dispatchable });
+      if (closing) trackHeadroomRecovery(closing);
       headroomDelivery = delivering?.catch(headroomFailure).finally(() => { headroomDelivery = undefined; });
     })().catch(headroomFailure).finally(() => { headroomObservation = undefined; });
     return headroomObservation;
@@ -7650,13 +7654,15 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       likely_pressure: freshnessLikelyFraction * restartBounds().threshold.value });
     return false;
   };
-  const restartAdmission: RestartAdmission = (kind, surface, candidateMs) => {
+  const restartAdmission: RestartAdmission = (kind, surface, candidateMs, outboxBeforePost) => {
     if (restartWindow === undefined) return likelyRestartAdmission(kind, surface, candidateMs);
     const lengthMs = kind === "dispatch-refill" ? candidateMs : restartWindow.lengths[kind];
     if (lengthMs === undefined) return true;
     const leftMs = restartWindow.deadlineMs - daemonClock.now();
     if (leftMs > lengthMs) return true;
-    if (leftMs < 0 && !restartWindow.exitDrainBegun && kind !== "fix-dispatch" && kind !== "dispatch-refill") {
+    // W1-T12275: once the drain of the exit has begun, the exit can cut a review between its post and its row. The next boot
+    // settles that review from its outbox entry, so one that writes the entry first is admitted and any other stays held.
+    if (leftMs < 0 && (!restartWindow.exitDrainBegun || outboxBeforePost === true) && kind !== "fix-dispatch" && kind !== "dispatch-refill") {
       if (!restartWindow.holdEnded) log("daemon.restart_hold_ended", { kind, ...(surface === undefined ? {} : { surface }),
         since_latch_ms: Math.max(0, daemonClock.now() - restartWindow.latchAtMs), past_deadline_ms: -leftMs,
         waits_for: daemonDrainInventory().map(({ what, kind: work, phase }) => ({ what, kind: work, phase })) });
@@ -8696,7 +8702,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   };
 
   // Shared by the top of tick and a lane refill (W1-T4416).
-  const reloadPlanBinding = async (): Promise<void> => {
+  const reloadPlanBinding = async (throwOnFailure = false): Promise<void> => {
     if (!deps.reloadPlan) return;
     try {
       // W1-T7743: awaited, so the production reloader's git runs off the loop; a sync fake resolves at once.
@@ -8709,6 +8715,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       }
     } catch (e) {
       log("daemon.plan_reload_failed", { reason: e instanceof Error ? e.message : String(e) });
+      if (throwOnFailure) throw e;
     }
   };
 
@@ -11658,18 +11665,32 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       }
       const phaseBound = !refillClosed && phaseBoundHolds() ? "phase bound" : undefined;
       // With no history no sibling can ever read slow, so parking could only end as a hold: hold now (W1-T5761).
-      if (phaseBound && measuredRefillBound && inFlightTasks.size > 0) {
+      const parkAtPhaseBound = phaseBound && measuredRefillBound && inFlightTasks.size > 0;
+      if (parkAtPhaseBound && grow) boundHeldGrow = true;
+      // A held grow is offered again each tick; measure only when its hold row is written.
+      if (phaseBound && grow && growHeldFor.get(lane) === phaseBound) return undefined;
+      // Own the park before awaiting its measurement: a sibling can finish while the read is in flight.
+      const phaseBoundWaitingOn = [...inFlightTasks].map((t) => t.id);
+      const phaseBoundPark = parkAtPhaseBound && !grow
+        ? new Promise<Task | undefined>((wake) => parkedLanes.push({ lane, finished: finished!, wake })) : undefined;
+      if (phaseBoundPark) laneParkedFor.delete(lane);
+      const finishPhaseBound = (waiting: Record<string, unknown>): Task | undefined | Promise<Task | undefined> => {
         timing.write();
+        const fields = { phase_age_ms: phaseAgeMs, ...(measuredRefillBound ? { refill_bound_ms: refillBoundMs } : {}), ...waiting };
         if (grow) {
-          boundHeldGrow = true;
-          return holdGrow(lane, phaseBound, { phase_age_ms: phaseAgeMs, refill_bound_ms: refillBoundMs });
+          return holdGrow(lane, phaseBound!, fields);
         }
-        log("dispatch.lane_parked", { lane, finished_task: finished!.id, reason: phaseBound, phase_age_ms: phaseAgeMs,
-          refill_bound_ms: refillBoundMs, waiting_on: [...inFlightTasks].map((t) => t.id) });
-        sampleLaneChange();
+        if (phaseBoundPark) {
+          log("dispatch.lane_parked", { lane, finished_task: finished!.id, reason: phaseBound, ...fields,
+            waiting_on: phaseBoundWaitingOn });
+          sampleLaneChange();
+          return phaseBoundPark;
+        }
         laneParkedFor.delete(lane);
-        return new Promise<Task | undefined>((wake) => parkedLanes.push({ lane, finished: finished!, wake }));
-      }
+        log("dispatch.lane_refill_held", { lane, finished_task: finished!.id, reason: phaseBound, ...fields });
+        sampleLaneChange();
+        return undefined;
+      };
       const apiWindow = daemonClock.now() < apiWindowHeldUntilMs ? "blocked_transient" :
         daemonClock.now() < startHeldUntilMs ? START_REFUSED_HOLD : undefined;
       if (!refillClosed && !phaseBound && !apiWindow) refreshDailyCostCeiling();
@@ -11692,8 +11713,8 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       const governorReason = memoryPressure
         ? `governor: memory ${memoryPressure.tier} (${memoryPressure.binding}): ${memoryPressure.availableMib} MiB available, floor ${memoryPressure.floorMib} MiB`
         : governed ? `governor: ${governed.kind}` : undefined;
-      const stopped = timing.probe("checkStop", () => deps.checkStop?.());
-      const paused = timing.probe("checkPause", () => deps.checkPause?.());
+      const stopped = parkAtPhaseBound ? undefined : timing.probe("checkStop", () => deps.checkStop?.());
+      const paused = parkAtPhaseBound ? undefined : timing.probe("checkPause", () => deps.checkPause?.());
       // W1-T5083: the same restart decision the top of tick asks; a sibling lane in flight makes it busy.
       const freshness = refillClosed || phaseBound || apiWindow ? undefined : freshnessReadsAsync ? settledFreshness :
         timing.probe("checkFreshness", () => checkFreshness?.() as DaemonFreshness | undefined);
@@ -11718,7 +11739,8 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
         (enforcedLaneTarget(occupiedPoolLanes(), timing.probe("readQueueAdmission", () => deps.readQueueAdmission?.())?.wipLimit) <= occupiedPoolLanes() ? "lane target" : undefined);
       const reviewAfterSelection = held === undefined;
       reason ??= held === undefined ? undefined : holdReviewPrecedence("lane-refill", [...inFlightTasks, ...refillProposals])?.reason ?? held;
-      if (reason !== undefined) {
+      const measuringPhaseBound = reason === "phase bound";
+      if (!parkAtPhaseBound && reason !== undefined) {
         const gate = reason === governorReason ? hostHeadroomGate(governed, daemonClock.now())
           : reason === "lane target" ? laneTargetHeadroom(inFlightTasks.size, inFlightTasks.size) : undefined;
         if (gate === undefined) interruptHostHeadroom();
@@ -11735,6 +11757,8 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       // W1-T5805: the refill decides on its OWN branch read, never the tick's: a branch pushed since the
       // tick began must refuse its task here. A failed read decides on the tick-start reading instead.
       const chooseRefill = (runBranchListing: string | undefined): Task | undefined | Promise<Task | undefined> => {
+        let runnableWaiting = 0;
+        let runnableWaitingUnread: string | undefined;
         let next: Task | undefined;
         let heldForRestart = false;
         const refillDeferrals: PriorityDeferral[] = [];
@@ -11779,7 +11803,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
             return;
           }
           // An operator's kick takes a free lane ahead of the ordinary choice, as it does at the tick's top.
-          const kicked = budget > occupiedPoolLanes()
+          const kicked = !measuringPhaseBound && budget > occupiedPoolLanes()
             ? kickForRefill(snapshot, expediteRefill !== undefined, shouldRefreshOpsPendingWait(refillOpsPendingHold)) : undefined;
           if (kicked) {
             offered = true;
@@ -11793,10 +11817,16 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
             lazyClosedUnmerged(closedRows === undefined ? undefined : () => closedRows),
           );
           const limit = budget > occupiedPoolLanes() ? laneCount : 0;
+          const candidateOpts = { ...refillDispatchOpts };
+          // Selection callbacks can route work or escalate; a measurement only reads eligibility.
+          if (measuringPhaseBound) for (const key of Object.keys(candidateOpts) as Array<keyof NextRunnableOpts>) {
+            if (key.startsWith("on")) delete candidateOpts[key];
+          }
           const pass = timing.selectionInputs(snapshot.plan, snapshot.isMerged, limit, {
-            ...refillDispatchOpts,
+            ...candidateOpts,
             ...(expediteRefill ? { expeditesOnly: true } : {}),
-            ...runBranchDispatchOpts(runBranchState, planOnlyReceiptsThisTick, log, reportedRunBranchReleases),
+            ...runBranchDispatchOpts(runBranchState, planOnlyReceiptsThisTick, measuringPhaseBound ? () => {} : log,
+              measuringPhaseBound ? new Set() : reportedRunBranchReleases),
             readLiveState: liveStateLogged(live),
             dispatchValueContext: timing.probe("buildDispatchValueContext", () => deps.buildDispatchValueContext?.(snapshot.plan, snapshot.isMerged)),
             machineShare: machineShareFor(snapshot.plan, tickMachineShareRows, phaseStarts),
@@ -11808,20 +11838,21 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
             inFlight: [...inFlightTasks, ...refillProposals],
             // W1-T14654: the pool spans every lane, so the expedite share is read from the lanes this refill may fill.
             expediteLanes: Math.min(budget, flow.budget + occupiedPoolLanes(), enforcedLaneTarget(occupiedPoolLanes(), queueAdmission?.wipLimit)),
-            onPassedOver: observePassedOver("lane-refill"),
-            onDeferredForPriority: (d) => { refillDeferrals.push(d); logPriorityDeferral(d); },
+            onPassedOver: measuringPhaseBound ? undefined : observePassedOver("lane-refill"),
+            onDeferredForPriority: measuringPhaseBound ? undefined : (d) => { refillDeferrals.push(d); logPriorityDeferral(d); },
           });
           const selection = captureExpediteFrontier(snapshot.plan, pass.opts, limit);
+          if (measuringPhaseBound) selection.opts.onExpediteYielded = undefined;
           const pool = runnableCandidates(snapshot.plan, pass.isMerged, limit, selection.opts);
           pass.finish();
-          forgetPassedOver(snapshot.plan, pool);
+          if (!measuringPhaseBound) forgetPassedOver(snapshot.plan, pool);
           refillEligible = selection.eligible;
           refillContext = selection.context;
           const fits = timing.probe("partitionByFileOverlap", () =>
             partitionByFileOverlap([...inFlightTasks, ...refillProposals, ...pool], NO_OBSERVED_SCOPE));
           // The same row the tick path writes, for pool tasks only: an occupied lane's own deferral is not a refill's.
           const poolIds = new Set(pool.map((t) => t.id));
-          for (const d of fits.serialized) if (poolIds.has(d.task)) log("dispatch.serialized", serializedLedgerPayload(d));
+          for (const d of fits.serialized) if (!measuringPhaseBound && poolIds.has(d.task)) log("dispatch.serialized", serializedLedgerPayload(d));
           if (!publicRefillFallback && shouldRefreshOpsPendingWait(refillOpsPendingHold)) {
             const latest = takeRead("plan", () => captureOpsDispatchPlan(refillPublicPlan));
             refillOpsPendingHold = opsPendingHold;
@@ -11833,6 +11864,10 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
           const waitingForOps = waitForOpsDispatch(refillOpsPendingHold);
           const fitted = fits.dispatch.filter((t) => !inFlightTasks.has(t) && !refillProposals.has(t));
           const candidates = waitingForOps ? fitted.filter(fitsOpsPendingWait) : fitted;
+          if (measuringPhaseBound) {
+            runnableWaiting = candidates.length;
+            return;
+          }
           if (candidates.length < fitted.length) {
             if (candidates.length === 0) reason = "source_pending";
             withheldForOps = restartDecided && !refillClosed
@@ -11851,12 +11886,19 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
         };
         const readFailed = (e: unknown, read = failedRead): void => {
           failedRead = read;
+          if (measuringPhaseBound) {
+            runnableWaitingUnread = String((e as Error)?.message ?? e);
+            return;
+          }
           reason = `refill read failed: ${String((e as Error)?.message ?? e)}`;
         };
         // W1-T14233: only a promised closed-PR read makes a refill wait.
         const decideWithClosed = (snapshot: { plan: Plan; isMerged: MergedSet },
           live?: Awaited<ReturnType<typeof prefetchLive>>): void | Promise<void> => {
-          const closed = readClosedRowsFor(timing, "lane-refill", runBranchListing, snapshot.plan, snapshot.isMerged);
+          const closed = measuringPhaseBound
+            ? (aCandidateHoldsARunBranch(runBranchListing, snapshot.plan, snapshot.isMerged, deps.isOpenPr)
+              ? deps.readClosedRunBranchPrs?.() : undefined)
+            : readClosedRowsFor(timing, "lane-refill", runBranchListing, snapshot.plan, snapshot.isMerged);
           if (closed instanceof Promise) return closed.then((rows) => decide(snapshot, live, rows));
           decide(snapshot, live, closed);
         };
@@ -11879,6 +11921,8 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
             refillReselectionPlan = undefined;
             return decideFromPlan(latest);
           }
+          if (measuringPhaseBound) return finishPhaseBound(runnableWaitingUnread === undefined
+            ? { runnable_waiting: runnableWaiting } : { runnable_waiting_unread: runnableWaitingUnread });
           const review = reviewAfterSelection ? holdReviewPrecedence("lane-refill", [...inFlightTasks, ...refillProposals]) : undefined;
           // A review hold may precede an empty expedite refill, but it is still the WIP-held path and must keep ordinary build demand.
           if (expediteSelecting && !next) offered = undefined;
@@ -11993,11 +12037,21 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
           }
           return conclude();
         };
-        if (reason !== undefined) return conclude();
+        if (reason !== undefined && !measuringPhaseBound) return conclude();
         // W1-T7743: the reload is awaited (its git runs off the loop); a deps object with no reloader stays synchronous.
-        return deps.reloadPlan ? timing.probe("reloadPlan", reloadPlanBinding)
+        return deps.reloadPlan ? timing.probe("reloadPlan", () => reloadPlanBinding(measuringPhaseBound))
           .then(() => decideFromPlan(), (e) => { readFailed(e, "plan"); return conclude(); }) : decideFromPlan();
       };
+      if (measuringPhaseBound) {
+        try {
+          const branches = deps.readPushedRunBranches?.();
+          return branches instanceof Promise ? branches.then(chooseRefill, (error: unknown) =>
+            finishPhaseBound({ runnable_waiting_unread: String((error as Error)?.message ?? error) })) : chooseRefill(branches);
+        } catch (error) {
+          const reason = String((error as Error)?.message ?? error);
+          return finishPhaseBound({ runnable_waiting_unread: reason });
+        }
+      }
       const runBranchRead = reason === undefined ? readRunBranchesFor(timing, "lane-refill", tickRunBranchListing) : undefined;
       return runBranchRead instanceof Promise ? runBranchRead.then(chooseRefill) : chooseRefill(runBranchRead);
     };

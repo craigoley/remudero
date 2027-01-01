@@ -330,7 +330,8 @@ export function inFlightPass(rows: ReadonlyArray<Record<string, unknown>>, nowMs
  * which replaced a daemon that was posting reviews again.
  *
  * A RESUME is a `daemon.loop_lag` row newer than the newest progress row, written by the current generation (the
- * `actor_pid`, and `host` when stamped, of the newest `daemon.boot`), carrying a positive lag_ms. The block's start
+ * `actor_pid`, and `host` when stamped, of the newest `daemon.boot`), carrying a positive lag_ms at least interval_ms
+ * when supplied. A learned-bound sub-interval lag proves liveness, but not a resume. The block's start
  * does not affect eligibility: even a block that began after progress was stale has now ended. The existing
  * STALL_* bounds run from the newest resume, so a second silence still exhausts the allowance. No new bound.
  */
@@ -350,6 +351,7 @@ export function loopResumeFromRows(rows: ReadonlyArray<Record<string, unknown>>,
     const lagMs = row.lag_ms;
     if (ms === undefined || futureStamped(ms, nowMs) || ms <= newestProgressMs || ms < bootMs || typeof lagMs !== "number" ||
       !(lagMs > 0)) continue;
+    if (typeof row.interval_ms === "number" && lagMs < row.interval_ms) continue;
     if (row.actor_pid !== boot.actor_pid || (typeof boot.host === "string" && row.host !== boot.host)) continue;
     if (resume === undefined || ms > resume.resumedMs) resume = { resumedMs: ms, lagMs };
   }

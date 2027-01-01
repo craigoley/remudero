@@ -120,6 +120,26 @@ test("W1-T12553 criterion 1: the allowance is the remaining count less the write
   assert.equal(githubInstallationBudget().allowance(), 15);
 });
 
+test("remaining allowance counts transport reads since the current rate-limit reading", () => {
+  const h = harness();
+  const budget = githubInstallationBudget();
+  assert.equal(budget.remainingAllowance(), undefined);
+  h.read(26);
+  h.read(undefined);
+  h.read(undefined);
+  assert.equal(budget.allowance(), 4);
+  assert.equal(budget.remainingAllowance(), 2);
+
+  h.read(22);
+  assert.equal(budget.remainingAllowance(), 3, "new headers already account for earlier reads");
+  assert.equal(readsUntilStandDown(h), 3);
+  assert.equal(budget.remainingAllowance(), 0);
+  assert.equal(budget.claimReserveRead(0.05).ok, true);
+  assert.equal(budget.remainingAllowance(), 0, "reserve claims cannot make the remaining share negative");
+  h.setNow(RESET_S * 1000);
+  assert.equal(budget.remainingAllowance(), undefined);
+});
+
 test("W1-T12553 criterion 2: an instance that spent its share waits for the reset, and a larger reading gives a new allowance", async () => {
   const h = harness();
   h.read(50);
@@ -246,6 +266,7 @@ test("W1-T12553 criterion 5: the production read worker shares the main thread's
   assert.ok(config?.state instanceof SharedArrayBuffer);
   const reset = Math.floor(Date.now() / 1000) + 3600;
   githubInstallationBudget().record({ remaining: 14, limit: 100, reset, resource: "core" });
+  assert.equal(githubInstallationBudget().remainingAllowance(), 1);
   const worker = new Worker(`
     const { parentPort, workerData } = require('node:worker_threads');
     (async () => {
@@ -270,6 +291,7 @@ test("W1-T12553 criterion 5: the production read worker shares the main thread's
   await worker.terminate();
   assert.deepEqual(outcome, { pid: process.pid, before: 4, stoodDown: true });
   assert.equal(githubInstallationBudget().admit().ok, false, "the main thread sees the worker's read");
+  assert.equal(githubInstallationBudget().remainingAllowance(), 0);
   assert.equal(throttledRows()[0]?.extra.reason, "share", "the worker's row drains on the main thread");
 });
 

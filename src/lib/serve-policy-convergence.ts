@@ -23,6 +23,10 @@
  * 2026-12-24 a policy 273 MiB larger replaced serve at 14:27Z, four minutes after an out-of-memory kill: a second cold start.
  * W1-T9509: the handoff hold read the live ledger.ndjson alone, so a rotation (17:00:22Z on 2026-10-14) left
  * it no handoff row and the next tick replaced serve; it now reads the live file and the newest rotations.
+ * W1-T11143: serve's container was replaced 23 times in the week to 2026-10-27 for image drift on its baked runtime source
+ * alone, each replace a console outage. Drift in BAKED_RUNTIME_SOURCE_PATHS and nothing else is now asked of the running
+ * supervisor as a handoff (a file it polls, answered by a `serve.handoff_ask_acked` row); the container is replaced as before
+ * for any other drift, a supervisor that does not acknowledge, a handoff that fails, or one not done by its deadline.
  */
 import { execFileSync } from "node:child_process";
 import { existsSync, readFileSync, rmSync, unlinkSync } from "node:fs";
@@ -162,7 +166,7 @@ export function serveLastRestartMsFromLedger(stateDir: string, fsDeps: LedgerGre
 }
 
 /** W1-T18462: the rows each deploy tick writes while serve's image drifts: a hold, or a replace it asked for. */
-const SERVE_IMAGE_SWAP_STEPS = ["deploy.serve_policy_held", "deploy.serve_policy_replace"];
+const SERVE_IMAGE_SWAP_STEPS = ["deploy.serve_policy_held", "deploy.serve_policy_replace", "deploy.serve_policy_handoff"];
 
 /**
  * W1-T18462: when the image swap away from `actual` (the build serve runs now) was first seen: the oldest row naming that
@@ -212,12 +216,94 @@ export function serveReplaceAdmissionEnv(policy: HostMemoryBudgetPolicy): string
 
 /** `basis: "serve-inputs"` (W1-T9487): expected is the newest image-input commit, actual serve's build
  *  sha. Without it, both are image ids and expected is the daemon's (W1-T6245). */
-export type ServeImageDrift = { expected: string; actual: string; basis?: "serve-inputs" } | { kind: "unknown"; reason: string };
+export type ServeImageDrift = {
+  expected: string;
+  actual: string;
+  basis?: "serve-inputs";
+  /** W1-T11143: the only drift is in BAKED_RUNTIME_SOURCE_PATHS, which a supervisor handoff can take. */
+  sourceOnly?: true;
+  /** W1-T11143: with `sourceOnly`, why no image holds the newest source yet; a replace waits for it, a handoff does not. */
+  waiting?: string;
+} | { kind: "unknown"; reason: string };
 
 /** W1-T9487 — serve's build sha and how many of its own image-input commits origin/main has beyond it. */
 export interface ServeImageInputs {
   buildSha: string;
   behind: number;
+  /** W1-T11143: every commit behind is in baked runtime source: no Dockerfile, dependency or other image input moved. */
+  sourceOnly?: boolean;
+  /** W1-T11143: origin/main now, the tree a handoff is asked to take; present with `sourceOnly`. */
+  headSha?: string;
+}
+
+/** W1-T11143: where a source-only drift stands as a handoff: to be asked, asked and not finished, or not to be asked at all. */
+export type ServeSourceHandoffMode = { mode: "ask" } | { mode: "pending"; sinceMs: number } | { mode: "replace"; why: string };
+
+/** W1-T11143: the state of the last handoff this host asked of serve's supervisor, for the image it runs. */
+export type ServeSourceHandoffState =
+  | { kind: "none" }
+  | { kind: "pending"; sinceMs: number }
+  | { kind: "done"; sha: string }
+  | { kind: "failed"; reason: string };
+
+/** The supervisor's answer to an ask (`serve.handoff_ask_acked`); `acked: false` carries why the host replaces instead. */
+export type ServeSourceHandoffAck = { acked: true } | { acked: false; reason: string };
+
+/**
+ * W1-T11143: how long an acknowledged handoff may take before serve is replaced instead: the supervisor's own longest spacing
+ * wait (SERVE_HANDOFF_SPACING_MAX_MS, 4 h; pinned equal by test) plus its standby boot bound. A handoff still deferred then is
+ * past the spacing the supervisor measured for itself.
+ */
+export const SERVE_SOURCE_HANDOFF_DEADLINE_MS = 4 * 60 * 60_000 + 330_000;
+/** How long the host waits for the supervisor to answer an ask, and how often it looks. An old supervisor never answers. */
+export const SERVE_SOURCE_HANDOFF_ACK_WAIT_MS = 15_000;
+export const SERVE_SOURCE_HANDOFF_ACK_POLL_MS = 1_000;
+/** The file in the supervisor's generations directory that carries an ask; serve-supervisor.ts's HANDOFF_ASK_FILE, pinned equal by test. */
+export const SERVE_HANDOFF_ASK_FILE = "handoff.ask";
+/** state/<this>.json holds the ask the supervisor acknowledged: { id, buildSha, sha, at }, and `done: true` once its handoff is seen
+ *  finished: the ledger is read back only as far as the deadline, so a later pass may no longer find the row that said so. */
+export const SERVE_SOURCE_HANDOFF_FILE = "SERVE_SOURCE_HANDOFF";
+
+/** The supervisor's rows that answer an ask and end a handoff, named once: the judge and the ledger read below both use them. */
+const ASK_ACKED_STEP = "serve.handoff_ask_acked";
+const HANDOFF_DONE_STEP = "serve.handoff_done";
+const HANDOFF_ABORTED_STEP = "serve.handoff_aborted";
+const HANDOFF_FAILED_STEP = "serve.handoff_failed";
+const HANDOFF_SKIPPED_STEP = "serve.handoff_skipped";
+
+interface SourceHandoffRecord {
+  id: string;
+  buildSha: string;
+  sha: string;
+  askedAtMs: number;
+  done?: true;
+}
+
+type LedgerRow = { ts: number; step: string; [field: string]: unknown };
+
+/**
+ * W1-T11143: where an acknowledged handoff stands, from the supervisor's rows after the ask, in ts order. The first row that
+ * ends a handoff decides: `serve.handoff_done` onto a tree holding the asked sha (`contains`) is done; an abort, a failure or a
+ * skip of a build that failed before is failed. Anything else is pending until the deadline, after which the handoff is failed:
+ * serve has waited out its spacing and is replaced. An unread ledger (`rows` undefined) gives no end, so the deadline decides.
+ */
+export function judgeServeSourceHandoff(record: SourceHandoffRecord | undefined, buildSha: string, rows: readonly LedgerRow[] | undefined,
+  nowMs: number, contains: (sha: string) => boolean): ServeSourceHandoffState {
+  if (record === undefined || record.buildSha !== buildSha) return { kind: "none" };
+  if (record.done === true) return { kind: "done", sha: record.sha };
+  const after = (rows ?? []).filter((r) => r.ts >= record.askedAtMs).sort((a, b) => a.ts - b.ts);
+  for (const r of after) {
+    if (r.step === HANDOFF_DONE_STEP && typeof r.toSha === "string" && contains(r.toSha)) return { kind: "done", sha: record.sha };
+    if (r.step === HANDOFF_SKIPPED_STEP && r.reason === "already_serving" && typeof r.sha === "string" && contains(r.sha)) return { kind: "done", sha: record.sha };
+    if (r.step === HANDOFF_ABORTED_STEP || r.step === HANDOFF_FAILED_STEP || (r.step === HANDOFF_SKIPPED_STEP && r.reason === "failed_before")) {
+      return { kind: "failed", reason: `the handoff ended in ${r.step}${typeof r.criterion === "string" ? ` (${r.criterion})` : ""}` };
+    }
+  }
+  const sinceMs = nowMs - record.askedAtMs;
+  if (sinceMs > SERVE_SOURCE_HANDOFF_DEADLINE_MS) {
+    return { kind: "failed", reason: `the handoff was not done ${Math.round(sinceMs / 60_000)} min after its ask, past the supervisor's own spacing` };
+  }
+  return { kind: "pending", sinceMs };
 }
 
 export interface ServePolicyInputs {
@@ -234,6 +320,8 @@ export interface ServePolicyInputs {
   lastRestartAtMs?: number | null | undefined;
   /** W1-T18462: when this image swap was first seen; null when no row names it, undefined when unknown. Absent, never read. */
   imageSwapFirstSeenAtMs?: number | null | undefined;
+  /** W1-T11143: how a source-only image drift is delivered. Absent, every image drift is a container replace, as before. */
+  sourceHandoff?: ServeSourceHandoffMode;
   nowMs: number;
   dryRun?: boolean;
 }
@@ -241,6 +329,8 @@ export interface ServePolicyInputs {
 export interface ServePolicyOutcome {
   replaced: boolean;
   reason: string;
+  /** W1-T11143: how serve took the change: the supervisor's handoff, or a new container. Absent when nothing was done. */
+  deliveredBy?: "handoff" | "replace";
   drift?: ResourcePolicyDrift[];
   mountDrift?: MountPlanDrift[];
   imageDrift?: ServeImageDrift;
@@ -335,7 +425,7 @@ export function serveHandoffInProgressFromLedger(stateDir: string, fsDeps: Ledge
   }
 }
 
-export function decideServePolicyConvergence(i: ServePolicyInputs): { replace: boolean; reason: string } {
+export function decideServePolicyConvergence(i: ServePolicyInputs): { replace: boolean; reason: string; deliveredBy?: "handoff" | "replace" } {
   const known = driftDetails(i.drift, i.mountDrift, i.imageDrift, i.unmountedInstances);
   if (known.length === 0 && i.imageDrift && "kind" in i.imageDrift) return { replace: false, reason: `serve image unreadable — unknown is never drift (${i.imageDrift.reason})` };
   if (known.length === 0 && i.drift === undefined) return { replace: false, reason: "serve resource policy unreadable — unknown is never drift" };
@@ -345,8 +435,13 @@ export function decideServePolicyConvergence(i: ServePolicyInputs): { replace: b
   const swapSeenMs = imageOnly && "imageSwapFirstSeenAtMs" in i
     ? i.imageSwapFirstSeenAtMs === null ? i.nowMs : i.imageSwapFirstSeenAtMs : undefined;
   const swapDueMs = swapSeenMs === undefined ? undefined : swapSeenMs + SERVE_IMAGE_REPLACE_SPACING_MS;
-  const details = swapDueMs === undefined ? known.join("; ")
+  // W1-T11143: baked source alone goes to the supervisor as a handoff, which spaces itself; every other drift, or a handoff that
+  // cannot be used, is the container replace it was.
+  const handoff = imageOnly ? i.sourceHandoff : undefined;
+  const viaHandoff = handoff !== undefined && handoff.mode !== "replace";
+  const base = swapDueMs === undefined ? known.join("; ")
     : `${known[0]}; this image swap has waited ${Math.round((i.nowMs - swapSeenMs!) / 60_000)} min and is due at ${fixedClock(swapDueMs).iso()} at the latest`;
+  const details = handoff?.mode === "replace" ? `${base}; ${handoff.why}` : base;
   if (i.stopPresent !== false) return { replace: false, reason: `${details}, but STOP is set or unknown — no automatic replace` };
   if (i.pausePresent !== false) return { replace: false, reason: `${details}, but PAUSE is set or unknown — no automatic replace` };
   if (i.lastFailedAtMs !== undefined && i.nowMs - i.lastFailedAtMs < IMAGE_RECYCLE_FAILURE_BACKOFF_MS) {
@@ -354,7 +449,10 @@ export function decideServePolicyConvergence(i: ServePolicyInputs): { replace: b
   }
   // W1-T13623: an image is the one drift a later image also fixes, so image drift ALONE waits out the restart spacing.
   // W1-T18462: once the swap itself is that old it is due, whatever restarted since; every other hold still applies.
-  if ("lastRestartAtMs" in i && imageOnly) {
+  if (handoff?.mode === "pending") {
+    return { replace: false, reason: `${details}, but the handoff asked ${Math.round(handoff.sinceMs / 60_000)} min ago is not done — the supervisor spaces it, and serve is replaced if it is not done by ${SERVE_SOURCE_HANDOFF_DEADLINE_MS / 60_000} min` };
+  }
+  if ("lastRestartAtMs" in i && imageOnly && !viaHandoff) {
     if (i.lastRestartAtMs === undefined) return { replace: false, reason: `${details}, but serve's last restart is unreadable — an image-only replace waits for it` };
     const waitMs = i.lastRestartAtMs === null ? 0 : i.lastRestartAtMs + SERVE_IMAGE_REPLACE_SPACING_MS - i.nowMs;
     if (waitMs > 0 && !(swapDueMs !== undefined && i.nowMs >= swapDueMs)) {
@@ -366,7 +464,8 @@ export function decideServePolicyConvergence(i: ServePolicyInputs): { replace: b
   }
   if (i.healthy !== true) return { replace: false, reason: `${details}, but serve is not healthy now — a replace waits for a healthy serve` };
   if (i.dryRun === true) return { replace: false, reason: `${details}; dry run — not replacing` };
-  return { replace: true, reason: `automatic serve replace: ${details}` };
+  if (viaHandoff) return { replace: true, reason: `automatic serve handoff: ${details}`, deliveredBy: "handoff" };
+  return { replace: true, reason: `automatic serve replace: ${details}`, deliveredBy: "replace" };
 }
 
 export function servePolicyEscalation(drift: ResourcePolicyDrift[], error: string, mountDrift: MountPlanDrift[] = [], imageDrift?: ServeImageDrift,
@@ -407,11 +506,17 @@ function readServeImage(deps: Parameters<typeof runServePolicyCycle>[0]): ServeI
   if (inputs.behind === 0) return undefined;
   const newest = deps.newestBakedSha?.();
   const published = newest === undefined ? undefined : deps.imagePublished?.(newest);
-  if (newest !== undefined && published === true) return { expected: newest, actual: inputs.buildSha, basis: "serve-inputs" };
+  const sourceOnly = inputs.sourceOnly === true && deps.askServeSourceHandoff !== undefined && inputs.headSha !== undefined;
+  if (newest !== undefined && published === true) {
+    return { expected: newest, actual: inputs.buildSha, basis: "serve-inputs", ...(sourceOnly ? { sourceOnly: true as const } : {}) };
+  }
   const image = newest === undefined
     ? "the newest image input is unknown"
     : `an image containing ${newest.slice(0, 9)} is ${published === false ? "not published yet" : "of unknown publication"}`;
-  return { kind: "unknown", reason: `serve is ${inputs.behind} image-input commit(s) behind origin/main, but ${image} — waiting for the build` };
+  const waiting = `serve is ${inputs.behind} image-input commit(s) behind origin/main, but ${image} — waiting for the build`;
+  // W1-T11143: a handoff needs no image, so source-only drift is drift before one is published; a replace still waits for it.
+  if (sourceOnly) return { expected: inputs.headSha!, actual: inputs.buildSha, basis: "serve-inputs", sourceOnly: true, waiting };
+  return { kind: "unknown", reason: waiting };
 }
 
 /** One serve convergence pass. A no-op unless the primary instance wired the serve seams. `escalate`
@@ -434,6 +539,10 @@ export function runServePolicyCycle(
     serveLastRestartAtMs?: () => number | null | undefined;
     /** W1-T18462: when the swap away from this build was first seen ({@link serveImageSwapFirstSeenMsFromLedger}). */
     serveImageSwapFirstSeenAtMs?: (actual: string) => number | null | undefined;
+    /** W1-T11143: asks the running supervisor to take `targetSha`'s source by a handoff; waits for its answer. Absent, serve is only replaced. */
+    askServeSourceHandoff?: (buildSha: string, targetSha: string, nowMs: number) => ServeSourceHandoffAck;
+    /** W1-T11143: where the last acknowledged ask for the image built at `buildSha` stands ({@link judgeServeSourceHandoff}). */
+    serveSourceHandoffState?: (buildSha: string, nowMs: number) => ServeSourceHandoffState;
   },
   opts: { dryRun?: boolean; imageDriftOnly?: boolean } = {}): ServePolicyOutcome {
   if (opts.imageDriftOnly !== true || !deps.servePolicyDrift || !deps.replaceServe) {
@@ -457,8 +566,17 @@ export function runServePolicyCycle(
     }
   }
   const mountDrift = deps.serveMountPlanDrift?.();
-  const imageDrift = readServeImage(deps);
+  let imageDrift = readServeImage(deps);
   const nowMs = deps.now();
+  // W1-T11143: source-only drift is asked of the supervisor as a handoff unless the last one for this image failed.
+  let sourceHandoff: ServeSourceHandoffMode | undefined;
+  if (imageDrift && "expected" in imageDrift && imageDrift.sourceOnly === true) {
+    const state = deps.serveSourceHandoffState?.(imageDrift.actual, nowMs);
+    sourceHandoff = state?.kind === "pending" ? { mode: "pending", sinceMs: state.sinceMs }
+      : state?.kind === "failed" ? { mode: "replace", why: `the earlier handoff failed (${state.reason}), so serve is replaced` } : { mode: "ask" };
+    // a replace needs the image; an unpublished one is the "waiting for the build" reading it always was
+    if (sourceHandoff.mode === "replace" && imageDrift.waiting !== undefined) imageDrift = { kind: "unknown", reason: imageDrift.waiting };
+  }
   const unmountedInstances = deps.serveUnmountedInstances?.(nowMs);
   const decided = decideServePolicyConvergence({
     drift,
@@ -473,6 +591,7 @@ export function runServePolicyCycle(
     ...(deps.serveLastRestartAtMs ? { lastRestartAtMs: deps.serveLastRestartAtMs() } : {}),
     ...(deps.serveImageSwapFirstSeenAtMs && imageDrift && "expected" in imageDrift
       ? { imageSwapFirstSeenAtMs: deps.serveImageSwapFirstSeenAtMs(imageDrift.actual) } : {}),
+    ...(sourceHandoff ? { sourceHandoff } : {}),
     nowMs,
     dryRun: opts.dryRun,
   });
@@ -522,16 +641,35 @@ export function runServePolicyCycle(
     deps.log("deploy.serve_policy_held", { reason: decision.reason, ...rows });
     return outcome(false, decision.reason);
   }
-  deps.log("deploy.serve_policy_replace", { reason: decision.reason, ...rows });
+  let reason = decision.reason;
+  if (decision.deliveredBy === "handoff" && imageDrift && "expected" in imageDrift) {
+    deps.log("deploy.serve_policy_handoff", { reason, delivered_by: "handoff", ...rows });
+    let ack: ServeSourceHandoffAck;
+    try {
+      ack = deps.askServeSourceHandoff!(imageDrift.actual, imageDrift.expected, nowMs);
+    } catch (err) {
+      // an ask that cannot be made is an ask nothing answered: the container replace below is the fallback, and says why
+      ack = { acked: false, reason: `the ask could not be made (${err instanceof Error ? err.message : String(err)})` };
+    }
+    if (ack.acked) return { ...outcome(false, `${reason}; the supervisor acknowledged the ask and takes the source by handoff`), deliveredBy: "handoff" };
+    reason = `${reason}; the supervisor did not take the handoff (${ack.reason}), so serve is replaced`;
+    if (imageDrift.waiting !== undefined) {
+      const held = `${reason}, but ${imageDrift.waiting}`;
+      deps.log("deploy.serve_policy_held", { reason: held, ...rows });
+      return outcome(false, held);
+    }
+  }
+  // handoff fallback replace
+  deps.log("deploy.serve_policy_replace", { reason, delivered_by: "replace", ...rows });
   let error: string | undefined;
   try {
     const held = deps.replaceServe();
     if (held) {
       // W1-T8311: an admission refusal changed nothing; the next tick asks again with a fresh reading
       const why = held.held === INSTANCE_SWAP_HOLD ? "another daemon's container was being replaced" : "fresh host pressure refused it";
-      const reason = `${decision.reason}, but ${why} (${held.held}: ${held.detail}) — the old console was kept`;
-      deps.log("deploy.serve_policy_held", { reason, hold: held.held, ...rows });
-      return outcome(false, reason);
+      const heldReason = `${reason}, but ${why} (${held.held}: ${held.detail}) — the old console was kept`;
+      deps.log("deploy.serve_policy_held", { reason: heldReason, hold: held.held, ...rows });
+      return outcome(false, heldReason);
     }
     // Only a reading known BEFORE the replace is re-checked: an unknown one never caused it.
     const after = drift === undefined ? [] : deps.servePolicyDrift();
@@ -555,12 +693,12 @@ export function runServePolicyCycle(
     error = err instanceof Error ? err.message : String(err);
   }
   if (error === undefined) {
-    deps.log("deploy.serve_policy_replaced", rows);
+    deps.log("deploy.serve_policy_replaced", { delivered_by: "replace", ...rows });
     // A replace means that a page may be open, also with no failure on record. Until the pages are closed, no earlier check
     // stands: a failed close, or a reading missing now, is made good by the first pass that can read everything.
     deps.forgetServePolicyPagesChecked?.();
     if (allRead) settleFailure(`${SERVE_POLICY_CONTAINER} was replaced, is healthy and now ${matches}`);
-    return outcome(true, decision.reason);
+    return { ...outcome(true, reason), deliveredBy: "replace" };
   }
   deps.recordServePolicyFailure?.(error, nowMs);
   deps.log("deploy.serve_policy_failed", { ...rows, error });
@@ -584,6 +722,7 @@ export function realServePolicyDeps(
   exec: (cmd: string, args: string[]) => string = (cmd, args) => execFileSync(cmd, args, { encoding: "utf8" }),
   issuesFor: (owner: string, repo: string) => IssueGateway = ghIssueGateway,
   budget: () => HostMemoryBudgetPolicy = () => loadHostMemoryBudgetPolicy(),
+  sleep: (ms: number) => void = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
 ): Partial<Parameters<typeof runServePolicyCycle>[0]> {
   o = { ...o };
   const observer = o.selectedRegistryObservation === undefined ? selectedRegistryObserverInContext()
@@ -616,6 +755,57 @@ export function realServePolicyDeps(
   const unmountedPath = join(o.stateRoot, "state", `${SERVE_UNMOUNTED_INSTANCES_FILE}.json`);
   const launcher = join(o.installPath, "deploy", "serve-container.sh");
   const git = (args: readonly string[]): string => exec("git", ["-C", o.installPath, ...args]);
+  const handoffPath = join(o.stateRoot, "state", `${SERVE_SOURCE_HANDOFF_FILE}.json`);
+  const stateDir = dirname(ledgerPath);
+  /** W1-T11143: the supervisor's handoff rows in the live ledger and the rotations a deadline reaches; undefined when unread. */
+  const handoffRows = (): LedgerRow[] | undefined => {
+    const union = readLedgerUnionRawLinesSync(stateDir, {
+      step: [ASK_ACKED_STEP, HANDOFF_DONE_STEP, HANDOFF_ABORTED_STEP, HANDOFF_FAILED_STEP, HANDOFF_SKIPPED_STEP],
+      rotationWindowMs: SERVE_SOURCE_HANDOFF_DEADLINE_MS,
+      minRotations: 1,
+      refuseIncomplete: true,
+    });
+    if (!union.ok) return undefined; // an unread archive shows no end to the handoff, so its deadline decides
+    // The step filter parsed each line it kept, so a row cut off mid-write is not among them.
+    return union.rawLines.map((line) => {
+      const row = JSON.parse(line) as Record<string, unknown>;
+      return { ...row, ts: Date.parse(String(row.ts)), step: String(row.step) };
+    }).filter((row) => !Number.isNaN(row.ts));
+  };
+  const handoffRecord = (): SourceHandoffRecord | undefined => {
+    try {
+      const r = JSON.parse(readFileSync(handoffPath, "utf8")) as { id?: unknown; buildSha?: unknown; sha?: unknown; at?: unknown; done?: unknown };
+      const askedAtMs = Date.parse(String(r.at));
+      if (typeof r.id !== "string" || typeof r.buildSha !== "string" || typeof r.sha !== "string" || Number.isNaN(askedAtMs)) return undefined;
+      return { id: r.id, buildSha: r.buildSha, sha: r.sha, askedAtMs, ...(r.done === true ? { done: true as const } : {}) };
+    } catch {
+      return undefined; // no record, or an unreadable one: no ask is known, so the next pass asks again
+    }
+  };
+  const writeHandoffRecord = (r: SourceHandoffRecord): void => {
+    writeAtomic(handoffPath, JSON.stringify({ id: r.id, buildSha: r.buildSha, sha: r.sha, at: fixedClock(r.askedAtMs).iso(), ...(r.done ? { done: true } : {}) }, null, 2));
+  };
+  const containsSha = (record: SourceHandoffRecord) => (sha: string): boolean => {
+    try {
+      git(["merge-base", "--is-ancestor", record.sha, sha]);
+      return true;
+    } catch {
+      return false; // not an ancestor, or not known here: the handoff stays unproven and its deadline decides
+    }
+  };
+  const handoffState = (buildSha: string, nowMs: number): ServeSourceHandoffState => {
+    const record = handoffRecord();
+    if (record === undefined) return { kind: "none" };
+    const state = judgeServeSourceHandoff(record, buildSha, record.done ? undefined : handoffRows(), nowMs, containsSha(record));
+    if (state.kind === "done" && !record.done) {
+      try {
+        writeHandoffRecord({ ...record, done: true });
+      } catch {
+        /* the handoff's row still says it is done, and the next pass that reads that row writes this again */
+      }
+    }
+    return state;
+  };
   return {
     servePolicyDrift: () => readResourcePolicyDrift(exec, o.installPath, "serve", SERVE_POLICY_CONTAINER, o.stateRoot),
     // serve-container.sh plans its binds for the state root `replaceServe` hands it as RMD_STATE_DIR
@@ -674,7 +864,54 @@ export function realServePolicyDeps(
       // serve executes every baked input, and the deploy cycle's lockfile image inputs too
       const baked = bakedPathCommitsBehind(buildSha, git, "serve");
       if (baked === undefined) return undefined;
-      return { buildSha, behind: baked + (playwrightCoreVersionCommitsBehind(buildSha, git) ?? 0) + (workerSdkCommitsBehind(buildSha, git) ?? 0) };
+      const playwright = playwrightCoreVersionCommitsBehind(buildSha, git) ?? 0;
+      const sdk = workerSdkCommitsBehind(buildSha, git) ?? 0;
+      // W1-T11143: the "build" role's list is every baked input but the supervisor's source, so none behind it, and no lockfile
+      // input, leaves baked source as the only drift. An unreadable count is not "none".
+      const elsewhere = bakedPathCommitsBehind(buildSha, git, "build");
+      let headSha: string | undefined;
+      try {
+        headSha = git(["rev-parse", "origin/main"]).trim();
+      } catch {
+        headSha = undefined; // no origin/main to name: the drift is replaced, not handed off
+      }
+      if (baked === 0 || elsewhere !== 0 || playwright !== 0 || sdk !== 0 || !/^[0-9a-f]{40}$/i.test(headSha ?? "")) {
+        return { buildSha, behind: baked + playwright + sdk };
+      }
+      // an ask the supervisor finished already carries the source up to its sha; only later source commits are drift
+      const record = handoffRecord();
+      // judged at the ask's own time: a finished handoff shows by its rows, never by a deadline
+      const done = record !== undefined && handoffState(buildSha, record.askedAtMs).kind === "done" ? record : undefined;
+      const behind = done === undefined ? baked : bakedPathCommitsBehind(done.sha, git, "serve");
+      if (behind === undefined) return undefined;
+      return { buildSha, behind, sourceOnly: true, headSha: headSha! };
+    },
+    serveSourceHandoffState: handoffState,
+    askServeSourceHandoff: (buildSha, targetSha, nowMs) => {
+      const id = `${nowMs}-${targetSha.slice(0, 9)}`;
+      const ask = JSON.stringify({ id, targetSha });
+      // written whole, then renamed into place, so the supervisor never reads half an ask; an unset directory is no supervisor of ours
+      const place = 'd="${RMD_SERVE_GENS_DIR:-}"; [ -n "$d" ] || exit 3; f="$d/$2"; printf %s "$1" > "$f.tmp" && mv "$f.tmp" "$f"';
+      exec("docker", ["exec", SERVE_POLICY_CONTAINER, "sh", "-c", place, "ask-handoff", ask, SERVE_HANDOFF_ASK_FILE]);
+      let waited = 0;
+      for (;;) {
+        const answered = handoffRows()?.find((row) => row.step === ASK_ACKED_STEP && row.ask_id === id);
+        if (answered !== undefined) {
+          if (answered.accepted !== true) return { acked: false, reason: `the supervisor refused it: ${String(answered.reason ?? "no reason given")}` };
+          writeHandoffRecord({ id, buildSha, sha: targetSha, askedAtMs: nowMs });
+          return { acked: true };
+        }
+        if (waited >= SERVE_SOURCE_HANDOFF_ACK_WAIT_MS) break;
+        sleep(SERVE_SOURCE_HANDOFF_ACK_POLL_MS);
+        waited += SERVE_SOURCE_HANDOFF_ACK_POLL_MS;
+      }
+      try {
+        // an ask no supervisor read must not wait there for a later one to find it
+        exec("docker", ["exec", SERVE_POLICY_CONTAINER, "sh", "-c", 'rm -f "${RMD_SERVE_GENS_DIR:-/nonexistent}/${1}" "${RMD_SERVE_GENS_DIR:-/nonexistent}/${1}.tmp"', "withdraw-ask", SERVE_HANDOFF_ASK_FILE]);
+      } catch {
+        /* the supervisor consumes an ask it reads; a leftover one is answered once, and the replace below does not depend on it */
+      }
+      return { acked: false, reason: `no answer within ${SERVE_SOURCE_HANDOFF_ACK_WAIT_MS / 1000} s — a supervisor from before this ask, or none` };
     },
     pausePresent: () => isPaused(o.stateRoot),
     serveHandoffInProgress: () => serveHandoffInProgressFromLedger(dirname(ledgerPath)),

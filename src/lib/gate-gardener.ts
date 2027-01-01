@@ -370,9 +370,10 @@ async function readGateRepairObservations(rules: readonly GateRepairRule[], sour
     }
     const corpus = collectCiFailureCorpus({ prs: [{ number: pr.number, commits: corpusCommits }] });
     for (const pair of corpus.pairs.filter((pair) => pair.state === "repaired")) {
-      // W1-T15729: a pair an earlier pass found no evidence for gives the same answer: it is not read again.
+      // A shared commit pair can appear in several PRs in this pass as well as earlier passes.
       const key = repairNoEvidenceKey(pair);
-      if (known[key] !== undefined && !known[key].reopenedBy.some((gate) => enrolled.has(gate))) continue;
+      const previous = learned[key] ?? known[key];
+      if (previous !== undefined && !previous.reopenedBy.some((gate) => enrolled.has(gate))) continue;
       const comparePath = `${api}/compare/${pair.redSha}...${pair.greenSha}`;
       const unavailable = (reason: string, reopenedBy: string[]): void => {
         learned[key] = { reason, reopenedBy };
