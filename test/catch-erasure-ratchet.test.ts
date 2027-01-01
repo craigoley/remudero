@@ -438,7 +438,7 @@ const BASELINE_BARE_CATCH_COUNTS: Record<string, number> = {
   "src/lib/verdict-calibration.ts": 1,
   "src/lib/worker-containment.ts": 5,
   "src/lib/worker-home.ts": 3,
-  "src/lib/worker.ts": 11,
+  "src/lib/worker.ts": 10,
   "src/run-task.ts": 42,
   "src/cli/commands/run-task-verb.ts": 4,
   "src/spike.ts": 1,

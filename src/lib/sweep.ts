@@ -1823,7 +1823,8 @@ function spawnFailureText(error: unknown): string {
 }
 
 export type DirtyFleetRebaseOutcome =
-  | { outcome: "rebased"; oldHeadSha: string; newHeadSha: string }
+  | { outcome: "rebased"; oldHeadSha: string; newHeadSha: string; absorbedPaths?: string[] }
+  | { outcome: "replay-diverged"; reason: string; paths: string[] }
   | { outcome: "conflict"; reason: string }
   | { outcome: "lease-mismatch"; reason: string }
   | { outcome: "error"; reason: string };
@@ -1896,6 +1897,60 @@ function defaultPlanRepairGit(
   return execFileSync(file, [...args], { encoding: opts.encoding ?? "utf8", stdio: "pipe" }) as string;
 }
 
+function proveReplayPreservedChange({ run, worktreePath, oldHead, newHead, mainSha }: {
+  run: (cwd: string, args: readonly string[]) => string;
+  worktreePath: string;
+  oldHead: string;
+  newHead: string;
+  mainSha: string;
+}): { ok: true; absorbedPaths: string[] } | { ok: false; reason: string; paths: string[] } {
+  let paths: string[] = [];
+  let inspecting: string | undefined;
+  const read = (args: readonly string[]) => run(worktreePath, args);
+  const changed = (from: string, to: string) =>
+    read(["diff", "--name-only", "--no-renames", "-z", from, to]).split("\0").filter(Boolean);
+  const blob = (sha: string, path: string): string | undefined => {
+    const entries = read(["ls-tree", "-z", "--full-tree", sha, "--", path]).split("\0").filter(Boolean);
+    for (const entry of entries) {
+      const tab = entry.indexOf("\t");
+      if (tab < 0) throw new Error(`unreadable tree entry at ${sha}:${path}`);
+      if (entry.slice(tab + 1) === path) return entry.slice(0, tab).split(" ")[2];
+    }
+    return undefined;
+  };
+  try {
+    const base = read(["merge-base", oldHead, mainSha]).trim();
+    paths = changed(base, oldHead);
+    read(["merge-base", "--is-ancestor", mainSha, newHead]);
+    const mainPaths = new Set(changed(base, mainSha));
+    const diverged: string[] = [];
+    const absorbedPaths: string[] = [];
+    for (const path of paths) {
+      inspecting = path;
+      const oldBlob = blob(oldHead, path);
+      const newBlob = blob(newHead, path);
+      if (!mainPaths.has(path)) {
+        if (oldBlob !== newBlob) diverged.push(path);
+      } else {
+        const mainBlob = blob(mainSha, path);
+        if (mainBlob === oldBlob) absorbedPaths.push(path);
+        else if (newBlob === mainBlob) diverged.push(path);
+      }
+    }
+    inspecting = undefined;
+    if (diverged.length > 0) return { ok: false, reason: `replay lost changes in ${diverged.join(", ")}`, paths: diverged };
+    if (paths.length > absorbedPaths.length) {
+      const count = Number(read(["rev-list", "--count", `${mainSha}..${newHead}`]).trim());
+      if (!Number.isSafeInteger(count) || count < 1 || changed(mainSha, newHead).length === 0) {
+        return { ok: false, reason: "replay has no remaining commits or own diff", paths };
+      }
+    }
+    return { ok: true, absorbedPaths };
+  } catch (error) {
+    return { ok: false, reason: `replay proof failed: ${spawnFailureText(error)}`, paths: inspecting ? [inspecting] : paths };
+  }
+}
+
 export function rebaseDirtyFleetBranchViaGit(
   repoDir: string,
   worktreePath: string,
@@ -1954,7 +2009,16 @@ export function rebaseDirtyFleetBranchViaGit(
         reason,
       };
     }
-    const newHeadSha = run(worktreePath, ["rev-parse", "HEAD"]).trim();
+    let newHeadSha: string;
+    let proof: ReturnType<typeof proveReplayPreservedChange>;
+    try {
+      newHeadSha = run(worktreePath, ["rev-parse", "HEAD"]).trim();
+      const mainSha = run(worktreePath, ["rev-parse", "refs/remotes/origin/main"]).trim();
+      proof = proveReplayPreservedChange({ run, worktreePath, oldHead: pr.headSha, newHead: newHeadSha, mainSha });
+    } catch (error) {
+      return { outcome: "replay-diverged", reason: `replay head or main read failed: ${spawnFailureText(error)}`, paths: [] };
+    }
+    if (!proof.ok) return { outcome: "replay-diverged", reason: proof.reason, paths: proof.paths };
     assertLiveWriteAllowed("git-push", `rebasing dirty fleet branch ${branch} for PR #${pr.prNumber}`);
     try {
       run(worktreePath, ["push", `--force-with-lease=${ref}:${pr.headSha}`, "origin", `HEAD:${ref}`]);
@@ -1973,7 +2037,8 @@ export function rebaseDirtyFleetBranchViaGit(
         reason: `force-with-lease push reported success, but ${ref} reads ${observedRemote || "<absent>"} instead of ${newHeadSha}`,
       };
     }
-    return { outcome: "rebased", oldHeadSha: pr.headSha, newHeadSha };
+    return { outcome: "rebased", oldHeadSha: pr.headSha, newHeadSha,
+      ...(proof.absorbedPaths.length > 0 ? { absorbedPaths: proof.absorbedPaths } : {}) };
   } catch (error) {
     return {
       outcome: "error",
@@ -2520,6 +2585,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "reaggregateCiGate",
   "readSecurityMergeObservation", // W1-T13470
   "readCodeqlWorkflowRuns", // W1-T13470
+  "readApprovalHeldWorkflowCount",
   "dispatchSecurityMergeProducer", // W1-T13787
   "readMainTip",
   "readMainRepair",
@@ -3308,6 +3374,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "reaggregateCiGate"
   | "readSecurityMergeObservation"
   | "readCodeqlWorkflowRuns"
+  | "readApprovalHeldWorkflowCount"
   | "dispatchSecurityMergeProducer"
   | "readMainTip"
   | "readMainRepair"
@@ -5130,6 +5197,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       (path: string) => readJsonImpl(securityMetadataGhArgs(path))),
     readCodeqlWorkflowRuns: (pr) =>
       readJsonImpl(["api", `repos/${owner}/${repo}/actions/workflows/codeql.yml/runs?head_sha=${pr.headSha}&per_page=100`]),
+    readApprovalHeldWorkflowCount: async (pr) => {
+      const body = await readJsonImpl(["api",
+        `repos/${owner}/${repo}/actions/runs?head_sha=${pr.headSha}&status=action_required&per_page=1`]) as
+        { total_count?: unknown } | undefined;
+      const count = body?.total_count;
+      if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) {
+        throw new Error("held workflow run list has no valid total_count");
+      }
+      return count;
+    },
     // W1-T13787: the one write, a dispatch of the trusted producer's own backfill input; the producer decides the status.
     dispatchSecurityMergeProducer: async (pr) => ghRunImpl("gh", ["api", "-X", "POST",
       `repos/${owner}/${repo}/actions/workflows/security-merge-policy.yml/dispatches`, "-f", "ref=main", "-f", `inputs[pr_number]=${pr.prNumber}`]),
@@ -21089,6 +21166,7 @@ export interface SweepDeps {
   dispatchSecurityMergeProducer?: (pr: OpenPrView) => Promise<void>;
   /** W1-T13470 — this head's runs of the CodeQL workflow (`actions/workflows/codeql.yml/runs`), raw. */
   readCodeqlWorkflowRuns?: (pr: OpenPrView) => Promise<unknown>;
+  readApprovalHeldWorkflowCount?: (pr: OpenPrView) => Promise<number>;
   /** W1-T177: optionally re-read one PR before spending a blocked-fixable strike (#388 merged mid-sweep). Only a fresh terminal read stands down; refresh slots ask the broker to revalidate. */
   readLiveState?: (pr: OpenPrView, fresh?: true) => LiveStateResult | Promise<LiveStateResult>;
   /** W1-T15162 — a commit's parent shas in order, from GitHub's own commit record (`git/commits/{sha}`), never
@@ -31424,6 +31502,8 @@ async function runSweepPinned(
       head_sha: pr.headSha,
       head_ref_name: pr.headRefName,
       ...(outcome.outcome === "rebased" ? { new_head_sha: outcome.newHeadSha } : { reason: outcome.reason }),
+      ...(outcome.outcome === "replay-diverged" ? { paths: outcome.paths } : {}),
+      ...(outcome.outcome === "rebased" && outcome.absorbedPaths ? { absorbed_paths: outcome.absorbedPaths } : {}),
     });
     log("sweep.dirty_fleet_rebase", {
       pr_number: pr.prNumber,
@@ -31431,7 +31511,12 @@ async function runSweepPinned(
       head_ref_name: pr.headRefName,
       outcome: outcome.outcome,
       ...(outcome.outcome === "rebased" ? { new_head_sha: outcome.newHeadSha } : { reason: outcome.reason }),
+      ...(outcome.outcome === "replay-diverged" ? { paths: outcome.paths } : {}),
     });
+    if (outcome.outcome === "replay-diverged") return {
+      handled: true,
+      standDownReason: `dirty fleet replay declined: ${outcome.reason}; no worker strike or conflict escalation`,
+    };
     if (outcome.outcome !== "rebased") return { handled: false };
     return {
       handled: true,
@@ -37024,6 +37109,7 @@ async function runSweepPinned(
                     local_route: `${target.route.command} ${target.route.args.join(" ")}`,
                     local_route_outcome: routeResult.outcome,
                     reason: rebaseOutcome.reason,
+                    ...(rebaseOutcome.outcome === "replay-diverged" ? { paths: rebaseOutcome.paths } : {}),
                   });
                   acted = false;
                   standDownReason = `stale-red release declined: ${rebaseOutcome.outcome} (${rebaseOutcome.reason})`;
@@ -37038,6 +37124,7 @@ async function runSweepPinned(
                   pr_url: pr.prUrl,
                   head_sha: pr.headSha,
                   new_head_sha: newHead,
+                  ...(rebaseOutcome.absorbedPaths ? { absorbed_paths: rebaseOutcome.absorbedPaths } : {}),
                   main_sha: target.main.sha,
                   main_committed_at: target.main.committedAt,
                   check_name: target.failure.name,
@@ -37206,6 +37293,18 @@ async function runSweepPinned(
                   acted = false;
                   standDownReason = remedied;
                 } else {
+                  if (reason.startsWith("stale-pending —") && deps.readApprovalHeldWorkflowCount) {
+                    let note = "";
+                    try {
+                      const count = await deps.readApprovalHeldWorkflowCount(pr);
+                      if (count > 0) note = `GitHub is holding ${count} workflow${count === 1 ? "" : "s"} for approval. ` +
+                        `Approve them on the [pull request's checks page](${pr.prUrl.replace(/\/$/, "")}/checks).`;
+                    } catch (error) {
+                      const reason = String((error as Error)?.message ?? error);
+                      note = `The list of workflows GitHub holds for approval could not be read: ${reason}.`;
+                    }
+                    if (note) question = { ...question!, question: `${question!.question} ${note}` };
+                  }
                   await deps.escalate(pr, reason, question!);
                   contradictoryEscalated = isContradictory && !recoveryHeld(pr);
                 }

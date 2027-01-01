@@ -178,6 +178,7 @@ describe("no converted removal keeps a raw `git worktree remove` spawn", () => {
     ["src/lib/worker.ts", "worktreeRemove"],
     ["src/lib/worker.ts", "worktreeRemoveAsync"],
     ["src/lib/worker.ts", "pruneStaleRuns"],
+    ["src/lib/worker.ts", "pruneStaleRunsAsync"],
     ["src/lib/worker.ts", "executeWorktreeRemoval"],
     ["src/lib/plan-pr-emitter.ts", "removeTemporaryWorktreeSync"],
     ["src/lib/plan-pr-emitter.ts", "removeTemporaryWorktree"],
