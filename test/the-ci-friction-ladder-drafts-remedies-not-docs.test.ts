@@ -30,6 +30,7 @@ import { renderMachineShard } from "#src/lib/machine-filing.js";
 import { clockFromMillisFn } from "#src/lib/clock.js";
 import type { Escalation } from "#src/lib/escalate.js";
 import { runGarden, type GardenerDeps } from "#src/lib/gardener.js";
+import { loadPlanFromYaml } from "#src/lib/plan.js";
 import type { LedgerRecord } from "#src/lib/retro.js";
 import { gardenReplayCommand } from "#src/run-task.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -157,8 +158,8 @@ test("a machine shard renders its rationale as a block the plan loader reads bac
   assert.match(text, /^ {2}rationale: \|\n {4}first line\n\n {4}third: line$/m);
 });
 
-test("the git owner search counts literal hits in src and scripts and never in tests", () => {
-  const repo = gitRepo({ kind: "ci-friction-owner-search" });
+test("the git owner search counts literal hits in src and scripts and never in tests", (t) => {
+  const repo = gitRepo({ kind: "ci-friction-owner-search", scope: t });
   mkdirSync(join(repo.dir, "src", "lib"), { recursive: true });
   mkdirSync(join(repo.dir, "scripts"), { recursive: true });
   mkdirSync(join(repo.dir, "test"), { recursive: true });
@@ -176,8 +177,61 @@ test("the git owner search counts literal hits in src and scripts and never in t
   assert.deepEqual(search.filesContaining("no file says this"), []);
   assert.equal(search.fileExists("src/lib/a.ts"), true);
   assert.equal(search.fileExists("src/lib/gone.ts"), false);
+  assert.deepEqual(search.testFilesContaining!("no suite says this"), []);
   const broken = gitCiFrictionOwnerSearch(() => { throw Object.assign(new Error("fatal: not a git repository"), { status: 128 }); });
   assert.throws(() => broken.filesContaining("x"), /not a git repository/, "a real git failure is not an empty owner set");
+  const failedGrep = gitCiFrictionOwnerSearch((args) => {
+    if (args[0] === "grep") throw Object.assign(new Error("cannot read tree"), { status: 1, stderr: "cannot read tree" });
+    return repo.git(...args);
+  }, "HEAD");
+  assert.throws(() => failedGrep.testFilesContaining!("x"), /cannot read tree/);
+});
+
+test("CI friction remedy proof reuses an existing owner-importing suite", (t) => {
+  const repo = gitRepo({ kind: "ci-friction-proof-suite", scope: t });
+  const gate = "census-check";
+  const owner = "scripts/census-precheck.mjs";
+  const suite = "test/rules/checks-the-census.test.ts";
+  for (const dir of [".github/workflows", "scripts", "test/fixtures", "test/rules", "state"]) {
+    mkdirSync(join(repo.dir, dir), { recursive: true });
+  }
+  writeFileSync(join(repo.dir, "package.json"), JSON.stringify({ imports: { "#scripts/*": "./scripts/*" } }));
+  writeFileSync(join(repo.dir, ".github/workflows/ci.yml"), `name: ci\non: [pull_request]\njobs:\n  ${gate}:\n    runs-on: ubuntu-latest\n    steps:\n      - run: node ${owner}\n`);
+  writeFileSync(join(repo.dir, owner), "export const count = 1;\n");
+  writeFileSync(join(repo.dir, "test/a-census-types.test.ts"), `import type { count } from "#${owner}";\n`);
+  const ownerImport = `import { count } from "#${owner}";\nvoid count;\n`;
+  writeFileSync(join(repo.dir, "test/fixtures/a-census-fixture.test.ts"), ownerImport);
+  writeFileSync(join(repo.dir, suite), ownerImport);
+  repo.git("add", ".");
+  repo.git("commit", "-qm", "seed workflow, owner and proof suite");
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  writeFileSync(join(repo.dir, "test/a-census-untracked.test.ts"), ownerImport);
+
+  const landed: string[][] = [];
+  const deps: GardenerDeps = {
+    stateDir: join(repo.dir, "state"), repoRoot: repo.dir, seed: 1, clock: clockFromMillisFn(() => NOW),
+    openWorkspace: () => ({ root: repo.dir, branch: "ci-friction-proof", dispose: () => {},
+      land: ({ paths }) => (landed.push(paths), "https://github.com/acme/remudero/pull/1") }),
+    log: () => {},
+  };
+  const sources: CiFrictionGardenSources = {
+    ledgerRecords: () => [],
+    gateFireRates: () => ({ status: "measured", prsScanned: 9, neverFired: [], alwaysFired: [], gates: [
+      { gate, prs: 9, runs: 12, redRuns: 12, refusals: 12, repaired: 12, overridden: 0, minutes: 300, redMinutes: 300, redPrs: 9 },
+    ] }),
+    planState: () => ({ tasks: [] }),
+    ownerSearch: gitCiFrictionOwnerSearch((args) => repo.git("-c", "color.grep=always", ...args)),
+    mintTaskId: () => "W1-T99991",
+  };
+  const pass = runGarden(ciFrictionGardenSpec(deps, sources), deps);
+  assert.equal(pass.prUrl, "https://github.com/acme/remudero/pull/1");
+  assert.equal(landed.length, 1);
+  const [shard] = landed[0]!;
+  const task = loadPlanFromYaml(readFileSync(join(repo.dir, shard!), "utf8"), shard!).tasks[0]!;
+  assert.deepEqual(task.files, [owner, suite]);
+  assert.ok(task.note?.includes(`Add the remedy proof to the existing suite ${suite}.`));
+  assert.equal(task.band_meaning, "span");
+  assert.match(task.acceptance?.[0]?.proof ?? "", /^unit test: W1-T99991: /);
 });
 
 test("plan-history reads batch into one walk each and time a filing, a retirement and a merge", () => {
