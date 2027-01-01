@@ -292,6 +292,12 @@ test("W1-T2999: a branch advanced by another writer is left alone", async () => 
         if (command[0] === "worktree") return "";
         if (command[0] === "rebase") return "";
         if (command[0] === "rev-parse" && command[1] === "HEAD") return "rebased-head\n";
+        if (command[0] === "rev-parse" && command[1] === "refs/remotes/origin/main") return "main-head\n";
+        if (command[0] === "merge-base" && command[1] === "--is-ancestor") return "";
+        if (command[0] === "merge-base") return "base-head\n";
+        if (command[0] === "diff") return command.at(-1) === "main-head" ? "main.txt\0" : "branch.txt\0";
+        if (command[0] === "ls-tree") return "100644 blob preserved-blob\tbranch.txt\0";
+        if (command[0] === "rev-list") return "1\n";
         if (command[0] === "push") throw new Error("stale lease");
         throw new Error(`unexpected git command: ${command.join(" ")}`);
       },
@@ -342,6 +348,12 @@ test("W1-T2999: the git rebase helper verifies that a successful push actually m
         if (command[0] === "worktree") return "";
         if (command[0] === "rebase") return "";
         if (command[0] === "rev-parse" && command[1] === "HEAD") return "rebased-head\n";
+        if (command[0] === "rev-parse" && command[1] === "refs/remotes/origin/main") return "main-head\n";
+        if (command[0] === "merge-base" && command[1] === "--is-ancestor") return "";
+        if (command[0] === "merge-base") return "base-head\n";
+        if (command[0] === "diff") return command.at(-1) === "main-head" ? "main.txt\0" : "branch.txt\0";
+        if (command[0] === "ls-tree") return "100644 blob preserved-blob\tbranch.txt\0";
+        if (command[0] === "rev-list") return "1\n";
         if (command[0] === "push") return "";
         if (command[0] === "ls-remote") return "some-other-head\trefs/heads/run-W1-T2999-1789036344804\n";
         throw new Error(`unexpected git command: ${command.join(" ")}`);
