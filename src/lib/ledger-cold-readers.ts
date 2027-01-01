@@ -252,7 +252,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/verdict-calibration.ts": "ledgerUnion",
     "src/lib/wipe-test.ts": "readWipeTestPairRowsAsync",
     "src/lib/workstreams-view.ts": "loadLegacy",
-    "src/run-task.ts": "prOwnerRecoverCommonPorts followupLedgerUnionNdjson reapBranchesCommand reservationReapJournal " +
+    "src/run-task.ts": "prOwnerRecoverCommonPorts followupLedgerUnionNdjson reservationReapJournal " +
       "readRetroTriggerLedger triageClaimSweepForPass wipeTestSandboxFetchDurations " +
       "projectDispatchLedgerRow grepAnchorTrue rowsWithArchivedVerifyHumanVerdicts " +
       "rowsWithArchivedVerifyHumanVerdictsAsync skillEffectivenessCommand skillLifecycleCommand run " +

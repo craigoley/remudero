@@ -4,7 +4,7 @@
  * `planBranchReap`'s (`src/lib/status.ts`) `deletable` predicate is
  * `prState === "merged" || prState === "closed" || (prState === "none" && tipInMain)`. Measured
  * against a COMPLETE PR corpus read (`gh api --paginate`, 2,233 rows) on 2026-08-24: of 74
- * branches the fleet's own dry run (`rmd reap-branches`, `reapBranchesCommand` in
+ * branches the fleet's own dry run (`rmd reap-branches`, `reapBranchesCommandAsync` in
  * `src/run-task.ts`) reported held "because no PR", 41 actually have a PR head this predicate
  * would call deletable (17 merged, 24 closed-unmerged) — because `prState` came from a
  * DATE-DESCENDING PAGINATED WALK CAPPED AT 8 PAGES (800 rows), and an old PR outside that window
@@ -24,7 +24,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { planBranchReap, type BranchFacts } from "#src/lib/status.js";
-import { DECLARED_BRANCH_GUARDS, reapBranchesCommand } from "#src/run-task.js";
+import { DECLARED_BRANCH_GUARDS, reapBranchesCommandAsync } from "#src/run-task.js";
 
 const f = (name: string, over: Partial<BranchFacts> = {}): BranchFacts => ({
   name,
@@ -63,7 +63,7 @@ test("prState 'none' paired with an unreadable tip is held and ALSO flagged unde
 
 // ── CLAIM: a merged PR outside the bulk paginated window is classified from a complete read ────
 
-test("a merged PR head the bulk paginated walk missed is found by the per-head follow-up and reported deletable", () => {
+test("a merged PR head the bulk paginated walk missed is found by the per-head follow-up and reported deletable", async () => {
   const exec = (cmd: string, args: string[]): string => {
     if (args[0] === "ls-remote") return "a1\trefs/heads/main\nb2\trefs/heads/old-merged-outside-window\n";
     if (args[0] === "for-each-ref") return args.includes("--merged=origin/main") ? "origin/main\n" : "origin/main\ta1\t1\norigin/old-merged-outside-window\tdeadbeef00\t1\n";
@@ -88,7 +88,7 @@ test("a merged PR head the bulk paginated walk missed is found by the per-head f
   console.log = (...a: unknown[]) => void out.push(a.map(String).join(" "));
   let code: number;
   try {
-    code = reapBranchesCommand([], { exec });
+    code = await reapBranchesCommandAsync([], { exec });
   } finally {
     console.log = realLog;
   }
@@ -100,7 +100,7 @@ test("a merged PR head the bulk paginated walk missed is found by the per-head f
 
 // ── CLAIM: an unreadable local ref does not silently become "commits not in main" ──────────────
 
-test("an origin ref never fetched on this checkout is reported undetermined, never a decided 'not in main'", () => {
+test("an origin ref never fetched on this checkout is reported undetermined, never a decided 'not in main'", async () => {
   const exec = (cmd: string, args: string[]): string => {
     if (args[0] === "ls-remote") return "a1\trefs/heads/main\nb2\trefs/heads/never-fetched\n";
     if (cmd === "gh") return ""; // confirmed no PR anywhere — bulk walk AND per-head follow-up both empty
@@ -119,7 +119,7 @@ test("an origin ref never fetched on this checkout is reported undetermined, nev
   console.log = (...a: unknown[]) => void out.push(a.map(String).join(" "));
   let code: number;
   try {
-    code = reapBranchesCommand([], { exec });
+    code = await reapBranchesCommandAsync([], { exec });
   } finally {
     console.log = realLog;
   }
@@ -158,7 +158,7 @@ test("protection is evaluated first and wins outright, even over a merged PR hea
 
 // ── CLAIM: the manifest still prints sha with name on stdout, and the run still deletes nothing ─
 
-test("the manifest prints sha with name for every deletable branch, and the run issues no delete call", () => {
+test("the manifest prints sha with name for every deletable branch, and the run issues no delete call", async () => {
   const calls: string[][] = [];
   const exec = (cmd: string, args: string[]): string => {
     calls.push([cmd, ...args]);
@@ -181,7 +181,7 @@ test("the manifest prints sha with name for every deletable branch, and the run 
   console.log = (...a: unknown[]) => void out.push(a.map(String).join(" "));
   let code: number;
   try {
-    code = reapBranchesCommand([], { exec });
+    code = await reapBranchesCommandAsync([], { exec });
   } finally {
     console.log = realLog;
   }

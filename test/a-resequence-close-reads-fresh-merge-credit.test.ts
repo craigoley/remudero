@@ -20,7 +20,7 @@ import {
   type OpenPrView,
   type SweepDeps,
 } from "#test/helpers/sweep-test.js";
-import { buildOpenPrViews, DECLARED_BRANCH_GUARDS, keepReversiblyClosedHeads, reapBranchesCommand } from "#src/run-task.js";
+import { buildOpenPrViews, DECLARED_BRANCH_GUARDS, keepReversiblyClosedHeads, reapBranchesCommandAsync } from "#src/run-task.js";
 
 const NOW = Date.parse("2026-09-27T15:12:50.591Z");
 const PR_NUMBER = 7465;
@@ -221,7 +221,7 @@ test("W1-T4633: a PR the resequence row does close keeps its head branch through
     const calls: string[][] = [];
     const output: string[] = [];
     console.log = (...args: unknown[]) => void output.push(args.map(String).join(" "));
-    const code = reapBranchesCommand(["--prune"], { exec: reapExec(calls), ledgerPath: sweep.ledgerPath });
+    const code = await reapBranchesCommandAsync(["--prune"], { exec: reapExec(calls), ledgerPath: sweep.ledgerPath });
     console.log = realLog;
     assert.equal(code, 0);
     const deletes = calls.filter((c) => c[1] === "push" && c.includes("--delete")).flat();
