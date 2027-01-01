@@ -52,6 +52,8 @@ export const CODEX_TRIALS_KEY = "codex_trials";
 export const MODEL_TRIAL_RESULT_STEP = "model_trial.result" as const;
 /** One task both models of a trial built in sealed copies (model-trial-builds.ts). */
 export const MODEL_TRIAL_BUILD_STEP = "model_trial.build_pair" as const;
+/** Marks a build that went on from a handed draft (handed-start.ts). Named here because that module loads too much for this one. */
+export const HANDED_START_STEP = "implement.handed_start" as const;
 /** The share of tasks the baseline keeps once the candidate is the default: enough to see harm, and to roll back on it. */
 export const HOLDOUT_BASELINE_SHARE = 0.25;
 /** The most of an arm's work another model may have answered, and the least whose served model must be known, for the trial to
@@ -519,7 +521,7 @@ export function armDelivery(arm: Pick<ModelTrialArmResult, "calls" | "servedOthe
 
 /** The ledger steps {@link evaluateModelTrial} reads. */
 export const MODEL_TRIAL_STEPS: readonly string[] = ["worker.assignment", "worker.attempt", "fix.dispatch", "fix.retrigger",
-  "pr.opened", "verdict", "verdict.merged", "pr.terminal", MODEL_TRIAL_BUILD_STEP];
+  "pr.opened", "verdict", "verdict.merged", "pr.terminal", MODEL_TRIAL_BUILD_STEP, HANDED_START_STEP];
 
 /** One trial's result as of `nowMs`, over a whole ledger union, from the stage it had reached. Pure: the same inputs give
  *  the same result. */
@@ -529,6 +531,9 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
   const stamp = (row: Row): number => Date.parse(text(row.ts) ?? "");
   const lastEntry = Math.min(Date.parse(d.stopOn) + DAY_MS, handedOver ? Date.parse(handedOver.at) : Infinity);
   const ordered = rows.filter((row) => stamp(row) >= Date.parse(trial.startedOn) && stamp(row) <= nowMs).sort((a, b) => stamp(a) - stamp(b));
+  // W1-T20436: a build that held a half-finished draft says little about its model, so its task is in neither arm.
+  const handed = new Set(ordered.filter((row) => row.step === HANDED_START_STEP && row.outcome === "used")
+    .map((row) => experimentTaskIdentity(text(row.task_id))));
   const tasks = new Map<string, TrialTask>();
   const attempts = new Map<string, Row>();
   const pullTask = new Map<string, string>();
@@ -542,7 +547,7 @@ export function evaluateModelTrial(rows: readonly Row[], trial: ModelTrial, nowM
       if (id) attempts.set(id, row);
       continue;
     }
-    if (row.step !== "worker.assignment" || !task) continue;
+    if (row.step !== "worker.assignment" || !task || handed.has(task)) continue;
     const assignment = record(row.worker_assignment);
     const drawn = record(record(assignment.routing).model_trial);
     const away = elsewhereArm(task, assignment, trial);

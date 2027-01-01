@@ -81,10 +81,11 @@ import type { ChildEntryStoreOptions } from "../../lib/child-entry-argv.js";
 import { bindCanonicalCoreCriteria, bindCanonicalOpsCriteria, partitionAcceptanceCriteria, previousRefusedOpen, bodyWithInconclusiveProofAtOpen, defaultProofRunnerAsync, failingWithoutLeftOutFiles, keepSuiteProofPasses, openPullRequestCheckedAsync, PrOpenRefusedError, proposeStaleProofReplacement, readOtherOpenPrForTask, recordRefusedPrOpen, type CanonicalOpsCriteriaAtOpen, type AsyncOpenPullRequestProofRunner, type OpenPrJsonReader, type OpenPullRequestProofRunner } from "../../lib/pr-open.js";
 import { createPlanPrRest, probeExistingPlanPr } from "../../lib/plan-pr-emitter.js";
 import { brokenOlderTests, buildMayAskForTests, buildTestsToAskFor } from "../../lib/build-test-scope.js";
+import { HANDED_START_STEP, handedStartBranch, handedStartPrompt, readHandedStart, removeHandedStart, startInBuild, type HandedStart, type StartInBuild } from "../../lib/handed-start.js";
 import { buildScopeSourceCommit, findTaskShard, isUngrantableInstrumentPath, requestOpsScopeAmendment, requestScopeAmendment, readBuildScopeRecovery, saveBuildScopeRecovery, scopeRecoveryNotes, keepScopeRecoveryNotes, restoreBuildScopeRecovery, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentWritePorts } from "../../lib/proof-amendment.js";
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger } from "../../lib/ledger.js";
-import { cloneIntegrityPreflight, repairMissingObjects } from "../../lib/clone-integrity.js";
+import { cloneIntegrityPreflight, lastStoreScan, neededRefsReadable, repairMissingObjects, scanStoreWhenDue } from "../../lib/clone-integrity.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
 import { resolveReleasedIds, type ReleaseReaders } from "../../lib/drain.js";
 import { cashTrialEligible, cashTrialModelFor, cashTrialModels, cashTrialPolicy, cashTrialSpawnFields, decideCashTrial, readCashTrialReadiness } from "../../lib/cash-trial.js";
@@ -140,7 +141,7 @@ import { classifyGhFailure, projectPlan, readLedgerLines, type GitHub, type GhFa
 import { DEFAULT_SWEEP_POLICY } from "../../lib/sweep.js";
 import { buildFixProgressInput, terminalStateReason, type ActionableGateFailure, type CiFailure, type FixDispatchSnapshot, type FixSuperseded, type LiveStateResult, type MergeConflictEvidence, type OpenPrView, type RollupCheckEntry, type ProofDiscriminationEvidence, type RedBaseRefreshFacts, type SweepDeps, type RegistrationChange, trackRepairLadder, type FixRoundBranchClaim } from "../../lib/sweep.js";
 import { classifyNoPrShape } from "../../lib/fix-rung-classify.js";
-import { readClaudeProviderCapacity, DEFAULT_PRUNE_GRACE_MS, JUDGE_SHADOW_TRIAL_ID, appendQuestion, ghJson, parseDecisionRequest, parseLearningsUsed, parseSkillsUsed, parseWorkerPapercuts, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, spawnWorker, cacheTokenLedgerFields, capStderrExcerpt, STDERR_EXCERPT_CAP, noPrReportExcerpt, withoutPapercutDeclarations, listRegisteredWorktrees, readRunLock, workerLedgerFields, workerTranscript, resolveCommitAssignment, linkWorktreeNodeModules, reprovisionWorktreeDependencies, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreesDir, writeRunLock, runLockRecord, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, type RunLockInfo, type WorkerRulePullMeta, type SpawnWorkerArgs, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, deliverOperatorAnswerToRunningWorker, workerContinuation, renderTaskInputAnswer, taskInputAnswerWithLedger } from "../../lib/worker.js";
+import { readClaudeProviderCapacity, DEFAULT_PRUNE_GRACE_MS, JUDGE_SHADOW_TRIAL_ID, appendQuestion, ghJson, parseDecisionRequest, parseLearningsUsed, parseSkillsUsed, parseWorkerPapercuts, parseQuestion, parseReconReport, parseReport, pruneStaleRuns, reapStaleWorktrees, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, harnessOwnsGitFor, IMPLEMENT_CASH_TOOLS, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, cashFallbackRefusal, runAdhocLaneReapRung, spawnWorker, cacheTokenLedgerFields, capStderrExcerpt, STDERR_EXCERPT_CAP, noPrReportExcerpt, withoutPapercutDeclarations, listRegisteredWorktrees, readRunLock, workerLedgerFields, workerTranscript, resolveCommitAssignment, linkWorktreeNodeModules, reprovisionWorktreeDependencies, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreesDir, writeRunLock, runLockRecord, WorktreeBaseStaleError, WorktreeNodeModulesRefusedError, detectWorktreeBaseUncheckableStreak, WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND, WORKTREE_CATCH_UP_ATTEMPTS, type RunLockInfo, type WorkerRulePullMeta, type SpawnWorkerArgs, type RegisteredWorktree, type WorkerResult, type WorktreeReapSummary, WorkerStateTracker, DEFAULT_WORKER_QUIET_FLOOR_MS, type WorkerState, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, deliverOperatorAnswerToRunningWorker, workerContinuation, renderTaskInputAnswer, taskInputAnswerWithLedger } from "../../lib/worker.js";
 import { QuietRoundEndedError, createQuietBoundHistory, guardSpawnWithQuietWatchdog, productionQuietWorkerJudge, quietHistoryOptions, runQuietWorkerWatchdog, type QuietBoundHistory, type QuietWorkerJudge } from "../../lib/quiet-worker-watchdog.js";
 import { isCodexWorkerOutputLimitError } from "../../lib/worker-provider.js";
 import { type AddedTestAliasRewrite, type TestAliasRewriter } from "../../lib/added-test-alias-rewrite.js";
@@ -3111,9 +3112,52 @@ function refreshManagedCheckout(
     throw new ManagedCheckoutRefreshRefusedError(`could not acquire ${lockPath} (${String((error as Error)?.message ?? error)})`);
   }
   // Async, so a fetch over a slow origin never holds the daemon loop (2026-10-08 profile: 20.1 s and 29.5 s blocks).
-  const git = async (...args: string[]) => (await execFilePromise("git", ["-C", repoDir, ...args], { encoding: "utf8" })).stdout.trim();
-  return refreshHeldManagedCheckout(repoDir, () => lock.release(), log, runInstall, git, hasDependencies, integrity);
+  const run = async (args: string[], timeout?: number) => (await execFilePromise("git", ["-C", repoDir, ...args], { encoding: "utf8", timeout })).stdout.trim();
+  return refreshHeldManagedCheckout(repoDir, () => lock.release(), log, runInstall, (...args) => run(args), hasDependencies, storeScanPath(lockPath), integrity,
+    (...args) => run(args, DEGRADED_CATCH_UP_GIT_MS));
 }
+
+/** BACKSTOP for one git call of {@link catchUpDegradedBase}, the same bound as the repair's own fetch. */
+const DEGRADED_CATCH_UP_GIT_MS = 120_000;
+
+/**
+ * W1-T20407: brings refs/remotes/origin/main up to the remote's main while other refs of the store are damaged. Returns why it could not, else
+ * undefined. The usual `fetch origin` may prune or delete a damaged ref, so this one receives objects and moves no ref. Git ends such a fetch with an
+ * error whenever ANY ref is broken, although main's objects arrived: what the store holds decides, never the exit code. The tracking ref moves last,
+ * and only to a commit whose new objects can all be read.
+ */
+async function catchUpDegradedBase(
+  git: (...args: string[]) => Promise<string>, log: (step: string, extra?: Record<string, unknown>) => void,
+): Promise<string | undefined> {
+  const tracking = "refs/remotes/origin/main";
+  let fetchFailure = "";
+  try {
+    for (let attempt = 1; ; attempt++) {
+      fetchFailure = "";
+      const from = await git("rev-parse", "--verify", `${tracking}^{commit}`);
+      const head = (await git("ls-remote", "--exit-code", "origin", "refs/heads/main")).split(/\s+/)[0];
+      if (head === from) return undefined;
+      if (attempt > WORKTREE_CATCH_UP_ATTEMPTS) return `main moved on ${WORKTREE_CATCH_UP_ATTEMPTS} times during the catch-up`;
+      try {
+        await git("-c", "maintenance.auto=false", "-c", "gc.auto=0", "fetch", "--quiet", "--no-prune", "--no-prune-tags", "--no-tags",
+          "--no-auto-maintenance", "--no-write-fetch-head", "--no-recurse-submodules", "--refmap=", `--negotiation-tip=${tracking}`, "origin", "refs/heads/main");
+      } catch (error) {
+        // Not yet a refusal: the read below says whether main's objects arrived, and this reason is named if they did not.
+        fetchFailure = ` (${String((error as Error)?.message ?? error)})`;
+      }
+      const absent = await git("rev-list", "--objects", "--missing=print", "--quiet", head, `^${from}`);
+      if (absent) return `objects of main ${head} are missing: ${absent.slice(0, 512)}${fetchFailure}`;
+      // The old value makes this a compare-and-swap: a ref another fetch moved meanwhile is left alone.
+      await git("update-ref", tracking, head, from);
+      log("worktree.base_caught_up", { from, to: head, attempt });
+    }
+  } catch (error) {
+    // The caller names this reason; the base keeps the commit it had, and the currency check of the worktree add still judges it.
+    return `${String((error as Error)?.message ?? error)}${fetchFailure}`;
+  }
+}
+
+const storeScanPath = (lockPath: string): string => `${lockPath.replace(/\.lock$/, "")}.object-scan.json`;
 
 export async function waitForManagedCheckout(
   host: Pick<RunTaskHelperHost, "execFilePromise">, repoDir: string, lockPath: string,
@@ -3122,6 +3166,8 @@ export async function waitForManagedCheckout(
   integrity?: ManagedCheckoutIntegrity,
 ): Promise<ManagedCheckoutRefresh> {
   try {
+    // W1-T20453: minutes long, so never under the lock every build waits for.
+    if (integrity) await scanStoreWhenDue(repoDir, storeScanPath(lockPath), { ...integrity, log });
     return await waitOutLockHolders(
       () => refreshManagedCheckout(host, repoDir, lockPath, log, install, escalate, integrity),
       isManagedCheckoutLockBusy,
@@ -3141,25 +3187,37 @@ async function refreshHeldManagedCheckout(
   runInstall: (repoDir: string) => void | Promise<void>,
   git: (...args: string[]) => Promise<string>,
   hasDependencies: boolean,
-  integrity?: ManagedCheckoutIntegrity,
+  scanPath: string,
+  integrity: ManagedCheckoutIntegrity | undefined,
+  boundedGit: (...args: string[]) => Promise<string>,
 ): Promise<ManagedCheckoutRefresh> {
   const skip = (reason: string): Extract<ManagedCheckoutRefresh, { kind: "skipped" }> => {
     log("managed_checkout.refresh_skipped", { reason });
     return { kind: "skipped", reason, release };
   };
+  const scrub = integrity?.scrub ?? ((text: string) => text);
+  const incomplete = async (reason: string): Promise<ManagedCheckoutRefresh> => {
+    const behind = await catchUpDegradedBase(boundedGit, log);
+    return { ...skip(behind === undefined ? reason : `${reason}; main was not caught up: ${scrub(behind)}`), integrityIncomplete: true };
+  };
   try {
     const neededRefs = integrity?.neededRefs ?? ["refs/remotes/origin/main"];
-    const reading = await cloneIntegrityPreflight(repoDir, { ...integrity, neededRefs });
-    if (reading.kind !== "clean") {
-      const scrub = integrity?.scrub ?? ((text: string) => text);
-      if (reading.kind === "unreadable") throw new Error(scrub(reading.reason));
-      const repaired = await repairMissingObjects(reading, { ...integrity, neededRefs, log });
-      if (repaired.kind === "unreadable") throw new Error(scrub(repaired.reason));
-      if (repaired.kind === "missing") {
-        const affected = neededRefs.filter((ref) => repaired.unreadRefs.includes(ref) || repaired.byRef.some((group) => group.ref === ref));
-        if (affected.length) throw new Error(`Git objects still missing or unreadable for ${affected.join(", ")}: ${scrub(repaired.reason)}`);
-        return { ...skip(`Git objects still missing elsewhere in ${repaired.store}: ${scrub(repaired.reason)}`),
-          integrityIncomplete: true };
+    if (await neededRefsReadable(repoDir, neededRefs, integrity)) {
+      const scan = await lastStoreScan(scanPath);
+      if (scan && scan.kind !== "clean") {
+        return await incomplete(`Git objects ${scan.kind === "missing" ? "still missing elsewhere" : "unreadable elsewhere"} in ${repoDir}: ${scan.reason}`);
+      }
+    } else {
+      const reading = await cloneIntegrityPreflight(repoDir, { ...integrity, neededRefs });
+      if (reading.kind !== "clean") {
+        if (reading.kind === "unreadable") throw new Error(scrub(reading.reason));
+        const repaired = await repairMissingObjects(reading, { ...integrity, neededRefs, log });
+        if (repaired.kind === "unreadable") throw new Error(scrub(repaired.reason));
+        if (repaired.kind === "missing") {
+          const affected = neededRefs.filter((ref) => repaired.unreadRefs.includes(ref) || repaired.byRef.some((group) => group.ref === ref));
+          if (affected.length) throw new Error(`Git objects still missing or unreadable for ${affected.join(", ")}: ${scrub(repaired.reason)}`);
+          return await incomplete(`Git objects still missing elsewhere in ${repaired.store}: ${scrub(repaired.reason)}`);
+        }
       }
     }
     await integrity?.prepareHealthyStore?.();
@@ -5507,6 +5565,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   /** W1-T10752: main's merge into the restored checkpoint; unresolved paths gate the pre-open check. */
   let restoredReconcile: { mainSha: string; paths: string[]; merged?: true } | undefined;
   let reopenedRefusedBuild = false;
+  let handedStart: HandedStart | undefined;
+  let draft: StartInBuild | undefined;
   let reconcilePrompt = "";
   let modePrompt = "\nMode: STARTING FRESH. No checkpoint of earlier work was restored into your worktree.\n";
   /** W1-T10752: the install-input hash `node_modules` was last provisioned for. Set once the worktree exists. */
@@ -6167,6 +6227,18 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         return { taskId, runId, merged: false, costUsd, verdict: "no_pr" };
       }
     }
+    // Work that this task's own builds saved is newer than a start, so a start serves the first build alone.
+    if (!checkpoint && !scopeRecovery) {
+      try {
+        handedStart = await readHandedStart(taskId, task.files ?? [], (args) => hostWorktreeGitAsync(worktreePath, args));
+        if (handedStart?.outcome === "ready") {
+          draft = startInBuild(handedStart, (args) => hostWorktreeGit(worktreePath, args), (row) => log(HANDED_START_STEP, row));
+        } else if (handedStart) log(HANDED_START_STEP, { ...handedStart, source_head_sha: handedStart.headSha });
+      } catch (error) {
+        // deliberate: a start that can't be read costs the draft, never the build.
+        log(HANDED_START_STEP, { outcome: "unread", branch: handedStartBranch(taskId), error: String((error as Error)?.message ?? error) });
+      }
+    }
     let scopeRecoveryPrompt = "";
     if (restoredCheckpoint) {
       // Any saved build stays unused: the checkpoint holds what a later run made of it, or is a finished build.
@@ -6516,7 +6588,16 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, BRANCH_NAME_CONTRACT_PART,
       SELF_FORECAST_REPORT_CONTRACT, PAPERCUT_REPORT_CONTRACT,
     ].join("\n");
-    const prompt = `${renderedImplementPrompt}${reconcilePrompt}${modePrompt}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
+    const promptInMode = (mode: string): string =>
+      `${renderedImplementPrompt}${reconcilePrompt}${mode}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
+    let prompt = promptInMode(modePrompt);
+    /** A handed draft enters the worktree only once a worker of the lab that wrote it is chosen, so the prompt follows the route. */
+    const promptForRoute = ({ provider }: { provider: WorkerProviderId }): string => {
+      const draftIsIn = draft?.routedTo(provider) === true;
+      if (draftIsIn) reprovisionInstallIfDrifted("handed_start");
+      prompt = promptInMode(draftIsIn && handedStart?.outcome === "ready" ? handedStartPrompt(handedStart) : modePrompt);
+      return prompt;
+    };
     // W1-T12152: the assignment's prompt revision hashes this template, never the filled prompt above.
     const implementTemplate = implementPromptTemplate(harnessOwnsGit, implementContractTail);
     assertProvenance(prompt); // throws ProvenanceError on any uncited CONTEXT claim
@@ -6631,7 +6712,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         if (pushRefusedForSecret(error)) keepUnpushedRunHead("restart_checkpoint", { cause: "secret-refused", built: atPreopen });
         return { taskId, runId, merged: false, costUsd, verdict: "no_pr" };
       }
-      const headSha = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
+      const headSha = (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim();
       for (const row of freshnessYieldRows({ waitingOn, branch, headSha, undeclared, omittedScratch,
         ...(freshness ? { freshness: { oldSha: freshness.oldSha, newSha: freshness.newSha } } : { recycle }) })) {
         const fields = { ...row.fields, ...(atPreopen ? { resume_phase: "preopen" } : {}) };
@@ -6648,6 +6729,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const lunaFirst = lunaCanary?.arm === "luna" && lunaCanaryAttempts++ === 0 && attemptMount === implementMount;
       const kimiFirst = kimiCanary?.arm === "kimi" && kimiCanaryAttempts++ === 0 && attemptMount === implementMount;
       let lunaStart: string | undefined;
+      const withFindings = (text: string): string => findings
+        ? `${text}\n\n## DIAGNOSE FINDINGS (a prior evidence-only worker's report — read before ` +
+          `trying again; do NOT repeat the same failing approach blind)\n${findings}`
+        : text;
       impl = await accountImplement(
         // `spawn` (opts.spawn ?? spawnWorker), as for recon, not the raw import: identical in production, and it lets tests drive
         // the implement dispatch (W1-T105's post-PR-open harvest is otherwise unreachable).
@@ -6677,10 +6762,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
               onDecision: (reason: string) => { lunaStart = reason; } } } : {}),
           // W1-T7B: a diagnose-informed attempt gets the same prompt plus the DIAGNOSE report verbatim, never an identical blind
           // retry (acceptance #1).
-          prompt: findings
-            ? `${prompt}\n\n## DIAGNOSE FINDINGS (a prior evidence-only worker's report — read before ` +
-              `trying again; do NOT repeat the same failing approach blind)\n${findings}`
-            : prompt,
+          prompt: withFindings(prompt),
+          ...(draft ? { promptFor: (route: { provider: WorkerProviderId }) => withFindings(promptForRoute(route)) } : {}),
         }),
       );
       const implHead = headProvenanceFields(worktreePath);
@@ -6775,7 +6858,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       } else {
         if (childBaseSha !== undefined) {
           ctx.buildTrialPair?.({ prompt, base: childBaseSha, maxTurns: implementMount.maxTurns, tools: [...IMPLEMENT_CLAUDE_TOOLS], ruleLookup },
-            restoredCheckpoint !== undefined || scopeRecoveryPrompt !== "");
+            restoredCheckpoint !== undefined || scopeRecoveryPrompt !== "" || draft !== undefined);
         }
         driverResult = await runDiagnoseThenRetry({
           fixProgressJudge: ctx.spawnInjected ? undefined : productionFixProgressJudge({ cwd: worktreePath, settingsFile, log }),
@@ -7866,6 +7949,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T4614: the head the PR opened at, joinable to its review and CI verdicts and to the assignment that wrote it.
     const openedHead = headProvenanceFields(worktreePath);
     log("pr.opened", { pr_url: prUrl, ...(saveKept ? { scope_save_kept: saveKept.reason } : {}), ...openedHead });
+    if (handedStart) {
+      await removeHandedStart(handedStart, (args) => hostWorktreeGitAsync(worktreePath, args)).then(
+        () => log(HANDED_START_STEP, { outcome: "removed", branch: handedStart!.branch, pr_number: prNumberFromRef(prUrl) }),
+        (error: unknown) => log(HANDED_START_STEP, { outcome: "kept", branch: handedStart!.branch, pr_number: prNumberFromRef(prUrl), error: String((error as Error)?.message ?? error) }));
+    }
     await host.ledgerRunPrBaseDistance(worktreePath, { pr_url: prUrl, branch, head_sha: openedHead.head_sha }, log, say);
     say(`PR: ${prUrl}`);
 

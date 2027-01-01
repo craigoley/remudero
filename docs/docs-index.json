@@ -2018,6 +2018,12 @@
       "grepHint": "Merged-task proof corrections: history and current rule"
     },
     {
+      "path": "docs/recon/one-turn-judge-reservation-bound.md",
+      "title": "One-turn judge calls: what a first-turn reservation costs, and whether a tighter bound is supported",
+      "summary": "Task W1-T19827. Research only: no runtime behaviour changes.",
+      "grepHint": "One-turn judge calls: what a first-turn reservation costs, and whether a tighter bound is supported"
+    },
+    {
       "path": "docs/recon/open-prs-rest-saved-producer-delta.md",
       "title": "Recon the saved open-prs-rest producer and cache delta before any scope amendment is drafted",
       "summary": "The sweep uses GitHub's changed-file list to decide whether a filing can enter the plan review lane.",

@@ -78,6 +78,10 @@ export interface DaemonMemoryFields {
   cg_events_oom_kill?: number;
   /** Present only when some cgroup file could not be read or parsed: `unreadable:<reason>`. */
   mem_cgroup?: string;
+  // allocator
+  /** MALLOC_ARENA_MAX in this process's environment, or `default` when unset: the fleet's launch tuning,
+   *  with no per-instance override. */
+  mem_malloc_arena_max: string;
   // workload
   active_workers: number;
   in_flight_reviews: number;
@@ -219,6 +223,7 @@ export function sampleDaemonMemory(sources: DaemonMemorySources): DaemonMemoryFi
     heap_size_limit_bytes: sources.heapStatistics().heap_size_limit,
     ...sampleProcSwap(read, sources.procStatusPath ?? "/proc/self/status"),
     ...sampleCgroupMemory(read, sources.cgroupRoot ?? "/sys/fs/cgroup"),
+    mem_malloc_arena_max: process.env.MALLOC_ARENA_MAX || "default",
     active_workers: workload.active_workers,
     in_flight_reviews: workload.in_flight_reviews,
     uptime_s: Math.round((sources.uptimeSeconds ?? (() => process.uptime()))()),

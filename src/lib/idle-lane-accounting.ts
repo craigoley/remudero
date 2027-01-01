@@ -382,7 +382,7 @@ export const IDLE_LANE_SUMMARY_WINDOW_MS = 60 * MS_PER_MINUTE;
  */
 export function idleLaneCauseForStep(
   step: string,
-  fields?: { state?: unknown; detail?: unknown; reason?: unknown; held_by?: unknown; control?: unknown },
+  fields?: { state?: unknown; detail?: unknown; reason?: unknown; held_by?: unknown; control?: unknown; enforced?: unknown; over_ceiling?: unknown },
 ): IdleLaneCause | undefined {
   switch (step) {
     case "dispatch.new_build_held":
@@ -407,9 +407,14 @@ export function idleLaneCauseForStep(
     case "daemon.admission_stood_down":
       return "claim_race";
     case "daemon.cost_governor":
+    // The daemon idles, dispatching nothing, while its usage stays unreadable past the bounded allowance.
+    case "daemon.headroom.degraded":
       return "capacity_headroom";
+    case "daemon.headroom":
+      // A usage reading is written on every poll. It holds a lane only when the limit is enforced and exceeded.
+      return fields?.enforced === true && fields.over_ceiling === true ? "capacity_headroom" : undefined;
     default:
-      return /headroom/.test(step) ? "capacity_headroom" : undefined;
+      return undefined;
   }
 }
 

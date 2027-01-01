@@ -156,6 +156,7 @@ const DEPLOY_DEPENDENCY_DECLARATIONS = new Set([
   "deploy/package.json",
   "deploy/package-lock.json",
   "deploy/Dockerfile",
+  "deploy/cloudflared/Dockerfile",
   ".nvmrc",
 ]);
 

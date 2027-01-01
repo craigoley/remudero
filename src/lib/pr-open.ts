@@ -14,8 +14,9 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { ledgerRowsFor } from "./ledger-union.js";
 import { openPrsRestArgs, prFilesRestArgs, type RestPullRow } from "./open-prs-rest.js";
 import { runnerConfigDigest } from "./dispatch-repair.js";
-import { loadPlan, type AcceptanceCriterion } from "./plan.js";
+import { loadPlan, parseTasksFromYaml, readBlobsAtRefAsync, type AcceptanceCriterion, type Task } from "./plan.js";
 import { escapeGrepLiteral, renderAcceptanceBlock } from "./plan-pr-emitter.js";
+import { resolveRepoLayout } from "./repo-layout.js";
 import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
 import { isIdenticalPrOpenRefusal, taskIdFromRunBranch } from "./status.js";
 import { FINISHED_BUILD_KEPT_NOTE, STALE_PROOF_AMENDMENT_STEP } from "./refusal-amendment.js";
@@ -921,11 +922,60 @@ export function partitionAcceptanceCriteria(criteria: readonly AcceptanceCriteri
   return { executable, priorCredit };
 }
 
+const { planDir: PLAN_DIR, planMonolith: PLAN_FILE } = resolveRepoLayout("", () => undefined);
+const PLAN_RECORDS_DIR = `${PLAN_DIR}/tasks.d`;
+const holdsPlanRecords = (path: string): boolean => path === PLAN_FILE || (dirname(path) === PLAN_RECORDS_DIR && /\.ya?ml$/.test(path));
+
+/**
+ * `taskId`'s record in the plan this checkout's commit holds, or undefined when no record has that id. Git finds the files that
+ * name the id in one search of the commit, so the thousands of other records are neither opened nor parsed. Whatever this cannot
+ * answer alone (no committed plan, a file git cannot read or the schema refuses, one id in two records) goes to the full load,
+ * which then answers or refuses in its own words.
+ */
+export async function filedTaskRecord(taskId: string, repoRoot: string, fullLoad = taskInWholePlan): Promise<Task | undefined> {
+  try {
+    const found = await recordsAtHead(taskId, repoRoot);
+    if (found !== undefined && found.length < 2) return found[0];
+  } catch (error) { void error; /* the full load reads the same record from the files and names what is wrong with it */ }
+  return fullLoad(taskId, repoRoot);
+}
+
+const taskInWholePlan = (taskId: string, repoRoot: string): Task | undefined =>
+  loadPlan(join(repoRoot, PLAN_FILE)).tasks.find((candidate) => candidate.id === taskId);
+
+/** Answers the task's record as it was read, or throws what that read threw, so each caller refuses in its own order. */
+type FiledTaskReader = () => Task | undefined;
+
+/** One awaited read of the record, for every step of an open to share. */
+async function readFiledTaskOnce(taskId: string, repoRoot: string): Promise<FiledTaskReader> {
+  const [read] = await Promise.allSettled([filedTaskRecord(taskId, repoRoot)]);
+  return () => {
+    if (read.status === "rejected") throw read.reason;
+    return read.value;
+  };
+}
+
+async function recordsAtHead(taskId: string, repoRoot: string): Promise<Task[] | undefined> {
+  const git = (args: readonly string[], input?: string, opts?: { maxBuffer?: number }): Promise<string> =>
+    hostWorktreeGitAsync(repoRoot, args, { input, maxBuffer: opts?.maxBuffer ?? PROOF_MAX_BUFFER });
+  if ((await git(["ls-tree", "--name-only", "HEAD", "--", PLAN_FILE])).trim() !== PLAN_FILE) return undefined;
+  let named: string;
+  try {
+    named = await git(["grep", "--files-with-matches", "--null", "--text", "--word-regexp", "--fixed-strings", "-e", taskId, "HEAD", "--", PLAN_FILE, PLAN_RECORDS_DIR]);
+  } catch (error) {
+    if ((error as { code?: unknown }).code !== 1) throw error;
+    named = ""; // git grep's own answer for no match
+  }
+  const paths = named.split("\0").map((name) => name.replace(/^HEAD:/, "")).filter(holdsPlanRecords);
+  return (await readBlobsAtRefAsync(git, "HEAD", paths))
+    .flatMap((text, at) => parseTasksFromYaml(text, paths[at]!, undefined, {}, "strict", "refuse"))
+    .filter((task) => task.id === taskId);
+}
+
 /** The review contract's truthy credits are context; only the remaining criteria may execute. */
 function filedCriteria(taskId: string, repoRoot: string, target?: SuiteRegistryTarget,
-  canonicalOps?: CanonicalOpsCriteriaAtOpen): { executable: AcceptanceCriterion[]; priorCredit: string } {
-  const plan = loadPlan(join(repoRoot, "plan", "tasks.yaml"));
-  const task = plan.tasks.find((candidate) => candidate.id === taskId);
+  canonicalOps?: CanonicalOpsCriteriaAtOpen, readTask: FiledTaskReader = () => taskInWholePlan(taskId, repoRoot)): { executable: AcceptanceCriterion[]; priorCredit: string } {
+  const task = readTask();
   let criteria = task?.acceptance ?? [];
   if (!task) {
     if (!canonicalOps) return reject(`run branch names ${taskId}, but that task is absent from the filed plan`);
@@ -1044,6 +1094,7 @@ export function openPullRequestChecked(
   /** W1-T4590: the repository this PR targets; proofs parse and run against ITS suite roots. */
   target?: SuiteRegistryTarget,
   canonicalOps?: CanonicalOpsCriteriaAtOpen,
+  readTask?: FiledTaskReader,
 ): string {
   const taskId = filedTaskIdFromRunBranch(branch);
   if (!taskId) {
@@ -1052,7 +1103,7 @@ export function openPullRequestChecked(
     return body;
   }
 
-  const { executable: criteria, priorCredit } = filedCriteria(taskId, repoRoot, target, canonicalOps);
+  const { executable: criteria, priorCredit } = filedCriteria(taskId, repoRoot, target, canonicalOps, readTask);
 
   const existingTrailer = extractTaskTrailerId(body);
   if (existingTrailer !== undefined && existingTrailer !== taskId) {
@@ -1137,6 +1188,7 @@ export async function prerunPullRequestProofs(
   target?: SuiteRegistryTarget,
   runProofAsync: AsyncOpenPullRequestProofRunner = defaultProofRunnerAsync,
   canonicalOps?: CanonicalOpsCriteriaAtOpen,
+  readTask?: FiledTaskReader,
 ): Promise<OpenPullRequestProofRunner> {
   const results = new Map<string, OpenPullRequestProofResult>();
   const key = (proof: string, mergeBase: string | undefined): string => `${mergeBase ?? "head-only"}\0${proof}`;
@@ -1150,7 +1202,7 @@ export async function prerunPullRequestProofs(
   let criteria: AcceptanceCriterion[];
   let mergeBase: string;
   try {
-    criteria = filedCriteria(taskId, repoRoot, target, canonicalOps).executable;
+    criteria = filedCriteria(taskId, repoRoot, target, canonicalOps, readTask).executable;
     mergeBase = mergeBaseFor(repoRoot, baseRef);
   } catch (err) {
     // NOT A SUCCESS: a refusal here (no such task, no criteria, no merge base) is one the sync open
@@ -1188,8 +1240,10 @@ export async function openPullRequestCheckedAsync(
   canonicalOps?: CanonicalOpsCriteriaAtOpen,
 ): Promise<string> {
   const pinned = snapshotOpsCriteria(canonicalOps);
-  const answer = await prerunPullRequestProofs(branch, repoRoot, baseRef, target, runProofAsync, pinned);
-  return openPullRequestChecked(body, branch, repoRoot, baseRef, answer, target, pinned);
+  const taskId = filedTaskIdFromRunBranch(branch);
+  const readTask = taskId ? await readFiledTaskOnce(taskId, repoRoot) : undefined;
+  const answer = await prerunPullRequestProofs(branch, repoRoot, baseRef, target, runProofAsync, pinned, readTask);
+  return openPullRequestChecked(body, branch, repoRoot, baseRef, answer, target, pinned, readTask);
 }
 
 /** W1-T5520: an open PR for this task that is NOT the run's own branch. `trailer` means only the body's
