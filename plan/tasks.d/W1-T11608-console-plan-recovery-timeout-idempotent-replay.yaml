@@ -42,7 +42,8 @@
   plan_refs: ["§7B"]
   files: [src/lib/client-request.ts, lib/rmd-control.ts, tests/plan-recovery-timeout.test.ts]
   priority: 6  # queue-judge-2026-12-03: No escalations or PRs; low waiting cost
-  status: queued
+  status: blocked
+  retirement: closed # operator asked 2026-12-31: built in the console repository by CONSOLE-T172: longer time limits, an unknown-outcome state and a replay of the same command
   # queue judge: priority=6 evidence=780e593c10fcc912
   attempts: 0
   note: "verify: human — acceptance tests are in remudero-console/tests/plan-recovery-timeout.test.ts. These proofs name the exact Console test titles; run and review them from that repository checkout."
