@@ -6,7 +6,7 @@ import { test } from "node:test";
 
 import { parseSync } from "@swc/core";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import type { LedgerRecord } from "#src/lib/ledger.js";
+import type { LedgerRecord } from "#src/lib/retro.js";
 import { buildFieldTrialsFlowSnapshot, projectFlowRow, readFieldTrialsLedger } from "#src/lib/field-trials-flow.js";
 import { parseGithubStore } from "#src/lib/field-trials-github.js";
 import { runGardenAsync } from "#src/lib/gardener.js";
