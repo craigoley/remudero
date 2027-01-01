@@ -277,7 +277,7 @@ import { closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSyn
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { inboxVerbViaServe, proposalVerdictInProcess, proposalVerdictViaServe, publishLocalServePort, resolveLocalServePort, retractLocalServePort } from "./lib/inbox-cli-serve.js";
 import { cpus as osCpus, homedir, hostname, loadavg as osLoadavg, tmpdir } from "node:os";
-import { basename, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
+import { basename, delimiter, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { ledgerDayRowsMemoSize, readWholeLedgerDayRows } from "./lib/ledger-day-rows.js";
 import { fileURLToPath } from "node:url";
 const GIT_UNTRACKED_FILES_ALL = "--untracked-files=all";
@@ -28024,6 +28024,11 @@ async function runInChildWithIntent(
   if (!mode.on) return inProcess("sweep.runChild.mode is not on");
   if (input.options.skipGitSync) return fallback("an explicit --plan is read literally; the run stays in-process");
   const start = seams.spawn ?? ((spawnInput, spawnPorts) => spawnRunChild(spawnInput, spawnPorts));
+  // Workers inherit PATH from the run child. Offer the installed launcher after existing tools.
+  const env = seams.ports?.env ?? process.env;
+  const path = env.PATH ?? "/usr/bin:/bin";
+  const installBin = join(resolveInstallRoot(input.config), "bin");
+  const childPath = path.split(delimiter).includes(installBin) ? path : [path, installBin].join(delimiter);
   const launched = await start({
     taskId: input.taskId, stateRoot: join(input.config.root, "state"), repoDir: input.repoDir, root: input.config.root,
     log: input.log, options: input.options,
@@ -28032,6 +28037,7 @@ async function runInChildWithIntent(
   }, {
     abort: { teardownMs: () => restartWorkHistory(readRestartHistoryLines(dirname(ledgerPathFor(input.config))), systemClock.now()).yieldCost.ms },
     ...seams.ports,
+    env: { ...env, PATH: childPath },
   });
   if (launched.started) return launched;
   // W1-T10000: an abandoned wait took no claim and wrote no spec; the next daemon dispatches it, never this one in-process.
