@@ -19,6 +19,8 @@
 # before review runs again.
 # R162: W1-T10955 (#25385) says main lowered a census baseline its branch had not touched, so a branch that is only behind is
 # charged a strike; W1-T17667 (#25416) inherits a test deletion from main that its round may not edit.
+# R170: both fix rounds of W1-T11158 (#25964; 02:18Z and 02:45Z on 2027-01-01) report the W1-T19822 credential test as an unresolved failure. #25958
+# repaired that test on main at 01:05Z, and the task's branch, as fetched here, does not contain the repair.
 id: P98
 title: 'A fix round verifies on a branch that lags main while CI judges the merged tree, so a census exact over main cannot be fixed in scope'
 status: open

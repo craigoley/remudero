@@ -11,7 +11,7 @@ test("W1-T20492 criterion 1: the runbook names neither the legacy retirer nor it
   assert.doesNotMatch(runbook, /retire-legacy-sweeper/);
 });
 
-test("W1-T20492 criterion 2: the installer paragraph names cache-reclaim.py and preserve-retire.py as the helpers it copies", () => {
+test("W1-T20510 criterion 1: the changed helper documentation matches the installer copy loop", () => {
   const paragraph = runbook.split("\n\n").find((block) => block.startsWith("The installer also installs "));
   assert.ok(paragraph, "the installer paragraph is present");
   assert.match(paragraph, /installs `cache-reclaim\.py` and `preserve-retire\.py` in both layouts\./);
@@ -19,7 +19,7 @@ test("W1-T20492 criterion 2: the installer paragraph names cache-reclaim.py and 
   assert.match(installer, /for name in cache-reclaim\.py preserve-retire\.py; do/);
 });
 
-test("W1-T20492 criterion 3: the runbook still documents the installer usage and that installs change no schedule", () => {
+test("W1-T20510 criterion 3: installer usage and schedule statements remain documented", () => {
   assert.match(runbook, /bash deploy\/mac\/install-janitor\.sh --shared`/);
   assert.match(runbook, /`--shared-root PATH` installs/);
   assert.match(runbook, /`--code-only` changes no crontab line, no launchd job/);
