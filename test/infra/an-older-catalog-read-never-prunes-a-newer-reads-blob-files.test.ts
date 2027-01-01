@@ -69,7 +69,7 @@ function stateDir(t: TestContext): { state: string; dir: string } {
 
 const tempName = (blob: string): string => `.${blob}.1.fixture.tmp`;
 
-test("W1-T14240 criterion 1: an older read that finishes last leaves the newer read's blob and an in-flight temporary file", async (t) => {
+test("W1-T20662 criterion 1: a newer read prunes an older blob while the delayed older read leaves the newer blob intact", async (t) => {
   const { state, dir } = stateDir(t);
   const up = remote();
   const olderBlob = up.commit("OPS-T1");
@@ -79,12 +79,12 @@ test("W1-T14240 criterion 1: an older read that finishes last leaves the newer r
   const gate = new Promise<void>((resolve) => { release = resolve; });
   const older = readOpsCatalogSnapshotAsync(target, up.instance(() => { reached(); return gate; }).api, { stateDir: state });
   await atClosingRef;
+  assert.equal(fs.existsSync(join(dir, olderBlob)), true, "the older read wrote its blob before the newer read starts");
 
   const newerBlob = up.commit("OPS-T2");
-  // The reads overlap: the older read's blob is dated while the newer read runs, so that read's prune leaves it too.
-  // Left undated, its survival turned on how soon after the write the newer read began.
-  const newer = up.instance(async () => { const now = new Date(); fs.utimesSync(join(dir, olderBlob), now, now); });
+  const newer = up.instance();
   assert.equal((await readOpsCatalogSnapshotAsync(target, newer.api, { stateDir: state })).outcome, "ok");
+  assert.equal(fs.existsSync(join(dir, olderBlob)), false, "newer read prunes the older blob that predates its start");
   const inFlight = tempName(newerBlob);
   fs.writeFileSync(join(dir, inFlight), "half");
   release();
@@ -92,7 +92,7 @@ test("W1-T14240 criterion 1: an older read that finishes last leaves the newer r
   assert.equal(delayed.outcome, "ok");
   assert.deepEqual(delayed.plan?.tasks.map((task) => task.id), ["OPS-T1"], "positive control: the older commit was accepted last");
 
-  assert.deepEqual(fs.readdirSync(dir).sort(), [inFlight, newerBlob, olderBlob].sort());
+  assert.deepEqual(fs.readdirSync(dir).sort(), [inFlight, newerBlob].sort());
   const next = up.instance();
   assert.equal((await readOpsCatalogSnapshotAsync(target, next.api, { stateDir: state })).outcome, "ok");
   assert.equal(next.blobGets(), 0, "the newer commit's next read fetches no blob");
