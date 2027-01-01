@@ -28,6 +28,7 @@
 # R169: W1-T14010 (#25968) must measure `read_model.consistency` rows, and its worker asks for a ledger extract it cannot read.
 # R169 replaced the falsifier. The old one (`pinsThatAdmit in src/lib/fix-pin-request.ts`) matched code that had already landed. The new one names what
 # the remaining remedies share: a task that declares it needs an operator's authority, and a dispatcher that holds it until that authority acts.
+# R173: W1-T20249 asks for a filtered Azure response that its worker cannot reach. It failed in R171's and R172's windows too.
 id: P77
 title: 'A gate whose remedy needs an authority no worker holds is a deadlock re-dispatch cannot clear'
 status: open
