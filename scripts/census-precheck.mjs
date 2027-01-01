@@ -45,7 +45,6 @@ import { parseArgs } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 // By its file, as src/lib/typescript-scanner.ts explains: the daemon's bundle hoists this import to its own start.
 import { createScanner, NodeFlags, SyntaxKind } from "../node_modules/typescript/dist/ast/index.js";
-import { API } from "../node_modules/typescript/dist/api/sync/api.js";
 import { isMainModule } from "./lib/argv.mjs";
 import { git } from "./lib/git.mjs";
 // A static import keeps the codemod an ES module: require()-ing it under tsx compiles it as
@@ -312,6 +311,9 @@ function testRepoRootViolations({ changed, readHead, readBase }) {
 export function bareIdentifierCensus({ root = process.cwd(), ignoreParseErrors = false,
   files = gitOut(root, ["ls-files", "-z", "--", "src/*.ts", "src/**/*.ts"]).split("\0").filter(Boolean),
   read = (path) => readFileSync(join(root, path), "utf8") } = {}) {
+  // Loaded when called, not imported: the sync API finds its native binary from its own file, so a static import
+  // would pack that lookup into every bundle reaching this script (src/lib/gate-gardener.ts imports it).
+  const { API } = createRequire(import.meta.url)("typescript/sync");
   const api = new API({ cwd: root });
   const violations = [];
   let parsed = 0;
