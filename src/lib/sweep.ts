@@ -2658,7 +2658,9 @@ export function productionFixProgressJudge(opts: {
       ...(mount.provider === undefined ? {} : { mountProvider: mount.provider }) };
     // W1-T15163: a worker that ended without a result (a non-success subtype, or a throw before one) is asked once
     // more at once with its provider excluded. A worker that returned a success subtype is never re-asked here.
-    const attempt = await askFixProgressJudgeOnce(spawn, primaryArgs);
+    // The round this verdict lets start waits for memory as a fix, so the judgment does too; as advisory work it waited behind every
+    // new build. Only its place in the queue: it is still reserved and measured as the small start it is, and a shadow copy keeps its own.
+    const attempt = await askFixProgressJudgeOnce(spawn, { ...primaryArgs, memoryRankAs: "fix" });
     if (attempt === undefined) return undefined;
     const { result, reaskedFrom } = attempt;
     const parsed = result.subtype !== undefined && result.subtype !== "success" ? undefined : parseFixProgressVerdict(result.text);
