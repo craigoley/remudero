@@ -6182,7 +6182,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     const priorHeadSha = currentMergeConflict !== undefined ? currentPinnedSha ?? review.headSha : review.headSha;
     let roundLedger: ReadonlyArray<Record<string, unknown>> = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
     const refutedFlake = flakeClaimsForHead(roundLedger, opts.taskId, priorHeadSha, prNumber).length > 0;
-    const askedScope = await pendingScopeAmendmentFor(roundLedger, opts.taskId, prNumber, priorHeadSha, opts.task.files,
+    let askedScope = await pendingScopeAmendmentFor(roundLedger, opts.taskId, prNumber, priorHeadSha, opts.task.files,
       async (rowHead) => {
         try {
           await (deps.scopeAmendmentGit ?? hostWorktreeGitAsync)(opts.worktreePath, ["merge-base", "--is-ancestor", rowHead, priorHeadSha], {});
@@ -6195,8 +6195,21 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         }
       });
     // W1-T14135: a refusal parks only the head that asked; a later head keeps the ordinary round it always had.
+    // A queued ops landing needs the landing service, not another repair worker. Reconcile only the
+    // latest same-head request; a failed reconciliation leaves the red on the ordinary worker path.
+    let landingAnswer: ScopeAmendmentOutcome | undefined;
+    if (!askedScope) {
+      const waiting = roundLedger.findLast(row => row.step === "fix.scope_amendment" &&
+        row.task_id === opts.taskId && row.pr_number === prNumber && row.head_sha === priorHeadSha);
+      if (waiting?.catalog === "ops" && waiting.outcome === "refused" && waiting.reason === "ops-landing-waiting" &&
+          Array.isArray(waiting.paths) && waiting.paths.length > 0 && waiting.paths.every(path => typeof path === "string")) {
+        landingAnswer = await amendScope(waiting.paths, waiting.paths, priorHeadSha, true);
+        if (landingAnswer.kind !== "refused") askedScope = waiting;
+      }
+    }
     const askedPins = readReplacedPins(askedScope?.replaces_pinned) ?? [];
-    const scopeAnswer = askedScope && Array.isArray(askedScope.paths) ? await amendScope(askedScope.paths as string[],
+    const scopeAnswer = landingAnswer?.kind !== "refused" && landingAnswer !== undefined ? landingAnswer
+      : askedScope && Array.isArray(askedScope.paths) ? await amendScope(askedScope.paths as string[],
       askedScope.paths as string[], priorHeadSha, false, { ...(askedPins.length > 0 ? { replaces_pinned: askedPins } : {}),
         ...(Array.isArray(askedScope.saved_paths) ? { saved_paths: askedScope.saved_paths as string[] } : {}) }, askedScope.catalog === "ops" ? "ops" : undefined, askedScope.paths as string[]) : undefined;
     const pendingScope = scopeAnswer?.kind === "refused" && askedScope?.head_sha !== priorHeadSha ? undefined : askedScope;
