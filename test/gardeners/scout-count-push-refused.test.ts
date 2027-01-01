@@ -6,6 +6,7 @@ import { test, type TestContext } from "node:test";
 import type { CoveragePrecheckPorts } from "#src/cli/commands/run-task-verb.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { rowMatchesCause, scoutCauseKey } from "#src/lib/scout-gardener.js";
+import { GIT_REPO_FIXTURE_IDENTITY } from "#test/helpers/git-repo.js";
 import {
   buildRun, cleanIsolationExec, FIXTURE_OWNER, holdingContainmentExec, OFFLINE_GITHUB, readLedger, runTask, TASK_ID, workerResult,
 } from "#test/helpers/pr-open-run.js";
@@ -74,7 +75,13 @@ async function drive(t: TestContext, outcome: "uncovered-narrow" | "tests-failed
       }
       if (built) return workerResult({ text: "REPORT\nBuild committed.\n" });
       writeFileSync(join(args.cwd!, "README.md"), "seed\nfixture-change\n");
-      execFileSync("git", ["-C", args.cwd!, "commit", "-qam", "fix: change the fixture", "-m", `Remudero-Task: ${TASK_ID}`]);
+      execFileSync("git", [
+        "-C", args.cwd!,
+        "-c", `user.name=${GIT_REPO_FIXTURE_IDENTITY.name}`,
+        "-c", `user.email=${GIT_REPO_FIXTURE_IDENTITY.email}`,
+        "-c", "commit.gpgsign=false",
+        "commit", "-qam", "fix: change the fixture", "-m", `Remudero-Task: ${TASK_ID}`,
+      ]);
       built = true;
       return workerResult({ text: "REPORT\nBuild committed.\n" });
     },
