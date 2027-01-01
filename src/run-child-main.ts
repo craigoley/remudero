@@ -39,6 +39,7 @@ import {
   RUN_CHILD_SCHEMA, childIdentity, contractMismatchFailure, readSpec, realRunChildProbe, toRunChildFailure, writeStatus,
   type RunChildFailure, type RunChildProbe, type RunChildStatus, type RunChildSpec,
 } from "./lib/run-child-contract.js";
+import { installSpawnHelper, SPAWN_HELPER_SWITCH, startSpawnHelper, stopBootedSpawnHelper, type SpawnHelper } from "./lib/spawn-helper.js";
 
 /** What a probe's status carries beyond the contract's fields. The contract reader ignores them (a newer minor's fields
  *  are ignored by design); the daemon reads them from the raw file. */
@@ -204,6 +205,26 @@ export function planSnapshotHandOver(path: string): { planSnapshot: PlanSnapshot
   };
 }
 
+/**
+ * A fork copies its parent's page tables, and a run child grows to most of a gigabyte, so each git command held it for the time
+ * of that copy. It starts its programs through a helper of its own, as the daemon does (spawn-helper.ts), started here while it
+ * is still small. The daemon's switch turns this off as well. A helper that fails is named on stderr, and the run starts its
+ * programs itself from then on.
+ */
+function startOwnSpawnHelper(env: NodeJS.ProcessEnv, stderr: (text: string) => void): () => void {
+  if (env[SPAWN_HELPER_SWITCH] === "off") return () => {};
+  const without = (reason: string): void => stderr(`run-child: programs start directly, without the spawn helper: ${reason}\n`);
+  let helper: SpawnHelper | undefined;
+  try {
+    helper = startSpawnHelper({ onEnd: (end) => without(end.reason) });
+    installSpawnHelper(helper);
+  } catch (error) {
+    // Carried, not erased: stderr names it, and every start takes the direct path it took before.
+    without(String(error));
+  }
+  return () => stopBootedSpawnHelper(helper);
+}
+
 /** Runs the verb; resolves to the process exit code. NEVER rejects: every failure is written to the status first. */
 export async function runChildMain(argv: readonly string[], deps: RunChildMainPorts = {}): Promise<number> {
   const stderr = deps.stderr ?? ((text: string) => void process.stderr.write(text));
@@ -239,6 +260,7 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
   if (!probeMode) signals.on("SIGTERM", onTerm);
   let restoreActor: (() => void) | undefined;
   let stopKeepingParses: (() => void) | undefined;
+  let stopSpawnHelper: (() => void) | undefined;
   const cleanup = async (): Promise<void> => {
     try {
       try { refresh?.stop?.(); }
@@ -277,6 +299,7 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
       status("failed", "spec", {}, contractMismatchFailure("spec names detached work this entry cannot read"));
       return 1;
     }
+    stopSpawnHelper = startOwnSpawnHelper(deps.env ?? process.env, stderr);
     if (value.opsCatalogBlobsOffered) await takeOfferedOpsCatalogBlobs(value, stderr, deps.offerPipe);
     let planSnapshot: PlanSnapshotSeam | undefined;
     if (work === undefined && !options.skipGitSync) {
@@ -473,6 +496,7 @@ export async function runChildMain(argv: readonly string[], deps: RunChildMainPo
       signals.off("SIGTERM", onTerm);
       restoreActor?.();
       stopKeepingParses?.();
+      stopSpawnHelper?.();
     }
     if (credentialsEntered) {
       if (previousDir === undefined) delete process.env[RUN_CHILD_DIR_ENV];

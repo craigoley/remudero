@@ -15173,16 +15173,16 @@ export interface ReviewOutboxDrainResult {
   reason?: string;
 }
 
-/** W1-T13947: whether a terminal `review.posted` row already names this entry's PR, head and review input, read from the
- *  union (live file and archives), so a rotation between two drains never makes a second row. */
-async function terminalReviewPostedRowExists(opts: DrainReviewOutboxOpts, entry: ReviewOutboxEntry): Promise<boolean> {
+/** Check the live ledger and archives for this outbox entry's posted row. A pending row can only settle another pending post. */
+async function terminalReviewPostedRowExists(opts: DrainReviewOutboxOpts, entry: ReviewOutboxEntry,
+  match: { terminal: boolean; pending: boolean }): Promise<boolean> {
   for await (const row of openLedgerUnion(dirname(opts.ledgerPath), {
     step: "review.posted", dedupe: false, ...(opts.signal ? { signal: opts.signal } : {}),
     // An archive this read cannot open is not proof the row is absent; the verdict is posted already, so a second row
     // is the lesser loss against none, and the drain goes on as though it found none.
     onUnreadArchive: () => undefined,
     where: (line) => line.pr_url === opts.prUrl && line.head_sha === entry.head_sha && line.review_input_digest === entry.input_key &&
-      (line.state === "success" || line.state === "failure"),
+      (line.state === "pending" ? match.pending : match.terminal && (line.state === "success" || line.state === "failure")),
   })) {
     if (row.step === "review.posted") return true;
   }
@@ -15303,7 +15303,12 @@ export async function drainReviewOutbox(opts: DrainReviewOutboxOpts): Promise<Re
     const comment = entry.comment_body === undefined ? undefined
       : postReviewCommentGuarded(opts.prUrl, entry.comment_body, { commitSha: entry.head_sha, ...opts.commentDeps });
     const stored = entry.decision_verdict;
-    if (stored && Array.isArray(stored.criteria) && entry.review_decision_digest !== undefined) {
+    const hasStoredDecision = stored != null && Array.isArray(stored.criteria) && entry.review_decision_digest !== undefined;
+    const state = result.effectiveState ?? entry.state;
+    const rowExists = (state === "pending" || !hasStoredDecision) && await terminalReviewPostedRowExists(opts, entry, {
+      terminal: !hasStoredDecision, pending: state === "pending",
+    });
+    if (hasStoredDecision && !rowExists) {
       const verdict: ReviewVerdict = result.effectiveVerdict
         ? { ...stored, ...result.effectiveVerdict, state: result.effectiveState ?? result.effectiveVerdict.state }
         : { ...stored, state: entry.state };
@@ -15327,15 +15332,14 @@ export async function drainReviewOutbox(opts: DrainReviewOutboxOpts): Promise<Re
         // W1-T14235: the settled row keeps the judgement its pass rests on, so a later restore or reuse can read it.
         ...(entry.reviewer_outcome !== undefined ? { reviewer_outcome: entry.reviewer_outcome } : {}),
       });
-    } else if (!await terminalReviewPostedRowExists(opts, entry)) {
-      // W1-T13947: an entry with no decision digest or no criteria (a sweep caller's, or one written after a thrown post) still
-      // posted a terminal status; it gets one review.posted row of the fields it holds, so the arm gate and the attempt count see it.
+    } else if (!rowExists) {
+      // W1-T13947: entries without a decision digest or criteria still record the published status for the arm gate and attempt count.
       const criteria = stored && Array.isArray(stored.criteria) ? stored.criteria : undefined;
       const decisionDigest = result.effectiveReviewDecisionDigest ?? entry.review_decision_digest;
       appendLedger(opts.ledgerPath, {
         run_id: opts.runId, task_id: opts.taskId, step: "review.posted", context: REVIEW_CONTEXT,
         ...(entry.catalog === undefined ? {} : { catalog: entry.catalog }),
-        state: result.effectiveState ?? entry.state,
+        state,
         head_sha: entry.head_sha, pr_url: opts.prUrl, review_input_digest: entry.input_key,
         ...(entry.review_engine_revision !== undefined ? { review_engine_revision: entry.review_engine_revision } : {}),
         ...(decisionDigest !== undefined ? { review_decision_digest: decisionDigest } : {}),

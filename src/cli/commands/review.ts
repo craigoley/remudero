@@ -888,6 +888,13 @@ export async function materializeReviewerSnapshot(
       execFile("git", ["clone", "--quiet", "--shared", "--no-checkout", "--", sourceRepo, cwd], {},
         (error) => (error ? rejectClone(error) : resolveClone()));
     });
+    const originKey = "remote.origin.url";
+    const originPrefix = `${originKey}\n`;
+    const sourceConfig = await hostWorktreeGitAsync(sourceRepo, ["config", "--null", "--list"]);
+    const originUrl = sourceConfig.split("\0").findLast((entry) => entry.startsWith(originPrefix))?.slice(originPrefix.length);
+    await hostWorktreeGitAsync(cwd, originUrl === undefined
+      ? ["config", "--local", "--unset", originKey]
+      : ["config", "--local", "--", originKey, originUrl]);
     // W1-T11343: a clone maps the source's LOCAL main, which the daemon never moves, to origin/main.
     originMain = (await hostWorktreeGitAsync(sourceRepo, ["for-each-ref", "--format=%(objectname)", "refs/remotes/origin/main"])).trim() || null;
     await hostWorktreeGitAsync(cwd, originMain ? ["update-ref", "refs/remotes/origin/main", originMain] : ["update-ref", "-d", "refs/remotes/origin/main"]);

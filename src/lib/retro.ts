@@ -7,6 +7,7 @@ import { quietOpenState } from "./plan-gardener.js";
 import { DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS, installPolicyPath, loadPolicy } from "./policy.js";
 import { acquireDrainLock, DrainLockError, type DrainLockInfo } from "./drain-lock.js";
 import { hostWorktreeGit } from "./worktree-git.js";
+import { mergeOrKeep } from "./knowledge-dedup.js";
 import { ghExec, ghTextAsync, type GhAsyncExecutor } from "./github-transport.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 // DEFAULT import: tests' `t.mock.method` cannot mock non-configurable named `node:fs` bindings (W1-T207).
@@ -2931,8 +2932,10 @@ export interface FollowupCandidate {
   text: string;
   runId: string;
   taskId: string;
-  /** Set only for a NAMED refusal arm owing more than a title match ({@link decorativeStatusFlipReason}). */
+  /** A harvest refusal reason for decorative status flips and same-pass near-copies. */
   reason?: string;
+  /** Entry kept when this candidate duplicates an earlier request in the same pass. */
+  siblingOf?: string;
   prUrl?: string;
   headSha?: string;
 }
@@ -3016,6 +3019,22 @@ function decorativeStatusFlipReason(text: string): string | undefined {
   );
 }
 
+function dedupeWithinPass(candidate: FollowupCandidate, accepted: readonly FollowupCandidate[]): string | undefined {
+  const lookupShaped = hasRecordLookupShape(candidate.text);
+  // A record lookup's shared wording can hide a second action, even in its reason clause.
+  const peers = accepted.filter((entry) => entry.type === candidate.type &&
+    (entry.text === candidate.text || (!lookupShaped && !hasRecordLookupShape(entry.text))));
+  const decision = mergeOrKeep(
+    { id: candidate.entryId, text: candidate.text },
+    peers.map(({ entryId, text }) => ({ id: entryId, text })),
+  );
+  return decision.action === "merge" ? decision.id : undefined;
+}
+
+function siblingDedupReason(entryId: string): string {
+  return `same-pass near-copy of kept follow-up ${entryId}`;
+}
+
 /** Pure, idempotent harvest of unharvested report.followups; writes nothing. Tracking survives the marker.
  * Entry id run_id:ts:index (W1-T2252) prevents collisions across call sites. openTitles dedupes covered work. */
 export function mineFollowups(records: LedgerRecord[], openTitles: string[] = []): FollowupHarvest {
@@ -3059,8 +3078,14 @@ export function mineFollowups(records: LedgerRecord[], openTitles: string[] = []
       };
       const statusFlipReason = decorativeStatusFlipReason(text);
       const isDup = statusFlipReason !== undefined || openTitleWordSets.some((titleWords) => followupMatchesTitle(text, titleWords));
-      if (isDup) {
-        deduped.push(statusFlipReason !== undefined ? { ...candidate, reason: statusFlipReason } : candidate);
+      const siblingOf = isDup ? undefined : dedupeWithinPass(candidate, candidates);
+      const reason = siblingOf === undefined ? statusFlipReason : siblingDedupReason(siblingOf);
+      if (isDup || siblingOf !== undefined) {
+        deduped.push({
+          ...candidate,
+          ...(reason !== undefined ? { reason } : {}),
+          ...(siblingOf !== undefined ? { siblingOf } : {}),
+        });
         harvestLines.push({
           run_id: candidate.runId,
           task_id: candidate.taskId,
@@ -3068,7 +3093,7 @@ export function mineFollowups(records: LedgerRecord[], openTitles: string[] = []
           entry_id: entryId,
           type,
           text,
-          ...(statusFlipReason !== undefined ? { reason: statusFlipReason } : {}),
+          ...(reason !== undefined ? { reason } : {}),
         });
       } else {
         candidates.push(candidate);
@@ -3195,14 +3220,18 @@ export function renderFollowupCandidates(harvest: FollowupHarvest): string {
       ),
     );
   }
-  if (harvest.deduped.length > 0) {
+  const titleMatches = harvest.deduped.filter((entry) => entry.siblingOf === undefined);
+  if (titleMatches.length > 0) {
     lines.push(
       "",
-      `(${harvest.deduped.length} entr${harvest.deduped.length === 1 ? "y" : "ies"} matched an existing open ` +
+      `(${titleMatches.length} entr${titleMatches.length === 1 ? "y" : "ies"} matched an existing open ` +
         "title and was not re-minted: " +
-        harvest.deduped.map((d) => `"${d.text}"`).join("; ") +
+        titleMatches.map((d) => `"${d.text}"`).join("; ") +
         ")",
     );
+  }
+  for (const entry of harvest.deduped) {
+    if (entry.siblingOf !== undefined) lines.push("", `"${entry.text}" — ${siblingDedupReason(entry.siblingOf)}.`);
   }
   return lines.join("\n");
 }
@@ -3268,6 +3297,11 @@ function dispatchOnlyReferent(candidate: FollowupCandidate): string | undefined 
 const TASK_ID_MENTION = /\bW1-T\d+\b/g;
 const LOCATE_VERB = /\b(?:locat(?:e|es|ed|ing)|recover(?:s|ed|ing)?)\b/i;
 const RECORD_NOUN = /\b(?:records?|yaml|shard|acceptance criteria|catalog)\b/i;
+
+function hasRecordLookupShape(text: string): boolean {
+  return LOCATE_VERB.test(text) && RECORD_NOUN.test(text);
+}
+
 const RECORD_CORRECTION_VERBS = [/\bcorrect\b/i, /\brepair\b/i, /\bre-point\b/i, /\bre-path\b/i];
 const RECORD_CORRECTION_TASK_ID_MENTION = new RegExp(`\\b${MINTED_TASK_ID_RE.source.slice(1, -1)}\\b`, "g");
 /** Reporting verbs only say where the answer goes, so they may open a clause. */
@@ -3344,7 +3378,7 @@ function recordLookupReferent(written: string): string | undefined {
   const reasonAt = text.search(REASON_OPENS);
   const asked = reasonAt === -1 ? text : text.slice(0, reasonAt);
   if (reasonAt !== -1 && !absence(text.slice(reasonAt).replace(REASON_OPENS, ""))) return undefined;
-  if (!LOCATE_VERB.test(asked) || !RECORD_NOUN.test(asked)) return undefined;
+  if (!hasRecordLookupShape(asked)) return undefined;
   let ask = withoutPlaces(asked);
   const second = SECOND_CLAUSE.exec(ask);
   if (second && absence(ask.slice(second.index + second[0].length))) ask = ask.slice(0, second.index);
@@ -3428,7 +3462,9 @@ export function routeFollowupsToRegistry(harvest: FollowupHarvest, deps: Followu
       candidate,
       routed: false,
       arm: "title-dedup",
-      reason: "already declined by mineFollowups' own followupMatchesTitle dedup arm (harvest.deduped)",
+      reason: candidate.siblingOf === undefined
+        ? "already declined by mineFollowups' own followupMatchesTitle dedup arm (harvest.deduped)"
+        : siblingDedupReason(candidate.siblingOf),
     });
   }
 

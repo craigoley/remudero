@@ -6260,13 +6260,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         }
 
         control?.onBranchClaim?.();
+        const timed = <T>(stage: string, run: () => T): T => timedFixStage(log, undefined, pr, stage, run);
         const dispatchNowMs = nowMsImpl();
         worktreePath = join(worktreesDir(config), `sweep-${task.id}-${dispatchNowMs}`);
         // W1-T12537: the run lane's lock, before the add, so another run's start-up prune keeps it.
         mkdirSync(worktreePath, { recursive: true });
         writeRunLock(worktreePath, runLockRecord({ pid: process.pid, run_id: runId, startedAt: clockFromMillisFn(() => dispatchNowMs).iso() }));
         try {
-          const recoveredHead = await createFixRungWorktree(repoDir, worktreePath, realBranch);
+          const recoveredHead = await timed("round-checkout", () => createFixRungWorktree(repoDir, worktreePath, realBranch));
           if (recoveredHead) {
             log("sweep.fix.checkout_recovered", {
               pr_number: pr.prNumber,
@@ -6293,15 +6294,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           }
           throw e;
         }
-        const birthWorktreeSnapshot = captureWorktreeSnapshotViaGit(worktreePath);
+        const birthWorktreeSnapshot = timed("round-birth-snapshot", () => captureWorktreeSnapshotViaGit(worktreePath));
 
         // W1-T4073: the contract this round is built from is the plan AT THE PR HEAD, resolved against the checkout just made (its objects are local) — never `plan`, which is the
         // daemon's boot snapshot. Everything below (prompt, scope guard, harness commit) reads it.
         if (resolveTaskContractAtHeadImpl && fixRungWantsHeadContract(pr)) {
           let resolved: PlanCriteriaAtHeadResult | undefined;
           let resolveError: string | undefined;
+          const contractTaskId = pr.taskId;
           try {
-            resolved = await resolveTaskContractAtHeadImpl(pr.prUrl, pr.taskId, worktreePath);
+            resolved = await timed("round-head-contract", () => resolveTaskContractAtHeadImpl(pr.prUrl, contractTaskId, worktreePath));
           } catch (e) {
             // A throwing resolver is exactly as unreadable as one returning `undefined`; the message rides into the stand-down reason so the ledger names WHICH it was.
             resolveError = `resolver threw: ${String((e as Error)?.message ?? e)}`;
@@ -6356,13 +6358,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // as prior partial work. Best-effort: a ledger or ref that cannot be read leaves the prompt as before.
         let priorPartialWork: PriorPartialWork | undefined;
         try {
-          priorPartialWork = readPreservedOwnerPatchImpl({
+          priorPartialWork = timed("round-prior-work", () => readPreservedOwnerPatchImpl({
             repoDir,
             prNumber: pr.prNumber,
             headSha: pr.headSha,
             ledgerLines: readLedgerLines(ledgerPath), // ledger-read-intent: live
             onUnreadable: (why) => log("sweep.fix.prior_partial_work_unreadable", { pr_number: pr.prNumber, task_id: task.id, head_sha: pr.headSha, ...why }),
-          });
+          }));
         } catch (e) {
           log("sweep.fix.prior_partial_work_unreadable", {
             pr_number: pr.prNumber, task_id: task.id, head_sha: pr.headSha,
@@ -26190,7 +26192,7 @@ export interface FixDispatchChildPorts {
 export type FixDispatchRecheckPorts = Pick<FixDispatchChildPorts,
   "readLivePr" | "readTask" | "hold" | "readMergeFacts" | "log" | "stageClock" | "readLiveCiRun">;
 
-/** W1-T13427: runs one step before the fix child's admission and writes its sweep.fix.prepare_timing row, also when the step throws. */
+/** W1-T13427: runs one step on the way to a fix round's worker and writes its sweep.fix.prepare_timing row, also when the step throws. */
 export function timedFixStage<T>(
   log: FixDispatchChildPorts["log"], stageClock: (() => number) | undefined,
   pr: { prNumber: number; headSha: string }, stage: string, run: () => T,
