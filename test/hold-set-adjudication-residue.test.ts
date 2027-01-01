@@ -26,7 +26,7 @@ import {
   type AdjudicationVerdict,
   type BranchFacts,
 } from "#src/lib/status.js";
-import { DECLARED_BRANCH_GUARDS, reapBranchesCommand } from "#src/run-task.js";
+import { DECLARED_BRANCH_GUARDS, reapBranchesCommandAsync } from "#src/run-task.js";
 
 const f = (name: string, over: Partial<BranchFacts> = {}): BranchFacts => ({
   name,
@@ -186,7 +186,7 @@ test("a tree-symbol citation with an empty path is refused just as an absent cit
 
 // ── CLAIM: the run still deletes nothing and still prints the manifest with sha and name ─────────
 
-test("the run still deletes nothing and still prints the manifest with sha and name on stdout", () => {
+test("the run still deletes nothing and still prints the manifest with sha and name on stdout", async () => {
   const calls: string[][] = [];
   const exec = (cmd: string, args: string[]): string => {
     calls.push([cmd, ...args]);
@@ -207,12 +207,12 @@ test("the run still deletes nothing and still prints the manifest with sha and n
   console.log = (...a: unknown[]) => void out.push(a.map(String).join(" "));
   let code: number;
   try {
-    code = reapBranchesCommand([], { exec });
+    code = await reapBranchesCommandAsync([], { exec });
   } finally {
     console.log = realLog;
   }
   assert.equal(code, 0);
-  // `reapBranchesCommand` itself never sets `patchIdEquivalentInMain` (that fact is gathered by a
+  // `reapBranchesCommandAsync` itself never sets `patchIdEquivalentInMain` (that fact is gathered by a
   // caller this task does not wire up — see the PR body), so both branches read as confirmed
   // no-PR holds here; the point of this test is the invariant that never changes: no delete call,
   // manifest still sha+name on stdout, dry run still announced.

@@ -20,7 +20,7 @@ import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "nod
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { planBranchReap, type BranchFacts } from "#src/lib/status.js";
-import { DECLARED_BRANCH_GUARDS, reapBranchesCommand } from "#src/run-task.js";
+import { DECLARED_BRANCH_GUARDS, reapBranchesCommandAsync } from "#src/run-task.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const f = (name: string, over: Partial<BranchFacts> = {}): BranchFacts => ({
@@ -103,7 +103,7 @@ test("a declared guard the grep cannot see is still guarded and is NOT drift", (
 
 // ── DIRECTION 4: the command deletes nothing, and refuses an unreadable corpus ────────────────
 
-test("the dry run issues NO delete call of any kind", () => {
+test("the dry run issues NO delete call of any kind", async () => {
   const calls: string[][] = [];
   const exec = (cmd: string, args: string[]): string => {
     calls.push([cmd, ...args]);
@@ -120,7 +120,7 @@ test("the dry run issues NO delete call of any kind", () => {
     if (cmd === "gh") return "[]";
     return "";
   };
-  const code = reapBranchesCommand([], { exec });
+  const code = await reapBranchesCommandAsync([], { exec });
   assert.equal(code, 0);
   const destructive = calls.filter(
     (c) => c.includes("--delete") || c.includes("push") || c.includes("-D") || c.includes("--force"),
@@ -128,7 +128,7 @@ test("the dry run issues NO delete call of any kind", () => {
   assert.deepEqual(destructive, [], "a dry run that ever issued a delete would be the defect, not the feature");
 });
 
-test("an EMPTY branch listing is refused rather than reported as three empty buckets", () => {
+test("an EMPTY branch listing is refused rather than reported as three empty buckets", async () => {
   // The positive control: a repo it could not read and a repo with nothing to do produce the same
   // three empty buckets, so the answer must distinguish them.
   const exec = (_cmd: string, args: string[]): string => (args[0] === "ls-remote" ? "" : "");
@@ -137,7 +137,7 @@ test("an EMPTY branch listing is refused rather than reported as three empty buc
   console.error = (...a: unknown[]) => void errs.push(a.map(String).join(" "));
   let code: number;
   try {
-    code = reapBranchesCommand([], { exec });
+    code = await reapBranchesCommandAsync([], { exec });
   } finally {
     console.error = realErr;
   }
@@ -145,7 +145,7 @@ test("an EMPTY branch listing is refused rather than reported as three empty buc
   assert.match(errs.join("\n"), /returned NO branches/);
 });
 
-test("drift exits non-zero — the ci-parity shape, not a note in passing", () => {
+test("drift exits non-zero — the ci-parity shape, not a note in passing", async () => {
   const exec = (cmd: string, args: string[]): string => {
     if (args[0] === "ls-remote") return "a1\trefs/heads/main\nb2\trefs/heads/some-infra-branch\n";
     if (args[0] === "for-each-ref") return args.includes("--merged=origin/main") ? "origin/main\n" : "origin/main\ta1\t1\norigin/some-infra-branch\tb2\t1\n";
@@ -163,7 +163,7 @@ test("drift exits non-zero — the ci-parity shape, not a note in passing", () =
   console.log = () => {};
   let code: number;
   try {
-    code = reapBranchesCommand([], { exec });
+    code = await reapBranchesCommandAsync([], { exec });
   } finally {
     console.error = realErr;
     console.log = realLog;
@@ -173,19 +173,19 @@ test("drift exits non-zero — the ci-parity shape, not a note in passing", () =
   assert.match(errs.join("\n"), /some-infra-branch/, "and names which one");
 });
 
-test("an unknown flag is refused before anything is read", () => {
+test("an unknown flag is refused before anything is read", async () => {
   const realErr = console.error;
   console.error = () => {};
   let code: number;
   try {
-    code = reapBranchesCommand(["--force"], { exec: () => { throw new Error("must not read"); } });
+    code = await reapBranchesCommandAsync(["--force"], { exec: () => { throw new Error("must not read"); } });
   } finally {
     console.error = realErr;
   }
   assert.equal(code, 2, "arg validation runs before the first git call, so a typo cannot start a scan");
 });
 
-test("a FAILED PR read makes every branch read OPEN — never 'no PR' (W1-T119)", () => {
+test("a FAILED PR read makes every branch read OPEN — never 'no PR' (W1-T119)", async () => {
   // The conservative direction on purpose: an open PR is never deletable, so an unreadable
   // GitHub can only ever UNDER-reap. Treating the failure as "no PR" would do the opposite.
   const exec = (cmd: string, args: string[]): string => {
@@ -204,13 +204,13 @@ test("a FAILED PR read makes every branch read OPEN — never 'no PR' (W1-T119)"
   const realLog = console.log; const out: string[] = [];
   console.log = (...a: unknown[]) => void out.push(a.map(String).join(" "));
   let code: number;
-  try { code = reapBranchesCommand([], { exec }); } finally { console.log = realLog; }
+  try { code = await reapBranchesCommandAsync([], { exec }); } finally { console.log = realLog; }
   assert.equal(code, 0);
   assert.match(out.join("\n"), /deletable: 0/, "an unreadable PR read must not hand back a deletable branch");
   assert.match(out.join("\n"), /hold: *1/);
 });
 
-test("the dry run LEDGERS its answer, so a report nobody read is still on disk", () => {
+test("the dry run LEDGERS its answer, so a report nobody read is still on disk", async () => {
   const dir = mkdtempSync(join(tmpdir(), "reap-ledger-"));
   const ledgerPath = join(dir, "ledger.ndjson");
   const exec = (cmd: string, args: string[]): string => {
@@ -224,7 +224,7 @@ test("the dry run LEDGERS its answer, so a report nobody read is still on disk",
   };
   const realLog = console.log;
   console.log = () => {};
-  try { reapBranchesCommand([], { exec, ledgerPath }); } finally { console.log = realLog; }
+  try { await reapBranchesCommandAsync([], { exec, ledgerPath }); } finally { console.log = realLog; }
   const rows = readFileSync(ledgerPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
   const row = rows.find((r) => r.step === "branch_reap.dry_run");
   assert.ok(row, "the run must leave a ledger row");
@@ -234,7 +234,7 @@ test("the dry run LEDGERS its answer, so a report nobody read is still on disk",
   rmSync(dir, { recursive: true, force: true });
 });
 
-test("slug-task enrichment reports an unreadable config when it cannot resolve the credit ledger", () => {
+test("slug-task enrichment reports an unreadable config when it cannot resolve the credit ledger", async () => {
   const home = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}reap-config-unreadable-`));
   mkdirSync(join(home, ".config", "remudero"), { recursive: true });
   writeFileSync(join(home, ".config", "remudero", "config.json"), "not-json\n");
@@ -255,7 +255,7 @@ test("slug-task enrichment reports an unreadable config when it cannot resolve t
     return "";
   };
   try {
-    const code = reapBranchesCommand([], {
+    const code = await reapBranchesCommandAsync([], {
       exec,
       loadPlan: () => ({ tasks: [{ id: "W1-T1060" }] }) as never,
     });
@@ -269,7 +269,7 @@ test("slug-task enrichment reports an unreadable config when it cannot resolve t
   assert.match(errors.join("\n"), /slug-task enrichment degraded: ledger path unavailable/);
 });
 
-test("slug-task enrichment reports a plan read failure and keeps scanning", () => {
+test("slug-task enrichment reports a plan read failure and keeps scanning", async () => {
   const errors: string[] = [];
   const realError = console.error;
   console.error = (...args: unknown[]) => void errors.push(args.map(String).join(" "));
@@ -285,7 +285,7 @@ test("slug-task enrichment reports a plan read failure and keeps scanning", () =
     return "";
   };
   try {
-    const code = reapBranchesCommand([], {
+    const code = await reapBranchesCommandAsync([], {
       exec,
       loadPlan: () => {
         throw new Error("plan unavailable");
@@ -299,7 +299,7 @@ test("slug-task enrichment reports a plan read failure and keeps scanning", () =
   assert.match(errors.join("\n"), /plan unavailable/);
 });
 
-test("a failed prune push is reported with every branch still on origin", () => {
+test("a failed prune push is reported with every branch still on origin", async () => {
   const errors: string[] = [];
   const realError = console.error;
   console.error = (...args: unknown[]) => void errors.push(args.map(String).join(" "));
@@ -317,7 +317,7 @@ test("a failed prune push is reported with every branch still on origin", () => 
     return "";
   };
   try {
-    const code = reapBranchesCommand(["--prune"], { exec });
+    const code = await reapBranchesCommandAsync(["--prune"], { exec });
     assert.equal(code, 1, "a failed delete must make the prune non-zero");
   } finally {
     console.error = realError;
