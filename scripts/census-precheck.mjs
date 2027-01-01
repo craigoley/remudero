@@ -45,6 +45,7 @@ import { parseArgs } from "node:util";
 import { fileURLToPath, pathToFileURL } from "node:url";
 // By its file, as src/lib/typescript-scanner.ts explains: the daemon's bundle hoists this import to its own start.
 import { createScanner, SyntaxKind } from "../node_modules/typescript/dist/ast/index.js";
+import { API } from "../node_modules/typescript/dist/api/sync/api.js";
 import { isMainModule } from "./lib/argv.mjs";
 import { git } from "./lib/git.mjs";
 // A static import keeps the codemod an ES module: require()-ing it under tsx compiles it as
@@ -307,6 +308,51 @@ function testRepoRootViolations({ changed, readHead, readBase }) {
   return out;
 }
 
+/** Parse tracked src TypeScript files, or supplied texts, without creating a type-checking program. */
+export function bareIdentifierCensus({ root = process.cwd(),
+  files = gitOut(root, ["ls-files", "-z", "--", "src/*.ts", "src/**/*.ts"]).split("\0").filter(Boolean),
+  read = (path) => readFileSync(join(root, path), "utf8") } = {}) {
+  const api = new API({ cwd: root });
+  const violations = [];
+  let parsed = 0;
+  try {
+    for (const file of files) {
+      const retained = api.createSourceFile(resolve(root, file), read(file));
+      try {
+        const source = retained.sourceFile;
+        const visit = (node) => {
+          if (node.kind === SyntaxKind.ExpressionStatement && node.expression.kind === SyntaxKind.Identifier) {
+            const line = source.getLineAndCharacterOfPosition(node.getStart(source)).line + 1;
+            violations.push(`${file}:${line}`);
+          }
+          node.forEachChild(visit);
+        };
+        visit(source);
+        parsed++;
+      } finally {
+        retained.dispose();
+      }
+    }
+    return { parsed, violations };
+  } finally {
+    api.close();
+  }
+}
+
+function bareIdentifierViolations({ changed, readHead, readBase }) {
+  const paths = changed.filter((path) => /^src\/.*\.ts$/.test(path));
+  if (paths.length === 0) return [];
+  const scan = (read) => bareIdentifierCensus({ files: paths.filter((path) => read(path) !== null), read }).violations;
+  const before = scan(readBase);
+  const remaining = new Map(paths.map((path) => [path, before.filter((hit) => hit.startsWith(`${path}:`)).length]));
+  return scan(readHead).filter((hit) => {
+    const path = hit.slice(0, hit.lastIndexOf(":"));
+    const count = remaining.get(path);
+    if (count > 0) { remaining.set(path, count - 1); return false; }
+    return true;
+  }).map((hit) => `bare-identifier: ${hit} — remove the identifier expression statement that does nothing`);
+}
+
 /**
  * Every census violation this branch causes. Pure over its readers, so every arm is testable
  * without git: `readHead` and `readBase` return a repo-relative file's text on this tree and at
@@ -326,6 +372,7 @@ export function evaluateCensusPrecheck(input) {
     ...depsInterfaceViolations(input),
     ...scriptRatchetViolations(input),
     ...testRepoRootViolations(input),
+    ...bareIdentifierViolations(input),
     ...boundKindViolations(input),
     ...writeOnlyLedgerStepViolations({ changed: input.changed, readHead: input.readHead, runRatchet: input.runWriteOnlyLedgerStep }),
   ];
@@ -2567,6 +2614,7 @@ export const PRECHECK_PARITY = {
   "test/deps-interface-census.test.ts": { modeled: depsInterfaceViolations },
   "test/repo-layout.test.ts": { modeled: houseLayoutViolations },
   "test/every-test-finds-the-repo-root-through-one-helper.test.ts": { modeled: testRepoRootViolations },
+  "test/rules/no-source-statement-is-a-bare-identifier-that-does-nothing.test.ts": { modeled: bareIdentifierViolations },
   "test/instrument-surface-completeness.test.ts": { modeled: evaluateInstrumentSurface },
   // W1-T5737: the script gates ci.yml runs, read out of ci.yml whenever a push edits it or the parity baseline.
   "test/every-ci-script-ratchet-has-a-pre-push-verdict.test.ts": { modeled: scriptRatchetViolations },
