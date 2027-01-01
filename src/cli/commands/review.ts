@@ -1303,7 +1303,8 @@ async function keptVerdictPosted(ledgerPath: string, runId: string, headSha: str
   // The live rows only, off the event loop: this process wrote the row a moment ago.
   const row = (await readLedgerUnionRecords(dirname(ledgerPath), { selectRotation: () => false, step: ["review.posted"],
     where: (line) => line.run_id === runId && line.head_sha === headSha && line.outbox_run_id !== undefined })).at(-1);
-  if (row === undefined) return undefined;
+  // W1-T13947: a row the drain wrote for an entry with no decision digest or criteria holds no verdict to hand back.
+  if (row === undefined || row.decision_verdict === undefined || row.review_decision_digest === undefined) return undefined;
   return { ...row.decision_verdict as ReviewVerdict, headSha, reviewerOutcome: String(row.reviewer_outcome ?? "unrecorded"),
     reviewDecisionDigest: String(row.review_decision_digest), decisionDisposition: "replayed",
     evaluatorProvenance: row.evaluator_provenance as ReviewEvaluatorProvenance | undefined };
