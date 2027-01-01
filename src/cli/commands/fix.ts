@@ -197,6 +197,9 @@ export interface FixCommandHost {
   readonly readWorktreeHeadReflog: RunTaskCommandHost["readWorktreeHeadReflog"];
   readonly requeueActionsJobSteps: HostFn;
   readonly spawnFixWorkerBounded: RunTaskCommandHost["spawnFixWorkerBounded"];
+  /** W1-T20472: the observer that writes one repair worker's worker.activity rows. */
+  readonly fixWorkerActivityObserver: (at: { ledgerPath: string; runId: string; taskId: string }, spawn: SpawnWorkerArgs,
+    assignment: () => WorkerAssignment | undefined) => NonNullable<SpawnWorkerArgs["streamObserver"]>;
   readonly startShellLessMergeConflictMerge: RunTaskCommandHost["startShellLessMergeConflictMerge"];
   readonly updatePrBodyViaGh: HostFn;
   readonly dispatchBodyProofRepair: HostFn;
@@ -3546,13 +3549,29 @@ async function priorFixDispatchHold(opts: FixRungOptions, host: FixCommandHost):
     : `could not verify the prior abandoned fix worker is gone: ${marker.unreadable}` };
 }
 
+type WorkerAssignment = Parameters<NonNullable<SpawnWorkerArgs["onSelectionAssignment"]>>[0];
+
 /** W1-T15758: the bounded spawn, whose abandonment row also names the PR and the worker's last activity, for
- *  {@link priorFixDispatchHold}. */
+ *  {@link priorFixDispatchHold}. W1-T20472: each event also goes to the build's activity sensor until the spawn settles. */
 function spawnFixWorkerWithActivity(opts: FixRungOptions, host: FixCommandHost): FixCommandHost["spawnFixWorkerBounded"] {
   const subject = { branch: opts.branch, pr_url: opts.prUrl };
   return async (deps, args, ctx) => {
     let abandoned = false;
     let lastActivityMs: number | undefined;
+    let assignment: WorkerAssignment | undefined;
+    let recordActivity: SpawnWorkerArgs["streamObserver"];
+    const record: NonNullable<SpawnWorkerArgs["streamObserver"]> = (event) => {
+      try {
+        recordActivity?.(event);
+      } catch (error) {
+        // Telemetry never fails a repair.
+        stopRecording(error);
+      }
+    };
+    const stopRecording = (error: unknown): void => {
+      recordActivity = undefined;
+      opts.deps.say(`fix: this worker's later tool calls are not recorded: ${String((error as Error)?.message ?? error)}`);
+    };
     const noteAbandonment = (fields: Record<string, unknown>) => {
       abandoned = true;
       deps.log(FIX_SPAWN_ABANDONED, { ...subject, ...fields, last_activity_ms: lastActivityMs ?? systemClock.now() });
@@ -3560,13 +3579,26 @@ function spawnFixWorkerWithActivity(opts: FixRungOptions, host: FixCommandHost):
     const track: NonNullable<SpawnWorkerArgs["streamObserver"]> = (event) => {
       lastActivityMs = event.tsMs;
       args.streamObserver?.(event);
+      record(event);
       if (abandoned) deps.log(FIX_SPAWN_LATE_ACTIVITY, { ...subject, run_id: ctx.runId, task_id: ctx.taskId, last_activity_ms: lastActivityMs });
     };
     try {
-      // A follow-up spawn without an observer keeps its provider's default.
+      recordActivity = host.fixWorkerActivityObserver({ ledgerPath: opts.deps.ledgerPath, runId: ctx.runId, taskId: ctx.taskId }, args, () => assignment);
+    } catch (error) {
+      // An observer that cannot start never stops the repair it would have watched.
+      stopRecording(error);
+    }
+    try {
       return await host.spawnFixWorkerBounded({ ...deps,
         log: (step, fields) => step === FIX_SPAWN_ABANDONED ? noteAbandonment(fields ?? {}) : deps.log(step, fields),
-      }, ctx.fixRound || args.streamObserver ? { ...args, streamObserver: track } : args, ctx);
+      }, {
+        ...args,
+        streamObserver: ctx.fixRound || args.streamObserver ? track : record,
+        onSelectionAssignment: (selected) => {
+          assignment = selected;
+          args.onSelectionAssignment?.(selected);
+        },
+      }, ctx);
     } catch (error) {
       if (!(error instanceof WorkerAbandonedError)) throw error;
       const { evidence } = error;
@@ -3574,6 +3606,8 @@ function spawnFixWorkerWithActivity(opts: FixRungOptions, host: FixCommandHost):
       noteAbandonment({ run_id: ctx.runId, task_id: ctx.taskId, reason: error.message, reason_class: error.reasonClass,
         elapsed_ms: evidence.elapsedMs, bound_ms: evidence.boundMs });
       throw error;
+    } finally {
+      recordActivity = undefined; // a worker that outlives its round writes only the late-activity rows above
     }
   };
 }

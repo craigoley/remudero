@@ -126,6 +126,7 @@ import type { AcceptanceCriterion, Plan, Task } from "../src/lib/plan.js";
 import {
   DEFAULT_SWEEP_POLICY,
   runSweep,
+  settlePassUpkeep,
   strikeCapForAnswer,
   terminalStateReason,
   type ClarificationQuestion,
@@ -8875,6 +8876,7 @@ test("buildSweepHook: the daemon sweep closure runs EVERY rung — incl. the esc
       () => {},
     );
     await hook(); // must complete without throwing — the reconciler rung rides the seam alongside credit + draft
+    await settlePassUpkeep(join(root, "ledger.ndjson"));
   } finally {
     process.env.PATH = oldPath;
     rmSync(bin, { recursive: true, force: true });
@@ -8925,6 +8927,7 @@ if (args.includes("pulls?state=open")) {
       () => {},
     );
     const outcome = await hook();
+    await settlePassUpkeep(ledgerPath);
     assert.deepEqual(outcome?.planOnlyRunBranchReceipts, [
       { ref: "run-W1-T999-1790040200000", sha: "shaA", prNumber: 900 },
     ]);

@@ -32,6 +32,7 @@ import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { buildSweepHook, servedTickRead } from "#test/helpers/run-task-test.js";
+import { settlePassUpkeep } from "#test/helpers/sweep-test.js";
 
 const READ_DELAY_MS = 150;
 const HOUR_MS = 60 * 60_000;
@@ -83,6 +84,7 @@ async function fullPass(tickReadFor: Parameters<typeof buildSweepHook>[20]) {
       undefined, undefined, undefined, undefined, undefined,
       undefined, undefined, undefined, undefined, undefined, undefined, undefined, undefined, tickReadFor);
     await hook();
+    await settlePassUpkeep(ledgerPath);
     const prelude = logs.find((l) => l.step === "sweep.full_prelude")?.extra;
     return { prelude, logs, ledger: readLedgerLines(ledgerPath) };
   } finally {

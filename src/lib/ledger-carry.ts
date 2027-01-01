@@ -232,7 +232,9 @@ const OWN_MERGE_RULE_STEPS: ReadonlySet<string> = new Set(["sweep.disposed", "re
  * W1-T19726: steps whose rows only the newest-N cap ends, each with why no merge, newer row or age may end them. A new
  * carried step whose rows need the cap is named here: rows with no other end fill the file until something else must go.
  */
-export const COUNT_ENDED_STEPS: ReadonlyMap<string, string> = new Map([]);
+export const COUNT_ENDED_STEPS: ReadonlyMap<string, string> = new Map([
+  ["daemon.sweep_light.held", "Instance holds span PR stages independently of merges or newer holds; the newest-N cap bounds live rows and the stage clock reads older evidence from archives."],
+]);
 
 /** When the rows of `step` leave the live log, or undefined when nothing says so. `endsByAge` is ledger.ts's own time bounds. */
 export function carriedStepEnd(step: string, endsByAge: (step: string) => boolean): CarriedStepEnd | undefined {

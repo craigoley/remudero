@@ -8,6 +8,7 @@ import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { CI_FRICTION_LEDGER_STEPS } from "./ci-friction-gardener.js";
 import { slug } from "./feedback-docket.js";
 import { loadPlan, loadPlanFromYaml, newTestPath, type Task } from "./plan.js";
+import { plainTestSlug } from "./rule-suites.js";
 import { prepareGardenTaskIds, gardenLedgerBucket, type GardenTaskIdMinter, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenPlan, type GardenSpec, type Outcome } from "./gardener.js";
 import { readMainHistory } from "./main-history.js";
 import { ghTextAsync } from "./github-transport.js";
@@ -845,7 +846,7 @@ export function scoutInventory(sources: ScoutSources): ScoutInventory {
   return { rederive, testOnlyDrafts: left, symptoms, covered: symptoms.filter((s) => isCovered(s, covered)).map((s) => s.cause ?? s.step), uncovered, repeats, selected, budget, openQueue: plan.open.length, unprioritizedShare, blocked, tracked };
 }
 
-const scoutStem = (step: string): string => `scout-${slug(step, 60).replace(/-+$/, "")}`;
+const scoutStem = (step: string): string => plainTestSlug(`scout-${slug(step, 60).replace(/-+$/, "")}`);
 /** The name of a filing's test and record, one per symptom; with the task's own id where another test has the plain name. */
 const filingStem = (symptom: ScoutFilingSymptom, taskId: string): string =>
   symptom.nameTaken ? `${scoutStem(symptom.cause ?? symptom.step)}-${taskId.toLowerCase()}` : scoutStem(symptom.cause ?? symptom.step);

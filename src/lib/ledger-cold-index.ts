@@ -59,18 +59,31 @@ function isEnoent(error: unknown): boolean {
   return typeof error === "object" && error !== null && (error as { code?: unknown }).code === "ENOENT";
 }
 
+/** Each index's last bytes and the answer they gave. Every ledger listing reads the index, and it changes only when an archive
+ *  moves, so equal bytes give the same answer without a parse. Callers share the answer and change nothing in it. */
+const keptIndexes = new Map<string, { bytes: Buffer; read: LedgerColdIndexRead }>();
+
 /** A row missing `archive` or a parseable `last_ts` makes the WHOLE index unreadable: never skipped silently. */
 export function readLedgerColdIndex(
   stateDir: string,
   fs: { readFileSync: (path: string) => Buffer } = { readFileSync: (path) => nodeReadFileSync(path) },
 ): LedgerColdIndexRead {
-  let text: string;
+  const path = ledgerColdIndexPath(stateDir);
+  let bytes: Buffer;
   try {
-    text = Buffer.from(fs.readFileSync(ledgerColdIndexPath(stateDir))).toString("utf8");
+    bytes = Buffer.from(fs.readFileSync(path));
   } catch (error) {
     if (isEnoent(error)) return { state: "absent" };
     return { state: "unreadable", reason: `index read failed: ${error instanceof Error ? error.message : String(error)}` };
   }
+  const kept = keptIndexes.get(path);
+  if (kept?.bytes.equals(bytes)) return kept.read;
+  const read = parseLedgerColdIndex(bytes.toString("utf8"));
+  keptIndexes.set(path, { bytes, read });
+  return read;
+}
+
+function parseLedgerColdIndex(text: string): LedgerColdIndexRead {
   const entries: LedgerColdIndexEntry[] = [];
   let throughMs = Number.NEGATIVE_INFINITY;
   let throughTs: string | undefined;
