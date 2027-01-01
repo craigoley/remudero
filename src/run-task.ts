@@ -1774,6 +1774,7 @@ import {
   defaultAsyncProofSpawner,
   nameFilteredOutcome,
   grepProofTargetKindAt,
+  grepProofTargetNamesNoFile,
   type GrepProofTargetReader,
   resolveNameFilteredCandidates,
   execWhitelistedProof,
@@ -18730,6 +18731,7 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
     // impl-DO: the CALL-SITE check needs to know whether a module already exists, and the linter
     // is pure — so the predicate is supplied here, the one place holding a real checkout to ask.
     opts.moduleExists = (rel: string) => existsSync(join(codeRoot, rel));
+    opts.grepProofTargetKind = filedGrepTargetKindAt(codeRoot);
     opts.localRepoName = localRepoName;
     opts.knownRepos = knownRepos;
     // W1-T9292: an unminted id BLOCKS only on a task this diff adds; one already on the base, every one in a whole-plan
@@ -18804,7 +18806,7 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
     let { violations: lintViolations } = lintTask(task, opts);
     // W1-T18630: main's copy is held to the rules its edited copy is held to. Without the design-contract flag a finding
     // main already carries read as this edit's own, and an edit that only ended a hold was refused.
-    const baseLintOpts: LintOpts = { moduleExists: opts.moduleExists, knownRepos, requireDesignInvariantDeclaration: opts.requireDesignInvariantDeclaration };
+    const baseLintOpts: LintOpts = { moduleExists: opts.moduleExists, grepProofTargetKind: opts.grepProofTargetKind, knownRepos, requireDesignInvariantDeclaration: opts.requireDesignInvariantDeclaration };
     // W1-T3814: a plan-only filing is allowed to carry inherited diagnostics, but a newly added
     // or newly warned shard must not auto-merge with shared-proof, call-site, or proof-scope
     // findings. Compare the same task at the base ref; an absent base record fails closed rather
@@ -34228,9 +34230,7 @@ async function triageCommandLocked(
         ...lintFiledTasks(worktreePath, reservedIds, {
           taskRepoOwner: owner,
           newMonolithIds: newMonolithIdsAgainstBase(worktreePath),
-          // The triage worker can add extensionless files (for example a Dockerfile). Give the
-          // filing linter the same checkout facts the review gate uses instead of its dot heuristic.
-          grepProofTargetKind: (path) => grepProofTargetKindAt(worktreePath, path),
+          grepProofTargetKind: filedGrepTargetKindAt(entryRoot),
           ...(view === undefined ? {} : { localRepoName: repo }),
         }),
         ...(changedTaskLint ? planLintRelintViolations(changedTaskLint, reservedIds) : []),
@@ -34638,21 +34638,23 @@ async function publicViewUnchanged(view: ArchitectPublicView): Promise<boolean> 
   return head === view.commit && status === "";
 }
 
-/** The worker's instructions for a lane in the plan destination. Empty for today's lane. `source` is the copy of the
- * view inside the lane's own worktree (W1-T18526). */
-/**
- * W1-T20491: the design declaration rule that exhausted a triage relint loop is told before the first draft.
- * Grep target safety is checked against the actual filing worktree, so existing extensionless files are accepted.
- * The refusal row is still written by the lane whenever a filing really fails them.
- */
+/** W1-T20491: the two rules that exhausted a triage relint loop, told before the first draft. */
 export function triageFilingRulesNote(): string {
   return "\n\nTWO FILING RULES THAT REFUSED EARLIER DRAFTS: (1) every task's design declares `INVARIANT <slug>: <statement>` " +
     "for each prior behaviour it must keep, or `NO-INVARIANTS: <reason>`; a design with neither is refused. " +
-    "(2) a `grep:` proof reads `grep: <pattern> in <path>`; an extensionless name such as Dockerfile is allowed " +
-    "when it names a file present in your filing worktree, but directories and files that do not exist are refused. " +
-    "If the file will be created by this filing, add it before the final lint pass; otherwise use `unit test: <test title>`.";
+    "(2) a `grep:` proof reads `grep: <pattern> in <path>`; an extensionless name such as Dockerfile is " +
+    "accepted only when that file already exists, so prove a new one with `unit test: <test title>`. " +
+    "Never create a source file to satisfy a proof.";
 }
 
+/** W1-T20491: a filing's extensionless `grep:` target is read from the code checkout. A dotted one keeps the linter's own
+ * reading, because it may be a file the filed task creates: judging it as absent refused every such filing. */
+export function filedGrepTargetKindAt(codeRoot: string): GrepProofTargetReader {
+  return (path) => (grepProofTargetNamesNoFile(path) === undefined ? undefined : grepProofTargetKindAt(codeRoot, path));
+}
+
+/** The worker's instructions for a lane in the plan destination. Empty for today's lane. `source` is the copy of the
+ * view inside the lane's own worktree (W1-T18526). */
 function architectFilingNote(view: ArchitectPublicView | undefined, source: string | undefined): string {
   if (view === undefined || source === undefined) return "";
   return `\n\nNEW TASK FILES GO IN THIS WORKTREE: it is the plan destination. The public repository's source is at ${source}, ` +
