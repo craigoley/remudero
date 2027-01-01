@@ -20136,10 +20136,16 @@ const FLEET_WITHHELD_STAND_DOWN =
 /** W1-T9433 — how much of a stage's age its own `sweep.disposed` rows show the fleet withholding the repair:
  *  each un-acted row that read a fleet-placed stand-down covers the time until the next row (the last, until `nowMs`). */
 export function fleetWithheldStageMs(rows: ReadonlyArray<Record<string, unknown>>, nowMs: number): number {
+  return fleetWithheldStageIntervals(rows, nowMs).reduce((total, [start, end]) => total + end - start, 0);
+}
+
+type StageInterval = readonly [number, number];
+
+function fleetWithheldStageIntervals(rows: ReadonlyArray<Record<string, unknown>>, nowMs: number): StageInterval[] {
   const passes = rows.filter(row => row.step === "sweep.disposed")
     .map(row => ({ row, at: Date.parse(String(row.ts)) })).filter(p => Number.isFinite(p.at))
     .sort((a, b) => a.at - b.at);
-  let held = 0;
+  const held: StageInterval[] = [];
   passes.forEach(({ row, at }, i) => {
     const text = `${String(row.stand_down_reason ?? "")} ${String(row.reason ?? "")}`;
     const admissionHeld = row.acted === false && typeof row.stand_down_reason === "string" && (
@@ -20154,11 +20160,88 @@ export function fleetWithheldStageMs(rows: ReadonlyArray<Record<string, unknown>
       row.stand_down_reason === "review lanes taken by repairs queued before their reviews — re-derived next pass" ||
       row.stand_down_reason === RE_REVIEW_HELD_FOR_BUILD_REASON
     );
-    if (row.acted === true || !(FLEET_WITHHELD_STAND_DOWN.test(text) || admissionHeld ||
+    if (row.acted === true || !((row.acted === false && row.light_pass_scope !== undefined) ||
+      FLEET_WITHHELD_STAND_DOWN.test(text) || admissionHeld ||
       (row.cause === "fleet-held" && row.probe_result === "present"))) return;
-    held += Math.max(0, Math.min(passes[i + 1]?.at ?? nowMs, nowMs) - at);
+    const end = Math.min(passes[i + 1]?.at ?? nowMs, nowMs);
+    if (end > at) held.push([at, end]);
   });
   return held;
+}
+
+function stageStallInstanceHold(row: Readonly<Record<string, unknown>>): boolean {
+  return row.step === "daemon.boot_held" ||
+    ((row.step === "daemon.admission_held" || row.step === "daemon.sweep_light.held") &&
+      (row.control === "PAUSE" || row.control === "STOP" || /(?:^|[ :])(?:PAUSE|STOP)(?:[ :]|$)/.test(String(row.detail ?? ""))));
+}
+
+function stageStallUnheld(row: Readonly<Record<string, unknown>>): boolean {
+  return row.step === "daemon.boot" || (row.step === "sweep.pass" && row.surface !== "light" && row.light_pass_scope === undefined);
+}
+
+/** Archive digests keep each run's first and last arbitrary rows and every PR pass the clock reads. */
+function stageStallEvidence(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  const first = new Map<string, Record<string, unknown>>();
+  const last = new Map<string, Record<string, unknown>>();
+  const evidence = new Set<Record<string, unknown>>();
+  for (const row of rows) {
+    if (row.step === "sweep.disposed") evidence.add(row);
+    if (typeof row.run_id !== "string" || !row.run_id.startsWith("DAEMON-") || !Number.isFinite(Date.parse(String(row.ts)))) continue;
+    const earliest = first.get(row.run_id);
+    if (!earliest || Date.parse(String(row.ts)) < Date.parse(String(earliest.ts))) first.set(row.run_id, row);
+    const prior = last.get(row.run_id);
+    if (!prior || Date.parse(String(prior.ts)) <= Date.parse(String(row.ts))) last.set(row.run_id, row);
+    if (stageStallInstanceHold(row) || stageStallUnheld(row)) evidence.add(row);
+  }
+  return [...new Set([...evidence, ...first.values(), ...last.values()])];
+}
+
+let stageStallHistory: ReturnType<typeof createEscalationTriageHistoryReader> | undefined;
+
+function stageStallExcludedMs(rows: ReadonlyArray<Record<string, unknown>>, stageRows: ReadonlyArray<Record<string, unknown>>,
+  since: number, now: number) {
+  const kinds: Record<"pr_withheld" | "instance_down" | "instance_held", StageInterval[]> = {
+    pr_withheld: fleetWithheldStageIntervals(stageRows, now), instance_down: [], instance_held: [],
+  };
+  const runs = new Map<string, Array<{ row: Record<string, unknown>; at: number }>>();
+  for (const row of rows) {
+    const at = Date.parse(String(row.ts));
+    if (typeof row.run_id !== "string" || !row.run_id.startsWith("DAEMON-") || !Number.isFinite(at) || at > now) continue;
+    const run = runs.get(row.run_id) ?? [];
+    run.push({ row, at });
+    runs.set(row.run_id, run);
+  }
+  const ordered = [...runs.values()].map(run => run.sort((a, b) => a.at - b.at))
+    .sort((a, b) => a[0].at - b[0].at);
+  let nextStart: number | undefined;
+  for (const run of ordered.toReversed()) {
+    const end = nextStart === undefined ? now : Math.min(run.at(-1)!.at, nextStart);
+    if (nextStart !== undefined) kinds.instance_down.push([end, nextStart]);
+    let held: number | undefined;
+    for (const { row, at } of run) {
+      if (at > end) break;
+      if (stageStallInstanceHold(row)) held ??= at;
+      else if (stageStallUnheld(row) && held !== undefined) {
+        kinds.instance_held.push([held, at]);
+        held = undefined;
+      }
+    }
+    if (held !== undefined) kinds.instance_held.push([held, end]);
+    nextStart = run[0].at;
+  }
+  const covered: StageInterval[] = [];
+  const excluded = { pr_withheld: 0, instance_down: 0, instance_held: 0 };
+  // Attribute overlapping time once: PR evidence first, then downtime, then held uptime.
+  for (const kind of ["pr_withheld", "instance_down", "instance_held"] as const) {
+    for (const [start, end] of kinds[kind]) {
+      let remaining: StageInterval[] = [[Math.max(start, since), Math.min(end, now)]];
+      for (const [left, right] of covered) remaining = remaining.flatMap(([a, b]) =>
+        right <= a || left >= b ? [[a, b] as StageInterval] :
+          [...(a < left ? [[a, left] as StageInterval] : []), ...(right < b ? [[right, b] as StageInterval] : [])]);
+      for (const [a, b] of remaining) if (b > a) { excluded[kind] += b - a; covered.push([a, b]); }
+    }
+  }
+  return excluded;
 }
 
 /** W1-T12542 — the ts of the stage's last ended fix round: its newest `fix.dispatch` or pushed `fix.done` row. */
@@ -29592,6 +29675,23 @@ async function runSweepPinned(
     const since = Date.parse(fields.blocker_since);
     let currentRows: ReadonlyArray<Readonly<Record<string, unknown>>> = ledgerLines;
     let stageHistoryError: string | undefined;
+    // The archived run boundaries and PR passes the stall clock reads, awaited here with the live-state read so
+    // no await sits between the dedupe check below and the report.
+    let archivedClockRows: Array<Record<string, unknown>> | undefined;
+    if (!deps.readLedger) {
+      try {
+        stageStallHistory ??= createEscalationTriageHistoryReader({ slice: {
+          holder: "sweep-stage-stall", steps: [], rawPattern: /"DAEMON-|"sweep\.disposed"/,
+          version: "first-and-last-run-rows-v2", sharedSnapshot: true, reduce: stageStallEvidence,
+        } });
+        const archived = await stageStallHistory.rotations(dirname(deps.ledgerPath));
+        if (!archived.ok) throw new Error(`stage clock history unreadable: ${archived.unread.join(", ")}`);
+        archivedClockRows = archived.rotations.flatMap(rotation => rotation.rows as Array<Record<string, unknown>>);
+      } catch (error) {
+        stageHistoryError = String(error);
+        log("sweep.stuck_history_unavailable", { pr_number: pr.prNumber, reason: stageHistoryError });
+      }
+    }
     try { currentRows = readLedger(deps.ledgerPath); }
     catch (error) {
       stageHistoryError = String(error);
@@ -29608,10 +29708,11 @@ async function runSweepPinned(
       stuckStages.set(key, reportedAtHead);
       return;
     }
+    const clockRows = archivedClockRows === undefined ? currentRows : [...archivedClockRows, ...currentRows];
     const stageRows = currentRows.filter(row => belongs(row) && Date.parse(String(row.ts)) >= since);
-    // W1-T9433: the backstop counts only the time the stage's owner could act, so a stand-down the fleet placed
-    // on itself (a PAUSE hold, capacity, a light pass) is read back from the stage's own rows and excluded.
-    const heldMs = fleetWithheldStageMs(stageRows, now);
+    const clockStageRows = clockRows.filter(row => belongs(row) && Date.parse(String(row.ts)) >= since);
+    const excludedMs = stageStallExcludedMs(clockRows, clockStageRows, since, now);
+    const heldMs = excludedMs.pr_withheld + excludedMs.instance_down + excludedMs.instance_held;
     if (!ownerless && bound && fields.blocker_age_ms - heldMs <= bound.minutes * 60_000) return;
     // W1-T9971: `fix.dispatch` records the end of a round. Detect live rounds through the dispatched set
     // and an unfinished seed since the stage began, or through the registry for admission and worker phases.
@@ -29790,10 +29891,11 @@ async function runSweepPinned(
     const reason = `PR stage stalled: #${pr.prNumber} ${pr.prUrl} — ${fields.blocker} for ` +
       `${Math.floor(fields.blocker_age_ms / 60_000)} minutes ` +
       `${ownerless ? "(owner: none)" : `(BACKSTOP ${bound?.minutes})`}; since ${fields.blocker_since}; DIAGNOSIS: ${diagnosis}` +
-      (heldMs > 0 ? `; the fleet itself withheld the repair for ${Math.floor(heldMs / 60_000)} of those minutes` : "") +
+      (heldMs > 0 ? `; the fleet itself withheld the repair for ${Math.floor(heldMs / 60_000)} of those minutes; excluded minutes: ` +
+        Object.entries(excludedMs).map(([kind, ms]) => `${kind}=${Math.floor(ms / 60_000)}`).join(", ") : "") +
       (lastRoundEnd === undefined ? "" : `; the last fix round ended at ${lastRoundEnd}`);
     const row = { pr_number: pr.prNumber, ...fields, diagnosis, ...boundFields,
-      held_ms: heldMs, ...escalationFields };
+      held_ms: heldMs, excluded_ms: excludedMs, ...escalationFields };
     recordStuck(row);
     if (escalationHandled) return;
     if (deps.parkedPr) {
@@ -44139,6 +44241,8 @@ export const ESCALATION_TRIAGE_BIRTH_STEPS: readonly string[] = ["escalation.iss
 export interface EscalationTriageSlice {
   holder: string;
   steps: readonly string[];
+  /** A run-boundary slice reduces whole rotations, including last rows whose steps are not known in advance. */
+  reduce?: (rows: Array<Record<string, unknown>>) => Array<Record<string, unknown>>;
   /** Optional exact raw-line filter, matching a legacy resolveLedgerUnion query before row parsing. */
   rawPattern?: RegExp;
   project?: (row: Record<string, unknown>) => Record<string, unknown>;
@@ -44364,7 +44468,7 @@ export function createEscalationTriageHistoryReader(
   };
   const rotationMemo = (source: Pick<NonNullable<Parameters<typeof createLedgerRotationMemo>[1]>, "durableDigest" | "readFile">) =>
     createLedgerRotationMemo((rows) => {
-      const matching = rows.filter((row) => typeof row.step === "string" && steps.includes(row.step));
+      const matching = slice.reduce ? slice.reduce(rows) : rows.filter((row) => typeof row.step === "string" && steps.includes(row.step));
       return projectLine === undefined ? matching.map(project) : matching;
     }, { holder: identity.holder, statKey, projectLine, ...(io.parseAll ? { requireObjects: true, pattern: rawPattern } : { pattern }), ...source });
   const load = async (stateDir: string): Promise<{ entries: LedgerCorpusEntry[]; stats: Map<string, string>; fresh: number }> => {
