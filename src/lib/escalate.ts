@@ -1499,7 +1499,7 @@ function extractPrRef(summary: string, detail = ""): string | undefined {
     } else if (marker) {
       fence = marker[1]!;
     } else {
-      unquoted.push(line);
+      unquoted.push(line.replace(/(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/g, " "));
     }
   }
   return scan(unquoted.join("\n"));

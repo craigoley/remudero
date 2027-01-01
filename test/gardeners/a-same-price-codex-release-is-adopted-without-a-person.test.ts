@@ -330,7 +330,7 @@ test("a cheaper economy release is tried by an economy-first fix, at its own pri
 
 test("a dearer, gated or Azure-only Codex release changes no file", async (t) => {
   // A row led by a human-gated family, so only the gate keeps its successor out.
-  const committed = readFileSync(mountsPath(REPO_ROOT), "utf8").replace(/^( {6}low: +\[)(gpt-6\.2-sol, .*gpt-5\.5\])$/m, "$1gpt-6-astra, $2");
+  const committed = readFileSync(mountsPath(REPO_ROOT), "utf8").replace(/^( {4}frontier:\n {6}low: +\[)(gpt-6\.2-sol, .*\])$/m, "$1gpt-6-astra, $2");
   const f = fleet(t, committed);
   assert.equal(f.rows().frontier!.low![0], "gpt-6-astra");
   const [table, trials] = [f.table(), f.trialsText()];
