@@ -1110,10 +1110,35 @@ function ciFetchOptions(options: CiAnnotationFetch | CiFailureFetchOptions | und
 
 /** W1-T12713: one pass's failing-check reads. `readCheckOutput` is async only (the sync path keeps inline output)
  *  and, like `readJobLogRegion`, absent when the caller injects its own log read. */
-type CiFailureReads = Required<CiFailureFetchOptionsAsync> & {
+type CiFailureReads = Required<Omit<CiFailureFetchOptionsAsync, "keptJobEvidence">> & {
   readCheckOutput?: (owner: string, repo: string, checkRunId: string, tailLines: number) => string | Promise<string>;
   readJobLogRegion?: (owner: string, repo: string, jobId: string, tailLines: number) => Promise<string>;
+  keptJobEvidence?: KeptJobEvidence;
 };
+
+/** What a finished Actions job's log and annotations said. */
+type JobEvidence = Pick<CiFailure, "logTail" | "tailSource" | "annotationFallback" | "annotations">;
+export type KeptJobEvidence = Map<string, JobEvidence>;
+
+/** A rerun gets a new job id, so a finished job's log and annotations never change and are read once per process. */
+const keptJobEvidence: KeptJobEvidence = new Map();
+/** BACKSTOP: jobs kept; the one used longest ago goes first, and is read again if it comes back. */
+const KEPT_JOB_EVIDENCE_ENTRIES = 512;
+
+/** The key of a job whose evidence is final, or undefined. A posted gate names a job that may still be running; only
+ *  a check run that is the job itself (same id) has finished when it has a conclusion. */
+function finishedJobKey(owner: string, repo: string, c: RollupCheck, jobId: string | undefined, tailLines: number): string | undefined {
+  return jobId !== undefined && c.checkRunId?.toString() === jobId ? `${owner}/${repo}#${jobId}@${tailLines}` : undefined;
+}
+
+/** Keep only what both reads answered in full: a failed or skipped read, or an empty log, is read again next time. */
+function keepJobEvidence(kept: KeptJobEvidence, key: string, evidence: JobEvidence): void {
+  const outcome = evidence.annotationFallback?.outcome;
+  if (evidence.logTail.trim() === "" || outcome === undefined || outcome === "failed" || outcome === "skipped-limit") return;
+  kept.delete(key);
+  kept.set(key, structuredClone(evidence));
+  if (kept.size > KEPT_JOB_EVIDENCE_ENTRIES) kept.delete(kept.keys().next().value!);
+}
 
 /** W1-T12713: per process, job logs that failed on rate limit or server error: consecutive failures and next due. */
 const logReadBackoff = new Map<string, { failures: number; untilMs: number; cause: "rate-limit" | "transient"; detail: string }>();
@@ -1597,6 +1622,8 @@ export interface CiFailureFetchOptionsAsync {
   fetchAnnotations?: (owner: string, repo: string, checkRunId: string) => string[] | Promise<string[]>;
   fetchJobLog?: (owner: string, repo: string, jobId: string) => string | Promise<string>;
   annotationReadLimit?: number;
+  /** Evidence of finished jobs kept between calls; absent, this process's own when both reads are the defaults. */
+  keptJobEvidence?: KeptJobEvidence;
 }
 
 export function fetchCiFailuresAsync(
@@ -1614,6 +1641,8 @@ export function fetchCiFailuresAsync(
       readJobLogRegion: options.fetchJobLog ? undefined : defaultCiJobLogRegionAsync,
       readCheckOutput: options.fetchJobLog ? undefined
         : (owner, repo, checkRunId, tailLines) => readCheckRunOutputAsync(`${owner}/${repo}`, checkRunId, tailLines),
+      keptJobEvidence: options.keptJobEvidence ??
+        (options.fetchAnnotations || options.fetchJobLog ? undefined : keptJobEvidence),
     }),
   );
 }
@@ -1646,7 +1675,14 @@ function* ciFailuresSteps(
     let runnerTimeoutLines: string | undefined;
     let finalizeAnnotation: string | undefined;
     let annotations: NonNullable<CiFailure["annotations"]> = [];
-    if (jobId && annotationReads < fetch.annotationReadLimit) {
+    const finishedKey = finishedJobKey(owner, repo, c, jobId, tailLines);
+    const kept = finishedKey === undefined ? undefined : fetch.keptJobEvidence?.get(finishedKey);
+    let logRead = false;
+    if (kept !== undefined) {
+      ({ logTail, tailSource, annotationFallback } = kept);
+      annotations = structuredClone(kept.annotations ?? []);
+      logUnavailable = undefined;
+    } else if (jobId && annotationReads < fetch.annotationReadLimit) {
       try {
         annotationReads += 1;
         const messages = (yield* step(() => fetch.fetchAnnotations(owner, repo, jobId))).filter((m) => m.trim() !== "");
@@ -1692,7 +1728,7 @@ function* ciFailuresSteps(
       annotationFallback = { outcome: "skipped-limit" };
     }
     const backoffKey = `${owner}/${repo}#${jobId}`;
-    if (jobId) {
+    if (jobId && kept === undefined) {
       try {
         const waiting = logReadBackoff.get(backoffKey);
         if (waiting !== undefined && systemClock.now() < waiting.untilMs) throw Object.assign(new Error(waiting.detail), { logReadWaiting: true });
@@ -1739,6 +1775,7 @@ function* ciFailuresSteps(
           if (logUnavailable === undefined) tailSource = "log";
         }
         logReadBackoff.delete(backoffKey);
+        logRead = true;
       } catch (err) {
         let detail = "unknown error";
         try {
@@ -1772,9 +1809,13 @@ function* ciFailuresSteps(
           tailSource = logTail.trim() !== "" ? "check-output" : undefined;
         }
       }
-    } else {
+    } else if (!jobId) {
       logTail = yield* checkOutputTail(owner, repo, c, c.checkRunId?.toString(), tailLines, fetch, checkOutputBudget);
       if (logTail.trim() !== "") [logUnavailable, tailSource] = [undefined, "check-output"];
+    }
+    const evidence = kept ?? { logTail, tailSource, annotationFallback, annotations };
+    if (fetch.keptJobEvidence && finishedKey !== undefined && (kept !== undefined || logRead)) {
+      keepJobEvidence(fetch.keptJobEvidence, finishedKey, evidence);
     }
     failures.push({
       name,
