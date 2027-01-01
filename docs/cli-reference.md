@@ -143,14 +143,11 @@ usage:
   rmd snooze <proposalId> --until <RFC3339-UTC>|--wake   # Hide an inbox item until a UTC instant, or wake it now.
   rmd keep <proposalId> [--reason "<text>"] [--unkeep]   # Record the current observation as kept, or undo that decision.
 
-An UNKNOWN command prints this usage; an unrecognized argument prints that command's own.
-Both exit NON-ZERO, spawning nothing — bad input never falls through to a drain.
+Unknown commands print this help. Unrecognized arguments print command help.
+Both exit nonzero without spawning work.
 
-A command's own description above is accurate about what ITS BODY does; the CLI ENTRY POINT
-can still fast-forward this checkout's main first (git merge --ff-only origin/main) on a
-clean, behind, on-main checkout, before almost any command dispatches — see the operator
-guide's verb-table preamble for the exact condition. Set RMD_SELF_SYNC_DONE=1 to run any
-command provably read-only.
+Before most commands, the CLI can fast-forward a clean checkout on main that is behind
+origin/main. See the operator guide for details. Set RMD_SELF_SYNC_DONE=1 to skip this check.
 ```
 
 ## Commands

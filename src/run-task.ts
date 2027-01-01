@@ -42629,14 +42629,11 @@ const COMMANDS: readonly CommandSpec[] = [
 // dirty paths. The footer below reaches both `rmd --help` and docs/cli-reference.md.
 // See the verb table preamble in docs/operator-guide.md for the full conditions.
 const USAGE_FOOTER =
-  "An UNKNOWN command prints this usage; an unrecognized argument prints that command's own.\n" +
-  "Both exit NON-ZERO, spawning nothing — bad input never falls through to a drain.\n" +
+  "Unknown commands print this help. Unrecognized arguments print command help.\n" +
+  "Both exit nonzero without spawning work.\n" +
   "\n" +
-  "A command's own description above is accurate about what ITS BODY does; the CLI ENTRY POINT\n" +
-  "can still fast-forward this checkout's main first (git merge --ff-only origin/main) on a\n" +
-  "clean, behind, on-main checkout, before almost any command dispatches — see the operator\n" +
-  "guide's verb-table preamble for the exact condition. Set RMD_SELF_SYNC_DONE=1 to run any\n" +
-  "command provably read-only.";
+  "Before most commands, the CLI can fast-forward a clean checkout on main that is behind\n" +
+  "origin/main. See the operator guide for details. Set RMD_SELF_SYNC_DONE=1 to skip this check.";
 
 /** Full `rmd --help` text — every command's syntax plus its short summary (never `detail`, W1-T2480: the top level is a skimmable list, not the 63-command
  * wall of prose it used to print), generated from COMMANDS. */
