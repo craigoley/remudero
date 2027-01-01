@@ -33,13 +33,17 @@ case "$1" in
   *) exit 18 ;;
 esac`);
   script("flock", 'echo waiting > "$TEST_WAITING"\nexec /usr/bin/flock "$@"');
-  script("date", `if [ "$*" = +%s ]; then
-  epoch="\${TEST_FIXED_EPOCH:-$(/usr/bin/date +%s)}"
-  printf '%s\\n' "$epoch" >> "$TEST_EPOCHS"
-  echo "$epoch"
-else
-  exec /usr/bin/date "$@"
-fi`);
+  writeFileSync(join(bin, "date"), `#!${process.execPath}
+const { appendFileSync } = require("node:fs");
+if (process.argv.slice(2).join(" ") === "+%s") {
+  const epoch = process.env.TEST_FIXED_EPOCH ?? String(Math.floor(Date.now() / 1000));
+  appendFileSync(process.env.TEST_EPOCHS, epoch + "\\n");
+  console.log(epoch);
+} else {
+  require("node:assert/strict").deepEqual(process.argv.slice(2), ["-u", "+%Y-%m-%dT%H:%M:%SZ"]);
+  console.log(new Date().toISOString().slice(0, 19) + "Z");
+}
+`, { mode: 0o755 });
   writeFileSync(join(dir, "meminfo"), "MemTotal: 32768000 kB\n");
   const env = {
     ...process.env, PATH: `${bin}:${process.env.PATH}`, HOME: dir,
