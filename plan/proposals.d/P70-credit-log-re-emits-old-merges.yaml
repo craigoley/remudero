@@ -48,6 +48,6 @@
 # come from runs past the new cap and 16 more were credited after it, so 59 should be printed to R172.
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'
-status: open
-falsifier: 'grep: idempotency in src/lib/retro.ts'
+status: adopted
+falsifier: 'grep: credited_keys in src/lib/retro.ts'
 source: 'R47 mint; DEBT (3)'
