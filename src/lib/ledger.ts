@@ -1299,6 +1299,9 @@ const BOOT_LIFETIME_EVIDENCE_STEPS: ReadonlySet<string> = new Set([
  */
 export const MODEL_ATTRIBUTION_LEDGER_STEPS: ReadonlySet<string> = new Set(["implement.done"]);
 
+/** Keep all worker measurements for each retained run start, including retries and resumptions. */
+export const RETRO_COMPLETION_LEDGER_STEPS: ReadonlySet<string> = new Set(["recon.done", "implement.done", "implement.resumed"]);
+
 function isModelAttributionStep(step: string): boolean {
   return MODEL_ATTRIBUTION_LEDGER_STEPS.has(step);
 }
@@ -2322,6 +2325,7 @@ function rotateLedgerLocked(
         (parsed.tsMs !== undefined && isDispatchPickWait(parsed.json?.ready_wait_ms))) &&
       (retention.retained.has(parsed.step) ||
         isChildAdmissionYield(parsed) ||
+        RETRO_COMPLETION_LEDGER_STEPS.has(parsed.step) ||
         isModelAttributionStep(parsed.step) ||
         isHealthOrDeployStep(parsed.step) ||
         isRenderRelevantStep(parsed.step))
@@ -2360,7 +2364,7 @@ function rotateLedgerLocked(
 
   candidates = candidates.filter((p) => {
     if (!p.step) return true;
-    if (isModelAttributionStep(p.step)) return true;
+    if (RETRO_COMPLETION_LEDGER_STEPS.has(p.step) || isModelAttributionStep(p.step)) return true;
     if (p === newestBootLine || restartBoundaryBoots.has(p)) return true;
     const isHealth = isHealthOrDeployStep(p.step);
     const isRender = isRenderRelevantStep(p.step);
@@ -2542,6 +2546,10 @@ function rotateLedgerLocked(
 
   // Restore file order by filtering `originalOrder` by identity.
   const survivors = new Set(capped);
+  const retainedRuns = new Set(capped.filter((p) => p.step === "run.start").map((p) => p.json?.run_id));
+  for (const p of candidates) {
+    if (RETRO_COMPLETION_LEDGER_STEPS.has(p.step ?? "") && retainedRuns.has(p.json?.run_id)) survivors.add(p);
+  }
   let keptCandidates = originalOrder.filter((p) => survivors.has(p));
 
   // Catch-up to the last newline; the post-rename drain copies everything from `drainFrom` on.
