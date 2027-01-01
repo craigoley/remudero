@@ -183,7 +183,7 @@ import { sameHost } from "./host-identity.js";
 import { fileDigestsOnThread } from "./file-digests.js";
 import { reclaimStaleLock, realWriteAtomicIo, writeAtomic } from "./fs-race-safe.js";
 import { DEFAULT_POLL_INTERVAL_MS } from "./poll-interval.js";
-import { appendLedger, appendLedgerWhole, isRealStrike, type LedgerLine, MAX_RETAINED_LINES_PER_STEP, REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
+import { appendLedger, appendLedgerWhole, deriveLedgerActor, isRealStrike, type LedgerLine, MAX_RETAINED_LINES_PER_STEP, REVIEW_LANE_ABORTED_STEP } from "./ledger.js";
 import { LEDGER_SECURITY_PRODUCER_LOCK_SUFFIX } from "./ledger-path.js";
 import { appendOperatorNote, loadOperatorNoteRows, loadOperatorNotesForTask, operatorNoteStore, type OperatorNoteEntry } from "./operator-notes.js";
 import {
@@ -2658,7 +2658,9 @@ export function productionFixProgressJudge(opts: {
       ...(mount.provider === undefined ? {} : { mountProvider: mount.provider }) };
     // W1-T15163: a worker that ended without a result (a non-success subtype, or a throw before one) is asked once
     // more at once with its provider excluded. A worker that returned a success subtype is never re-asked here.
-    const attempt = await askFixProgressJudgeOnce(spawn, primaryArgs);
+    // The round this verdict lets start waits for memory as a fix, so the judgment does too; as advisory work it waited behind every
+    // new build. Only its place in the queue: it is still reserved and measured as the small start it is, and a shadow copy keeps its own.
+    const attempt = await askFixProgressJudgeOnce(spawn, { ...primaryArgs, memoryRankAs: "fix" });
     if (attempt === undefined) return undefined;
     const { result, reaskedFrom } = attempt;
     const parsed = result.subtype !== undefined && result.subtype !== "success" ? undefined : parseFixProgressVerdict(result.text);
@@ -28614,6 +28616,11 @@ export function settleReaderAgreement(ledgerPath: string): Promise<void> {
 /** The upkeep each ledger's full passes started: the one still running, and how long each stage of the last one took. */
 const passUpkeep = new Map<string, { startedAtMs: number; work?: Promise<void>; last?: Record<string, unknown> }>();
 
+/** Settles once the upkeep a full pass started for `ledgerPath` has ended, if one is running. */
+export function settlePassUpkeep(ledgerPath: string): Promise<void> {
+  return passUpkeep.get(ledgerPath)?.work ?? Promise.resolve();
+}
+
 /** Starts a full pass's upkeep beside its walk. A restart releases it: the next daemon's first full pass does it again. */
 function startPassUpkeep(
   ledgerPath: string, upkeep: (mark: SweepDeps["markPrelude"], ends: () => boolean) => Promise<boolean>, restartDecided: () => boolean,
@@ -44346,6 +44353,8 @@ export function createEscalationTriageHistoryReader(
     return buf;
   };
   const union = createIncrementalLedgerUnion({ ...identity, rawPattern, packBy: slice.packBy, strictFileIdentity: slice.strictFileIdentity,
+    // A run child asks about its own pull request and ends; the daemon asks about every open one for as long as it runs.
+    keepOnlyAsked: () => deriveLedgerActor() === "run_child",
     verifyRotationContents: slice.verifyCurrentRotationContents,
     // The next pass then loads every rotation off the loop again, rather than leaving the union to read them on it.
     onForget: () => {

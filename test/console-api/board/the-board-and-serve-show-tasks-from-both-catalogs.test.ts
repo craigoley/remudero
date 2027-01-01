@@ -645,8 +645,10 @@ test("actual private GET failure leaves public tasks available and recovers only
 
 test("a selected repository round-trip invalidates the old in-flight read and rechecks the new upstream revision", async () => {
   const h = host(), old = source(privateRecord()), fresh = source(privateRecord().replaceAll("OPS-T1", "OPS-T2"));
-  await readBoardCatalogs(publicPlan, h.state, old.api);
-  await readBoardCatalogs(publicPlan, h.state, fresh.api);
+  // Recorded through another state dir: a prune leaves blob files this recent, and a cached blob would need no GET.
+  const recording = host();
+  await readBoardCatalogs(publicPlan, recording.state, old.api);
+  await readBoardCatalogs(publicPlan, recording.state, fresh.api);
   const refPath = `repos/${repository}/git/ref/heads/main`, refFile = join(h.root, "changing-ref.json");
   const selectionPath = join(h.state, "plan-destination.json"), original = readFileSync(selectionPath, "utf8");
   writeFileSync(refFile, JSON.stringify(old.responses.get(refPath)));

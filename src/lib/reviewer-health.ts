@@ -117,7 +117,7 @@ export const REVIEW_EVIDENCE_PENDING_PUBLICATION = "evidence pending publication
 export interface ReviewerEvaluator { provider: string | null; model: string }
 
 /** Only a FAIL whose own review published its reasons can expose its clauses. */
-export interface EvaluatorModelFail { unit: string; key?: string; sha: string; at: string; clauses: string[]; published?: true; inputDigest?: string;
+export interface EvaluatorModelFail { unit: string; key?: string; sha: string; at: string; clauses: string[]; published?: boolean; inputDigest?: string;
   /** Delivery only: its own evidence record is not readable yet, so its clauses may still publish. */
   pending?: true }
 
@@ -227,7 +227,7 @@ export function emptyReviewerHealthState(): ReviewerHealthState {
 const str = (value: unknown): string | undefined => (typeof value === "string" && value.length > 0 ? value : undefined);
 const SHA = /^[0-9a-f]{40,64}$/i;
 
-type VerdictFields = { evaluator?: ReviewerEvaluator; state?: string; decision?: string; clauses?: string[]; published?: true; inputDigest?: string };
+type VerdictFields = { evaluator?: ReviewerEvaluator; state?: string; decision?: string; clauses?: string[]; published?: boolean; inputDigest?: string };
 
 type Classified =
   | ({ kind: "outcome"; sha?: string; unit: string; cls: ReviewerOutcomeClass; reason: string | null;
@@ -266,10 +266,10 @@ function verdictFields(row: Record<string, unknown>, shadow: boolean): VerdictFi
   // The attempt ID substitutes for a missing decision digest.
   const decision = str(row.review_decision_digest) ?? str(row.review_attempt_id);
   const inputDigest = str(row.review_input_digest);
-  const published = /^PR-\d+$/.test(str(row.task_id) ?? "");
+  const published = row.catalog === undefined ? /^PR-\d+$/.test(str(row.task_id) ?? "") || undefined : row.catalog === "public";
   return { ...posted, evaluator: { provider: str(provenance?.provider) ?? null, model },
     ...(decision === undefined ? {} : { decision }),
-    ...(state === "failure" ? { clauses: failClauses(row), ...(published ? { published: true as const } : {}),
+    ...(state === "failure" ? { clauses: failClauses(row), ...(published === undefined ? {} : { published }),
       ...(inputDigest === undefined ? {} : { inputDigest }) } : {}) };
 }
 
@@ -351,7 +351,7 @@ function recordVerdict(state: ReviewerHealthState, rec: ReviewerShaRecord, outco
   const fails = (modelValue(state.modelFails, model) ?? []).filter((f) => f.sha !== rec.sha || (f.key ?? f.unit) !== key);
   if (verdict === "fail") {
     fails.push({ unit: outcome.unit, key, sha: rec.sha, at: outcome.at, clauses: outcome.clauses ?? [],
-      ...(outcome.published ? { published: true as const } : {}), ...(outcome.inputDigest === undefined ? {} : { inputDigest: outcome.inputDigest }) });
+      ...(outcome.published === undefined ? {} : { published: outcome.published }), ...(outcome.inputDigest === undefined ? {} : { inputDigest: outcome.inputDigest }) });
     fails.sort((a, b) => a.at.localeCompare(b.at));
   }
   let chars = fails.reduce((sum, fail) => sum + failChars(fail), 0);
@@ -633,7 +633,7 @@ export function ingestReviewerHealthRows(state: ReviewerHealthState, rows: Itera
       ...(c.hold === undefined ? {} : { hold: c.hold }),
       ...(c.evaluator === undefined ? {} : { evaluator: c.evaluator }), ...(c.state === undefined ? {} : { state: c.state }),
       ...(c.decision === undefined ? {} : { decision: c.decision }),
-      ...(c.clauses === undefined ? {} : { clauses: c.clauses }), ...(c.published ? { published: c.published } : {}),
+      ...(c.clauses === undefined ? {} : { clauses: c.clauses }), ...(c.published === undefined ? {} : { published: c.published }),
       ...(c.inputDigest === undefined ? {} : { inputDigest: c.inputDigest }) });
   }
   pool(state, log);
@@ -1342,7 +1342,7 @@ async function publishedModelFails(fails: readonly EvaluatorModelFail[], readJso
   const published: EvaluatorModelFail[] = [];
   const commentsOf = new Map<string, Promise<unknown[]>>();
   for (const fail of fails) {
-    if (fail.published || fail.inputDigest === undefined || fail.clauses.length === 0) {
+    if (fail.published !== undefined || fail.inputDigest === undefined || fail.clauses.length === 0) {
       published.push(fail);
       continue;
     }
