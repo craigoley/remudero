@@ -2030,6 +2030,13 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
     trigger: ({ changed, readHead }) => changed.some((p) => /^(?:src|scripts|test)\/.*\.(?:ts|mts|mjs)$/.test(p) && /["']ls-(?:files|tree)["']/.test(readHead?.(p) ?? ""))
       && readHead?.("test/rules/a-wide-file-list-names-its-output-limit.test.ts") != null,
     remedy: "add `maxBuffer: 1 << 28` to the read it names" },
+  // W1-T11158: a fixed timeout around a cold tsx child fails on a loaded host.
+  { testFile: "test/rules/a-cold-tsx-spawn-in-a-test-has-no-fixed-timeout-census.test.ts",
+    // A fixture tree that never had the suite starts no child.
+    trigger: ({ changed, readHead }) => changed.some((p) => p === "scripts/cold-tsx-spawn-timeout-baseline.json" ||
+      (/^test\/.*\.[cm]?[jt]s$/.test(p) && /tsx[\s\S]*timeout|timeout[\s\S]*tsx/.test(readHead?.(p) ?? "")))
+      && readHead?.("test/rules/a-cold-tsx-spawn-in-a-test-has-no-fixed-timeout-census.test.ts") != null,
+    remedy: "drop the timeout or compute it from a measured spawn; the baseline only shrinks" },
   // W1-T17701: the leak-search handoff spans the pool runner and two workflows; run its suite when any of them changes.
   { testFile: "test/rules/a-passed-shard-reports-before-its-leak-search.test.ts",
     // A fixture tree that never had the suite starts no child.
