@@ -1178,6 +1178,12 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   // buildGather reports why absent-record checks were inactive, including after a retro marker advances.
   "followup.record_check_unavailable",
   // W1-T8621: steps read back from the live file through a constant. Without its row, each reader named here acts again.
+  // W1-T11143: serve's handoff judge reads these outcomes and acknowledgements from the live file; rotation must preserve them until the decision is settled.
+  "serve.handoff_aborted",
+  "serve.handoff_done",
+  "serve.handoff_failed",
+  "serve.handoff_skipped",
+  "serve.handoff_ask_acked",
   "worker.state", // findStalledWorkers: a quiet run's stall is never seen. Kept as each run's newest row (ledger-carry.ts).
   "worker.stalled", // findStalledWorkers: the same quiet episode is escalated again.
   "pr.open_stale_proof_amendment", // commentOnlyStaleProofCandidates: a checked proof correction is never proposed.
