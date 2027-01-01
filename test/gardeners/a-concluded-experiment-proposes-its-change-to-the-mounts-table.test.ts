@@ -720,7 +720,7 @@ function productionTable(h: ReturnType<typeof harness>) {
 test("W1-T12143 criterion 1: on the production table a concluded Claude winner is one candidate, though the Codex row lists a model the account cannot run ahead of the arm it measured", async (t) => {
   const h = harness(t);
   const { text } = productionTable(h);
-  const fixtureText = text.replace("      low:    [gpt-6-luna]", "      low:    [fixture-unavailable-economy, gpt-6-luna]");
+  const fixtureText = text.replace("      low:    [gpt-6-luna", "      low:    [fixture-unavailable-economy, gpt-6-luna");
   writeFileSync(join(h.root, MOUNTS), fixtureText);
   const mounts = loadMounts(join(h.root, MOUNTS));
   const listed = mounts.capabilities!.codex.economy!.low!;

@@ -17,6 +17,8 @@ import { repoRoot } from "#test/helpers/repo-root.js";
 // so its predecessors gpt-5.6-luna and gpt-5.6-terra leave the cash rows and their four per-deployment tables.
 // The Azure deployments the operator may now delete (this task deletes nothing on Azure): gpt-5.6-luna, gpt-5.6-terra.
 
+/** GPT-5.6 Luna is off the cash ladder but is the second economy model on Codex (W1-T20598). */
+const CODEX_SECOND = "gpt-5.6-luna";
 const RETIRED = ["gpt-5.6-luna", "gpt-5.6-terra"] as const;
 const NOW = Date.parse("2026-11-25T00:00:00.000Z");
 const CAPABILITIES = ["economy", "balanced", "frontier"] as const;
@@ -34,7 +36,7 @@ test("W1-T4081 follow-up active model catalogs agree on supported models", () =>
   // Codex admits these candidates only when model/list offers them at the requested effort.
   const codex = new Set([
     "gpt-5.3-codex-spark", "gpt-5.4-mini", "gpt-5.5", "gpt-5.6-sol",
-    "gpt-6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol",
+    "gpt-6-luna", "gpt-5.6-luna", "gpt-6-sol", "gpt-6.1-sol", "gpt-6.2-sol",
   ]);
   for (const tier of CAPABILITIES) {
     const configured = new Set(Object.values(ladder.codex[tier]).flat());
@@ -71,7 +73,8 @@ test("W1-T4081 follow-up active catalogs omit retired GPT-5.6 models", () => {
     temperature: Object.keys(OPENWEIGHT_TEMPERATURE),
   };
   for (const [catalog, models] of Object.entries(activeCatalogs)) {
-    assert.deepEqual(models.filter((model) => RETIRED.some((retired) => retired === model)), [], catalog);
+    const retired = models.filter((model) => RETIRED.some((gone) => gone === model));
+    assert.deepEqual(retired.filter((model) => !catalog.startsWith("codex") || model !== CODEX_SECOND), [], catalog);
   }
 });
 

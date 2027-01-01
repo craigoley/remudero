@@ -153,7 +153,7 @@ capabilities:
   # is silently demoted by a balanced-row edit. Cash rows remain independently measured by their
   # own per-task price and context evidence below.
   #
-  # Spark retired on 2026-09-14 and Mini on 2026-08-31; economy retains GPT-6 Luna.
+  # Spark retired on 2026-09-14 and Mini on 2026-08-31; economy leads with GPT-6 Luna.
   #
   # HISTORICAL 2026-09-22 MODEL CHANGE (operator direction): GPT-6 Luna replaces GPT-5.6 Luna, Terra is being
   # phased out, and Sol 6 is used "only if absolutely necessary". MEASURED the same day against this
@@ -186,12 +186,14 @@ capabilities:
   # 2026-11-17: Sol 6.2 leads Sol seats; 6.1 is next for availability and effort rollback; older
   # Sols trail as before (ruling 2026-10-08: every Sol seat runs the current Sol).
   # New concrete-model experiment epochs keep Field Trials history separate (DECISIONS.md).
-  # W1-T4081 follow-up: the retired GPT-5.6 Luna and Terra are absent from the active rows.
+  # 2027-01-01 (operator ruling, W1-T20598): gpt-5.6-luna TRAILS gpt-6-luna on the economy rows, so
+  # economy work stays on Codex when GPT-6 Luna is unavailable. It stays out of the tiers, the
+  # Claude rows and the cash rows; GPT-5.6 Terra is absent from every active row (W1-T4081).
   codex:
     economy:
-      low:    [gpt-6-luna]
-      medium: [gpt-6-luna]
-      high:   [gpt-6-luna]
+      low:    [gpt-6-luna, gpt-5.6-luna]
+      medium: [gpt-6-luna, gpt-5.6-luna]
+      high:   [gpt-6-luna, gpt-5.6-luna]
     balanced:
       low:    [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol]
       medium: [gpt-6.2-sol, gpt-6.1-sol, gpt-6-sol]

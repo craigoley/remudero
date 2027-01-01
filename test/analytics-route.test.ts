@@ -45,7 +45,7 @@ function writeLive(stateDir: string, lines: string[]): void {
 }
 
 test("W1-T4081 follow-up historical evidence remains distinct from active candidates", () => {
-  const models = ["gpt-5.6-luna", "gpt-5.6-terra"];
+  const models = ["gpt-5.6-sol", "gpt-5.6-terra"];
   const ts = "2026-09-18T12:00:00.000Z";
   const snapshot = deriveAnalyticsSnapshot(models.flatMap((model, index) => {
     const id = `assignment-${index}`;
