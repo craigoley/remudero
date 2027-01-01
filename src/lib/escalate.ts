@@ -2133,6 +2133,8 @@ export function escalate(e: Escalation, deps: EscalateDeps): string {
 }
 
 const asyncIssueTwins = new WeakMap<IssueGateway, AsyncIssueGateway>();
+/** The gateway each {@link gatewayOnceConfirmedPrivate} stands for, decided when it is asked for. */
+const decidedGateways = new WeakMap<object, () => IssueGateway>();
 /** W1-T14998: the repository each real gateway files in, and the reason a gateway files nowhere. */
 const gatewayRepository = new WeakMap<object, string>();
 const unfiledGateways = new WeakMap<object, string>();
@@ -2340,7 +2342,7 @@ function* escalateOncePerKey(
 
 function* escalateSteps(e: Escalation, deps: EscalateDeps<AsyncIssueGateway>, allowAsyncJudge = false): Steps<string> {
   if (allowAsyncJudge) {
-    const asyncIssues = asyncIssueTwins.get(deps.issues as IssueGateway);
+    const asyncIssues = asyncIssueTwins.get(decidedGateways.get(deps.issues)?.() ?? deps.issues as IssueGateway);
     if (asyncIssues) deps = { ...deps, issues: asyncIssues };
   }
   if (e.options.length === 0) {
@@ -2582,10 +2584,6 @@ export function ghIssueGateway(
   const run =
     opts.exec ??
     ((args: string[]) => ghExec(args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }));
-  if (route.outcome === "named" && route.checkPrivate === true) {
-    const refusal = privacyRefusalSync(route.repository, run);
-    if (refusal !== undefined) return unfiledIssueGateway(refusal, "sync") as IssueGateway;
-  }
   if (route.outcome === "unfiled") {
     // Unrouted: the code repository's own issues as before this task, less another repository's recorded ones.
     const local = withoutOtherRecordedIssues(issueGatewaySteps(code, run, runStepsSync), code) as IssueGateway;
@@ -2595,7 +2593,25 @@ export function ghIssueGateway(
   const gateway = scopedToCodeRepository(issueGatewaySteps(route.repository, run, runStepsSync), route.repository, code, true) as IssueGateway;
   markGateway(gateway, GATEWAY_REPOSITORY_MARK, route.repository);
   if (opts.exec === undefined) asyncIssueTwins.set(gateway, ghIssueGatewayAsync(owner, repo, { destination: () => route }));
-  return gateway;
+  return route.checkPrivate === true ? gatewayOnceConfirmedPrivate(gateway, route.repository, run) : gateway;
+}
+
+/** `gateway` once GitHub says `repository` is private, else one that files nowhere with the reason. The visibility is read
+ *  when the gateway is first used, not when it is built: each sweep pass builds gateways and most passes file nothing. */
+function gatewayOnceConfirmedPrivate(gateway: IssueGateway, repository: string, run: (args: string[]) => string): IssueGateway {
+  let decided: IssueGateway | undefined;
+  const decide = (): IssueGateway => {
+    if (decided !== undefined) return decided;
+    const refusal = privacyRefusalSync(repository, run);
+    decided = refusal === undefined ? gateway : unfiledIssueGateway(refusal, "sync") as IssueGateway;
+    return decided;
+  };
+  const behind = {} as IssueGateway;
+  for (const key of new Set<PropertyKey>([...Reflect.ownKeys(gateway), GATEWAY_REPOSITORY_MARK, GATEWAY_UNFILED_MARK])) {
+    Object.defineProperty(behind, key, { enumerable: true, configurable: true, get: () => Reflect.get(decide(), key) as unknown });
+  }
+  decidedGateways.set(behind, decide);
+  return behind;
 }
 
 /** W1-T5283 — {@link ghIssueGateway} for the main-health rung on the daemon loop: the same argv and
