@@ -436,7 +436,7 @@ modules:
     class: unaffected
     use: lifecycle
     evidence:
-      - 'if (rec.step === "verdict" && rec.run_id === runId) return true;'
+      - 'if (rec?.step === "verdict" && typeof rec.run_id === "string") runIds.add(rec.run_id);'
     reason: 'A run''s terminal verdict only lets its worker home be reaped.'
   - module: src/lib/workstreams-projection-reuse.ts
     source: per-module-read

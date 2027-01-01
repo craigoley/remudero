@@ -532,6 +532,10 @@ export { GARDEN_BRANCH_FORM, GARDEN_BRANCH_RE, GARDEN_NAMES, RUN_BRANCH_UNFILED_
  * neither form named here (and carries no trailer), so the contract is bound on both the telling side and the refusing side. */
 export const BRANCH_NAME_CONTRACT_PART = [
   "",
+  "# TASK RECORD",
+  "- If your task has no record in this worktree and the ops catalog holds its authoritative record,",
+  "  read the copy of that ops catalog record supplied inline before starting any implementation work.",
+  "",
   "# BRANCH NAME CONTRACT",
   `- Name this session's branch \`${RUN_BRANCH_FILED_FORM}\` when you are building a filed task.`,
   `- Name it \`${RUN_BRANCH_UNFILED_FORM}\` when the work has no filed task to embed an id from`,
@@ -814,7 +818,7 @@ import {
   realFeedbackExpander,
   resolveDecisionSummaryMount,
   resolveFeedbackExpansionMount,
-  setFeedbackStatus,
+  stageFeedbackStatus,
   stageFeedbackCapture,
   stageFeedbackCaptureAsync,
   FeedbackError,
@@ -1665,8 +1669,10 @@ import {
   type RiskPolicy,
   withoutRiskJudgePatches,
   answeringModel,
+  scrubRiskJudgeText,
 } from "./lib/risk-judge.js";
 import { captureSettledRiskInput } from "./lib/judge-replay-settled-corpus.js";
+import { keepBuildMeasurement, measurementForJudges, type MeasurementHarvest } from "./lib/build-measurement.js";
 import { withSettledDraftFailure } from "./lib/inbox-draft-settled.js";
 import { pullRequestHeadFiles } from "./lib/pull-request-head-files.js";
 import { outsideRunMode } from "./lib/risk-judgment-gate.js";
@@ -1863,7 +1869,7 @@ import {
   parseHeadReflog,
   type HeadReflogEntry,
 } from "./lib/review-provider-provenance.js";
-import { decideAutoTriage, failedFireBackoff, feedbackClassOf, feedbackWaitingByClass, orderFeedbackByClass, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult, fetchFeedbackMains, withFollowUpBatch, recordFollowUpBatch, FOLLOW_UP_BATCH_ID } from "./lib/auto-triage.js";
+import { decideAutoTriage, failedFireBackoff, feedbackClassOf, feedbackWaitingByClass, orderFeedbackByClass, feedbackChangedAtOnMain, AUTO_TRIAGE_FAILURE_STEPS, AUTO_TRIAGE_REFUSAL_REPEATED_STEP, triageCandidateReaders, readAutoTriageMarker, recordAutoTriageFire, autoTriageMarkerPath, triageLockPath, claimTriageWithLogging, releaseTriageClaimWithLogging, gitTriageClaimReserver, gitTriageClaimReserverAsync, sweepTriageClaims, type AutoTriageDecision, type AutoTriageInputs, type TriageClaimReserver, type TriageClaimReserverAsync, type TriageClaimResult, fetchFeedbackMains, withFollowUpBatch, recordFollowUpBatch, FOLLOW_UP_BATCH_ID, alarmHadLastTurn, waitingAlarmIds } from "./lib/auto-triage.js";
 import { decideDispatchClaim, gitDispatchClaimReserver, gitDispatchClaimReserverAsync, gitClaimRunnerAsync, dispatchClaimRef, claimDropRefusal, renewDispatchClaim, DISPATCH_CLAIM_RENEW_INTERVAL_MS, type DispatchClaimRenewal, type DispatchClaimReserver, type DispatchClaimReserverAsync } from "./lib/dispatch-claim.js";
 import {
   checkGithubPosture,
@@ -2420,14 +2426,14 @@ function acceptedReviewAttemptId(value: unknown, prNumber?: number): string | un
     (prNumber === undefined || value.startsWith(`review-PR${prNumber}-`)) ? value : undefined;
 }
 
-export function reviewOptionFlags(opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "askedByFixPid">): string[] {
+export function reviewOptionFlags(opts: Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "reviewAttemptId" | "excludeProviders" | "crossLabExclusion" | "noPassWhenChosen" | "askedByFixPid">): string[] {
   return reviewOptionFlagsFromModule(reviewCommandHost(), opts);
 }
 
 /** W1-T9727 — a fresh-tree review child is handed no start reading, so it takes its own (see {@link reviewCommand}). */
 export const JUDGE_AT_OWN_START_FLAG = "--judge-at-own-start";
 
-export function reviewOptionsFromFlags(rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "noPassWhenChosen" | "askedByFixPid"> {
+export function reviewOptionsFromFlags(rest: string[]): Pick<ReviewCommandDeps, "planOnlyFiling" | "executionMode" | "judgeAtOwnStart" | "reviewAttemptId" | "excludeProviders" | "crossLabExclusion" | "noPassWhenChosen" | "askedByFixPid"> {
   return reviewOptionsFromFlagsFromModule(reviewCommandHost(), rest);
 }
 
@@ -3139,7 +3145,9 @@ export function standingRiskStopSettler(
         let spent = 0;
         let answeredBy = "";
         const operatorRuling = recordedOperatorRuling(plan.byId.get(stop.taskId));
-        const said = await settleStandingStop({ ...stop, ...(operatorRuling === undefined ? {} : { operatorRuling }) }, {
+        const measurement = measurementForJudges(dirname(ledgerPath), plan.byId.get(stop.taskId));
+        const said = await settleStandingStop({ ...stop, ...(operatorRuling === undefined ? {} : { operatorRuling }),
+          ...(measurement === undefined ? {} : { measurement }) }, {
           view: (prUrl) => changeViewAsync(prUrl, over.github ?? ghJsonAsync),
           main: { read: pullRequestHeadFiles(stop.prUrl, stop.headSha), commit: async () => stop.headSha },
           ask: async (prompt) => {
@@ -3231,6 +3239,7 @@ export function handedOffHeadRiskJudge(
     const readViewOnce = (): Promise<RiskJudgeChangeView> => (viewRead ??= (async () => readChangeView(pr.prUrl))());
     let ruledOn: string | undefined;
     const headFiles = pullRequestHeadFiles(pr.prUrl, pr.headSha);
+    const measurement = measurementForJudges(dirname(ledgerPath), task);
     return {
       input: {
         change: { description: `${task?.title ?? `PR #${pr.prNumber}`} — ${pr.prUrl}`, files: task?.files },
@@ -3238,6 +3247,7 @@ export function handedOffHeadRiskJudge(
           checks_state: pr.checksState === "pending" ? "still running; this head merges only if every required check passes" : pr.checksState },
         planContext: riskJudgePlanContext(pr.taskId, task),
         planContextDigest: riskJudgePlanContextDigest(task),
+        ...(measurement === undefined ? {} : { measurement }),
       },
       config: (() => {
         const riskPolicy = readRiskPolicy(policyPath(repoRoot));
@@ -3947,6 +3957,14 @@ export function buildWorkerStateSensor(
   args: Parameters<ReturnType<typeof runTaskCommandHelpers>["buildWorkerStateSensor"]>[0],
 ): WorkerStateSensor {
   return runTaskCommandHelpers(runTaskCommandHost()).buildWorkerStateSensor(args);
+}
+
+/** W1-T20472: the observer that writes one repair worker's worker.activity rows, with a build's fields and limits. */
+export function fixWorkerActivityObserver(
+  at: { ledgerPath: string; runId: string; taskId: string }, spawn: Pick<SpawnWorkerArgs, "model" | "mountProvider" | "cwd">,
+  assignment: () => WorkerSelectionAssignment | undefined,
+): WorkerStreamObserver {
+  return dispatchStreamObserver(buildWorkerStateSensor(at).observer, spawn, assignment);
 }
 
 /** Retention window {@link sweepStaleWorkerTails} ages a `.tail` file out on — generously above
@@ -7918,8 +7936,8 @@ export function fixWorkerReceipt(
       throw error;
     }
   }, workerBoundaryStack, work);
-  // Tail ONLY: the capped ring and its best-effort write, never the per-event worker.activity rows a
-  // build's full sensor appends, so a frequent fix lane adds no ledger volume for this.
+  // Tail ONLY: the capped ring and its best-effort write. The worker.activity rows of a round come from
+  // {@link fixWorkerActivityObserver}, with a build's fields and limits.
   const tailRoot = typeof tail?.root === "string" && tail.root.length > 0 ? tail.root : undefined;
   const tailPath = tailRoot ? join(tailRoot, "state", "runs", `${workerRunId}.tail`) : undefined;
   const tailField = tailPath ? { worker_tail: join("state", "runs", `${workerRunId}.tail`) } : {};
@@ -8866,17 +8884,10 @@ export function workerErrorVerdict(
 
 /** The verdict + ledger payload for a terminal-SUCCESS worker that produced NO PR. */
 
-/** Terminal verdict for a worker that reached a SUCCESS subtype but committed nothing and opened no PR — a SILENT NO-OP (run W1-T12a-1784117152056:
- * subtype:success, num_turns:10, no pr.opened). It gets its OWN honest, distinct verdict `no_pr` with a truthful reason — NEVER `verdict:failed` with a
- * contradictory "worker error … : success" reason — so the unattended daemon can reason about it rather than choke on a self-contradicting label. BLOCK vs
- * RETRIABLE (decided + justified): `no_pr` is a NON-MERGED verdict, so it stops the drain (stop-on-block), like every other non-merged terminal state. A
- * no-op success is anomalous — the worker believed it was done yet produced nothing to merge — and a blind auto-retry carries NO new information, so under
- * the unattended daemon it risks an unbounded no-op loop; halting with a DISTINCT verdict is safer than silent retry. The distinct label is exactly what
- * the future block-reasoner (W1-T46) needs to later classify retry-vs-escalate. `commitsAheadCount` (W1-T407) is the SAME value the SILENT NO-OP GUARD's
- * own predicate just computed at the call site — appended LAST, after `stage`, so no existing positional caller shifted
- * (`test/no-pr-verdict-shape.test.ts`). `reason` distinguishes a worker that left its own account of why (a report to read, riding the row via {@link
- * noPrReportExcerpt} as `report_excerpt`) from one that said nothing at all — the fixed sentence this function used to return unconditionally is now
- * reserved for the genuinely silent case. */
+/** A successful worker with no commit or PR is a terminal `no_pr` outcome, not a failure or retry.
+ * Retrying a silent no-op adds no information and can loop forever. `commitsAheadCount` is the
+ * guard's call-site value (W1-T407); `reason` preserves a worker report, while the default sentence
+ * is reserved for silence. See `test/no-pr-verdict-shape.test.ts` and W1-T12a-1784117152056. */
 
 export function noPrVerdict(
   r: WorkerResult,
@@ -9061,12 +9072,16 @@ export function harvestFollowupsFromReport(
     seen?: Set<string>;
     readHeadSha?: () => string;
     worktreePath?: string;
+    /** W1-T20354: where a build's or a repair's '## Measurement' section is kept; a recon has none. */
+    measurement?: MeasurementHarvest;
   },
 ): void {
-  const followups = parseFollowups(text);
-  if (!followups) return;
+  const unkept = ctx.measurement === undefined ? undefined
+    : keepBuildMeasurement(ctx.measurement, { runId: ctx.runId, prUrl: ctx.prUrl, scrub: (section) => scrubRiskJudgeText(section).text });
+  const followups = parseFollowups(text) ?? [];
+  if (followups.length === 0 && unkept === undefined) return;
   const seen = ctx.seen ?? writtenFollowupDigests;
-  const digest = followupSetDigest(ctx.label, ctx.prUrl, followups, ctx.runId);
+  const digest = followupSetDigest(ctx.label, ctx.prUrl, unkept === undefined ? followups : [followups, unkept], ctx.runId);
   if (seen.has(digest)) {
     // W1-T3234 — SUPPRESSED, AND SAID ONCE. MEASURED 2026-09-09 over the ledger union: 22,082
     // `report.followups` rows on 2026-09-07 carrying 80 DISTINCT payloads (276:1), rising from
@@ -9095,8 +9110,9 @@ export function harvestFollowupsFromReport(
     ctx.log("followup.head_unreadable", { reason: String(error) });
   }
   ctx.log("report.followups", { ...(ctx.prUrl ? { pr_url: ctx.prUrl } : {}),
-    ...(headSha ? { head_sha: headSha } : {}), entries: followups });
-  ctx.say(`${ctx.label} follow-ups declared: ${followups.map((f) => f.type).join(", ")}`);
+    ...(headSha ? { head_sha: headSha } : {}), entries: followups, ...(unkept === undefined ? {} : { measurement_not_kept: unkept }) });
+  if (unkept !== undefined) ctx.say(`${ctx.label} measurement not kept: ${unkept}`);
+  if (followups.length > 0) ctx.say(`${ctx.label} follow-ups declared: ${followups.map((f) => f.type).join(", ")}`);
 }
 
 /** Commits on the worktree's HEAD ahead of `base` (0 ⇒ the worker committed nothing). */
@@ -11498,11 +11514,11 @@ export async function readDepReviewRequiredChecks(
   return depReviewRequiredSetFrom(await readRequiredStatusCheckContextsAsync(owner, repo, branch, readText), readDepReviewCiGateRequired(source));
 }
 
-/** W1-T9664: the real proposal capture. Staged, a record the queue refused throws, so the caller keeps the bot PR open. */
+/** W1-T9664: the real proposal capture. Staged, a record the queue refused throws, so the caller keeps the bot PR open.
+ *  Without a queue the checkout copy waits for the landing sweep; only the operator's verb lands it inline (W1-T9736). */
 function depReviewProposalCapture(landingStateRoot: string | undefined): NonNullable<DepReviewDeps["captureMigrationFeedback"]> {
   return ({ root, id, raw, submissionKey }) => {
     const opts = { id, raw, origin: "repair#dep-review" as const, submissionKey };
-    if (landingStateRoot === undefined) return captureFeedback(root, opts);
     const staged = stageFeedbackCapture(root, landingStateRoot, opts);
     if (staged.error !== undefined) throw new Error(`proposal ${staged.entry.id} was not staged: ${staged.error}`);
     return staged.entry;
@@ -20426,7 +20442,7 @@ function retroTriggerDecide(now: Date, ctx: RetroTriggerContext, shipped: Shippe
 // W1-T2694: declare a version next to each gated rung and bump it only for an operation change a ratifier should reread.
 // test/ratification-pin.test.ts checks RUNG_CONTRACT_VERSIONS against GATED_RUNGS.
 // Headroom exports a version for enumeration. Keep it outside ratificationPinCheck because refusing its throttle would widen dispatch.
-export const AUTO_TRIAGE_CONTRACT_VERSION = "v3-operator-feedback-class-order";
+export const AUTO_TRIAGE_CONTRACT_VERSION = "v4-alarms-and-reports-take-turns";
 export const MEASUREMENT_CADENCE_CONTRACT_VERSION = "v1";
 export const DIGEST_CADENCE_CONTRACT_VERSION = "v1";
 export const INTAKE_CADENCE_CONTRACT_VERSION = "v1";
@@ -20442,6 +20458,9 @@ export const WORKTREE_REAP_BOOT_CONTRACT_VERSION = "v1";
 // NARROWS what a worker's prompt carries (design (v)'s "can only refuse" direction, correctly
 // aligned) — wiring Law 5 for it is a separate operator decision this task's design never asked for, not a call this diff makes on the design's behalf.
 export const WORKER_RULE_HEADLINES_CONTRACT_VERSION = "v1";
+// W1-T16426: `alertPoll` joins GATED_RUNGS with its `.enabled` origin entry. Like `workerRuleHeadlines`, it is
+// deliberately NOT wired to a live `ratificationPinCheck`: the off direction only narrows work.
+export const ALERT_POLL_CONTRACT_VERSION = "v1";
 
 /** Rung name (as {@link GATED_RUNGS} spells it) -> its contract-version constant above — the one
  *  registry `rmd ratify <rung>` and every `ratificationPinCheck(...)` call site resolve against,
@@ -20464,6 +20483,7 @@ export const RUNG_CONTRACT_VERSIONS: Readonly<Record<string, string>> = {
   headroom: HEADROOM_CONTRACT_VERSION,
   worktreeReapBoot: WORKTREE_REAP_BOOT_CONTRACT_VERSION,
   workerRuleHeadlines: WORKER_RULE_HEADLINES_CONTRACT_VERSION,
+  alertPoll: ALERT_POLL_CONTRACT_VERSION,
   // W1-T3092: GATED_RUNGS is DERIVED from EXPECTED_ORIGIN_KIND, so adding `objectReap.enabled`
   // to the policy schema enrols the rung here automatically and the walk over GATED_RUNGS then
   // refuses it as unpinnable until this entry exists. That guard working is what caught it.
@@ -20570,7 +20590,8 @@ export function buildAutoTriageDaemonHooks(deps: {
       // RECORD THE FIRE FIRST, deliberately. If triage throws or the process dies mid-run, the
       // marker has already advanced and the interval bound still holds — the failure costs one
       // skipped period rather than authorising an immediate, unbounded retry at ~$2.00 a time.
-      recordAutoTriageFire(autoTriageMarkerPath(configFor().root), deps.now?.() ?? new Date(), 24 * 60 * 60 * 1000);
+      const alarm = feedbackClassOf(feedbackId) === "incident" ? waitingAlarmIds(deps.feedbackRoot ?? repoRoot).has(feedbackId) : undefined;
+      recordAutoTriageFire(autoTriageMarkerPath(configFor().root), deps.now?.() ?? new Date(), 24 * 60 * 60 * 1000, alarm);
       await runTriage(feedbackId);
     },
   };
@@ -20697,12 +20718,15 @@ export async function autoTriageCheck(
   // (operator feedback ahead of machine-filed follow-ups), oldest first within a class.
   const repairs = repairFirst.filter((id) => repairFirst.indexOf(id) < candidates.indexOf(id));
   const batch = candidates.filter((id) => id === FOLLOW_UP_BATCH_ID);
-  const ordered = [...batch, ...repairs, ...orderFeedbackByClass(repairFirst.filter((id) => !repairs.includes(id) && !batch.includes(id)))];
+  const alarms = waitingAlarmIds(feedbackRoot);
+  const ordered = [...batch, ...repairs, ...orderFeedbackByClass(repairFirst.filter((id) => !repairs.includes(id) && !batch.includes(id)),
+    alarms, alarmHadLastTurn(inputs.marker))];
   const decision = decideAutoTriage({ ...passInputs, candidates: ordered, backedOffCandidates,
     ...(sweep === undefined ? {} : { heldCandidates: sweep }) });
   if (!decision.fire) return decision;
   const id = decision.feedbackId;
   const why = batch.includes(id) ? "a week has passed since the last batch of reviewer follow-ups; " : repairs.includes(id) ? "verified aged dependency repair precedes ordinary FIFO feedback; "
+    : alarms.has(id) ? "core's own alarms and ordinary reports take turns; "
     : ordered.indexOf(id) < candidates.indexOf(id) ? `${feedbackClassOf(id)} feedback precedes later classes; ` : "";
   return { ...decision, reason: `${why}${decision.reason}; waiting by class ${feedbackWaitingByClass(waiting)}` };
 }
@@ -33629,7 +33653,7 @@ async function landPrivateTriageStatus(root: string, queue: TriageLandingQueue, 
   opts: { proposalPr?: string; summary?: FeedbackEntry["summary"]; settledReason?: string; log: (step: string, extra?: Record<string, unknown>) => void }): Promise<LandFeedbackResult> {
   const home = triageFeedbackHome(root, feedbackId);
   if (home.destination === undefined) throw new Error("private triage status has no destination");
-  const updated = setFeedbackStatus(root, feedbackId, status, { ...opts, land: queue });
+  const updated = stageFeedbackStatus(root, feedbackId, status, { ...opts, land: queue });
   const content = readFileSync(join(queuedFeedbackDir(queue.stateRoot), `${feedbackId}.yaml`), "utf8");
   if (content !== stringifyYaml(updated)) throw new Error("feedback status queue does not hold the requested edit");
   // W1-T18966: a closed machine note waits there for the hourly shared pull request; anything else lands now.
@@ -33753,7 +33777,7 @@ async function landTriageStatusOutcome(i: {
   const landing = home.destination !== undefined
     ? await landPrivateTriageStatus(i.worktreePath, i.queue, feedbackId, decision.status, { settledReason, log })
     : await (() => {
-      setFeedbackStatus(i.worktreePath, feedbackId, decision.status, { settledReason });
+      stageFeedbackStatus(i.worktreePath, feedbackId, decision.status, { settledReason });
       const content = readFileSync(feedbackEntryPath(i.worktreePath, feedbackId), "utf8");
       return landFeedbackStatusContentAsync(i.worktreePath, feedbackEntryRepoPath(feedbackId), content, { log });
     })();
@@ -33840,7 +33864,7 @@ async function followUpBatchLocked(_rest: string[], opts: NonNullable<Parameters
     for (const { entry, reason } of sorted.close) {
       // W1-T17970: an entry still in the public repository of a split install gets no reason, which can name private records.
       const named = !splitInstall || triageFeedbackHome(cwd, entry.id).destination !== undefined;
-      setFeedbackStatus(cwd, entry.id, "rejected", { ...(named ? { settledReason: reason } : {}),
+      stageFeedbackStatus(cwd, entry.id, "rejected", { ...(named ? { settledReason: reason } : {}),
         land: { stateRoot: config.root, basis: feedbackRecordDigest(readFeedbackRecordText(cwd, entry.id)) } });
     }
     // Counted from the queue itself: the status write reports no failure, and a closure that was not saved stays new.
@@ -34398,7 +34422,7 @@ async function triageCommandLocked(
 
     // Harness-owned deterministic status write (never LLM-authored) — folded into the SAME diff
     // the worker produced, mirroring regenerateOrientation's post-worker deterministic commit.
-    setFeedbackStatus(worktreePath, feedbackId, decision.status);
+    stageFeedbackStatus(worktreePath, feedbackId, decision.status);
     const commitMessage = triageCommitMessage({ decision, feedbackId, taskId, grillIssueUrl });
     // W1-T1089: route through the SAME shared stage-and-commit function `rmd plan` uses
     // (applyPlanProposalCommit, lib/plan-architect.ts) rather than triage's own inline `git
@@ -34725,7 +34749,7 @@ async function publishTriageInPlanDestination(i: {
   await proposeFeedbackWithSummary(view.worktreePath, feedbackId, i.summarizeDeps);
   if (moved.length === 0) {
     const content = readFileSync(feedbackEntryPath(view.worktreePath, feedbackId), "utf8");
-    const landing = landFeedbackStatusContent(view.worktreePath, feedbackEntryRepoPath(feedbackId), content, { log });
+    const landing = await landFeedbackStatusContentAsync(view.worktreePath, feedbackEntryRepoPath(feedbackId), content, { log });
     if (!landing.landed) throw new Error("the feedback landing refused the status write");
     return { prUrls: [prUrl], taskPath, pushed };
   }
@@ -40389,17 +40413,10 @@ async function projectCommand(rest: string[]): Promise<number> {
   return 0;
 }
 
-/** `rmd onboard <target-dir> --phase inventory [--owner <o> --repo <r>]` — phase 1 of the four-phase `rmd onboard` family (MASTER-PLAN ★P24(1), W1-T82): a
- * DETERMINISTIC, NO-LLM repo inventory over a TARGET checkout — languages, build/CI systems, docs presence, branch-protection state, issue/milestone
- * counts, test-signal presence — via policy-as-data detector tables (src/lib/onboard/inventory.ts) plus `gh api` reads. Read-only against the target
- * checkout + GitHub; the ONLY write is `<target-dir>/plan/onboarding/inventory.json`. GitHub facts this command could not resolve (auth/network failure)
- * render as the literal `"unknown"` — never guessed or silently defaulted. `--phase` is REQUIRED; `inventory` (this function's own body), `recon` ({@link
- * reconCommand}), and `session` ({@link sessionCommand}) — both routed to BELOW before inventory.ts's own parser ever runs — its `KNOWN_ONBOARD_PHASES`
- * stays `["inventory"]` exactly as W1-T82 shipped it — are implemented; synthesis is W1-T85, a separate future task not built here; any other `--phase`
- * value fails loud (usage + non-zero exit, zero work done) before any fs/gh call, the same `parseProjectInitArgs`-style validate-first discipline `rmd
- * project init` already applies (Standing rule / LEARNINGS.md control-surface-fail-loud-stop-one-shot). `--owner`/`--repo` override auto-detection;
- * omitted, they are derived from the target checkout's own `git remote.origin.url` ({@link resolveTargetOwnerRepo}) — unresolved leaves every GitHub fact
- * `"unknown"` rather than guessing an owner/repo to query. */
+/** `rmd onboard ... --phase inventory` reads a target checkout and GitHub, then writes only
+ * `<target-dir>/plan/onboarding/inventory.json`. Unresolved GitHub facts stay `"unknown"`.
+ * `--phase` is required and invalid values fail before I/O; owner/repo default to the target's
+ * origin remote. Recon and session route to their own handlers. W1-T82, MASTER-PLAN ★P24(1). */
 interface OnboardCommandDeps {
   fs?: OnboardFsDeps;
   gh?: OnboardGhGateway;
@@ -42110,7 +42127,7 @@ const COMMANDS: readonly CommandSpec[] = [
   },
   {
     name: "field-trials",
-    syntax: "rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] [--consent <file>] [--case-files <file>] [--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--daily-field-note] [--json] [--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]",
+    syntax: "rmd field-trials [--source <label>=<owner/repo>]... [--ledger <label>=<state-dir>]... [--out-dir <dir>] [--consent <file>] [--case-files <file>] [--max-pages <n>] [--offline] [--revoke <release-id>] [--field-note <out> [--site-registry <file>]] [--daily-field-note] [--guidance] [--json] [--refresh-step <name>=<exit-code|skipped>]... [--refresh-script-blob <sha1>] [--refresh-record-only]",
     summary: "Join the ledger union and GitHub history into observational field-trials aggregates.",
     detail: "W1-T4574: one operator-invoked, resumable snapshot pass. For each source repository (default config.fleetRepos as core, site and console; only core's ledger is on this host unless --ledger names another) it reads the audited three-form ledger union and GitHub pull requests, main commits, deployments and per-PR reviews, commits and first-commit check runs until the pass's work is done, waiting out the installation rate limit and checkpointing as it goes (W1-T14778; --max-pages is an optional operator override with no built-in maximum); an interrupted sweep resumes from its stored page and only a completed sweep advances its watermark. PRs link to plan tasks by the trailer, branch and ledger credit paths separately; unmatched and ambiguous links are counted. It derives five observational families by source, week and task class: model adoption (requested, selected and served models apart; source merge, runtime boot and first exposure apart), the automation funnel with missing-join and human-review counts per stage, PR repair and correctness signals with an unknown bucket, flow and recovery times with open work censored (Kaplan-Meier) and DORA commit-to-deploy lead time, and learning-loop yield. A merge is never a deployment and a green check is never correctness. The snapshot is private under --out-dir (default <root>/state/field-trials). With --consent it writes a dated, pseudonymised candidate release that withholds small cells and is refused if any private join key appears; --revoke withdraws one. W1-T10831: --field-note <out> reads the latest private snapshot without refreshing it and writes a candidate-unreviewed envelope for the site's model-field-note-v1 importer: rows per selected model and task class over whole UTC days from the end of the last exported window, under the site's own disclosure rule and row limit, from sources with a live --consent receipt that are active aggregate-public in the pinned site registry (--site-registry names a newer revision); it never stamps a review. A failed refresh keeps the last known good release. W1-T10830: --refresh-step carries routing-review, case-files and snapshot exit states; --refresh-script-blob identifies the running collector. Refresh metadata appends one field-trials.refresh outcome through recordFieldTrialsRefresh; --refresh-record-only records a failed snapshot without rebuilding it. Consecutive step failures raise deduplicated alerts and recovery resolves them. W1-T10832: after a good refresh pass with --consent and online, it derives the day's aggregates and, only with --daily-field-note (W1-T19424: the owner dropped the daily note on 2026-12-27), exports the field-note candidate and runs the site's own --daily-stage importer, in a fresh checkout of craigoley/remudero-site main; on staged, once a token scoped to the site proves the App installation holds Contents and Pull requests write (else site-grant-missing names the grant), it keeps ONE ready import PR open over REST, on branch consented-field-trials-data/daily when every staged file is a kind of data the owner approved for standing publication, else on field-trials/daily-field-note (opened, or updated in place), on unchanged or refused it opens nothing, and every outcome is carried in the field-trials.refresh row. Core never stamps reviewedBy or reviewedAt and never arms, approves or merges, and the sweep holds every field-trials/ head for its owner's merge, while the fleet merges the approved-data branch once its checks and review pass. It gates no PR, changes no routing and spends nothing.",
   },
@@ -43191,9 +43208,11 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
         console.error(usageOf("dep-review"));
         return 2;
       }
-      /* c8 ignore next 2 -- dispatch glue enters GitHub-backed depReviewCommand; depReviewCommand has injectable tests */
+      /* c8 ignore next 4 -- dispatch glue enters GitHub-backed depReviewCommand; depReviewCommand has injectable tests */
       await loadHeavyVerb("dep-review");
-      return await depReviewCommand(arg, rest.slice(1));
+      return await depReviewCommand(arg, rest.slice(1), {
+        captureMigrationFeedback: ({ root, id, raw, submissionKey }) => captureFeedback(root, { id, raw, origin: "repair#dep-review", submissionKey }),
+      });
     },
   ],
   [
@@ -44193,6 +44212,7 @@ export function fixCommandHost(readFile?: DiffAnchorFileReader): FixCommandHost 
     get readWorktreeHeadReflog() { return readWorktreeHeadReflog; },
     get requeueActionsJobSteps() { return requeueActionsJobSteps; },
     get spawnFixWorkerBounded() { return spawnFixWorkerBounded; },
+    get fixWorkerActivityObserver() { return fixWorkerActivityObserver; },
     get startShellLessMergeConflictMerge() { return startShellLessMergeConflictMerge; },
     get updatePrBodyViaGh() { return updatePrBodyViaGh; },
     get withPredecessorTranscriptCopies() { return withPredecessorTranscriptCopies; },

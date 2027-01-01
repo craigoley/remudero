@@ -16,7 +16,7 @@ import {
 } from "./benchmark-evidence.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { feedbackEntryPath, feedbackEntryRepoPath, readFeedbackEntry, stageFeedbackCapture, type FeedbackEntry } from "./feedback.js";
-import { landFeedbackStatusContent, readQueuedFeedbackRecords, type LandFeedbackOpts } from "./feedback-landing.js";
+import { landFeedbackStatusContent, queueFeedbackLanding, readQueuedFeedbackRecords, type LandFeedbackOpts, type LandFeedbackResult } from "./feedback-landing.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { gardenLedgerDigests, type GardenLedgerReadStats } from "./gardener-runtime.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
@@ -554,10 +554,17 @@ export function runEvidenceCoverageGardener(deps: EvidenceCoverageInput): Eviden
 /** Compare against the checkout or pending record, so lost landings can be retried without rewriting
  *  tracked entries. Landing failures must reach the pass's retry path. */
 export function feedbackEvidenceCoverageFiler(root: string, land: LandFeedbackOpts = {}, ports: EvidenceContextPorts = {}): EvidenceCoverageFiler {
+  return evidenceCoverageFiler(root, land.stateRoot, ports, (relPath, content) => landFeedbackStatusContent(root, relPath, content, land));
+}
+
+/** `update` saves a changed record: {@link feedbackEvidenceCoverageFiler} may land it inline, the daemon's only queues it (W1-T9736). */
+function evidenceCoverageFiler(
+  root: string, stateRoot: string | undefined, ports: EvidenceContextPorts, update: (relPath: string, content: string) => LandFeedbackResult,
+): EvidenceCoverageFiler {
   let context: EvidenceRecordContext | undefined;
   const source = () => context ??= prepareEvidenceRecordContext(root, ports);
   const current = (id: string): FeedbackEntry | undefined => {
-    const queued = land.stateRoot === undefined ? undefined : readQueuedFeedbackRecords(land.stateRoot).get(feedbackEntryRepoPath(id));
+    const queued = stateRoot === undefined ? undefined : readQueuedFeedbackRecords(stateRoot).get(feedbackEntryRepoPath(id));
     return (queued as unknown as FeedbackEntry | undefined) ?? (existsSync(feedbackEntryPath(root, id)) ? readFeedbackEntry(root, id) : undefined);
   };
   const coverageLine = (raw: string): string => raw.split("\n").find((line) => line.startsWith("Coverage:")) ?? raw;
@@ -581,14 +588,14 @@ export function feedbackEvidenceCoverageFiler(root: string, land: LandFeedbackOp
       throw new Error(`evidence revision refuses deleted record ${followup.id}`);
     }
     if (entry) {
-      const result = landFeedbackStatusContent(root, feedbackEntryRepoPath(followup.id), revision ?? stringifyYaml({ ...entry, raw: followup.raw }), land);
+      const result = update(feedbackEntryRepoPath(followup.id), revision ?? stringifyYaml({ ...entry, raw: followup.raw }));
       const queued = result.queued !== undefined && result.queued.includes(feedbackEntryRepoPath(followup.id));
       if (!result.landed && !queued) {
         throw new Error(result.error ?? `feedback landing did not land or queue ${followup.id}`);
       }
       return;
     }
-    const captured = stageFeedbackCapture(root, land.stateRoot, { raw: followup.raw, origin: "cli", id: followup.id });
+    const captured = stageFeedbackCapture(root, stateRoot, { raw: followup.raw, origin: "cli", id: followup.id });
     if (captured.error) throw new Error(captured.error);
   };
   file.beginPass = () => { context = undefined; };
@@ -596,7 +603,7 @@ export function feedbackEvidenceCoverageFiler(root: string, land: LandFeedbackOp
     if (followup.measurement) {
       const proposed = revisionFor(followup);
       const onMain = source().records.get(feedbackEntryRepoPath(followup.id));
-      const queued = land.stateRoot === undefined ? undefined : readQueuedFeedbackRecords(land.stateRoot).get(feedbackEntryRepoPath(followup.id));
+      const queued = stateRoot === undefined ? undefined : readQueuedFeedbackRecords(stateRoot).get(feedbackEntryRepoPath(followup.id));
       if (proposed === undefined || onMain === undefined) return queued === undefined
         || measuredLine(String(queued.raw)) !== measuredLine(followup.raw);
       const desired = parseYaml(proposed);
@@ -633,7 +640,8 @@ export function daemonEvidenceCoverageInput(input: { stateDir: string; root: str
       return read.ok ? { ok: true, rows: read.rows, ledgerRead }
         : { ok: false, reason: `ledger union incomplete: ${read.unread.length} unread`, ledgerRead };
     },
-    file: feedbackEvidenceCoverageFiler(input.root, input.landingStateRoot === undefined ? {} : { stateRoot: input.landingStateRoot }, input.contextPorts),
+    file: evidenceCoverageFiler(input.root, input.landingStateRoot, input.contextPorts ?? {}, (relPath, content) => input.landingStateRoot === undefined
+      ? { landed: false, files: [], error: `no landing queue to hold ${relPath}` } : queueFeedbackLanding(input.landingStateRoot, relPath, content)),
     log: input.log,
   };
 }

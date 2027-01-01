@@ -13,6 +13,10 @@
 # W1-T10295 twice, W1-T10735) are refused against PRs a later run of the same task merged; all nine tasks shipped.
 # R162: nine trailers across eight tasks (W1-T10955, W1-T19857 twice, W1-T11791, W1-T19643, W1-T8266, W1-T19852, W1-T19831,
 # W1-T19941) are refused against PRs a later run of the same task merged; all eight tasks shipped.
+# R170: a fifth meaning, a build continued after a restart. A container recycle at 2026-12-31T10:26Z ended five runs (W1-T6078, W1-T9736, W1-T11850,
+# W1-T12119, W1-T14208); three branches end in its checkpoint commit, and the other two are inferred from the shared restart. Each next run, started at 10:35Z, holds the earlier run's last commit in its own branch and merged, yet the earlier run is
+# refused as stale/foreign against that PR. W1-T4547, W1-T15685 and W1-T20488 each have one more refused run continued that way. Of the other 15
+# sibling-run refusals in this gather, four are not continuations and eleven have no branch left here to compare.
 id: P57
 title: 'The stale/foreign rejection label covers sibling runs and genuinely foreign branches alike'
 status: open

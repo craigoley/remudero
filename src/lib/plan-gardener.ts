@@ -15,8 +15,10 @@ import { planPrPreflightAtCommitAsync, type PlanPrPreflightInput } from "./plan-
 import { preflightOnUnmovedRecords } from "./plan-reconcile-batch.js";
 import { planStateAgreement, type PlanStateAgreement } from "./plan-state-agreement.js";
 import { planTextTaskIds } from "./plan-text-scan.js";
+import { movedFunctions, type MovedFunction } from "./pinning-tests.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { loadCreditStore } from "./status.js";
+import { isInFlightCatalogMove, loadCreditStore } from "./status.js";
+import { lintTask } from "./task-linter.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 
 /**
@@ -29,7 +31,8 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
  *     aside) and that declares the same files is withdrawn in favour of the older one.
  *   - RETIRE: reconcile shipped work as done with its landing commit (W1-T4861), or retire work
  *     that depends on an abandoned task.
- * Both are judgement calls and `review` classes (gardener.ts): each is judged
+ *   - REPOINT (W1-T20473): add the file that now holds a function the design names, when the declared file only forwards it.
+ * All are judgement calls and `review` classes (gardener.ts): each is judged
  * by whether its PR merges. The PR opens ready for review — never a draft — and flows through the
  * fleet's review and auto-merge like every other PR; closing it is how a person declines it.
  *
@@ -37,13 +40,16 @@ import { hostWorktreeGitAsync } from "./worktree-git.js";
  * coarse bands. W1-T5112 orders within those bands by per-class measured value when available.
  */
 
-export type PlanGardenClass = "merge" | "retire";
-export const PLAN_GARDEN_CLASSES: readonly PlanGardenClass[] = ["merge", "retire"];
+export type PlanGardenClass = "merge" | "retire" | "repoint";
+export const PLAN_GARDEN_CLASSES: readonly PlanGardenClass[] = ["merge", "retire", "repoint"];
 
 export interface PlanGardenAction extends GardenAction<PlanGardenClass> {
   /** For a merge: the older task it is folded into. */
   into?: string;
-  retirement: RetirementReason;
+  /** What a merge or a retirement writes; a repoint has none. */
+  retirement?: RetirementReason;
+  /** W1-T20473: the paths a repoint adds to `files:`. */
+  addFiles?: string[];
   landingCommit?: string;
   /** W1-T16794: for a withdrawal whose work merged as its held rebuild: that rebuild, named in the marker. */
   rebuiltAs?: string;
@@ -67,6 +73,8 @@ export interface PlanOpsCatalog {
   /** W1-T16794: task id → the newest commit reachable from the pin that carries its Remudero-Task trailer and changes a
    *  path outside plan/; absent when the history was not read. */
   landed?: ReadonlyMap<string, string>;
+  /** W1-T20260: ids whose move from the public catalog is under way. `tasks` leaves them out, so each is read once, as its public copy. */
+  moving?: ReadonlySet<string>;
 }
 
 /** W1-T14642: what reading the ops catalog answered. `off`: none is configured, so the public plan is the whole
@@ -80,6 +88,8 @@ export interface PlanGardenOps {
   land: (inputs: readonly TaskFileInput[], pin: string) => void;
   /** Every id `refs/rmd-id/` holds, so a reserved, unfiled id is not called unknown; undefined when it cannot be read. */
   reservedIds?: () => Promise<ReadonlySet<string> | undefined>;
+  /** W1-T20473: every id that a live dispatch claim or a build branch on origin holds. Throws when origin cannot be read. */
+  claimedIds?: () => Promise<ReadonlySet<string>>;
   /** W1-T15406: the branch `land` files from, so a new record's id is reserved against it; undefined with no destination. */
   landingBranch?: () => string | undefined;
 }
@@ -94,6 +104,9 @@ export interface PlanInventory {
   ops?: PlanOpsCatalog;
   /** W1-T14642: every id a catalog holds or `refs/rmd-id/` reserves; absent when a configured ops catalog was unreadable, so no id can be called unknown. */
   known?: ReadonlySet<string>;
+  /** W1-T20473: the moved code that waiting designs name, and the ids a live claim or a build branch holds. Absent when it
+   *  was not read; `unreadable` says why a read failed. Nothing is repointed then. */
+  moved?: { functions: MovedFunction[]; claimed: ReadonlySet<string> } | { unreadable: string };
 }
 
 /** W1-T14642: the orphaned holds: blocked tasks, in either catalog, with no `retirement:` and no `needs_input:` question
@@ -215,9 +228,13 @@ export function planInventory(
   const upstreamIds = upstream === undefined ? [] : upstream.taskIds;
   const ops = opsRead.outcome === "ok" ? opsRead : undefined;
   const all = [...plan.tasks, ...(ops?.tasks ?? [])];
-  const open = all.filter((t) => t.status === "queued" && !t.retirement && !credited[t.id] && !inMain.has(t.id));
+  // W1-T20260: neither copy of a moving record is offered for an edit until its public one is gone.
+  const moving = ops?.moving ?? new Set<string>();
+  const open = all.filter((t) => t.status === "queued" && !t.retirement && !credited[t.id] && !inMain.has(t.id) && !moving.has(t.id));
+  const shards = planShards(repoRoot);
+  for (const id of moving) shards.delete(id);
   return {
-    open, all, shards: planShards(repoRoot),
+    open, all, shards,
     ...(ops ? { ops: { pin: ops.pin, tasks: ops.tasks, shards: ops.shards, sources: ops.sources,
       ...(ops.blobs === undefined ? {} : { blobs: ops.blobs }),
       ...(ops.repo === undefined ? {} : { repo: ops.repo }), ...(ops.landed === undefined ? {} : { landed: ops.landed }) } } : {}),
@@ -463,7 +480,28 @@ export function planCandidates(inv: PlanInventory, repoRoot: string): PlanGarden
     .filter(([newer]) => inAnyShard(newer.id))
     .map(([newer, older]) => ({ class: "merge", target: newer.id, into: older.id, retirement: "withdrawn", reason: "Its title and files repeat an older queued task." }));
   const merging = new Set(merges.map((m) => m.target));
-  return [...merges, ...retirementCandidates(inv, repoRoot).filter((a) => inAnyShard(a.target) && !merging.has(a.target))];
+  const settling = [...merges, ...retirementCandidates(inv, repoRoot).filter((a) => inAnyShard(a.target) && !merging.has(a.target))];
+  const settled = new Set(settling.map((a) => a.target));
+  return [...settling, ...repointCandidates(inv).filter((a) => inAnyShard(a.target) && !settled.has(a.target))];
+}
+
+/**
+ * W1-T20473: each waiting task whose design names a function that its declared file now only forwards, with the one file
+ * that holds it. A task that a person holds, that carries a risk ruling on its files, or that a build has claimed is left
+ * alone; so is one whose record the added path would make the linter refuse.
+ */
+function repointCandidates(inv: PlanInventory): PlanGardenAction[] {
+  if (inv.moved === undefined || "unreadable" in inv.moved) return [];
+  const { functions, claimed } = inv.moved;
+  return inv.open.filter((t) => t.verify === "auto" && !t.risk_ruling && !claimed.has(t.id)).flatMap((task) => {
+    const moves = functions.filter((m) => m.taskId === task.id && m.to.length === 1);
+    const addFiles = [...new Set(moves.map((m) => m.to[0]!))];
+    if (addFiles.length === 0) return [];
+    const blocks = (t: Task) => lintTask(t).violations.filter((v) => v.severity === "block").length;
+    if (blocks({ ...task, files: [...task.files!, ...addFiles] }) > blocks(task)) return [];
+    return [{ class: "repoint" as const, target: task.id, addFiles,
+      reason: `${moves.map((m) => `${m.symbol} moved from ${m.from} to ${m.to[0]}`).join("; ")}.` }];
+  });
 }
 
 /** The comment an action leaves in the shard it changed. */
@@ -474,6 +512,7 @@ export function planGardenMarker(a: PlanGardenAction): string {
 /** W1-T16758: the proof an action states, a grep on the line {@link planGardenEdit} writes that is not a comment: the done
  *  status of a completion, else the retirement. Review grades a proof matching only comments executed_stale (W1-T11376). */
 export function planGardenProof(a: PlanGardenAction, rel: string): string {
+  if (a.addFiles) return `grep: ^ .*[ [-]${a.addFiles.at(-1)}[]]*$ in ${rel}`;
   return `grep: ^  ${a.landingCommit ? "status: done" : `retirement: ${a.retirement}`}$ in ${rel}`;
 }
 
@@ -496,11 +535,23 @@ function withoutNeedsInput(text: string): string {
   return kept.join("\n");
 }
 
+/** W1-T20473: the record with `paths` added at the end of its `files:`, a one-line list or one item a line. Every other line
+ *  stays as it is. Undefined for a list written in another way. */
+function withFiles(text: string, paths: readonly string[]): string | undefined {
+  const edited = text.replace(/^( {2}files: \[[^\]\n]*[^\]\n,\s])(\][ \t]*)$/m, (_, list: string, end: string) => `${list}, ${paths.join(", ")}${end}`);
+  if (edited !== text) return edited;
+  const block = /^ {2}files:[ \t]*\n(?:[ \t]*#.*\n)*(?:( *)- .*\n(?:[ \t]*#.*\n)*)+/m.exec(text);
+  if (!block) return undefined;
+  const end = block.index + block[0].length;
+  return text.slice(0, end) + paths.map((path) => `${block[1]}- ${path}\n`).join("") + text.slice(end);
+}
+
 /** The shard text with `a` applied, or undefined when it is no longer a queued, unretired record. A landed task was
  *  BUILT: `done` alone. `retirement:` means it never will be, and is read only on a blocked task
  *  (test/retirement-reaches-its-reader.test.ts); the marker keeps the reason. */
 export function planGardenEdit(text: string, a: PlanGardenAction): string | undefined {
   if (/^ {2}retirement:/m.test(text) || !/^ {2}status: queued[ \t]*$/m.test(text)) return undefined;
+  if (a.addFiles) return withFiles(text, a.addFiles);
   const status = a.landingCommit ? "  status: done"
     : `  status: blocked\n  retirement: ${a.retirement}${a.supersededBy ? `\n  superseded_by: ${a.supersededBy}` : ""}`;
   return withoutNeedsInput(text.replace(/^ {2}status: queued[ \t]*$/m, `${status}\n  # ${planGardenMarker(a)}${a.landingCommit ? ` commit ${a.landingCommit}` : ""} — ${a.reason}`));
@@ -538,7 +589,7 @@ export function opsLandingInputs(ops: PlanOpsCatalog, actions: readonly PlanGard
     inputs.push({
       relPath: rel, content,
       ...(ops.blobs?.has(rel) ? { baseBlob: ops.blobs.get(rel)! } : {}),
-      claim: `the gardener's ${a.class} of ${a.target} is written in its record`,
+      claim: `the gardener's ${a.class} of ${a.target} is written in its record${a.addFiles ? `: ${a.reason}` : ""}`,
       proof: planGardenProof(a, rel),
     });
     landed.push(a);
@@ -550,7 +601,8 @@ function prBody(actions: PlanGardenAction[], shards: Map<string, string>): strin
   const lines = [
     "The plan gardener (W1-T4111) proposes reconciling queued tasks. This PR is reviewed and auto-merges like every fleet PR; close it to decline a proposal — the gardener learns from whether it merges.",
     "",
-    ...actions.map((a) => `- **${a.class}** \`${a.target}\`${a.into ? ` into \`${a.into}\`` : ""} (${a.landingCommit ? `\`status: done\`, commit \`${a.landingCommit}\`` : `\`retirement: ${a.retirement}\``}): ${a.reason}`),
+    ...actions.map((a) => `- **${a.class}** \`${a.target}\`${a.into ? ` into \`${a.into}\`` : ""} (${a.landingCommit ? `\`status: done\`, commit \`${a.landingCommit}\``
+      : a.addFiles ? `\`files:\` gets \`${a.addFiles.join("`, `")}\`` : `\`retirement: ${a.retirement}\``}): ${a.reason}`),
     "",
     "## Acceptance",
     ...actions.flatMap((a) => {
@@ -642,6 +694,17 @@ export function planStateAgreementGarden(
   };
 }
 
+/** W1-T20473: read at origin/main, as the ops catalog's own reads are; a failed read is named on the scorecard. */
+async function codeThatMoved(inv: PlanInventory, repoRoot: string, claimedIds: NonNullable<PlanGardenOps["claimedIds"]>): Promise<PlanInventory["moved"]> {
+  try {
+    const waiting = inv.open.filter((t) => t.type === "implement");
+    const [functions, claimed] = await Promise.all([movedFunctions(waiting, repoRoot, "refs/remotes/origin/main"), claimedIds()]);
+    return { functions, claimed };
+  } catch (error) {
+    return { unreadable: String((error as Error)?.message ?? error) };
+  }
+}
+
 /** The plan queue as a gardener spec. */
 export function planGardenSpec(deps: GardenerDeps, opsSeam?: PlanGardenOps): GardenSpec<PlanGardenClass, PlanInventory, PlanGardenAction, GardenCheckout> {
   // The ops catalog the pass's own inventory read: an ops edit is made on those bytes, so apply reads them from here.
@@ -657,6 +720,7 @@ export function planGardenSpec(deps: GardenerDeps, opsSeam?: PlanGardenOps): Gar
     review: {
       merge: "folding a duplicate writes `retirement:`, a judgement call.",
       retire: "reconciling completed or abandoned work is a judgement call.",
+      repoint: "widening a task's files is a judgement call.",
     },
     cheapFingerprint: () => planCheapFingerprint(deps.repoRoot, deps.stateDir),
     // A sync caller cannot await the catalog read, so with an ops seam it sees the ops catalog as unreadable.
@@ -664,15 +728,20 @@ export function planGardenSpec(deps: GardenerDeps, opsSeam?: PlanGardenOps): Gar
     ...(opsSeam ? { inventoryAsync: async () => {
       const [opsRead, upstream] = await Promise.all([opsSeam.read(), upstreamPlanInventory(deps.repoRoot)]);
       const reserved = opsSeam.reservedIds ? (await opsSeam.reservedIds()) ?? "unreadable" : undefined;
-      return inventoryOf(opsRead, reserved, upstream);
+      const inv = inventoryOf(opsRead, reserved, upstream);
+      if (opsSeam.claimedIds) inv.moved = await codeThatMoved(inv, deps.repoRoot, opsSeam.claimedIds);
+      return inv;
     } } : {}),
-    fingerprint: (inv) => `${inv.all.length}:${inv.open.map((t) => t.id).join(",")}`,
+    fingerprint: (inv) => `${inv.all.length}:${inv.open.map((t) => t.id).join(",")}${repointCandidates(inv).map((a) => `:${a.target}+${a.addFiles!.join("+")}`).join("")}`,
     candidates: (inv) => planCandidates(inv, deps.repoRoot),
     scorecard: (inv, plan) => {
       const orphaned = orphanedHolds(inv);
       return {
         open: inv.open.length, tasks: inv.all.length, proposed: plan.actions.length, opsTasks: inv.ops?.tasks.length ?? null,
         orphanedHolds: orphaned.length, orphanedHoldIds: orphaned.slice(0, 20),
+        ...(inv.moved === undefined ? {} : "unreadable" in inv.moved ? { movedCodeUnreadable: inv.moved.unreadable } : {
+          movedWithoutOneHome: inv.moved.functions.filter((m) => m.to.length !== 1).slice(0, 20).map((m) => `${m.taskId}: ${m.symbol} (${m.to.join(", ") || "no file"})`),
+        }),
       };
     },
     apply: (ws, plan) => {
@@ -806,6 +875,10 @@ export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): Plan
       return undefined;
     }
   };
+  const claimedIds = async (): Promise<ReadonlySet<string>> => {
+    const out = await hostWorktreeGitAsync(o.repoRoot, ["ls-remote", "origin", "refs/rmd-dispatch/*", "refs/heads/run-*"]);
+    return new Set([...out.matchAll(/refs\/(?:rmd-dispatch\/(\S+)|heads\/run-(\S+)-\d+)$/gm)].map((m) => (m[1] ?? m[2])!));
+  };
   const read = async (): Promise<PlanOpsRead> => {
     const destination = planDestinationRepository(o.stateDir);
     if (destination.outcome === "off") return { outcome: "off" };
@@ -813,15 +886,19 @@ export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): Plan
     const snapshot = await readOpsCatalogSnapshotAsync({ repository: `${destination.owner}/${destination.repo}` }, o.api);
     if (snapshot.outcome !== "ok" || !snapshot.plan || !snapshot.binding) return { outcome: "unavailable", reason: `ops-${snapshot.outcome}` };
     const publicPlan = loadPlan(resolveRepoLayout(o.repoRoot).planMonolith);
-    // One id held by both catalogs is ambiguous: neither copy can be edited by id.
-    if (snapshot.plan.tasks.some((t) => publicPlan.byId.has(t.id))) return { outcome: "unavailable", reason: "ops-duplicate_task_id" };
+    // One id held by both catalogs is ambiguous: neither copy can be edited by id. A record the mover is still moving
+    // (W1-T14827) is not: only its own edits wait.
+    const shared = snapshot.plan.tasks.filter((t) => publicPlan.byId.has(t.id));
+    if (shared.some((t) => !isInFlightCatalogMove(publicPlan.byId.get(t.id)!, t))) return { outcome: "unavailable", reason: "ops-duplicate_task_id" };
+    const moving = new Set(shared.map((t) => t.id));
+    const tasks = snapshot.plan.tasks.filter((t) => !moving.has(t.id));
     const pin = snapshot.binding.commit;
     const shards = new Map<string, string>();
     let sources: Map<string, string>;
     try {
       // The records' bytes are read at the pin, so the checkout must hold it, exactly as the ops status reconcile requires.
       await assertOpsCheckoutAtPin(destination.checkoutDir, pin);
-      const records = snapshot.plan.tasks.flatMap((task) =>
+      const records = tasks.flatMap((task) =>
         task.sourcePath && /^tasks\.d\/[^/]+\.ya?ml$/.test(task.sourcePath) ? [{ id: task.id, path: `plan/${task.sourcePath}` }] : []);
       sources = await readOpsRecordsAtPin(destination.checkoutDir, pin, records.map((r) => r.path));
       for (const { id, path } of records) {
@@ -842,7 +919,7 @@ export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): Plan
     }
     const shardDir = relative(destination.checkoutDir, join(resolveRepoLayout(destination.checkoutDir).planDir, "tasks.d"));
     const blobs = new Map(Object.entries(snapshot.binding.shardBlobs).map(([name, blob]) => [join(shardDir, name), blob]));
-    return { outcome: "ok", pin, tasks: snapshot.plan.tasks, shards, sources, blobs, repo: destination.repo, ...(landed ? { landed } : {}) };
+    return { outcome: "ok", pin, tasks, shards, sources, blobs, repo: destination.repo, ...(landed ? { landed } : {}), ...(moving.size > 0 ? { moving } : {}) };
   };
   const land = (inputs: readonly TaskFileInput[], pin: string): void => {
     const destination = planDestinationRepository(o.stateDir);
@@ -862,5 +939,5 @@ export function productionPlanGardenOps(o: ProductionPlanGardenOpsOptions): Plan
     return destination.outcome === "named"
       ? landingIdentity({ family: "task-files", targetRepository: { owner: destination.owner, repo: destination.repo } }).branch : undefined;
   };
-  return { read, land, reservedIds, landingBranch, settled: async () => void (await Promise.all(landings.splice(0))) };
+  return { read, land, reservedIds, claimedIds, landingBranch, settled: async () => void (await Promise.all(landings.splice(0))) };
 }

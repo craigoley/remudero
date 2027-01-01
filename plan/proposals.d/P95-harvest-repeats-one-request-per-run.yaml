@@ -35,6 +35,13 @@
 # R166: one pass asks five times to correct W1-T13385's scope (#25735), once per test file, and six times about one table row in W1-T13399 (#25730). The
 # default remedy in src/lib/arm-auto-merge.ts (W1-T11165, #25721) is offered under two finding ids, and W1-T13765's reader list (#25732) once as
 # a task and once as a finding.
+# R167: one pass asks three times for W1-T13424's ledger evidence (#25806), three times for W1-T9736's landing path (#25812) and three times for
+# W1-T13659's scope amendment (#25816).
+# R168: one fault in W1-T9824 (#25867), a read budget that ignores reads already spent, is offered under two finding ids, one for each reviewed head.
+# R169: one pass asks twice for W1-T20491's stale census count (from one run) and twice for W1-T14240's last-good overwrite (#25959, once from its
+# build and once from its fix round).
+# R170: one pass asks twice for W1-T8889's scope (#25963), twice for W1-T20490's (#25977) and twice for W1-T11158's credential test (#25964). W1-T14240's
+# last-good overwrite (#25959) is offered twice again after R169's pass offered it twice, so the repeat crosses passes as well.
 id: P95
 title: 'The follow-up harvest emits one request per run, because it never compares candidates within a pass'
 status: open

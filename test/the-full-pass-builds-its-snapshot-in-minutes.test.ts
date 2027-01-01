@@ -18,7 +18,7 @@ import type { EscalationAnswerGateway } from "#src/lib/escalation-answers.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { buildSweepHook } from "#test/helpers/run-task-test.js";
 import { readLedgerLines } from "#src/lib/status.js";
-import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
+import { DEFAULT_SWEEP_POLICY, drainDetachedSweepActions, runSweep, type OpenPrView, type SweepDeps } from "#test/helpers/sweep-test.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 
@@ -134,6 +134,7 @@ async function runFullPass(withTickRead: boolean): Promise<{ events: string[]; l
       gateway, undefined,
       withTickRead ? (() => s.stage("tick_read", facts as never)) : undefined);
     await hook();
+    await drainDetachedSweepActions(); // the pass left its upkeep running
   } finally {
     process.env.PATH = oldPath;
     rmSync(shim.dir, { recursive: true, force: true });
@@ -153,7 +154,7 @@ test("W1-T9564: a full pass names how long each stage before its walk took", asy
   for (const stage of ["tick_read", "triage_evidence", "main_health", "escalation_answers", "post_fix_reverification",
     "stale_gate_workflows", "updated_for_workflow", "behind_main", "merge_probes", "credit_candidates", "sweep_entry",
     "reader_agreement", "armed_body_guard", "ledger_fold", "main_repair", "stale_releases", "anomaly_sentinels",
-    "fleet_state", "mutation_verdicts", "fold_debt", "refusal_amendments", "walk_setup"]) {
+    "upkeep", "walk_setup"]) {
     assert.equal(typeof stages[stage], "number", `the row names ${stage}`);
     assert.ok(stages[stage] >= 0, `${stage} is a duration`);
   }

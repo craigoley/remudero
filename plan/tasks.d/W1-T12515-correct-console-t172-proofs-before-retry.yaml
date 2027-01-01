@@ -12,7 +12,8 @@
   files:
     - plan/tasks.d/CONSOLE-T172-bounded-product-stage-timeouts.yaml
   priority: 4
-  status: queued
+  status: blocked
+  retirement: withdrawn # operator asked 2026-12-31: CONSOLE-T172 was corrected and built in the console repository, so no retry is left to prepare
   # backlog gardener: band=4 evidence=e57483e4d2a58f0b
   # backlog gardener: placed=2026-12-13T20:43:45.725Z
   attempts: 0

@@ -133,11 +133,11 @@ test("a rotation of the 2026-10-03-shaped core carries under the declared share,
   try {
     const share = coreBytes / ledger.LEDGER_ROTATION_CEILING_BYTES;
     assert.ok(
-      share < ledger.LEDGER_CORE_TARGET_SHARE,
-      `the carried core is ${coreBytes} B, ${(share * 100).toFixed(1)}% of the ceiling — over the declared ${ledger.LEDGER_CORE_TARGET_SHARE}`,
+      share < ledger.LEDGER_CORE_SHED_SHARE,
+      `the carried core is ${coreBytes} B, ${(share * 100).toFixed(1)}% of the ceiling — over the declared ${ledger.LEDGER_CORE_SHED_SHARE}`,
     );
     assert.equal(core.core_bytes, coreBytes, "every rotation records its carried-core share");
-    assert.equal(core.core_share, Number(share.toFixed(4)));
+    assert.equal(core.core_share, Number((share / ledger.LEDGER_ROTATION_BACKSTOP_MULTIPLIER).toFixed(4)));
     assert.equal((core.heaviest_steps as Array<[string, number]>).length, 5);
     assert.ok(!live.some((r) => r.step === "ledger.rotation_core_over_target"), "a core under its share raises nothing");
 
@@ -271,7 +271,7 @@ test("a carried core over its declared share is ledgered with its heaviest steps
     ...Array.from({ length: 30 }, (_, i) => ({ ts: at(HOUR), run_id: `r${i}`, task_id: `W1-T${i}`, step: "run.start", pad: "p".repeat(900) })),
     ...Array.from({ length: 40 }, (_, i) => ({ ts: at(60_000), run_id: "n", task_id: "n", step: "cli.invoked", pad: "n".repeat(900), i })),
   ];
-  const { dir, live, core } = rotate(rows, 32_000);
+  const { dir, live, core } = rotate(rows, 20_000);
   try {
     const alarm = live.find((r) => r.step === "ledger.rotation_core_over_target");
     assert.ok(alarm, `a core at ${String(core.core_share)} of the ceiling is ledgered`);
