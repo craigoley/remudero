@@ -22763,6 +22763,7 @@ async function retroCommand(
   const mountsTable = loadMounts(mountsPath(checkoutRoot));
   const gather = observeGather("gather", () => buildGather({
     ledgerNdjson,
+    ledgerRead: retroLedgerRead,
     followupLedgerNdjson,
     learningsMd,
     sinceTs: marker?.ts,
