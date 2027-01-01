@@ -77,7 +77,7 @@ test("W1-T14113 criterion 1: a design with a MEASURE FIRST step or a STOP clause
 test("W1-T14113 criterion 1: the line names the build round's result, this round's work and what is not a blocker", () => {
   const line = BUILD_MEASUREMENT_ANSWERED_LINE;
   assert.ok(!line.includes("\n"), "one physical line");
-  assert.match(line, /MEASURE FIRST step and any STOP and report clause were the build round's: it ran them .* result is in the PR body\./);
+  assert.match(line, /MEASURE FIRST step and any STOP and report clause were the build round's: it ran them .* result is kept on the host for the safety judges, never in the PR body\./);
   assert.match(line, /This round answers the review findings and CI reds of this head\./);
   assert.match(line, /A host ledger, history window or measurement you cannot reach is not a NEEDS_DESIGN blocker\./);
 });
