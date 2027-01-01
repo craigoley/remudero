@@ -7690,8 +7690,18 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     sweepEndedEarly ||= stop;
     return stop;
   };
+  const abandonLatchDrain = (reason: "stop" | "pause" | "error" | "blocked" | "relatched"): void => {
+    const drain = latchDrain;
+    latchDrain = undefined;
+    if (drain === undefined || drain.started === false || drain.done) return;
+    log("daemon.freshness_drain.abandoned", { latched_at: fixedClock(drain.latchAtMs).iso(), reason,
+      in_flight_reviews_left: inFlightReviewRunsNow().length,
+      detached_sweep_actions_left: detachedSweepActionCount(),
+      duration_ms: Math.max(0, daemonClock.now() - drain.latchAtMs) });
+  };
   const beginLatchDrain = (latchAtMs: number, handoverDeadline?: DrainDeadline): void => {
     if (latchDrain?.latchAtMs === latchAtMs) return;
+    abandonLatchDrain("relatched");
     const lengths = measuredReviewLength();
     const deadline = deriveLatchDrainDeadline(latchAtMs, freshnessMaxDrainWaitMs);
     // Work admitted after the decision is drained on the exit's own bound, so its window keeps today's limit at least.
@@ -8065,9 +8075,9 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   };
   // W1-T18714: a pause outranks a decided restart, so everything the decision set is undone. On 2026-12-24 a leftover prepared exit read as "restart decided"
   // for 57 minutes, and all 11 sweeps ended before their walk.
-  const withdrawDecidedRestart = (): void => {
+  const withdrawDecidedRestart = (reason: "stop" | "pause"): void => {
     restartWindow = undefined;
-    latchDrain = undefined;
+    abandonLatchDrain(reason);
     preparedFreshnessExit = undefined;
     sweepEndedEarly = false;
     measuredStandbyReady = undefined;
@@ -12550,6 +12560,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     else noteStartSettled(unstarted.size > 0);
 
     if (fatalError && poolOutcome.fault === undefined && phaseFaults.length === 0 && reporting.faults.length === 0) {
+      abandonLatchDrain("error");
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       return held("summary", summary("error", `${fatalError.taskId}: ${fatalError.message}`, reporting));
     }
@@ -12594,6 +12605,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     markSettle("claim_stall");
     reporting.faults.push(...detachedReportingFaults.splice(0));
     if (fatalError || phaseFaults.length > 0 || reporting.faults.length > 0) {
+      abandonLatchDrain("error");
       // A pool fault closes starts, but genuine workers keep result/cost/merge credit. Preserve classification/detail; logging faults stay separate.
       const detail = [
         ...(fatalError ? [`${fatalError.taskId}: ${fatalError.message}`] : []),
@@ -12603,22 +12615,26 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       return held("summary", summary("error", detail, reporting));
     }
     if (blockedDetail !== undefined) {
+      abandonLatchDrain("blocked");
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       return held("summary", summary("blocked", blockedDetail, reporting));
     }
 
     if (signalStop) {
+      abandonLatchDrain("stop");
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       return held("summary", summary("stopped", undefined, reporting));
     }
-    if (restartDecided && !deps.checkStop?.() && !deps.checkPause?.()) {
+    const restartStopped = restartDecided && deps.checkStop?.();
+    const restartPaused = restartDecided && !restartStopped && deps.checkPause?.();
+    if (restartDecided && !restartStopped && !restartPaused) {
       await held("stop_interphase_review_clock", stopInterphaseReviewClock());
       markSettle("interphase_stop");
       freshnessPhases.settle = { ...settleParts, process_by_task: { ...settleProcess } };
       return held("stop_for_freshness", stopForFreshness(restartDecided, restartWait.decidedAtMs));
     }
     setIdleLaneFreshnessDrain(false);
-    withdrawDecidedRestart();
+    withdrawDecidedRestart(restartStopped ? "stop" : "pause");
 
     if (apiWindowHoldMs > 0) {
       // Consecutive different-task transient refusals at or above the floor: hold dispatch rather than let the next tick pay another full spawn to rediscover
@@ -12677,6 +12693,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     markSettle("interphase_stop");
     } catch (reason) {
       // Semantic failures still propagate after independently attempting both owned finalizers.
+      abandonLatchDrain("error");
       const cleanupFaults: unknown[] = [];
       try { await held("stop_interphase_review_clock", stopInterphaseReviewClock()); }
       catch (cleanupReason) { /* Caller receives the original failure plus this named cleanup failure. */ cleanupFaults.push(cleanupReason); }
