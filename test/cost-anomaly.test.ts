@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { appendFileSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -35,7 +35,8 @@ function ledgerTmpPath(): string {
 
 /** One settled run's `run.start` + `verdict` ndjson lines. */
 function runLines(opts: { runId: string; taskId: string; taskClass: string; costUsd: number; ts: string }): string {
-  const start = JSON.stringify({ ts: opts.ts, run_id: opts.runId, task_id: opts.taskId, step: "run.start", type: "implement", task_class: opts.taskClass });
+  const start = JSON.stringify({ ts: opts.ts, run_id: opts.runId, task_id: opts.taskId, step: "run.start",
+    type: opts.taskClass === "triage" ? "triage" : "implement", task_class: opts.taskClass });
   const verdict = JSON.stringify({ ts: opts.ts, run_id: opts.runId, task_id: opts.taskId, step: "verdict", verdict: "merged", cost_usd: opts.costUsd });
   return `${start}\n${verdict}`;
 }
@@ -75,15 +76,24 @@ test("detectCostAnomalies: a run costing more than multiplier x its class median
 });
 
 test("detectCostAnomalies: a run AT exactly multiplier x the median is not flagged (strictly greater, not >=)", () => {
-  const runs: RunSummary[] = [
-    { runId: "R1", taskId: "T1", type: "implement", startTs: "t1", verdict: "merged", costUsd: 2, numTurns: 1, taskClass: "docs" },
-    { runId: "R2", taskId: "T2", type: "implement", startTs: "t2", verdict: "merged", costUsd: 2, numTurns: 1, taskClass: "docs" },
-    { runId: "R3", taskId: "T3", type: "implement", startTs: "t3", verdict: "merged", costUsd: 2, numTurns: 1, taskClass: "docs" },
-    { runId: "R4", taskId: "T4", type: "implement", startTs: "t4", verdict: "merged", costUsd: 2, numTurns: 1, taskClass: "docs" },
-    // median is 2, multiplier 3 -> boundary is 6.00 exactly
-    { runId: "R5", taskId: "T5", type: "implement", startTs: "t5", verdict: "merged", costUsd: 6, numTurns: 1, taskClass: "docs" },
-  ];
-  assert.deepEqual(detectCostAnomalies(runs, POLICY), []);
+  const committed = loadDefaultCostAnomalyPolicy();
+  const floor = committed.triageMinCostUsd;
+  assert.ok(floor !== undefined);
+  const policy = { ...committed, multiplier: 2 };
+  const median = floor / 2;
+  const above = floor * 2;
+  const priced: RunSummary[] = [median, median, median, median, floor, above].map((costUsd, i) => ({
+    runId: `R${i}`, taskId: `T${i}`, type: "triage", startTs: "t1", verdict: "merged", costUsd, numTurns: 1, taskClass: "triage",
+  }));
+  const unpriced: RunSummary[] = Array.from({ length: 7 }, (_, i) => ({
+    ...priced[0]!, runId: `U${i}`, costUsd: 0, costSource: "none",
+  }));
+  // The priced sub-floor runs set the median at half the floor. Counting unknowns would drop it to zero.
+  assert.deepEqual(detectCostAnomalies([...priced, ...unpriced], policy), [{
+    runId: "R5", taskId: "T5", taskClass: "triage", costUsd: Math.round(above * 100) / 100, medianCostUsd: Math.round(median * 100) / 100,
+    multiplier: 2, sampleSize: 6, unpriced: 7,
+  }]);
+  assert.deepEqual(detectCostAnomalies([...priced.slice(0, 3), priced[5]!, ...unpriced], policy), []);
 });
 
 test("recordCostAnomalies (end to end over a real ledger file): ledgers exactly one cost.anomaly row for the outlier run and none for the four ordinary ones", () => {
@@ -131,13 +141,47 @@ test("loadDefaultCostAnomalyPolicy: resolves the SAME committed rows via install
 });
 
 test("parseCostAnomalyPolicy: an out-of-bound multiplier.value is refused, never silently clamped or accepted", () => {
-  const fixture = {
-    costAnomaly: {
-      multiplier: { value: 1, origin: "net-new", min: 2, max: 8 }, // below the committed min
-      minSamples: { value: 5, origin: "net-new", min: 3, max: 15 },
-    },
+  const costAnomaly = {
+    multiplier: { value: 3, origin: "net-new", min: 2, max: 8 },
+    minSamples: { value: 5, origin: "net-new", min: 3, max: 15 },
   };
-  throwsCostAnomalyPolicyError(() => parseCostAnomalyPolicy(fixture), /out of its declared bound/);
+  const legacy = parseCostAnomalyPolicy({ costAnomaly });
+  assert.deepEqual(legacy, POLICY);
+  const runs = parseLedger([0, 0, 0, 0, 0.03].map((costUsd, i) => runLines({
+    runId: `R${i}`, taskId: `T${i}`, taskClass: "triage", costUsd, ts: "2026-08-01T00:00:00.000Z",
+  })).join("\n"));
+  assert.deepEqual(pendingCostAnomalies(runs, legacy).map((finding) => finding.runId), ["R4"]);
+  const configured = parseCostAnomalyPolicy({
+    costAnomaly: { ...costAnomaly, triageMinCostUsd: { value: 0.04, origin: "net-new", min: 0.01, max: 0.10 } },
+  });
+  assert.deepEqual(pendingCostAnomalies(runs, configured), []);
+  throwsCostAnomalyPolicyError(
+    () => parseCostAnomalyPolicy({ costAnomaly: { ...costAnomaly, multiplier: { ...costAnomaly.multiplier, value: 1 } } }),
+    /'costAnomaly\.multiplier\.value'.*out of its declared bound/,
+  );
+  throwsCostAnomalyPolicyError(
+    () => parseCostAnomalyPolicy({ costAnomaly: { ...costAnomaly, minSamples: { ...costAnomaly.minSamples, value: 2 } } }),
+    /'costAnomaly\.minSamples\.value'.*out of its declared bound/,
+  );
+});
+
+test("parseCostAnomalyPolicy: a configured triage floor must be positive and within finite bounds", () => {
+  const row = { value: 0.04, origin: "net-new", min: 0.04, max: 0.10 };
+  const costAnomaly = {
+    multiplier: { value: 3, origin: "net-new", min: 2, max: 8 },
+    minSamples: { value: 5, origin: "net-new", min: 3, max: 15 },
+  };
+  assert.deepEqual(parseCostAnomalyPolicy({ costAnomaly: { ...costAnomaly, triageMinCostUsd: row } }), {
+    ...POLICY, triageMinCostUsd: 0.04,
+  });
+  for (const invalid of [null, 0.04, { ...row, value: "0.04" }, { ...row, value: NaN }, { ...row, max: Infinity },
+    { ...row, min: 0.11 }, { ...row, value: 0.03 }, { ...row, value: 0.11 }, { ...row, origin: "lifted" },
+    { ...row, value: 0, min: 0 }, { ...row, value: -0.01, min: -0.02 }]) {
+    throwsCostAnomalyPolicyError(
+      () => parseCostAnomalyPolicy({ costAnomaly: { ...costAnomaly, triageMinCostUsd: invalid } }),
+      /'costAnomaly\.triageMinCostUsd(?:\.\w+)?'/,
+    );
+  }
 });
 
 test("parseCostAnomalyPolicy: a minSamples row spelled 'lifted:...' is refused — both rows are net-new, never a source literal", () => {
@@ -525,52 +569,85 @@ test("loadCostAnomalyPolicy: a file that is not valid YAML is refused, naming th
 // ── W1-T4417: a runaway run's finding is ledgered EIGHT TIMES and acted on NEVER — route cost
 // and duration anomalies into the SRE gardener's incident ingest (W1-T4383) ──────────────────────
 
-test("runSweep: a new cost anomaly posts one incident event grouped by task class — one incident.event row, not one per run", async () => {
+test("runSweep: the committed triage floor suppresses $0.03 and admits the exact floor at a zero median", async () => {
+  const { minSamples, triageMinCostUsd } = loadCostAnomalyPolicy(join(REPO_ROOT, "plan", "policy.yaml"));
+  assert.ok(triageMinCostUsd !== undefined && triageMinCostUsd > 0.03);
   const path = ledgerTmpPath();
-  const ndjson = [
-    runLines({ runId: "W1-A1", taskId: "W1-A", taskClass: "src", costUsd: 1, ts: "2026-08-01T00:00:00.000Z" }),
-    runLines({ runId: "W1-A2", taskId: "W1-A", taskClass: "src", costUsd: 1, ts: "2026-08-01T01:00:00.000Z" }),
-    runLines({ runId: "W1-A3", taskId: "W1-A", taskClass: "src", costUsd: 1, ts: "2026-08-01T02:00:00.000Z" }),
-    runLines({ runId: "W1-A4", taskId: "W1-A", taskClass: "src", costUsd: 1, ts: "2026-08-01T03:00:00.000Z" }),
-    // two DIFFERENT runs/tasks in the SAME class, each an outlier — this is the W1-T4399 shape:
-    // one finding today, another a "class" apart, both belonging to the same "src" class.
-    runLines({ runId: "W1-T4399", taskId: "W1-T4399", taskClass: "src", costUsd: 9.32, ts: "2026-08-01T04:00:00.000Z" }),
-  ].join("\n");
-  writeFileSync(path, `${ndjson}\n`);
+  const ts = "2026-08-01T00:00:00.000Z";
+  const belowFloor = triageMinCostUsd - 0.0001;
+  const runs = [
+    ...Array.from({ length: Math.max(minSamples, 4) }, (_, i) => ({ runId: `ZERO-${i}`, costUsd: 0 })),
+    { runId: "INCIDENT-NOISE", costUsd: 0.03 },
+    { runId: "ROUNDS-TO-FLOOR", costUsd: belowFloor },
+    { runId: "AT-FLOOR", costUsd: triageMinCostUsd },
+  ];
+  writeFileSync(path, `${runs.map((r) => runLines({ ...r, taskId: r.runId, taskClass: "triage", ts })).join("\n")}\n`);
 
-  const deps = fakeSweepDeps(path, { costAnomalyPolicy: POLICY });
-  await runSweep([mergeableTestPr()], deps);
+  await runSweep([], fakeSweepDeps(path));
 
   const lines = parseLedger(readFileSync(path, "utf8"));
-  assert.equal(lines.filter((r) => r.step === COST_ANOMALY_STEP).length, 1, "the finding itself: one cost.anomaly row");
+  const findings = lines.filter((r) => r.step === COST_ANOMALY_STEP);
+  assert.deepEqual({
+    findings: findings.map((row) => row.run_id),
+    incidents: lines.filter((r) => r.step === "incident.event").map((row) => row.run_id),
+  }, { findings: ["AT-FLOOR"], incidents: ["INCIDENT-AT-FLOOR"] });
+  assert.equal(findings[0]?.median_cost_usd, 0);
+  assert.equal(findings[0]?.sample_size, runs.length);
+});
 
-  const incidents = lines.filter((r) => r.step === "incident.event");
-  assert.equal(incidents.length, 1, "exactly one incident event posted for the one new finding");
-  const incident = incidents[0]!;
-  assert.equal(incident.task_id, "INCIDENT", "the registered pseudo sender, so producer-identity accepts it");
-  assert.equal(incident.kind, "anomaly");
-  assert.equal(incident.name, "cost.anomaly:src", "named by CLASS, never by run or task id");
-  assert.equal(typeof incident.fingerprint, "string");
-  assert.match(String(incident.message), /W1-T4399/);
-  assert.match(String(incident.message), /9\.32/);
+test("runSweep: a new cost anomaly posts one incident event grouped by task class — one incident.event row, not one per run", async () => {
+  const path = ledgerTmpPath();
+  const ts = "2026-08-01T00:00:00.000Z";
+  const ndjson = [
+    ...[1, 2, 3, 4, 5].map((n) => runLines({ runId: `BASE-${n}`, taskId: `TRIAGE-BASE-${n}`, taskClass: "triage", costUsd: 0, ts })),
+    runLines({ runId: "TRIAGE-PRIOR", taskId: "TRIAGE-OLD", taskClass: "triage", costUsd: 9.32, ts }),
+  ].join("\n");
+  writeFileSync(path, `${ndjson}\n`);
+  await runSweep([], fakeSweepDeps(path, { costAnomalyPolicy: POLICY }));
+  const before = parseLedger(readFileSync(path, "utf8"));
+  const priorRows = before.filter((r) => r.step === COST_ANOMALY_STEP || r.step === "incident.event");
+  assert.deepEqual(priorRows.map((r) => r.run_id), ["TRIAGE-PRIOR", "INCIDENT-TRIAGE-PRIOR"]);
 
-  // A SECOND outlier run lands in the SAME class later — its incident event fingerprints
-  // IDENTICALLY to the first, "grouped by class, not by task" (this task's own design note i).
+  appendFileSync(path, [
+    runLines({ runId: "TRIAGE-NEW", taskId: "TRIAGE-CURRENT", taskClass: "triage", costUsd: 12.5, ts }),
+    runLines({ runId: "TRIAGE-SMALL", taskId: "TRIAGE-NOISE", taskClass: "triage", costUsd: 0.03, ts }),
+    "",
+  ].join("\n"));
+  const deps = fakeSweepDeps(path);
+  await runSweep([], deps);
+
+  const after = parseLedger(readFileSync(path, "utf8"));
+  const reported = after.filter((r) => r.step === COST_ANOMALY_STEP || r.step === "incident.event");
+  assert.equal(reported.length, 4);
+  assert.deepEqual(reported.slice(0, 2), priorRows);
   const secondFinding = {
-    runId: "W1-T4400",
-    taskId: "W1-T4400",
-    taskClass: "src",
+    runId: "TRIAGE-NEW",
+    taskId: "TRIAGE-CURRENT",
+    taskClass: "triage",
     costUsd: 12.5,
-    medianCostUsd: 1,
-    multiplier: 3,
-    sampleSize: 5,
+    medianCostUsd: 0,
+    multiplier: loadDefaultCostAnomalyPolicy().multiplier,
+    sampleSize: 8,
   };
-  const secondEvent = costAnomalyIncidentEvent(secondFinding);
-  assert.equal(secondEvent.fingerprint, incident.fingerprint, "same class -> same fingerprint, regardless of run/task/cost");
-
-  // A DIFFERENT class fingerprints DIFFERENTLY — this is grouping by class, not a constant hash.
+  const [finding, incident] = reported.slice(2);
+  const { ts: _ts, host: _host, actor: _actor, actor_pid: _actorPid, ...payload } = finding!;
+  assert.deepEqual(payload, {
+    step: COST_ANOMALY_STEP, run_id: "TRIAGE-NEW", task_id: "TRIAGE-CURRENT", task_class: "triage",
+    cost_usd: 12.5, median_cost_usd: 0, multiplier: secondFinding.multiplier, sample_size: 8,
+  });
+  assert.equal(incident?.run_id, "INCIDENT-TRIAGE-NEW");
+  assert.equal(incident?.task_id, "INCIDENT");
+  assert.equal(incident?.kind, "anomaly");
+  assert.equal(incident?.name, "cost.anomaly:triage");
+  assert.match(String(incident?.message), /TRIAGE-CURRENT.*12\.5/);
+  assert.match(String(incident?.fingerprint), /^[a-f0-9]{64}$/);
+  assert.equal(incident?.fingerprint, priorRows[1]?.fingerprint);
   const otherClassEvent = costAnomalyIncidentEvent({ ...secondFinding, taskClass: "docs" });
-  assert.notEqual(otherClassEvent.fingerprint, incident.fingerprint);
+  assert.notEqual(otherClassEvent.fingerprint, incident?.fingerprint);
+
+  await runSweep([], deps);
+  const repeated = parseLedger(readFileSync(path, "utf8"));
+  assert.deepEqual(repeated.filter((r) => r.step === COST_ANOMALY_STEP || r.step === "incident.event"), reported);
 });
 
 test("runSweep --dry-run: writes NO incident.event row for a cost anomaly (same 'no ledger writes' contract)", async () => {
@@ -593,12 +670,13 @@ test("runSweep --dry-run: writes NO incident.event row for a cost anomaly (same 
 
 /** One `run.start` line with no `verdict` — a run STILL IN FLIGHT as of `now`. */
 function inFlightRunLine(opts: { runId: string; taskId: string; taskClass: string; ts: string }): string {
-  return JSON.stringify({ ts: opts.ts, run_id: opts.runId, task_id: opts.taskId, step: "run.start", type: "implement", task_class: opts.taskClass });
+  return JSON.stringify({ ts: opts.ts, run_id: opts.runId, task_id: opts.taskId, step: "run.start",
+    type: opts.taskClass === "triage" ? "triage" : "implement", task_class: opts.taskClass });
 }
 
-/** class "src": 5 SETTLED runs, each exactly 10 minutes (start -> verdict) -- median is 10m.
+/** Five settled runs, each exactly 10 minutes from start to verdict.
  *  `runLines` stamps an identical start/verdict ts (0-duration), so each span is built by hand. */
-function settledSrcSpans(): string {
+function settledSpans(taskClass: "src" | "triage"): string {
   return [1, 2, 3, 4, 5]
     .map((n) => {
       const start = JSON.stringify({
@@ -606,8 +684,8 @@ function settledSrcSpans(): string {
         run_id: `SETTLED${n}`,
         task_id: `T${n}`,
         step: "run.start",
-        type: "implement",
-        task_class: "src",
+        type: taskClass === "triage" ? "triage" : "implement",
+        task_class: taskClass,
       });
       const verdict = JSON.stringify({
         ts: `2026-08-01T0${n}:10:00.000Z`, // +10 minutes
@@ -615,7 +693,7 @@ function settledSrcSpans(): string {
         task_id: `T${n}`,
         step: "verdict",
         verdict: "merged",
-        cost_usd: 1,
+        cost_usd: 0,
       });
       return `${start}\n${verdict}`;
     })
@@ -624,41 +702,42 @@ function settledSrcSpans(): string {
 
 test("runSweep: a run past its class duration band is reported once while it still runs — past its class's median, ONCE", async () => {
   const path = ledgerTmpPath();
-  const settledSpans = settledSrcSpans();
-  // A run STILL IN FLIGHT, started 45 minutes before "now" -- 4.5x the 10m median, over POLICY's
-  // 3x multiplier, and it carries NO verdict line at all (it has not settled).
-  const runningLine = inFlightRunLine({ runId: "W1-RUNAWAY", taskId: "W1-RUNAWAY", taskClass: "src", ts: "2026-08-01T06:00:00.000Z" });
-  writeFileSync(path, `${settledSpans}\n${runningLine}\n`);
+  const ts = "2026-08-01T06:00:00.000Z";
+  const runningLine = inFlightRunLine({ runId: "W1-RUNAWAY", taskId: "W1-RUNAWAY", taskClass: "triage", ts });
+  const triageCost = runLines({ runId: "TRIAGE-SMALL", taskId: "TRIAGE-SMALL", taskClass: "triage", costUsd: 0.03, ts });
+  const nonTriageRuns = [0, 0, 0, 0, 0.03].map((costUsd, i) => runLines({
+    runId: `SRC-${i}`, taskId: "W1-SRC", taskClass: "src", costUsd, ts,
+  }));
+  writeFileSync(path, [settledSpans("triage"), runningLine, triageCost, ...nonTriageRuns, ""].join("\n"));
 
-  const deps = fakeSweepDeps(path, {
-    costAnomalyPolicy: POLICY, // multiplier: 3, minSamples: 5
-    now: () => Date.parse("2026-08-01T06:45:00.000Z"), // 45 minutes after W1-RUNAWAY's start
-  });
-  await runSweep([mergeableTestPr()], deps);
+  let now = Date.parse("2026-08-01T07:30:00.000Z");
+  const deps = fakeSweepDeps(path, { now: () => now });
+  await runSweep([], deps);
 
   const lines = parseLedger(readFileSync(path, "utf8"));
   const runningLongRows = lines.filter((r) => r.step === RUNNING_LONG_STEP);
   assert.equal(runningLongRows.length, 1, "exactly one run.running_long row for the one in-flight overrun");
   assert.equal(runningLongRows[0]?.run_id, "W1-RUNAWAY");
-  assert.equal(runningLongRows[0]?.task_class, "src");
+  assert.equal(runningLongRows[0]?.task_class, "triage");
   assert.equal(runningLongRows[0]?.median_ms, 10 * 60_000);
-  assert.equal(runningLongRows[0]?.elapsed_ms, 45 * 60_000);
-
-  const incidentRows = lines.filter((r) => r.step === "incident.event" && r.name === "run.running_long:src");
-  assert.equal(incidentRows.length, 1, "the same kind of incident event is posted for the running-long finding");
-  assert.equal(incidentRows[0]?.task_id, "INCIDENT");
-  assert.equal(incidentRows[0]?.kind, "anomaly");
+  assert.equal(runningLongRows[0]?.elapsed_ms, 90 * 60_000);
+  assert.deepEqual(lines.filter((r) => r.step === COST_ANOMALY_STEP).map((r) => [r.run_id, r.cost_usd]), [["SRC-4", 0.03]]);
+  const incidentRows = lines.filter((r) => r.step === "incident.event");
+  assert.deepEqual(incidentRows.map((r) => [r.run_id, r.name]), [
+    ["INCIDENT-SRC-4", "cost.anomaly:src"], ["INCIDENT-W1-RUNAWAY", "run.running_long:triage"],
+  ]);
+  assert.equal(incidentRows[1]?.task_id, "INCIDENT");
+  assert.equal(incidentRows[1]?.kind, "anomaly");
 
   // The run is STILL RUNNING -- no `verdict` line was ever added -- yet it was already reported.
   assert.equal(lines.filter((r) => r.run_id === "W1-RUNAWAY" && r.step === "verdict").length, 0);
 
   // A SECOND pass over the SAME (now-ledgered) file reports it no more than once.
-  await runSweep(
-    [mergeableTestPr()],
-    fakeSweepDeps(path, { costAnomalyPolicy: POLICY, now: () => Date.parse("2026-08-01T06:50:00.000Z") }),
-  );
+  now += 5 * 60_000;
+  await runSweep([], deps);
   const after = parseLedger(readFileSync(path, "utf8"));
-  assert.equal(after.filter((r) => r.step === RUNNING_LONG_STEP).length, 1, "never a second row for the same run");
+  assert.deepEqual(after.filter((r) => r.step === RUNNING_LONG_STEP), runningLongRows);
+  assert.deepEqual(after.filter((r) => r.step === "incident.event"), incidentRows);
 });
 
 test("runningLongIncidentEvent: two findings in the same class fingerprint identically; a different class does not", () => {
@@ -677,7 +756,7 @@ test("runSweep contains a running-long detector throw rather than failing the re
   // a class has settled durations AND an in-flight candidate, so without the in-flight row the
   // exploding policy below would never be touched and the running-long catch arm would stay dead.
   const runningLine = inFlightRunLine({ runId: "W1-RUNAWAY", taskId: "W1-RUNAWAY", taskClass: "src", ts: "2026-08-01T06:00:00.000Z" });
-  writeFileSync(path, `${settledSrcSpans()}\n${runningLine}\n`);
+  writeFileSync(path, `${settledSpans("src")}\n${runningLine}\n`);
 
   const exploding: CostAnomalyPolicy = {
     get multiplier(): number {
