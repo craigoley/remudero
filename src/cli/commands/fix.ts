@@ -1571,7 +1571,9 @@ async function fixRungStandDownReason(
     }
   }
 
-  if (foreignTree) {
+  // Re-read only a reading that would stand down: an unreadable or clean pre-read already fails open, and a
+  // second capture there would only repeat its `fix.gate_read_error` (or manufacture a stand-down it never saw).
+  if (foreignTree && foreignTreeStandDownReason(foreignTree)) {
     let currentSnapshot = foreignTree.currentSnapshot;
     if (foreignTree.refreshCurrentSnapshot) {
       try {
