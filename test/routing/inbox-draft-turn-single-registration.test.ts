@@ -4,7 +4,7 @@ import { test } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 test("W1-T20674 criterion 1: a combined cap-test run registers each criterion once", () => {
-  const env = { ...process.env, NODE_V8_COVERAGE: "" };
+  const env: NodeJS.ProcessEnv = { ...process.env, NODE_V8_COVERAGE: "" };
   delete env.NODE_TEST_CONTEXT;
   const result = spawnSync(process.execPath, [
     "--test", "--test-reporter=tap", "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts",
