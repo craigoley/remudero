@@ -44,6 +44,6 @@
 # last-good overwrite (#25959) is offered twice again after R169's pass offered it twice, so the repeat crosses passes as well.
 id: P95
 title: 'The follow-up harvest emits one request per run, because it never compares candidates within a pass'
-status: open
+status: adopted
 falsifier: 'grep: dedupeWithinPass in src/lib/retro.ts'
 source: 'R133 mint; DEBT (25)'
