@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { createLedgerRotationMemo, ledgerRotationDigests, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook, type LedgerRotationMemo, type LedgerRotationMemoPass } from "./ledger-union.js";
 import { enterKeptRead } from "./kept-reads.js";
-import { keptLiveLedgerRows } from "./live-ledger-tail.js";
+import { createLiveLedgerTail, keptLiveLedgerRows } from "./live-ledger-tail.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP } from "./ledger-carry.js";
 import { MOVED_FROM_VALUE, type DependencyMergeEvidence, type Plan, type Task, type TaskStatus } from "./plan.js";
 import type { PlanShardRecord } from "./plan-reconcile.js";
@@ -1200,6 +1200,22 @@ export function readLedgerLines(
   const kept = ledgerFs === realLedgerFs && !onTorn && !keep ? keptLiveLedgerRows(path) : undefined;
   if (kept) return enterKeptRead("live-read", withReadMeta([...kept.rows], kept.torn, true), { entries: kept.rows.length, bytes: 0 });
   return parseLedgerContent(path, ledgerFs.readFileSync(path, "utf8"), onTorn, keep);
+}
+
+/** A caller-owned live-file snapshot: append reads keep rows, while resets discard rows and torn counts. */
+export function createLedgerLinesReader(path: string): () => LedgerLines {
+  let torn = 0, unfinished = false;
+  const tail = createLiveLedgerTail(path, Number.POSITIVE_INFINITY, {
+    keepUntimed: true,
+    onKeep: (rows) => { if (rows === undefined) torn = 0; },
+    onTorn: () => { torn++; },
+    onUnfinished: (value) => { unfinished = value; },
+  });
+  return () => {
+    const present = fs.existsSync(path);
+    const rows = tail(0);
+    return withReadMeta([...rows], torn + Number(unfinished), present);
+  };
 }
 
 function parseLedgerContent(path: string, content: string, onTorn?: (raw: string) => void, keep?: (line: string) => boolean): LedgerLines {

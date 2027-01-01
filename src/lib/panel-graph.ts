@@ -40,6 +40,7 @@ import {
   buildLedgerIndex,
   projectPlan,
   readLedgerLines,
+  createLedgerLinesReader,
   readMergeCreditedTaskIds,
   readMergeCreditedTaskIdsAsync,
   SERVE_KEEPS_CREDITS_IN_MEMORY,
@@ -2116,7 +2117,7 @@ interface InboxClassifyState {
   grep: AnchorGrepCache;
   fragments: FragmentMemo;
   /** The last ledger read, reused while the ledger's stamp is unchanged. */
-  ledger?: { stamp: string | null; receiptsKey?: string; lines: LedgerLines; verdictDigest: string };
+  ledger?: { path: string; read: () => LedgerLines; stamp: string | null; receiptsKey?: string; lines: LedgerLines; verdictDigest: string };
   last?: InboxMemoEntry;
   generation?: object;
   /** A sliced refresh in progress, so a second caller with the same inputs awaits it instead of starting another. */
@@ -2521,11 +2522,13 @@ function inboxFingerprintStage(deps: PanelGraphDeps, state: InboxClassifyState, 
   verdictReceipts: readonly VerdictReceipt[] = readVerdictReceipts(join(deps.inboxRoot, "state"))): InboxFingerprintStage {
   const { stamps, sha, ledgerStamp } = inputs;
   const receiptsKey = createHash("sha256").update(JSON.stringify(verdictReceipts)).digest("hex");
-  if (state.ledger === undefined || state.ledger.stamp !== ledgerStamp || state.ledger.receiptsKey !== receiptsKey) {
-    const lines = state.ledger?.stamp === ledgerStamp ? state.ledger.lines : readLedgerLines(deps.ledgerPath);
-    state.ledger = { stamp: ledgerStamp, receiptsKey, lines, verdictDigest: ledgerVerdictDigest(lines, verdictReceipts) };
+  const previous = state.ledger?.path === deps.ledgerPath ? state.ledger : undefined;
+  if (previous === undefined || previous.stamp !== ledgerStamp || previous.receiptsKey !== receiptsKey) {
+    const read = previous?.read ?? createLedgerLinesReader(deps.ledgerPath);
+    const lines = previous?.stamp === ledgerStamp ? previous.lines : read();
+    state.ledger = { path: deps.ledgerPath, read, stamp: ledgerStamp, receiptsKey, lines, verdictDigest: ledgerVerdictDigest(lines, verdictReceipts) };
   }
-  const { lines: ledgerLines, verdictDigest } = state.ledger;
+  const { lines: ledgerLines, verdictDigest } = state.ledger!;
 
   const snapshot = readPlanSnapshot?.();
   let plan: Plan;
