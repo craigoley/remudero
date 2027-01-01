@@ -63,6 +63,9 @@ test("W1-T16509 every field a reader of a trimmed step reads is still written", 
 
   // The overseer reads the row through its own cut: the cut of the written row is the cut of the whole one, line for line.
   assert.deepEqual(overseerRowCut()(written), overseerRowCut()(before));
+  // ...and it reads all of that from a row that is smaller than the whole one: what the change drops, no reader had taken.
+  assert.ok(JSON.stringify(written).length < JSON.stringify(before).length, "the written row is smaller than the whole one");
+  assert.ok(JSON.stringify(written.ladder).length < JSON.stringify(before.ladder).length, "the ladder is where it shrinks");
   const lines = (written.ladder as Row[]);
   assert.equal(lines.length, ladder.length, "no line of the ladder is dropped");
   assert.deepEqual(lines.map((line) => [line.cause, line.state, line.reason]), ladder.map((line) => [briefCause(line.cause), line.state, line.reason]));
