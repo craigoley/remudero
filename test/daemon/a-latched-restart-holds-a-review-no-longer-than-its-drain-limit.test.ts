@@ -53,7 +53,8 @@ function reviewHistory(lengthMs: number, unit: number, pairs = 3): string[] {
 }
 
 interface Row { step: string; extra: Record<string, unknown> }
-interface LightPass { latched: boolean; at: number; fix: boolean; review: boolean; plan: boolean; refill: boolean }
+/** `outboxed`: the answer for a review that writes its outbox entry before it posts (W1-T12275). */
+interface LightPass { latched: boolean; at: number; fix: boolean; review: boolean; outboxed: boolean; plan: boolean; refill: boolean }
 interface FullPass { latched: boolean; at: number; hold: string | undefined; review: boolean }
 interface Options {
   /** The length of one clock unit in ms. The default is one minute. */
@@ -110,6 +111,7 @@ function latchedLanes(t: TestContext, ledger: (unit: number) => readonly string[
     sweepLight: async (scope?: LightPassScope) => {
       const review = scope?.admit?.("review", "light") !== false;
       light.push({ latched: stale, at: age(), review,
+        outboxed: scope?.admit?.("review", "light", undefined, true) !== false,
         fix: !scope?.reviewOnly && scope?.admit?.("fix-dispatch", "light") !== false,
         plan: scope?.admit?.("plan-review", "light") !== false,
         // A probe: the latch writes no row for it. The candidate is one unit long.
@@ -342,7 +344,7 @@ test("W1-T12160: a review admitted after the deadline does not move the exit, an
   }
 });
 
-test("W1-T12160 criterion 5: once the drain of the exit has begun, the latch holds a review past the deadline", async (t) => {
+test("W1-T12160 criterion 5: once the drain of the exit has begun, the latch holds a review past the deadline unless it writes its outbox entry first", async (t) => {
   // One unit is 40 ms. A fix worker starts at 12 units, after the latch, and does not finish. The lane settles at
   // 14 units, so the drain of the exit waits for the fix until 24 units and runs its review clock beside it.
   const fix = deferred<void>();
@@ -358,12 +360,15 @@ test("W1-T12160 criterion 5: once the drain of the exit has begun, the latch hol
     h.exit();
     await waitFor(() => h.lightAt(14).length >= 1, "the review clock of the drain did not run a pass");
     assert.ok(h.lightAt(14).every((pass) => pass.review), "with 10 units left the drain admits a 5-unit review");
-    // The clock moves past the deadline of the drain while the drain still waits. A review admitted now gets no time.
+    // The clock moves past the deadline of the drain while the drain still waits. A review admitted now gets no
+    // time. W1-T12275: the next boot settles it from its outbox entry, so the latch holds only a review that writes none.
     h.at(30);
+    await waitFor(() => h.lightAt(30).length >= 1, "the review clock of the drain ran no pass past the deadline");
     assert.equal((await h.daemon).stopReason, "stale");
-    assert.equal(h.lightAt(30).length, 0, "past its deadline the drain admitted no review");
+    assert.ok(h.lightAt(30).every((pass) => pass.outboxed), "a review with an outbox entry is admitted");
+    assert.ok(h.lightAt(30).every((pass) => !pass.review && !pass.plan), "a review with no outbox entry stays held");
+    assert.ok(h.lightAt(30).every((pass) => !pass.fix && !pass.refill), "a fix and a build refill stay held");
     const [completed] = h.step("daemon.freshness_drain.completed");
-    assert.ok(Number(completed?.review_passes_held) >= 1, "the review clock asked the latch, and the latch held the review");
     assert.equal(completed?.exit_bound_ms, 10 * h.unit, "the exit kept its time limit");
     assert.equal(h.step("daemon.restart_hold_ended").length, 1, "the hold ended once, before the exit");
   } finally {
