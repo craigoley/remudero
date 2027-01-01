@@ -659,6 +659,7 @@ export function runServePolicyCycle(
       return outcome(false, held);
     }
   }
+  // handoff fallback replace
   deps.log("deploy.serve_policy_replace", { reason, delivered_by: "replace", ...rows });
   let error: string | undefined;
   try {
