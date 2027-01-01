@@ -782,6 +782,8 @@ test("memory renders an unreadable reading as UNKNOWN under WARN", () => {
   assert.match(check.measured, /UNKNOWN/);
   assert.match(check.measured, /unreadable/);
   assert.match(report.text, /\[WARN\] memory +measured: .*UNKNOWN/);
+  assert.match(check.detail!, /\/proc\/meminfo did not yield MemAvailable and MemTotal/);
+  assert.match(report.text, /UNKNOWN is WARN with UNKNOWN in measured; it is never a fourth verdict\./);
   assert.equal(report.worst, "WARN");
   assert.equal(report.exitCode, 1);
 });
@@ -816,6 +818,7 @@ test("disk-headroom renders an unreadable reading as UNKNOWN under WARN", () => 
   assert.match(check.measured, /UNKNOWN/);
   assert.match(check.measured, /unreadable/);
   assert.match(report.text, /\[WARN\] disk-headroom +measured: .*UNKNOWN/);
+  assert.match(report.text, /UNKNOWN is WARN with UNKNOWN in measured; it is never a fourth verdict\./);
   assert.equal(report.worst, "WARN");
   assert.equal(report.exitCode, 1);
 });
