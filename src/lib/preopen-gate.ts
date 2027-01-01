@@ -1659,6 +1659,12 @@ export function renderPreopenGatePrompt(failedSteps: readonly string[], harnessO
       "LEDGER_COLD_READER_REGISTRY, with plain string values. Read what the reader does with a cold archive and say that truthfully.",
       "Never change an existing row or add a name to a `declare(...)` list: the harness refuses the whole file then.",
     ] : []),
+    ...(failedSteps.some((step) => step.startsWith("ci-checks:console-parity") &&
+      Object.hasOwn(failedDetail, step) && failedDetail[step].includes("UNMAPPED")) ? [
+      "For a new `rmd` verb named by this console-parity failure, the harness also commits",
+      "its NEW row in scripts/console-parity-ratchet.mjs, scripts/console-parity-baseline.json.",
+      "Add one row for that verb to each file; existing rows and rows for other verbs stay out of scope.",
+    ] : []),
     "",
     "Fix each one in your own change (never by lowering a baseline your change did not move). Then run",
     "`rmd preflight --fast --light` until it passes: it is the check the harness runs again after you. Do not run it",
