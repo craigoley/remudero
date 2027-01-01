@@ -444,27 +444,33 @@ export function independentQueueGateway(owner: string, repo: string): GitHub {
  *  refuse a credit. A merged task's status is final, so none of its other rows is read. */
 const CREDIT_STEPS: ReadonlySet<unknown> = new Set([...PROJECTION_STEP_READS, "correction.provenance"]);
 
+type ProjectionParse = { row: Row } | { error: unknown };
+
 /** W1-T20441: the lines the projection can look up: a row's own step is one of {@link CREDIT_STEPS}, or its `task_id` or
  *  `task` is one of `tasks`. A line that only mentions one, such as a gardener's report that lists causes and tasks, answers
  *  no lookup. OBSERVED 2026-12-31: such lines were 449 of the 566 MiB the count held at once, 300 of them in 520 reports.
- *  A line that names nothing is never parsed, and one that is no row is kept, so the read still refuses it. */
-export function projectionLines(tasks: Plan["tasks"]): (line: string) => boolean {
+ *  A line that names nothing is never parsed. When filtering requires parsing a kept line, the union can reuse the
+ *  row or raise its parse error in order. */
+export function projectionLines(tasks: Plan["tasks"], parsed?: Map<string, ProjectionParse>): (line: string) => boolean {
   const mentions = holdsAnyOf([...CREDIT_STEPS].map(step => token(String(step))));
   const names = namesPlanTask({ tasks });
   const ids: ReadonlySet<unknown> = new Set(tasks.map(task => task.id));
   const looksUp = (row: Row): boolean => CREDIT_STEPS.has(row.step) || ids.has(row.task_id) || ids.has(row.task);
   return line => {
+    if (parsed?.has(line)) return true;
     if (!mentions(line) && !names(line)) return false;
-    // The row's own fields come first in nearly every line, so a line that is kept is parsed once, by the read.
+    // A matching leading field lets the union parse this line after deduplication.
     const leading = /[{,]"(\w+)":"([^"\\]*)"/y;
     for (let field = leading.exec(line); field; field = leading.exec(line)) if (looksUp({ [field[1]!]: field[2] })) return true;
     try {
-      const row = JSON.parse(line) as Row | null;
-      return !row || typeof row !== "object" || Array.isArray(row) || looksUp(row);
-    } catch {
-      // deliberate: a kept line that does not parse makes the read throw, as it did before this filter.
-      return true;
+      const row = parseIndependentRow(line);
+      if (!looksUp(row)) return false;
+      parsed?.set(line, { row });
+    } catch (error) {
+      // The union still refuses this line if it belongs to the completed read.
+      parsed?.set(line, { error });
     }
+    return true;
   };
 }
 
@@ -494,8 +500,7 @@ export function rowIsAbout(line: string): string[] {
 /** The queued count's read of the window: an archive read before answers from what was kept of it, unless it left out a
  *  row of a task that is asked for now. Most of a week's rows are of merged tasks or of none, and reading all of them
  *  again at every check was the daemon's largest single cost. */
-function countedPass(ledgerPath: string, scan: WindowScan, tasks: Plan["tasks"]): HeldPass {
-  const looksUp = projectionLines(tasks);
+function countedPass(ledgerPath: string, scan: WindowScan, tasks: Plan["tasks"], looksUp: (line: string) => boolean): HeldPass {
   const kept = new KeptArchives<AboutCounted>(ledgerPath, "queued", [...CREDIT_STEPS].map(String));
   const read = new Map<LedgerCorpusEntry, { leftOut: Set<string>; scanned: number; lines: string[] }>();
   let reading: { leftOut: Set<string>; scanned: number; lines: string[] } | undefined;
@@ -565,7 +570,7 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
   const scan: WindowScan = { scanned: 0 };
   // Each pass parses only the lines it kept, and its raw lines are dropped once parsed.
   // An archive already read for what `pass` asks answers from what was held of it.
-  const readRows = async (keep: (line: string) => boolean, pass: () => HeldPass): Promise<Row[]> => {
+  const readRows = async (keep: (line: string) => boolean, pass: () => HeldPass, parsed?: Map<string, ProjectionParse>): Promise<Row[]> => {
     const held = options.independentCorpus ? undefined : pass();
     const window: LedgerUnionRawReadOptions & { heldLines?: HeldLines } = {
       liveFirst: true, order: "newest-first", rotationWindowMs: STATUS_BOARD_WINDOW_MS,
@@ -579,7 +584,7 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
     // "Now" is the newest row's time, and what was kept of an archive need not hold that row.
     const lines = scan.newestLine === undefined || union.rawLines.includes(scan.newestLine) ? union.rawLines : [...union.rawLines, scan.newestLine];
     stats.kept += lines.length;
-    return parseInTurns(lines);
+    return parseInTurns(lines, parsed);
   };
   const figures = heldBy("independent", options.ledgerPath);
   const keepSteps = keepFigureSteps(scan);
@@ -609,8 +614,11 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
     github.warm?.();
     // W1-T6246: a cross-check never waits on GitHub. Until the off-loop walk has fresh facts the figure is absent.
     if (github.factsStale?.() !== false) return { dispatchStreaks, healthyDeploys, openPrCount, queuedTaskCount };
-    queuedTaskCount = await projectedQueueCount(options.plan, options.ledgerPath, github,
-      tasks => readRows(keepNamed(scan, projectionLines(tasks)), () => countedPass(options.ledgerPath, scan, tasks)));
+    queuedTaskCount = await projectedQueueCount(options.plan, options.ledgerPath, github, tasks => {
+      const parsed = new Map<string, ProjectionParse>();
+      const looksUp = projectionLines(tasks, parsed);
+      return readRows(keepNamed(scan, looksUp), () => countedPass(options.ledgerPath, scan, tasks, looksUp), parsed);
+    });
   }
   return { dispatchStreaks, healthyDeploys, openPrCount, queuedTaskCount };
 }
@@ -618,14 +626,20 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
 /** Characters parsed between two turns of the loop, a few milliseconds of work. */
 const CHARS_PER_TURN = 1 << 18;
 
+function parseIndependentRow(raw: string): Row {
+  const row: unknown = JSON.parse(raw);
+  if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("independent ledger row is not an object");
+  return row as Row;
+}
+
 /** The rows of `lines` in order. A week of a plan's rows took seconds to parse in one go, and the daemon did nothing else then. */
-async function parseInTurns(lines: readonly string[]): Promise<Row[]> {
+async function parseInTurns(lines: readonly string[], parsed?: ReadonlyMap<string, ProjectionParse>): Promise<Row[]> {
   const rows: Row[] = [];
   let read = 0;
   for (const raw of lines) {
-    const row: unknown = JSON.parse(raw);
-    if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("independent ledger row is not an object");
-    rows.push(row as Row);
+    const cached = parsed?.get(raw);
+    if (cached && "error" in cached) throw cached.error;
+    rows.push(cached?.row ?? parseIndependentRow(raw));
     read += raw.length;
     if (read >= CHARS_PER_TURN) { read = 0; await turn(); }
   }

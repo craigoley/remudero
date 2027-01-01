@@ -27,7 +27,7 @@ const heldRows = (id: string): Row[] => [
   { ts: at(3), task_id: id, run_id: `run-${id}`, step: "dispatch.blocked_independent", verdict: "blocked_external_data" },
 ];
 const ownRows = (id: string): Row[] => Array.from({ length: 200 }, (_, i) =>
-  ({ ts: at(i % 50), task_id: id, run_id: `run-${id}`, step: "worker.turn", n: i, fixture: "own-row" }));
+  ({ ts: at(i % 50), host: "fixture", actor_pid: process.pid, task_id: id, run_id: `run-${id}`, step: "worker.turn", n: i, fixture: "own-row" }));
 
 let instances = 0;
 function setUp(t: TestContext, rows: Row[], merged: Row[] = []) {
@@ -46,13 +46,13 @@ function setUp(t: TestContext, rows: Row[], merged: Row[] = []) {
     fetchAll: () => merged as never, fetchAllIssues: () => [], commitTrailerIndex: () => new Map(), ttlMs: 3_600_000,
   }), changedFiles: () => undefined };
   const reads: number[] = [];
-  const check = async (everyLine = false): Promise<unknown> => {
+  const check = async ({ everyLine = false, defaultCorpus = false } = {}): Promise<unknown> => {
     const options: ReaderAgreementOptions = {
       ledgerPath: join(state, "ledger.ndjson"), runId: "SWEEP-credited", owner: "o", repo: "r", openPrCount: 0, appendLine: () => {},
       plan: loadPlanFromYaml([CREDITED, HELD, QUEUED].map(id =>
         `- id: ${id}\n  title: fixture ${id}\n  repo: r\n  type: implement\n  depends_on: []\n  status: queued\n`).join(""), "fixture"),
       queueGithub: () => github, boardReader: () => ({ dispatchStreaks: {}, healthyDeploys: {}, queuedTaskCount: -1 }),
-      independentCorpus: async (root, opts) => {
+      independentCorpus: defaultCorpus ? undefined : async (root, opts) => {
         const read = await readLedgerUnionRawLinesAsync(root, { ...opts, keep: line => opts?.keep?.(line) === true || everyLine });
         reads.push(read.rawLines.length);
         return read;
@@ -69,11 +69,11 @@ function refuseCredit(dir: string): void {
     "  reason: the pull request did other work\n  author_class: operator\n");
 }
 
-async function ownRowsParsed(run: () => Promise<void>): Promise<number> {
+async function ownRowsParsed(run: () => Promise<void>): Promise<string[]> {
   const original = JSON.parse;
-  let parsed = 0;
+  const parsed: string[] = [];
   JSON.parse = ((text: string, reviver?: (this: unknown, key: string, value: unknown) => unknown) => {
-    if (typeof text === "string" && text.includes('"own-row"')) parsed++;
+    if (typeof text === "string" && text.includes('"own-row"')) parsed.push(text);
     return original(text, reviver);
   }) as typeof JSON.parse;
   try {
@@ -87,12 +87,18 @@ async function ownRowsParsed(run: () => Promise<void>): Promise<number> {
 test("the queued count parses no row of a task whose merge is credited", async (t) => {
   const { check } = setUp(t, [...heldRows(CREDITED), ...ownRows(CREDITED), ...heldRows(HELD)]);
   let counted: unknown;
-  assert.equal(await ownRowsParsed(async () => { counted = await check(); }), 0);
+  assert.deepEqual(await ownRowsParsed(async () => { counted = await check(); }), []);
   assert.equal(counted, 1, "one task is credited, one is held by its own rows, and one is queued");
-  assert.equal(await check(true), counted, "the whole window gives the same count");
-  // Control: the same rows are parsed when they are an uncredited task's.
-  const other = setUp(t, ownRows(QUEUED));
-  assert.equal(await ownRowsParsed(async () => { await other.check(); }), 200);
+  assert.equal(await check({ everyLine: true }), counted, "the whole window gives the same count");
+});
+
+test("W1-T20618 criterion 1: an uncredited task row is parsed once", async t => {
+  const { check } = setUp(t, ownRows(QUEUED));
+  const parsed = await ownRowsParsed(async () => {
+    assert.equal(await check({ defaultCorpus: true }), 2, "the default corpus computes the queued figure");
+  });
+  assert.equal(parsed.length, 200);
+  assert.equal(new Set(parsed).size, 200);
 });
 
 test("a task whose saved credit is refused is counted from its own rows, in the same check", async (t) => {
@@ -102,7 +108,7 @@ test("a task whose saved credit is refused is counted from its own rows, in the 
   assert.equal(reads.length, 3, "the steps, the uncredited tasks' rows, then the refused task's too");
   assert.equal(await check(), 2);
   assert.equal(reads.length, 5, "the next check reads the refused task's rows at once");
-  assert.equal(await check(true), 2, "the whole window gives the same count");
+  assert.equal(await check({ everyLine: true }), 2, "the whole window gives the same count");
 });
 
 test("a correction that refuses a later credit still counts for a task with a saved one", async (t) => {
@@ -114,7 +120,7 @@ test("a correction that refuses a later credit still counts for a task with a sa
     const { dir, check } = setUp(t, rows, [claimed]);
     refuseCredit(dir);
     const counted = await check();
-    assert.equal(await check(true), counted, "the whole window gives the same count");
+    assert.equal(await check({ everyLine: true }), counted, "the whole window gives the same count");
     counts.push(counted);
   }
   assert.deepEqual(counts, [2, 3], "the second pull request credits the task until a correction refuses it");
