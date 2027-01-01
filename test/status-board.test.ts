@@ -1,12 +1,14 @@
 import { recordOperatorRelease } from "#src/lib/machine-filing-judge.js";
 import { operatorReleasePin } from "#src/lib/operator-release.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import childProcess from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import fsDefault from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import {
   buildStatusBoard,
   deriveQueueHead,
@@ -406,41 +408,46 @@ test("statusCommand: the real, uninjected queryService closure runs an actual la
   assert.ok(lines[0].length > 0);
 });
 
-// ── ACCEPTANCE 7: the UNINJECTED defaults — `defaultResolveOriginMainSha`'s real, offline-safe
-// `git rev-parse origin/main` (no network: a local `refs/remotes/origin/main` ref, never a
-// fetch), success and not-a-repo-failure both; and `markerAgeMs`'s statSync-throws TOCTOU catch
-// (a marker present at the `existsSync` check but gone/unreadable by the time its age is read) —
-// every one of these three is reachable ONLY by leaving the seam uninjected, so `baseDeps()`
-// (which always overrides `resolveOriginMainSha`) never exercises them.
+function boardWithOriginMainRef(t: TestContext, ref: string, headSha: string) {
+  const { dir: root } = ownedFixtureDir(t, "status-board-refs");
+  const refs = join(root, ".git", "refs", "remotes", "origin");
+  mkdirSync(refs, { recursive: true });
+  writeFileSync(join(refs, "main"), ref + "\n");
+  const ledgerPath = join(root, "ledger.ndjson");
+  writeFileSync(ledgerPath, JSON.stringify(ledgerLine({ step: "daemon.boot", head_sha: headSha })) + "\n");
 
-test("buildStatusBoard: LIVENESS — the real, uninjected origin/main resolver runs an actual local `git rev-parse` (fresh) and fails closed to 'unknown' off a non-repo dir (no network either way)", () => {
-  const gitRoot = mkdtempSync(join(tmpdir(), "status-board-git-"));
-  execFileSync("git", ["init", "-q"], { cwd: gitRoot });
-  execFileSync("git", ["config", "user.email", "test@example.com"], { cwd: gitRoot });
-  execFileSync("git", ["config", "user.name", "Test"], { cwd: gitRoot });
-  writeFileSync(join(gitRoot, "f.txt"), "x");
-  execFileSync("git", ["add", "."], { cwd: gitRoot });
-  execFileSync("git", ["commit", "-q", "-m", "init"], { cwd: gitRoot });
-  const sha = execFileSync("git", ["rev-parse", "HEAD"], { cwd: gitRoot }).toString().trim();
-  // A LOCAL remote-tracking ref, never a real remote/fetch — offline-safe by construction.
-  execFileSync("git", ["update-ref", "refs/remotes/origin/main", "HEAD"], { cwd: gitRoot });
+  const exec = t.mock.method(childProcess, "execFileSync", () => {
+    throw new Error("unexpected child process during origin/main resolution");
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    exec.mock.restore();
+    syncBuiltinESMExports();
+  });
 
-  const ledgerPath = join(mkdtempSync(join(tmpdir(), "status-board-ledger-")), "ledger.ndjson");
-  writeFileSync(ledgerPath, JSON.stringify(ledgerLine({ step: "daemon.boot", head_sha: sha })) + "\n");
-
-  const deps: StatusBoardDeps = {
+  const board = buildStatusBoard(root, ledgerPath, {
     queryService: (service) => (service === "daemon" ? { running: true, pid: 111 } : { running: false, pid: null }),
-    repoDir: gitRoot,
+    repoDir: root,
     now: () => NOW_MS,
     isPidAlive: () => true,
-    // deliberately no `resolveOriginMainSha` override — exercises the real default.
-  };
-  const fresh = buildStatusBoard(tmpRoot(), ledgerPath, deps);
-  assert.deepEqual(fresh.liveness.headVsOriginMain, { status: "fresh" });
+    readPushedRunBranches: () => "",
+    readSharedPauseState: () => "absent",
+    readDispatchClaims: () => ({ status: "clear" }),
+  });
+  assert.equal(exec.mock.callCount(), 0, "the default resolver must read ref files without launching git");
+  return board;
+}
 
-  const notARepo = tmpRoot();
-  const unresolvable = buildStatusBoard(tmpRoot(), ledgerPath, { ...deps, repoDir: notARepo });
-  assert.deepEqual(unresolvable.liveness.headVsOriginMain, { status: "unknown" });
+test("status board resolves origin/main without spawning git", (t) => {
+  const originSha = "a".repeat(40);
+  const headSha = "b".repeat(40);
+  const board = boardWithOriginMainRef(t, originSha, headSha);
+  assert.deepEqual(board.liveness.headVsOriginMain, { status: "stale", headSha, originSha });
+});
+
+test("status board origin/main resolution is undefined for an unrecognised layout", (t) => {
+  const board = boardWithOriginMainRef(t, "ref: refs/heads/main", "b".repeat(40));
+  assert.deepEqual(board.liveness.headVsOriginMain, { status: "unknown" });
 });
 
 test("buildStatusBoard: LATCHES — a marker that vanishes between the existsSync check and its age read (TOCTOU) renders an unknown age, never a thrown error", (t) => {
