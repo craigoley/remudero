@@ -50,3 +50,45 @@ test("W1-T20328 criterion 3: a computed import of a module that does not walk ad
 
   assert.deepEqual(censusSuiteFiles(["test/changed.test.ts"], root), []);
 });
+
+test("W1-T20457 criterion 1: a computed-import walker of the test population selects its suite through censusSuiteFiles", (t) => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}computed-walker-selects-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "scripts"));
+  mkdirSync(join(root, "test"));
+  writeFileSync(join(root, "scripts", "census-population-lister.mjs"),
+    'export function listTestPopulation(root) { return execFileSync("git", ["-C", root, "ls-files", "test/"]).toString(); }');
+  writeFileSync(join(root, "test", "walks-the-population.test.ts"),
+    'const { listTestPopulation } = await import(pathToFileURL(resolve(__dirname, "../scripts/census-population-lister.mjs")).href);\n' +
+    'listTestPopulation(REPO_ROOT);');
+
+  assert.ok(censusSuiteFiles(["test/changed.test.ts"], root).includes("test/walks-the-population.test.ts"));
+});
+
+test("W1-T20457 criterion 2: a computed import of a non-walking module adds no suite while the changed test exists", (t) => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}computed-walker-guard-`));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "scripts"));
+  mkdirSync(join(root, "test"));
+  writeFileSync(join(root, "test", "changed.test.ts"), "// changed test fixture");
+  writeFileSync(join(root, "scripts", "docs.mjs"), 'export const walk = (root) => fs.readdirSync(join(root, "docs"));');
+  writeFileSync(join(root, "test", "docs.test.ts"),
+    'await import(pathToFileURL(join(REPO_ROOT, "scripts", "docs.mjs")).href);');
+
+  assert.deepEqual(censusSuiteFiles(["test/changed.test.ts"], root), []);
+});
+
+test("W1-T20457 criterion 3: a literal relative import of a walking module still selects its suite", (t) => {
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}literal-walker-selects-`));
+  const walkerSpecifier = "../scripts/census-population-lister.mjs";
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  mkdirSync(join(root, "scripts"));
+  mkdirSync(join(root, "test"));
+  writeFileSync(join(root, "scripts", "census-population-lister.mjs"),
+    'export function listTestPopulation(root) { return execFileSync("git", ["-C", root, "ls-files", "test/"]).toString(); }');
+  writeFileSync(join(root, "test", "walks-the-population.test.ts"),
+    `import { listTestPopulation } from "${walkerSpecifier}";\n` +
+    'listTestPopulation(REPO_ROOT);');
+
+  assert.ok(censusSuiteFiles(["test/changed.test.ts"], root).includes("test/walks-the-population.test.ts"));
+});

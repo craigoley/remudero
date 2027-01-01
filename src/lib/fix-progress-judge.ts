@@ -1003,9 +1003,13 @@ export function priorRoundRuling(ledger: readonly Record<string, unknown>[], tas
 }
 /** W1-T19603: what a finished round waits for. A scope request that the harness reran as a flake (W1-T9561) keeps
  *  `fix_outcome: NEEDS_SCOPE` on its row, but no amendment was asked for, so none can answer it: it waits as the flake it
- *  was treated as. */
+ *  was treated as.
+ *  W1-T20486: and a round whose request for files was granted waits for that amendment, also when its worker called the red
+ *  a flake: nothing reran the check, so no check ever completes at that head (core #25881, 2026-12-31, held for 27 minutes). */
 function roundRuling(done: Record<string, unknown> | undefined): string | undefined {
-  return done?.flake_claim_source === "scope-rerouted" ? "FLAKE" : stringValue(done?.fix_outcome);
+  if (done?.flake_claim_source === "scope-rerouted") return "FLAKE";
+  const outcome = stringValue(done?.fix_outcome);
+  return outcome === "FLAKE" && done?.subtype === "scope_amendment_pending" ? "NEEDS_SCOPE" : outcome;
 }
 /** W1-T15900: true when the NEEDS_SCOPE round ending at `doneIndex` found every path it asked for already in the task's
  *  files: fix.ts's own `already-declared` answer, or the amendment writer refusing the ask as `already-declared`. Any
