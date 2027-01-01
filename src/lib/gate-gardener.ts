@@ -16,6 +16,7 @@ import { resolveRepoLayout } from "./repo-layout.js";
 import { defaultTestSlots, lowPriorityCommand, readHostLoad, testRunArgv, testRunConcurrency } from "./test-slot.js";
 import { machineShardLandingGuard, renderMachineShard } from "./machine-filing.js";
 import { loadPlan, loadPlanFromYaml, machineFilingAdmissionViolations, retirementHoldsOrigin, taskLandedArgs, newTestPath, loadPlanForLayout } from "./plan.js";
+import { plainTestSlug } from "./rule-suites.js";
 import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 import { execFileRouted } from "./spawn-helper.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
@@ -1007,7 +1008,7 @@ export async function headroomCandidates(deps: GardenerDeps, probes: GateProbes,
 }
 
 function headroomSlug(f: HeadroomFinding): string {
-  return `headroom-${f.gate}-${f.field}`.replace(/[^a-zA-Z0-9-]/g, "-");
+  return plainTestSlug(`headroom-${f.gate}-${f.field}`.replace(/[^a-zA-Z0-9-]/g, "-"));
 }
 
 export function renderHeadroomShard(f: HeadroomFinding, taskId: string) {
@@ -1104,7 +1105,7 @@ function breLiteral(s: string): string {
 }
 
 function commentCompressionSlug(file: string): string {
-  return `compress-${file.replace(/[^a-zA-Z0-9-]/g, "-")}`;
+  return plainTestSlug(`compress-${file.replace(/[^a-zA-Z0-9-]/g, "-")}`);
 }
 
 export function renderCommentCompressionShard(finding: CommentCompressionFinding, taskId: string) {
