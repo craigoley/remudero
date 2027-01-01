@@ -34156,6 +34156,7 @@ async function triageCommandLocked(
         // W1-T20001: an alarm of core's own rules needs more than a task that existed before it fired.
         + alarmTriageNote(entry.origin, readSreLaneStore(join(config.root, "state"))[entry.origin.replace(/^incident#/, "")]?.finding)
         + (feedbackHome.destination === undefined || view !== undefined ? "" : "\nThis feedback is host-private. Never create or copy its file in this public worktree. A proposal adds exactly one new public task file, with origin: feedback#" + feedbackId + ".")
+        + triageFilingRulesNote()
         + architectFilingNote(view, source),
       log,
       run: async function triageRound(prompt, attempt, previous, askedAgain = false): Promise<TriageRound> {
@@ -34625,6 +34626,19 @@ async function publicViewUnchanged(view: ArchitectPublicView): Promise<boolean> 
 
 /** The worker's instructions for a lane in the plan destination. Empty for today's lane. `source` is the copy of the
  * view inside the lane's own worktree (W1-T18526). */
+/**
+ * W1-T20491: the two checks that exhausted the triage relint loop (design-invariant-proof, and proof-dialect with
+ * proof-grep-safety) are told to the worker before its first draft, not only after a refusal it could not repair.
+ * The refusal row is still written by the lane whenever a filing really fails them.
+ */
+export function triageFilingRulesNote(): string {
+  return "\n\nTWO FILING RULES THAT REFUSED EARLIER DRAFTS: (1) every task's design declares `INVARIANT <slug>: <statement>` " +
+    "for each prior behaviour it must keep, or `NO-INVARIANTS: <reason>`; a design with neither is refused. " +
+    "(2) a `grep:` proof reads `grep: <pattern> in <path>`, and the path must be ONE file whose final segment carries an " +
+    "extension (src/lib/plan.ts), never a directory or an extensionless name such as Dockerfile; " +
+    "when the file has no extension, prove the claim with `unit test: <test title>` instead.";
+}
+
 function architectFilingNote(view: ArchitectPublicView | undefined, source: string | undefined): string {
   if (view === undefined || source === undefined) return "";
   return `\n\nNEW TASK FILES GO IN THIS WORKTREE: it is the plan destination. The public repository's source is at ${source}, ` +
