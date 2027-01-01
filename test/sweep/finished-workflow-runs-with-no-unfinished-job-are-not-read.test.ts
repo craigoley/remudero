@@ -33,7 +33,10 @@ async function pass(runs: Run[], extraChecks: object[] = []): Promise<{ view: Op
     const path = args[1] ?? "";
     if (path.includes("/pulls?state=open")) return [{ number: 7, html_url: "https://github.com/o/r/pull/7", state: "open", draft: false, title: "fix: a thing",
       body: "", updated_at: AT, created_at: AT, head: { ref: "run-W1-T7-1798000000000", sha } }];
-    if (path.includes("/check-runs")) return { total_count: checks.length, check_runs: checks };
+    if (path.includes("/check-runs")) {
+      const page = Number(/&page=(\d+)/.exec(path)?.[1] ?? 1);
+      return { total_count: checks.length, check_runs: checks.slice((page - 1) * 100, page * 100) };
+    }
     if (path.endsWith("/status")) return { statuses: [] };
     if (path.includes("/actions/runs?")) return { workflow_runs: runs.map((r) => ({ id: r.id, run_attempt: 1, conclusion: r.conclusion, head_sha: sha })) };
     const jobsOf = /\/actions\/runs\/(\d+)\/jobs/.exec(path);
@@ -80,10 +83,20 @@ test("W1-T18622 criterion 3: invariant:unclear-checks-read-every-run — checks 
     const { jobsReads } = await pass([finished, run(null, { ...waiting, url: "https://github.com/o/r/runs/5" })]);
     assert.deepEqual(jobsReads, [finished.id]);
   });
-  await t.test("a full page of checks, which may not be all of them", async () => {
-    const finished = run("success", done("lint"));
-    const page = Array.from({ length: 98 }, (_, i) => ({ id: i + 1, name: `other-${i}`, status: "completed", conclusion: "success", started_at: AT }));
-    const { jobsReads } = await pass([finished, run(null, waiting)], page);
-    assert.deepEqual(jobsReads, [finished.id]);
-  });
+});
+
+test("a head with more checks than one page holds costs no jobs read either, and its stalled run is still found", async () => {
+  const others = (count: number) => Array.from({ length: count }, (_, i) =>
+    ({ id: i + 1, name: `other-${i}`, status: "completed", conclusion: "success", started_at: AT }));
+  const waiting = { name: "ci-gate", status: "in_progress" as const };
+  for (const count of [98, 130]) {
+    const { jobsReads } = await pass([run("success", done("lint")), run(null, waiting)], others(count));
+    assert.deepEqual(jobsReads, [], `${count + 2} checks`);
+  }
+  // Its unfinished job is on the second page, which the pass has read.
+  const stalled = run("startup_failure", done("setup"), { name: "ci-gate", status: "queued" });
+  await pass([run("success", done("lint")), stalled], others(130));
+  const second = await pass([run("success", done("lint")), stalled], others(130));
+  assert.deepEqual(second.jobsReads, [stalled.id]);
+  assert.match(stalledRunReason(second.view.workflowRuns) ?? "", /still "queued" but its own run already concluded "startup_failure"/);
 });
