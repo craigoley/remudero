@@ -246,6 +246,8 @@ test("W1-T20656 criterion 1: the committed head is refused as the worktree is, u
     `   new_proof: ${newProof}`].join("\n");
   const answered = await readProofTestLossRefusal(repo.dir, base, "HEAD", [UNIT_PROOF], amend("unit test: a neighbour"));
   assert.equal(answered, undefined, "amended to a test the head holds");
+  assert.equal(await readProofTestLossRefusal(repo.dir, base, "HEAD", [UNIT_PROOF], amend(`grep: a neighbour in ${TEST_FILE}`)), undefined,
+    "amended to a grep proof the head matches");
   assert.equal(await readProofTestLossRefusal(repo.dir, base, "HEAD", [UNIT_PROOF], amend("unit test: nothing holds this")), removed);
 });
 
@@ -264,4 +266,15 @@ test("W1-T20656 criterion 2: invariant:a-moved-proof-test-is-kept — a moved te
   const run = await fixRung(t, { [TEST_FILE]: MOVED_OUT, [HELPER]: HELPED_BLOCK }, UNIT_PROOF, HELPED);
   assert.deepEqual(run.pushes, run.harnessCommits);
   assert.equal(run.harnessCommits.length, 1, JSON.stringify(run.rows.map((row) => row.step)));
+});
+
+test("W1-T20656: a worktree whose .git entry is gone, and a base that names no commit, answer no refusal", async (t) => {
+  const { repo, put, base } = seeded(t, "unit-proof-unreadable");
+  put(TEST_FILE, MOVED_OUT);
+  // POSITIVE CONTROL: the intact worktree refuses the same deletion.
+  assert.equal(await readProofTestLossRefusal(repo.dir, base, undefined, [UNIT_PROOF]), removed);
+  assert.equal(await readProofTestLossRefusal(repo.dir, "head-a", undefined, [UNIT_PROOF]), undefined, "a symbolic base names no tree");
+  const bare = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}proof-test-no-git-`));
+  t.after(() => rmSync(bare, { recursive: true, force: true }));
+  assert.equal(await readProofTestLossRefusal(bare, base, undefined, [UNIT_PROOF]), undefined);
 });
