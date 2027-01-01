@@ -330,6 +330,8 @@ interface ShadowTreeCache { current?: { repositoryId: number; trees: ObjectCache
  */
 interface Pass {
   repositoryId: number;
+  /** W1-T14240: when this read began, on the clock file times follow; its prune leaves files written since. */
+  beganAt: number;
   /** W1-T13970: this read's blob file cache, when it has a state dir. */
   blobFiles: BlobFiles | undefined;
   packed: PackedBlobs;
@@ -481,15 +483,32 @@ function writeBlobFile(files: BlobFiles, blobSha: string, bytes: Uint8Array): vo
   }
 }
 
-/** After an ok read, keep only the files of the shas its binding names: the point the in-memory blobs are pruned. */
-function pruneBlobFiles(files: BlobFiles, keep: ReadonlySet<string>): void {
+/** A file's time is the kernel's coarse clock, which trails the process clock by up to one tick (10 ms at 100 Hz). */
+const FILE_TIME_LAG_MS = 20;
+
+/**
+ * After an ok read, keep the files of the shas its binding names, the point the in-memory blobs are pruned, and every
+ * file written since that read began (W1-T14240): readers share the directory, so one may be a newer read's blob or a
+ * writer's temporary file before its rename. A later read prunes what is still unbound.
+ */
+function pruneBlobFiles(files: BlobFiles, keep: ReadonlySet<string>, beganAt: number): void {
   let names: string[];
   try { names = fs.readdirSync(files.dir); }
   catch (error) {
     void error; // No directory (nothing was ever written) or an unreadable one: nothing to prune.
     return;
   }
-  for (const name of names) if (!keep.has(name)) removeBlobFile(join(files.dir, name));
+  for (const name of names) {
+    if (keep.has(name)) continue;
+    const path = join(files.dir, name);
+    try {
+      if (fs.lstatSync(path).mtimeMs >= beganAt - FILE_TIME_LAG_MS) continue;
+    } catch (error) {
+      void error; // Gone (renamed or pruned by another reader) or unreadable: its age is unknown, so it is left.
+      continue;
+    }
+    removeBlobFile(path);
+  }
 }
 
 /**
@@ -791,6 +810,8 @@ async function read(
   atStage: (stage: OpsCatalogRefusalStage) => void, treeCache?: ShadowTreeCache, stateDir?: string, io: OpsCatalogBoundsIo = {},
   blobsOnly = false, onFinalRefStart?: () => void,
 ): Promise<OpsCatalogSnapshot> {
+  // Not `io.clock`: this is compared with file modification times, which only the system's own time matches.
+  const beganAt = systemClock.now();
   atStage("repository_identity");
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(target.repository)) throw new Refusal("unreadable");
   const repo = `repos/${target.repository}`;
@@ -812,7 +833,7 @@ async function read(
   // predecessor, the read refuses ref_moved.
   for (;;) {
     const pass: Pass = {
-      repositoryId, blobFiles, packed, kept, used: emptyCache(), counts, fetched: 0, hits: 0, reusedPreviousPass: false, bound: false, limits,
+      repositoryId, beganAt, blobFiles, packed, kept, used: emptyCache(), counts, fetched: 0, hits: 0, reusedPreviousPass: false, bound: false, limits,
     };
     counts.passes++;
     counts.treeEntries = 0;
@@ -875,7 +896,7 @@ function adopt(
     boundBlobs.set(blobSha, pass.used.blobs.get(blobSha)!);
   }
   blobsByRepository(api).set(repositoryId, boundBlobs);
-  if (pass.blobFiles && !pass.blobFiles.blobsOnly) pruneBlobFiles(pass.blobFiles, new Set(boundBlobs.keys()));
+  if (pass.blobFiles && !pass.blobFiles.blobsOnly) pruneBlobFiles(pass.blobFiles, new Set(boundBlobs.keys()), pass.beganAt);
   newestOkBinding.set(api, { repositoryId, blobShas: [...boundBlobs.keys()], taskIds: new Set(plan.byId.keys()) });
   Object.freeze(counts.fetchedObjects);
   return privateHandles({ outcome: "ok" as const, identityDigest, counts: Object.freeze(counts) }, { plan, binding });
@@ -1115,7 +1136,7 @@ export function createOpsCatalogShadowSource(
 // ── W1-T14564: the last good snapshot ──
 //
 // Operator ruling 2026-11-23: an ops catalog read problem never stops core work. Each accepted read keeps its binding
-// in one owner-only file beside the blob cache; the blob cache already keeps exactly that binding's verified blobs
+// in one owner-only file beside the blob cache; the blob cache already keeps that binding's verified blobs
 // (pruneBlobFiles after each ok read). A refused read rebuilds the accepted plan from the two, verifying every blob
 // against its sha again. Any missing or mismatched blob is no snapshot: a refusal is never read as an empty catalog.
 
