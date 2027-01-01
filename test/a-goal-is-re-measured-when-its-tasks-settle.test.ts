@@ -102,6 +102,41 @@ test("W1-T4684: an unmoved goal is handed to the retro", async () => {
   } finally { rmSync(fixture.dir, { recursive: true, force: true }); }
 });
 
+test("W1-T20522 criterion 1: unmeasured and unmoved goal rows render distinct explanations", async () => {
+  const fixture = writeLedger(rows);
+  const ledger: Record<string, unknown>[] = [];
+  const input = { repoRoot: fixture.dir, stateDir: fixture.dir, tasks, clock, settled: () => true,
+    log: (step: string, fields: Record<string, unknown>) => ledger.push({ ...fields, step }) };
+  try {
+    await remeasureSettledGoals({ ...input, goals: [{ ...goal, id: "G-unmoved", direction: "increase" }], rows });
+    await remeasureSettledGoals({ ...input, goals: [{ ...goal, id: "G-empty" }], rows: [] });
+    await remeasureSettledGoals({ ...input, goals: [{ ...goal, id: "G-bounded" }], maxRows: 1 });
+    const gather = buildGather({ ledgerNdjson: ledger.map((row) => JSON.stringify(row)).join("\n"), learningsMd: "" });
+    assert.equal(gather.unmovedGoals!.length, 3);
+    const rendered = renderGather(gather);
+    const unmoved = rendered.split("\n").find((line) => line.startsWith("- G-unmoved:"))!;
+    assert.match(unmoved, /10 -> 5/);
+    assert.match(unmoved, /Propose a lower priority or another remedy through plan review/);
+    for (const [id, reason] of [["G-empty", "no-valid-measurement-sample"], ["G-bounded", "retention-budget"]] as const) {
+      const line = rendered.split("\n").find((line) => line.startsWith(`- ${id}:`))!;
+      assert.match(line, /Unmeasured:/);
+      assert.ok(line.includes(reason));
+      assert.doesNotMatch(line, /lower priority|another remedy/);
+      assert.match(line, /this observation is not causal attribution/);
+    }
+    assert.doesNotMatch(rendered, /No pending goal observations/);
+  } finally { rmSync(fixture.dir, { recursive: true, force: true }); }
+});
+
+test("W1-T20522 criterion 2: an empty goals section says there are no pending observations", () => {
+  const gather = buildGather({ ledgerNdjson: "", learningsMd: "" });
+  for (const unmovedGoals of [gather.unmovedGoals, undefined]) {
+    const section = renderGather({ ...gather, unmovedGoals }).split("## Goals ")[1]!.split("\n## ")[0]!;
+    assert.match(section, /\nNo pending goal observations \(goal\.unmoved or goal\.unmeasured\) in this gather\.\n/);
+    assert.doesNotMatch(section, /Propose a lower priority/);
+  }
+});
+
 test("settled goals are revisited daily so a measured improvement cannot hide a later regression", async () => {
   const fixture = writeLedger([]);
   const events: string[] = [];

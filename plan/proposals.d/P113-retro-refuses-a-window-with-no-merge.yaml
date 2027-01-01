@@ -1,0 +1,23 @@
+# P113 — minted by R172 (RETRO-1798791445397). Highest prior id was P112, minted in the same pass; P111 before it.
+# An automatic retro checks itself before it writes: if its trigger counted merges and its gather lists none, it assumes a failed credit read, writes
+# nothing and keeps its marker (`checkRetroIntegrity` in src/lib/retro.ts, called by `retroCommand` in src/run-task.ts).
+# A pass reads the 40 oldest runs after the marker. Before W1-T20115 (#26010) the ship list also held merges from later runs, so an empty list nearly
+# always did mean a failed read. It now leaves those runs out, which is right for P70, but the check still counts only that list.
+# The defect: when none of those 40 runs merged, and no earlier run was credited since the marker, the list is empty and the pass is refused. The
+# trigger also counts merges with no recorded run, so it still fires. The marker has not moved, so every retry reads the same 40 runs.
+# R172 evidence, run at b748c59cc2: 40 unmerged runs followed by 30 merged ones give a ship list of 0 with 30 runs deferred, and the check refuses a
+# trigger count of 26.
+# How likely: no such window has been printed. This one held 14 merges in 40 runs and R171's 24. A batch of refused builds like P94's could fill one.
+# What ends it: a late credit to one of those runs, or a person running `rmd retro`, which skips the check. Until then P108 makes the loss worse,
+# because the unread window grows.
+# Remedy: when the gather deferred runs, compare the trigger with the credits found before the cap was applied, and let a pass with none of its own
+# merges publish and move the marker. Keep the refusal for a gather that found no credit at all.
+# Distinct from P104 (a retro that publishes with no Architect commit) and P108 (a read that stops short of its marker): here the read is complete.
+# W1-T20115's own report asks a nearby question, about windows whose only merges have no recorded run.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
+# identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P113
+title: 'A retro window in which nothing merged is refused at every try, so the retro stops'
+status: open
+falsifier: 'grep: creditsBeforeCap in src/lib/retro.ts'
+source: 'R172 mint; side effect of W1-T20115 #26010'
