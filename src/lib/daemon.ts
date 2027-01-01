@@ -5309,7 +5309,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     log(ALERT_POLL_STEP, { repo: repository, state: "failed", error: String((error as Error)?.message ?? error) });
   };
   const pollAlertsWhenDue = (minIntervalMinutes = ALERT_POLL_MIN_INTERVAL_MINUTES): Promise<void> | undefined => {
-    if (!alertPoll || !inbox || !repository) return undefined;
+    if (deps.alertPollEnabled === false || !alertPoll || !inbox || !repository) return undefined;
     try {
       const now = clockFromDateFn(deps.now).date();
       if (!alertPollLedgerRead) {

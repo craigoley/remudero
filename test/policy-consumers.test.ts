@@ -19,11 +19,15 @@
 //     here by SOURCE assertions, the same technique test/mounts-wiring.test.ts already uses
 //     for an identical "used to be a literal, now reads a table" proof.
 import assert from "node:assert/strict";
-import { readFileSync } from "node:fs";
+import { execFile } from "node:child_process";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { test } from "node:test";
-import { headroomPolicyFromCurve } from "../src/run-task.js";
+import { promisify } from "node:util";
+import { headroomPolicyFromCurve } from "#src/run-task.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { loadPolicy, policyPath } from "../src/lib/policy.js";
 import { execWhitelistedProof, type ProofSpawner, type WhitelistedProof } from "../src/lib/review.js";
 import { DEFAULT_PRUNE_GRACE_MS } from "../src/lib/worker.js";
@@ -33,7 +37,6 @@ import { DEFAULT_MAX } from "../src/lib/drain.js";
 import { generateLaunchdPlist } from "../src/lib/launchd.js";
 // @source-text-subject: this file pins WHERE the daemon verb's wiring lives in source; the verb moved from src/run-task.ts to src/cli/commands/daemon.ts (W1-T9333), so it reads both.
 
-const REPO_ROOT = join(fileURLToPath(new URL(".", import.meta.url)), "..");
 const SHIPPED = loadPolicy(policyPath(REPO_ROOT));
 const daemonCommandSrc = readFileSync(fileURLToPath(new URL("../src/cli/commands/daemon.ts", import.meta.url)), "utf8");
 const runTaskSrc = daemonCommandSrc + "\n" + readFileSync(fileURLToPath(new URL("../src/run-task.ts", import.meta.url)), "utf8");
@@ -152,14 +155,47 @@ test("W1-T253: daemonCommand reads pollIntervalMs + the headroom curve FROM the 
   );
 });
 
-test("W1-T16426 criterion 6: alertPoll.enabled: daemonCommand reads the switch FROM the loaded policy", () => {
-  assert.match(
-    daemonCommandSrc,
-    /alertPollEnabled:\s*policy\.values\.alertPoll\.enabled,/,
-    "the daemon's alertPollEnabled dep must come from the loaded policy",
-  );
-  assert.doesNotMatch(runTaskSrc, /alertPollEnabled:\s*(true|false)\b/, "never a literal in daemonCommand");
-  assert.equal(SHIPPED.values.alertPoll.enabled, true);
+test("W1-T16426 criterion 6: alertPoll.enabled: daemonCommand reads the switch FROM the loaded policy", async (t) => {
+  const root = mkdtempSync(join(REPO_ROOT, "test", ".tmp-w1-t16426-policy-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const stateRoot = ownedFixtureDir(t, "alert-poll-policy-consumer").dir;
+  mkdirSync(join(root, "plan"));
+  const planPath = join(root, "plan", "tasks.yaml");
+  writeFileSync(planPath, "[]\n");
+  writeFileSync(policyPath(root), readFileSync(policyPath(REPO_ROOT)));
+  // repoRoot resolves argv at import time, so a fresh process exercises the operator's --repo-root surface.
+  const { stdout } = await promisify(execFile)(process.execPath, [
+    "--import", "tsx", "--import", join(REPO_ROOT, "test/setup/tmp-hygiene.ts"), "--input-type=module", "--eval", `
+    const { readFileSync, writeFileSync } = await import('node:fs');
+    const { parse, stringify } = await import(${JSON.stringify(import.meta.resolve("yaml"))});
+    const { daemonCommandHost } = await import(${JSON.stringify(import.meta.resolve("#src/run-task.js"))});
+    const { daemonCommand } = await import(${JSON.stringify(import.meta.resolve("#src/cli/commands/daemon.js"))});
+    const root = process.argv[3];
+    const policyPath = root + '/plan/policy.yaml';
+    const raw = parse(readFileSync(policyPath, 'utf8'));
+    const received = [];
+    for (const enabled of [false, true, undefined]) {
+      if (enabled === undefined) delete raw.alertPoll;
+      else raw.alertPoll.enabled.value = enabled;
+      writeFileSync(policyPath, stringify(raw));
+      const code = await daemonCommand(["--allow-self-target", "--plan", root + '/plan/tasks.yaml', "--max", "0"], {
+        config: { root: process.argv[4], claudeBin: "/bin/true" }, repoRoot: ${JSON.stringify(REPO_ROOT)},
+        startGithubAppRefresh: () => ({ armed: false }),
+        startGitCredentialSocket: async () => undefined,
+        startMemoryCensus: () => () => {},
+        daemonBoot: async () => ({ env_clean: true, billing_mode: "subscription", node_path: process.execPath, node_version: process.version }),
+        readRunChildMode: () => "off",
+        runDaemon: async (_plan, deps) => {
+          received.push(deps.alertPollEnabled);
+          return { attempted: [], merged: [], stopReason: "stopped", costUsd: 0, ticks: 0 };
+        },
+      }, daemonCommandHost());
+      if (code !== 0) throw new Error('daemon command exited ' + code);
+    }
+    console.log('ALERT_POLICY_VALUES:' + JSON.stringify(received));
+    `, "--", "policy-consumer", "--repo-root", root, stateRoot,
+  ]);
+  assert.match(stdout, /ALERT_POLICY_VALUES:\[false,true,true\]/, "the values loaded from disk reach the daemon");
 });
 
 test("W1-T253: drainCommand and daemonCommand's --dry-run preview read drain.max FROM the loaded policy, never drain.ts's fs-free literal default", () => {
