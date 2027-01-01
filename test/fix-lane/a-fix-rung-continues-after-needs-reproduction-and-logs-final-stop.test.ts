@@ -33,7 +33,7 @@ test("W1-T20541 criterion 1: runFixRung continues after a no-progress reproducti
   put(".gitignore", "node_modules\nstate/\n");
   put("test/setup/tmp-hygiene.ts", "");
   put(source, "base");
-  // Both candidates and the reviewed head pass: the reproduction turn makes no progress.
+  // The candidate and reviewed head both pass: the reproduction turn makes no progress.
   put(file, [
     'import { readFileSync } from "node:fs";',
     'import assert from "node:assert/strict";',
@@ -64,6 +64,7 @@ test("W1-T20541 criterion 1: runFixRung continues after a no-progress reproducti
   const rows: Array<Record<string, unknown>> = [];
   const commits: string[] = [];
   const pushes: string[] = [];
+  const events: string[] = [];
   let turns = 0;
   const checks = () => rows.filter(row => row.step === "fix.reproduction_check");
   const done = () => rows.filter(row => row.step === "fix.done");
@@ -88,13 +89,16 @@ test("W1-T20541 criterion 1: runFixRung continues after a no-progress reproducti
     deps: {
       spawn: async (args) => {
         turns += 1;
-        assert.ok(turns <= 3, "a worker turn without a new commit must stop the reproduction loop");
+        assert.ok(turns <= 2, "a worker turn without a new commit must stop the reproduction loop");
         if (turns > 1) {
+          events.push("continuation");
           continuations.push({ args, checks: checks().length, done: done().length, pushes: pushes.length,
             head: repo.git("rev-parse", "HEAD") });
+          // Leave HEAD unchanged so this turn stops the loop after the failed measurement.
+          events.push("stop without a new commit");
+          return worker;
         }
-        // The continuation leaves HEAD unchanged, exercising the loop's final stop rather than another measurement.
-        if (turns === 3) return worker;
+        events.push("candidate");
         put(source, `candidate ${commits.length + 1}`);
         commits.push(commit(`fix: parser candidate ${commits.length + 1}`));
         return worker;
@@ -102,7 +106,7 @@ test("W1-T20541 criterion 1: runFixRung continues after a no-progress reproducti
       push: (_cwd, _branch, sha) => { pushes.push(sha!); },
       fixProgressJudge: async (input) => {
         if (input.rounds.length === 0) return { verdict: "continue", reason: "try the review" };
-        return { verdict: "escalate", loop: "no reproduction", reason: "both candidates still pass on the reviewed head" };
+        return { verdict: "escalate", loop: "no reproduction", reason: "the candidate still passes on the reviewed head" };
       },
       waitForCiGreen: async () => "green",
       runReview: async () => review,
@@ -112,16 +116,20 @@ test("W1-T20541 criterion 1: runFixRung continues after a no-progress reproducti
       readHeadShaForProvenance: () => reviewed,
       issues: { create: () => "https://github.com/acme/remudero/issues/1", listOpen: () => [], comment: () => {} },
       ledgerPath: join(repo.dir, "ledger.ndjson"), ledgerLines: () => rows,
-      log: (step, fields) => rows.push({ step, task_id: taskId, pr_number: 7, ...fields }),
+      log: (step, fields) => {
+        rows.push({ step, task_id: taskId, pr_number: 7, ...fields });
+        if (step === "fix.reproduction_check" || step === "fix.done") events.push(step);
+      },
       say: () => {}, account: result => result,
     },
   };
 
   const result = await runFixRung(run, fixCommandHost());
   assert.equal(result.outcome, "escalated", result.reason);
-  assert.equal(turns, 3, "unchanged reproduction results must continue to the worker turn that stops without a new commit");
-  assert.equal(commits.length, 2);
-  assert.equal(continuations.length, 2);
+  assert.equal(turns, 2, "a failed reproduction measurement must continue to the worker turn that stops without a new commit");
+  assert.equal(commits.length, 1);
+  assert.equal(continuations.length, 1);
+  assert.deepEqual(events, ["candidate", "fix.reproduction_check", "continuation", "stop without a new commit", "fix.done"]);
   for (const [index, { args, ...continuedAfter }] of continuations.entries()) {
     assert.deepEqual(continuedAfter, { checks: index + 1, done: 0, pushes: 0, head: commits[index] },
       "the failed measurement gets a continuation before any push or premature fix.done");
@@ -140,11 +148,11 @@ test("W1-T20541 criterion 1: runFixRung continues after a no-progress reproducti
   const final = done()[0]!;
   assert.equal(final.fix_outcome, "NEEDS_REPRODUCTION");
   assert.equal(final.worker_fix_outcome, "FIXED");
-  assert.equal(final.unpushed_head_sha, commits[1]);
+  assert.equal(final.unpushed_head_sha, commits[0]);
   assert.equal(final.pushed_head_sha, undefined);
   assert.equal(final.reason,
     "The proof-named tests did not reproduce the review failure and the round made no further reproduction progress.");
   assert.equal(typeof final.round_id, "string");
   assert.ok(checks().every(row => row.round_id === final.round_id));
-  assert.ok(rows.indexOf(final) > rows.indexOf(checks()[1]!));
+  assert.ok(rows.indexOf(final) > rows.indexOf(checks()[0]!));
 });
