@@ -8,6 +8,7 @@ import type { Task, TaskRiskRuling } from "./plan.js";
 import { capStderrExcerpt, REPORT_EXCERPT_CAP, spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "./worker.js";
 import { shadowJudgeCall, type ShadowJudgeCall } from "./judge-shadow.js";
 import { benchmarkNonDispatchSpawn, withGuardrailAttempt } from "./benchmark-run.js";
+import { measurementData, measurementNote, type JudgedMeasurement } from "./build-measurement.js";
 import { evidenceAsks, evidenceBlock, text, type EvidenceAsk } from "./judge-evidence.js";
 import { argmaxTypedJudgmentOption, runTypedJudgment, type TypedJudgmentResult } from "./typed-judgment.js";
 
@@ -347,6 +348,8 @@ export interface RiskJudgeInput {
    *  onto the decision and escalated rows so the sweep can tell a changed shard from an unchanged one. */
   planContextDigest?: string;
   computedFacts?: RiskJudgeComputedFacts;
+  /** W1-T20354 — the measurement the builder reported, for a task that asks for one or has one. */
+  measurement?: JudgedMeasurement;
 }
 
 /** 4 (W1-T19179): the decision names the model that answered. A stop from before is judged once more, since nobody can say which
@@ -449,20 +452,37 @@ export function riskJudgePlanContextDigestFor(plan: { byId: ReadonlyMap<string, 
 export function boundRiskJudgePlanText(input: RiskJudgeInput, budget: (promptChars: number) => number): RiskJudgeInput {
   const context = input.planContext;
   const fields = PLAN_TEXT_FIELDS.filter((field) => typeof context[field] === "string");
-  if (fields.length === 0) return input;
+  const measured = input.measurement?.state === "recorded" ? input.measurement : undefined;
+  if (fields.length === 0 && measured === undefined) return input;
   const frame = Object.fromEntries(Object.entries(context).filter(([key]) => !(fields as string[]).includes(key)));
-  let room = Math.max(0, budget(buildRiskJudgePrompt({ ...input, planContext: frame }).length));
+  let room = Math.max(0, budget(buildRiskJudgePrompt({ ...withoutMeasurementText(input), planContext: frame }).length));
   const bounded: Record<string, unknown> = { ...context };
   const cut: Record<string, string> = {};
-  for (const field of fields) {
+  let measurement = measured;
+  // W1-T20354: the measurement answers the design, so it is kept after it and before the rationale.
+  const keepMeasurement = (): void => {
+    if (measured === undefined) return;
+    const kept = measured.text.slice(0, room);
+    room -= kept.length;
+    if (kept.length < measured.text.length) measurement = { ...measured, text: kept, cut: `${kept.length} of ${measured.text.length}` };
+  };
+  for (const field of PLAN_TEXT_FIELDS) {
+    if (field === "rationale") keepMeasurement();
+    if (!fields.includes(field)) continue;
     const full = context[field] as string;
     const kept = full.slice(0, room);
     room -= kept.length;
     bounded[field] = kept;
     if (kept.length < full.length) cut[field] = `${kept.length} of ${full.length}`;
   }
-  if (Object.keys(cut).length === 0) return input;
-  return { ...input, planContext: { ...bounded, plan_text_cut: cut } as RiskJudgePlanContext };
+  const shown = measurement === measured ? input : { ...input, measurement };
+  if (Object.keys(cut).length === 0) return shown;
+  return { ...shown, planContext: { ...bounded, plan_text_cut: cut } as RiskJudgePlanContext };
+}
+
+/** The input a budget is measured on: the measurement's place is there, its text is not. */
+function withoutMeasurementText(input: RiskJudgeInput): RiskJudgeInput {
+  return input.measurement?.state === "recorded" ? { ...input, measurement: { ...input.measurement, text: "" } } : input;
 }
 
 export function boundRiskJudgeComputedFacts(input: RiskJudgeInput, budget: (promptChars: number) => number): RiskJudgeInput {
@@ -472,7 +492,7 @@ export function boundRiskJudgeComputedFacts(input: RiskJudgeInput, budget: (prom
     .filter(([key]) => !(PLAN_TEXT_FIELDS as readonly string[]).includes(key))) as RiskJudgePlanContext;
   const empty = { ...facts, links: [], dependencies: [],
     cut: { links: `0 of ${facts.links.length}`, dependencies: `0 of ${facts.dependencies.length}` } };
-  let room = Math.max(0, budget(buildRiskJudgePrompt({ ...input, planContext, computedFacts: empty }).length));
+  let room = Math.max(0, budget(buildRiskJudgePrompt({ ...withoutMeasurementText(input), planContext, computedFacts: empty }).length));
   const keep = <T>(rows: readonly T[], line: (row: T) => string): T[] => {
     const kept: T[] = [];
     for (const row of rows) {
@@ -1033,6 +1053,7 @@ export function buildRiskJudgePrompt(input: RiskJudgeInput): string {
     ...declaredAbsentNote,
     ...computedFactsLines(safeInput.computedFacts),
     ...planTextNote(safeInput.planContext),
+    ...(safeInput.measurement === undefined ? [] : [``, measurementNote(safeInput.measurement), ...measurementData(safeInput.measurement)]),
     ``,
     renderRecord("GATES STATE", safeInput.gatesState),
     ``,
