@@ -36,7 +36,8 @@ export function rebuildCreditOutcome(argv: readonly string[], deps: Pick<DeriveD
       options: { pr: { type: "string" }, by: { type: "string" } },
     });
   } catch (error) {
-    return usageError((error as Error).message);
+    const reason = error instanceof Error ? error.message : String(error);
+    return usageError(reason);
   }
 
   const [original] = args.positionals;
@@ -101,6 +102,7 @@ export function rebuildCreditOutcome(argv: readonly string[], deps: Pick<DeriveD
     }
     return { code: 0, out: `Recorded rebuild credit for ${original} from ${prUrl}`, error: "" };
   } catch (error) {
-    return refuse(`could not ${action}: ${String(error)}`);
+    const reason = `could not ${action}: ${String(error)}`;
+    return refuse(reason);
   }
 }
