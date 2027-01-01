@@ -36,7 +36,7 @@
  */
 import { createHash, randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
-import { projectionAgesWithTheClock, savedRecentActivity } from "./board.js";
+import { BOARD_SNAPSHOT_PR_STEPS, projectionAgesWithTheClock, savedRecentActivity, type BoardSnapshotLedger } from "./board.js";
 import { systemClock, type Clock } from "./clock.js";
 import { tryEscalate, type EscalateDeps, type Escalation } from "./escalate.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP } from "./ledger-carry.js";
@@ -62,6 +62,7 @@ import {
   taskIdFromRunBranch,
   WORKER_ACTIVITY_STAND_IN_STEP,
 } from "./status.js";
+import { liveRunSpend } from "./status-stream-publisher.js";
 import { utcDayWindowMs, utcWeekWindowMs } from "./time-window.js";
 
 /** Bumped when this module's stamp or stored shape changes: every persisted projection then re-derives. */
@@ -541,6 +542,7 @@ export interface BoardProjection {
   creditRead(): { credit: CreditStore; overrides: string };
   /** W1-T9436: the rows a retention rule holds (every row, with `keepEveryRow`), in ledger order. */
   rows(): ReadonlyArray<Row>;
+  snapshotLedger: BoardSnapshotLedger;
   /** W1-T9436: a ledger index over `bound` whose task and step buckets the fact store answers on demand, for the
    *  readers that look rows up by task or step; drop it after the build that asked for it. */
   index(bound: ReadonlyArray<Row>): LedgerIndex;
@@ -949,7 +951,7 @@ interface BoardFold {
  *  reads every row again by itself; the test over this list names a helper that the ingest uses and the list lacks. */
 export function boardFoldCode(): string {
   const parts: unknown[] = [
-    createBoardProjection, boardDirtForRow, withoutUnreadFields, readerRow, boardRowFields, internRowStrings, ordCompare, taskKey, prKey, runKey, isHold, isMerge, actedHold,
+    createBoardProjection, boardDirtForRow, withoutUnreadFields, readerRow, boardRowFields, internRowStrings, ordCompare, taskKey, prKey, runKey, isHold, isMerge, actedHold, liveRunSpend,
     windowRules, windowStartOf, currentWindowStart, digestWith, workerEntry, activityEntry, runWorkerRow, utcDayWindowMs, utcWeekWindowMs, setOwnProperty,
     HOLD_ENGAGED, HOLD_RELEASED, BOARD_RUN_ACTIVITY_STEP, WORKER_ACTIVITY_STAND_IN_STEP, BOARD_INTERN_MAX_CHARS, BOARD_PROJECTION_VERSION, ALL_RULES, DIGEST_MOD, PLAN_ONLY_REVIEW_MARKER_STEP,
     [...RUN_SPEND_STEPS], [...PLAN_ONLY_STEPS], [...BOARD_CROSS_TASK_STEPS], [...BOARD_UNREAD_STEPS], [...BOARD_ROW_UNREAD_FIELDS], [...BOARD_ROW_PROBE_FIELDS], FIELDS_OF_EVERY_STEP, BOARD_ROW_PASSING_READS,
@@ -962,7 +964,7 @@ export function boardFoldCode(): string {
 /** Each numbered word, name or not, in the source of a saved board's code. A test holds this list to that source. */
 export const NUMBERED_IN_SOURCE: ReadonlySet<string> = new Set(["T00", "f0", "sha1", "utf8"]);
 /** A name with a number at its end; not a property's name or an escape, which a bundle leaves alone. */
-export const NUMBERED_WORD = /(?<![\w$.\\])([A-Za-z_$][\w$]*?)\d+(?![\w$])/g;
+export const NUMBERED_WORD = /(?<![\w$\\])(?:(?<=\.\.\.)|(?<!\.))([A-Za-z_$][\w$]*?)\d+(?![\w$])/g;
 
 /** W1-T18969: code without the numbers a bundle adds to names that collide across its modules. OBSERVED 2026-12-25: an
  *  unrelated module's new `digest` turned this file's `digest6` into `digest7`, and core's board was read in full again.
@@ -1069,6 +1071,13 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   const rowTsMs: number[] = [Number.NEGATIVE_INFINITY];
   /** Each kept row's order, its source-text length, and how many rules hold it (W1-T9436). */
   const kept = new Map<Row, KeptRow>();
+  const snapshotPrRows = new Set<Row>();
+  const glanceWeeks = new Map<number, Set<Row>>();
+  const orderedSnapshotRows = new WeakMap<Set<Row>, Row[]>();
+  const spendRows = new Map<string, Set<Row>>();
+  const allActivityRows = new Map<string, Set<Row>>();
+  const dirtySpend = new Set<string>();
+  const snapshotSpend = new Map<string, NonNullable<ReturnType<typeof liveRunSpend>>>();
   /** Rows every holder released since the last compaction; `rows` drops them at the end of the ingest. */
   const dropped = new Set<Row>();
   let factCount = 0;
@@ -1191,10 +1200,54 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
   const fieldsByStep = new Map<unknown, ReadonlySet<string>>();
   const fieldsOf = (step: unknown): ReadonlySet<string> => fieldsByStep.get(step) ?? fieldsByStep.set(step, boardRowFields(step)).get(step)!;
 
+  function updateSnapshotRows(row: Row, add: boolean): void {
+    const update = <K>(buckets: Map<K, Set<Row>>, key: K): Set<Row> | undefined => {
+      let bucket = buckets.get(key);
+      if (add) {
+        if (!bucket) buckets.set(key, bucket = new Set());
+        bucket.add(row);
+      } else if (bucket?.delete(row) && bucket.size === 0) {
+        buckets.delete(key);
+      }
+      return bucket;
+    };
+    const id = taskKey(row);
+    if (id !== undefined) {
+      if (keepAll) update(allActivityRows, id);
+      if (RUN_SPEND_STEPS.has(row.step)) {
+        update(spendRows, id);
+        dirtySpend.add(id);
+      }
+    }
+    if (BOARD_SNAPSHOT_PR_STEPS.has(row.step)) {
+      if (add) snapshotPrRows.add(row);
+      else snapshotPrRows.delete(row);
+      orderedSnapshotRows.delete(snapshotPrRows);
+    }
+    // Window totals use even an unpriced run row to determine the order in which runs are summed.
+    if (typeof row.run_id === "string" || (row.step === "verdict" && row.verdict === "merged")) {
+      const week = windowStartOf("iso-week", row);
+      const bucket = week === undefined ? undefined : update(glanceWeeks, week);
+      if (bucket) orderedSnapshotRows.delete(bucket);
+    }
+  }
+
+  const compareKept = (a: Row, b: Row): number => ordCompare(kept.get(a)!.ord, kept.get(b)!.ord);
+
+  function orderedSnapshotBucket(bucket: Set<Row>): Row[] {
+    const cached = orderedSnapshotRows.get(bucket);
+    if (cached) return cached;
+    const ordered = [...bucket].sort(compareKept);
+    noteLedgerGeneration(ordered, 0);
+    orderedSnapshotRows.set(bucket, ordered);
+    return ordered;
+  }
+
   function release(row: Row): void {
     const k = kept.get(row);
     if (!k || --k.holds > 0) return;
     kept.delete(row);
+    updateSnapshotRows(row, false);
     dropped.add(row);
     keptBytes -= k.bytes;
     if (k.standIn) {
@@ -1325,6 +1378,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       rowTsMs.splice(at, 0, tsMs);
     }
     kept.get(row)!.bytes = bytes;
+    updateSnapshotRows(row, true);
     keptBytes += bytes;
     if (strings) {
       internRowStrings(row, strings);
@@ -1574,6 +1628,13 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     // The cold load's per-run times have served the run tables' first read; later rows ask the store.
     bulkNewestFactMs = undefined;
     compact();
+    // Re-fold only tasks whose retained spend events changed, in the same order as the row reader.
+    for (const id of dirtySpend) {
+      const spend = liveRunSpend([...(spendRows.get(id) ?? [])].sort(compareKept), id);
+      if (spend) snapshotSpend.set(id, spend);
+      else snapshotSpend.delete(id);
+    }
+    dirtySpend.clear();
     if (activity || workers || fresh > 0) pending = true;
     return { fresh, caughtUp };
   }
@@ -1589,6 +1650,13 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     delete sentinel.ts;
     rows.length = rowTsMs.length = 1;
     kept.clear();
+    snapshotPrRows.clear();
+    orderedSnapshotRows.delete(snapshotPrRows);
+    glanceWeeks.clear();
+    spendRows.clear();
+    allActivityRows.clear();
+    dirtySpend.clear();
+    snapshotSpend.clear();
     dropped.clear();
     strings?.clear();
     stringRefs.clear();
@@ -1733,6 +1801,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
       }
       rows.push(row);
       rowTsMs.push(fold.rowTsMs[at]!);
+      updateSnapshotRows(row, true);
       if (fold.repeats[at] !== undefined) SWEEP_REPEATS.set(row, fold.repeats[at]!);
       if (strings) {
         internRowStrings(row, strings);
@@ -2537,6 +2606,20 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     },
     projections: () => new Map([...held].map(([id, h]) => [id, h.projection])),
     rows: () => rowsDuringRebuild ?? rows,
+    snapshotLedger: {
+      lastActivityAt(id) {
+        const row = keepAll
+          ? [...(allActivityRows.get(id) ?? [])].sort(compareKept).at(-1)
+          : activitySlots[0]!.one.get(id)?.row;
+        return typeof row?.ts === "string" ? row.ts : undefined;
+      },
+      liveSpend: (id) => snapshotSpend.get(id),
+      prRows: () => orderedSnapshotBucket(snapshotPrRows),
+      glanceRows(nowMs) {
+        const bucket = glanceWeeks.get(utcWeekWindowMs(nowMs)[0]);
+        return bucket ? orderedSnapshotBucket(bucket) : [];
+      },
+    },
     index: (bound) => (fromRows ? buildLedgerIndex(bound) : storeIndex(bound)),
     internedStrings: () => strings?.size ?? 0,
     size: () => ({ rows: rows.length - 1, keptBytes }),

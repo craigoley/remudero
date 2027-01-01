@@ -1,0 +1,25 @@
+# P114 — minted by R173 (RETRO-1798798778384). Highest prior id was P113 across the records and the MASTER-PLAN index.
+# The retro adds turns from two providers as if they were one unit. For Claude, `num_turns` comes from the SDK and counts model replies. For GPT,
+# `CodexJsonlAccumulator` (src/lib/worker-provider.ts) adds one for each `turn.started` event, and one launch is one turn however much it does.
+# The weekly-burn table divides each model's turns by all turns (`aggregateWeeklyBurnByModelClass` in src/lib/retro.ts), and the calibration tables
+# average turns and divide them by merges across both providers.
+# R173 evidence:
+#   - run at 35e947265d with the real accumulator: one launch with 20 commands and one message gives numTurns 1 and modelSteps 21;
+#   - the burn table gives 105 GPT runs 180 turns (1.7 each) and 29 Claude runs 576 (19.9 each). By turns GPT has 23.6% of the week; by notional
+#     price it has 62.5%;
+#   - implement averaged 1.333 turns in R172 and 13.706 here. The gather prints no model per run, so a change of provider is the likely cause, not a
+#     proven one.
+# Why it matters: the burn table exists to show use of each weekly limit (P34 (d)). Claude and GPT have separate limits, so one share across both
+# answers no question, and this one makes Claude look like three quarters of the work. P105 hid this until W1-T20505 (#26028) named the real models.
+# Remedy: give each provider its own share and name the unit beside the turn column. For one figure across both, use output tokens, which RunSummary
+# already sums. Model steps are recorded only on `worker.attempt` rows, for GPT only, and the retro does not read them.
+# W1-T20505's tests fix the present rule (a row's share is its turns over the week's turns), so the repair must replace those expectations.
+# Distinct from P72 (a column does not state its coverage): every run here can carry a turn count and the sum is still wrong. Distinct from P105 (the
+# wrong model was named) and from P53 (a share cut on a key most rows do not carry).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
+# identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P114
+title: 'The burn and calibration tables add Claude turns and GPT turns, which count different things'
+status: open
+falsifier: 'grep: turnUnit in src/lib/retro.ts'
+source: 'R173 mint; made visible by W1-T20505 #26028'

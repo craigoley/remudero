@@ -5,9 +5,9 @@
 #   - the run tables stop at the 40 oldest runs and the marker moves only that far, while the ship lists read every run (found by R164).
 # Repair: the ship lists now leave out runs past the cap, and the marker keeps a key for each listed merge credited after it
 # (`retroCreditsForPass` and `markerForPublishedGather` in src/lib/retro.ts). Both are covered by W1-T20115's tests.
-# R172: not yet seen in a gather. This one was built by a process older than the repair: it lists 43 ships from runs past the cap, and the 59 repeats
-# R171 forecast all came back. Its marker may hold no keys, so R173 can repeat ships listed here. If repeats go on once a marker holds keys, the
-# repair failed.
+# R173: the first half is seen working: none of the 38 ships comes from a run past the cap. 36 of them repeat, because the marker R172 wrote came from a
+# process older than the repair and held no keys. R174 should list none of these 38. It can still list up to 20 ships that R171 and R172 logged from runs
+# started after R173's cap, because this pass did not list them. If any of the 38 returns, the second half of the repair failed.
 # P113 is a side effect of this repair.
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'

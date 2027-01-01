@@ -42,7 +42,7 @@ import { startInboxResponder, type InboxResponderDeps } from "./inbox-responder.
 import { LeavableWork } from "./left-behind-work.js";
 import { createCycleStageCursor, startLivenessPulse } from "./liveness-pulse.js";
 import { createTickSteps, DISPATCH_TICK_STEP, type TickStepStage } from "./tick-steps.js";
-import { DAEMON_LOOP_STALL_STEPS, type StallLog } from "./loop-stall-profiler.js";
+import { DAEMON_LOOP_STALL_STEPS, foldLoopStallProfile, type LoopStallAttribution, type StallLog } from "./loop-stall-profiler.js";
 import { daemonChildNiceness } from "./daemon-child-priority.js";
 import { sampledSpawnCaller } from "./spawn-caller.js";
 import { bootSpawnHelper, SPAWN_HELPER_SWITCH, startSpawnHelper } from "./spawn-helper.js";
@@ -5618,7 +5618,8 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   // W1-T4837: idle build-lane minute accounting. The daemon's own log stream is observed rather than a flag
   // threaded through every decline, so a hold written by any layer names the cause of the tick it lands in.
   const idleLaneClock = clockFromDateFn(deps.now);
-  let idleLaneAccount = newIdleLaneAccount(idleLaneClock.now());
+  const attributionBootMs = idleLaneClock.now();
+  let idleLaneAccount = newIdleLaneAccount(attributionBootMs);
   let idleLaneTickCause: IdleLaneCause | undefined;
   let idleLaneTickHold: IdleLaneHold | undefined;
   let idleLaneDispatchable = 0;
@@ -5728,6 +5729,22 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   };
   // Keep the union ordered by time. Profile messages can arrive after recovery and out of order.
   const stallIntervals: Array<{ startMs: number; endMs: number }> = [];
+  let stallAttribution: LoopStallAttribution | undefined;
+  let reportedStalls = 0;
+  const flushStallAttribution = (): void => {
+    if (stallAttribution === undefined || stallAttribution.stalls === reportedStalls) return;
+    reportedStalls = stallAttribution.stalls;
+    try {
+      emitLog("daemon.loop_stall_attribution", {
+        boot_at: fixedClock(attributionBootMs).iso(),
+        window_ms: Math.max(0, idleLaneClock.now() - attributionBootMs),
+        ...stallAttribution,
+      });
+    } catch (error) {
+      // A failed diagnostic write costs this snapshot. The next stall can still report the lifetime totals.
+      void error;
+    }
+  };
   const discardStallsBefore = (startMs: number): void => {
     let expired = 0;
     while (expired < stallIntervals.length && stallIntervals[expired]!.endMs <= startMs) expired++;
@@ -5740,6 +5757,13 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     if (step === "daemon.freshness_drain.started") setIdleLaneFreshnessDrain(true);
     if (step === "daemon.freshness_exit") setIdleLaneFreshnessDrain(false);
     if (step !== DAEMON_LOOP_STALL_STEPS.profile) return;
+    if (fields !== undefined) {
+      try { stallAttribution = foldLoopStallProfile(stallAttribution, fields); }
+      catch (error) {
+        // A failed fold costs one profile's attribution. Freshness still sees its lag.
+        void error;
+      }
+    }
     const lagMs = fields?.lag_ms;
     if (typeof lagMs !== "number" || !Number.isFinite(lagMs) || lagMs <= 0) return;
     const nowMs = idleLaneClock.now();
@@ -6702,6 +6726,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       });
     }
     flushIdleLaneWindow(report);
+    flushStallAttribution();
     const s: DaemonSummary = { attempted, merged, stopReason, stopDetail, costUsd, ticks };
     // W1-T9321 design 4: a process that opened its boot gate and exited without one gated cadence run is the
     // 2026-10-13 outage's shape; the exit row names it, so a repeat is one grep away. Only a boot that gated something.
@@ -9646,6 +9671,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     if (name !== undefined) pulseStage.enter(name, atMs);
   };
   dispatchCycle: for (;;) {
+    flushStallAttribution();
     scanHeadroomRecovery();
     headroomTick++;
     if (headroomTick - lastHeadroomTick > 1) hostHeadroom?.interrupt();

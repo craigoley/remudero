@@ -221,6 +221,31 @@ export function ratchetContractLines({ shellless = false }: { shellless?: boolea
   ];
 }
 
+export interface SuppliedCensusMembership {
+  readonly changedPaths: readonly string[];
+  readonly report: readonly string[];
+  readonly complete: boolean;
+}
+
+const PLAIN_CHANGED_PATH = /^[\w@%+=:./-]+$/;
+
+export function censusMembershipContractLines(supplied: SuppliedCensusMembership, shell: boolean): string[] {
+  const invocable = supplied.changedPaths.length > 0
+    && supplied.changedPaths.every((path) => PLAIN_CHANGED_PATH.test(path) && !path.startsWith("--"));
+  return [
+    "- THE HARNESS COMPUTED WHICH CENSUS SUITES THESE PATHS JOIN:",
+    `    paths: ${supplied.changedPaths.join(" ")}`,
+    ...supplied.report.map((line) => `    ${line}`),
+    ...(supplied.complete ? [] : ["  INCOMPLETE: some suites could not be placed in this snapshot."]),
+    ...(!shell
+      ? ["  You have no shell on this round, so there is no census command for you to run."]
+      : invocable
+        ? ["  To query this snapshot again, or supply the paths you actually changed, use:",
+          `    rmd census-membership --paths ${supplied.changedPaths.join(",")}`]
+        : ["  Use your working diff to query membership for paths the comma-separated snapshot cannot carry."]),
+  ];
+}
+
 /**
  * Explicit implement role, shared by renderImplementPrompt and renderAnchorBlock, never recon.
  * Five dispatches returned recon reports without it (state/recon-implement-acts-as-recon.md;

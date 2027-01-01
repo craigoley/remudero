@@ -17,6 +17,10 @@
 # identifier is a proposed name, so a remedy shipped under another name must update this record.
 # R167: none of the 105 ships has a record in the public catalog, and the open src stock reads 857 for a fourth cycle. W1-T68, which failed this
 # cycle, does have a public record, so a few public tasks are still dispatched.
+# R173: a sixth reading. The gather prints 103 review findings as pending, with `harvest an evidence-linked follow-up` as the next action, and none as linked.
+# A finding becomes linked only when a task in the plan the retro loaded has the origin `followup:finding:<id>` (`findingNextActionStates` in
+# src/lib/review-finding-routes.ts). No public task has such an origin. A finding already harvested or filed in the ops catalog therefore stays pending,
+# so the count can only grow: 94, 99 and 103 in R171, R172 and R173.
 id: P107
 title: 'The retro''s plan rungs read the public catalog, which holds none of the tasks being shipped'
 status: open

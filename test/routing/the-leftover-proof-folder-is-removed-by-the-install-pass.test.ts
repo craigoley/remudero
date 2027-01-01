@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
-import { existsSync, lstatSync, lutimesSync, mkdirSync, readFileSync, readdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import fs, { existsSync, lstatSync, lutimesSync, mkdirSync, readFileSync, readdirSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
-import { CODEX_LOGIN_LEFTOVER_MS, installCodexLogins } from "#src/lib/codex-fleet-login.js";
+import {
+  CODEX_LOGIN_LEFTOVER_MS, createCodexLoginDir, installCodexLogins, readCodexInstallReceipt, requestCodexInstall,
+} from "#src/lib/codex-fleet-login.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 function fixture(t: TestContext) {
@@ -24,8 +27,73 @@ function fixture(t: TestContext) {
   const install = () => installCodexLogins({
     realHome: join(root, "home"), codexHome: join(root, "fleet"), scratchRoot, clock: fixedClock(now),
   });
-  return { root, scratchRoot, old, folder, stale, install };
+  return { root, scratchRoot, now, old, folder, stale, install };
 }
+
+test("W1-T20573 criterion 1: a scratch cleanup error does not prevent pending login requests from installing", async (t) => {
+  for (const operation of ["readdirSync", "lstatSync", "rmSync"] as const) {
+    await t.test(operation, async (t) => {
+      const f = fixture(t);
+      const realHome = join(f.root, "home");
+      const codexHome = join(f.root, "fleet");
+      mkdirSync(join(realHome, ".claude", "fleet-auth"), { recursive: true, mode: 0o700 });
+      mkdirSync(codexHome);
+      const staged = JSON.stringify({ auth_mode: "chatgpt", tokens: {
+        id_token: "id", access_token: "access", refresh_token: "refresh",
+      } });
+      const requests = Array.from({ length: 2 }, () => {
+        const dir = createCodexLoginDir(realHome);
+        writeFileSync(join(dir, "auth.json"), staged, { mode: 0o600 });
+        requestCodexInstall(dir, { expiresAtMs: f.now + 60_000, account: "staged-account" });
+        return dir;
+      });
+      const original = fs[operation];
+      const target = operation === "readdirSync" ? f.scratchRoot : f.stale;
+      let failures = 0;
+      const fault = t.mock.method(fs, operation, ((path: fs.PathLike, ...args: unknown[]) => {
+        if (path === target) {
+          failures++;
+          throw Object.assign(new Error(`EACCES: ${target} private sign-in`), { code: "EACCES" });
+        }
+        return Reflect.apply(original, fs, [path, ...args]);
+      }) as typeof original);
+      syncBuiltinESMExports();
+      const lines: string[] = [];
+      const report = (line: string) => { lines.push(line); };
+      t.mock.method(console, "error", report);
+      let reads = 0;
+      try {
+        await installCodexLogins({
+          realHome, codexHome, scratchRoot: f.scratchRoot, clock: fixedClock(f.now),
+          report: operation === "readdirSync" ? undefined : report,
+          readAccount: async ({ env }) => {
+            reads++;
+            assert.equal(readFileSync(join(env.CODEX_HOME!, "auth.json"), "utf8"), staged);
+            return { key: "staged-account", label: "staged" };
+          },
+        });
+      } finally {
+        fault.mock.restore();
+        syncBuiltinESMExports();
+      }
+      assert.equal(failures, 1, "the stale scratch sweep encountered the filesystem error");
+      assert.equal(reads, requests.length);
+      for (const dir of requests) {
+        assert.deepEqual(readCodexInstallReceipt(dir), { outcome: "installed" });
+        assert.equal(existsSync(`${dir}.request`), false);
+        assert.equal(existsSync(`${dir}.claimed`), false);
+      }
+      assert.equal(readFileSync(join(codexHome, "auth.json"), "utf8"), staged);
+      assert.deepEqual(lines, [
+        "codex-login: scratch cleanup failed; see installCodexLogins test/routing/the-leftover-proof-folder-is-removed-by-the-install-pass.test.ts",
+        "codex-login: installed", "codex-login: installed",
+      ]);
+      assert.equal(existsSync(f.stale), true);
+      await f.install();
+      assert.equal(existsSync(f.stale), false, "a later pass retries stale scratch cleanup");
+    });
+  }
+});
 
 test("W1-T20532 criterion 1: a leftover proof folder past the leftover window is removed by the next install pass", async (t) => {
   const f = fixture(t);

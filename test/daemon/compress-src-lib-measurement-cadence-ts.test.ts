@@ -18,6 +18,7 @@ function snapshot(source: string) {
     .map((token) => [token.type.label, source.slice(token.start, token.end)]);
   const digest = (text: string) => createHash("sha256").update(text).digest("hex");
   return {
+    tokens,
     tokenCount: tokens.length,
     tokenDigest: digest(JSON.stringify(tokens)),
     astDigest: digest(JSON.stringify(parsed.program,
@@ -83,4 +84,27 @@ test("W1-T11007: comment compression preserves executable code", () => {
   }
   assert.notEqual(snapshot("function f() { return 1; }").astDigest,
     snapshot("function f() { return\n1; }").astDigest);
+});
+
+test("W1-T20568: comment compression preserves executable code", (t) => {
+  const sourcePath = "src/lib/measurement-cadence.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+
+  const previous = snapshot(before);
+  const actual = snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8"));
+  assertSameTokens(actual.tokens, previous.tokens, "executable tokens match the PR base");
+  assert.equal(actual.astDigest, previous.astDigest, "syntax and ASI match the PR base");
+  t.diagnostic(`comment lines: ${previous.commentLines} -> ${actual.commentLines}`);
+  assert.ok(actual.commentLines < previous.commentLines, "comment lines decrease from the PR base");
+  assert.ok(actual.commentBytes < previous.commentBytes, "comment bytes decrease, beyond rewrapping");
+});
+
+test("W1-T20568: the compressed file keeps its executable tokens", () => {
+  const sourcePath = "src/lib/measurement-cadence.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  assertSameTokens(snapshot(source).tokens, snapshot(before).tokens, "executable tokens match the PR base");
 });

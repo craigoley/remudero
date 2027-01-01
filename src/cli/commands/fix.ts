@@ -476,43 +476,59 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
   let unreadHeadReads = 0;
   const unreadHeadFields = () => unreadHeadReads > 0 ? { unread_head_reads: unreadHeadReads } : {};
   const cleanHeads = new Set<string>();
-  const movedHead = async (): Promise<Extract<FixPreflightResult, { outcome: "head-moved" }> | undefined> => {
-    try {
-      let answer: string;
-      for (let attempt = 1; ; attempt++) {
-        try {
-          answer = await git(worktree, ["ls-remote", "origin", `refs/heads/${headGuard.branch}`]);
-          break;
-        } catch (error) {
-          const reason = String((error as { stderr?: string })?.stderr || (error as Error)?.message || error).slice(0, 500);
-          const transportFailure = /(?:returned error:|HTTP(?:\/[\d.]+)?[ :]+)\s*5\d\d\b|SSL|TLS|connection|failed to connect|could not resolve host|couldn't resolve host|timed? ?out|timeout/i.test(reason);
-          if (attempt >= 3 || !transportFailure) throw error;
-          const waitMs = Math.min(attempt * 2000, remaining());
-          headGuard.retry(attempt + 1, reason);
-          await delay(waitMs, undefined, { signal });
-        }
+  const readTip = async (): Promise<string> => {
+    for (let attempt = 1; ; attempt++) {
+      try {
+        const answer = await git(worktree, ["ls-remote", "origin", `refs/heads/${headGuard.branch}`]);
+        const tip = answer.split(/\s/)[0];
+        if (!tip) throw new Error("the remote branch has no readable head");
+        return tip;
+      } catch (error) {
+        const reason = String((error as { stderr?: string })?.stderr || (error as Error)?.message || error).slice(0, 500);
+        const transportFailure = /(?:returned error:|HTTP(?:\/[\d.]+)?[ :]+)\s*5\d\d\b|SSL|TLS|connection|failed to connect|could not resolve host|couldn't resolve host|timed? ?out|timeout/i.test(reason);
+        if (attempt >= 3 || !transportFailure) throw error;
+        const waitMs = Math.min(attempt * 2000, remaining());
+        headGuard.retry(attempt + 1, reason);
+        await delay(waitMs, undefined, { signal });
       }
-      const tip = answer.split(/\s/)[0];
-      if (!tip) throw new Error("the remote branch has no readable head");
-      const startHead = headGuard.startHead;
+    }
+  };
+  const movedHead = async (): Promise<Extract<FixPreflightResult, { outcome: "head-moved" }> | undefined> => {
+    const startHead = headGuard.startHead;
+    const exitOne = (error: unknown): false => {
+      if ((error as { code?: unknown }).code === 1) return false;
+      throw error;
+    };
+    const probe = async (tip: string) => {
       if (tip === startHead || tip === head || cleanHeads.has(tip)) return undefined;
       // ls-remote does not transfer objects. Fetch this exact tip before asking about ancestry or its merge tree.
       await git(worktree, ["fetch", "--no-tags", "--quiet", "origin", tip]);
-      const exitOne = (error: unknown): false => {
-        if ((error as { code?: unknown }).code === 1) return false;
-        throw error;
-      };
       const descends = await git(worktree, ["merge-base", "--is-ancestor", startHead, tip]).then(() => true, exitOne);
       const clean = descends && await git(worktree, ["merge-tree", "--write-tree", head, tip]).then(() => true, exitOne);
       if (clean) { cleanHeads.add(tip); return undefined; }
-      return { outcome: "head-moved", moved_head_sha: tip, suites_ran: completed, ...unreadHeadFields(),
-        reason: descends ? "the round's commit conflicts with the moved head" : "the moved head rewrote the round's start history" };
+      return descends ? "the round's commit conflicts with the moved head" : "the moved head rewrote the round's start history";
+    };
+    let blocked: { tip: string; reason: string } | undefined;
+    try {
+      const tip = await readTip();
+      const reason = await probe(tip);
+      if (reason === undefined) return undefined;
+      blocked = { tip, reason };
+
+      // The branch can advance during the fetch and merge probe. Keep a known refusal until a fresh tip passes the same check.
+      const current = await readTip();
+      if (current !== tip) {
+        const currentReason = await probe(current);
+        if (currentReason === undefined) return undefined;
+        blocked = { tip: current, reason: currentReason };
+      }
     } catch (error) {
-      // An unreadable head or merge probe supplies no evidence of supersession; keep the existing fail-open policy.
+      // An unreadable probe supplies no new evidence and cannot clear an observed conflict.
       unreadHeadReads++;
       headGuard.unread(String((error as Error)?.message ?? error).slice(0, 500));
-      return undefined;
     }
+    return blocked && { outcome: "head-moved", moved_head_sha: blocked.tip, reason: blocked.reason,
+      suites_ran: completed, ...unreadHeadFields() };
   };
   const confirmationFields = () => ({ ...(fromMain > 0 ? { main_paths_left_to_ci: fromMain } : {}),
     ...(unconfirmed.length > 0 ? { unconfirmed } : {}),
@@ -1450,7 +1466,15 @@ async function fixRungStandDownReason(
     previousFailure: { gateKey: string; snapshot: WorktreeSnapshot } | undefined;
     currentSnapshot: WorktreeSnapshot | undefined;
   },
-  foreignTree?: { round: number; branch: string; currentWorktreePath: string; birthSnapshot: WorktreeSnapshot | undefined; currentSnapshot: WorktreeSnapshot | undefined; registeredWorktrees?: readonly RegisteredWorktree[] },
+  foreignTree?: {
+    round: number;
+    branch: string;
+    currentWorktreePath: string;
+    birthSnapshot: WorktreeSnapshot | undefined;
+    currentSnapshot: WorktreeSnapshot | undefined;
+    refreshCurrentSnapshot?: () => Promise<WorktreeSnapshot | undefined>;
+    registeredWorktrees?: readonly RegisteredWorktree[];
+  },
   /** W1-T2799: probe duplicate escalations last. W1-T3579 shares the contract revision with {@link openEscalationStandDownReason}. */
   openEscalation?: {
     headSha: string;
@@ -1531,8 +1555,6 @@ async function fixRungStandDownReason(
     if (unchanged) return { ...unchanged, unchangedTree: true };
   }
 
-  if (foreignTree) { const foreign = foreignTreeStandDownReason(foreignTree); if (foreign) return { reason: foreign.reason, foreignTree: foreign }; }
-
   if (openEscalation) {
     // Check every match so a released issue that fails to close cannot hide an unanswered one.
     for (const candidate of openEscalation.find(openEscalation.key)) {
@@ -1561,6 +1583,23 @@ async function fixRungStandDownReason(
         : atHeldHead && openEscalation.current ? clearedConflictEscalationCause(candidate.body, openEscalation.current) : undefined;
       if (clearedCause) openEscalation.resolve?.(candidate, clearedCause);
     }
+  }
+
+  // Re-read only a reading that would stand down: an unreadable or clean pre-read already fails open, and a
+  // second capture there would only repeat its `fix.gate_read_error` (or manufacture a stand-down it never saw).
+  if (foreignTree && foreignTreeStandDownReason(foreignTree)) {
+    let currentSnapshot = foreignTree.currentSnapshot;
+    if (foreignTree.refreshCurrentSnapshot) {
+      try {
+        const refreshedSnapshot = await foreignTree.refreshCurrentSnapshot();
+        if (refreshedSnapshot) currentSnapshot = refreshedSnapshot;
+        else log("fix.gate_read_error", { site, read: "worktree_snapshot", error: "snapshot unavailable" });
+      } catch (error) {
+        log("fix.gate_read_error", { site, read: "worktree_snapshot", error: String(error) });
+      }
+    }
+    const foreign = foreignTreeStandDownReason({ ...foreignTree, currentSnapshot });
+    if (foreign) return { reason: foreign.reason, foreignTree: foreign };
   }
 
   return undefined;
@@ -4848,7 +4887,17 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ? { prNumber, readMergeFacts: deps.readMergeFacts }
         : undefined,
       deps.captureWorktreeSnapshot && consecutiveMergeRefusalReasons.length === 0 ? { gateKey, previousFailure: lastGateSnapshot, currentSnapshot: currentTreeSnapshot } : undefined,
-      opts.birthWorktreeSnapshot && !workerTurnTaken ? { round: strikes + retriggers + 1, branch: opts.branch, currentWorktreePath: opts.worktreePath, birthSnapshot: opts.birthWorktreeSnapshot, currentSnapshot: currentTreeSnapshot, registeredWorktrees } : undefined,
+      opts.birthWorktreeSnapshot && !workerTurnTaken ? {
+        round: strikes + retriggers + 1,
+        branch: opts.branch,
+        currentWorktreePath: opts.worktreePath,
+        birthSnapshot: opts.birthWorktreeSnapshot,
+        currentSnapshot: currentTreeSnapshot,
+        refreshCurrentSnapshot: deps.captureWorktreeSnapshot
+          ? async () => deps.captureWorktreeSnapshot!(opts.worktreePath)
+          : undefined,
+        registeredWorktrees,
+      } : undefined,
       // W1-T2799: share the false-block escalation's dedup key. Include `opts.prUrl` for `extractPrRef`.
       deps.issues.listOpen
         ? {

@@ -38,7 +38,7 @@ import { learningUsagePath, readLearningUsage, recordLearningUsage, seedOf, type
 import { contestedPropensities } from "../../lib/knowledge-outcome.js";
 import { buildPromptManifest } from "../../lib/prompt-manifest.js";
 import { billingMode, readBinaryPin, type BillingMode } from "../../lib/env.js";
-import { PAPERCUT_REPORT_CONTRACT, renderAnchorBlock } from "../../lib/compaction.js";
+import { censusMembershipContractLines, PAPERCUT_REPORT_CONTRACT, renderAnchorBlock, type SuppliedCensusMembership } from "../../lib/compaction.js";
 import { checkpointCommitSubject, checkpointRemaining, classifyRoundTip, isWipSubject, judgeCheckpointStop, prTitleForTask, prTitleFromBranchCommits, renderContinuationPrompt, type CheckpointStop } from "../../lib/unfinished-checkpoint.js";
 import { hashInstallInputs } from "../../lib/install-hash.js";
 import { PREOPEN_GATE_STEP, preopenGateLedgerFields, renderPreopenGatePrompt, runPreopenGate, updatePreopenGateAlert, withFiledProofCheck, type PreopenGateResult } from "../../lib/preopen-gate.js";
@@ -663,6 +663,7 @@ export interface RunTaskCommandHost {
     fetchChangedFiles?: (prNumber: string) => Promise<string[] | undefined>;
   }) => (owner: string, repo: string) => GitHub;
   readonly readRegistrationChanges: (repoDir: string, paths: readonly string[], baseRef?: string, git?: PublishAbandonedFixOwnerAheadDeps["runGit"], headRef?: string) => RegistrationChange[];
+  readonly censusMembershipSnapshot: (paths: readonly string[], repoRoot: string) => Promise<SuppliedCensusMembership>;
   readonly commitWorkerEdits: (repoDir: string, declaredPaths: readonly string[], message: string, deps?: PublishAbandonedFixOwnerAheadDeps, acceptance?: readonly AcceptanceCriterion[], options?: { admitTests?: boolean; admittedTestPaths?: readonly string[]; priorHeadSha?: string; branch?: string; checkpoint?: boolean; taskId?: string; aliasRewriter?: TestAliasRewriter }) => WorkerEditCommit;
   readonly fixRoundGitOwnership: (config: Pick<Config, "workerProviders">) => { harnessCommits: boolean; cashTools: string[] | undefined };
   readonly MISSING_COMMIT_MESSAGE_REASON: string;
@@ -6522,8 +6523,20 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, BRANCH_NAME_CONTRACT_PART,
       SELF_FORECAST_REPORT_CONTRACT, PAPERCUT_REPORT_CONTRACT,
     ].join("\n");
+    // The task file list is the pre-edit snapshot. Reflect the same answer in the prompt and anchor.
+    const censusPaths = implementTask.files ?? [];
+    let censusPart = "";
+    if (censusPaths.length > 0) {
+      try {
+        const membership = await host.censusMembershipSnapshot(censusPaths, worktreePath);
+        censusPart = "\n" + censusMembershipContractLines(membership, !harnessOwnsGit).join("\n");
+      } catch (error) {
+        const reason = String(error).slice(0, 300);
+        censusPart = `\n- INCOMPLETE: the harness could not compute census membership (${reason}).`;
+      }
+    }
     const promptInMode = (mode: string): string =>
-      `${renderedImplementPrompt}${reconcilePrompt}${mode}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
+      `${renderedImplementPrompt}${censusPart}${reconcilePrompt}${mode}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
     let prompt = promptInMode(modePrompt);
     /** A handed draft enters the worktree only once a worker of the lab that wrote it is chosen, so the prompt follows the route. */
     const promptForRoute = ({ provider }: { provider: WorkerProviderId }): string => {
@@ -6550,7 +6563,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       : undefined;
     const anchor = `${renderAnchorBlock(
       task, runId, ruleHeadlinesPart, harnessOwnsGit, recordDelivery, inlineContract,
-    )}\n${implementContractTail}${publicationRestriction}`;
+    )}${censusPart}\n${implementContractTail}${publicationRestriction}`;
     log("anchor.built", { anchor });
 
     // ── Implement + DIAGNOSE-THEN-RETRY (W1-T7B, Standing rule 14): drive every implement attempt here.
