@@ -5,7 +5,7 @@ import {
   anchorFingerprint, approveProposal, classifyProposal, draftRefusalReason, draftsDueOnDaemon,
   inboxDraftExampleFragmentYaml, inboxDraftPrompt, type Proposal, type RatifyGateway,
 } from "#src/lib/inbox.js";
-import { parseTasksFromYaml } from "#src/lib/plan.js";
+import { parseTasksFromYaml, type Plan } from "#src/lib/plan.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
@@ -22,7 +22,7 @@ const draft = {
   anchorFingerprint: anchorFingerprint([]),
 };
 const catalogTasks = parseTasksFromYaml(inboxDraftExampleFragmentYaml().replace("id: NEW-1", `id: ${DEP}`), "ops catalog");
-const publicPlan = { tasks: [], byId: new Map() };
+const publicPlan: Plan = { tasks: [], byId: new Map() };
 const combined = { tasks: catalogTasks, byId: new Map(catalogTasks.map(task => [task.id, task])) };
 const gateway: RatifyGateway = {
   createRatificationBranch: () => "ratify/followup",
@@ -64,6 +64,7 @@ test("W1-T20516: the symptom is still recorded when its failure occurs", (t) => 
   for (const [plan, diagnostic] of [[publicPlan, "[draft-dependency-missing]"], [combined, "[deps_merged]"]] as const) {
     const result = approveProposal(classify(proposal, draft, plan), noFiling, { ledgerPath: ledger.path, runId: diagnostic });
     assert.ok(!result.ok);
+    assert.ok(result.refusal.includes("[deps_merged]"));
     assert.ok(result.refusal.includes(diagnostic));
     const row = readLedgerLines(ledger.path).find(row => row.run_id === diagnostic);
     assert.ok(row, "approval wrote a ledger receipt");

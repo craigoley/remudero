@@ -1291,7 +1291,7 @@ function unmetOutsideDeps(
   const { unmet, unobservable } = splitUnobservableDeps(pending, depsUnobservable);
   const absent = new Set(pending.filter(({ depId }) => !basePlan.byId.has(depId)).map(({ pair }) => pair));
   return {
-    unmet: unmet.filter((pair) => !absent.has(pair)),
+    unmet,
     unobservable,
     missing: unmet.filter((pair) => absent.has(pair)),
   };
