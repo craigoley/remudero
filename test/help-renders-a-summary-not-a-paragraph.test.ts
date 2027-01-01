@@ -176,7 +176,7 @@ const BASELINE_COMMAND_NAMES = [
   "gh-broker",
   "knowledge",
   "learnings", "ledger-compact", "ledger-grep", "lint-plan", "live-edits", "memory-lint", "merge-hold", "mcp", "next-task-id", "note", "notify", "onboard", "ops", "pause",
-  "peek", "plan", "plan-destination", "plan-reconcile", `preflight`, "procedures", "progress-watchdog", "project", "proof-queue-audit", "ratify", "reap-branches", "receipt",
+  "peek", "plan", "plan-destination", "plan-reconcile", `preflight`, "procedures", "progress-watchdog", "project", "proof-queue-audit", "ratify", "reap-branches", "receipt", "rebuild-credit",
   "pr-checks",
   "pr-owner",
   "pr-owner-recover",
@@ -223,6 +223,7 @@ const BASELINE_COMMAND_NAMES = [
 // 2026-10-11: `host-alert` — the host watchdog's own alarms, tiered and spooled for the daemon — joins the registry.
 // W1-T5533: `hand-worktree` — a hand build's run-<taskId>-<epochMs> worktree in one command — joins the registry.
 // W1-T10257: `worktree` — `rmd worktree add`, a disposable worktree cloned copy-on-write from the operator checkout — joins the registry.
+// W1-T18624: `rebuild-credit` — credit an original task from a merged rebuild PR — joins the registry.
 // W1-T3083: `pr-checks` — a PR head's deduped check-run and commit-status rollup, exit code is the answer — joins the registry.
 // `skill-eval` — a staged skill draft attempted with and without it on held-out merged tasks — joins the registry.
 // `inspect` — explicit, allowlisted state reads before CLI housekeeping — joins the registry.
