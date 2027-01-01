@@ -350,7 +350,7 @@ interface ShadowTreeCache { current?: { repositoryId: number; trees: ObjectCache
  */
 interface Pass {
   repositoryId: number;
-  /** W1-T14240: when this read began, on the clock file times follow; its prune leaves files written since. */
+  /** When this read began, on the clock file times follow; its prune leaves files written or reused since. */
   beganAt: number;
   /** W1-T13970: this read's blob file cache, when it has a state dir. */
   blobFiles: BlobFiles | undefined;
@@ -509,7 +509,7 @@ const FILE_TIME_LAG_MS = 20;
 
 /**
  * After an ok read, keep the files of the shas its binding names, the point the in-memory blobs are pruned, and every
- * file written since that read began (W1-T14240): readers share the directory, so one may be a newer read's blob or a
+ * file written or reused since that read began: readers share the directory, so one may be a newer read's blob or a
  * writer's temporary file before its rename. A later read prunes what is still unbound.
  */
 function pruneBlobFiles(files: BlobFiles, keep: ReadonlySet<string>, beganAt: number): void {
@@ -653,6 +653,15 @@ async function readBlob(api: OpsCatalogApi, repo: string, blobSha: string, pass:
     counts.bytes += kept.bytes;
     checkBytes(pass);
     pass.used.blobs.set(blobSha, kept);
+    if (pass.blobFiles) {
+      try {
+        // A newer read can reuse memory, a pack or a single file; an older prune must leave its blob file too.
+        const now = systemClock.now() / 1000;
+        fs.utimesSync(join(pass.blobFiles.dir, blobSha), now, now);
+      } catch (error) {
+        void error; // A missing or unwritable cache file costs a later fetch; verified cached bytes still answer.
+      }
+    }
     return kept.text;
   }
   pass.fetched++;
