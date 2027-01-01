@@ -14,6 +14,11 @@
 # R170: a ship's price covers only the run that merged it. Five builds were ended by a container recycle and finished by a second run from the same
 # branch (see P57), so their ship rows leave out the first run's spend, and the calibration counts that spend under runs that did not merge. Nothing
 # printed says so. The 13 unmerged implement runs carry $19.139 of $45.293.
+# R171: a finished run's turn count shrinks as it ages. R169's 21 new ships printed 219 turns and print 153 here; R170's eight printed 236 and print
+# 146, W1-T16509 alone going from 81 to 65. Every price is the same. `gatherRuns` sums turns and output tokens over `recon.done`, `implement.done` and
+# `implement.resumed`, but takes the price from the verdict row. Rotation keeps `verdict` and `implement.done` in the live ledger and names neither
+# of the others (src/lib/ledger.ts), so the recon turns are the likely loss. That cause is inferred from the code; this worker cannot open the ledger.
+# `turnCoverage` cannot show it, because a run that kept any turns counts as covered. Turns and tokens per merge are low for every older run.
 id: P72
 title: 'Coverage stamps must follow every derived column''s input population'
 status: open

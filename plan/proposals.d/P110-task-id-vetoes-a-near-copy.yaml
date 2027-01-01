@@ -1,0 +1,21 @@
+# P110 — minted by R171 (RETRO-1798783973816). Highest prior id was P109 across the records and the MASTER-PLAN index.
+# W1-T20499 (#26003) settled P95: `dedupeWithinPass` (src/lib/retro.ts) compares each follow-up with those already kept in the pass. It asks
+# `mergeOrKeep` (src/lib/knowledge-dedup.ts), which keeps two near-copies apart when their numbers, negations or names differ. A task id contains a
+# number, so a request that names its own task and a copy that does not are kept apart as `changed-number`.
+# R171 evidence, run at d569c6c2cd on two requests from this gather. Both ask for one scope grant for W1-T11158 (#25964), from two rounds of one
+# fix dispatch:
+#   - "merge a scope amendment admitting <path> for W1-T11158 (task design step 5 needs it; ...)"
+#   - "grant the keyed scope `<path>`, because task design step 5 requires the row ..."
+# `mergeOrKeep` scores the pair 0.44 against a cutoff of 0.2, then returns `keep` with reason `changed-number`. `mineFollowups` keeps both. An exact
+# copy is declined, so the check itself runs.
+# Why the guard exists: for learnings, a changed number is usually a changed fact. A follow-up's own task id is not part of what it asks.
+# Remedy: before comparing, remove from each text the id of the task that wrote it, and keep the guard for every other number.
+# Not covered: two requests that share few words, or that carry different types, still pass. `dedupeWithinPass` compares one type only.
+# Distinct from P95 (no comparison was made at all): here one is made and overruled. Distinct from P70 (a credit log that repeats merges).
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
+# identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P110
+title: 'The harvest keeps both copies of one request when only one of them names its task id'
+status: open
+falsifier: 'grep: withoutOwnTaskId in src/lib/retro.ts'
+source: 'R171 mint'

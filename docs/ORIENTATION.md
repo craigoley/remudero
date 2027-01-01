@@ -1,36 +1,34 @@
 # ORIENTATION
 
-_MAINTAINED BY `rmd retro` — regenerated 2027-01-01T04:30:31.821Z. Hand edits are overwritten on the next retro; change MASTER-PLAN.md or plan/tasks.yaml instead, never this file directly._
+_MAINTAINED BY `rmd retro` — regenerated 2027-01-01T06:43:44.244Z. Hand edits are overwritten on the next retro; change MASTER-PLAN.md or plan/tasks.yaml instead, never this file directly._
 
 A fresh Architect session should be able to orient from THIS doc alone plus the plan index —
 not by re-deriving state from the full plan and ledger.
 
 ## Current state
 
-40 run(s) since the last retro marker. Verdicts: {"handed_off":11,"incomplete":9,"merged":18,"no_pr":2}.
+40 run(s) since the last retro marker. Verdicts: {"blocked_inflight":3,"failed":6,"incomplete":6,"merged":24,"no_pr":1}.
 
 ### Shipped since marker
 - W1-T10052 → https://github.com/craigoley/remudero/pull/25881 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
+- W1-T10736 → https://github.com/craigoley/remudero/pull/25943 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T10845 → https://github.com/craigoley/remudero/pull/25897 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T11095 → https://github.com/craigoley/remudero/pull/25807 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T11099 → https://github.com/craigoley/remudero/pull/25770 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T11220 → https://github.com/craigoley/remudero/pull/25756 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T11504 → https://github.com/craigoley/remudero/pull/25815 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T11752 → https://github.com/craigoley/remudero/pull/25830 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T11850 → https://github.com/craigoley/remudero/pull/25821 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T12119 → https://github.com/craigoley/remudero/pull/25818 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T13423 → https://github.com/craigoley/remudero/pull/25894 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T13424 → https://github.com/craigoley/remudero/pull/25886 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T13468 → https://github.com/craigoley/remudero/pull/25800 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T13659 → https://github.com/craigoley/remudero/pull/25816 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T13755 → https://github.com/craigoley/remudero/pull/25814 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T13769 → https://github.com/craigoley/remudero/pull/25887 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T13947 → https://github.com/craigoley/remudero/pull/25956 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
+- W1-T13948 → https://github.com/craigoley/remudero/pull/25998 (gate-side merge; run ended handed_off)
 - W1-T14010 → https://github.com/craigoley/remudero/pull/25968 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T14208 → https://github.com/craigoley/remudero/pull/25805 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
+- W1-T14240 → https://github.com/craigoley/remudero/pull/25959 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T14352 → https://github.com/craigoley/remudero/pull/25965 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T14785 → https://github.com/craigoley/remudero/pull/25926 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T15685 → https://github.com/craigoley/remudero/pull/25973 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
+- W1-T16426 → https://github.com/craigoley/remudero/pull/25978 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T16509 → https://github.com/craigoley/remudero/pull/25962 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T18446 → https://github.com/craigoley/remudero/pull/25924 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T19029 → https://github.com/craigoley/remudero/pull/25905 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
@@ -38,23 +36,9 @@ not by re-deriving state from the full plan and ledger.
 - W1-T19673 → https://github.com/craigoley/remudero/pull/25875 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T19827 → https://github.com/craigoley/remudero/pull/25942 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T19832 → https://github.com/craigoley/remudero/pull/25949 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T20212 → https://github.com/craigoley/remudero/pull/25781 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T20214 → https://github.com/craigoley/remudero/pull/25813 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T20260 → https://github.com/craigoley/remudero/pull/25865 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T20263 → https://github.com/craigoley/remudero/pull/25902 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T20265 → https://github.com/craigoley/remudero/pull/25795 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T20266 → https://github.com/craigoley/remudero/pull/25798 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T20270 → https://github.com/craigoley/remudero/pull/25791 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T20272 → https://github.com/craigoley/remudero/pull/25789 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T20301 → https://github.com/craigoley/remudero/pull/25785 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T20311 → https://github.com/craigoley/remudero/pull/25947 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T20315 → https://github.com/craigoley/remudero/pull/25777 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T20320 → https://github.com/craigoley/remudero/pull/25799 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T20325 → https://github.com/craigoley/remudero/pull/25788 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T20326 → https://github.com/craigoley/remudero/pull/25790 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T20328 → https://github.com/craigoley/remudero/pull/25793 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T20334 → https://github.com/craigoley/remudero/pull/25801 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T20335 → https://github.com/craigoley/remudero/pull/25797 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T20339 → https://github.com/craigoley/remudero/pull/25860 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T20344 → https://github.com/craigoley/remudero/pull/25834 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T20345 → https://github.com/craigoley/remudero/pull/25832 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
@@ -87,12 +71,17 @@ not by re-deriving state from the full plan and ledger.
 - W1-T20488 → https://github.com/craigoley/remudero/pull/25974 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T20489 → https://github.com/craigoley/remudero/pull/25948 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T20492 → https://github.com/craigoley/remudero/pull/25945 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T20497 → https://github.com/craigoley/remudero/pull/25980 (gate-side merge; run ended handed_off)
+- W1-T20497 → https://github.com/craigoley/remudero/pull/25980 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
+- W1-T20498 → https://github.com/craigoley/remudero/pull/26004 (gate-side merge; run ended handed_off)
+- W1-T20499 → https://github.com/craigoley/remudero/pull/26003 (gate-side merge; run ended handed_off)
+- W1-T20502 → https://github.com/craigoley/remudero/pull/25989 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
+- W1-T20504 → https://github.com/craigoley/remudero/pull/26001 (gate-side merge; run ended handed_off)
+- W1-T20506 → https://github.com/craigoley/remudero/pull/25994 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
+- W1-T20510 → https://github.com/craigoley/remudero/pull/25986 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
+- W1-T20511 → https://github.com/craigoley/remudero/pull/25997 (gate-side merge; run ended handed_off)
 - W1-T4215 → https://github.com/craigoley/remudero/pull/25909 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T4547 → https://github.com/craigoley/remudero/pull/25939 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T6078 → https://github.com/craigoley/remudero/pull/25804 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T6086 → https://github.com/craigoley/remudero/pull/25792 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
-- W1-T8715 → https://github.com/craigoley/remudero/pull/25771 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T9404 → https://github.com/craigoley/remudero/pull/25950 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T9555 → https://github.com/craigoley/remudero/pull/25843 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)
 - W1-T9736 → https://github.com/craigoley/remudero/pull/25812 (ledger-credited gate-side merge (verdictSource=ledger-credit, matched by pr_url); run observed handed_off)

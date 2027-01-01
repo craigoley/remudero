@@ -1249,6 +1249,7 @@ export interface ApprovePrCandidate { // W1-T9161: the PR, and the approve proce
 }
 
 const DRAFT_UNCHANGED = "draft-refused-unchanged";
+const DRAFT_DEPENDENCY_MISSING = "draft-unclean: [draft-dependency-missing]";
 const EMPTY_DRAFT = "[draft-empty] the draft holds no task, so there is nothing to file";
 
 /** Parse a fragment's tasks without requiring `depends_on` to resolve inside it. A schema problem is draft-unclean. */
@@ -1275,20 +1276,25 @@ interface UnobservableDep {
   reason: GhFailureReason;
 }
 
-/** Unmerged dependencies outside the fragment; a sibling dep is exempt, as both land in one PR. W1-T510: an
- *  unreadable one is split into `unobservable`, NEVER claimed as "not merged". */
+/** Outside dependencies that are unmerged, unobservable (W1-T510), or absent from the filing plan. */
 function unmetOutsideDeps(
   basePlan: Plan,
   fragmentPlan: Plan,
   isMerged: MergedResolver,
   depsUnobservable?: (taskId: string) => GhFailureReason | undefined,
-): { unmet: string[]; unobservable: UnobservableDep[] } {
+): { unmet: string[]; unobservable: UnobservableDep[]; missing: string[] } {
   const fragmentIds = new Set(fragmentPlan.tasks.map((t) => t.id));
   const merged = mergedPlan(basePlan, fragmentPlan);
   const pending = fragmentPlan.tasks.flatMap((task) => unmetDependencies(merged, task, isMerged)
     .filter((dep) => !fragmentIds.has(dep))
     .map((depId) => ({ pair: `${task.id}->${depId}`, depId })));
-  return splitUnobservableDeps(pending, depsUnobservable);
+  const { unmet, unobservable } = splitUnobservableDeps(pending, depsUnobservable);
+  const absent = new Set(pending.filter(({ depId }) => !basePlan.byId.has(depId)).map(({ pair }) => pair));
+  return {
+    unmet,
+    unobservable,
+    missing: unmet.filter((pair) => absent.has(pair)),
+  };
 }
 
 function splitUnobservableDeps(
@@ -1637,8 +1643,16 @@ export function classifyProposal(
     reasons.push({ predicate: "lint_clean", detail: `draft-unclean: ${EMPTY_DRAFT}` });
   } else {
     const stampLine = composeStampLine(proposal.id, draft.stampLine, fragment.plan.tasks.map((t) => t.id), ctx.clock);
+    const dependencies = unmetOutsideDeps(ctx.plan, fragment.plan, ctx.isMerged, ctx.depsUnobservable);
+    reasons.push(...dependencyReasons(dependencies));
+    if (dependencies.missing.length > 0) {
+      reasons.push({ predicate: "lint_clean", detail: `${DRAFT_DEPENDENCY_MISSING} ${dependencies.missing.join(", ")} absent from the filing plan` });
+    } else if (proposal.filingRefusal?.reason.includes(DRAFT_DEPENDENCY_MISSING) &&
+      sameFragment(draft.fragmentYaml, proposal.filingRefusal.fragmentYaml)) {
+      // The board can see a catalog entry that the filing plan omitted. Wait here for the redraft the fleet requested.
+      reasons.push({ predicate: "lint_clean", detail: `${DRAFT_DEPENDENCY_MISSING} the refused draft still needs a redraft` });
+    }
     draft = { ...draft, fragmentYaml: verdict.judged, stampLine };
-    reasons.push(...dependencyReasons(unmetOutsideDeps(ctx.plan, fragment.plan, ctx.isMerged, ctx.depsUnobservable)));
     const repoFacts = ctx.draftRepoFacts ?? HARNESS_FACTS;
     verdict.blocking ??= blockingLintMessages(ctx.plan, fragment.plan, lintPlan, repoFacts)
       .filter((message) => !message.includes("[draft-path-missing]"));
@@ -1933,6 +1947,10 @@ function filingRefusalLines(refusal: FilingRefusal | undefined): string[] {
     refusal.fragmentYaml.trim(),
     "",
     "Do not send that draft again; the harness refuses an unchanged one. Read the files the refusal names first.",
+    ...(refusal.reason.includes(DRAFT_DEPENDENCY_MISSING) ? [
+      "Check each missing prerequisite. Keep dependencies that the work still requires and report any you cannot verify.",
+      "Use plan_refs for related work that the new task does not need to wait for.",
+    ] : []),
     "If it says a proof already passes on main, find out which is true: the proof was too weak (the work is still open), or the work",
     "is done. Weak proof: draft the open work with a proof that fails on main. If it names a task that is already filed, draft only",
     "what that task does not cover, and say in the rationale what differs.",

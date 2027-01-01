@@ -54,14 +54,20 @@ const FINDINGS = [
   { path: "src/wiring.ts", symbol: "wiring" },
 ];
 
-test("W1-T4215: a branch removing a symbol main added after the fork is reported", () => {
+test("W1-T20523 criterion 1: finding-named command test asserts exit status and findings; " +
+  "W1-T4215: a branch removing a symbol main added after the fork is reported", () => {
   assert.deepEqual(removedMainAdditions(
     "export const existing = 1;",
     "export const existing = 1; export async function wiring() {}",
     "export const existing = 2;",
     "src/wiring.ts",
   ), ["wiring"]);
-  const report = reportRemovals(fork.main, fork.branch, repo.dir);
+  const command = spawnSync(process.execPath, [join(REPO_ROOT, "scripts/fork-point-removal-report.mjs"), fork.main, fork.branch], {
+    encoding: "utf8",
+    cwd: repo.dir,
+  });
+  assert.equal(command.status, 0, "W1-T4215 finding-named command exits successfully");
+  const report = JSON.parse(command.stdout);
   assert.equal(report.mergeBase, fork.base);
   assert.deepEqual(report.findings, FINDINGS);
   assert.deepEqual(report.unmeasured, []);

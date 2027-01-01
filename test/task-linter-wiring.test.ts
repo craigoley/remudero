@@ -857,7 +857,6 @@ test("W1-T20498 criterion 2: an unavailable before-snapshot reports its message 
   ], {
     cwd: REPO_ROOT,
     encoding: "utf8",
-    timeout: 180_000,
     env: { ...process.env, NODE_TEST_CONTEXT: undefined },
   });
   assert.ifError(child.error);
