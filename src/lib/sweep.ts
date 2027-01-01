@@ -3307,6 +3307,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "reaggregateCiGate"
   | "readSecurityMergeObservation"
   | "readCodeqlWorkflowRuns"
+  | "readApprovalHeldWorkflowCount"
   | "dispatchSecurityMergeProducer"
   | "readMainTip"
   | "readMainRepair"
@@ -5126,6 +5127,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       (path: string) => readJsonImpl(securityMetadataGhArgs(path))),
     readCodeqlWorkflowRuns: (pr) =>
       readJsonImpl(["api", `repos/${owner}/${repo}/actions/workflows/codeql.yml/runs?head_sha=${pr.headSha}&per_page=100`]),
+    readApprovalHeldWorkflowCount: async (pr) => {
+      const body = await readJsonImpl(["api",
+        `repos/${owner}/${repo}/actions/runs?head_sha=${pr.headSha}&status=action_required&per_page=1`]) as
+        { total_count?: unknown } | undefined;
+      const count = body?.total_count;
+      if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) {
+        throw new Error("held workflow run list has no valid total_count");
+      }
+      return count;
+    },
     // W1-T13787: the one write, a dispatch of the trusted producer's own backfill input; the producer decides the status.
     dispatchSecurityMergeProducer: async (pr) => ghRunImpl("gh", ["api", "-X", "POST",
       `repos/${owner}/${repo}/actions/workflows/security-merge-policy.yml/dispatches`, "-f", "ref=main", "-f", `inputs[pr_number]=${pr.prNumber}`]),
@@ -21069,6 +21080,7 @@ export interface SweepDeps {
   dispatchSecurityMergeProducer?: (pr: OpenPrView) => Promise<void>;
   /** W1-T13470 — this head's runs of the CodeQL workflow (`actions/workflows/codeql.yml/runs`), raw. */
   readCodeqlWorkflowRuns?: (pr: OpenPrView) => Promise<unknown>;
+  readApprovalHeldWorkflowCount?: (pr: OpenPrView) => Promise<number>;
   /** W1-T177: optionally re-read one PR before spending a blocked-fixable strike (#388 merged mid-sweep). Only a fresh terminal read stands down; refresh slots ask the broker to revalidate. */
   readLiveState?: (pr: OpenPrView, fresh?: true) => LiveStateResult | Promise<LiveStateResult>;
   /** W1-T15162 — a commit's parent shas in order, from GitHub's own commit record (`git/commits/{sha}`), never
@@ -37183,6 +37195,18 @@ async function runSweepPinned(
                   acted = false;
                   standDownReason = remedied;
                 } else {
+                  if (reason.startsWith("stale-pending —") && deps.readApprovalHeldWorkflowCount) {
+                    let note = "";
+                    try {
+                      const count = await deps.readApprovalHeldWorkflowCount(pr);
+                      if (count > 0) note = `GitHub is holding ${count} workflow${count === 1 ? "" : "s"} for approval. ` +
+                        `Approve them on the [pull request's checks page](${pr.prUrl.replace(/\/$/, "")}/checks).`;
+                    } catch (error) {
+                      const reason = String((error as Error)?.message ?? error);
+                      note = `The list of workflows GitHub holds for approval could not be read: ${reason}.`;
+                    }
+                    if (note) question = { ...question!, question: `${question!.question} ${note}` };
+                  }
                   await deps.escalate(pr, reason, question!);
                   contradictoryEscalated = isContradictory && !recoveryHeld(pr);
                 }
