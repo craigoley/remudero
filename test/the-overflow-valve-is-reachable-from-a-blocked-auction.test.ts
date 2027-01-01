@@ -84,7 +84,7 @@ test("a blocked auction reaches the overflow valve, and only after cash has refu
     // (a) UNBOUNDED TOOLS: cash refuses the surface, so the overflow arm carries it. Before this
     //     task the same spawn raised ProviderCapacityBlockedError with the valve armed and unread.
     const armed = await spawnWorker({
-      cwd: root, prompt: "p", settingsFile, config: cfg(), env: { ANTHROPIC_API_KEY: KEY },
+      cwd: root, prompt: "p", settingsFile, config: cfg({ root }), env: { ANTHROPIC_API_KEY: KEY },
       providerRouting: routing(),
     } as never).catch((e: unknown) => e);
     assert.equal(cashSpawns, 0, "cash cannot serve an unbounded surface, so it must not be handed one");
@@ -94,7 +94,7 @@ test("a blocked auction reaches the overflow valve, and only after cash has refu
     //     overflow arm is never reached — the order is the decision, not an accident.
     cashSpawns = 0;
     await spawnWorker({
-      cwd: root, prompt: "p", settingsFile, config: cfg(), env: { ANTHROPIC_API_KEY: KEY },
+      cwd: root, prompt: "p", settingsFile, config: cfg({ root }), env: { ANTHROPIC_API_KEY: KEY },
       tools: ["Read", "Grep", "Glob", "RunCheck"],
       providerRouting: routing(),
     } as never).catch(() => {});
@@ -104,7 +104,7 @@ test("a blocked auction reaches the overflow valve, and only after cash has refu
     //     nothing else quietly widened.
     cashSpawns = 0;
     const disarmed = await spawnWorker({
-      cwd: root, prompt: "p", settingsFile, config: cfg({ overflow: "none" }), env: {},
+      cwd: root, prompt: "p", settingsFile, config: cfg({ root, overflow: "none" }), env: {},
       providerRouting: routing(),
     } as never).catch((e: unknown) => e);
     assert.equal(blockedByAuction(disarmed), true, "with the valve disarmed a blocked auction must still block");
