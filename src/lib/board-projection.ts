@@ -953,7 +953,6 @@ export function boardFoldCode(): string {
   const parts: unknown[] = [
     createBoardProjection, boardDirtForRow, withoutUnreadFields, readerRow, boardRowFields, internRowStrings, ordCompare, taskKey, prKey, runKey, isHold, isMerge, actedHold,
     windowRules, windowStartOf, currentWindowStart, digestWith, workerEntry, activityEntry, runWorkerRow, utcDayWindowMs, utcWeekWindowMs, setOwnProperty,
-    [...BOARD_SNAPSHOT_PR_STEPS], liveRunSpend,
     HOLD_ENGAGED, HOLD_RELEASED, BOARD_RUN_ACTIVITY_STEP, WORKER_ACTIVITY_STAND_IN_STEP, BOARD_INTERN_MAX_CHARS, BOARD_PROJECTION_VERSION, ALL_RULES, DIGEST_MOD, PLAN_ONLY_REVIEW_MARKER_STEP,
     [...RUN_SPEND_STEPS], [...PLAN_ONLY_STEPS], [...BOARD_CROSS_TASK_STEPS], [...BOARD_UNREAD_STEPS], [...BOARD_ROW_UNREAD_FIELDS], [...BOARD_ROW_PROBE_FIELDS], FIELDS_OF_EVERY_STEP, BOARD_ROW_PASSING_READS,
     ...BOARD_ROW_RETENTION.flatMap((rule) => [rule.reader, rule.steps, rule.fields, rule.kind, rule.window ?? "", rule.key]),
@@ -965,7 +964,7 @@ export function boardFoldCode(): string {
 /** Each numbered word, name or not, in the source of a saved board's code. A test holds this list to that source. */
 export const NUMBERED_IN_SOURCE: ReadonlySet<string> = new Set(["T00", "f0", "sha1", "utf8"]);
 /** A name with a number at its end; not a property's name or an escape, which a bundle leaves alone. */
-export const NUMBERED_WORD = /(?<![\w$.\\])([A-Za-z_$][\w$]*?)\d+(?![\w$])/g;
+export const NUMBERED_WORD = /(?<![\w$\\])(?:(?<=\.\.\.)|(?<!\.))([A-Za-z_$][\w$]*?)\d+(?![\w$])/g;
 
 /** W1-T18969: code without the numbers a bundle adds to names that collide across its modules. OBSERVED 2026-12-25: an
  *  unrelated module's new `digest` turned this file's `digest6` into `digest7`, and core's board was read in full again.
