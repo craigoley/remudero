@@ -931,21 +931,37 @@ async function lintPlanRecheckBase(cwd: string, compared: string, signal?: Abort
   return undefined;
 }
 
-function applyStepRecheck(run: GateRun, summary: Exclude<GateSummary, { unreadable: string }>, step: string): GateRun {
-  const otherSteps = (steps: string[]) => steps.filter((name) => name !== step);
+function applyLintPlanRecheck(run: GateRun, summary: Exclude<GateSummary, { unreadable: string }>): GateRun {
+  const otherSteps = (steps: string[]) => steps.filter((step) => step !== LINT_PLAN_STEP);
   const failedSteps = otherSteps(summary.failedSteps);
   const failedDetail = { ...summary.failedDetail };
-  delete failedDetail[step];
+  delete failedDetail[LINT_PLAN_STEP];
   const environmentLine = { ...summary.environmentLine };
-  delete environmentLine[step];
+  delete environmentLine[LINT_PLAN_STEP];
+  return {
+    ...run, exitCode: failedSteps.length === 0 ? 0 : 1,
+    summary: { ...summary, failedSteps, failedDetail, environmentLine,
+      environmentSteps: otherSteps(summary.environmentSteps ?? []), offlineSteps: otherSteps(summary.offlineSteps ?? []) },
+    stepLog: Array.isArray(run.stepLog) ? run.stepLog.map((record) => record.job === LINT_PLAN_STEP && record.ok === false
+      ? { ...record, ok: true } : record) : run.stepLog,
+  };
+}
+
+function applyConsoleParityRecheck(run: GateRun, summary: Exclude<GateSummary, { unreadable: string }>): GateRun {
+  const otherSteps = (steps: string[]) => steps.filter((name) => name !== CONSOLE_PARITY_STEP);
+  const failedSteps = otherSteps(summary.failedSteps);
+  const failedDetail = { ...summary.failedDetail };
+  delete failedDetail[CONSOLE_PARITY_STEP];
+  const environmentLine = { ...summary.environmentLine };
+  delete environmentLine[CONSOLE_PARITY_STEP];
   return {
     ...run, exitCode: failedSteps.length === 0 ? 0 : 1,
     summary: { ...summary, failedSteps, failedDetail, environmentLine,
       environmentSteps: otherSteps(summary.environmentSteps ?? []), offlineSteps: otherSteps(summary.offlineSteps ?? []) },
     stepLog: Array.isArray(run.stepLog) ? run.stepLog.map((record) => {
       if (record.ok !== false) return record;
-      if (record.job === step) return { ...record, ok: true };
-      if (record.phase !== "ci-checks" || !Array.isArray(record.failed) || !record.failed.includes(step)) return record;
+      if (record.job === CONSOLE_PARITY_STEP) return { ...record, ok: true };
+      if (record.phase !== "ci-checks" || !Array.isArray(record.failed) || !record.failed.includes(CONSOLE_PARITY_STEP)) return record;
       const failed = otherSteps(record.failed);
       return { ...record, failed, ok: failed.length === 0 };
     }) : run.stepLog,
@@ -1007,7 +1023,7 @@ export function defaultRunGate(
         if (base && !stopped()) {
           const passed = await launch(process.execPath, [...LINT_PLAN_ARGS, "--base", base])
             .then(() => true, () => false);
-          if (passed && !stopped()) result = applyStepRecheck(result, summary, LINT_PLAN_STEP);
+          if (passed && !stopped()) result = applyLintPlanRecheck(result, summary);
         }
       }
       // A launcher failure can leave parity without a ratchet verdict. Ask only that check again, in the same sandbox.
@@ -1020,7 +1036,7 @@ export function defaultRunGate(
           () => false, // The original failure stands when the check still fails or cannot run.
         );
         if (passed && !stopped()) {
-          const recovered = applyStepRecheck(result, current, CONSOLE_PARITY_STEP);
+          const recovered = applyConsoleParityRecheck(result, current);
           const verdict = classifyGateRun(recovered, 0);
           const light = recovered.stepLog && deriveLightGate(recovered.stepLog, verdict, true);
           if (!lightMode || lightGateVerdict(verdict, light).kind !== "unmeasured") {
