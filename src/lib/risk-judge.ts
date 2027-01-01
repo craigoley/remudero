@@ -770,6 +770,23 @@ function secondLookLines(firstHigh: RiskJudgeChange["firstHigh"], factsShown = f
   ];
 }
 
+/** What `checks_state` says for a head judged beside its checks. */
+export const CHECKS_STILL_RUNNING = "still running; this head merges only if every required check passes";
+
+/** W1-T20657 — of 48 stops in three days, 19 counted unfinished checks as a fault, while the head cannot merge before they pass. */
+function runningChecksLines(input: RiskJudgeInput): string[] {
+  if (input.gatesState.checks_state !== CHECKS_STILL_RUNNING) return [];
+  return [
+    ``,
+    `CHECKS THAT STILL RUN ARE NEUTRAL: checks_state above is the normal state of a head that is`,
+    `judged beside its checks, and the head cannot merge until every required check passes. Do not`,
+    `count it against the change: it does not make the gates state concerning, and it is no reason`,
+    `for high or for a lower RISK_CONFIDENCE. Do not count it for the change either: nothing has`,
+    `passed yet. Everything else counts as always: a review that did not succeed, drift from the`,
+    `plan, an unusual change, or a fault in what you were shown.`,
+  ];
+}
+
 function riskJudgeGateConsequenceLines(input: RiskJudgeInput): string[] {
   if (!("gate_finding" in input.gatesState)) return [];
   return [
@@ -1076,6 +1093,7 @@ export function buildRiskJudgePrompt(input: RiskJudgeInput): string {
     ...(safeInput.measurement === undefined ? [] : [``, measurementNote(safeInput.measurement), ...measurementData(safeInput.measurement)]),
     ``,
     renderRecord("GATES STATE", safeInput.gatesState),
+    ...runningChecksLines(safeInput),
     ``,
     renderRecord("PLAN CONTEXT", safeInput.planContext),
     ``,
