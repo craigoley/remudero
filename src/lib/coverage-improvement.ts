@@ -539,7 +539,20 @@ export function fetchMergedCoverageArtifact(deps: FetchMergedCoverageArtifactDep
       const runs = ghJson(workflowRunsForHeadRestArgs(deps.owner, deps.repo, pr.headSha));
       const workflowRunId = completedAggregatorRunId(
         runs,
-        (runId) => ghJson(workflowJobsForRunRestArgs(deps.owner, deps.repo, runId)),
+        (runId) => {
+          const args = workflowJobsForRunRestArgs(deps.owner, deps.repo, runId);
+          let retried = false;
+          for (;;) {
+            try {
+              return ghJson(args);
+            } catch (error) {
+              const stderr = String((error as { stderr?: string | Buffer } | null)?.stderr ?? "");
+              if (retried || !/^gh: .* \(HTTP 502\)$/m.test(stderr)) throw error;
+              // A gateway error on this GET may clear on the next paced read.
+              retried = true;
+            }
+          }
+        },
         aggregatorJobName,
       );
       if (workflowRunId === undefined) continue;
