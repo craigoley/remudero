@@ -268,6 +268,8 @@ if [ -n "$INSTANCE_NAME" ]; then
       project|github_repo|retired|primary) : ;;
       # W1-T18239: where the instance's daemon files its escalations (src/lib/plan-destination.ts); no host step reads it.
       escalation_repository) : ;;
+      # W1-T9404: optional, and only a recycle applies it (deploy/recycle-container.sh).
+      malloc_arena_max) : ;;
       *) echo "install-host-units: FATAL -- unknown field '${key}' in instance '${INSTANCE_NAME}'." >&2; exit 2 ;;
     esac
   done <<EOF
