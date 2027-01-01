@@ -339,7 +339,7 @@ test("W1-T14005 criterion 1: on the upgrade, a late row origin/main routed only 
 test("W1-T14005 criterion 2: events origin/main routed without a key count once per event, as on origin/main, and the upgrade adds one per late row", async (t) => {
   const root = tmp(t);
   const book = rowsAt();
-  // Two late hand builds of one class on one file: origin/main routed both on every pass, keyless (every 10 minutes here).
+  // Two late reviews of one class: origin/main routed both on every pass, keyless (every 10 minutes here).
   const a = controlRow("pr#16240@4dcacfa5e", NOW - 10 * DAY);
   const b = controlRow("pr#16240@17cfcb412", NOW - 9 * DAY);
   book.add(a, NOW - 3 * HOUR);
