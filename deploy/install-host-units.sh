@@ -1929,9 +1929,16 @@ $(render_parked_tick)
 $(render_watchdog_deploy_deadline)
 
 # Serialize the timer, boot and exit-trigger paths before observing or replacing the daemon.
+lock_started_s="\$(date +%s)"
 exec 9>"${LAUNCHER}.lock"
 flock 9
+lock_acquired_s="\$(date +%s)"
 if [ "\${1:-}" = --exit-event ]; then
+  lock_wait_s=\$((lock_acquired_s - lock_started_s))
+  if [ "\$lock_wait_s" -ge 1 ]; then
+    printf '%s exit-event lock-wait-s=%s id=%s\n' \\
+      "\$(date -u +%Y-%m-%dT%H:%M:%SZ)" "\$lock_wait_s" "\${2:-}" >> "\$REVIVAL_LOG" 2>/dev/null || true
+  fi
   # Docker increments RestartCount before emitting die, even for its pending last retry.
   # Only an exited container qualifies. Use the event ID so an old event cannot revive a replacement.
   [ -n "\${2:-}" ] || exit 0
