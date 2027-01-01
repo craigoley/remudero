@@ -1766,7 +1766,7 @@ function lastAlertPollIso(lines: readonly string[], repository: string): string 
   return last;
 }
 
-export type ReviewAdmissionGate = ((reviewClass?: "review" | "plan-review") => boolean) & {
+export type ReviewAdmissionGate = ((reviewClass?: "review" | "plan-review", outboxBeforePost?: boolean) => boolean) & {
   workerAdmissionHold?: (kind?: "review") => string | undefined;
   restartDecided?: () => boolean;
   /** W1-T18194: a due restart is deferred, so the pass starts no draft batch that would hold it longer. */
@@ -3077,9 +3077,12 @@ export function isRepairTurnDisposition(disposition: string): boolean {
   return disposition === "blocked-fixable" || disposition === "conflicted";
 }
 
-/** W1-T9808: a latched restart's admission predicate. A call without `surface` is a probe: no hold row, no count. */
+/** W1-T9808: a latched restart's admission predicate. A call without `surface` is a probe: no hold row, no count.
+ * W1-T12275: `outboxBeforePost` says the review writes its outbox entry before it posts, so the next boot settles it if the
+ * exit cuts it. Only such a review is admitted past the deadline once the drain of the exit has begun. */
 export type RestartAdmission = ((
   kind: "review" | "plan-review" | "fix-dispatch" | "dispatch-refill", surface?: "light" | "light-refill" | "full-sweep", lengthMs?: number,
+  outboxBeforePost?: boolean,
 ) => boolean) & { readonly heldBy?: string; readonly recycleWait?: true;
   /** W1-T19780: a restart is decided, not only likely, so a pass starts no question a restart would have to wait for. */
   readonly decided?: true };
@@ -3447,7 +3450,8 @@ export function startInterphaseReviewClock(
             log("daemon.review_clock.held", { trigger, ...scopeTag, detail: paused, reason: "recycle_pause" });
             continue;
           }
-          if (passAdmit && !passAdmit("review") && !passAdmit("plan-review")) {
+          // The pass asks again for each review; here it is enough that one with an outbox entry may start.
+          if (passAdmit && !passAdmit("review", undefined, undefined, true) && !passAdmit("plan-review", undefined, undefined, true)) {
             held += 1;
             if (repairTurnDue) holdRepairTurn("restart_latch", passAdmit.heldBy);
             continue;
@@ -3872,8 +3876,7 @@ function recycleWaitPassAdmission(
   }
   if (recycle === undefined || (!recycle("review") && !recycle("plan-review"))) return undefined;
   if (admit === undefined) return recycle;
-  const both = (kind: Parameters<RestartAdmission>[0], surface?: Parameters<RestartAdmission>[1], lengthMs?: number): boolean =>
-    admit(kind, surface, lengthMs) && recycle(kind, surface, lengthMs);
+  const both = (...args: Parameters<RestartAdmission>): boolean => admit(...args) && recycle(...args);
   return Object.assign(both, { recycleWait: true as const, heldBy: admit.heldBy ?? recycle.heldBy });
 }
 
@@ -4327,8 +4330,8 @@ async function runGatedSweep(
     log("daemon.sweep.started", { bound_ms: bound.boundMs, bound_basis: bound.basis, samples: bound.samples });
     // W1-T15427 (#21395 review): a top-of-tick pass carries no latch, so a signal drain closes it here too.
     const latched = (): RestartAdmission | undefined => signalAdmissionHolds.get(deps) ?? latchedAdmission?.();
-    const continueReviewAdmissions = ((reviewClass: "review" | "plan-review" = "review") => deps.checkStop?.() === undefined &&
-      deps.checkPause?.() === undefined && latched()?.(reviewClass, "full-sweep") !== false && !heldForOverdueRestart(deps, reviewClass) &&
+    const continueReviewAdmissions = ((reviewClass: "review" | "plan-review" = "review", outboxBeforePost?: boolean) => deps.checkStop?.() === undefined &&
+      deps.checkPause?.() === undefined && latched()?.(reviewClass, "full-sweep", undefined, outboxBeforePost) !== false && !heldForOverdueRestart(deps, reviewClass) &&
       !heapHoldWhileLatched(deps, "full-sweep", log)) as ReviewAdmissionGate;
     const workerAdmissionHold = (kind?: "review"): string | undefined => {
       const signalHold = signalAdmissionHolds.get(deps);
@@ -7651,13 +7654,15 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       likely_pressure: freshnessLikelyFraction * restartBounds().threshold.value });
     return false;
   };
-  const restartAdmission: RestartAdmission = (kind, surface, candidateMs) => {
+  const restartAdmission: RestartAdmission = (kind, surface, candidateMs, outboxBeforePost) => {
     if (restartWindow === undefined) return likelyRestartAdmission(kind, surface, candidateMs);
     const lengthMs = kind === "dispatch-refill" ? candidateMs : restartWindow.lengths[kind];
     if (lengthMs === undefined) return true;
     const leftMs = restartWindow.deadlineMs - daemonClock.now();
     if (leftMs > lengthMs) return true;
-    if (leftMs < 0 && !restartWindow.exitDrainBegun && kind !== "fix-dispatch" && kind !== "dispatch-refill") {
+    // W1-T12275: once the drain of the exit has begun, the exit can cut a review between its post and its row. The next boot
+    // settles that review from its outbox entry, so one that writes the entry first is admitted and any other stays held.
+    if (leftMs < 0 && (!restartWindow.exitDrainBegun || outboxBeforePost === true) && kind !== "fix-dispatch" && kind !== "dispatch-refill") {
       if (!restartWindow.holdEnded) log("daemon.restart_hold_ended", { kind, ...(surface === undefined ? {} : { surface }),
         since_latch_ms: Math.max(0, daemonClock.now() - restartWindow.latchAtMs), past_deadline_ms: -leftMs,
         waits_for: daemonDrainInventory().map(({ what, kind: work, phase }) => ({ what, kind: work, phase })) });
