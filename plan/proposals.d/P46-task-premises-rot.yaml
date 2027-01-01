@@ -11,6 +11,7 @@
 # R162: W1-T18881 (#25431) was filed on the premise that production never names ops records. Its recon and fix rounds find that
 # false on main and in conflict with W1-T17635, and ask that the task be retired or redesigned. W1-T19954 (#25496) now tells
 # a builder to refuse a criterion as premise-rotted when another task already did the work; nothing checks before dispatch.
+# R163: the operator ruled to keep the ops landing, despite W1-T18881's premise being false on main.
 id: P46
 title: 'Task premises rot between filing and dispatch, and nothing re-checks them'
 status: open
