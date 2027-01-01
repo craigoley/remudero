@@ -15,6 +15,9 @@ const { countCommentLines } = await import(COMMENT_LOAD_SCRIPT) as {
   countCommentLines: (text: string, path: string) => { comments: number; code: number };
 };
 
+const SOURCE_PATH = "src/lib/ci-parity.ts";
+const readCiParity = () => readFileSync(join(REPO_ROOT, SOURCE_PATH), "utf8");
+
 // Fingerprint token kinds, raw literal contents and preceding line breaks (ASI), including types.
 function executableTokens(source: string): Array<[SyntaxKind, string, boolean]> {
   const scanner = createScanner(true, undefined, source);
@@ -46,7 +49,7 @@ test("W1-T10969: comment compression preserves executable code", () => {
     assert.notDeepEqual(executableTokens(control), executableTokens(control.replace(before, after)));
   }
   assert.notDeepEqual(executableTokens("return value"), executableTokens("return\nvalue"));
-  const source = readFileSync(join(REPO_ROOT, "src/lib/ci-parity.ts"), "utf8");
+  const source = readCiParity();
   const { comments } = countCommentLines(source, "src/lib/ci-parity.ts");
   const before = compressionPinBase("src/lib/ci-parity.ts", import.meta.url);
   if (before === undefined) return;
@@ -58,8 +61,8 @@ test("W1-T10969: comment compression preserves executable code", () => {
 });
 
 test("W1-T12346: comment compression preserves executable code", () => {
-  const sourcePath = "src/lib/ci-parity.ts";
-  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  const sourcePath = SOURCE_PATH;
+  const source = readCiParity();
   const { comments } = countCommentLines(source, sourcePath);
   let before = compressionPinBase(sourcePath, import.meta.url);
   // This pin file already exists: the shared helper activates only for ADDED files. Compare
@@ -78,4 +81,19 @@ test("W1-T12346: comment compression preserves executable code", () => {
     "all PR-base executable tokens, literals and line-break boundaries must remain unchanged");
   assert.ok(comments < countCommentLines(before, sourcePath).comments,
     "comment lines decrease from the PR base");
+});
+
+test("W1-T20548: comment compression preserves executable code", () => {
+  const before = compressionPinBase(SOURCE_PATH, import.meta.url);
+  if (before === undefined) return;
+  const source = readCiParity();
+  assertSameTokens(executableTokens(source), executableTokens(before), "the executable tokens must match the PR base");
+  assert.ok(countCommentLines(source, SOURCE_PATH).comments < countCommentLines(before, SOURCE_PATH).comments,
+    "comment lines must decrease from the PR base");
+});
+
+test("W1-T20548: the compressed file keeps its executable tokens", () => {
+  const before = compressionPinBase(SOURCE_PATH, import.meta.url);
+  if (before === undefined) return;
+  assertSameTokens(executableTokens(readCiParity()), executableTokens(before), "the executable tokens must match the PR base");
 });

@@ -14,16 +14,12 @@
 # configuration, not the run.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
 # identifier is a proposed name, so a remedy shipped under another name must update this record.
-# R163: of 298 implement verdict rows in G-17's table, 281 name a GPT model and 16 a Claude model, while the burn table prints
-# opus 98 runs, sonnet 87, 15 unresolved and no GPT row.
-# R164: of 315 implement verdict rows in G-17's table, 289 name a GPT model, 22 a Claude model and 4 none, while the burn table prints opus 98
-# runs, sonnet 84, 20 unresolved and no GPT row.
-# R166: of 328 implement verdict rows in G-17's table, 294 name a GPT model, 31 a Claude model and 3 none, while the burn table prints opus 99
-# runs, sonnet 74, 27 unresolved and no GPT row.
-# R167: of 347 implement verdict rows in G-17's table, 312 name a GPT model, 33 a Claude model and 2 none, while the burn table prints opus 95
-# runs, sonnet 76, haiku 1, 29 unresolved and no GPT row.
+# R163 to R167 each read the same contradiction; git holds them.
+# Repaired by W1-T20505 (#26028). R173 is the first gather with it: the table prints three GPT models (105 of 201 runs) and puts the 67 runs with no
+# recorded model under `unattributed`. R173 also replaced the falsifier. The constant W1-T20505 named, UNATTRIBUTED_MODEL, was in src/lib/retro.ts
+# before the repair, so it could not show that the repair had landed. P114 is what the repaired table made visible.
 id: P105
 title: 'The weekly-burn table names the model the mount table would route, not the model that ran'
-status: open
-falsifier: 'grep: observedRunModel in src/lib/retro.ts'
-source: 'R162 mint'
+status: adopted
+falsifier: 'unit test: W1-T20505 criterion 1: a run is grouped by its recorded model despite a different mount route'
+source: 'R162 mint; shipped W1-T20505 #26028'

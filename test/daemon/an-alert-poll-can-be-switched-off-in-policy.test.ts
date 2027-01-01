@@ -4,7 +4,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
-import { decideAlertPoll, runDaemon, type AlertPollInputs, type DaemonDeps } from "#src/lib/daemon.js";
+import { decideAlertPoll, runDaemon, type DaemonDeps } from "#src/lib/daemon.js";
 import { loadPlan } from "#src/lib/plan.js";
 import { readLedgerLines } from "#src/lib/status.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
@@ -26,7 +26,7 @@ function fixture(t: TestContext) {
 }
 
 /** One idle tick of the real loop, which stops at its first sleep; `alertPollEnabled` is passed only when given. */
-async function idleTick(f: ReturnType<typeof fixture>, enabled: boolean | undefined) {
+async function idleTick(f: ReturnType<typeof fixture>, enabled: boolean | undefined, lastPollIso?: string) {
   const rows: Array<Record<string, unknown>> = [];
   let polls = 0;
   let stop = false;
@@ -38,7 +38,9 @@ async function idleTick(f: ReturnType<typeof fixture>, enabled: boolean | undefi
     runOne: async () => { throw new Error("nothing is runnable"); },
     sleep: async () => { stop = true; },
     inboxResponder: f.inboxResponder,
-    readLedgerLines: () => [],
+    readLedgerLines: () => lastPollIso === undefined ? [] : [
+      JSON.stringify({ ts: lastPollIso, step: "ops.alert_poll", repo: TARGET, sources_read: 3 }),
+    ],
     alertPoll: async () => { polls++; return { state: "ok", sources_read: 3 } as never; },
     ...(enabled === undefined ? {} : { alertPollEnabled: enabled }),
   } as DaemonDeps, { laneCount: 1 });
@@ -57,16 +59,21 @@ test("W1-T16426 criterion 7: an enabled alert poll fires on the first idle tick 
   }
 });
 
-test("W1-T16426 criterion 8: decideAlertPoll with enabled true or absent matches the pre-switch decision", () => {
+test("W1-T20521 criterion 1: criterion 8 drives true and absent alertPollEnabled through runDaemon for prior-poll cases", async (t) => {
   const base = { idle: true, now: NOW, minIntervalMinutes: 360 };
   const marks = [undefined, new Date(NOW.getTime() - 7 * 3_600_000).toISOString(), new Date(NOW.getTime() - 3_600_000).toISOString(), "not a date"];
   for (const lastPollIso of marks) {
-    // Before the switch the daemon passed a literal `enabled: true`; with the row on or absent it still does.
+    // Before the switch the daemon passed a literal `enabled: true`.
     const before = decideAlertPoll({ ...base, enabled: true, lastPollIso });
-    const fromDeps = (alertPollEnabled: boolean | undefined): AlertPollInputs =>
-      ({ ...base, enabled: alertPollEnabled ?? true, lastPollIso });
-    assert.deepEqual(decideAlertPoll(fromDeps(true)), before, String(lastPollIso));
-    assert.deepEqual(decideAlertPoll(fromDeps(undefined)), before, String(lastPollIso));
+    for (const enabled of [true, undefined]) {
+      const f = fixture(t);
+      const fromDaemon = await idleTick(f, enabled, lastPollIso);
+      const context = `alertPollEnabled ${String(enabled)}, lastPollIso ${String(lastPollIso)}`;
+      assert.equal(fromDaemon.idle, true, `positive control: the tick was idle; ${context}`);
+      assert.equal(fromDaemon.polls, Number(before.fire), context);
+      assert.equal(fromDaemon.alertRows.length, Number(before.fire), context);
+      if (before.fire) assert.equal(fromDaemon.alertRows[0]!.repo, TARGET, context);
+    }
   }
   assert.deepEqual(decideAlertPoll({ ...base, enabled: true, lastPollIso: undefined }), { fire: true, reason: "no prior poll recorded — first run" });
   assert.equal(decideAlertPoll({ ...base, enabled: false, lastPollIso: undefined }).fire, false);

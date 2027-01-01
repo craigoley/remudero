@@ -9,10 +9,10 @@
 import { spawn as spawnProcess, type ChildProcessWithoutNullStreams } from "node:child_process";
 import { createHash } from "node:crypto";
 import {
-  chmodSync, closeSync, constants as fsConstants, existsSync, fstatSync, lstatSync, mkdtempSync, openSync, readdirSync,
-  readFileSync, readlinkSync, renameSync, rmSync, unlinkSync, writeFileSync,
+  chmodSync, closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, lstatSync, mkdtempSync, openSync,
+  readdirSync, readFileSync, readlinkSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync,
 } from "node:fs";
-import { hostname } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { redactedAccountLabel } from "./account-usage.js";
 import { systemClock, type Clock } from "./clock.js";
@@ -22,6 +22,7 @@ import { sharedClaudeCredentialDir } from "./worker-home.js";
 import { boundChildByLoopTime } from "./loop-bounded-child.js";
 
 const LOGIN_PREFIX = ".codex-login-";
+const PROOF_PREFIX = "rmd-codex-proof-";
 const LOGIN_ENTRY = /^(\.codex-login-[A-Za-z0-9]{6})(\..+)?$/;
 const OWNER_FILE = "rmd-login-owner.json";
 /** PRIMARY CONTROL: a login folder this old outlived any session (10 minutes) and any install, so it is removed. */
@@ -268,12 +269,29 @@ export interface CodexInstallPorts {
   codexBin?: string;
   clock?: Clock;
   readAccount?: typeof readCodexAccount;
+  scratchRoot?: string;
+  /** Runs after the atomic write, before checking for a competing Codex rewrite. */
+  afterInstall?: (file: string) => void;
   report?: (line: string) => void;
 }
 
 /** Daemon: one pass over the login requests. The claim is a rename, so one daemon of the host installs each. */
 export async function installCodexLogins(ports: CodexInstallPorts): Promise<void> {
   const clock = ports.clock ?? systemClock;
+  const scratchRoot = ports.scratchRoot ?? tmpdir();
+  try {
+    for (const name of existsSync(scratchRoot) ? readdirSync(scratchRoot) : []) {
+      if (!name.startsWith(PROOF_PREFIX)) continue;
+      const dir = join(scratchRoot, name);
+      const stat = lstatSync(dir, { throwIfNoEntry: false });
+      if (stat?.isDirectory() && clock.now() - stat.mtimeMs > CODEX_LOGIN_LEFTOVER_MS) {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    }
+  } catch (error) {
+    void error; // deliberate: cleanup errors quote paths; leave scratch for a later pass and keep installing logins.
+    (ports.report ?? console.error)("codex-login: scratch cleanup failed; see installCodexLogins test/routing/the-leftover-proof-folder-is-removed-by-the-install-pass.test.ts");
+  }
   const parent = loginParent(ports.realHome);
   sweepCodexLogins(ports.realHome, clock);
   if (!existsSync(parent) || !existsSync(ports.codexHome)) return; // no Codex mount here: another daemon takes it
@@ -309,18 +327,30 @@ async function installClaimed(dir: string, ports: CodexInstallPorts, clock: Cloc
   }
   const staged = readStagedSignIn(dir);
   if (staged === undefined) return "staged-sign-in-invalid";
+
+  const scratch = mkdtempSync(join(ports.scratchRoot ?? tmpdir(), PROOF_PREFIX));
+  try {
+    chmodSync(scratch, 0o700);
+    writeFileSync(join(scratch, "auth.json"), staged, { mode: 0o600 });
+    const config = join(ports.codexHome, "config.toml");
+    if (statSync(config, { throwIfNoEntry: false })?.isFile()) copyFileSync(config, join(scratch, "config.toml"));
+    const account = await (ports.readAccount ?? readCodexAccount)({
+      bin: ports.codexBin ?? "codex", args: ["app-server", "--listen", "stdio://"], env: { ...inheritedEnvironment(), CODEX_HOME: scratch },
+    });
+    if (account === undefined) return "account-unread";
+    if (account.key !== request.account) return "old-sign-in";
+  } finally {
+    rmSync(scratch, { recursive: true, force: true });
+  }
+
   const file = join(ports.codexHome, "auth.json");
   const before = existsSync(file) ? readFileSync(file) : undefined;
   let refusal: CodexInstallRefusal | undefined = "install-failed";
+  writeAtomic(file, staged, { mode: 0o600 });
   try {
-    writeAtomic(file, staged, { mode: 0o600 });
-    if (!readFileSync(file).equals(staged)) return refusal = "old-sign-in";
-    const account = await (ports.readAccount ?? readCodexAccount)({
-      bin: ports.codexBin ?? "codex", args: ["app-server", "--listen", "stdio://"], env: { ...inheritedEnvironment(), CODEX_HOME: ports.codexHome },
-    });
+    ports.afterInstall?.(file);
     if (!isSameLogin(readFileSync(file), staged)) return refusal = "old-sign-in";
-    if (account === undefined) return refusal = "account-unread";
-    return refusal = account.key === request.account ? undefined : "old-sign-in";
+    return refusal = undefined;
   } finally {
     if (refusal !== undefined && existsSync(file) && isSameLogin(readFileSync(file), staged)) {
       if (before === undefined) rmSync(file, { force: true });

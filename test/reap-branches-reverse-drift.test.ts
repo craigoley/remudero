@@ -1,7 +1,7 @@
 /**
  * W1-T2226 — THE BRANCH-GUARD DRIFT ALARM COMPARES IN ONE DIRECTION FROM ONE ENUMERATION.
  *
- * `reapBranchesCommand`'s existing drift alarm (`plan.undeclaredGuards`, W1-T447) only ever asks
+ * `reapBranchesCommandAsync`'s existing drift alarm (`plan.undeclaredGuards`, W1-T447) only ever asks
  * its question about branches that still exist on origin, because `facts = names.map(...)` is
  * built from the REMOTE listing. That is one blind spot at each end: a citation naming a branch
  * that has since been deleted never enumerates (it was never in `names`), and a declaration that
@@ -21,7 +21,7 @@ import { DECLARED_BRANCH_GUARDS_FILE } from "#src/lib/branch-reaper.js";
 import {
   DECLARED_BRANCH_GUARDS,
   planReverseBranchDrift,
-  reapBranchesCommand,
+  reapBranchesCommandAsync,
   type BranchCitationHit,
 } from "#src/run-task.js";
 
@@ -125,7 +125,7 @@ test("a declared branch that is legitimately absent from the remote is not repor
 
 // ── CRITERION 6: an unreadable declaration-span source excludes nothing, rather than aborting ─
 
-test("a readFile failure while locating the declaration block degrades to no exclusion, not a crash", () => {
+test("a readFile failure while locating the declaration block degrades to no exclusion, not a crash", async () => {
   const exec = (cmd: string, args: string[]): string => {
     if (args[0] === "ls-remote") return "a1\trefs/heads/main\n";
     if (args[0] === "merge-base") return "";
@@ -149,7 +149,7 @@ test("a readFile failure while locating the declaration block degrades to no exc
   console.error = () => {};
   let code: number;
   try {
-    code = reapBranchesCommand([], { exec, readFile });
+    code = await reapBranchesCommandAsync([], { exec, readFile });
   } finally {
     console.log = realLog;
     console.error = realErr;
@@ -163,8 +163,8 @@ test("a readFile failure while locating the declaration block degrades to no exc
 
 // ── CRITERION 5: the report changes what is REPORTED, never what is deleted or withheld ──────
 
-test("the set of branches deleted and the set withheld are unchanged by the added report", () => {
-  const runWithCitationGrep = (citationRaw: string): { code: number; out: string[] } => {
+test("the set of branches deleted and the set withheld are unchanged by the added report", async () => {
+  const runWithCitationGrep = async (citationRaw: string) => {
     const exec = (cmd: string, args: string[]): string => {
       if (args[0] === "ls-remote") return "a1\trefs/heads/main\nb2\trefs/heads/gone-to-main\nc3\trefs/heads/held-branch\n";
       if (args[0] === "merge-base") {
@@ -184,7 +184,7 @@ test("the set of branches deleted and the set withheld are unchanged by the adde
     console.error = () => {};
     let code: number;
     try {
-      code = reapBranchesCommand([], { exec });
+      code = await reapBranchesCommandAsync([], { exec });
     } finally {
       console.log = realLog;
       console.error = realErr;
@@ -194,10 +194,10 @@ test("the set of branches deleted and the set withheld are unchanged by the adde
 
   // Run A: the citation scan finds every declared name cited outside the block, plus nothing
   // extra — no reverse drift of either kind.
-  const clean = runWithCitationGrep(DECLARED_BRANCH_GUARDS.map((n) => `src/run-task.ts:1:${n}`).join("\n"));
+  const clean = await runWithCitationGrep(DECLARED_BRANCH_GUARDS.map((n) => `src/run-task.ts:1:${n}`).join("\n"));
   // Run B: the SAME remote/PR/merge-base facts, but the citation scan ALSO turns up a dangling
   // citation (a deleted branch's name, still mentioned somewhere) — pure reverse-drift noise.
-  const withDangling = runWithCitationGrep(
+  const withDangling = await runWithCitationGrep(
     [...DECLARED_BRANCH_GUARDS.map((n) => `src/run-task.ts:1:${n}`), "src/lib/dispatch-claim.ts:9:run-W1-T99-1700000000000"].join(
       "\n",
     ),
@@ -222,7 +222,7 @@ test("the set of branches deleted and the set withheld are unchanged by the adde
 
 // ── The span is read from the file that really declares the guards ─────────────────────────────
 
-test("a declared guard cited only inside its own declaration block is reported as an orphan", () => {
+test("a declared guard cited only inside its own declaration block is reported as an orphan", async () => {
   const orphan = "heartbeat-mini";
   // The declaring file's text, as the reaper reads it: the guard's only citation is its own line 3.
   const declaringText = ["// fixture", "export const DECLARED_BRANCH_GUARDS: readonly string[] = [", `  "${orphan}",`, "];", ""].join("\n");
@@ -250,7 +250,7 @@ test("a declared guard cited only inside its own declaration block is reported a
   console.error = (...a: unknown[]) => void errors.push(a.map(String).join(" "));
   let code: number;
   try {
-    code = reapBranchesCommand([], { exec, readFile });
+    code = await reapBranchesCommandAsync([], { exec, readFile });
   } finally {
     console.log = realLog;
     console.error = realErr;

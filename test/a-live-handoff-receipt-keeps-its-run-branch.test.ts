@@ -5,7 +5,7 @@ import { test } from "node:test";
 import { pendingWorkerBoundaryHandoffs, handoffReceiptsToCarry } from "#src/lib/daemon.js";
 import { rotateLedger } from "#src/lib/ledger.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
-import { DECLARED_BRANCH_GUARDS, reapBranchesCommand, restoreBoundaryCheckpoint, runTask } from "#test/helpers/run-task-test.js";
+import { DECLARED_BRANCH_GUARDS, reapBranchesCommandAsync, restoreBoundaryCheckpoint, runTask } from "#test/helpers/run-task-test.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 const taskId = "W1-T8503";
@@ -15,7 +15,7 @@ const receipt = (headSha = sha) => ({ task_id: taskId, step: "verdict", verdict:
   reason: "freshness_yield", branch, head_sha: headSha });
 const lines = (rows: Record<string, unknown>[]) => rows.map((row) => JSON.stringify(row));
 
-function reap(rows: Record<string, unknown>[], unreadable: boolean | "denied" | "missing" | "unconfigured" = false, prState = "none", prune = true, creditRows?: Record<string, unknown>[]) {
+async function reap(rows: Record<string, unknown>[], unreadable: boolean | "denied" | "missing" | "unconfigured" = false, prState = "none", prune = true, creditRows?: Record<string, unknown>[]) {
   const repo = gitRepo();
   const ledgerPath = join(repo.dir, "ledger.ndjson");
   const creditLedgerPath = join(repo.dir, "credit.ndjson");
@@ -41,7 +41,7 @@ function reap(rows: Record<string, unknown>[], unreadable: boolean | "denied" | 
     return "";
   };
   try {
-    reapBranchesCommand(prune ? ["--prune"] : [], { exec, root: repo.dir, quiet: true, ownerRepo: { owner: "fixture", repo: "fixture" },
+    await reapBranchesCommandAsync(prune ? ["--prune"] : [], { exec, root: repo.dir, quiet: true, ownerRepo: { owner: "fixture", repo: "fixture" },
       ledgerPath: unreadable === "unconfigured" ? undefined : ledgerPath,
       creditLedgerPath: unreadable === true ? repo.dir : unreadable === "missing" ? join(repo.dir, "missing.ndjson") : creditRows === undefined ? undefined : creditLedgerPath,
       readFile: unreadable === "denied" ? (path) => {
@@ -54,9 +54,9 @@ function reap(rows: Record<string, unknown>[], unreadable: boolean | "denied" | 
   } finally { repo.cleanup(); }
 }
 
-test("W1-T8503: the branch reap keeps a run branch a live handoff receipt names", () => {
+test("W1-T8503: the branch reap keeps a run branch a live handoff receipt names", async () => {
   for (const state of ["none", "merged", "closed"]) for (const step of ["verdict", "run.freshness_handoff"]) for (const prune of [false, true]) {
-    const result = reap([{ ...receipt(), step }], false, state, prune);
+    const result = await reap([{ ...receipt(), step }], false, state, prune);
     assert.deepEqual(result.report.kept_handoff_receipt_branches, [branch]);
     assert.equal(result.report.deletable, 2, "dry run and prune report the same protected manifest");
     assert.equal(result.deleted.includes(branch), false);
@@ -65,9 +65,9 @@ test("W1-T8503: the branch reap keeps a run branch a live handoff receipt names"
   }
 });
 
-test("W1-T8503: an unreadable ledger keeps every run-shaped head", () => {
+test("W1-T8503: an unreadable ledger keeps every run-shaped head", async () => {
   for (const failure of [true, "denied"] as const) for (const state of ["none", "merged", "closed"]) for (const prune of [false, true]) {
-    const result = reap([], failure, state, prune);
+    const result = await reap([], failure, state, prune);
     const kept = [...result.report.kept_handoff_receipt_branches, ...result.report.kept_reversible_close_branches].sort();
     assert.deepEqual(kept, [branch, "run-W1-T99-2"].sort());
     assert.equal(result.report.deletable, 1);
@@ -75,21 +75,21 @@ test("W1-T8503: an unreadable ledger keeps every run-shaped head", () => {
   }
 });
 
-test("W1-T8503: a missing or unconfigured ledger keeps no receipt branches", () => {
+test("W1-T8503: a missing or unconfigured ledger keeps no receipt branches", async () => {
   for (const missing of ["missing", "unconfigured"] as const) {
-    const result = reap([receipt()], missing);
+    const result = await reap([receipt()], missing);
     assert.ok(result.deleted.includes(branch));
     if (missing === "missing") assert.deepEqual(result.report.kept_handoff_receipt_branches, []);
   }
 });
 
-test("W1-T8503: the receipt keep reads the credit ledger instead of the report sink", () => {
+test("W1-T8503: the receipt keep reads the credit ledger instead of the report sink", async () => {
   for (const prune of [false, true]) {
-    const live = reap([], false, "none", prune, [receipt()]);
+    const live = await reap([], false, "none", prune, [receipt()]);
     assert.deepEqual(live.report.kept_handoff_receipt_branches, [branch]);
     assert.equal(live.report.deletable, 2);
     assert.equal(live.deleted.includes(branch), false);
-    const consumed = reap([receipt()], false, "none", prune, [receipt(), {
+    const consumed = await reap([receipt()], false, "none", prune, [receipt(), {
       task_id: taskId, step: "implement.checkpoint_dropped", source_branch: branch, head_sha: sha,
     }]);
     assert.deepEqual(consumed.report.kept_handoff_receipt_branches, []);
@@ -98,16 +98,16 @@ test("W1-T8503: the receipt keep reads the credit ledger instead of the report s
   }
 });
 
-test("W1-T8503: a consumed receipt no longer protects its branch", () => {
+test("W1-T8503: a consumed receipt no longer protects its branch", async () => {
   for (const end of [
     { task_id: taskId, step: "verdict", verdict: "no_pr", reason: "completed" },
     { task_id: taskId, step: "implement.checkpoint_dropped", source_branch: branch, head_sha: sha, reason: "object unavailable" },
   ]) {
-    const result = reap([receipt(), end]);
+    const result = await reap([receipt(), end]);
     assert.deepEqual(result.report.kept_handoff_receipt_branches, []);
     assert.ok(result.deleted.includes(branch));
   }
-  const failed = reap([receipt(), { task_id: taskId, step: "verdict", verdict: "no_pr", reason: "restart_checkpoint_restore_failed" }]);
+  const failed = await reap([receipt(), { task_id: taskId, step: "verdict", verdict: "no_pr", reason: "restart_checkpoint_restore_failed" }]);
   assert.deepEqual(failed.report.kept_handoff_receipt_branches, [branch]);
 });
 
@@ -311,17 +311,17 @@ test("W1-T8503: a delayed checkpoint drop does not consume a newer receipt", () 
   assert.equal(pendingWorkerBoundaryHandoffs(rows).size, 0);
 });
 
-test("W1-T8503: a delayed drop cannot release a branch with a newer checkpoint head", () => {
+test("W1-T8503: a delayed drop cannot release a branch with a newer checkpoint head", async () => {
   const newerHead = "b".repeat(40);
   const rows = [receipt(), { ...receipt(newerHead), step: "run.freshness_handoff" }, {
     task_id: taskId, step: "implement.checkpoint_dropped", source_branch: branch, head_sha: sha,
   }];
   assert.deepEqual(pendingWorkerBoundaryHandoffs(lines(rows)).get(taskId), { branch, headSha: newerHead });
-  const live = reap(rows);
+  const live = await reap(rows);
   assert.deepEqual(live.report.kept_handoff_receipt_branches, [branch]);
   assert.equal(live.deleted.includes(branch), false, "the old head's resolution cannot release the newer work");
 
-  const consumed = reap([...rows, {
+  const consumed = await reap([...rows, {
     task_id: taskId, step: "implement.checkpoint_dropped", source_branch: branch, head_sha: newerHead,
   }]);
   assert.deepEqual(consumed.report.kept_handoff_receipt_branches, []);

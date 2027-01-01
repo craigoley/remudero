@@ -11,7 +11,7 @@ export const REVIEW_FIX_CI_FAILURES = [{ name: "ci", logTail: "red at the head" 
 
 /** Run the production dispatcher with fixture reads and a branch-claim counter. */
 export function reviewFixDispatchFixture(root: string, head: string, taskId: string, prUrl: string,
-  reviewRunner = async (): Promise<number> => 0, headLookup?: () => unknown) {
+  reviewRunner = async (): Promise<number> => 0, headLookup?: () => unknown, over: Partial<sweep.BuildSweepEffectsDeps> = {}) {
   const ledgerPath = join(root, "state", "ledger.ndjson");
   const rows: Row[] = [];
   const seen = { claimKeys: 0 };
@@ -40,6 +40,7 @@ export function reviewFixDispatchFixture(root: string, head: string, taskId: str
     readRequiredContextsImpl: () => ["ci"],
     fetchCiFailuresImpl: () => REVIEW_FIX_CI_FAILURES,
     runFixRungImpl: async () => ({ outcome: "stood_down", strikes: 0, retriggers: 0 }),
+    ...over,
   } as unknown as sweep.BuildSweepEffectsDeps);
   const pr = { prNumber: 15111, taskId, headSha: head, headRefName: branch, priorStrikes: 0, prUrl,
     checksState: "red", mergeState: "clean", reviewState: "pending", unmetCriteria: [] } as unknown as OpenPrView;

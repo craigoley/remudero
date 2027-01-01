@@ -1,24 +1,8 @@
 /**
- * test-slot — a test-suite run on the shared fleet host takes a HOST-WIDE slot, at LOW priority,
- * with a BOUNDED concurrency, so one operator or worker coverage run cannot starve reviews/serve.
- *
- * MEASURED 2026-10-06: an operator session's coverage run (7+ `node --test` processes) took the
- * 8-core host to load ~33 and review width collapsed to 1. Three causes, one per tier below:
- * (1) no `--test-concurrency` anywhere in src/, so Node ran cores−1 files at once, each spawning
- * git/tsx; (2) the coverage lock (`coverageGateLockDir`) is keyed by checkout realpath in a
- * container-local /tmp, so two checkouts — or host and container — never saw each other;
- * (3) nothing lowered a test child's priority (only `childGardenPassSpawn` used nice).
- *
- * LEGACY tiered fallback (private v1 coordination instead requires an admitted lease):
- *   free slot        → run at {@link testRunConcurrency}, niced;
- *   all slots live   → wait (and say so), re-checking every poll; unless RMD_TEST_SLOTS fixes the pool, a slot is
- *                      open only while the live holders' granted CPU and the non-test load leave one worker (W1-T9952);
- *   memory short     → a run that names its peak waits while the host's memory headroom cannot hold it plus the live
- *                      holders' named peaks — the CPU-derived count is the most slots, memory decides how many of them
- *                      are open, and a run with no other holder always goes;
- *   a dead holder    → reclaimed (same host: pid probe; other host/container: boot id, then lease);
- *   wait past bound  → `wait_bound_exceeded`: run UNSLOTTED at concurrency 1 — slow, never deadlocked;
- *   slot dir unusable → `slot_unavailable`: run unslotted at the load-derived concurrency.
+ * Host-wide slots bound test fan-out and lower child priority so coverage cannot starve reviews or serve (#9723).
+ * A checkout-local lock cannot protect a shared host.
+ * Legacy admission waits for CPU and named memory headroom (W1-T9952), reclaims proven dead holders,
+ * and permits unslotted fallback on timeout or storage failure. Private v1 coordination requires an admitted lease.
  */
 import { execFileSync, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -62,9 +46,9 @@ export const TEST_SLOT_WAIT_BOUND_MS = 45 * 60_000;
  *  a boot id is missing on either side (macOS), outside the Linux same-kernel seam. */
 export const TEST_SLOT_LEASE_MS = 90 * 60_000;
 const TEST_SLOT_POLL_MS = 5_000;
-/** W1-T18338: how long an ended hold waits before it asks again for its slot's guard, which another process holds for milliseconds. */
+/** W1-T18338: retry delay while another process briefly holds the slot guard. */
 const TEST_SLOT_RELEASE_RETRY_MS = 250;
-/** A release that keeps failing asks less and less often, down to once a minute, so a lasting disk fault adds no load. */
+/** A lasting disk fault backs release retries off to once a minute. */
 const TEST_SLOT_RELEASE_RETRY_MAX_MS = 60_000;
 /** BACKSTOP: an exiting process has no later turn, so it waits here for the guard, at most a second in all. */
 const TEST_SLOT_EXIT_RELEASE_TRIES = 100;
@@ -78,10 +62,7 @@ export const TEST_SLOT_SILENT_BEATS = 3;
 export const MUTATION_GUARD_HOLD_FACTOR = 1000;
 const BOOT_ID_PATH = "/proc/sys/kernel/random/boot_id";
 
-/**
- * W1-T15479 — the host's total memory in bytes: `MemTotal` from /proc/meminfo on Linux, else undefined. A static stage
- * whose own peak exceeds it can never fit, however long it waits.
- */
+/** W1-T15479: a static stage whose peak exceeds Linux's `MemTotal` can never fit. */
 export function readMemoryTotal(read: (path: string) => string = (path) => readFileSync(path, "utf8"),
   platform: NodeJS.Platform = process.platform): number | undefined {
   if (platform !== "linux") return undefined;
@@ -434,11 +415,8 @@ function configuredStateDir(): string | undefined {
 }
 
 /**
- * W1-T12004 — the CPU observation review capacity judges (review-capacity.ts `readReviewHostObservation`, lane-governor.ts
- * `readCpuWeightShare`, `cpuPressureTier`), read from the same places and judged by the same rule: `full` PSI beyond the
- * larger of the low line and what the cpu.weight share predicts, plus one low-line width, is the shed tier. Both modules
- * reach this one at load (lane-governor.ts reads its constants), so importing them here would close an import ring; a
- * test pins this to `cpuPressureTier`. Undefined when no PSI `full` or no low line reads: memory then judges alone.
+ * W1-T12004: use the review shed tier for static work. Missing full PSI or a missing low line leaves memory in charge.
+ * Importing review-capacity.ts or lane-governor.ts would create a load-time cycle. A test pins parity with `cpuPressureTier`.
  */
 export function readStaticCpuPressure(ports: StaticCpuPorts = {}): StaticCpuReading | undefined {
   const read = ports.read ?? ((path: string) => readFileSync(path, "utf8"));
@@ -490,11 +468,8 @@ function staticCpuWeightShare(ports: StaticCpuPorts, tryRead: (path: string) => 
   return total <= 0 ? undefined : Math.min(1, own / Math.max(total, own));
 }
 
-/**
- * How many children a pressure-following run keeps in flight (W1-T11939): the cores the host is not stalling on —
- * PSI's stall share when it reads, else the load average less this run's own `inFlight` children — never below one,
- * and with no ceiling but the host's own core count. A missing sample keeps `current` (at least one), never zero.
- */
+/** W1-T11939: size fan-out from unstalled cores. Subtract this run's children from the load fallback to avoid double counting.
+ *  A missing reading preserves the current width, with a minimum of one. */
 export function pressureWidth(sample: HostPressure | undefined, current: number, inFlight = 0): number {
   const kept = Math.max(1, Number.isFinite(current) ? Math.floor(current) : 1);
   if (sample === undefined || !Number.isFinite(sample.cores) || sample.cores < 1) return kept;
@@ -649,18 +624,10 @@ function holdProofCpuLease(ports: ProofCpuAdmissionPorts): ProofCpuAdmission {
 }
 
 /**
- * W1-T18129 — THE WAIT FOR CPU IS A LINE, IN ORDER OF TURN, HOST-WIDE. OBSERVED 2026-12-23: seven reviews in five
- * containers sat in their proofs for 25 to 57 minutes with no row. Every waiter looked once a second and whoever looked first
- * after a place opened took it, so under steady work one proof could wait for ever.
- *
- * Each waiter now holds a ticket beside the leases, and starts once the free places outnumber the waiters ahead of it.
- * The oldest review goes first: every proof of a review counts from the time the review was admitted, so a review with
- * ten proofs does not start again at the end of the line ten times. There is no wait limit: a proof that gave up would
- * lose its turn and could repeat that for ever, while in a line that moves its turn comes.
- *
- * Nobody blocks the line by ending: a ticket that has not beaten for three beats is passed over, whatever container or pid
- * wrote it. A waiter that was only slow beats again and is back at its own place. A line that cannot be read orders nobody.
- * What admits a proof, {@link readProofCpuAdmission}, is unchanged, and so is an unreadable PSI: it admits at once.
+ * W1-T18129: host-wide CPU tickets prevent poll-order starvation. Each proof inherits its review's admission time.
+ * Free places must outnumber earlier waiters. A timeout would lose the proof's turn and risk repeated starvation.
+ * Silent tickets give way, and a fresh beat restores the same turn. An unreadable queue imposes no order.
+ * {@link readProofCpuAdmission} admits immediately when PSI is unreadable.
  */
 export function proofCpuLine(ports: ProofCpuAdmissionPorts = {}): ProofCpuLine {
   const clock = ports.clock ?? systemClock, pid = ports.pid ?? process.pid, dir = proofCpuLeaseDir(ports);
@@ -746,10 +713,7 @@ export function proofCpuLine(ports: ProofCpuAdmissionPorts = {}): ProofCpuLine {
   };
 }
 
-/**
- * W1-T15002 — a proof sandbox or test child waits while host CPU pressure leaves no unstalled core across every proof
- * child in flight host-wide, and starts on the first reading that shows one free at its turn ({@link proofCpuLine}).
- */
+/** W1-T15002: wait for an unstalled core at this proof's host-wide turn ({@link proofCpuLine}). */
 export async function acquireProofCpuAdmission(ports: ProofCpuAdmissionPorts = {}): Promise<ProofCpuAdmission> {
   const line = proofCpuLine(ports);
   try {
@@ -796,9 +760,7 @@ export interface CpuAdmission {
 
 export function cpuAdmission(load: HostLoad, granted: number, contenders = 1): CpuAdmission {
   const cores = Number.isFinite(load.cores) && load.cores >= 1 ? Math.floor(load.cores) : 1;
-  // W1-T16278: load1 counts uninterruptible I/O waits and every cgroup's runnable queue, so on the busy Azure host it
-  // sat at 24-37 on 8 cores for hours while PSI read ~65% stall, and a one-worker review proof waited 6 h. Measured
-  // CPU pressure decides when it reads; load1 decides only where no pressure file is readable.
+  // W1-T16278: load1 counts I/O waits and every cgroup's queue, so preferring it to PSI stranded a one-worker proof.
   const stall = load.cpuStallPercent;
   const busy = stall !== undefined && Number.isFinite(stall) && stall >= 0
     ? Math.floor(cores * Math.min(stall, 100) / 100)
@@ -855,11 +817,8 @@ export interface EmptyPoolCpu {
   unknown: string[];
 }
 
-/**
- * W1-T12303 — whether the host is too busy for a suite although no run holds a slot. It takes positive evidence twice:
- * less than one worker's headroom, AND a reading over its calibrated line. An unknown input never counts as over a line,
- * and without the capacity or the load per core the headroom is unknown too, so the pool opens as it did before.
- */
+/** W1-T12303: hold an empty pool only with both less than one worker of headroom and a reading above its calibrated line.
+ *  Unknown inputs cannot prove either condition. */
 export function emptyPoolCpuShort(cpu: CpuObservation, lines: SuiteAdmissionLines): EmptyPoolCpu {
   const { effectiveCores, capacityBasis } = cpu, { load1, perEffectiveCore } = cpu.load, avg10 = cpu.psiSome.avg10;
   const headroomCores = effectiveCores === "UNKNOWN" || perEffectiveCore === "UNKNOWN" || load1 === "UNKNOWN" ? "UNKNOWN"
@@ -894,11 +853,7 @@ function describeEmptyPoolCpu(cpu: EmptyPoolCpu): string {
     (cpu.unknown.length > 0 ? `; UNKNOWN: ${cpu.unknown.join(", ")}` : "");
 }
 
-/**
- * A run's `--test-concurrency`: cores minus headroom minus what the host is already running, and
- * never more than this run's share of the slots — so every slot busy at once still leaves
- * {@link TEST_RUN_HEADROOM_CORES} free. Always at least 1, always below the core count.
- */
+/** Cap test fan-out at the run's share so a full pool leaves {@link TEST_RUN_HEADROOM_CORES} free. */
 export function testRunConcurrency(load: HostLoad, slots = 1): number {
   const cores = Number.isFinite(load.cores) && load.cores >= 1 ? Math.floor(load.cores) : 1;
   const busy = Number.isFinite(load.load1) && load.load1 > 0 ? Math.floor(load.load1) : 0;
@@ -1017,12 +972,8 @@ channel("child_process").subscribe(message => {
   });
 });
 
-/**
- * `file args` re-spelled to start under `nice -n 10` (and `ionice -c 2 -n 7`, best-effort lowest,
- * where it exists — never the idle class, which can starve a suite into its own timeouts). The
- * wrapper execs the same pid, so the spawn's result, signals and process group are unchanged.
- * A test child only — never the daemon or serve themselves.
- */
+/** Lower only the test child's priority. Idle I/O can starve tests into timeouts, so use best effort.
+ *  The wrapper exec preserves the pid, signals, status and process group. */
 export function lowPriorityCommand(file: string, args: readonly string[], exists: BinaryProbe = existsSync): LowPriorityCommand {
   const nice = NICE_PATHS.find((path) => exists(path));
   let command: LowPriorityCommand = { file, args: [...args], priority: "none" };
@@ -1065,12 +1016,7 @@ export function setTestFileSlotScope(file: string): void {
 /** The process's TMPDIR at load, so a test that later points TMPDIR at a fixture never receives the slot dir. */
 const TEST_PROCESS_TMP_ROOT = tmpdir();
 
-/**
- * The shared slot directory: `RMD_TEST_SLOT_DIR` when set (the scratch bind every container
- * carries); else the host's own `/mnt/scratch/rmd/test-slots` when that mount is there; else a
- * `/tmp` directory shared by every process of this container/machine — narrower, and named so.
- * A test process (NODE_TEST_CONTEXT) never resolves the host's real dir unless one is configured.
- */
+/** Resolve the shared slot directory. NODE_TEST_CONTEXT keeps tests off the live pool unless explicitly configured. */
 export function resolveTestSlotDir(
   env: NodeJS.ProcessEnv = process.env,
   isDir?: (path: string) => boolean,
@@ -1542,14 +1488,8 @@ export function probeRecordedPidNamespace(held: TestSlotHolder, host: ReservedTr
 /** The processes carrying one reservation's marker, or why the scan proves nothing (W1-T15114). */
 export type ReservationMarkerScan = { complete: true; scanned: number; carriers: readonly string[] } | { complete: false; reason: string };
 
-/**
- * W1-T15114: every process on this boot started at or after the owner, read from the initial pid namespace (the only
- * one that sees every namespace's members), checked for this reservation's marker. Complete only when the waiter is
- * in the initial namespace, /proc lists pid 1, and every such process's stat and environment was read.
- * A process may fork a marker-inheriting child after the listing, so a vanished entry or a newly listed PID
- * leaves the scan incomplete.
- * Carriers are the pids still holding the marker.
- */
+/** W1-T15114: scan from the initial pid namespace with pid 1 visible. Read stat and environment for every candidate.
+ *  A vanished or newly listed PID leaves the scan incomplete because a child can inherit the marker mid-scan. */
 export function scanReservationMarkers(held: TestSlotHolder, host: ReservedTreeProbeHost = {}): ReservationMarkerScan {
   const unknown = (reason: string): ReservationMarkerScan => ({ complete: false, reason });
   if ((host.platform ?? process.platform) !== "linux") return unknown("reservation marker scan requires linux");
@@ -1613,16 +1553,10 @@ export function scanReservationMarkers(held: TestSlotHolder, host: ReservedTreeP
 const LIVE_CONTAINER_SCAN_ROUNDS = 5;
 
 /**
- * W1-T18329 — did the owner end while its container lived on? OBSERVED 2026-12-23: a site process died holding the only open
- * slot at 10:16Z. Its container kept running, so {@link probeRecordedPidNamespace} saw a live init and
- * {@link ownerContainerGone} a live container. Waiters elsewhere cannot probe that pid, and the site daemon was parked with
- * no waiter of its own, so eight waiters in three containers stood still.
- *
- * The host's initial namespace lists every process of every container on one kernel clock. "ended" needs a scan that read
- * every process of that container started at or after the owner, and found neither the owner (its start time and its pid in
- * its own namespace) nor a process that carries this reservation's marker. A reused pid has another start time. A process
- * that exits mid-scan can have left a child, so the table is listed again until it shows nothing new; a child keeps its
- * parent's cgroup. What this user may not read in that container leaves the answer unknown. Silence is never read here.
+ * W1-T18329: a live container can strand a dead owner's slot. The initial pid namespace sees its full process table.
+ * Release requires reading every process in that container started since the owner and finding neither its
+ * namespace-local pid and start pair nor its reservation marker. Relist to catch children forked mid-scan.
+ * Unreadable processes leave the result unknown. Heartbeat silence has no role in this proof.
  */
 export function probeOwnerInLiveContainer(held: TestSlotHolder, host: ReservedTreeProbeHost = {}): ReservedTreeEvidence {
   const evidence = (state: ReservedTreeEvidence["state"], reason: string): ReservedTreeEvidence => ({
@@ -1657,8 +1591,7 @@ export function probeOwnerInLiveContainer(held: TestSlotHolder, host: ReservedTr
           const key = `${pid}@${start}`;
           if (judged.has(key)) continue;
           grew = true;
-          // W1-T18337: a zombie runs nothing, be it the owner itself, and the kernel refuses its environment to every reader.
-          // OBSERVED 2026-12-23: one unreaped esbuild kept this scan incomplete. Its children are listed by themselves.
+          // W1-T18337: the kernel refuses zombie environments. A zombie runs nothing, and its children are listed separately.
           if (BigInt(start) >= ownerStart && !ranToItsEnd(stat) && !outsideRecordedNamespace(pid, held, read)) {
             const inner = nsPids(read(`/proc/${pid}/status`))?.at(-1);
             if (inner === undefined) return unknown(`incomplete: /proc/${pid}/status has no readable namespace pid`);
@@ -1854,11 +1787,8 @@ function withCgroupDirectory<T>(path: string, host: ReservedTreeProbeHost,
   } finally { closeSync(fd); }
 }
 
-/**
- * Record our cgroup v2 membership. A scope is dedicated when every member is in our process group or is one of our
- * own ancestors: a builder's `systemd-run --scope timeout … job.sh` puts the wrapper `timeout`s (each takes a new
- * group) and the job script in the scope with the owner (W1-T10251). Any other member makes the scope shared.
- */
+/** W1-T10251: a scope is dedicated when every member is in our group or an ancestor.
+ *  Include ancestors because a systemd-run timeout wrapper can have its own process group. */
 export function readTestSlotCgroup(host: ReservedTreeProbeHost = {}): TestSlotHolder["cgroupScope"] {
   if ((host.platform ?? process.platform) !== "linux") return undefined;
   const read = host.read ?? ((path: string) => readFileSync(path, "utf8"));
@@ -2458,12 +2388,8 @@ export function releaseTestSlotForOwner(path: string, request: OwnerReleaseReque
 /** Every container this host's docker daemon knows, running or stopped, or why that list is incomplete. */
 export type ContainerCensus = { complete: true; ids: string[]; hostnames: string[] } | { complete: false; reason: string };
 
-/**
- * The default census: `docker ps -aq --no-trunc`, then each container's configured hostname. W1-T16277: a container
- * that exits and is removed between the listing and `docker inspect` is reported by inspect as "no such object"; that
- * id is gone, not unknown, so it is dropped. The listing is then read once more on every path: the census is complete
- * only when every id in the second listing was inspected. Any other failure, or an id first seen in the second listing, is incomplete.
- */
+/** W1-T16277: drop containers removed during inspect ("no such object"). Relist on every path.
+ *  Any other failure or an uninspected ID in the second listing leaves the census incomplete. */
 export function dockerContainerCensus(run: (args: string[]) => string = args =>
   execFileSync("docker", args, { encoding: "utf8", timeout: 20_000, stdio: ["ignore", "pipe", "pipe"] })): ContainerCensus {
   const list = (): string[] | undefined => {
@@ -2533,17 +2459,11 @@ export const NAMESPACE_SWEEP_SILENT_MS = TEST_SLOT_HEARTBEAT_MS;
 export const NAMESPACE_SWEEP_STUCK_MS = 5 * 60_000;
 
 /**
- * W1-T15858 — free the slots of a container that is gone, from the host's initial pid namespace. A waiter inside a
- * container cannot see a sibling container's processes (W1-T15112), so a record whose owner container was recreated
- * stays UNKNOWN to every waiter and holds the slot forever. The host's own namespace can see every namespace, so it
- * runs the SAME proof an initial-namespace waiter runs ({@link probeRecordedPidNamespace}: no process is a member of
- * the recorded namespace after a complete scan, or its init started after the owner) and releases on "ended". When that
- * proof is inconclusive (a non-root host cannot read every /proc entry), it asks docker whether the owner container
- * still exists ({@link ownerContainerGone}). W1-T18329: when the container lives on, it asks whether the owner itself still
- * runs there ({@link probeOwnerInLiveContainer}).
- * Nothing new counts as evidence; heartbeat silence alone never releases. Only a foreign hold on this boot silent past
- * {@link NAMESPACE_SWEEP_SILENT_MS} is judged, each under the slot mutation guard, and the unlink re-checks the exact
- * inode and bytes. It takes no slot.
+ * W1-T15858: a sibling container cannot see the departed owner's namespace (W1-T15112).
+ * The host tries {@link probeRecordedPidNamespace}, then {@link ownerContainerGone} if /proc is inconclusive.
+ * W1-T18329: for a surviving container, {@link probeOwnerInLiveContainer} can prove the owner ended.
+ * Only silent foreign holds on this boot are eligible. Release needs terminal evidence under the mutation guard
+ * and rechecks inode and bytes before unlinking. The sweep takes no slot.
  */
 export function sweepEndedNamespaceTestSlots(dir: string, opts: {
   host?: ReservedTreeProbeHost;
@@ -2787,11 +2707,8 @@ function earlierBootEvidence(held: TestSlotHolder, currentBoot: string | undefin
     reason: `recorded under boot ${held.bootId}, which ended; the current boot is ${currentBoot}` };
 }
 
-/**
- * W1-T12295: a same-host marker holder on darwin, where no boot id, pid namespace or tree probe exists. W1-T19781: the
- * waiter may be another account of this Mac, which sees every pid and its start. The record's file must be its owner's.
- * Undefined keeps today's rules. A gone or reused owner pid ends it only once its beat is past the lease.
- */
+/** W1-T12295: on darwin a marker holder ends only after its owner pid exits or is reused and its beat expires.
+ *  W1-T19781: another Mac account can check pid and start, provided the record's file belongs to its owner. */
 function darwinMarkerOwnerEvidence(held: TestSlotHolder, fileUid: number | undefined, pidStale: boolean, now: number,
   waiter: { platform: NodeJS.Platform; hostname: string; bootId: string | undefined; pidNs: string | undefined }): ReservedTreeEvidence | undefined {
   if (waiter.platform !== "darwin" || held.bootId !== undefined || waiter.bootId !== undefined || held.pidNs !== undefined ||
@@ -2958,32 +2875,12 @@ function ticketPrice(costMs: unknown): { costMs?: number } {
 }
 
 /**
- * The order the live waiters are admitted in, first to last (W1-T11915).
- *
- * OBSERVED 2026-11-09: one author preflight of 74 minutes waited 24 of them for a slot, and a plan-only change that
- * needs a few minutes of suites was refused after 45 minutes behind heavier runs. The queue was strict arrival order,
- * so a small run paid the whole runtime of every larger run that arrived before it.
- *
- * RULE: the lowest `costMs / (1 + waitedMs)` goes first. Cost is the suite work the run was priced at; the wait is this
- * clock's `now` less the ticket's own `arrivedAt`, and the one is a millisecond of that same clock, there so a wait of
- * zero divides. Shortest expected job first, each cost divided by its own wait: a run N times costlier than another
- * goes ahead of it once it has waited N times as long, so a long wait is never passed over for good and no wait
- * ceiling is involved. A ticket with no price is ordered as the median of the prices the live tickets carry; when none
- * carries one every cost is the same whichever number stands for it, and the order is the waits alone, which is
- * arrival order. Equal scores keep arrival order (the ticket names').
- *
- * REVIEWS FIRST (W1-T18020): a review proof goes ahead of every other waiter that has waited less than
- * {@link REVIEWS_FIRST_UNTIL_WAITED_MS}. Work past that bound goes ahead of every review, in arrival order whatever its
- * price. The rule above orders the rest, and the whole line when no review waits.
- * OBSERVED 2026-12-22: four review proofs, none priced, stood behind one background check that holds its slot for up to
- * an hour, while the 13 newest review proofs held theirs for 32 seconds at most.
- *
- * A MERGE CHECK STANDS LEVEL WITH REVIEWS (W1-T18592): a passed pull request's merge waits for it, so its ticket carries the
- * reviews' mark and it takes its turn among them by when it came. OBSERVED 2026-12-24: such a check waited 22 minutes here.
- *
- * THE OLDEST REVIEW FIRST (W1-T18487): review proofs go by their review's turn, as in the line for CPU
- * ({@link proofCpuLine}). OBSERVED 2026-12-23: here they went by each proof's own arrival, so the first in this line could be
- * a young review's proof, far back in the line for CPU. It kept the open slot from the older reviews behind it.
+ * W1-T11915: arrival order stranded cheap suites behind long runs. Lowest aged cost wins, with arrival order
+ * for ties and for a queue with no prices. Unpriced tickets use the median price.
+ * W1-T18020: reviews outrank ordinary work until {@link REVIEWS_FIRST_UNTIL_WAITED_MS}; overdue work goes first
+ * in arrival order. Without a review, aged cost orders everyone. Merge checks share review priority (W1-T18592).
+ * W1-T18487: align review turns with {@link proofCpuLine}, so a younger proof cannot block an older one
+ * by waiting at the front of the slot queue for a CPU turn it cannot yet take.
  */
 export function testSlotAdmissionOrder(live: readonly QueuedTicket[], now: number): QueuedTicket[] {
   const price = (t: QueuedTicket): number | undefined => ticketPrice((t.ticket as PricedTestSlotTicket).costMs).costMs;
@@ -4043,11 +3940,7 @@ function staticSlotAdmission(why: string, lease: TestSlotLease, opts: Pick<TestS
     note: `${why}; ${lease.note}`, ...(lease.childEnvironment ? { childEnvironment: lease.childEnvironment } : {}), release: () => lease.release() };
 }
 
-/**
- * W1-T18591: one admitted static stage's memory place, handed on by merge checks that run one after another, so a line of
- * them waits for memory once. A place is handed on only as it was admitted: a stage that ran without its room, or that
- * needs more than the place holds, is admitted on its own.
- */
+/** W1-T18591: sequential merge checks reuse admitted memory. A stage without enough reserved memory goes through admission. */
 export class StaticPlace {
   private held?: { admission: StaticAdmission; memoryBytes: number };
 
@@ -4355,9 +4248,8 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
       const overdue = slot || ownAncestor ? undefined : waitedPastBound(held, clock.now());
       if (overdue && removeDead(record, "wait-bound", overdue)) continue;
       if (ownAncestor) return { ...seen, inheritedFrom: `${name} (${held.label}, pid ${held.pid})` };
-      // Static stages go in arrival order: a later one still waiting is not counted against an earlier one. W1-T19350: merge
-      // checks go first, in that order among themselves. OBSERVED 2026-12-27: one waited 37 minutes for the peaks of stages
-      // that were only waiting too, 27,648 MiB in all on a 32 GiB host, and every passed pull request waited behind it.
+      // W1-T19350: merge checks go first, so ordinary waiters cannot charge their peaks ahead of a merge check.
+      // Within each priority, an earlier waiter excludes later waiters' peaks.
       const first = held.holdsMerge === true, later = held.startedAt > startedIso || (held.startedAt === startedIso && name > ownName);
       if (!slot && !held.admittedAt && (first === (opts.holdsMerge === true) ? later : !first)) continue;
       // Another namespace on this boot: judged after every read, so the scan postdates each record it clears.
@@ -4418,9 +4310,7 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
     const uncharged = projection === undefined ? 0 : seen.counted.reduce((sum, held) => sum + (held.slot ||
       held.admittedAtMs === undefined || !Number.isFinite(held.admittedAtMs) || held.admittedAtMs > projection.atMs ? held.bytes : 0), 0);
     const projectedNeed = opts.memoryBytes + uncharged;
-    // W1-T18591: a merge check goes by the rule every start has. The margin for unmeasured things holds it only until a
-    // reading newer than its wait, and then it leaves the host reserve free. OBSERVED 2026-12-24 on the fleet host: that margin
-    // was 5.5 GiB in the median, so a check waited up to 20 minutes for 3.25 GiB while 9.1 GiB was free and starts went in.
+    // W1-T18591: a fresh projection gives a waiting merge check the same margin as a new start, keeping the host reserve.
     const startRoom = opts.holdsMerge && projection !== undefined && projection.atMs > startedAt ? projection.startRoomBytes : undefined;
     const roomAsStart = startRoom !== undefined && startRoom >= projectedNeed;
     const projectedShort = projected !== undefined && projected < projectedNeed && !roomAsStart;
@@ -4432,9 +4322,8 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
     } else if (projected === undefined && (seen.holders.length === 0 || headroom! >= need)) {
       fits = ["admitted", `static admission by memory: headroom ${mib(headroom!)} MiB holds ${mib(need)} MiB for this stage and ${seen.holders.length} live holder(s)${beside}`];
     }
-    // W1-T12004: beside another live static holder, the host's CPU in review capacity's shed tier holds this stage too, under
-    // the same bound. As filed: five were admitted together by memory alone at a 1-minute load of 100 on 8 cores. The only
-    // static holder is never held, so one always runs; no reading leaves memory to judge alone.
+    // W1-T12004: the review shed tier holds additional static stages under the memory wait bound.
+    // One stage can always start on CPU. With no CPU reading, memory decides alone.
     const cpu = seen.counted.some((held) => !held.slot) ? cpuOf() : undefined, cpuShed = cpu?.tier === "shed";
     if (fits && !cpuShed) return admit(fits[0], fits[1]);
     const cpuNote = cpu && cpuShed ? `; CPU in the shed tier: PSI full ${cpu.fullPct}% over the ${round(cpu.shedLinePct!)}% shed line (some ${cpu.somePct ?? "unread"}%, cpu.weight share ${round(cpu.weightShare!)}, low line ${cpu.lowPct}%)` : "";

@@ -7,6 +7,7 @@ import { quietOpenState } from "./plan-gardener.js";
 import { DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS, installPolicyPath, loadPolicy } from "./policy.js";
 import { acquireDrainLock, DrainLockError, type DrainLockInfo } from "./drain-lock.js";
 import { hostWorktreeGit } from "./worktree-git.js";
+import { mergeOrKeep } from "./knowledge-dedup.js";
 import { ghExec, ghTextAsync, type GhAsyncExecutor } from "./github-transport.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 // DEFAULT import: tests' `t.mock.method` cannot mock non-configurable named `node:fs` bindings (W1-T207).
@@ -15,10 +16,10 @@ import { dirname, join, relative } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { updateProposalRegistry, updateProposalRegistryAsync, type EvidenceAnchor, type Proposal, type UpdateProposalRegistryOpts } from "./inbox.js";
 import { ghIssueGateway, tryEscalate } from "./escalate.js";
-import { appendLedger, type LedgerLine, type LedgerWriterDeps } from "./ledger.js";
+import { appendLedger, RETRO_COMPLETION_LEDGER_STEPS, type LedgerLine, type LedgerWriterDeps } from "./ledger.js";
 import { promotionTaint } from "./learnings.js";
 import type { Lifecycle, LearningEntry, PromotionResult, PromotionTaintResult } from "./learnings.js";
-import { resolveMountForClass, type Mounts } from "./mounts.js";
+import type { Mounts } from "./mounts.js";
 import { isNeverWorkedVerdict } from "./never-worked.js";
 import {
   scanPlanCoherence,
@@ -30,7 +31,6 @@ import { systemClock } from "./clock.js";
 import { findExportDefinition, isExportReachable } from "./reachability.js";
 import { REPLAY_RESULT_STEP } from "./replay.js";
 import { utcWeekWindowMs } from "./time-window.js";
-import { DEFAULT_TASK_CLASS } from "./task-class.js";
 import { lintTask, MINTED_TASK_ID_RE, type LintOpts, type LintViolation } from "./task-linter.js";
 import type { QuestionEntry } from "./worker.js";
 import { renderSkillDraft, renderSkillDrafts, type SkillDraft } from "./skill-workshop.js";
@@ -40,7 +40,7 @@ import {
   type LedgerRowsForSyncResult, type LedgerUnionStreamIO,
 } from "./ledger-union.js";
 import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
-import { closureByClass, guardFireCounts, renderClosureByClass, renderGuardFireCounts, type ClassClosure, type GuardFireCount } from "./retro-closure.js";
+import { closureByClass, guardFireCounts, guardZeroStreakRecord, renderClosureByClass, renderGuardFireCounts, type ClassClosure, type GuardFireCount } from "./retro-closure.js";
 
 /** Hold the retro lane through async synthesis and publication; re-query pending sync PRs after acquisition.
  * Contenders defer a tick. Reuse dead-owner lock recovery, never an expiring lease. */
@@ -365,6 +365,8 @@ export interface RunSummary {
   observed?: string;
   /** `TokenUsage.output` summed over DONE_STEPS; optional for old fixtures, absent reads as 0 (W1-T930). */
   outputTokens?: number;
+  turnInputRows?: number;
+  outputTokenInputRows?: number;
   verdictSource?: "ledger-credit";
   observedVerdict?: string;
   creditTs?: string;
@@ -374,7 +376,7 @@ export interface RunSummary {
   neverWorked?: true;
 }
 
-const DONE_STEPS = new Set(["recon.done", "implement.done", "implement.resumed"]);
+const DONE_STEPS = RETRO_COMPLETION_LEDGER_STEPS;
 
 /** The run's `correction.provenance` url (P9-iv), honoured by every reducer. Last one wins. */
 function correctionFor(lines: LedgerRecord[]): string | undefined {
@@ -385,14 +387,14 @@ function correctionFor(lines: LedgerRecord[]): string | undefined {
   return url;
 }
 
-/** `l.tokens.output`, or 0 (never a TypeError) for any shape that is not real `TokenUsage`. */
-function outputTokensOf(l: LedgerRecord): number {
+/** `l.tokens.output`, absent for any shape that is not real `TokenUsage`. */
+function outputTokensOf(l: LedgerRecord): number | undefined {
   const t = l.tokens;
   if (t && typeof t === "object" && "output" in t) {
     const v = (t as { output?: unknown }).output;
     if (typeof v === "number") return v;
   }
-  return 0;
+  return undefined;
 }
 
 interface LedgerCreditIndex {
@@ -457,13 +459,12 @@ export function gatherRuns(records: LedgerRecord[]): RunSummary[] {
     const start = lines.find((l) => l.step === "run.start");
     if (!start) continue; // a run with no start is a torn fragment — skip
     const verdictLine = lines.find((l) => l.step === "verdict");
-    const numTurns = lines
-      .filter((l) => l.step && DONE_STEPS.has(l.step))
-      .reduce((s, l) => s + (typeof l.num_turns === "number" ? l.num_turns : 0), 0);
+    const done = lines.filter((l) => l.step && DONE_STEPS.has(l.step));
+    const turnInputs = done.filter((l) => typeof l.num_turns === "number");
+    const numTurns = turnInputs.reduce((s, l) => s + (l.num_turns as number), 0);
     // DONE_STEPS scope, as numTurns: this run's own worker spend (a reviewer call has its own run_id).
-    const outputTokens = lines
-      .filter((l) => l.step && DONE_STEPS.has(l.step))
-      .reduce((s, l) => s + outputTokensOf(l), 0);
+    const outputInputs = done.map(outputTokensOf).filter((n): n is number => n !== undefined);
+    const outputTokens = outputInputs.reduce((s, n) => s + n, 0);
     // W1-T5526: with no verdict, DONE_STEPS rows price the run, never probe/anomaly/judge/warning rows. Codex cash
     // is 0 by construction, so use notional; unpriced leaves it unknown, never free (W1-T5664).
     const workerCostRows = lines.filter(
@@ -498,6 +499,8 @@ export function gatherRuns(records: LedgerRecord[]): RunSummary[] {
       ...(price === undefined ? { costSource: "none" as const } : {}),
       numTurns,
       outputTokens,
+      turnInputRows: turnInputs.length,
+      outputTokenInputRows: outputInputs.length,
       prUrl,
       ...(correctedUrl !== undefined ? { correctedFromPrUrl: claimedPrUrl } : {}),
       ...(credit
@@ -574,6 +577,9 @@ export interface ClassCalibration {
   mergeRate: number;
   /** Total `TokenUsage.output` for this class — the dominant spend term, uncolumned before W1-T930. */
   totalOutputTokens: number;
+  /** Recorded completion rows contributing to each numerator, including recorded zeroes. */
+  turnInputRows: number;
+  outputTokenInputRows: number;
   /** Fraction of runs with nonzero `numTurns`; see {@link MIN_TURN_COVERAGE_FOR_PER_MERGE}. */
   turnCoverage: number;
   /** What `mergedForDenominator` counts: `"shipped"` (trailer union) or `"ledger"` (verdicts). */
@@ -632,6 +638,8 @@ export function aggregateByClass(runs: RunSummary[], shipped?: ShippedRecord[]):
       merged,
       mergeRate: round(merged / rs.length),
       totalOutputTokens,
+      turnInputRows: rs.reduce((s, r) => s + (r.turnInputRows ?? 0), 0),
+      outputTokenInputRows: rs.reduce((s, r) => s + (r.outputTokenInputRows ?? 0), 0),
       turnCoverage,
       mergeSource,
       mergedForDenominator,
@@ -644,9 +652,9 @@ export function aggregateByClass(runs: RunSummary[], shipped?: ShippedRecord[]):
   return out;
 }
 
-/** A MODEL TIER's share of this week's burn (P34 (d), W1-T250), in turns since weekly caps meter model time. */
+/** A recorded model's share of this week's burn (P34 (d), W1-T250), measured in turns. */
 export interface ModelClassWeeklyBurn {
-  /** Model tier, or `"unresolved"` when (task_type, risk) has no route: surfaced, never a crash. */
+  /** Model recorded for the run, or `"unattributed"` when model evidence is missing. */
   model: string;
   runs: number;
   turnsThisWeek: number;
@@ -656,9 +664,10 @@ export interface ModelClassWeeklyBurn {
   shareOfWeeklyBurn: number;
 }
 
-/** THIS WEEK's runs by the model each resolves to in `.remudero/mounts.yaml` (the P34 (d) join). `now` fixes
- *  the week ({@link utcWeekWindowMs}); no route reads `"unresolved"`. */
-export function aggregateWeeklyBurnByModelClass(runs: RunSummary[], mounts: Mounts, now: number): ModelClassWeeklyBurn[] {
+/** Group runs in the UTC week by their recorded model. Runs with only a start route or no model are unattributed. */
+export function aggregateWeeklyBurnByModelClass(
+  runs: RunSummary[], modelsByRun: ReadonlyMap<string, RunModelAttribution>, now: number,
+): ModelClassWeeklyBurn[] {
   const [weekStart, weekEnd] = utcWeekWindowMs(now);
   const inWeek = runs.filter((r) => {
     const ts = Date.parse(r.startTs);
@@ -666,12 +675,8 @@ export function aggregateWeeklyBurnByModelClass(runs: RunSummary[], mounts: Moun
   });
   const byModel = new Map<string, RunSummary[]>();
   for (const r of inWeek) {
-    let model: string;
-    try {
-      model = resolveMountForClass(mounts, r.type, r.risk ?? "unknown", r.taskClass ?? DEFAULT_TASK_CLASS).mount.model;
-    } catch {
-      model = "unresolved"; // no route for this run's (task_type, risk) — a config gap, surfaced not thrown
-    }
+    const attribution = modelsByRun.get(r.runId);
+    const model = attribution && attribution.source !== "run.start.mount.model" ? attribution.model : UNATTRIBUTED_MODEL;
     const arr = byModel.get(model) ?? [];
     arr.push(r);
     byModel.set(model, arr);
@@ -686,7 +691,7 @@ export function aggregateWeeklyBurnByModelClass(runs: RunSummary[], mounts: Moun
       runs: rs.length,
       turnsThisWeek: turns,
       costUsdThisWeek: round(cost),
-      shareOfWeeklyBurn: totalTurns === 0 ? 0 : round(turns / totalTurns),
+      shareOfWeeklyBurn: totalTurns === 0 ? 0 : turns / totalTurns,
     });
   }
   out.sort((a, b) => (a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
@@ -703,6 +708,16 @@ export function verdictDistribution(runs: RunSummary[]): Record<string, number> 
 /** Merged runs strictly AFTER the marker ts, keyed by task (Remudero-Task trailer). */
 export function mergedSince(runs: RunSummary[], sinceTs: string | undefined): RunSummary[] {
   return runs.filter((r) => r.verdict === "merged" && (!sinceTs || r.startTs > sinceTs));
+}
+
+type CreditRow = { runId: string; prUrl?: string };
+
+function creditedKey(row: CreditRow): string {
+  return `${row.runId}|${row.prUrl ?? ""}`;
+}
+
+export function withoutCredited<T extends CreditRow>(rows: T[], keys?: ReadonlySet<string>): T[] {
+  return keys?.size ? rows.filter((row) => !keys.has(creditedKey(row))) : rows;
 }
 
 // ── W1-T51: the SHIPPED union (ledger ∪ GitHub-derived trailered merges) ──
@@ -811,6 +826,7 @@ export interface ShippedGithub {
   /** Every commit merged into the default branch, backing {@link runlessMergesSince}. Optional; absent adds no
    *  merges and never throws (W1-T2288). */
   mergedCommits?(): GitLogCommit[];
+  mergedCommitChanges?(): GitLogChange[];
   cachedMerged?(): ShippedGithub | undefined;
 }
 
@@ -1002,6 +1018,41 @@ export function runlessMergesSince(
     const taskId = RETRO_TRAILER_RE.exec(c.message)?.[1];
     return !taskId || !taskIdsWithRuns.has(taskId);
   });
+}
+
+export interface GitLogChange {
+  sha: string;
+  date: string;
+  subject: string;
+  body: string;
+  files: string[];
+}
+
+type ChangedFileClass = "plan-only" | "code" | "other";
+
+export function classifyChangedFiles(files: readonly string[]): ChangedFileClass {
+  if (files.some((file) => /^(src|test|scripts|\.github)\//.test(file))) return "code";
+  if (files.every((file) => /^(plan|docs|doctrine)\/|^[^/]*\.md$/.test(file))) return "plan-only";
+  return "other";
+}
+
+export function uncreditedMergesSince(
+  changes: readonly GitLogChange[],
+  sinceTs: string | undefined,
+  creditedTaskIds: ReadonlySet<string>,
+) {
+  const listed: { sha: string; subject: string; taskId: string; fileClass: ChangedFileClass }[] = [];
+  const unidentifiedByClass = { "plan-only": 0, code: 0, other: 0 };
+  const sinceMs = Date.parse(sinceTs ?? "");
+  for (const { sha, date, subject, body, files } of changes) {
+    if (!(Date.parse(date) > sinceMs)) continue;
+    const taskId = RETRO_TRAILER_RE.exec(body)?.[1] ?? /\bW1-T\d+\b/.exec(subject)?.[0];
+    if (taskId && creditedTaskIds.has(taskId)) continue;
+    const fileClass = classifyChangedFiles(files);
+    if (taskId) listed.push({ sha, subject, taskId, fileClass });
+    else unidentifiedByClass[fileClass]++;
+  }
+  return { listed, unidentifiedByClass };
 }
 
 /** Count LEARNINGS entries (top-level `- ` bullets) — used for the added-since delta. */
@@ -1825,15 +1876,33 @@ function renderReconWithoutSpec(r: ReconWithoutSpec): string {
 /** PRIMARY CONTROL: caps one retro pass so an OOM retry cannot re-scope a larger window. */
 export const RETRO_MAX_RUNS_PER_PASS = 40;
 
+export function retroRunWindow(runs: RunSummary[], sinceTs?: string, runCap = RETRO_MAX_RUNS_PER_PASS) {
+  const inWindow = sinceTs ? runs.filter((run) => run.startTs > sinceTs) : runs;
+  const scoped = inWindow.length > runCap ? inWindow.slice(0, runCap) : inWindow;
+  const consumedThroughTs = scoped.at(-1)?.startTs ?? sinceTs;
+  // The next window starts strictly after the cursor. A run tied with it has this pass to publish.
+  const deferredRunIds = new Set(inWindow.slice(scoped.length)
+    .filter((run) => consumedThroughTs === undefined || run.startTs > consumedThroughTs)
+    .map((run) => run.runId));
+  return { scoped, consumedThroughTs, runsDeferred: inWindow.length - scoped.length, deferredRunIds };
+}
+
+export function retroCreditsForPass<T extends CreditRow>(
+  rows: T[], deferredRunIds: ReadonlySet<string>, creditedKeys?: ReadonlySet<string>,
+): T[] {
+  return withoutCredited(rows.filter((row) => !deferredRunIds.has(row.runId)), creditedKeys);
+}
+
 export interface RetroGather {
   sinceTs?: string;
   totalRuns: number;
   unmovedGoals?: LedgerRecord[];
   consumedThroughTs?: string;
   runsDeferred: number;
+  creditTimes: ReadonlyMap<string, number>;
   byType: TypeCalibration[];
   byClass: ClassCalibration[];
-  /** This week's burn by model tier (W1-T250), present only with `mounts`: never an empty-array zero. */
+  /** This week's burn by recorded model (W1-T250), present only with `mounts`. */
   weeklyBurnByModelClass?: ModelClassWeeklyBurn[];
   verdicts: Record<string, number>;
   mergedSince: RunSummary[];
@@ -1841,6 +1910,7 @@ export interface RetroGather {
   shipped: ShippedRecord[];
   /** Every named discrepancy the union found (gate-side additions AND rejected foreign trailers). */
   discrepancies: string[];
+  uncredited?: ReturnType<typeof uncreditedMergesSince>;
   /** W1-T73: every MERGED run whose `review.posted` matched a degraded-success signal. */
   degradedSuccess: DegradedSuccessFinding[];
   /** Merged-run shapes shared by 2+ runs: procedural-learning candidates (W1-T87/P13). */
@@ -1890,6 +1960,7 @@ export function buildGather(opts: {
   ledgerNdjson: string;
   learningsMd: string;
   sinceTs?: string;
+  creditedKeys?: ReadonlySet<string>;
   maxRunsPerPass?: number;
   learningsAtMarker?: number;
   /** GitHub gateway for the SHIPPED union (W1-T51/P9). Omit to fall back ledger-only. */
@@ -1922,16 +1993,25 @@ export function buildGather(opts: {
       `and kept ${priorRead.rows_kept} of ${priorRead.rows_read} lines read (${priorRead.bytes_read} bytes, ${priorRead.ms} ms).`
     : undefined;
   const runs = gatherRuns(records);
-  const inWindow = opts.sinceTs ? runs.filter((r) => r.startTs > opts.sinceTs!) : runs;
-  const runCap = opts.maxRunsPerPass ?? RETRO_MAX_RUNS_PER_PASS;
-  const scoped = inWindow.length > runCap ? inWindow.slice(0, runCap) : inWindow;
-  const runsDeferred = inWindow.length - scoped.length;
-  const consumedThroughTs = scoped.length > 0 ? scoped[scoped.length - 1].startTs : opts.sinceTs;
+  const { scoped, consumedThroughTs, runsDeferred, deferredRunIds } = retroRunWindow(runs, opts.sinceTs, opts.maxRunsPerPass);
   const merged = mergedSince(runs, opts.sinceTs);
   const union = opts.github
     ? shippedSince(runs, opts.sinceTs, opts.github)
     : { shipped: ledgerOnlyShipped(runs, opts.sinceTs), discrepancies: [] as string[] };
   const shipped = union.shipped;
+  const creditedKeys = opts.creditedKeys ?? new Set<string>();
+  const publishedMerged = retroCreditsForPass(merged, deferredRunIds, creditedKeys);
+  const publishedShipped = retroCreditsForPass(shipped, deferredRunIds, creditedKeys);
+  const publishedKeys = new Set([...publishedMerged, ...publishedShipped].map(creditedKey));
+  const startTimes = new Map(runs.map((run) => [run.runId, run.startTs]));
+  const creditTimes = new Map<string, number>();
+  // Carry still-live prior keys as well as newly published ones.
+  for (const row of [...merged, ...shipped]) {
+    const key = creditedKey(row);
+    if (!publishedKeys.has(key) && !creditedKeys.has(key)) continue;
+    const time = Date.parse(row.mergeTs ?? startTimes.get(row.runId) ?? "");
+    if (time > (creditTimes.get(key) ?? -Infinity)) creditTimes.set(key, time);
+  }
   const discrepancies = [...union.discrepancies, ...ledgerCreditDiscrepancies(runs, opts.sinceTs)];
   // Checked ONCE, after the union so a healthy one gets full credit; a reason means reads are untrusted (W1-T132).
   const githubUnavailable = opts.github?.unavailable?.();
@@ -1960,18 +2040,24 @@ export function buildGather(opts: {
     ...(priorLedgerRead === undefined ? {} : { priorLedgerRead }),
     consumedThroughTs,
     runsDeferred,
+    creditTimes,
     byType: aggregateByType(scoped),
     // `shipped` is ALWAYS passed: it is the more-accurate-or-equal merge count, so the per-merge
     // figures never divide by the ledger-verdict count MASTER-PLAN says undercounts by over half.
     byClass: aggregateByClass(scoped, shipped),
     // FULL `runs`, never `scoped`: "this week" is an absolute calendar window, so a fresh
     // `sinceTs` must not truncate a week in progress. Omitted entirely without a `mounts` table.
-    ...(opts.mounts ? { weeklyBurnByModelClass: aggregateWeeklyBurnByModelClass(runs, opts.mounts, opts.now ?? Date.now()) } : {}),
+    ...(opts.mounts ? {
+      weeklyBurnByModelClass: aggregateWeeklyBurnByModelClass(runs, runModelAttribution(records), opts.now ?? Date.now()),
+    } : {}),
     verdicts: verdictDistribution(scoped),
     unmovedGoals: [...new Map(records.filter((r) => ["goal.unmoved", "goal.moved", "goal.unmeasured"].includes(r.step ?? "") && typeof r.goal_id === "string").map((r) => [r.goal_id, r])).values()].filter((r) => r.step !== "goal.moved"),
-    mergedSince: merged,
-    shipped,
+    mergedSince: publishedMerged,
+    shipped: publishedShipped,
     discrepancies,
+    ...(opts.sinceTs && opts.github?.mergedCommitChanges ? {
+      uncredited: uncreditedMergesSince(opts.github.mergedCommitChanges(), opts.sinceTs, new Set(shipped.map((row) => row.taskId))),
+    } : {}),
     // Mined over the SAME scoped-merged set the marker window bounds, so a finding never
     // re-surfaces for a run the marker has moved past (W1-T73).
     degradedSuccess: mineDegradedSuccess(merged, records),
@@ -2039,8 +2125,8 @@ export function classCalibrationTable(byClass: ClassCalibration[]): string {
     (c) =>
       `| ${c.taskClass} | ${c.runs} | ${c.merged} | ${(c.mergeRate * 100).toFixed(0)}% | $${c.avgCostUsd.toFixed(3)} | ${c.avgTurns} | $${c.totalCostUsd.toFixed(3)} | ` +
       `${c.totalOutputTokens} | ${c.mergeSource} (n=${c.mergedForDenominator}) | ` +
-      `${perMergeCell(c.turnsPerMerge, c.turnCoverage)} | ` +
-      `${perMergeCell(c.outputTokensPerMerge, c.turnCoverage)} |`,
+      `${perMergeCell(c.turnsPerMerge, c.turnCoverage)} (input rows: ${c.turnInputRows}; merges: ${c.mergedForDenominator}) | ` +
+      `${perMergeCell(c.outputTokensPerMerge, c.turnCoverage)} (input rows: ${c.outputTokenInputRows}; merges: ${c.mergedForDenominator}) |`,
   );
   return [
     "| task_class | runs | merged | merge rate | avg $ | avg turns | total $ | output tokens | merge source | turns/merge | output tokens/merge |",
@@ -2049,7 +2135,7 @@ export function classCalibrationTable(byClass: ClassCalibration[]): string {
   ].join("\n");
 }
 
-/** Per-model-tier weekly burn (W1-T250): is cheap work staying off the capable model's cap? */
+/** Weekly burn by recorded model (W1-T250). */
 export function modelClassWeeklyBurnTable(byModel: ModelClassWeeklyBurn[]): string {
   const rows = byModel.map(
     (m) => `| ${m.model} | ${m.runs} | ${m.turnsThisWeek} | ${(m.shareOfWeeklyBurn * 100).toFixed(1)}% | $${m.costUsdThisWeek.toFixed(3)} |`,
@@ -2092,7 +2178,12 @@ export function renderGather(g: RetroGather): string {
     renderReconWithoutSpec(g.reconWithoutSpec),
     "",
     "## Goals needing another remedy or measurement repair — propose changes through the governed plan",
-    ...(g.unmovedGoals ?? []).map((row) => `- ${row.goal_id}: ${row.baseline} -> ${row.value} (${row.measurement}, ${row.windowDays} days); ${row.pricedUsd} priced ledger USD + ${row.unpricedRows} unpriced rows; cost complete: ${row.costComplete}; tasks: ${JSON.stringify(row.tasks)}; receipt ${row.key}. Propose a lower priority or another remedy through plan review; this observation is not causal attribution.`),
+    ...(g.unmovedGoals?.length
+      ? g.unmovedGoals.map((row) => `- ${row.goal_id}: ${row.baseline} -> ${row.value} (${row.measurement}, ${row.windowDays} days); ${row.pricedUsd} priced ledger USD + ${row.unpricedRows} unpriced rows; cost complete: ${row.costComplete}; tasks: ${JSON.stringify(row.tasks)}; receipt ${row.key}. ` +
+          (row.step === "goal.unmeasured"
+            ? `Unmeasured: ${row.reason ?? "reason not recorded"}; this observation is not causal attribution.`
+            : "Propose a lower priority or another remedy through plan review; this observation is not causal attribution."))
+      : ["No pending goal observations (goal.unmoved or goal.unmeasured) in this gather."]),
     "",
     "## Calibration (BY TASK TYPE) — the numbers mounts.yaml (W1-T5) needs",
     calibrationTable(g.byType),
@@ -2125,6 +2216,12 @@ export function renderGather(g: RetroGather): string {
     ...(g.discrepancies.length
       ? ["", "## Discrepancies (ledger vs GitHub — every gate-side addition, ledger-credited merge and rejected foreign trailer)", ...g.discrepancies.map((d) => `- ${d}`)]
       : []),
+    ...(g.uncredited ? [
+      "",
+      "## MERGED BUT CREDITED NOWHERE",
+      ...g.uncredited.listed.map(({ taskId, fileClass, sha, subject }) => `- ${taskId} · ${fileClass} · ${sha.slice(0, 12)} · ${subject}`),
+      `Merges without a task ID by changed-file class — ${Object.entries(g.uncredited.unidentifiedByClass).map(([key, count]) => `${key} ${count}`).join(", ")}`,
+    ] : []),
     "",
     "## Failure distribution BY MAST CATEGORY (W1-T89, ratifies P18 — plan/mast-mapping.yaml)",
     mastDistributionTable(g.mast, g.priorMastCategoryCounts, g.githubUnavailable),
@@ -2892,8 +2989,10 @@ export interface FollowupCandidate {
   text: string;
   runId: string;
   taskId: string;
-  /** Set only for a NAMED refusal arm owing more than a title match ({@link decorativeStatusFlipReason}). */
+  /** A harvest refusal reason for decorative status flips and same-pass near-copies. */
   reason?: string;
+  /** Entry kept when this candidate duplicates an earlier request in the same pass. */
+  siblingOf?: string;
   prUrl?: string;
   headSha?: string;
 }
@@ -2977,6 +3076,22 @@ function decorativeStatusFlipReason(text: string): string | undefined {
   );
 }
 
+function dedupeWithinPass(candidate: FollowupCandidate, accepted: readonly FollowupCandidate[]): string | undefined {
+  const lookupShaped = hasRecordLookupShape(candidate.text);
+  // A record lookup's shared wording can hide a second action, even in its reason clause.
+  const peers = accepted.filter((entry) => entry.type === candidate.type &&
+    (entry.text === candidate.text || (!lookupShaped && !hasRecordLookupShape(entry.text))));
+  const decision = mergeOrKeep(
+    { id: candidate.entryId, text: candidate.text },
+    peers.map(({ entryId, text }) => ({ id: entryId, text })),
+  );
+  return decision.action === "merge" ? decision.id : undefined;
+}
+
+function siblingDedupReason(entryId: string): string {
+  return `same-pass near-copy of kept follow-up ${entryId}`;
+}
+
 /** Pure, idempotent harvest of unharvested report.followups; writes nothing. Tracking survives the marker.
  * Entry id run_id:ts:index (W1-T2252) prevents collisions across call sites. openTitles dedupes covered work. */
 export function mineFollowups(records: LedgerRecord[], openTitles: string[] = []): FollowupHarvest {
@@ -3020,8 +3135,14 @@ export function mineFollowups(records: LedgerRecord[], openTitles: string[] = []
       };
       const statusFlipReason = decorativeStatusFlipReason(text);
       const isDup = statusFlipReason !== undefined || openTitleWordSets.some((titleWords) => followupMatchesTitle(text, titleWords));
-      if (isDup) {
-        deduped.push(statusFlipReason !== undefined ? { ...candidate, reason: statusFlipReason } : candidate);
+      const siblingOf = isDup ? undefined : dedupeWithinPass(candidate, candidates);
+      const reason = siblingOf === undefined ? statusFlipReason : siblingDedupReason(siblingOf);
+      if (isDup || siblingOf !== undefined) {
+        deduped.push({
+          ...candidate,
+          ...(reason !== undefined ? { reason } : {}),
+          ...(siblingOf !== undefined ? { siblingOf } : {}),
+        });
         harvestLines.push({
           run_id: candidate.runId,
           task_id: candidate.taskId,
@@ -3029,7 +3150,7 @@ export function mineFollowups(records: LedgerRecord[], openTitles: string[] = []
           entry_id: entryId,
           type,
           text,
-          ...(statusFlipReason !== undefined ? { reason: statusFlipReason } : {}),
+          ...(reason !== undefined ? { reason } : {}),
         });
       } else {
         candidates.push(candidate);
@@ -3156,14 +3277,18 @@ export function renderFollowupCandidates(harvest: FollowupHarvest): string {
       ),
     );
   }
-  if (harvest.deduped.length > 0) {
+  const titleMatches = harvest.deduped.filter((entry) => entry.siblingOf === undefined);
+  if (titleMatches.length > 0) {
     lines.push(
       "",
-      `(${harvest.deduped.length} entr${harvest.deduped.length === 1 ? "y" : "ies"} matched an existing open ` +
+      `(${titleMatches.length} entr${titleMatches.length === 1 ? "y" : "ies"} matched an existing open ` +
         "title and was not re-minted: " +
-        harvest.deduped.map((d) => `"${d.text}"`).join("; ") +
+        titleMatches.map((d) => `"${d.text}"`).join("; ") +
         ")",
     );
+  }
+  for (const entry of harvest.deduped) {
+    if (entry.siblingOf !== undefined) lines.push("", `"${entry.text}" — ${siblingDedupReason(entry.siblingOf)}.`);
   }
   return lines.join("\n");
 }
@@ -3229,6 +3354,11 @@ function dispatchOnlyReferent(candidate: FollowupCandidate): string | undefined 
 const TASK_ID_MENTION = /\bW1-T\d+\b/g;
 const LOCATE_VERB = /\b(?:locat(?:e|es|ed|ing)|recover(?:s|ed|ing)?)\b/i;
 const RECORD_NOUN = /\b(?:records?|yaml|shard|acceptance criteria|catalog)\b/i;
+
+function hasRecordLookupShape(text: string): boolean {
+  return LOCATE_VERB.test(text) && RECORD_NOUN.test(text);
+}
+
 const RECORD_CORRECTION_VERBS = [/\bcorrect\b/i, /\brepair\b/i, /\bre-point\b/i, /\bre-path\b/i];
 const RECORD_CORRECTION_TASK_ID_MENTION = new RegExp(`\\b${MINTED_TASK_ID_RE.source.slice(1, -1)}\\b`, "g");
 /** Reporting verbs only say where the answer goes, so they may open a clause. */
@@ -3305,7 +3435,7 @@ function recordLookupReferent(written: string): string | undefined {
   const reasonAt = text.search(REASON_OPENS);
   const asked = reasonAt === -1 ? text : text.slice(0, reasonAt);
   if (reasonAt !== -1 && !absence(text.slice(reasonAt).replace(REASON_OPENS, ""))) return undefined;
-  if (!LOCATE_VERB.test(asked) || !RECORD_NOUN.test(asked)) return undefined;
+  if (!hasRecordLookupShape(asked)) return undefined;
   let ask = withoutPlaces(asked);
   const second = SECOND_CLAUSE.exec(ask);
   if (second && absence(ask.slice(second.index + second[0].length))) ask = ask.slice(0, second.index);
@@ -3389,7 +3519,9 @@ export function routeFollowupsToRegistry(harvest: FollowupHarvest, deps: Followu
       candidate,
       routed: false,
       arm: "title-dedup",
-      reason: "already declined by mineFollowups' own followupMatchesTitle dedup arm (harvest.deduped)",
+      reason: candidate.siblingOf === undefined
+        ? "already declined by mineFollowups' own followupMatchesTitle dedup arm (harvest.deduped)"
+        : siblingDedupReason(candidate.siblingOf),
     });
   }
 
@@ -4309,9 +4441,22 @@ export interface RetroMarker {
   ts: string;
   learnings_count: number;
   runs_seen: number;
+  credited_keys?: string[];
   /** This cycle's `mast.byCategory` for the next trend; old markers yield no trend (W1-T89/P18). */
   mast_category_counts?: Record<string, number>;
   guard_zero_streak?: Record<string, number>;
+}
+
+export function markerForPublishedGather(gather: RetroGather, ts: string): RetroMarker {
+  const markerTime = Date.parse(ts);
+  return {
+    ts,
+    learnings_count: gather.learningsNow,
+    runs_seen: gather.totalRuns,
+    mast_category_counts: gather.mast.byCategory,
+    guard_zero_streak: guardZeroStreakRecord(gather.guardFireCounts),
+    credited_keys: [...gather.creditTimes].filter(([, time]) => time > markerTime).map(([key]) => key),
+  };
 }
 
 /** state/last-retro.json exists but will not parse. Not "absent": that would replay the consumed window and
@@ -4340,7 +4485,12 @@ export function loadMarker(path: string): RetroMarker | undefined {
     throw e;
   }
   try {
-    return JSON.parse(raw) as RetroMarker;
+    const marker = JSON.parse(raw) as RetroMarker;
+    if (marker?.credited_keys !== undefined &&
+        (!Array.isArray(marker.credited_keys) || !marker.credited_keys.every((key) => typeof key === "string"))) {
+      throw new TypeError("credited_keys must be an array of strings");
+    }
+    return marker;
   } catch (e) {
     throw new MarkerCorruptError(path, e);
   }

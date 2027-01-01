@@ -30,7 +30,7 @@ const SERVE_SYNC_SPAWN_ROUTE_BASELINE: Readonly<Record<string, number>> = {
   buildBatchedGithub: 1,
   buildCommitTrailerIndex: 1,
   buildProofAmendmentWritePorts: 2,
-  buildSweepEffects: 4,
+  buildSweepEffects: 2,
   changeView: 1,
   changedShardProofs: 2,
   checkCliFreshness: 1,

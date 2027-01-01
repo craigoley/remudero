@@ -523,6 +523,65 @@ interface PrePushGate {
   args: string[];
   input: string;
   env: NodeJS.ProcessEnv;
+  inventoryRefusal?: string;
+}
+
+const COMMAND_REGISTRY_PATH = "src/run-task.ts";
+const COMMAND_INVENTORY_PATH = "test/help-renders-a-summary-not-a-paragraph.test.ts";
+
+function missingReviewedCommands(registry: string, inventory: string): string[] {
+  const { parseSync } = createRequire(import.meta.url)("@swc/core") as typeof import("@swc/core");
+  const initializer = (source: string, name: string) => parseSync(source, { syntax: "typescript" }).body
+    .flatMap(statement => statement.type === "VariableDeclaration" ? statement.declarations : [])
+    .find(declaration => declaration.id.type === "Identifier" && declaration.id.value === name)?.init;
+  const commands = initializer(registry, "COMMANDS");
+  const baseline = initializer(inventory, "BASELINE_COMMAND_NAMES");
+  const entries = commands?.type === "TsConstAssertion" ? commands.expression : commands;
+  if (entries?.type !== "ArrayExpression" || baseline?.type !== "CallExpression" ||
+      baseline.callee.type !== "MemberExpression" || baseline.callee.property.type !== "Identifier" ||
+      baseline.callee.property.value !== "sort" || baseline.arguments.length !== 0 ||
+      baseline.callee.object.type !== "ArrayExpression") return [];
+  const literal = (node: import("@swc/core").Expression | undefined) => {
+    if (node?.type === "StringLiteral") return node.value;
+    if (node?.type === "TemplateLiteral" && node.expressions.length === 0) return node.quasis[0]?.cooked;
+    return undefined;
+  };
+  const reviewed = baseline.callee.object.elements.map(entry => entry?.spread ? undefined : literal(entry?.expression));
+  if (reviewed.includes(undefined)) return [];
+  const names: string[] = [];
+  for (const entry of entries.elements) {
+    if (entry?.spread || entry?.expression.type !== "ObjectExpression") return [];
+    let name: string | undefined;
+    for (const prop of entry.expression.properties) {
+      if (prop.type !== "KeyValueProperty" || (prop.key.type !== "Identifier" && prop.key.type !== "StringLiteral")) return [];
+      if (prop.key.value === "name") name = literal(prop.value);
+    }
+    if (!name || !/^[a-z0-9-]+$/.test(name)) return [];
+    names.push(name);
+  }
+  return [...new Set(names.filter(name => !reviewed.includes(name)))].sort();
+}
+
+// The hosted shard checks the reviewed CLI inventory at runtime. Read the exact push candidate as
+// data so a forgotten entry goes back to its builder before CI, without executing candidate code.
+function* commandInventoryRefusalSteps(
+  sha: string, read: (args: string[]) => string | Promise<string>,
+): Steps<string | undefined> {
+  if (process.env.RMD_PREPUSH_GATES === "0" || sha === ZERO_SHA) return undefined;
+  try {
+    const changed = yield* step(() => read(["--no-replace-objects", "diff", "--name-only", `origin/main...${sha}`, "--",
+      COMMAND_REGISTRY_PATH, COMMAND_INVENTORY_PATH]));
+    if (!changed.trim()) return undefined;
+    const registry = yield* step(() => read(["--no-replace-objects", "show", `${sha}:${COMMAND_REGISTRY_PATH}`]));
+    const inventory = yield* step(() => read(["--no-replace-objects", "show", `${sha}:${COMMAND_INVENTORY_PATH}`]));
+    const missing = missingReviewedCommands(registry, inventory);
+    if (missing.length > 0) return `pre-push: add ${missing.join(", ")} to BASELINE_COMMAND_NAMES in ${COMMAND_INVENTORY_PATH}`;
+  } catch (error) {
+    // An unreadable ref, input or parser leaves the existing gate and hosted test in charge.
+    const detail = String((error as Error)?.message ?? error).split("\n")[0]!.slice(0, 160);
+    process.stderr.write(`pre-push: command inventory check could not read the candidate (${detail})\n`);
+  }
+  return undefined;
 }
 
 /**
@@ -564,7 +623,8 @@ function* prePushGateSteps(
   const remoteSha = (yield* tryRead(["ls-remote", remote, remoteRef]))?.split(/\s+/)[0] ?? ZERO_SHA;
   if (remoteSha === localSha) return undefined; // up to date: git sends nothing and runs no pre-push
   const url = (yield* tryRead(["remote", "get-url", remote])) ?? remote;
-  return { hook, args: [remote, url], input: `${localRef} ${localSha} ${remoteRef} ${remoteSha}\n`, env: gateEnvWithStateRoot() };
+  const inventoryRefusal = yield* commandInventoryRefusalSteps(localSha, read);
+  return { hook, args: [remote, url], input: `${localRef} ${localSha} ${remoteRef} ${remoteSha}\n`, env: gateEnvWithStateRoot(), inventoryRefusal };
 }
 
 const GATE_ENV_ALLOWLIST = ["PATH", "LANG", "LC_ALL", "LC_CTYPE", "TZ", "TMPDIR", "RMD_PREPUSH_GATES"] as const;
@@ -816,6 +876,7 @@ function* pushGateSteps(
   worktreePath: string, gate: PrePushGate, read: (args: string[]) => string | Promise<string>,
   runHook: () => HookOutcome | Promise<HookOutcome>, verdicts: PushGateVerdicts | undefined, observedBy: string,
 ): Steps<HookOutcome | undefined> {
+  if (gate.inventoryRefusal) return { refused: true, err: { status: 1, stderr: gate.inventoryRefusal } };
   if (verdicts === undefined) return yield* step(runHook);
   const clock = verdicts.clock ?? systemClock;
   const keyed = yield* pushGateKeySteps(gate, read, verdicts.recipe());
@@ -960,7 +1021,7 @@ export type PushGateOutcome =
 const refusalDetail = (err: unknown): string =>
   `${gateFailureDetail(err)}: ${String((err as { stderr?: unknown } | null)?.stderr ?? "").trim().split("\n").slice(-20).join("\n")}`.slice(0, 4000);
 
-/** `onScanned` is told the key once the secret scan of that head has passed, before the rest of the gate runs. */
+/** `onScanned` releases the head for hosted checks after its secret scan and command inventory check. */
 export async function runPushGate(
   worktreePath: string, { verdicts = defaultPushGateVerdicts(), onScanned }: { verdicts?: PushGateVerdicts; onScanned?: (key: PushGateKeyFields) => void } = {},
 ): Promise<PushGateOutcome> {
@@ -975,6 +1036,7 @@ export async function runPushGate(
     // W1-T18479: the scan git runs on the push itself, asked here so that its refusal goes back to the builder.
     const scan = await runHookAsync(worktreePath, { ...gate, hook: join(HOST_HOOKS_DIR, "pre-push") });
     if (scan.refused) return { kind: "refused", detail: refusalDetail(scan.err), key };
+    if (gate.inventoryRefusal) return { kind: "refused", detail: gate.inventoryRefusal, key };
     onScanned?.(key);
     const outcome = await runStepsAsync(pushGateSteps(worktreePath, gate, read, () => runHookAsync(worktreePath, gate), verdicts, "runPushGate"));
     if (outcome === undefined) return { kind: "pass", reused: true, key };

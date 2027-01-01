@@ -7,7 +7,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 test("Codex rows preserve their first surviving model and existing Sol backups", () => {
   const capabilities = loadMounts(mountsPath(REPO_ROOT)).capabilities!;
   for (const tier of ["economy", "balanced", "frontier"] as const) {
-    const expected = tier === "economy" ? ["gpt-6-luna"] : ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"];
+    const expected = tier === "economy" ? ["gpt-6-luna", "gpt-5.6-luna"] : ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"];
     for (const effort of ["low", "medium", "high"] as const) {
       const row = capabilities.codex[tier][effort];
       assert.equal(row[0], expected[0], `${tier}.${effort} keeps its first surviving model`);

@@ -37,6 +37,10 @@
 # R170: five tasks with open PRs need a file outside their scope. W1-T8889 (#25963) needs deploy/resource-policy.sh and asked twice, W1-T20490 (#25977)
 # src/run-task.ts and src/lib/preopen-gate.ts and asked twice, W1-T16426 (#25978) src/cli/commands/daemon.ts, which its own design step 5 requires,
 # W1-T14240 (#25959) two test files the review refuses its head without, and W1-T11158 (#25964) one map entry in a production file.
+# R171: two more tasks need a file outside their scope. W1-T19212 (#25992) needs src/lib/ledger-cold-readers.ts for a one-entry removal it has already
+# verified, and W1-T12275 needs src/lib/sweep.ts, the only producer of the value its change decides on.
+# R173: two more tasks need a baseline file outside their scope. W1-T7747 (#26026) lowered a count that an exact census pins, and the check on expected
+# values refuses the edit the census demands. W1-T15885 (#26036) needs scripts/census-precheck-parity-baseline.json for a deletion.
 id: P63
 title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open

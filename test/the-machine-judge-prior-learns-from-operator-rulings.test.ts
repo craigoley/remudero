@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
 
 import { fixedClock } from "#src/lib/clock.js";
@@ -93,7 +93,9 @@ test("W1-T9045: a default pass credits squash trailers and ignores a shard's mer
     "W1-T9903": shard("W1-T9903").replace("status: queued", "status: merged"),
     "W1-T9904": shard("W1-T9904").replace("status: queued", "status: done"),
   }, repo.dir);
-  repo.git("add", "plan");
+  mkdirSync(join(f.root, "src"));
+  writeFileSync(join(f.root, "src", "built.ts"), "export {};\n");
+  repo.git("add", "plan", "src");
   const message = join(f.root, "commit-message.txt");
   writeFileSync(message, "fixture\n\n" + "unrelated narrative\n".repeat(60_000) +
     "Remudero-Task: W1-T9901\nRemudero-Task: W1-T9901\nprose Remudero-Task: W1-T9903\n");
@@ -105,6 +107,47 @@ test("W1-T9045: a default pass credits squash trailers and ignores a shard's mer
   const row = f.rows.find(r => r.step === "machine_judge.ruled");
   assert.equal(row?.family_mean, 2 / 3);
   assert.match(String(f.inputs[0]?.planContext.family_track_record), /1 merged/);
+});
+
+/** A pass over two parked records in a real repository, after one commit that carries W1-T9901's trailer and changes `files`. */
+async function passAfterCommit(t: { after(fn: () => void): void }, files: Record<string, string>) {
+  const repo = gitRepo({ seedCommit: false, kind: "judge-credit" });
+  const f = fixture(t, { "W1-T9901": shard("W1-T9901"), "W1-T9902": shard("W1-T9902") }, repo.dir);
+  f.ports.mechanical = { read: () => ({ symptom: () => undefined, declined: () => false }), release: () => assert.fail("no rule releases a record here") };
+  repo.git("add", "plan");
+  repo.git("commit", "-q", "-m", "chore(plan): file two tasks");
+  for (const [path, text] of Object.entries(files)) {
+    mkdirSync(dirname(join(f.root, path)), { recursive: true });
+    writeFileSync(join(f.root, path), text);
+  }
+  repo.git("add", ...Object.keys(files));
+  repo.git("commit", "-q", "-m", "chore: a change\n\nRemudero-Task: W1-T9901");
+  repo.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  assert.equal(f.ports.isMerged, undefined, "exercise the production default");
+  const report = await runMachineFilingJudge(f.ports);
+  assert.equal(f.rows.some(r => r.step === "machine_judge.merge_history_unavailable"), false);
+  return { report, rulings: f.rows.filter(r => r.step === "machine_judge.mechanical_ruling"), inputs: f.inputs,
+    retirement: loadPlan(join(f.root, "plan", "tasks.yaml")).byId.get("W1-T9901")?.retirement };
+}
+
+test("W1-T20528 criterion 1: a commit that only edits task records credits no build", async t => {
+  const pass = await passAfterCommit(t, { "plan/tasks.d/W1-T9901.yaml": `${shard("W1-T9901")}# its files were corrected\n` });
+  assert.deepEqual(pass.rulings, [], "rule 1 finds no build");
+  assert.equal(pass.report.retired, undefined);
+  assert.equal(pass.retirement, undefined, "the task stays open while its build does");
+  assert.ok(pass.inputs.length > 0, "the records are judged on their merits instead");
+  for (const input of pass.inputs) assert.match(String(input.planContext.family_track_record), /0 merged/);
+});
+
+test("W1-T20528 criterion 2: a commit that changes another file still credits its task", async t => {
+  const built = { "src/built.ts": "export {};\n" };
+  const edited = { "plan/tasks.d/W1-T9901.yaml": `${shard("W1-T9901")}# its files were corrected\n` };
+  for (const files of [built, { ...built, ...edited }, { "plan/verdict-row-census.yaml": "rows: []\n" }]) {
+    const pass = await passAfterCommit(t, files);
+    assert.deepEqual(pass.report.retired, ["W1-T9901"], Object.keys(files).join(" and "));
+    assert.equal(pass.retirement, "retired");
+    assert.deepEqual(pass.rulings.map(r => [r.task_id, r.rule]), [["W1-T9901", 1]]);
+  }
 });
 
 test("W1-T9045: a failed merge-history read is reported and never falls back to shard status", async t => {

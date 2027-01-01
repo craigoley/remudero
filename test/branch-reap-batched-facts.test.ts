@@ -14,7 +14,7 @@ import {
   tipInMainFor,
   writeAutomaticBranchReapState,
 } from "#src/lib/branch-reaper.js";
-import { reapBranchesCommand } from "#src/run-task.js";
+import { reapBranchesCommandAsync } from "#src/run-task.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 test("a restart with an unchanged branch set does not rerun the branch reap", () => {
@@ -74,14 +74,15 @@ function batchExec(names: readonly string[], calls: string[][], headAnswer = "")
   };
 }
 
-test("the branch reap reads local facts in a fixed number of git calls", () => {
-  const counts = [2, 8].map((size) => {
+test("the branch reap reads local facts in a fixed number of git calls", async () => {
+  const counts: number[] = [];
+  for (const size of [2, 8]) {
     const names = ["main", ...Array.from({ length: size - 1 }, (_, i) => `old-${i}`)];
     const calls: string[][] = [];
     const cache = new Map(names.map((name) => [name, `tip-${name}`]));
-    reapBranchesCommand([], { exec: batchExec(names, calls), mergedHeadShaCache: cache, quiet: true });
-    return calls.filter(([cmd]) => cmd === "git").length;
-  });
+    await reapBranchesCommandAsync([], { exec: batchExec(names, calls), mergedHeadShaCache: cache, quiet: true });
+    counts.push(calls.filter(([cmd]) => cmd === "git").length);
+  }
   assert.deepEqual(counts, [counts[0], counts[0]], "the git fact reads cannot grow with branch count");
   assert.ok(counts[0] >= 4, "the control saw the remote listing and three batched local reads");
 });
@@ -106,10 +107,10 @@ test("batched branch facts equal the per-branch facts", () => {
   assert.equal(calls.filter(([, verb]) => verb === "grep").length, 1);
 });
 
-test("a cached merged verdict skips the per-head pull request read", () => {
+test("a cached merged verdict skips the per-head pull request read", async () => {
   const calls: string[][] = [];
   let nextCache: Readonly<Record<string, string>> | undefined;
-  reapBranchesCommand([], {
+  await reapBranchesCommandAsync([], {
     exec: batchExec(["main", "old"], calls),
     mergedHeadShaCache: new Map([["old", "tip-old"]]),
     onMergedHeadCacheUpdate: (next) => { nextCache = next; },
@@ -119,7 +120,7 @@ test("a cached merged verdict skips the per-head pull request read", () => {
   assert.equal(nextCache?.old, "tip-old");
 });
 
-test("a reopened pull request head survives a cached verdict", () => {
+test("a reopened pull request head survives a cached verdict", async () => {
   const cache = nextMergedHeadCache([
     { name: "reopened", prState: "closed" },
     { name: "actually-merged", prState: "merged" },
@@ -127,7 +128,7 @@ test("a reopened pull request head survives a cached verdict", () => {
   assert.deepEqual(cache, { "actually-merged": "tip-merged" }, "closed is mutable and must never be cached");
   const calls: string[][] = [];
   let nextCache: Readonly<Record<string, string>> | undefined;
-  reapBranchesCommand([], {
+  await reapBranchesCommandAsync([], {
     exec: batchExec(["main", "reopened"], calls, "open\tfalse"),
     mergedHeadShaCache: new Map(Object.entries(cache)),
     onMergedHeadCacheUpdate: (next) => { nextCache = next; },
@@ -137,10 +138,10 @@ test("a reopened pull request head survives a cached verdict", () => {
   assert.equal(nextCache?.reopened, undefined, "an open PR never enters the immutable merged cache");
 });
 
-test("a cached no-pull-request verdict skips the per-head pull request read", () => {
+test("a cached no-pull-request verdict skips the per-head pull request read", async () => {
   const calls: string[][] = [];
   let nextNone: Readonly<Record<string, string>> | undefined;
-  reapBranchesCommand([], {
+  await reapBranchesCommandAsync([], {
     exec: batchExec(["main", "old"], calls),
     noPrHeadShaCache: new Map([["old", "tip-old"]]),
     onNoPrHeadCacheUpdate: (next) => { nextNone = next; },
@@ -152,10 +153,10 @@ test("a cached no-pull-request verdict skips the per-head pull request read", ()
   assert.equal(nextNone?.old, "tip-old");
 });
 
-test("a moved tip re-reads a cached no-pull-request head", () => {
+test("a moved tip re-reads a cached no-pull-request head", async () => {
   const calls: string[][] = [];
   let nextNone: Readonly<Record<string, string>> | undefined;
-  reapBranchesCommand([], {
+  await reapBranchesCommandAsync([], {
     exec: batchExec(["main", "old"], calls),
     noPrHeadShaCache: new Map([["old", "tip-before-push"]]),
     onNoPrHeadCacheUpdate: (next) => { nextNone = next; },
@@ -165,11 +166,11 @@ test("a moved tip re-reads a cached no-pull-request head", () => {
   assert.equal(nextNone?.old, "tip-old", "the fresh per-head none is cached at the new tip");
 });
 
-test("a head that gains a pull request outranks a cached no-pull-request verdict", () => {
+test("a head that gains a pull request outranks a cached no-pull-request verdict", async () => {
   const calls: string[][] = [];
   const base = batchExec(["main", "old"], calls);
   let nextNone: Readonly<Record<string, string>> | undefined;
-  reapBranchesCommand([], {
+  await reapBranchesCommandAsync([], {
     exec: (cmd, args) => (cmd === "gh" && args.join(" ").includes("&page=1") ? (calls.push([cmd, ...args]), "old\topen\tfalse") : base(cmd, args)),
     noPrHeadShaCache: new Map([["old", "tip-old"]]),
     onNoPrHeadCacheUpdate: (next) => { nextNone = next; },
@@ -179,11 +180,11 @@ test("a head that gains a pull request outranks a cached no-pull-request verdict
   assert.equal(nextNone.old, undefined, "the bulk walk's open PR drops the stale no-PR entry");
 });
 
-test("a failed bulk pull request walk keeps the no-pull-request cache", () => {
+test("a failed bulk pull request walk keeps the no-pull-request cache", async () => {
   const calls: string[][] = [];
   const base = batchExec(["main", "old"], calls);
   let updated = false;
-  reapBranchesCommand([], {
+  await reapBranchesCommandAsync([], {
     exec: (cmd, args) => {
       if (cmd === "gh") throw new Error("gh unavailable");
       return base(cmd, args);

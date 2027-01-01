@@ -17,6 +17,7 @@ import { MERGE_QUEUE_READ_TTL_MS, baseBranchRequiresMergeQueueAsync, realArmDeps
 import { fixedClock, systemClock } from "#src/lib/clock.js";
 import { ghBrokerDir, ghBrokerRouteFor } from "#src/lib/gh-read-broker-client.js";
 import { configureGithubHttpRead } from "#src/lib/github-http-read.js";
+import { opsBlobPackFile } from "#src/lib/ops-blob-pack.js";
 import {
   createOpsCatalogShadowSource, defaultOpsCatalogApi, readOpsCatalogSnapshotAsync, type OpsCatalogApi,
 } from "#src/lib/ops-catalog-source.js";
@@ -158,14 +159,84 @@ test("W1-T13970 criterion 1: a blob sha read once is answered from the state-dir
   assert.equal(boot.blobGets(), 0, "a new boot's first refresh fetches no blob it fetched before");
 });
 
+for (const cache of ["memory", "pack", "single file"] as const) {
+  test(`W1-T20561 criterion 1: an older prune preserves a blob reused by a newer read (${cache})`, async (t) => {
+    const { state } = tempRoot(t);
+    const dir = opsCatalogBlobCacheDir(state, REPOSITORY_ID);
+    const pack = opsBlobPackFile(state, REPOSITORY_ID);
+    const up = remote(CATALOG);
+    const seed = up.instance();
+    assert.equal((await readOpsCatalogSnapshotAsync(target, seed.api, { stateDir: state })).outcome, "ok");
+    assert.equal(seed.blobGets(), 3, "positive control: all reused blobs were fetched by an earlier read");
+    if (cache === "pack") {
+      assert.equal((await readOpsCatalogSnapshotAsync(target, up.instance().api, { stateDir: state })).outcome, "ok");
+      assert.equal(fs.existsSync(pack), true, "the single-file read produced the pack");
+    }
+    const past = new Date(Date.now() - 60_000);
+    for (const name of cachedShas(state)) fs.utimesSync(join(dir, name), past, past);
+
+    up.move({ monolith: taskYaml("OPS-T9"), shards: {} });
+    let reached!: () => void;
+    let release!: () => void;
+    const atClosingRef = new Promise<void>((resolve) => { reached = resolve; });
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    t.after(() => release());
+    const oldApi = up.instance();
+    let refs = 0;
+    const older = readOpsCatalogSnapshotAsync(target, async (path) => {
+      const answer = await oldApi.api(path);
+      if (path.endsWith("/git/ref/heads/main") && ++refs === 2) { reached(); await gate; }
+      return answer;
+    }, { stateDir: state });
+    await atClosingRef;
+
+    up.move(CATALOG);
+    const newer = cache === "memory" ? seed : up.instance();
+    const getsBefore = newer.blobGets();
+    const opened: string[] = [];
+    const open = fs.openSync;
+    const mock = t.mock.method(fs, "openSync", ((path: string, ...rest: [string]) => {
+      if (rest[0] === "r" && up.boundShas().some((sha) => path === join(dir, sha))) opened.push(path);
+      return open(path, ...rest);
+    }) as typeof fs.openSync);
+    const warm = await readOpsCatalogSnapshotAsync(target, newer.api, { stateDir: state }).finally(() => {
+      mock.mock.restore();
+      release();
+    });
+    const delayed = await older;
+    assert.equal(warm.outcome, "ok");
+    assert.deepEqual(ids(warm.plan), ["OPS-T1", "OPS-T2", "OPS-T3"]);
+    assert.equal(newer.blobGets() - getsBefore, 0, "the newer read reused cached bytes");
+    assert.equal(opened.length, cache === "single file" ? 3 : 0, "the intended cache tier supplied the bytes");
+    assert.equal(delayed.outcome, "ok");
+    assert.deepEqual(ids(delayed.plan), ["OPS-T9"], "the older binding finished last without the reused blobs");
+    for (const sha of up.boundShas()) assert.ok(fs.existsSync(join(dir, sha)), "the older prune kept each reused blob file");
+
+    fs.rmSync(pack, { force: true });
+    const next = up.instance();
+    assert.equal((await readOpsCatalogSnapshotAsync(target, next.api, { stateDir: state })).outcome, "ok");
+    assert.equal(next.blobGets(), 0, "a fresh reader reuses the single files without refetching or a pack");
+  });
+}
+
+test("an ops blob cache hit still answers when its file timestamp cannot be refreshed", async (t) => {
+  const { state } = tempRoot(t);
+  const up = remote(CATALOG);
+  assert.equal((await readOpsCatalogSnapshotAsync(target, up.instance().api, { stateDir: state })).outcome, "ok");
+  const touch = t.mock.method(fs, "utimesSync", () => { throw Object.assign(new Error("EROFS"), { code: "EROFS" }); });
+  const next = up.instance();
+  const warm = await readOpsCatalogSnapshotAsync(target, next.api, { stateDir: state });
+  assert.equal(warm.outcome, "ok");
+  assert.deepEqual(ids(warm.plan), ["OPS-T1", "OPS-T2", "OPS-T3"]);
+  assert.equal(next.blobGets(), 0, "a failed timestamp refresh does not discard verified bytes");
+  assert.equal(touch.mock.callCount(), 3, "each cached blob's timestamp was attempted");
+});
+
 test("W1-T13970 criterion 1: the cache keeps only the blobs the newest read bound", async (t) => {
   const { state } = tempRoot(t);
   const up = remote(CATALOG);
   assert.equal((await readOpsCatalogSnapshotAsync(target, up.instance().api, { stateDir: state })).outcome, "ok");
   const before = cachedShas(state);
-  // W1-T14240: a prune leaves files written since its read began, so the first read's files are dated before the next.
-  const past = new Date(Date.now() - 60_000);
-  for (const name of before) fs.utimesSync(join(opsCatalogBlobCacheDir(state, REPOSITORY_ID), name), past, past);
   up.move({ ...CATALOG, shards: { ...CATALOG.shards, "b.yaml": taskYaml("OPS-T4") } });
   const moved = up.instance();
   const snap = await readOpsCatalogSnapshotAsync(target, moved.api, { stateDir: state });
@@ -174,6 +245,94 @@ test("W1-T13970 criterion 1: the cache keeps only the blobs the newest read boun
   assert.equal(moved.blobGets(), 1, "only the changed shard is fetched");
   assert.deepEqual(cachedShas(state), up.boundShas(), "the replaced shard's file is pruned");
   assert.notDeepEqual(cachedShas(state), before);
+});
+
+test("W1-T20553 criterion 1: skewed mtimes do not prune a blob written during a concurrent read", async (t) => {
+  for (const stage of ["repository", "final ref", "replacement"] as const) await t.test(stage, async (t) => {
+    const { state } = tempRoot(t);
+    const changed = { ...CATALOG, shards: { ...CATALOG.shards, "b.yaml": taskYaml("OPS-T4") } };
+    const initial = stage === "replacement" ? changed : CATALOG;
+    const up = remote({ ...initial, shards: { ...initial.shards, "obsolete.yaml": taskYaml("OPS-T5") } });
+    assert.equal((await readOpsCatalogSnapshotAsync(target, up.instance().api, { stateDir: state })).outcome, "ok");
+    const dir = opsCatalogBlobCacheDir(state, REPOSITORY_ID);
+    const obsolete = blobSha(Buffer.from(taskYaml("OPS-T5")));
+    const concurrent = blobSha(Buffer.from(taskYaml("OPS-T4")));
+    const past = new Date(Date.now() - 60_000);
+    for (const name of cachedShas(state)) fs.utimesSync(join(dir, name), past, past);
+    if (stage === "replacement") fs.writeFileSync(join(dir, concurrent), taskYaml("OPS-T666"));
+    up.move(CATALOG);
+
+    let entered!: () => void;
+    let resume!: () => void;
+    const paused = new Promise<void>((resolve) => { entered = resolve; });
+    const resumed = new Promise<void>((resolve) => { resume = resolve; });
+    let refs = 0;
+    const older: OpsCatalogApi = async (path) => {
+      const answer = up.answer(path);
+      const pause = stage === "repository" ? path === `repos/${REPO}`
+        : path.endsWith("/git/ref/heads/main") && ++refs === 2;
+      if (pause) { entered(); await resumed; }
+      return answer;
+    };
+    const pending = readOpsCatalogSnapshotAsync(target, older, { stateDir: state });
+    await paused;
+    try {
+      const rename = fs.renameSync;
+      t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+        rename(from, to);
+        if (String(to) === join(dir, concurrent)) fs.utimesSync(to, past, past);
+      });
+      up.move(changed);
+      const writer = up.instance();
+      assert.equal((await readOpsCatalogSnapshotAsync(target, writer.api, { stateDir: state, blobsOnly: true })).outcome, "ok");
+      assert.equal(writer.blobGets(), 1, "the concurrent reader writes the changed shard through the real cache writer");
+      assert.ok(fs.statSync(join(dir, concurrent)).mtimeMs < Date.now() - 20, "the filesystem reports an mtime beyond the old lag allowance");
+      if (stage === "repository") up.move(CATALOG);
+    } finally { resume(); await pending; }
+    const accepted = await pending;
+    assert.equal(accepted.outcome, "ok");
+    assert.deepEqual(ids(accepted.plan), ["OPS-T1", "OPS-T2", "OPS-T3"]);
+    assert.ok(fs.existsSync(join(dir, concurrent)), "the older reader retains the concurrently written blob");
+    assert.equal(fs.existsSync(join(dir, obsolete)), false, "an unchanged obsolete blob is still pruned");
+
+    up.move(changed);
+    const next = up.instance();
+    assert.equal((await readOpsCatalogSnapshotAsync(target, next.api, { stateDir: state })).outcome, "ok");
+    assert.equal(next.blobGets(), 0, "a fresh reader uses the retained blob without fetching it again");
+    assert.deepEqual(cachedShas(state), up.boundShas(), "the next read prunes the now obsolete shard");
+  });
+});
+
+test("an unreadable cache identity defers pruning until a later successful read", async (t) => {
+  for (const stage of ["directory", "snapshot", "prune"] as const) await t.test(stage, async (t) => {
+    const { state } = tempRoot(t);
+    const up = remote(CATALOG);
+    assert.equal((await readOpsCatalogSnapshotAsync(target, up.instance().api, { stateDir: state })).outcome, "ok");
+    const obsolete = join(opsCatalogBlobCacheDir(state, REPOSITORY_ID), blobSha(Buffer.from(taskYaml("OPS-T3"))));
+    up.move({ ...CATALOG, shards: { ...CATALOG.shards, "b.yaml": taskYaml("OPS-T4") } });
+    const readdir = fs.readdirSync;
+    const lstat = fs.lstatSync;
+    let stats = 0;
+    t.mock.method(fs, "readdirSync", (path: fs.PathLike, ...args: unknown[]) => {
+      if (stage === "directory" && String(path) === join(state, "cache", "ops-blobs")) {
+        throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+      }
+      return (readdir as (...args: unknown[]) => unknown)(path, ...args);
+    });
+    t.mock.method(fs, "lstatSync", (path: fs.PathLike, ...args: unknown[]) => {
+      if (String(path) === obsolete && ++stats === (stage === "snapshot" ? 1 : 2)) {
+        throw Object.assign(new Error("EACCES"), { code: "EACCES" });
+      }
+      return (lstat as (...args: unknown[]) => unknown)(path, ...args);
+    });
+    const snap = await readOpsCatalogSnapshotAsync(target, up.instance().api, { stateDir: state });
+    assert.equal(snap.outcome, "ok");
+    assert.deepEqual(ids(snap.plan), ["OPS-T1", "OPS-T2", "OPS-T4"]);
+    assert.ok(fs.existsSync(obsolete), "uncertain identity keeps the obsolete file safe");
+    t.mock.restoreAll();
+    assert.equal((await readOpsCatalogSnapshotAsync(target, up.instance().api, { stateDir: state })).outcome, "ok");
+    assert.deepEqual(cachedShas(state), up.boundShas(), "a successful observation makes the obsolete file prunable again");
+  });
 });
 
 /** A local stand-in for api.github.com, with the in-process client pointed at it until the test ends. */
@@ -303,7 +462,10 @@ test("W1-T13970 criterion 3: the arm path's cached reading makes one rules read 
   assert.equal(shim.calls().length, before, "a PR read again inside the TTL reads neither its base ref nor the rules");
 });
 
-test("W1-T13970 criterion 4: a cached file whose bytes do not hash to its sha is discarded and the blob is fetched", async (t) => {
+for (const title of [
+  "W1-T13970 criterion 4: a cached file whose bytes do not hash to its sha is discarded and the blob is fetched",
+  "W1-T20553 criterion 2: cached blob bytes are checked against their sha before use",
+]) test(title, async (t) => {
   const { state } = tempRoot(t);
   const up = remote(CATALOG);
   const cold = await readOpsCatalogSnapshotAsync(target, up.instance().api, { stateDir: state });

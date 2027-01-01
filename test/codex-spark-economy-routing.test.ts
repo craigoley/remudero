@@ -57,7 +57,7 @@ function select(models: CodexModelInfo[], rateLimits: unknown) {
 }
 
 test("the real economy/low policy offers Luna after the retired models leave", () => {
-  assert.deepEqual(CAPABILITIES.codex.economy.low, ["gpt-6-luna"]);
+  assert.deepEqual(CAPABILITIES.codex.economy.low, ["gpt-6-luna", "gpt-5.6-luna"]);
 });
 
 test("an account-visible Spark with independent headroom serves an economy/low request", () => {

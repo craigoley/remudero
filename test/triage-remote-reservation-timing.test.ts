@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import childProcess, { execFileSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -243,6 +244,47 @@ test("W1-T2326: a triage run that fails before a verdict takes the remote reserv
     assert.ok(ledger.some((row) => row.step === "triage.error"), "the run recorded its error step");
     assert.ok(!ledger.some((row) => row.step === "triage.id_minted"), "no permanent mint was ever logged — id_minted still fires only on propose");
   } finally {
+    teardownFixture(f, savedHome, savedPath);
+  }
+});
+
+test("a triage round clears an ended run's tree and its own without blocking on git", async (t) => {
+  const feedbackId = `fb-triage-cleanup-${Date.now()}`;
+  const f = setupFixture(feedbackId, `${RMD_TMP_PREFIX}triage-cleanup`);
+  const savedHome = process.env.HOME;
+  const savedPath = process.env.PATH;
+  const repoDir = join(f.configRoot, "repos", readdirSync(join(f.configRoot, "repos"))[0]!);
+  const trees = join(f.configRoot, "worktrees");
+  const ended = join(trees, "run-ended");
+  git(repoDir, "worktree", "add", "--quiet", "-b", "run-ended", ended);
+  writeFileSync(`${ended}.lock`, JSON.stringify({ pid: 999_999, runId: "ended", startedAt: "2026-01-01T00:00:00.000Z" }));
+  const blocking: string[] = [];
+  const real = childProcess.execFileSync;
+  const recorded = t.mock.method(childProcess, "execFileSync", ((...args: Parameters<typeof execFileSync>) => {
+    const line = [args[0], ...(Array.isArray(args[1]) ? args[1] : [])].join(" ");
+    if (/ (?:worktree (?:remove|prune|list)|branch -D) ?/.test(line)) blocking.push(line);
+    return real(...args);
+  }) as typeof execFileSync);
+  try {
+    process.env.HOME = f.home;
+    process.env.PATH = `${f.shimDir}:${savedPath}`;
+    syncBuiltinESMExports();
+    let during: string[] = [];
+    await withLiveWritesAllowed(() =>
+      triageCommand([feedbackId], {
+        spawn: async () => {
+          during = readdirSync(trees).filter((name) => existsSync(join(trees, name, ".git")));
+          return fakeWorker("I looked into this feedback entry and I am still thinking about it.");
+        },
+      }),
+    ).catch(() => undefined); // This round gives no verdict, and its refusal is another test's subject.
+    assert.equal(during.length, 1, "the worker ran beside no tree but its round's own");
+    assert.match(during[0]!, /^run-TRIAGE-/);
+    assert.deepEqual(readdirSync(trees).filter((name) => existsSync(join(trees, name, ".git"))), [], "the round removed its own tree");
+    assert.deepEqual(blocking, []);
+  } finally {
+    recorded.mock.restore();
+    syncBuiltinESMExports();
     teardownFixture(f, savedHome, savedPath);
   }
 });

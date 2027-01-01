@@ -18,7 +18,7 @@
 // @source-text-subject: src/**/*.ts — the claim is a property of EVERY function the loop can reach,
 // including paths no single execution drives; the same shape as test/gh-transport-census.
 import assert from "node:assert/strict";
-import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -49,7 +49,7 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   buildCommitTrailerIndex: 1,
   buildProofAmendmentWritePorts: 2,
   buildRegisteredGarden: 3,
-  buildSweepEffects: 4, // The fresh reviewer tree is cut and inspected through awaited git.
+  buildSweepEffects: 2, // W1-T7747: the JSON seam default and one reader handed to a sync callee; no direct gh call.
   changeView: 1,
   changedShardProofs: 2,
   checkCliFreshness: 1,
@@ -347,7 +347,6 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   readLiveLedgerRecords: 1,
   readLunaBuildCanaryRows: 1,
   readMeasuredLearningOutcomes: 1,
-  readMergeCreditedTaskIds: 2,
   readMergeCreditedTaskIdsAsync: 1,
   readOnlyInspectionCommand: 1,
   readOperatorAgentUnion: 1,
@@ -415,7 +414,7 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
  *  readMergeCreditedTaskIdsAsync, readOperatorAgentUnionAsync, readOperatorPreferenceStates,
  *  readProgressWatchdogDrainRows, readPromotionRows, readReportedAnomalies, readRetainedHumanReleases,
  *  readRetroTriggerLedger, readRows, readSelectorShadowObservations, readSettingsRows, readShadowPairRows,
- *  readStickyReviewerHistory, readTestGardenFlakeRows, reapBranchesCommand,
+ *  readStickyReviewerHistory, readTestGardenFlakeRows,
  *  recordWorkerProvidersAtStart, reservationReapJournal, resolveReceiptLedgerLines, resolveReplayLedgerLines,
  *  rowsWithArchivedVerifyHumanVerdicts, ruleEfficacyReport, runDeploymentBakeoff, runKnowledgeMeasurement,
  *  settleRunChildBacklog, stageSkillLifecycleForAction, terminalKeysInArchives, triageOutcomesCommand,
@@ -1233,7 +1232,7 @@ test("W1-T12753 criterion 5: the census counts synchronous ledger scans and name
   const reach = loopReachable(fns, "daemonCommand");
   const pop = population(fns, syncScanCalls);
   // Positive control: a reachable sync scanner, so the walk cannot pass vacuously.
-  assert.ok(reach.has("readMergeCreditedTaskIds") && (pop.get("readMergeCreditedTaskIds") ?? 0) > 0, "readMergeCreditedTaskIds is a reachable sync scanner");
+  assert.ok(reach.has("readBacklogLedgerRecords") && (pop.get("readBacklogLedgerRecords") ?? 0) > 0, "readBacklogLedgerRecords is a reachable sync scanner");
   // The lifetime-pressure route and the sync verdict reader hold no row: the route reads through the async readers.
   for (const name of ["routeAdaptiveLifetimePressure", "rowsWithArchivedVerifyHumanVerdicts"]) {
     assert.ok(!Object.hasOwn(SYNC_LEDGER_SCAN_LOOP_BASELINE, name), `${name} holds no sync-ledger-scan row`);
@@ -1256,9 +1255,9 @@ test("W1-T12753 criterion 5: the census counts synchronous ledger scans and name
   assert.equal(named.length, 1);
   assert.match(named[0]!, /^routeAdaptiveLifetimePressure makes 1 synchronous ledger scan\(s\) and is reachable from the daemon loop \(daemonCommand\), but is not in SYNC_LEDGER_SCAN_LOOP_BASELINE/);
   // A row that holds slack is refused too, so no row can rise unseen later.
-  const real = pop.get("readMergeCreditedTaskIds")!;
-  assert.deepEqual(refusals(fns, { ...SYNC_LEDGER_SCAN_LOOP_BASELINE, readMergeCreditedTaskIds: real + 1 }, LEDGER_SCAN_CENSUS), [
-    `readMergeCreditedTaskIds makes ${real} synchronous ledger scan(s) on the daemon loop < row ${real + 1} — lower SYNC_LEDGER_SCAN_LOOP_BASELINE \`readMergeCreditedTaskIds\` to ${real} (${BASELINE_FILE}) in this PR`,
+  const real = pop.get("readBacklogLedgerRecords")!;
+  assert.deepEqual(refusals(fns, { ...SYNC_LEDGER_SCAN_LOOP_BASELINE, readBacklogLedgerRecords: real + 1 }, LEDGER_SCAN_CENSUS), [
+    `readBacklogLedgerRecords makes ${real} synchronous ledger scan(s) on the daemon loop < row ${real + 1} — lower SYNC_LEDGER_SCAN_LOOP_BASELINE \`readBacklogLedgerRecords\` to ${real} (${BASELINE_FILE}) in this PR`,
   ]);
   for (const [name, count] of Object.entries(SYNC_LEDGER_SCAN_LOOP_BASELINE)) {
     assert.ok(Number.isInteger(count) && count > 0, `${name} must carry a positive count`);
@@ -1274,11 +1273,9 @@ test("W1-T15738 criterion 4: the daemon-loop merge-credit baseline row equals th
   // The serve path's unmerged ops-ask credit read is the sliced async reader; the whole-archive walk is not on it.
   assert.deepEqual(reads("readMergeCreditedTaskIdsAsync"), ["inboxFingerprintSliced"], "the serve pass reads merge credit through the sliced async reader");
   assert.deepEqual(reads("readMergeCreditedTaskIds"), [], "no serve-path caller reaches the synchronous whole-archive walk");
-  // That call site was never one the daemon loop reached, so no loop-reachable site went with it: the row keeps
-  // the scans of the reader itself, held by the loop's remaining branch-reap caller.
-  const real = population(fns, syncScanCalls).get("readMergeCreditedTaskIds")!;
-  assert.equal(SYNC_LEDGER_SCAN_LOOP_BASELINE.readMergeCreditedTaskIds, real, "the row is exactly what the loop still reaches");
-  assert.equal(real, 2);
+  // W1-T19212 removed the remaining daemon-loop path to the synchronous reader.
+  assert.ok(!loopReachable(fns, "daemonCommand").has("readMergeCreditedTaskIds"));
+  assert.ok(!Object.hasOwn(SYNC_LEDGER_SCAN_LOOP_BASELINE, "readMergeCreditedTaskIds"));
 });
 
 test("W1-T12753 criterion 4: the daemon's verify-human cadence reads its ledger rows through the async readers", () => {
@@ -1549,12 +1546,14 @@ test("W1-T13416 criterion 4: measured rows are exact and no build-base row from 
   // An escalation's class tier comes from kept rows as well: one repair spent 8 min 41 s on that scan (2026-12-28).
   const scansNow: Readonly<Record<string, number>> = {
     buildSweepEffects: 9, ledgerClassTier: 0, openPrViewSteps: 0, productionOpportunityOutcomePorts: 0,
-    queueGovernorGateFor: 0, realArmDeps: 0, recordRoutingExperimentResults: 0,
+    queueGovernorGateFor: 0, readMergeCreditedTaskIds: 0, realArmDeps: 0, recordRoutingExperimentResults: 0,
   };
   const awaited = Object.keys(scansNow);
   assert.deepEqual(loweredRows(previous, SYNC_LEDGER_SCAN_LOOP_BASELINE), awaited, "every original ledger row is preserved, except those whose function makes fewer synchronous scans now");
   const measured = population(fns, syncScanCalls);
-  for (const name of awaited) assert.equal(measured.get(name) ?? 0, scansNow[name], `${name} makes ${scansNow[name]} synchronous ledger scans`);
+  for (const name of awaited) {
+    assert.equal(reach.has(name) ? measured.get(name) ?? 0 : 0, scansNow[name], `${name} makes ${scansNow[name]} synchronous ledger scans on the loop`);
+  }
   const first = Object.keys(previous)[0]!;
   assert.deepEqual(loweredRows(previous, { ...SYNC_LEDGER_SCAN_LOOP_BASELINE, [first]: previous[first]! - 1 }), [first, ...awaited], "a lowered old row fails");
   const { [first]: _removed, ...without } = SYNC_LEDGER_SCAN_LOOP_BASELINE;
@@ -1565,6 +1564,22 @@ test("W1-T19211 criterion 1: openPrViewSteps names no synchronous merge-credit r
   const views = loopCensusFunctions().find((fn) => fn.name === "openPrViewSteps");
   assert.ok(views);
   assert.doesNotMatch(codeOnly(views.body), /\breadMergeCreditedTaskIds\b/);
+});
+
+test("W1-T19212 criterion 1: reap-branches names no synchronous merge-credit reader and has no synchronous wrapper", () => {
+  const fns = loopCensusFunctions();
+  const reap = fns.find((fn) => fn.name === "reapBranchesSteps");
+  assert.ok(reap);
+  const body = codeOnly(reap.body);
+  assert.equal(body.match(/\breadMergeCreditedTaskIds\b/)?.[0], undefined, "the steps name only the injected reader");
+  assert.ok(/\bopts\.readCredit\(/.test(body), "the steps call the injected reader");
+  assert.ok(!fns.some((fn) => fn.name === "reapBranchesCommand"));
+});
+
+test("W1-T19212 criterion 2: the reap-branches command entry awaits reapBranchesCommandAsync", () => {
+  const source = readFileSync(join(REPO_ROOT, "src/run-task.ts"), "utf8");
+  const entry = source.match(/^\s*\["reap-branches",.*$/m)?.[0].trim();
+  assert.equal(entry, '["reap-branches", async (rest) => await reapBranchesCommandAsync(rest)],');
 });
 
 function openPrCreditFixture() {

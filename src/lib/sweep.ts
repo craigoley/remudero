@@ -113,7 +113,7 @@ import {
   mergeDirectViaRestAsync,
   mergeTargetFromPrUrl,
   assertOperatorMergeUnheld,
-  readHeadShaRest as readArmHeadShaRest,
+  readHeadShaRestAsync as readArmHeadShaRestAsync,
   readArmTimeline,
   readMergeQueueMembership,
   realArmDepsAsync,
@@ -121,6 +121,7 @@ import {
   readMergedRatchetsAsync,
   mainChangedPathsReader,
   stackPrerequisiteFromRest,
+  stackPrerequisiteFromRestAsync,
   directMergeOperationsInFlight,
   type DirectMergeOperation,
   type ArmAttemptResult,
@@ -1822,7 +1823,8 @@ function spawnFailureText(error: unknown): string {
 }
 
 export type DirtyFleetRebaseOutcome =
-  | { outcome: "rebased"; oldHeadSha: string; newHeadSha: string }
+  | { outcome: "rebased"; oldHeadSha: string; newHeadSha: string; absorbedPaths?: string[] }
+  | { outcome: "replay-diverged"; reason: string; paths: string[] }
   | { outcome: "conflict"; reason: string }
   | { outcome: "lease-mismatch"; reason: string }
   | { outcome: "error"; reason: string };
@@ -1895,6 +1897,60 @@ function defaultPlanRepairGit(
   return execFileSync(file, [...args], { encoding: opts.encoding ?? "utf8", stdio: "pipe" }) as string;
 }
 
+function proveReplayPreservedChange({ run, worktreePath, oldHead, newHead, mainSha }: {
+  run: (cwd: string, args: readonly string[]) => string;
+  worktreePath: string;
+  oldHead: string;
+  newHead: string;
+  mainSha: string;
+}): { ok: true; absorbedPaths: string[] } | { ok: false; reason: string; paths: string[] } {
+  let paths: string[] = [];
+  let inspecting: string | undefined;
+  const read = (args: readonly string[]) => run(worktreePath, args);
+  const changed = (from: string, to: string) =>
+    read(["diff", "--name-only", "--no-renames", "-z", from, to]).split("\0").filter(Boolean);
+  const blob = (sha: string, path: string): string | undefined => {
+    const entries = read(["ls-tree", "-z", "--full-tree", sha, "--", path]).split("\0").filter(Boolean);
+    for (const entry of entries) {
+      const tab = entry.indexOf("\t");
+      if (tab < 0) throw new Error(`unreadable tree entry at ${sha}:${path}`);
+      if (entry.slice(tab + 1) === path) return entry.slice(0, tab).split(" ")[2];
+    }
+    return undefined;
+  };
+  try {
+    const base = read(["merge-base", oldHead, mainSha]).trim();
+    paths = changed(base, oldHead);
+    read(["merge-base", "--is-ancestor", mainSha, newHead]);
+    const mainPaths = new Set(changed(base, mainSha));
+    const diverged: string[] = [];
+    const absorbedPaths: string[] = [];
+    for (const path of paths) {
+      inspecting = path;
+      const oldBlob = blob(oldHead, path);
+      const newBlob = blob(newHead, path);
+      if (!mainPaths.has(path)) {
+        if (oldBlob !== newBlob) diverged.push(path);
+      } else {
+        const mainBlob = blob(mainSha, path);
+        if (mainBlob === oldBlob) absorbedPaths.push(path);
+        else if (newBlob === mainBlob) diverged.push(path);
+      }
+    }
+    inspecting = undefined;
+    if (diverged.length > 0) return { ok: false, reason: `replay lost changes in ${diverged.join(", ")}`, paths: diverged };
+    if (paths.length > absorbedPaths.length) {
+      const count = Number(read(["rev-list", "--count", `${mainSha}..${newHead}`]).trim());
+      if (!Number.isSafeInteger(count) || count < 1 || changed(mainSha, newHead).length === 0) {
+        return { ok: false, reason: "replay has no remaining commits or own diff", paths };
+      }
+    }
+    return { ok: true, absorbedPaths };
+  } catch (error) {
+    return { ok: false, reason: `replay proof failed: ${spawnFailureText(error)}`, paths: inspecting ? [inspecting] : paths };
+  }
+}
+
 export function rebaseDirtyFleetBranchViaGit(
   repoDir: string,
   worktreePath: string,
@@ -1953,7 +2009,16 @@ export function rebaseDirtyFleetBranchViaGit(
         reason,
       };
     }
-    const newHeadSha = run(worktreePath, ["rev-parse", "HEAD"]).trim();
+    let newHeadSha: string;
+    let proof: ReturnType<typeof proveReplayPreservedChange>;
+    try {
+      newHeadSha = run(worktreePath, ["rev-parse", "HEAD"]).trim();
+      const mainSha = run(worktreePath, ["rev-parse", "refs/remotes/origin/main"]).trim();
+      proof = proveReplayPreservedChange({ run, worktreePath, oldHead: pr.headSha, newHead: newHeadSha, mainSha });
+    } catch (error) {
+      return { outcome: "replay-diverged", reason: `replay head or main read failed: ${spawnFailureText(error)}`, paths: [] };
+    }
+    if (!proof.ok) return { outcome: "replay-diverged", reason: proof.reason, paths: proof.paths };
     assertLiveWriteAllowed("git-push", `rebasing dirty fleet branch ${branch} for PR #${pr.prNumber}`);
     try {
       run(worktreePath, ["push", `--force-with-lease=${ref}:${pr.headSha}`, "origin", `HEAD:${ref}`]);
@@ -1972,7 +2037,8 @@ export function rebaseDirtyFleetBranchViaGit(
         reason: `force-with-lease push reported success, but ${ref} reads ${observedRemote || "<absent>"} instead of ${newHeadSha}`,
       };
     }
-    return { outcome: "rebased", oldHeadSha: pr.headSha, newHeadSha };
+    return { outcome: "rebased", oldHeadSha: pr.headSha, newHeadSha,
+      ...(proof.absorbedPaths.length > 0 ? { absorbedPaths: proof.absorbedPaths } : {}) };
   } catch (error) {
     return {
       outcome: "error",
@@ -2519,6 +2585,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "reaggregateCiGate",
   "readSecurityMergeObservation", // W1-T13470
   "readCodeqlWorkflowRuns", // W1-T13470
+  "readApprovalHeldWorkflowCount",
   "dispatchSecurityMergeProducer", // W1-T13787
   "readMainTip",
   "readMainRepair",
@@ -2658,7 +2725,9 @@ export function productionFixProgressJudge(opts: {
       ...(mount.provider === undefined ? {} : { mountProvider: mount.provider }) };
     // W1-T15163: a worker that ended without a result (a non-success subtype, or a throw before one) is asked once
     // more at once with its provider excluded. A worker that returned a success subtype is never re-asked here.
-    const attempt = await askFixProgressJudgeOnce(spawn, primaryArgs);
+    // The round this verdict lets start waits for memory as a fix, so the judgment does too; as advisory work it waited behind every
+    // new build. Only its place in the queue: it is still reserved and measured as the small start it is, and a shadow copy keeps its own.
+    const attempt = await askFixProgressJudgeOnce(spawn, { ...primaryArgs, memoryRankAs: "fix" });
     if (attempt === undefined) return undefined;
     const { result, reaskedFrom } = attempt;
     const parsed = result.subtype !== undefined && result.subtype !== "success" ? undefined : parseFixProgressVerdict(result.text);
@@ -3305,6 +3374,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   | "reaggregateCiGate"
   | "readSecurityMergeObservation"
   | "readCodeqlWorkflowRuns"
+  | "readApprovalHeldWorkflowCount"
   | "dispatchSecurityMergeProducer"
   | "readMainTip"
   | "readMainRepair"
@@ -3573,8 +3643,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     return { checks: required, complete: !protectionUnknown && rules !== undefined,
       evidenceComplete: evidenceComplete && rules !== undefined };
   };
-  /** One GitHub read that lets the loop go on. A fixture that gives the synchronous reader is asked through it. */
-  const readOffLoop = async (args: string[]): Promise<unknown> => deps.ghJsonImpl ? ghJsonForBuild(args) : readJsonImpl(args);
+  const fixtureGhJson = deps.ghJsonImpl;
+  /** One GitHub JSON call, read or write, that lets the loop go on. A fixture that gives the synchronous reader is asked through it. */
+  const ghOffLoop = async (args: string[]): Promise<unknown> => fixtureGhJson ? fixtureGhJson(args) : readJsonImpl(args);
   const readCiGateRollup = async (pr: OpenPrView, opts: CiGateRollupReadOptions = {}, read = readJsonImpl):
     Promise<RollupCheckEntry[] | undefined> => {
     try {
@@ -3950,7 +4021,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // operation so a contributor push becomes a harmless ordinary-fix fallback, never a write to an obsolete head.
     let live: { headRefName?: unknown; headRefOid?: unknown; body?: unknown };
     try {
-      live = await readOffLoop(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body"]) as {
+      live = await ghOffLoop(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body"]) as {
         headRefName?: unknown;
         headRefOid?: unknown;
         body?: unknown;
@@ -4223,8 +4294,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       } : {}),
       // W1-T14748: a landing held on an unread destination-gate log asks the operator once for that head.
       escalateGateFindingsUnread: gateFindingsUnreadEscalation({ issues, ledgerPath, runId }),
-      ...(deps.ghJsonImpl ? { gh: (args: string[]) => {
-        const out = ghJsonForBuild(args);
+      ...(fixtureGhJson ? { gh: (args: string[]) => {
+        const out = fixtureGhJson(args);
         return typeof out === "string" ? out : JSON.stringify(out);
       } } : {}),
     };
@@ -4361,8 +4432,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const idleDeps: ArmDeps<true> | undefined = idleBase !== undefined ? {
         ...idleBase, ...(idleBase.sharedCommits ? passSharedCommits(openPrs) : {}),
         ...armLedgerDepsForPr(() => liveLedgerRowsNow(ledgerPath), pr.prUrl),
-        headSha: (prUrl) => readArmHeadShaRest(prUrl, (args) => {
-          const fresh = ghJsonForBuild(args) as { state?: string; auto_merge?: unknown; head?: { sha?: string } };
+        headSha: (prUrl) => readArmHeadShaRestAsync(prUrl, async (args) => {
+          const fresh = await ghOffLoop(args) as { state?: string; auto_merge?: unknown; head?: { sha?: string } };
           if (fresh.state !== "open" || !fresh.auto_merge || fresh.head?.sha !== pr.headSha) {
             throw new Error("armed-idle PR is no longer open and armed at the observed head");
           }
@@ -4500,7 +4571,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     },
 
     // W1-T4581 — a pre-existing GitHub auto-merge request can land without another arm attempt.
-    stackPrerequisite: (pr) => stackPrerequisiteFromRest(pr.prUrl, ghJsonForBuild, pr.body),
+    // Explicit synchronous fixtures keep their seam; production never blocks the loop here.
+    stackPrerequisite: (pr) => fixtureGhJson ? stackPrerequisiteFromRest(pr.prUrl, fixtureGhJson, pr.body)
+      : stackPrerequisiteFromRestAsync(pr.prUrl, readJsonImpl, pr.body),
     withdrawStackAutoMerge: (pr) => disarmImpl(pr.prUrl),
     withdrawUnreviewedAutoMerge: (pr) => withdrawUnreviewedArm(pr.prUrl),
 
@@ -5124,6 +5197,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       (path: string) => readJsonImpl(securityMetadataGhArgs(path))),
     readCodeqlWorkflowRuns: (pr) =>
       readJsonImpl(["api", `repos/${owner}/${repo}/actions/workflows/codeql.yml/runs?head_sha=${pr.headSha}&per_page=100`]),
+    readApprovalHeldWorkflowCount: async (pr) => {
+      const body = await readJsonImpl(["api",
+        `repos/${owner}/${repo}/actions/runs?head_sha=${pr.headSha}&status=action_required&per_page=1`]) as
+        { total_count?: unknown } | undefined;
+      const count = body?.total_count;
+      if (typeof count !== "number" || !Number.isSafeInteger(count) || count < 0) {
+        throw new Error("held workflow run list has no valid total_count");
+      }
+      return count;
+    },
     // W1-T13787: the one write, a dispatch of the trusted producer's own backfill input; the producer decides the status.
     dispatchSecurityMergeProducer: async (pr) => ghRunImpl("gh", ["api", "-X", "POST",
       `repos/${owner}/${repo}/actions/workflows/security-merge-policy.yml/dispatches`, "-f", "ref=main", "-f", `inputs[pr_number]=${pr.prNumber}`]),
@@ -5449,7 +5532,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       let claim: InflightLockHandle | undefined;
       try {
         if (await dispatchFixPreflightStandDown(ghLiveState, pr, log)) return { outcome: "refused", reason: "the filing is terminal" };
-        const live = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
+        const live = await ghOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
           head: { ref: string; sha: string }; user: { login: string }; title: string; body: string;
         };
         if (live.head.sha !== pr.headSha || !isFleetAppAuthor(live.user.login)) {
@@ -5514,9 +5597,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             },
           }),
           updateMetadata: async (metadata: { title: string; body: string }) => {
-            const fresh = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
+            const fresh = await ghOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
             if (fresh.head.sha !== pr.headSha) throw new Error("the filing head moved before the metadata write");
-            ghJsonForBuild(["api", "-X", "PATCH", `repos/${owner}/${repo}/pulls/${pr.prNumber}`,
+            await ghOffLoop(["api", "-X", "PATCH", `repos/${owner}/${repo}/pulls/${pr.prNumber}`,
               "-f", `title=${metadata.title}`, "-f", `body=${metadata.body}`]);
           },
           // W1-T16520: this round's worker spawns in `worktreePath` (`spawn`, above), so its fix.done names it.
@@ -5554,7 +5637,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const lint = lintPlanForReview;
       try {
         if (await dispatchFixPreflightStandDown(ghLiveState, pr, log)) return declined("the filing is terminal");
-        const live = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
+        const live = await ghOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
           head: { ref: string; sha: string }; user: { login: string }; title: string; body: string;
         };
         if (live.head.sha !== pr.headSha || !isFleetAppAuthor(live.user.login) || !isPlanFilingHead(live.head.ref)) {
@@ -5585,7 +5668,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             return (await git(["rev-parse", "HEAD"])).trim();
           },
           push: async (sha) => {
-            const fresh = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
+            const fresh = await ghOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
             if (fresh.head.sha !== pr.headSha) throw new Error("the filing head moved before the repair push");
             await gitPushRunBranchForBuild(root, {
               expectedHeadSha: sha,
@@ -5687,7 +5770,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const headReadStarted = performance.now();
         let headRef: { headRefName?: string; headRefOid?: string; body?: string; files?: { path: string }[] };
         try {
-          headRef = await readOffLoop(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"]) as typeof headRef;
+          headRef = await ghOffLoop(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"]) as typeof headRef;
         } catch (error) {
           if (reviewHoldApplies() && deferForLiveReview()) return false;
           throw error;
@@ -5708,7 +5791,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           if (pr.pendingAnswer?.scopeAmendmentRetry) return { roundNotRun: true, reason: "head moved before the scope amendment retry" };
           const heads = { pr_number: pr.prNumber, from_head: pr.headSha, to_head: headRef.headRefOid };
           const moved = await adoptMovedFixHead(pr, { headRefOid: headRef.headRefOid }, evidence, {
-            readPr: () => readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]),
+            readPr: () => ghOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]),
             readRollup: (sha) => restRollupFor(owner, repo, sha, readJsonImpl),
             readRequiredContexts: () => (deps.readRequiredContextsImpl ?? ghRequiredStatusCheckContexts)(owner, repo),
             requiredQualityChecks: requiredChecks,
@@ -6258,13 +6341,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         }
 
         control?.onBranchClaim?.();
+        const timed = <T>(stage: string, run: () => T): T => timedFixStage(log, undefined, pr, stage, run);
         const dispatchNowMs = nowMsImpl();
         worktreePath = join(worktreesDir(config), `sweep-${task.id}-${dispatchNowMs}`);
         // W1-T12537: the run lane's lock, before the add, so another run's start-up prune keeps it.
         mkdirSync(worktreePath, { recursive: true });
         writeRunLock(worktreePath, runLockRecord({ pid: process.pid, run_id: runId, startedAt: clockFromMillisFn(() => dispatchNowMs).iso() }));
         try {
-          const recoveredHead = await createFixRungWorktree(repoDir, worktreePath, realBranch);
+          const recoveredHead = await timed("round-checkout", () => createFixRungWorktree(repoDir, worktreePath, realBranch));
           if (recoveredHead) {
             log("sweep.fix.checkout_recovered", {
               pr_number: pr.prNumber,
@@ -6291,15 +6375,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           }
           throw e;
         }
-        const birthWorktreeSnapshot = captureWorktreeSnapshotViaGit(worktreePath);
+        const birthWorktreeSnapshot = timed("round-birth-snapshot", () => captureWorktreeSnapshotViaGit(worktreePath));
 
         // W1-T4073: the contract this round is built from is the plan AT THE PR HEAD, resolved against the checkout just made (its objects are local) — never `plan`, which is the
         // daemon's boot snapshot. Everything below (prompt, scope guard, harness commit) reads it.
         if (resolveTaskContractAtHeadImpl && fixRungWantsHeadContract(pr)) {
           let resolved: PlanCriteriaAtHeadResult | undefined;
           let resolveError: string | undefined;
+          const contractTaskId = pr.taskId;
           try {
-            resolved = await resolveTaskContractAtHeadImpl(pr.prUrl, pr.taskId, worktreePath);
+            resolved = await timed("round-head-contract", () => resolveTaskContractAtHeadImpl(pr.prUrl, contractTaskId, worktreePath));
           } catch (e) {
             // A throwing resolver is exactly as unreadable as one returning `undefined`; the message rides into the stand-down reason so the ledger names WHICH it was.
             resolveError = `resolver threw: ${String((e as Error)?.message ?? e)}`;
@@ -6354,13 +6439,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // as prior partial work. Best-effort: a ledger or ref that cannot be read leaves the prompt as before.
         let priorPartialWork: PriorPartialWork | undefined;
         try {
-          priorPartialWork = readPreservedOwnerPatchImpl({
+          priorPartialWork = timed("round-prior-work", () => readPreservedOwnerPatchImpl({
             repoDir,
             prNumber: pr.prNumber,
             headSha: pr.headSha,
             ledgerLines: readLedgerLines(ledgerPath), // ledger-read-intent: live
             onUnreadable: (why) => log("sweep.fix.prior_partial_work_unreadable", { pr_number: pr.prNumber, task_id: task.id, head_sha: pr.headSha, ...why }),
-          });
+          }));
         } catch (e) {
           log("sweep.fix.prior_partial_work_unreadable", {
             pr_number: pr.prNumber, task_id: task.id, head_sha: pr.headSha,
@@ -6581,14 +6666,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
               if (resumeCi && sha && prUrlArg === pr.prUrl) {
                 return fetchCiFailures(owner, repo, await restRollupFor(owner, repo, sha, (args: string[]) => readJsonImpl(args, { fresh: true })));
               }
-              const v = ghJson(["pr", "view", prUrlArg, "--json", "statusCheckRollup"]) as {
+              const v = await ghOffLoop(["pr", "view", prUrlArg, "--json", "statusCheckRollup"]) as {
                 statusCheckRollup?: RollupCheck[];
               };
               return fetchCiFailures(owner, repo, v.statusCheckRollup);
             },
             // W1-T1278 (condition A): same RAW rollup shape as the run-loop call site above — see that site's own comment for why this must stay separate from `fetchCiFailures`.
             readCiRollup: async (prUrlArg: string) => {
-              const v = ghJson(["pr", "view", prUrlArg, "--json", "statusCheckRollup"]) as {
+              const v = await ghOffLoop(["pr", "view", prUrlArg, "--json", "statusCheckRollup"]) as {
                 statusCheckRollup?: RollupCheck[];
               };
               return v.statusCheckRollup ?? [];
@@ -6819,7 +6904,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         return typeof protection?.strict === "boolean" ? protection.strict : undefined;
       };
       // Explicit synchronous fixtures keep their seam; production never blocks the loop here.
-      return deps.ghJsonImpl ? strict(ghJsonForBuild(args)) : readJsonImpl(args).then(strict);
+      return fixtureGhJson ? strict(fixtureGhJson(args)) : readJsonImpl(args).then(strict);
     },
     // W1-T7735 — the LLM overlap judge spends only for a production entrypoint, the same flag the
     // progress judge reads; a fixture gets none, and ambiguous overlap reads `judge-unavailable`.
@@ -6834,7 +6919,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       if (prFileSources.has(key)) return prFileSources.get(key);
       try {
         const args = ["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`];
-        const file = await readOffLoop(args) as { content?: unknown; encoding?: unknown } | undefined;
+        const file = await ghOffLoop(args) as { content?: unknown; encoding?: unknown } | undefined;
         if (file?.encoding !== "base64" || typeof file.content !== "string") return undefined;
         if (prFileSources.size >= 256) prFileSources.clear(); // BACKSTOP on memory, not a control
         const source = Buffer.from(file.content, "base64").toString("utf8");
@@ -7636,7 +7721,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         if (!isMachineLanePlanHead(pr.headRefName) && !filedTaskPlanRepairCandidate(pr)) return facts;
       }
       const pulls = `repos/${owner}/${repo}/pulls/${pr.prNumber}`;
-      const row = await readOffLoop(["api", pulls]) as {
+      const row = await ghOffLoop(["api", pulls]) as {
         user?: { login?: string }; title?: string; head?: { sha?: string; ref?: string; repo?: { full_name?: string } | null };
       };
       facts.authorLogin = row?.user?.login;
@@ -7651,24 +7736,24 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         facts.filedTaskRepairReady = filedPlanTaskReady(plan.tasks.find(task => task.id === pr.taskId));
       }
       if (!gardenRecordRefusalCandidate(pr) || row?.head?.sha !== pr.headSha || row.head.ref !== pr.headRefName) return facts;
-      const files = await readOffLoop(["api", `${pulls}/files?per_page=2`]) as { filename: string; status: string }[];
+      const files = await ghOffLoop(["api", `${pulls}/files?per_page=2`]) as { filename: string; status: string }[];
       if (!Array.isArray(files) || files.length !== 1 || files[0]?.status !== "added" ||
           !/^plan\/tasks\.d\/[^/]+\.ya?ml$/.test(files[0].filename)) return facts;
       const path = files[0].filename;
-      const source = await readOffLoop(["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`]) as
+      const source = await ghOffLoop(["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`]) as
         { content?: string; encoding?: string };
       if (source?.encoding !== "base64" || typeof source.content !== "string") return facts;
       facts.gardenRecordRefusal = gardenRecordRefusalFromSource(pr, Buffer.from(source.content, "base64").toString("utf8"));
       return facts;
     },
     readPrFileStatuses: async (pr) => prFileStatusesFromPullFiles(
-      await readOffLoop(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${pr.prNumber}/files?per_page=${PR_FILES_PAGE}`])),
+      await ghOffLoop(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${pr.prNumber}/files?per_page=${PR_FILES_PAGE}`])),
     repairPlanPr: async (pr, decision) => {
       const pulls = `repos/${owner}/${repo}/pulls/${pr.prNumber}`;
       if (decision.action === "retitle") {
         // ci.yml reads the title LIVE, so the re-run of the job that failed observes the new one.
-        ghJsonForBuild(["api", "-X", "PATCH", pulls, "-f", `title=${decision.title}`]);
-        if (decision.jobId) ghJsonForBuild(["api", "-X", "POST", `repos/${owner}/${repo}/actions/jobs/${decision.jobId}/rerun`]);
+        await ghOffLoop(["api", "-X", "PATCH", pulls, "-f", `title=${decision.title}`]);
+        if (decision.jobId) await ghOffLoop(["api", "-X", "POST", `repos/${owner}/${repo}/actions/jobs/${decision.jobId}/rerun`]);
         return { outcome: "retitled" };
       }
       if (decision.action === "handoff") {
@@ -13739,6 +13824,15 @@ function opsAmendmentRepairOwed(lines: readonly Record<string, unknown>[], pr: O
     !lines.slice(asked + 1).some(row => row.step === "fix.dispatch" && atHead(row) && startedAfterAsk(row));
 }
 
+/** W1-T20591: why a merge of main alone has to wait for a repair of this head that is queued or running. Moving the head under it refuses
+ *  its push, so a finished repair is thrown away (core 26033 and 26053, 2027-01-01). The repair takes main in with its own push. */
+function repairHoldsContractRefresh(
+  pr: OpenPrView, lines: readonly Record<string, unknown>[], deps: Pick<SweepDeps, "fixRoundHoldsBranch">, nowMs: number,
+): string | undefined {
+  return liveFixOfHead(pr, nowMs) ??
+    (deps.fixRoundHoldsBranch?.(pr, lines) === true ? "a live fix round holds this branch" : undefined);
+}
+
 /** W1-T16835: the paths a failing review's merge-base scope refusal cites, when every one is already declared in the
  *  task's current ops record. Review reads an ops task's scope at the PR merge base, so only a head that took main lets
  *  it read that declaration; the revision keys the refresh to the cited paths, once per head. */
@@ -13762,7 +13856,7 @@ function reviewScopeRefusalRevision(pr: OpenPrView, readCatalog: () => OpsCatalo
 export async function lightPassHeadContractRefresh(
   prs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "readHeadContractRefreshHistory" | "readTaskContractRevision" | "updateBranch" |
-    "readMainTip" | "now" | "log">,
+    "readMainTip" | "now" | "log" | "fixRoundHoldsBranch">,
 ): Promise<Pick<SweepDeps, "headContractRefreshFor" | "headContractHoldEvidenceFor" |
   "headContractOpsScopeRefreshFor" | "opsAmendmentRepairFor" | "readHeadContractRefreshHistory">> {
   if (!deps.updateBranch || headContractRefreshInFlight) return {};
@@ -13807,7 +13901,8 @@ export async function lightPassHeadContractRefresh(
       for (const revisionFor of [opsRevisionFor, reviewRevisionFor]) {
         for (const candidate of sorted) {
           const revision = revisionFor(candidate);
-          if (revision === undefined || headContractRefreshAttempted(lines, candidate, revision, mainTip) || repairOwed(candidate)) continue;
+          if (revision === undefined || headContractRefreshAttempted(lines, candidate, revision, mainTip) || repairOwed(candidate) ||
+              repairHoldsContractRefresh(candidate, live, deps, nowMs) !== undefined) continue;
           return {
             ...repair,
             readHeadContractRefreshHistory: deps.readHeadContractRefreshHistory,
@@ -15775,6 +15870,12 @@ export function reviewDispatchModeFor(pr: OpenPrView, disposition: Disposition):
   if (disposition === "discriminate-only" && reuse.kind === "discriminate-only") return reuse;
   if (disposition === "post-review" && pr.checksState === "pending" && pr.reviewOrphanedByPush === true) return reuse;
   return { kind: "full-review" };
+}
+
+/** W1-T12275 — whether the review of `pr` writes its outbox entry before it posts (`outboxBeforePost`), so the next boot
+ *  settles it if an exit cuts it. Only the review command does; a kept verdict is re-posted without an entry. */
+function reviewWritesOutboxEntry(pr: OpenPrView): boolean {
+  return reviewReuseVerdict(reviewReuseInputsFrom(pr)).kind === "full-review";
 }
 
 /** W1-T9047 — what main's move could reach, read when a review would otherwise be `discriminate-only`. */
@@ -20796,7 +20897,7 @@ export interface SweepDeps {
    *  zero times once that bit reads false. SAFE WHEN NOT ARMED, so no extra probe is needed. */
   disarmAutoMerge?: (pr: OpenPrView, hold: AutomergeHold) => void | Promise<void>;
   /** W1-T4581 — inspect an already-armed PR's explicit stack chain before GitHub can merge it. */
-  stackPrerequisite?: (pr: OpenPrView) => StackPrerequisiteCheck;
+  stackPrerequisite?: (pr: OpenPrView) => StackPrerequisiteCheck | Promise<StackPrerequisiteCheck>;
   /** W1-T4581 — withdraw an already-armed PR whose declared parent chain is not fully merged. */
   withdrawStackAutoMerge?: (pr: OpenPrView) => DisarmOutcome | void | Promise<DisarmOutcome | void>;
   /** W1-T17999 — withdraw the fleet's own arm from a head no review passed, unless GitHub itself requires that review. */
@@ -20869,7 +20970,7 @@ export interface SweepDeps {
    *  every consumer in the pass reads it, and its owner writes the pass's one host_memory.shared row. */
   sharedMemoryPass?: SharedHostMemoryPass;
   /** W1-T2584 — time-bounded gate for a next review admission; it never interrupts a running reviewer. */
-  continueReviewAdmissions?: ((reviewClass?: ReviewLaneClass) => boolean) & {
+  continueReviewAdmissions?: ((reviewClass?: ReviewLaneClass, outboxBeforePost?: boolean) => boolean) & {
     restartDecided?: () => boolean;
     conflictGarden?: SweepConflictGarden;
   };
@@ -20882,7 +20983,7 @@ export interface SweepDeps {
   fixDispatchFleetHold?: () => string | undefined;
   /** W1-T13750: the stuck-state registry's probe for a fix-dispatch cause it names; undefined for any other cause. */
   fixDispatchCauseProbe?: (cause: string, reading?: { pressure: FixHostPressure; activeWorkers: number }) => Promise<"clear" | "present" | undefined>;
-  restartAdmission?: ((kind: ReviewLaneClass, surface?: "light" | "light-refill") => boolean) & { readonly heldBy?: string; readonly recycleWait?: true;
+  restartAdmission?: ((kind: ReviewLaneClass, surface?: "light" | "light-refill", lengthMs?: number, outboxBeforePost?: boolean) => boolean) & { readonly heldBy?: string; readonly recycleWait?: true;
     /** W1-T19780: a restart is decided ({@link startEligibilityRefreshes} then asks nothing new). */
     readonly decided?: true };
   /** W1-T11148: the head diff (reviewer's source) and the plan-lane bound's readings; absent: code lane, review-width bound. */
@@ -21065,6 +21166,7 @@ export interface SweepDeps {
   dispatchSecurityMergeProducer?: (pr: OpenPrView) => Promise<void>;
   /** W1-T13470 — this head's runs of the CodeQL workflow (`actions/workflows/codeql.yml/runs`), raw. */
   readCodeqlWorkflowRuns?: (pr: OpenPrView) => Promise<unknown>;
+  readApprovalHeldWorkflowCount?: (pr: OpenPrView) => Promise<number>;
   /** W1-T177: optionally re-read one PR before spending a blocked-fixable strike (#388 merged mid-sweep). Only a fresh terminal read stands down; refresh slots ask the broker to revalidate. */
   readLiveState?: (pr: OpenPrView, fresh?: true) => LiveStateResult | Promise<LiveStateResult>;
   /** W1-T15162 — a commit's parent shas in order, from GitHub's own commit record (`git/commits/{sha}`), never
@@ -26188,7 +26290,7 @@ export interface FixDispatchChildPorts {
 export type FixDispatchRecheckPorts = Pick<FixDispatchChildPorts,
   "readLivePr" | "readTask" | "hold" | "readMergeFacts" | "log" | "stageClock" | "readLiveCiRun">;
 
-/** W1-T13427: runs one step before the fix child's admission and writes its sweep.fix.prepare_timing row, also when the step throws. */
+/** W1-T13427: runs one step on the way to a fix round's worker and writes its sweep.fix.prepare_timing row, also when the step throws. */
 export function timedFixStage<T>(
   log: FixDispatchChildPorts["log"], stageClock: (() => number) | undefined,
   pr: { prNumber: number; headSha: string }, stage: string, run: () => T,
@@ -27972,11 +28074,11 @@ export function stackParentHoldReason(check: StackPrerequisiteCheck): string | u
   return `declared stack parent(s) ${open.map((n) => `#${n}`).join(", ")} still open — fix round held until they merge or close`;
 }
 
-function stackParentHold(deps: SweepDeps, pr: OpenPrView): { reason?: string; fields?: Record<string, unknown> } {
+async function stackParentHold(deps: SweepDeps, pr: OpenPrView): Promise<{ reason?: string; fields?: Record<string, unknown> }> {
   if (!deps.stackPrerequisite) return {};
   let check: StackPrerequisiteCheck;
   try {
-    check = deps.stackPrerequisite(pr);
+    check = await deps.stackPrerequisite(pr);
   } catch {
     // A failed read is not evidence of an unstacked PR: no hold, but recorded so it is never silent.
     return { fields: { stack_parent_read: "unreadable" } };
@@ -31400,6 +31502,8 @@ async function runSweepPinned(
       head_sha: pr.headSha,
       head_ref_name: pr.headRefName,
       ...(outcome.outcome === "rebased" ? { new_head_sha: outcome.newHeadSha } : { reason: outcome.reason }),
+      ...(outcome.outcome === "replay-diverged" ? { paths: outcome.paths } : {}),
+      ...(outcome.outcome === "rebased" && outcome.absorbedPaths ? { absorbed_paths: outcome.absorbedPaths } : {}),
     });
     log("sweep.dirty_fleet_rebase", {
       pr_number: pr.prNumber,
@@ -31407,7 +31511,12 @@ async function runSweepPinned(
       head_ref_name: pr.headRefName,
       outcome: outcome.outcome,
       ...(outcome.outcome === "rebased" ? { new_head_sha: outcome.newHeadSha } : { reason: outcome.reason }),
+      ...(outcome.outcome === "replay-diverged" ? { paths: outcome.paths } : {}),
     });
+    if (outcome.outcome === "replay-diverged") return {
+      handled: true,
+      standDownReason: `dirty fleet replay declined: ${outcome.reason}; no worker strike or conflict escalation`,
+    };
     if (outcome.outcome !== "rebased") return { handled: false };
     return {
       handled: true,
@@ -32549,7 +32658,7 @@ async function runSweepPinned(
     ) {
       let check: StackPrerequisiteCheck;
       try {
-        check = deps.stackPrerequisite(pr);
+        check = await deps.stackPrerequisite(pr);
       } catch (e) {
         // A failed stack read must remain a refusal, not become permission for GitHub to merge.
         check = {
@@ -34785,7 +34894,10 @@ async function runSweepPinned(
             acted = false;
             spent = false;
             const { revision, updateBranch, isCurrent } = opsScopeRefresh;
-            standDownReason = await selectedContractRefresh(revision, async () => {
+            // The repair can have started since this pass chose the head.
+            const repairing = repairHoldsContractRefresh(pr, readLedger(deps.ledgerPath), deps, passClockMs());
+            standDownReason = repairing !== undefined ? `ops scope amendment declared in the catalog — main is not merged alone: ${repairing}` :
+              await selectedContractRefresh(revision, async () => {
               const outcome = await updateAmendedContract(updateBranch, { contract_revision: revision,
                 ...(mainTipSha === undefined ? {} : { main_sha: mainTipSha }) });
               acted = outcome === "updated" || outcome === "head-moved";
@@ -34984,7 +35096,7 @@ async function runSweepPinned(
               if (failedArm && facts) {
                 const freshLines = readLedger(deps.ledgerPath);
                 const refused = riskRefusalStands(freshLines, priorActionsFromLedger(freshLines).riskRefused, pr);
-                const stack = deps.stackPrerequisite?.(pr);
+                const stack = await deps.stackPrerequisite?.(pr);
                 await loadArmVerdictHistory(pr, freshLines);
                 const parity = decideSweepArm(pr, freshLines, undefined, readArmLedgerUnion);
                 if (automergeHoldFromLedger(freshLines, pr.prNumber) || refused ||
@@ -36346,7 +36458,7 @@ async function runSweepPinned(
                 staleProofCloses += 1;
                 let carried = "no merged stack parent could be read";
                 try {
-                  const stack = deps.stackPrerequisite?.(pr);
+                  const stack = await deps.stackPrerequisite?.(pr);
                   if (stack?.state === "ready") carried = `merged stack parent ${stack.parentNumbers.map((n) => `#${n}`).join(", ")} carries its tests`;
                 } catch (error) {
                   const failed = String((error as Error)?.message ?? error);
@@ -36385,7 +36497,7 @@ async function runSweepPinned(
                 standDownReason = workerHold;
                 break;
               }
-              const stackHold = stackParentHold(deps, pr);
+              const stackHold = await stackParentHold(deps, pr);
               if (stackHold.fields) extraDisposedFields = { ...extraDisposedFields, ...stackHold.fields };
               if (stackHold.reason) {
                 acted = false;
@@ -36649,7 +36761,7 @@ async function runSweepPinned(
                 standDownReason = workerHold;
                 break;
               }
-              const stackHold = stackParentHold(deps, pr);
+              const stackHold = await stackParentHold(deps, pr);
               if (stackHold.fields) extraDisposedFields = { ...extraDisposedFields, ...stackHold.fields };
               if (stackHold.reason) {
                 acted = false;
@@ -36997,6 +37109,7 @@ async function runSweepPinned(
                     local_route: `${target.route.command} ${target.route.args.join(" ")}`,
                     local_route_outcome: routeResult.outcome,
                     reason: rebaseOutcome.reason,
+                    ...(rebaseOutcome.outcome === "replay-diverged" ? { paths: rebaseOutcome.paths } : {}),
                   });
                   acted = false;
                   standDownReason = `stale-red release declined: ${rebaseOutcome.outcome} (${rebaseOutcome.reason})`;
@@ -37011,6 +37124,7 @@ async function runSweepPinned(
                   pr_url: pr.prUrl,
                   head_sha: pr.headSha,
                   new_head_sha: newHead,
+                  ...(rebaseOutcome.absorbedPaths ? { absorbed_paths: rebaseOutcome.absorbedPaths } : {}),
                   main_sha: target.main.sha,
                   main_committed_at: target.main.committedAt,
                   check_name: target.failure.name,
@@ -37179,6 +37293,18 @@ async function runSweepPinned(
                   acted = false;
                   standDownReason = remedied;
                 } else {
+                  if (reason.startsWith("stale-pending —") && deps.readApprovalHeldWorkflowCount) {
+                    let note = "";
+                    try {
+                      const count = await deps.readApprovalHeldWorkflowCount(pr);
+                      if (count > 0) note = `GitHub is holding ${count} workflow${count === 1 ? "" : "s"} for approval. ` +
+                        `Approve them on the [pull request's checks page](${pr.prUrl.replace(/\/$/, "")}/checks).`;
+                    } catch (error) {
+                      const reason = String((error as Error)?.message ?? error);
+                      note = `The list of workflows GitHub holds for approval could not be read: ${reason}.`;
+                    }
+                    if (note) question = { ...question!, question: `${question!.question} ${note}` };
+                  }
                   await deps.escalate(pr, reason, question!);
                   contradictoryEscalated = isContradictory && !recoveryHeld(pr);
                 }
@@ -37506,8 +37632,11 @@ async function runSweepPinned(
       return undefined;
     }
     if (deps.continueReviewAdmissions) {
+      const next = lane.jobs[index];
+      // With no job left nothing starts, so there is no outbox entry to name.
+      const outboxBeforePost = next !== undefined && next.mode.kind === "full-review";
       try {
-        if (!deps.continueReviewAdmissions(lane.cls)) {
+        if (!deps.continueReviewAdmissions(lane.cls, outboxBeforePost)) {
           lane.stop = "review admission continuation gate closed — re-derived next pass";
           return undefined;
         }
@@ -38276,7 +38405,7 @@ async function runSweepPinned(
     const freshRows = () => readLedger(deps.ledgerPath).filter(row =>
       typeof row.pr_url !== "string" || row.pr_url.toLowerCase().startsWith(gardenRepo.prPrefix.toLowerCase()));
     const owners = new Map<number, OwnedConflictWrite>();
-    const currentHold = (pr: OpenPrView, rows: readonly Record<string, unknown>[], includeRegeneration = true) => {
+    const currentHold = async (pr: OpenPrView, rows: readonly Record<string, unknown>[], includeRegeneration = true) => {
       const key = `${fixLedgerTaskIdFor(pr)}@${pr.headSha}`;
       const hold = automergeHoldFromLedger(rows, pr.prNumber);
       if (hold) return `operator merge hold: ${hold.reason}`;
@@ -38289,7 +38418,7 @@ async function runSweepPinned(
       if (pr.isDraft || pr.isDependabot) return "draft or dependency-owned head";
       if (policy.mergeConflictAdmissionEnabled !== true) return "merge-conflict admission is disabled";
       if (deps.continueReviewAdmissions?.restartDecided?.()) return "daemon restart decided";
-      return workerAdmissionHoldReason(deps) ?? stackParentHold(deps, pr).reason;
+      return workerAdmissionHoldReason(deps) ?? (await stackParentHold(deps, pr)).reason;
     };
     const wedge = async (pr: OpenPrView, rows: readonly Record<string, unknown>[]) => {
       const read = fixSeedRead(rows, pr, deps.runId, { headSha: pr.headSha,
@@ -38336,7 +38465,7 @@ async function runSweepPinned(
         return active.hold === undefined && (active.seed?.kind === "ended" || active.seed?.kind === "orphaned");
       },
       hold: async pr => {
-        const held = currentHold(pr, freshRows());
+        const held = await currentHold(pr, freshRows());
         if (held) return held;
         const facts = await gardenRepo.ownerAtHead(pr);
         if (!facts) return "the same-repository head could not be verified against main";
@@ -38378,14 +38507,14 @@ async function runSweepPinned(
         const observed = conflictAt(live, rows, baseSha);
         if (observed.mergeState !== "dirty" && observed.mergeableState !== "dirty")
           return { outcome: "deferred", reason: "the fresh head is no longer conflicted" };
-        const held = currentHold(observed, rows) ?? await owned.recheck?.();
+        const held = await currentHold(observed, rows) ?? await owned.recheck?.();
         if (held) return { outcome: "deferred", reason: held };
         const parentGreen = live.checksState === "green";
         verification.delete(pr.prNumber);
         if (tier === "deterministic") {
           const key = `${deps.ledgerPath}:${pr.prNumber}:${pr.headSha}:${baseSha}`;
           const freeRegeneration = holdWhileOwned(inFlightConflictRegenerations, key);
-          const recheck = async () => currentHold(observed, freshRows(), false) ?? await owned.recheck?.();
+          const recheck = async () => await currentHold(observed, freshRows(), false) ?? await owned.recheck?.();
           try {
             const mode = conflictNoWorkerMode(pr, rows, baseSha, true);
             const probe = rows.findLast(row => row.step === "sweep.merge_probe" && row.pr_number === pr.prNumber &&
@@ -40421,7 +40550,8 @@ async function runSweepLightPassCore(
     : "not admitted this pass: restart latched, and the review would outlast its drain";
   const admitAfterLatch = (pr: OpenPrView): boolean => {
     if (reviewIntakeHeldBy() === undefined
-      && deps.restartAdmission?.(reviewsInPlanLane(pr) ? "plan-review" : "review", "light") !== false) return true;
+      && deps.restartAdmission?.(reviewsInPlanLane(pr) ? "plan-review" : "review", "light", undefined,
+        reviewWritesOutboxEntry(pr)) !== false) return true;
     latchHeld.add(pr.prNumber);
     recordReviewStartRefused(deps, pr, openReviewPickTrace(pr, now), latchHoldReason());
     return false;
@@ -41154,7 +41284,11 @@ async function runSweepLightPassCore(
     const epoch = lightPassRefillEpoch;
     const refillsClosed = (): boolean => lightPassRefillsClosed || epoch !== lightPassRefillEpoch;
     const askedAtAdmit = deps.restartAdmission?.recycleWait === true && recycleRefillDetail() !== undefined;
-    if (providerFloorMet || (!askedAtAdmit && deps.restartAdmission?.("review", "light-refill") === false)) return false;
+    if (providerFloorMet || (!askedAtAdmit && deps.restartAdmission?.("review", "light-refill", undefined,
+      refillTail.some(reviewWritesOutboxEntry)) === false)) return false;
+    // W1-T12275: the latch answered for a review that writes an outbox entry. A head whose review writes none needs its own yes.
+    const latchAdmits = (pr: OpenPrView): boolean => askedAtAdmit || reviewWritesOutboxEntry(pr) ||
+      deps.restartAdmission?.("review", undefined, undefined, false) !== false;
     if (refillHeldForRetirement() || refillHeldForRecycle()) return false;
     // Read the queue only when a lane is actually free, so a refill that admits nothing reads nothing.
     const freeWorkers = (deps.readActiveWorkerCount ?? activeWorkerCount)();
@@ -41183,7 +41317,7 @@ async function runSweepLightPassCore(
     const share = reviewExpediteShare(width);
     for (const head of carriedHeadKeys(refillTail, carriesOver)) carriedHeads.add(head);
     const expeditedInFlight = expeditedReviewsInFlight(carriedHeads);
-    const reservable = refillTail.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)));
+    const reservable = refillTail.filter((pr) => !lightPassReservedHeads.has(lightPassHeadKey(pr)) && latchAdmits(pr));
     if (reservable.length === 0) {
       waitForAnyLane();
       return false;
@@ -44411,43 +44545,59 @@ export function createEscalationTriageHistoryReader(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") lastLoad.snapshotError = reason;
     }
   };
-  const snapshotContents = (stats: ReadonlyMap<string, string>, parts: ReadonlyMap<string, TriageSliceRotationRead>): string | undefined => {
-    const rotations: TriageSliceSnapshotRotation[] = [];
-    for (const [archive, key] of stats) {
-      const hit = parts.get(archive);
-      if (hit?.key !== key || statKey(archive) !== key) return undefined;
-      const [size, mtimeMs] = key.split(":").map(Number);
-      rotations.push({ name: basename(archive), size: size!, mtimeMs: mtimeMs!, read: hit.read,
-        ...(slice.strictFileIdentity ? { key } : {}) });
-    }
-    return JSON.stringify({ schema: 1, holder: identity.holder, reducerVersion: durableDigest.reducerVersion, rotations });
+  const snapshotHead = (): string =>
+    `{"schema":1,"holder":${JSON.stringify(identity.holder)},"reducerVersion":${JSON.stringify(durableDigest.reducerVersion)},"rotations":[`;
+  /** One rotation's JSON in the snapshot, or undefined when its file is no longer the one its rows were kept from. */
+  const snapshotRotation = (archive: string, key: string, parts: ReadonlyMap<string, TriageSliceRotationRead>): string | undefined => {
+    const hit = parts.get(archive);
+    if (hit?.key !== key || statKey(archive) !== key) return undefined;
+    const [size, mtimeMs] = key.split(":").map(Number);
+    return JSON.stringify({ name: basename(archive), size: size!, mtimeMs: mtimeMs!, read: hit.read,
+      ...(slice.strictFileIdentity ? { key } : {}) } satisfies TriageSliceSnapshotRotation);
+  };
+  /** Whether the snapshot this reader last read or wrote already holds exactly these rotations. */
+  const snapshotHolds = (stateDir: string, stats: ReadonlyMap<string, string>): boolean => {
+    const prior = snapshotKeys.get(stateDir);
+    return prior?.size === stats.size && [...stats].every(([archive, key]) => prior.get(archive) === key);
   };
   const publishCurrentSnapshot = (stateDir: string, parts: ReadonlyMap<string, TriageSliceRotationRead>): void => {
     if (parts.size === 0) return;
-    const prior = snapshotKeys.get(stateDir);
     const stats = new Map([...parts].map(([archive, { key }]) => [archive, key]));
-    if (prior?.size === stats.size && [...stats].every(([archive, key]) => prior.get(archive) === key)) return;
+    if (snapshotHolds(stateDir, stats)) return;
     try {
-      const content = snapshotContents(stats, parts);
-      if (content === undefined) return;
+      const rotations = [...stats].map(([archive, key]) => snapshotRotation(archive, key, parts));
+      if (rotations.includes(undefined)) return;
       const path = snapshotPath(stateDir);
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-      writeAtomic(path, content, { mode: 0o600 });
+      writeAtomic(path, `${snapshotHead()}${rotations.join(",")}]}`, { mode: 0o600 });
       snapshotKeys.set(stateDir, stats);
     } catch (error) {
       const reason = String(error);
       lastLoad.snapshotError = reason;
     }
   };
+  /** Writes one rotation at a time, so the loop runs between two of them: as one string, a full history held it for seconds. */
   const writeSnapshot = async (stateDir: string, stats: Map<string, string>): Promise<void> => {
-    if (!slice.sharedSnapshot) return;
+    if (!slice.sharedSnapshot || (stats.size > 0 && snapshotHolds(stateDir, stats))) return;
     const path = snapshotPath(stateDir);
     const temp = `${path}.${randomUUID()}.tmp`;
     try {
-      const content = snapshotContents(stats, kept);
-      if (content === undefined) return;
       await fs.promises.mkdir(dirname(path), { recursive: true, mode: 0o700 });
-      await fs.promises.writeFile(temp, content, { flag: "wx", mode: 0o600, flush: true });
+      const file = await fs.promises.open(temp, "wx", 0o600);
+      try {
+        await file.writeFile(snapshotHead());
+        let separator = "";
+        for (const [archive, key] of stats) {
+          const rotation = snapshotRotation(archive, key, kept);
+          if (rotation === undefined) return;
+          await file.writeFile(separator + rotation);
+          separator = ",";
+        }
+        await file.writeFile("]}");
+        await file.sync();
+      } finally {
+        await file.close();
+      }
       await fs.promises.rename(temp, path);
       snapshotKeys.set(stateDir, stats);
     } catch (error) {

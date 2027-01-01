@@ -28,7 +28,7 @@ const SILENT_READERS: Readonly<Record<string, string>> = {
   "src/lib/cash-invoice-reconcile.ts": "newestCostExport",
   "src/lib/ci-friction-gardener.ts": "readCiFrictionLedgerRecords",
   "src/lib/ci-risk-readout.ts": "readCiRiskRows",
-  "src/lib/config-gardener.ts": "readConfigGardenLedgerRows buildConfigInventory mountSweepKey",
+  "src/lib/config-gardener.ts": "readConfigGardenLedgerRows buildConfigInventory",
   "src/lib/coverage-improvement.ts": "fetchMergedCoverageArtifact",
   "src/lib/daemon.ts": "recordAlertInboxItems",
   "src/lib/dispatch-claim.ts": "claimLedgerFiles readRunLedger reclaimSilentDispatchClaim sweepSilentDispatchClaims",
@@ -49,7 +49,6 @@ const SILENT_READERS: Readonly<Record<string, string>> = {
   "src/lib/light-pass-open-pr-list.ts": "log",
   "src/lib/measurement-cadence.ts": "ledgerUnion readRangeSync latestMeasurementDetail",
   "src/lib/operator-agent.ts": "readOperatorAgentUnion",
-  "src/lib/opportunity-outcomes.ts": "readSources",
   "src/lib/panel-graph.ts": "newestActivityRows",
   "src/lib/pr-open.ts": "previousRefusedOpen",
   "src/lib/pr-state.ts": "readLedger",
@@ -74,7 +73,7 @@ const SILENT_READERS: Readonly<Record<string, string>> = {
   "src/lib/task-dispatch-hold.ts": "emitterRecordsPlanOnlyFiling",
   "src/lib/verdict-calibration.ts": "ledgerUnion",
   "src/lib/wipe-test.ts": "readWipeTestPairRowsAsync",
-  "src/run-task.ts": "ledgerCorpusFiles authorityCommand reapBranchesCommand creditedProofVisibility readRetroTriggerLedger runDigestCadence wipeTestSandboxFetchDurations projectDispatchLedgerRow rowsWithArchivedVerifyHumanVerdicts rowsWithArchivedVerifyHumanVerdictsAsync releaseLedgerLines",
+  "src/run-task.ts": "ledgerCorpusFiles authorityCommand creditedProofVisibility readRetroTriggerLedger runDigestCadence wipeTestSandboxFetchDurations projectDispatchLedgerRow rowsWithArchivedVerifyHumanVerdicts rowsWithArchivedVerifyHumanVerdictsAsync releaseLedgerLines",
 };
 
 /** Gates that go on without their data because a person ruled so. Each names the ruling's own test. */
@@ -112,6 +111,24 @@ function undeclaredSilentReaders(root: string, listed: Readonly<Record<string, s
   });
   return [...new Set(found.map(({ file, site }) => `${file} ${site}`))];
 }
+
+function staleSilentReaderNames(root: string, listed: Readonly<Record<string, string>>): string[] {
+  const found = new Set(findLedgerColdReaderSites(root).map(({ file, site }) => `${file} ${site}`));
+  return Object.entries(listed).flatMap(([file, names]) =>
+    names.split(" ").map((name) => `${file} ${name}`).filter((name) => !found.has(name)));
+}
+
+test("W1-T20562 criterion 1: every silent-reader allowlist entry names a site the cold-reader census finds", () => {
+  assert.deepEqual(staleSilentReaderNames(REPO_ROOT, SILENT_READERS), []);
+});
+
+test("W1-T20562 criterion 3: the run-task.ts silent-reader entry keeps its other names", () => {
+  assert.deepEqual(SILENT_READERS["src/run-task.ts"].split(" "), [
+    "ledgerCorpusFiles", "authorityCommand", "creditedProofVisibility", "readRetroTriggerLedger",
+    "runDigestCadence", "wipeTestSandboxFetchDurations", "projectDispatchLedgerRow",
+    "rowsWithArchivedVerifyHumanVerdicts", "rowsWithArchivedVerifyHumanVerdictsAsync", "releaseLedgerLines",
+  ]);
+});
 
 test("W1-T19746: every new ledger reader says what a file it cannot read means for its answer", () => {
   assert.deepEqual(undeclaredSilentReaders(REPO_ROOT, SILENT_READERS), [],

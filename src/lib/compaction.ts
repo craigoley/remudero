@@ -163,6 +163,11 @@ const UNRECORDABLE_RATCHET_LINES: readonly string[] = [
   "  this task's one concern, say so in your REPORT's '## Follow-ups' rather than silencing it.",
 ];
 
+export const CENSUS_CONTRACT_ANCHORS = [
+  "NOT the full preflight",
+  "your OWN diff can move",
+] as const;
+
 /**
  * W1-T2997: cheap pre-push ratchets, not the removed full preflight. The fix rung failed
  * to close fleet PRs (#4330, #4324, #4343, #4333); workers need the rule in their prompt
@@ -218,6 +223,31 @@ export function ratchetContractLines({ shellless = false }: { shellless?: boolea
     "  predicate, so it cannot tell you to split something the gate would have passed.",
     "- This is NOT the full CI-parity preflight, which stays REMOVED from your contract (W1-T464):",
     "  that one runs ~15-17 minutes and is the hand route's gate, not yours. Do not run it.",
+  ];
+}
+
+export interface SuppliedCensusMembership {
+  readonly changedPaths: readonly string[];
+  readonly report: readonly string[];
+  readonly complete: boolean;
+}
+
+const PLAIN_CHANGED_PATH = /^[\w@%+=:./-]+$/;
+
+export function censusMembershipContractLines(supplied: SuppliedCensusMembership, shell: boolean): string[] {
+  const invocable = supplied.changedPaths.length > 0
+    && supplied.changedPaths.every((path) => PLAIN_CHANGED_PATH.test(path) && !path.startsWith("--"));
+  return [
+    "- THE HARNESS COMPUTED WHICH CENSUS SUITES THESE PATHS JOIN:",
+    `    paths: ${supplied.changedPaths.join(" ")}`,
+    ...supplied.report.map((line) => `    ${line}`),
+    ...(supplied.complete ? [] : ["  INCOMPLETE: some suites could not be placed in this snapshot."]),
+    ...(!shell
+      ? ["  You have no shell on this round, so there is no census command for you to run."]
+      : invocable
+        ? ["  To query this snapshot again, or supply the paths you actually changed, use:",
+          `    rmd census-membership --paths ${supplied.changedPaths.join(",")}`]
+        : ["  Use your working diff to query membership for paths the comma-separated snapshot cannot carry."]),
   ];
 }
 

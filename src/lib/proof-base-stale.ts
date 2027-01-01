@@ -115,8 +115,9 @@ function repoRelTarget(target: string): string {
   return normalised === "" ? "." : normalised;
 }
 
+const BASE_GIT_ENV = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_NOSYSTEM: "1" };
 /** GIT_LITERAL_PATHSPECS: a target is a path, never a pattern; `?` and `[` are legal in one. */
-export const LS_TREE_OPTIONS = { env: { GIT_LITERAL_PATHSPECS: "1" }, maxBuffer: 1 << 26 };
+export const LS_TREE_OPTIONS = { env: { ...BASE_GIT_ENV, GIT_LITERAL_PATHSPECS: "1" }, maxBuffer: 1 << 26 };
 
 export function lsTreeArgv(rev: string, paths: readonly string[], recursive: boolean): string[] {
   return ["ls-tree", ...(recursive ? ["-r", "-t"] : []), "-z", "--full-tree", rev, "--", ...paths];
@@ -141,7 +142,7 @@ function defaultListTree(cwd: string, rev: string, paths: readonly string[], rec
 export function blobReadArgv(rev: string, repoRelPath: string): string[] {
   return ["cat-file", "--filters", `${rev}:${repoRelPath}`];
 }
-export const BLOB_READ_OPTIONS = { maxBuffer: 1 << 26, encoding: "latin1" as const };
+export const BLOB_READ_OPTIONS = { env: BASE_GIT_ENV, maxBuffer: 1 << 26, encoding: "latin1" as const };
 
 function defaultReadBlob(cwd: string, rev: string, repoRelPath: string): Buffer {
   return Buffer.from(hostWorktreeGit(cwd, blobReadArgv(rev, repoRelPath), BLOB_READ_OPTIONS), "latin1");

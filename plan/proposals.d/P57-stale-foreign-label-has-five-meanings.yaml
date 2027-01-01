@@ -17,6 +17,12 @@
 # W1-T12119, W1-T14208); three branches end in its checkpoint commit, and the other two are inferred from the shared restart. Each next run, started at 10:35Z, holds the earlier run's last commit in its own branch and merged, yet the earlier run is
 # refused as stale/foreign against that PR. W1-T4547, W1-T15685 and W1-T20488 each have one more refused run continued that way. Of the other 15
 # sibling-run refusals in this gather, four are not continuations and eleven have no branch left here to compare.
+# R171: one more continued build. W1-T16426's run of 00:52Z on 2027-01-01 ended in a checkpoint commit, and its next run (01:47Z) holds that commit and
+# merged #25978, yet the earlier run is refused as stale/foreign against it.
+# R172: one more continued build. W1-T20490's run of 23:51Z on 2026-12-31 ended in a checkpoint commit, and its next run (01:47Z on 2027-01-01) holds
+# that commit and merged #25977, yet the earlier run is refused as stale/foreign against it.
+# R173: one more continued build. W1-T20524's run of 06:06Z on 2027-01-01 committed its work, and its next run (08:15Z) holds that commit and merged #26024,
+# yet the earlier run is refused as stale/foreign against it.
 id: P57
 title: 'The stale/foreign rejection label covers sibling runs and genuinely foreign branches alike'
 status: open

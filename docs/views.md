@@ -152,9 +152,10 @@ reads no file and no SQLite.
   lane, which ends when no Console reads. A view there takes no samples while the lane is ended, so it could not
   become ready. Once an hour (`READ_MODEL_COMPARE_EVERY_MS`) an ended lane that holds a view set to `auto` or `shadow` and
   not ready starts again for that view only.
-  - The wake builds only those views. It ends as soon as each key it built has been compared, and within three
-    minutes in any case (`READ_MODEL_COMPARE_AWAKE_MS`; a build under way keeps its own limit below). Its thread then exits and its
-    memory goes back.
+  - The wake builds only those views. It ends as soon as each key of every unit it still owns has been built and compared,
+    and within three minutes in any case (`READ_MODEL_COMPARE_AWAKE_MS`; a build under way keeps its own limit below). Its thread then exits and its
+    memory goes back. A unit that moves to the fast lane takes its keys out of the turn, including the end row's
+    `keys` and `compared` counts. Requests in a sample held for that unit count toward its next sample.
   - It does not count as a read. A Console read that needs a view of the lane takes the lane over: the views it needs are built
     too, and the 10 minutes apply again.
   - A lane that already runs, for the pages somebody reads, is handed such a view once an hour as well (W1-T19222).
