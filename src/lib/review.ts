@@ -15170,6 +15170,19 @@ export interface ReviewOutboxDrainResult {
   reason?: string;
 }
 
+/** W1-T13947: whether a terminal `review.posted` row already names this entry's PR, head and review input, read from the
+ *  union (live file and archives), so a rotation between two drains never makes a second row. */
+async function terminalReviewPostedRowExists(opts: DrainReviewOutboxOpts, entry: ReviewOutboxEntry): Promise<boolean> {
+  for await (const row of openLedgerUnion(dirname(opts.ledgerPath), {
+    step: "review.posted", dedupe: false, ...(opts.signal ? { signal: opts.signal } : {}),
+    where: (line) => line.pr_url === opts.prUrl && line.head_sha === entry.head_sha && line.review_input_digest === entry.input_key &&
+      (line.state === "success" || line.state === "failure"),
+  })) {
+    if (row.step === "review.posted") return true;
+  }
+  return false;
+}
+
 export async function drainReviewOutbox(opts: DrainReviewOutboxOpts): Promise<ReviewOutboxDrainResult> {
   let drained: ReviewOutboxDrainResult = { outcome: "none" };
   const prCoordinatesNotUrl = { owner: opts.owner, repo: opts.repo, pr_number: prLifecycleUrlTarget(opts.prUrl)?.number };
@@ -15304,6 +15317,31 @@ export async function drainReviewOutbox(opts: DrainReviewOutboxOpts): Promise<Re
         outbox_run_id: entry.run_id,
         ...(entry.reviewer_code_sha !== undefined ? { reviewer_code_sha: entry.reviewer_code_sha } : {}),
         // W1-T14235: the settled row keeps the judgement its pass rests on, so a later restore or reuse can read it.
+        ...(entry.reviewer_outcome !== undefined ? { reviewer_outcome: entry.reviewer_outcome } : {}),
+      });
+    } else if (!await terminalReviewPostedRowExists(opts, entry)) {
+      // W1-T13947: an entry with no decision digest or no criteria (a sweep caller's, or one written after a thrown post) still
+      // posted a terminal status; it gets one review.posted row of the fields it holds, so the arm gate and the attempt count see it.
+      const criteria = stored && Array.isArray(stored.criteria) ? stored.criteria : undefined;
+      const decisionDigest = result.effectiveReviewDecisionDigest ?? entry.review_decision_digest;
+      appendLedger(opts.ledgerPath, {
+        run_id: opts.runId, task_id: opts.taskId, step: "review.posted", context: REVIEW_CONTEXT,
+        state: result.effectiveState ?? entry.state,
+        head_sha: entry.head_sha, pr_url: opts.prUrl, review_input_digest: entry.input_key,
+        ...(entry.review_engine_revision !== undefined ? { review_engine_revision: entry.review_engine_revision } : {}),
+        ...(decisionDigest !== undefined ? { review_decision_digest: decisionDigest } : {}),
+        ...(entry.evaluator_provenance !== undefined ? { evaluator_provenance: entry.evaluator_provenance } : {}),
+        ...(stored && criteria ? {
+          test_theater: stored.testTheater,
+          unmet_criteria: visibleCriteria(unmetReviewCriteria(criteria)).map((c) => c.claim),
+          reasons: reviewLedgerReasons(stored),
+          proof_exec: criteria.map((c) => c.proof_exec),
+          floor_degraded: stored.floorDegraded,
+          ...reviewLedgerLegibilityFields(stored),
+          reward_hacking_gap: stored.rewardHackingGap,
+        } : {}),
+        outbox_run_id: entry.run_id,
+        ...(entry.reviewer_code_sha !== undefined ? { reviewer_code_sha: entry.reviewer_code_sha } : {}),
         ...(entry.reviewer_outcome !== undefined ? { reviewer_outcome: entry.reviewer_outcome } : {}),
       });
     }
