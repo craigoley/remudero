@@ -14760,6 +14760,9 @@ export function censusMembershipCommand(
   const source = snapshot ? "from the supplied snapshot" : `against ${base}`;
   console.log(`rmd census-membership — ${changed.length} changed path(s) ${source}${uncommitted > 0 ? `, ${uncommitted} of them not committed` : ""}`);
   printCensusMembership({ report, censusReaders, textReaders }, full, console.log);
+  if (snapshot && report.unknownCoverage.length > 0) {
+    console.log("  INCOMPLETE: the model could not place every candidate census suite.");
+  }
   return 0;
 }
 

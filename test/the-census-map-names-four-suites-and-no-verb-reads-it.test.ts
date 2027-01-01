@@ -226,6 +226,7 @@ test("W1-T15885 census membership names unmapped suites without running them", (
   assert.match(r.out, /source-text-census/);
   assert.match(r.out, /CANDIDATE census suite\(s\)/);
   assert.match(r.out, /test\/rule-efficacy\.test\.ts/, "and the suite is named, not counted");
+  assert.match(r.out, /INCOMPLETE:/);
 });
 
 test("W1-T2969 a src/ change is told it joins the config-reader-seams census", () => {
