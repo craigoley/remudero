@@ -32,7 +32,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 //   - the fix-lane garden's receipt read: `pr_url` and `next.origin`;
 //   - the registry's finding test and the field-trials flow: `pr_url` and the flags.
 // No reader reads a line's rung, origin or effect. The garden's own report is written from the inventory, not the row.
-// ledger-field-reader-audit: spawn.routed github.delivery daemon.loop_stall_profile measurement_cadence.ran
+const READER_AUDIT_SCOPE = "ledger-field-reader-audit: spawn.routed github.delivery daemon.loop_stall_profile measurement_cadence.ran";
 
 const HOUR = 3_600_000;
 const NOW = Date.UTC(2026, 11, 31, 12);
@@ -72,6 +72,8 @@ async function checkReaderInventory(row: Row, readers: readonly ReaderInventory[
 }
 
 async function auditFields(row: Row, readers: readonly ReaderInventory[]): Promise<void> {
+  assert.ok(READER_AUDIT_SCOPE.split(" ").slice(1).includes(String(row.step)),
+    `the audited step must belong to the declared reader audit scope: ${row.step}`);
   await checkReaderInventory(row, readers);
   // A spread or a generic diagnostic reader must not silently expand the reviewed inventory.
   await assert.rejects(checkReaderInventory({ ...row, unread_field: true }, readers), /unread emitted fields: unread_field/);
