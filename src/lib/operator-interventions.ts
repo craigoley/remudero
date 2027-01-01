@@ -422,13 +422,14 @@ export function interventionFromLedgerRow(row: Record<string, unknown>): Operato
 }
 
 /**
- * True for a hand action that the fix-lane gardener charges to a cause: every pull-request one but a hand build. It writes
- * these rows itself, prices each cause, and files a remedy for the costliest open one. MEASURED 2026-12-28: the SRE lane had
- * also filed 242 intervention incidents since 18 December, nearly all for these rows, with the file withheld and the cause
- * cut to its family. Triage had settled 66 and made no task; 176 waited in one queue with real alarms.
+ * True for a hand action on a pull request. The SRE lane files no incident for one, because two other readers of these
+ * rows learn from them: the fix-lane gardener prices every one but a hand build, and the CI-learning pass drafts a lesson
+ * for a cause and file that hands fixed twice in its window, hand builds included.
+ * MEASURED 2027-01-01: triage had settled 46 incidents about hand builds one by one. It rejected all 46 and made no task,
+ * and 22 of the 73 filed were builds that the fleet itself stood aside for.
  */
-export function chargedByFixLane(row: { surface: string; action: string }): boolean {
-  return row.surface === "pr" && row.action !== HAND_BUILD_ACTION;
+export function leftToRepeatReaders(row: { surface: string }): boolean {
+  return row.surface === "pr";
 }
 
 /**

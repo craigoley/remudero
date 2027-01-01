@@ -21,7 +21,7 @@ const CAUSE = "stood-down:rung.progress_redesign:fix needs design at this exact 
 
 function handAction(over: Partial<OperatorInterventionRow> & { minutesAgo: number }): OperatorInterventionRow {
   const { minutesAgo, ...row } = over;
-  return { at: iso(NOW - minutesAgo * MIN), surface: "pr", action: "hand-build", target: "pr#101@c9c0b40f8", actor: "someone", cause_class: CAUSE,
+  return { at: iso(NOW - minutesAgo * MIN), surface: "control", action: "cli.review", target: "pr#101@c9c0b40f8", actor: "someone", cause_class: CAUSE,
     source: "github", evidence: { files: ["src/lib/sweep.ts"] }, ...row };
 }
 
@@ -72,7 +72,7 @@ test("W1-T17900 criterion 2: at most three sample events from closed fields", as
   const samples = body.split("\n").slice(body.split("\n").indexOf("Sample events:") + 1);
   assert.equal(INCIDENT_SAMPLE_EVENTS, 3);
   assert.deepEqual(samples, [30, 20, 10].map((minutesAgo, i) =>
-    `  - ${iso(NOW - minutesAgo * MIN)} action=hand-build target=pr#20${i + 2} cause=stood-down:rung.progress_redesign`), "the newest three, oldest first");
+    `  - ${iso(NOW - minutesAgo * MIN)} action=cli.review target=pr#20${i + 2} cause=stood-down:rung.progress_redesign`), "the newest three, oldest first");
   assert.equal(interventionFieldsOfKey("not a key"), undefined, "a string that is no key is no sample");
 
   const many = await filedBody(t, Array.from({ length: 12 }, (_, i) => handAction({ minutesAgo: 60 - i, target: `pr#${300 + i}` })));
