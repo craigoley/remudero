@@ -985,13 +985,14 @@ for (const lane of ["plan", "triage"] as const) {
 type ReviewLint = (typeof import("#src/run-task.js"))["lintPlanForReview"];
 
 /** Drives the real triage lane; the worker files `drafts[n]` on attempt n+1 and the last draft after that. */
-async function runTriageWithPlanLint(drafts: Array<(id: string) => string>, lintFn: (real: ReviewLint) => ReviewLint): Promise<{
+async function runTriageWithPlanLint(drafts: Array<(id: string) => string>, lintFn: (real: ReviewLint) => ReviewLint,
+  seedExtra: (seed: string) => void = seedFeedback): Promise<{
   ledger: Array<Record<string, unknown>>; prompts: string[]; outcomes: PlanLintOutcome[]; filedId: string;
 }> {
   const prompts: string[] = [];
   const outcomes: PlanLintOutcome[] = [];
   let filedId = "";
-  const ledger = await withLane(seedFeedback, async () => {
+  const ledger = await withLane(seedExtra, async () => {
     const { lintPlanForReview, triageCommand } = await import("#src/run-task.js");
     const lint = lintFn(lintPlanForReview);
     await triageCommand([FEEDBACK_ID], {
@@ -1036,6 +1037,34 @@ test("TRIAGE LANE: the real plan linter runs for a valid filing", async () => {
   assert.ok(redrafted.prompts[1].includes(`${id}: task ${id}: invalid status 'pending'`), "the child's own refusal reaches the worker");
   assert.deepEqual(unavailableRows(redrafted.ledger), [], "a linter that ran is never recorded as unavailable");
   assert.equal(redrafted.ledger.filter((row) => row.step === "triage.relint_refused").length, 0);
+});
+
+// W1-T20491: the 2026-12-31 refusal. Both lints, the lane's own and the real child's, refused a proof on a Dockerfile.
+const DOCKERFILE_TASK = (target: string) => (id: string): string => CLEAN_TASK(id)
+  .replace("files: [test/filed-fixture.test.ts]", `files: [${target}]`)
+  .replace("grep: the filed line in test/filed-fixture.test.ts", `grep: cloudflare/cloudflared:2026.12.2@sha256 in ${target}`);
+
+test("W1-T20491: a triage filing whose grep proof names an existing Dockerfile passes both lints", async () => {
+  const run = await runTriageWithPlanLint([DOCKERFILE_TASK("deploy/cloudflared/Dockerfile")], (real) => real, (seed) => {
+    seedFeedback(seed);
+    mkdirSync(join(seed, "deploy", "cloudflared"), { recursive: true });
+    writeFileSync(join(seed, "deploy", "cloudflared", "Dockerfile"), "FROM cloudflare/cloudflared:2026.11.0\n");
+  });
+  assert.equal(run.prompts.length, 1, "no redraft is bought");
+  const outcome = run.outcomes[0];
+  assert.ok(outcome.ran, `the real lint-plan child ran: ${JSON.stringify(outcome)}`);
+  assert.equal(outcome.checked, 1, "positive control: it saw the one filed task");
+  assert.deepEqual(outcome.violations, []);
+  assert.equal(run.ledger.filter((row) => row.step === "triage.relint_refused").length, 0);
+});
+
+test("W1-T20491: a triage filing whose grep proof names an absent Dockerfile is still refused and recorded", async () => {
+  const run = await runTriageWithPlanLint([DOCKERFILE_TASK("deploy/absent/Dockerfile")], () => async () => LINT_CLEAN);
+  assert.equal(run.prompts.length, MAX_RELINT_ATTEMPTS);
+  const refused = run.ledger.filter((row) => row.step === "triage.relint_refused");
+  assert.equal(refused.length, 1);
+  assert.equal(refused[0].stop, "exhausted");
+  assert.deepEqual([...refused[0].checks as string[]].sort(), ["proof-dialect", "proof-grep-safety"]);
 });
 
 test("TRIAGE LANE: an unavailable plan linter records its reason", async () => {
