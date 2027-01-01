@@ -3128,6 +3128,16 @@ export function threadViews(opts: {
         else {
           heavyUnits.delete(id);
           handed.delete(id);
+          if (comparison) {
+            comparison.unbuilt.delete(id);
+            const prefix = sampleId(msg.view, "");
+            const belongs = (key: string): boolean => key.startsWith(prefix) && (msg.instance === undefined || new URLSearchParams(key.slice(prefix.length)).get("instance") === msg.instance);
+            for (const key of comparison.keys.keys()) if (belongs(key)) comparison.keys.delete(key);
+            for (const [key, request] of comparison.held) if (belongs(key)) {
+              uncompared.set(key, (uncompared.get(key) ?? 0) + request.requests);
+              comparison.held.delete(key);
+            }
+          }
         }
         opts.log("read_model.view_lane_moved", {
           view: msg.view, ...(msg.instance !== undefined ? { instance: msg.instance } : {}),
