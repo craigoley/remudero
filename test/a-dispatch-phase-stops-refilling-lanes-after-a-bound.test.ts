@@ -79,11 +79,11 @@ test("a dispatch phase refills through the bound, drains admitted lanes, then re
       "a runnable H must not start once the phase is older than the bound");
     const held = steps.filter(({ step }) => step === "dispatch.lane_refill_held");
     assert.deepEqual(held.map(({ extra }) => extra), [{
-      lane: 1, finished_task: "G", reason: "phase bound", phase_age_ms: bound + 1,
+      lane: 1, finished_task: "G", reason: "phase bound", phase_age_ms: bound + 1, runnable_waiting: 3,
     }]);
     assert.equal(tick, 1);
     assert.equal(generation, 1);
-    assert.equal(refillReads, 4, "the D..G refills each read once; the bound holds G's lane before any read");
+    assert.equal(refillReads, 5, "the D..G refills each read once, including the bound measurement for G");
     assert.equal(steps.some(({ step }) => step === "dispatch.settled_set"), false,
       "the bound must leave A and C running");
     await settle("C", minute);
