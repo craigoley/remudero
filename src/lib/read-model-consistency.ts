@@ -12,6 +12,8 @@
  *   filled in the same way, but never count as a recurrence.
  * - A row the projector holds but the ledger lost is never "fixed": it is the first evidence of a
  *   real ledger loss (the rotation rename sliver, or a power loss), so it escalates (risk 4).
+ *   A row older than every row the ledger can still be read back to is not such a loss (W1-T14010):
+ *   it is counted apart, and left as it is.
  */
 import { createHash } from "node:crypto";
 import { readdirSync, statSync } from "node:fs";
@@ -103,6 +105,10 @@ export interface WindowComparison {
   spans: OracleFileSpan[];
   ledgerRows: number;
   storeRows: number;
+  /** Stored rows in the window but older than {@link ledgerCoverageStart}: not compared, never healed. */
+  outOfCoverageRows: number;
+  /** Where the comparison started, set only when that is later than the window's start. */
+  coverageStart?: number;
   expectedFacts: number;
   /** In the ledger, absent from the projection. */
   missing: string[];
@@ -233,6 +239,15 @@ function lineTs(line: string): number {
 }
 
 /**
+ * The instant the window is compared from: its start, or the earliest row the ledger can still be read
+ * back to when that is later. `reachesBack`: an archive left unread holds rows older than the window.
+ * `earliest` is the oldest line read; a line with no timestamp (time 0) counts only in a window that takes it in.
+ */
+function ledgerCoverageStart(window: OracleWindow, reachesBack: boolean, earliest: number): number {
+  return reachesBack || !Number.isFinite(earliest) ? window.t0 : Math.max(window.t0, earliest);
+}
+
+/**
  * Reads the files that can hold the window's rows and compares them with the store. Throws
  * {@link ReadModelConsistencyError} when the positive control fails: a file it planned to read
  * went unread, or the window read zero ledger rows.
@@ -273,14 +288,20 @@ function compareSnapshot(db: ReadModelDb, ledgerDir: string, window: OracleWindo
   // live file. The control's own listing, independent of the reader's seam: what SHOULD be read.
   const listing = readdirSync(ledgerDir);
   let skipped = 0;
+  let reachesBack = false;
+  let earliest = Number.POSITIVE_INFINITY;
   const expected = ledgerRotationEntries(listing, ledgerDir).filter((entry) => {
     const name = basename(entry.path);
     const stamp = rotationStampIso(name);
-    if (stamp !== undefined && Date.parse(stamp) < window.t0) return false;
+    if (stamp !== undefined && Date.parse(stamp) < window.t0) {
+      reachesBack = true;
+      return false;
+    }
     const span = spans.get(name);
     const size = statSync(entry.path, { throwIfNoEntry: false })?.size;
     if (span === undefined || span.size !== size || (span.maxTs >= window.t0 && span.minTs <= window.t1)) return true;
     skipped++;
+    reachesBack ||= span.maxTs > 0 && span.maxTs < window.t0;
     return false;
   }).map((entry) => entry.path);
   if (listing.includes(LEDGER_FILENAME)) expected.push(join(ledgerDir, LEDGER_FILENAME));
@@ -323,6 +344,7 @@ function compareSnapshot(db: ReadModelDb, ledgerDir: string, window: OracleWindo
       const ms = lineTs(line);
       minTs = Math.min(minTs, ms);
       maxTs = Math.max(maxTs, ms);
+      if (ms > 0 || ms >= window.t0) earliest = Math.min(earliest, ms);
       if (ms < window.t0 || ms > window.t1) continue;
       const id = ledgerLineIdentity(line);
       const key = keyOf(id);
@@ -347,12 +369,14 @@ function compareSnapshot(db: ReadModelDb, ledgerDir: string, window: OracleWindo
   if (lines.size === 0) {
     throw new ReadModelConsistencyError(`the window ${isoAt(window.t0)}..${isoAt(window.t1)} read zero ledger rows`, { forms });
   }
+  const from = ledgerCoverageStart(window, reachesBack, earliest);
+  const outOfCoverageRows = Number(db.prepare("SELECT count(*) AS n FROM seen WHERE ts_ms >= ? AND ts_ms < ?").get(window.t0, from)!.n);
   const stored = new Set<string>();
-  for (const row of db.prepare("SELECT ts_ms, h FROM seen WHERE ts_ms BETWEEN ? AND ?", { bigInts: true }).iterate(window.t0, window.t1)) {
+  for (const row of db.prepare("SELECT ts_ms, h FROM seen WHERE ts_ms BETWEEN ? AND ?", { bigInts: true }).iterate(from, window.t1)) {
     stored.add(keyOf({ tsMs: Number(row.ts_ms), h: row.h as bigint }));
   }
   const quarantined = new Set<string>();
-  for (const row of db.prepare("SELECT ts_ms, h FROM quarantine WHERE ts_ms BETWEEN ? AND ?", { bigInts: true }).iterate(window.t0, window.t1)) {
+  for (const row of db.prepare("SELECT ts_ms, h FROM quarantine WHERE ts_ms BETWEEN ? AND ?", { bigInts: true }).iterate(from, window.t1)) {
     quarantined.add(keyOf({ tsMs: Number(row.ts_ms), h: row.h as bigint }));
   }
   const missing = [...lines.keys()].filter((key) => !stored.has(key) && !unsettled.has(key));
@@ -364,7 +388,7 @@ function compareSnapshot(db: ReadModelDb, ledgerDir: string, window: OracleWindo
   }
   const matched = new Set<string>();
   const factCorrupt: number[] = [];
-  const facts = db.prepare(FACTS_IN_WINDOW).iterate(window.t0, window.t1);
+  const facts = db.prepare(FACTS_IN_WINDOW).iterate(from, window.t1);
   for (const row of facts) {
     const body = String(row.body);
     const id = ledgerLineIdentity(body);
@@ -378,9 +402,9 @@ function compareSnapshot(db: ReadModelDb, ledgerDir: string, window: OracleWindo
   factCorrupt.sort((a, b) => a - b);
   const factMissing = [...wantFacts.keys()].filter((key) => !matched.has(key));
   const settled = [...lines].filter(([key]) => !quarantined.has(key) && !unsettled.has(key));
-  const projected = compareProjections(db, window, settled, new Set([...lost, ...unsettled]), opts.projections ?? LEDGER_ROW_PROJECTIONS);
+  const projected = compareProjections(db, { t0: from, t1: window.t1 }, settled, new Set([...lost, ...unsettled]), opts.projections ?? LEDGER_ROW_PROJECTIONS);
   return {
-    window, forms, files: { read: read.size, skipped }, spans: learned, ledgerRows: lines.size, storeRows: stored.size, expectedFacts: wantFacts.size,
+    window, forms, files: { read: read.size, skipped }, spans: learned, ledgerRows: lines.size, storeRows: stored.size, outOfCoverageRows, ...(from > window.t0 ? { coverageStart: from } : {}), expectedFacts: wantFacts.size,
     missing, ledgerLost, factMissing, factCorrupt, ...projected, quarantined, unsettled, lines, ids,
   };
 }
@@ -868,7 +892,8 @@ function runOnce(opts: ConsistencyCheckOptions): ConsistencyRun {
   const metric = metricBase(opts.instance);
   appendLedger(opts.metricLedgerPath, {
     ...metric, step: READ_MODEL_CONSISTENCY_STEP, check: "ingestion", outcome, window: [isoAt(window.t0), isoAt(window.t1)],
-    compared: c.ledgerRows, unsettled: c.unsettled.size, files: c.files, mismatches: run.mismatches, forms: c.forms, elapsed_ms: run.elapsedMs, sample: sample.map((s) => s.slice(0, 200)),
+    compared: c.ledgerRows, unsettled: c.unsettled.size, files: c.files, mismatches: run.mismatches, out_of_coverage_rows: c.outOfCoverageRows, forms: c.forms, elapsed_ms: run.elapsedMs, sample: sample.map((s) => s.slice(0, 200)),
+    ...(c.coverageStart === undefined ? {} : { coverage_start: isoAt(c.coverageStart) }),
     ...(opts.ingestMark ? { ingest_mark_age_ms: started - opts.ingestMark.atMs } : {}),
     ...(run.issueUrl ? { issue_url: run.issueUrl } : {}),
   });

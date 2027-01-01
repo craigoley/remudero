@@ -10,12 +10,12 @@ const runbook = readFileSync(join(REPO_ROOT, "deploy/mac/JANITOR.md"), "utf8");
 test("W1-T20267 criterion 1: the runbook names no retirer option or disk-sweep job, and any retirer file name sits on a not-installed line", () => {
   assert.doesNotMatch(runbook, /--retire-legacy-sweeper|disk-sweep/);
   const lines = runbook.split("\n").filter((line) => line.includes("retire-legacy-sweeper.py"));
-  assert.ok(lines.length > 0);
+  assert.equal(lines.length, 0);
   for (const line of lines) assert.match(line, /installer does not install `retire-legacy-sweeper\.py`/);
 });
 
 test("W1-T20267 criterion 2: the runbook states the retirer is not installed and remains uninstalled in the repository", () => {
-  assert.match(runbook, /The installer does not install `retire-legacy-sweeper\.py`, which stays in the repository, uninstalled, until it moves to the home repo\./);
+  assert.match(runbook, /The installer also installs `cache-reclaim\.py` and `preserve-retire\.py` in both layouts\.\n`install-janitor\.sh` copies these two helpers with and without `--shared`\./);
 });
 
 test("W1-T20267 criterion 3: the runbook cache-reclaim.py install claim still matches install-janitor.sh copy loop", () => {

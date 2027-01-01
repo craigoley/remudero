@@ -66,6 +66,7 @@ import { readSharedDaemonFootprint } from "./shared-daemon-footprint.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { DAEMON_PID_ENV, type LedgerLine } from "./ledger.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+import { createLiveLedgerTail, type LiveLedgerTail } from "./live-ledger-tail.js";
 import { installPolicyPath } from "./policy.js";
 import { readLiveStaticWork, type LiveStaticWork } from "./test-slot.js";
 
@@ -628,7 +629,8 @@ export function evaluateShadowMemory(inputs: ShadowInputs, policy: HostMemoryBud
       }
       widen("uncertain-entry", known ? 0 : margin, `${entry.id} ${entry.holdReason ?? "unverified"}`);
     }
-    if (entry.walkComplete === false) widen("incomplete-walk", margin, entry.id);
+    // W1-T20450: one missed listing is one unknown. An uncertain entry has paid its full margin for it above.
+    if (entry.walkComplete === false) widen("incomplete-walk", entry.status === "uncertain" ? 0 : margin, entry.id);
   }
   const uncertain = named.get("uncertain-entry");
   if (uncertain) uncertain.marginMib += Math.min(orphanMib, orphanMargins);
@@ -2045,12 +2047,13 @@ function readTailRows(ports: ShadowMemoryPorts, root: string, now: number): { ro
   let earliestMs: number | undefined;
   try {
     const path = join(root, "state", LEDGER_FILENAME);
+    const kept = ports.readTail === defaultReadTail ? keptTailRows(path) : undefined;
+    if (kept !== undefined) return kept;
     for (let bytes = LEDGER_TAIL_BYTES, priorLength = -1; ; bytes *= 2) {
       text = ports.readTail(path, bytes);
       const grew = text.length > priorLength;
       priorLength = text.length;
-      const first = /^\{"ts":"([^"]+)"/m.exec(text)?.[1];
-      earliestMs = first === undefined ? undefined : Date.parse(first);
+      earliestMs = firstRowMs(text);
       // Covered: the first row is at or before the hour's start. A read that did not grow has reached the file's start.
       if (!grew || earliestMs === undefined || !Number.isFinite(earliestMs) || now - earliestMs >= HOUR_MS) break;
     }
@@ -2060,20 +2063,54 @@ function readTailRows(ports: ShadowMemoryPorts, root: string, now: number): { ro
   }
   const rows: TailRow[] = [];
   for (const line of text.split("\n")) {
-    if (!line.includes("\"daemon.alive\"") && !line.includes("\"daemon.tick\"") && !line.includes("\"serve.")) continue;
+    if (!TAIL_STEP.test(line)) continue;
     try {
-      const row = JSON.parse(line) as Record<string, unknown>;
-      const at = typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
-      if (typeof row.step !== "string" || !Number.isFinite(at)) continue;
-      const rss = typeof row.rss_bytes === "number" ? row.rss_bytes : undefined;
-      const swap = typeof row.vm_swap_bytes === "number" ? row.vm_swap_bytes : 0;
-      const pid = typeof row.actor_pid === "number" ? row.actor_pid : undefined;
-      rows.push({ step: row.step, at, ...(rss !== undefined ? { bytes: rss + swap } : {}), ...(pid !== undefined ? { pid } : {}) });
+      const row = tailRowOf(JSON.parse(line) as Record<string, unknown>);
+      if (row !== undefined) rows.push(row);
     } catch (error) {
       void error; // A torn tail line: skipped, it is one heartbeat among many.
     }
   }
   return { rows: rows.sort((a, b) => a.at - b.at), ...(earliestMs !== undefined && Number.isFinite(earliestMs) ? { earliestMs } : {}) };
+}
+
+const TAIL_STEP = /"daemon\.alive"|"daemon\.tick"|"serve\./;
+
+/** When the first whole row of `text` was written. */
+function firstRowMs(text: string): number | undefined {
+  const first = /^\{"ts":"([^"]+)"/m.exec(text)?.[1];
+  return first === undefined ? undefined : Date.parse(first);
+}
+
+function tailRowOf(row: Record<string, unknown>): TailRow | undefined {
+  const at = typeof row.ts === "string" ? Date.parse(row.ts) : NaN;
+  if (typeof row.step !== "string" || !Number.isFinite(at)) return undefined;
+  const rss = typeof row.rss_bytes === "number" ? row.rss_bytes : undefined;
+  const swap = typeof row.vm_swap_bytes === "number" ? row.vm_swap_bytes : 0;
+  const pid = typeof row.actor_pid === "number" ? row.actor_pid : undefined;
+  return { step: row.step, at, ...(rss !== undefined ? { bytes: rss + swap } : {}), ...(pid !== undefined ? { pid } : {}) };
+}
+
+/** Each live ledger's rows of the steps a verdict reads. A live file begins with old rows a rotation carried over, so a tail that
+ *  must cover an hour grew to the whole file for every verdict; these are read once, and then only the bytes appended. */
+const keptTails = new Map<string, LiveLedgerTail>();
+/** Enough of a file's start to hold its first row. */
+const FIRST_ROW_BYTES = 64 * 1024;
+
+/** The live ledger's rows and when it begins; undefined where its first row is not to be found in its first bytes. */
+function keptTailRows(path: string): { rows: TailRow[]; earliestMs: number } | undefined {
+  const fd = openSync(path, "r");
+  let earliestMs: number | undefined;
+  try {
+    const head = Buffer.alloc(FIRST_ROW_BYTES);
+    earliestMs = firstRowMs(head.toString("utf8", 0, readSync(fd, head, 0, FIRST_ROW_BYTES, 0)));
+  } finally {
+    closeSync(fd);
+  }
+  if (earliestMs === undefined || !Number.isFinite(earliestMs)) return undefined;
+  let tail = keptTails.get(path);
+  if (tail === undefined) keptTails.set(path, tail = createLiveLedgerTail(path, Number.POSITIVE_INFINITY, { keepUntimed: true, keepLine: TAIL_STEP }));
+  return { rows: tail(0).flatMap((row) => tailRowOf(row) ?? []).sort((a, b) => a.at - b.at), earliestMs };
 }
 
 const ROTATION_STAMP = /^ledger\.(\d{4}-\d{2}-\d{2})T(\d{2})-(\d{2})-(\d{2})-(\d{3})Z\.ndjson(?:\.gz)?$/;

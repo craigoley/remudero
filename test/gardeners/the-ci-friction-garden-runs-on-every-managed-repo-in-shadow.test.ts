@@ -70,7 +70,7 @@ test("W1-T13689 criterion 2: the managed pass prices its own ledger and checkout
   const pass = await buildRegisteredGarden(name, ctx);
   assert.equal(await pass.due?.(), true);
   await pass();
-  assert.deepEqual(events, [{ step: "ci-friction.scorecard", repository: "acme/consumer", mode: "shadow", causes: 2, total_minutes: 12,
+  assert.deepEqual(events, [{ step: "ci-friction.scorecard", repository: "acme/consumer", mode: "shadow", causes: 2, total_minutes: 12, priced_minutes: 12,
     priced: [
       { cause: { kind: "check", name: `test:${failingTest}` }, minutes: 9, rounds: 1, prs: 1 },
       { cause: { kind: "main_merge", name: changedFile }, minutes: 3, rounds: 1, prs: 1 },
@@ -104,7 +104,7 @@ test("a managed ci-friction pass retries after its unreadable ledger is repaired
   writeLedger([], { dir: stateDir, rotations: [{ at, gz: true, rows: [] }] });
   await pass();
   assert.deepEqual(events[1], { step: "ci-friction.scorecard", fields: {
-    repository: "acme/consumer", mode: "shadow", causes: 0, total_minutes: 0, priced: [],
+    repository: "acme/consumer", mode: "shadow", causes: 0, total_minutes: 0, priced_minutes: 0, priced: [],
   } });
 });
 

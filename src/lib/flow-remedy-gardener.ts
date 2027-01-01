@@ -19,6 +19,7 @@ import { machineShardFilingRefusal, machineShardLandingGuard, renderMachineShard
 import { retirementReopensAt, type RetirementDated } from "./mechanical-rulings.js";
 import { readLastGoodOpsCatalogSnapshot, readOpsCatalogSnapshotAsync } from "./ops-catalog-source.js";
 import { newTestPath, parseTasksFromYaml, type Plan } from "./plan.js";
+import { plainTestSlug } from "./rule-suites.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { blockerOwnerModule, PR_BLOCKERS, type PrBlocker } from "./pr-blocker.js";
 import { resolveRepoLayout } from "./repo-layout.js";
@@ -902,10 +903,13 @@ export function remedyScopeRefusal(ownerFile: string, kind: LadderKind, prior?: 
   return undefined;
 }
 
+/** One name for the record's file and for its new test: the sizing check counts a test whose name differs as a second concern. */
+const recordSlug = (kind: LadderKind, action: FlowAction): string => plainTestSlug(`${kind.stem}-${slug(flowCauseLabel(action.price.key), 80)}`);
+
 export function draftShard(action: FlowAction, taskId: string, search: OwnerSearch, kind: LadderKind): string {
   const { owner, files } = chooseOwner(action, search, kind);
   const stem = slug(flowCauseLabel(action.price.key), 80);
-  const testPath = newTestPath(`${kind.stem}-${stem}`, [files[0]!.file], "flow-remedy-gardener");
+  const testPath = newTestPath(recordSlug(kind, action), [files[0]!.file], "flow-remedy-gardener");
   const rules = kind.causeRules?.(action.price.key);
   const label = flowCauseLabel(action.price.key);
   const evidence = new Map<number, { hours: number; reason: string }>();
@@ -1036,7 +1040,7 @@ export function ladderGardenSpec(deps: GardenerDeps, input: LadderSpecInput): Ga
       const verdict = ciFrictionRecordVerdict(contents, `${kind.stem}:${id}`);
       if (!verdict.ok) throw new Error(`${kind.stem} gardener: drafted record failed lint (${verdict.reason})`);
       const dir = join(resolveRepoLayout(ws.root).planDir, "tasks.d");
-      const path = join(dir, `${id}-${kind.stem}-${slug(flowCauseLabel(action.price.key), 80)}.yaml`);
+      const path = join(dir, `${id}-${recordSlug(kind, action)}.yaml`);
       // lint-plan's verdict before the draft reaches disk; the spec's `landingRefusal` re-reads the landing.
       const refused = machineShardFilingRefusal(contents, relative(ws.root, path), {
         pathExists: p => existsSync(join(ws.root, p)) || existsSync(join(deps.repoRoot, p)),

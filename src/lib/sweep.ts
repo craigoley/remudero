@@ -663,7 +663,6 @@ export interface HostGapAttribution {
 }
 const completedHostGapCount = (history: readonly HostGapRereview[]): number => history.filter(r => r.completed !== false).length;
 
-/** The host problem behind a grade — the sentence an escalation carries. */
 export function hostGapProblem(skip: string): string {
   switch (skip) {
     case "runner-absent": return "sandbox runner missing";
@@ -878,7 +877,6 @@ export function fixLedgerTaskIdFor(pr: { taskId?: string; prNumber: number }): s
   return reviewLedgerKeyFor(pr.taskId, pr.prNumber);
 }
 
-/** The orchestrator lane id a head branch carries, or undefined for any other branch. */
 export function orchestratorLaneIdOf(headRefName: string | undefined): string | undefined {
   const branchTaskId = taskIdFromRunBranch(headRefName);
   return branchTaskId && /^(?:RETRO|TRIAGE-.+|PLAN-.+|APPROVE-.+)$/.test(branchTaskId) ? branchTaskId : undefined;
@@ -1103,7 +1101,6 @@ export function corroboratedIneligibility(
 /** W1-T4633: this close reason triggers keep_head_branch on sweep.disposed. reapBranchesCommand uses it to preserve the head for reopening. */
 export const PLAN_RESEQUENCE_CLOSE_MARKER = "the plan resequenced after this PR was admitted";
 
-/** The synthetic lane namespaces whose PR branches are created by the orchestrator itself. */
 function isSyntheticOrchestratorLaneId(taskId: string): boolean {
   return /^(?:RETRO(?:-.+)?|TRIAGE-.+|PLAN-.+|APPROVE-.+)$/.test(taskId);
 }
@@ -1449,9 +1446,7 @@ export interface StaleReviewerSkipObservation {
 
 /** The daemon carries this across passes and restores it with priorStaleReviewerRecurrenceState so a restart cannot forget a request for the same SHA. */
 export interface StaleReviewerRecurrenceState {
-  /** The code sha the most recent observation was at. */
   codeSha: string;
-  /** Consecutive sweep passes this sha has now been observed at, including the first sighting. */
   streak: number;
   /** The daemon sets this when it acts on "restart" for this SHA. A deferred restart (daemon.freshness_deferred) must be requested again next tick. */
   restartRequested: boolean;
@@ -2024,7 +2019,8 @@ const conflictGardenHistorySteps = [CONFLICT_GARDEN_ACT, CONFLICT_GARDEN_VERIFIE
   CONFLICT_GARDEN_ESCALATED, "sweep.disposed", "sweep.merge_probe", PR_TERMINAL_STEP];
 const conflictGardenHistory = createLedgerRotationMemo(rows => rows.filter(row =>
   typeof row.step === "string" && conflictGardenHistorySteps.includes(row.step)), {
-  holder: "conflict-garden", pattern: /"step"\s*:\s*"(?:conflict_garden\.(?:act|verified|judged|escalated)|sweep\.(?:disposed|merge_probe)|pr\.terminal)"/,
+  holder: "conflict-garden", durableDigest: { reducerVersion: "1" },
+  pattern: /"step"\s*:\s*"(?:conflict_garden\.(?:act|verified|judged|escalated)|sweep\.(?:disposed|merge_probe)|pr\.terminal)"/,
 });
 
 async function readConflictGardenLedger(stateDir: string) {
@@ -8949,7 +8945,6 @@ export function reviewNotStartedReason(reason: string, cause: ReviewDedupCause):
     `NO REVIEW STARTED this pass: ${REVIEW_NOT_STARTED_CAUSE[cause]}`;
 }
 
-/** One of the dispositions every open PR is reconciled into. */
 export type Disposition =
   | "mergeable"
   | "blocked-fixable"
@@ -10084,7 +10079,6 @@ export interface SweepPolicy {
   stageBackstops: Partial<Record<PrBlocker, { kind: "BACKSTOP"; minutes: number }>>;
   /** No activity in >= this many days ⇒ the PR is abandoned -> close. */
   staleDays: number;
-  /** Max fix-rung strikes before a failing review escalates instead of fixing. */
   strikeCap: number;
   /** W1-T12710: rounds without progress on one criterion after which it gets a new remedy (`fix.stallRounds`). */
   fixStallRounds?: number;
@@ -10421,7 +10415,6 @@ export interface OpenPrView {
 
   prNumber: number;
   prUrl: string;
-  /** The task this PR credits (its `Remudero-Task:` trailer), if resolved. */
   taskId?: string;
   taskRetirement?: RetirementReason;
   /** W1-T3585: {@link currentPlanIneligibilityReason}'s verdict for `taskId`, set ONLY when the producer proved an exact trailer-owned id, a readable current plan
@@ -10437,9 +10430,7 @@ export interface OpenPrView {
    *  when every unmet dependency is in flight in its own open implementation PR. The PR is
    *  left open; runSweep logs this reason as `sweep.plan_resequence_close.held`. */
   planResequenceHeld?: string;
-  /** Rolled-up remudero-review state on the head. */
   reviewState: "success" | "failure" | "pending" | "none";
-  /** Rolled-up required-checks state on the head. */
   checksState: "green" | "red" | "pending" | "none";
   /** W1-T114 — ISO-8601 start of the NEWEST required check on this head, the WAIT disposition's
    *  only time input; populated when `checksState === "pending"`. Absent means the WAIT and stale-pending rows never match, failing toward the catch-all escalate rather than an
@@ -10522,7 +10513,6 @@ export interface OpenPrView {
    * ⚠ ABSENT MEANS UNKNOWN, never "not merged": closing is destructive, so any darkness leaves this undefined. Populated by {@link projectMergedTaskCandidates}; never
    * inferred from YAML `status:`. */
   taskMergedBy?: number;
-  /** A NEWER open PR crediting the same task supersedes this one. */
   supersededBy?: number;
   /** W1-T920 — a {@link SupersessionVerdict} for this PR, gated and default OFF. Distinct from
    *  {@link supersededBy}, a bare NUMBER matched on a shared trailer that design note (ii) forbids
@@ -10552,7 +10542,6 @@ export interface OpenPrView {
   dependencyMainIdentity?: DependencyMainIdentity;
   /** The branch-derived task's declared files, when already observed from its main-plan record. */
   taskDeclaredFiles?: readonly string[];
-  /** Observed: is GitHub auto-merge already armed on this PR? */
   autoMergeArmed: boolean;
   /** Head ref starts with `dependabot/` — routed to the W1-T54 dep-review lane and its own
    *  deterministic judge, NEVER the fix rung, which would push commits onto a Dependabot branch. */
@@ -10570,7 +10559,6 @@ export interface OpenPrView {
    *  would swallow a broken one. No producer sets it yet, so every unattributable PR escalates. */
   isPlanFiling?: boolean;
   planFilingSource?: "emitter-ledger" | "github-files" | "unreadable" | "not-plan-only";
-  /** The failing review's one-line summary (context for fix/escalate). */
   reviewSummary?: string;
   /** Failing required-check name and log-tail evidence — the W1-T94 ci-log fix mode's input
    *  (W1-T100, the #170 fix). Populated when required CI is red, including a terminally failed CI matrix child while its required parent or ci-gate aggregate remains pending.
@@ -10699,7 +10687,6 @@ export function planOnlyRunBranchReceipts(
   return receipts;
 }
 
-/** The disposition derived for one PR, plus a stated human reason. */
 export interface DispositionResult {
   disposition: Disposition;
   blocker: PrBlocker;
@@ -11251,7 +11238,6 @@ export function stillRedRequiredNames(redNames: readonly string[], rollup: Rollu
   });
 }
 
-/** One re-queue/escalate decision for one cancelled required check. */
 export interface CancelledCheckRequeueDecision {
   requeue: boolean;
   escalate: boolean;
@@ -11732,21 +11718,16 @@ export interface MainHealthObservation {
   readonly sha: string;
   /** Human-readable reason the state landed where it did — carried into any escalation. */
   readonly reason: string;
-  /** Required check names whose latest (deduped) attempt concluded with a failing conclusion. */
   readonly failingChecks: readonly string[];
   /** Required check names skipped, or known-vacuous-success — excluded from evidence either way. */
   readonly nonEvidenceChecks: readonly string[];
-  /** Required check names with no terminal conclusion yet. */
   readonly pendingChecks: readonly string[];
-  /** Failing node-test titles parsed from the failed check log, capped for operator readability. */
   readonly failingTestTitles?: readonly string[];
-  /** Count of parsed failing test titles hidden behind the cap. */
   readonly hiddenFailingTestTitleCount?: number;
   /** The boundary commit for the current red-main streak, when the fetched window proves one. */
   readonly firstRedCommit?: MainHealthFirstRedCommit;
   /** True when the fetched run-history window never reached the preceding green run. */
   readonly runHistoryWindowExhausted?: boolean;
-  /** Named soft-failures from optional enrichment reads. */
   readonly enrichmentFailures?: readonly string[];
 }
 
@@ -12392,7 +12373,6 @@ export function ciGateReaggregateKey(headSha: string, transition: StaleCiGateTra
   return `${headSha}@${transition.siblingName}@${transition.siblingStartedAt}`;
 }
 
-/** One recompute decision for one observed stale transition. */
 export interface CiGateReaggregateDecision {
   reaggregate: boolean;
   reason: string;
@@ -13469,7 +13449,6 @@ export function selectBaseCausedRelease(
 /** W1-T4351 — main's LATEST observed run, read back from the main-health rung's own
  *  `main.health.observed` row (it runs before every full pass), so no second GitHub read. */
 export interface MainLatestRun {
-  /** Main's head when the observer read it. */
   sha: string;
   /** The main commit whose run decided `state` and the check census: the head, or the newest commit
    *  behind it with genuine evidence. Legacy rows carry no `decided_by_sha`, so it falls back to `sha`. */
@@ -13736,16 +13715,28 @@ function opsScopeAmendmentRevision(
  *  That merge costs one CI run, so a wait of about one run loses no more than it would have. */
 const OPS_AMENDMENT_REPAIR_WAIT_MS = 30 * 60_000;
 
+/** The time the round of a `fix.dispatch` row began, which its round id ends in. The row itself is written when the worker is done. */
+const FIX_DISPATCH_ROUND_START = /:(\d{13})$/;
+
 /** W1-T19765: whether the repair itself is owed the approved files at this head. A red that merging main alone cannot cure
  *  is repaired in the push that takes main in (the fix rung merges it), so CI runs once and not twice. Only the round that
- *  follows the ask: a later one at this head already had its turn, and a row with no readable time proves no recent ask. */
+ *  follows the ask: a later one at this head already had its turn, and a row with no readable time proves no recent ask.
+ *  W1-T20393: a failed review is such a red too, unless it refuses only the scope that main now declares. And the round that
+ *  asked had no turn yet: its own `fix.dispatch` row can follow its ask, because that row is written when the round ends. */
 function opsAmendmentRepairOwed(lines: readonly Record<string, unknown>[], pr: OpenPrView, nowMs: number): boolean {
-  if (pr.checksState !== "red" || !isBlockedCi(pr)) return false;
+  const reviewRed = pr.reviewState === "failure" && pr.unmetCriteria.some(criterion => !criterion.met &&
+    !String(criterion.reason).startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`));
+  if (!reviewRed && (pr.checksState !== "red" || !isBlockedCi(pr))) return false;
   const atHead = (row: Record<string, unknown>) => row.task_id === pr.taskId && row.head_sha === pr.headSha;
   const asked = lines.findLastIndex(row => row.step === "fix.scope_amendment" && row.catalog === "ops" &&
     row.outcome === "created" && atHead(row));
-  const age = nowMs - Date.parse(String(lines[asked]?.ts));
-  return age < OPS_AMENDMENT_REPAIR_WAIT_MS && !lines.slice(asked + 1).some(row => row.step === "fix.dispatch" && atHead(row));
+  const askedAt = Date.parse(String(lines[asked]?.ts));
+  const startedAfterAsk = (row: Record<string, unknown>) => {
+    const start = FIX_DISPATCH_ROUND_START.exec(String(row.round_id));
+    return start === null || Number(start[1]) > askedAt;
+  };
+  return nowMs - askedAt < OPS_AMENDMENT_REPAIR_WAIT_MS &&
+    !lines.slice(asked + 1).some(row => row.step === "fix.dispatch" && atHead(row) && startedAfterAsk(row));
 }
 
 /** W1-T16835: the paths a failing review's merge-base scope refusal cites, when every one is already declared in the
@@ -16974,11 +16965,9 @@ export function fleetArmIsForAnotherHead(pr: Pick<OpenPrView, "prNumber" | "prUr
   return arm !== undefined && typeof arm.head_sha === "string" && arm.head_sha !== pr.headSha;
 }
 
-/** One armed-and-stalled PR: both facts that make it stalled, carried together. */
 export interface ArmedStalledPr {
   prNumber: number;
   prUrl: string;
-  /** The task this PR credits, when the gateway resolved one. */
   taskId?: string;
   /** The head the arm is pinned to — the sha a later verdict would be bound to. */
   headSha: string;
@@ -17893,7 +17882,6 @@ export function redPrWithStaleGate(
 export interface StrikeAttempt {
   strike: number;
   round: "resume" | "fresh";
-  /** Unmet criteria count going INTO this strike. */
   unmetCount: number;
   /** W1-T1269 — the unmet criteria CLAIM SET going into this strike, written by the same
    *  `fix.dispatch` ledger event that spends it. It tells a strike that failed IDENTICALLY from one
@@ -17901,11 +17889,9 @@ export interface StrikeAttempt {
   unmetClaims?: readonly string[];
   /** Whether CI reached green after this strike (a review only runs once it does). */
   ciGreen: boolean;
-  /** The review verdict AFTER this strike, if one ran. */
   reviewState?: "success" | "failure";
 }
 
-/** One of exactly two candidate resolutions the operator can pick between. */
 export interface ClarificationResolution {
   label: string;
   detail: string;
@@ -17919,15 +17905,12 @@ export interface ClarificationQuestion {
   prUrl: string;
   /** The metadata-only checks the repair rung observed. */
   checks?: readonly string[];
-  /** The single, specific decision the operator must make. */
   question: string;
   /** The unmet criterion's claim text driving the block ("" for the contradictory/terminal rows — no single criterion to point at). */
   criterion: string;
-  /** The reviewer's stated unmet reason, verbatim (or the disposition reason, when there is no single criterion). */
   reviewerRequirement: string;
   /** The acceptance criterion's own proof text — the spec the reviewer is judging against ("" when there is no single criterion). */
   specText: string;
-  /** What each fix-rung strike tried and its outcome, ledger ground truth (§ StrikeAttempt). */
   strikeHistory: StrikeAttempt[];
   /** W1-T15760: the parked-PR remedies already taken on this pull request, when the parked-PR ladder asks (W1-T13361). */
   remediesTried?: ReadonlyArray<{ remedy: string; count: number }>;
@@ -18167,9 +18150,7 @@ export function toQuestionEntry(q: ClarificationQuestion, ts: string): QuestionE
 export interface RepeatDispositionRun {
   headSha: string;
   disposition: string;
-  /** Consecutive `sweep.disposed` rows ending at (and including) the last one read. */
   streak: number;
-  /** Whether the surviving rows record an escalation during this run. */
   escalated: boolean;
   checkpointPending?: true;
 }
@@ -18356,7 +18337,6 @@ export function fixRoundClaimEndedIn(lines: ReadonlyArray<Record<string, unknown
 
 /** W1-T13991 — what reads a branch claim's holder as a round still waiting on CI for a head. */
 export interface FixRoundLiveProbe {
-  /** The PR head a new round would be dispatched on. */
   headSha: string;
   holder: Pick<InflightLockInfo, "pid" | "run_id"> & { host?: string };
   nowMs: number;
@@ -19223,9 +19203,7 @@ export type CappedRoutingPrecondition = "not-mergeable" | "held" | "no-proof-dis
 export interface CappedRoutingDiagnosis {
   /** `false` only when every precondition holds and the capped route would actually fire. */
   blocked: boolean;
-  /** Which gate is false — absent when `blocked` is `false`. */
   precondition?: CappedRoutingPrecondition;
-  /** A human-legible reading naming the fact this diagnosis rests on. */
   detail: string;
 }
 
@@ -19578,15 +19556,12 @@ async function postReviewerCodeRequeuePending(pr: OpenPrView, advance: ReviewerC
 export type StaleBodyPrView = Pick<OpenPrView, "prNumber" | "prUrl" | "headSha" | "reviewInputDigest" | "reviewState"> &
   Partial<Pick<OpenPrView, "taskId">>;
 
-/** One PR whose latest delivered verdict judged a different head+body input than the PR carries now. */
 export interface StaleBodyFinding {
   prNumber: number;
   prUrl: string;
   headSha: string;
   taskId?: string;
-  /** The input digest the latest delivered verdict judged. */
   reviewedDigest: string;
-  /** The input digest of the PR as it stands now: same head, edited body. */
   currentDigest: string;
   /** True once a {@link STALE_BODY_REREVIEW_STEP} row already names this head and current digest. */
   queued: boolean;
@@ -20161,10 +20136,16 @@ const FLEET_WITHHELD_STAND_DOWN =
 /** W1-T9433 — how much of a stage's age its own `sweep.disposed` rows show the fleet withholding the repair:
  *  each un-acted row that read a fleet-placed stand-down covers the time until the next row (the last, until `nowMs`). */
 export function fleetWithheldStageMs(rows: ReadonlyArray<Record<string, unknown>>, nowMs: number): number {
+  return fleetWithheldStageIntervals(rows, nowMs).reduce((total, [start, end]) => total + end - start, 0);
+}
+
+type StageInterval = readonly [number, number];
+
+function fleetWithheldStageIntervals(rows: ReadonlyArray<Record<string, unknown>>, nowMs: number): StageInterval[] {
   const passes = rows.filter(row => row.step === "sweep.disposed")
     .map(row => ({ row, at: Date.parse(String(row.ts)) })).filter(p => Number.isFinite(p.at))
     .sort((a, b) => a.at - b.at);
-  let held = 0;
+  const held: StageInterval[] = [];
   passes.forEach(({ row, at }, i) => {
     const text = `${String(row.stand_down_reason ?? "")} ${String(row.reason ?? "")}`;
     const admissionHeld = row.acted === false && typeof row.stand_down_reason === "string" && (
@@ -20179,11 +20160,88 @@ export function fleetWithheldStageMs(rows: ReadonlyArray<Record<string, unknown>
       row.stand_down_reason === "review lanes taken by repairs queued before their reviews — re-derived next pass" ||
       row.stand_down_reason === RE_REVIEW_HELD_FOR_BUILD_REASON
     );
-    if (row.acted === true || !(FLEET_WITHHELD_STAND_DOWN.test(text) || admissionHeld ||
+    if (row.acted === true || !((row.acted === false && row.light_pass_scope !== undefined) ||
+      FLEET_WITHHELD_STAND_DOWN.test(text) || admissionHeld ||
       (row.cause === "fleet-held" && row.probe_result === "present"))) return;
-    held += Math.max(0, Math.min(passes[i + 1]?.at ?? nowMs, nowMs) - at);
+    const end = Math.min(passes[i + 1]?.at ?? nowMs, nowMs);
+    if (end > at) held.push([at, end]);
   });
   return held;
+}
+
+function stageStallInstanceHold(row: Readonly<Record<string, unknown>>): boolean {
+  return row.step === "daemon.boot_held" ||
+    ((row.step === "daemon.admission_held" || row.step === "daemon.sweep_light.held") &&
+      (row.control === "PAUSE" || row.control === "STOP" || /(?:^|[ :])(?:PAUSE|STOP)(?:[ :]|$)/.test(String(row.detail ?? ""))));
+}
+
+function stageStallUnheld(row: Readonly<Record<string, unknown>>): boolean {
+  return row.step === "daemon.boot" || (row.step === "sweep.pass" && row.surface !== "light" && row.light_pass_scope === undefined);
+}
+
+/** Archive digests keep each run's first and last arbitrary rows and every PR pass the clock reads. */
+function stageStallEvidence(rows: Array<Record<string, unknown>>): Array<Record<string, unknown>> {
+  const first = new Map<string, Record<string, unknown>>();
+  const last = new Map<string, Record<string, unknown>>();
+  const evidence = new Set<Record<string, unknown>>();
+  for (const row of rows) {
+    if (row.step === "sweep.disposed") evidence.add(row);
+    if (typeof row.run_id !== "string" || !row.run_id.startsWith("DAEMON-") || !Number.isFinite(Date.parse(String(row.ts)))) continue;
+    const earliest = first.get(row.run_id);
+    if (!earliest || Date.parse(String(row.ts)) < Date.parse(String(earliest.ts))) first.set(row.run_id, row);
+    const prior = last.get(row.run_id);
+    if (!prior || Date.parse(String(prior.ts)) <= Date.parse(String(row.ts))) last.set(row.run_id, row);
+    if (stageStallInstanceHold(row) || stageStallUnheld(row)) evidence.add(row);
+  }
+  return [...new Set([...evidence, ...first.values(), ...last.values()])];
+}
+
+let stageStallHistory: ReturnType<typeof createEscalationTriageHistoryReader> | undefined;
+
+function stageStallExcludedMs(rows: ReadonlyArray<Record<string, unknown>>, stageRows: ReadonlyArray<Record<string, unknown>>,
+  since: number, now: number) {
+  const kinds: Record<"pr_withheld" | "instance_down" | "instance_held", StageInterval[]> = {
+    pr_withheld: fleetWithheldStageIntervals(stageRows, now), instance_down: [], instance_held: [],
+  };
+  const runs = new Map<string, Array<{ row: Record<string, unknown>; at: number }>>();
+  for (const row of rows) {
+    const at = Date.parse(String(row.ts));
+    if (typeof row.run_id !== "string" || !row.run_id.startsWith("DAEMON-") || !Number.isFinite(at) || at > now) continue;
+    const run = runs.get(row.run_id) ?? [];
+    run.push({ row, at });
+    runs.set(row.run_id, run);
+  }
+  const ordered = [...runs.values()].map(run => run.sort((a, b) => a.at - b.at))
+    .sort((a, b) => a[0].at - b[0].at);
+  let nextStart: number | undefined;
+  for (const run of ordered.toReversed()) {
+    const end = nextStart === undefined ? now : Math.min(run.at(-1)!.at, nextStart);
+    if (nextStart !== undefined) kinds.instance_down.push([end, nextStart]);
+    let held: number | undefined;
+    for (const { row, at } of run) {
+      if (at > end) break;
+      if (stageStallInstanceHold(row)) held ??= at;
+      else if (stageStallUnheld(row) && held !== undefined) {
+        kinds.instance_held.push([held, at]);
+        held = undefined;
+      }
+    }
+    if (held !== undefined) kinds.instance_held.push([held, end]);
+    nextStart = run[0].at;
+  }
+  const covered: StageInterval[] = [];
+  const excluded = { pr_withheld: 0, instance_down: 0, instance_held: 0 };
+  // Attribute overlapping time once: PR evidence first, then downtime, then held uptime.
+  for (const kind of ["pr_withheld", "instance_down", "instance_held"] as const) {
+    for (const [start, end] of kinds[kind]) {
+      let remaining: StageInterval[] = [[Math.max(start, since), Math.min(end, now)]];
+      for (const [left, right] of covered) remaining = remaining.flatMap(([a, b]) =>
+        right <= a || left >= b ? [[a, b] as StageInterval] :
+          [...(a < left ? [[a, left] as StageInterval] : []), ...(right < b ? [[right, b] as StageInterval] : [])]);
+      for (const [a, b] of remaining) if (b > a) { excluded[kind] += b - a; covered.push([a, b]); }
+    }
+  }
+  return excluded;
 }
 
 /** W1-T12542 — the ts of the stage's last ended fix round: its newest `fix.dispatch` or pushed `fix.done` row. */
@@ -21190,26 +21248,20 @@ export interface SweepDeps {
   releaseBaseCausedStandDown?: (pr: OpenPrView, mainTipSha: string) => void | Promise<void>;
   /** W1-T8042 — the reads {@link classifyMainInheritedReds} takes. Omitted, no red is classified main-inherited. */
   mainInheritance?: MainInheritanceReads;
-  /** Absolute path to state/ledger.ndjson — dedup source + sweep.disposed sink. */
   ledgerPath: string;
-  /** The sweep's run id (e.g. SWEEP-<epochMs> / DAEMON-<epochMs>). */
   runId: string;
-  /** Ledger reader (dedup); defaults to readLedgerLines. Injectable for tests. */
   readLedger?: (path: string) => Array<Readonly<Record<string, unknown>>>;
   /** Host load used to admit a retry of an inconclusive proof. */
   sampleLoad?: () => HostLoadSample;
   /** W1-T3471 — bounded archive∪live reader for the arm predicate, consulted only after the
    *  live-file verdict miss. W1-T14317: an incomplete result refuses the arm. */
   readLedgerUnion?: () => { complete: boolean; lines: ReadonlyArray<Record<string, unknown>> } | undefined;
-  /** Ledger appender; defaults to appendLedger. Injectable for tests. */
   appendLine?: (path: string, line: Record<string, unknown> & { run_id: string; task_id: string; step: string }) => void;
   /** W1-T12891 — the reads and the reopen that reverse a plan-resequence close. Omitted, no close is kept or reversed. */
   resequenceCloseReversal?: ResequenceCloseReversalPort;
   /** W1-T12891 — each task's merge state for a kept close; defaults to the ledger's merge credit. */
   readTaskMergeStates?: (taskIds: readonly string[]) => Promise<ReadonlyMap<string, ResequenceDependencyState>>;
-  /** Injected clock for the stale window (default Date.now). */
   now?: () => number;
-  /** One console/ledger-adjacent line per disposition (optional). */
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** Preview only: derive dispositions, take NO effects, write NO ledger lines. Returns the same
    *  summary shape so `rmd sweep --dry-run` can print the plan. */
@@ -21227,14 +21279,12 @@ export interface SweepDeps {
   readReportedAnomalies?: (liveLines: ReadonlyArray<Record<string, unknown>>) => Promise<ReportedAnomalies>;
 }
 
-/** What one PR's reconciliation did this sweep. */
 export interface SweepAction {
   prNumber: number;
   prUrl: string;
   taskId?: string;
   disposition: Disposition;
   reason: string;
-  /** True ⇒ the gated effect actually fired; false ⇒ deduped (already true). */
   acted: boolean;
   /** Set only for `blocked-ambiguous` (W1-T78) — the rendered clarification question. */
   question?: ClarificationQuestion;
@@ -21248,12 +21298,9 @@ export interface SweepAction {
   spent?: boolean;
 }
 
-/** The whole sweep's outcome — counts per disposition + the per-PR actions. */
 export interface SweepSummary {
   total: number;
-  /** How many PRs landed in each disposition — every PR is counted exactly once. */
   byDisposition: Record<Disposition, number>;
-  /** How many gated effects actually fired (deduped ones are excluded). */
   actionsTaken: number;
   /** W1-T99: how many gated effects were ATTEMPTED and THREW — distinct from `actionsTaken` and
    *  from PRs that never attempted. Each also has its own `sweep.action_failed` ledger line; this
@@ -25149,7 +25196,7 @@ export function refusedTwiceOverride(
 /** W1-T2981 widened this from the single `"fix-dispatch"` literal: the registry was always a
  *  DAEMON-LIFETIME seam (the freshness exit drains it), and the retro is the loop's other long await. */
 export type DetachedActionKind = "fix-dispatch" | "retro" | "auto-triage" | "ci-learning" | "measurement-cadence" | "benchmark-cohort"
-  | "light-pass-action" | "plan-task-move" | "test-probe";
+  | "light-pass-action" | "plan-task-move" | "test-probe" | "pass-upkeep";
 export type DetachedFixPhase = "admission" | "worker" | "ci-wait";
 export type DetachedFixPhaseObserver = (phase: DetachedFixPhase, wait?: { sinceMs: number; attempts: number }) => void;
 export interface DetachedFixControl {
@@ -28145,7 +28192,6 @@ export function reviewHistoryFromLedger(rows: ReadonlyArray<Record<string, unkno
   };
 }
 
-/** One candidate's terms in the shadow order. */
 export interface ReviewPriorityTerms {
   pr_number: number;
   cls: string;
@@ -28443,11 +28489,8 @@ export function emptyDiffSupersedes(pr: OpenPrView, disposition: Disposition): b
 const IDLE_MEMO_WINDOW = 64;
 export interface IdleLightCadence {
   eligible: number;
-  /** Median of recent review durations; undefined until one has been observed. */
   medianReviewMs?: number;
-  /** Head pushes per open-PR-hour over the memo's window; undefined until a push and a window exist. */
   pushesPerPrHour?: number;
-  /** The derived light-pass interval; undefined when neither input has been observed yet. */
   cadenceMs?: number;
 }
 const idleMemo: {
@@ -28567,6 +28610,22 @@ const readerAgreementInFlight = new Map<string, Promise<void>>();
 /** W1-T13884: settles once the reader agreement check started for `ledgerPath` has finished, if one is in flight. */
 export function settleReaderAgreement(ledgerPath: string): Promise<void> {
   return readerAgreementInFlight.get(ledgerPath) ?? Promise.resolve();
+}
+/** The upkeep each ledger's full passes started: the one still running, and how long each stage of the last one took. */
+const passUpkeep = new Map<string, { startedAtMs: number; work?: Promise<void>; last?: Record<string, unknown> }>();
+
+/** Starts a full pass's upkeep beside its walk. A restart releases it: the next daemon's first full pass does it again. */
+function startPassUpkeep(
+  ledgerPath: string, upkeep: (mark: SweepDeps["markPrelude"], ends: () => boolean) => Promise<boolean>, restartDecided: () => boolean,
+): void {
+  const timer = createFullPreludeTimer(({ elapsed_ms, stages, ...fields }) => {
+    passUpkeep.set(ledgerPath, { ...entry, work: undefined, last: { ...fields, upkeep_ms: elapsed_ms, upkeep_stages: stages } });
+  });
+  const entry = { startedAtMs: timer.startedAtMs, work: upkeep(timer.mark, restartDecided)
+    .then(() => undefined, (error: unknown) => timer.note({ upkeep_error: String((error as Error)?.message ?? error) }))
+    .finally(() => timer.write(false)) };
+  passUpkeep.set(ledgerPath, entry);
+  detachSweepAction(entry.work, { actionKind: "pass-upkeep", taskId: "SWEEP", startedAtMs: entry.startedAtMs });
 }
 const strikeLadderMergeBases = new Map<string, Map<string, string>>();
 
@@ -28765,7 +28824,6 @@ export interface KeptResequenceClose {
   taskId: string;
   dependencies: string[];
   headRef: string;
-  /** When the sweep's close returned. A closed or reopened event later than this was another actor's. */
   closedAt: string;
 }
 
@@ -29085,7 +29143,6 @@ const PR_STAGE_STALL_TEMPLATE_IDS: Readonly<Record<PrBlocker, string>> = {
   "other": "pr-stage-stall.other",
 };
 
-/** The `incident.event` fields a stuck PR stage records (its run, PR and time come from the stage's own recorder). */
 export function prStageStallIncidentRow(input: { blocker: PrBlocker; prNumber: number; signature: string; diagnosis: string }): { step: string } & Record<string, unknown> {
   const name = `pr-stage-stall:${input.blocker}:${input.signature}`;
   return {
@@ -29104,7 +29161,6 @@ const RECONCILE_GAP_TEMPLATE_IDS: Readonly<Record<FleetStateRow["pipeline"], str
   "failure-latch": "reconcile.failure-latch",
 };
 
-/** The `incident.event` row an escalated fleet-reconciler gap appends. */
 export function reconcileGapIncidentRow(
   gap: Pick<FleetStateRow, "pipeline" | "target" | "desired"> & { gap_id: string; reason: string }, runId: string,
 ): LedgerLine {
@@ -29116,7 +29172,6 @@ export function reconcileGapIncidentRow(
   };
 }
 
-/** The `incident.event` row the first refusal of an unreadable reconcile history appends, under its caller's fingerprint. */
 export function reconcileUnreadableIncidentRow(input: { reason: string; fingerprint: string; stateDir: string }, runId: string): LedgerLine {
   return {
     run_id: runId, task_id: "INCIDENT", step: "incident.event", source: "daemon", kind: "invariant",
@@ -29620,6 +29675,23 @@ async function runSweepPinned(
     const since = Date.parse(fields.blocker_since);
     let currentRows: ReadonlyArray<Readonly<Record<string, unknown>>> = ledgerLines;
     let stageHistoryError: string | undefined;
+    // The archived run boundaries and PR passes the stall clock reads, awaited here with the live-state read so
+    // no await sits between the dedupe check below and the report.
+    let archivedClockRows: Array<Record<string, unknown>> | undefined;
+    if (!deps.readLedger) {
+      try {
+        stageStallHistory ??= createEscalationTriageHistoryReader({ slice: {
+          holder: "sweep-stage-stall", steps: [], rawPattern: /"DAEMON-|"sweep\.disposed"/,
+          version: "first-and-last-run-rows-v2", sharedSnapshot: true, reduce: stageStallEvidence,
+        } });
+        const archived = await stageStallHistory.rotations(dirname(deps.ledgerPath));
+        if (!archived.ok) throw new Error(`stage clock history unreadable: ${archived.unread.join(", ")}`);
+        archivedClockRows = archived.rotations.flatMap(rotation => rotation.rows as Array<Record<string, unknown>>);
+      } catch (error) {
+        stageHistoryError = String(error);
+        log("sweep.stuck_history_unavailable", { pr_number: pr.prNumber, reason: stageHistoryError });
+      }
+    }
     try { currentRows = readLedger(deps.ledgerPath); }
     catch (error) {
       stageHistoryError = String(error);
@@ -29636,10 +29708,11 @@ async function runSweepPinned(
       stuckStages.set(key, reportedAtHead);
       return;
     }
+    const clockRows = archivedClockRows === undefined ? currentRows : [...archivedClockRows, ...currentRows];
     const stageRows = currentRows.filter(row => belongs(row) && Date.parse(String(row.ts)) >= since);
-    // W1-T9433: the backstop counts only the time the stage's owner could act, so a stand-down the fleet placed
-    // on itself (a PAUSE hold, capacity, a light pass) is read back from the stage's own rows and excluded.
-    const heldMs = fleetWithheldStageMs(stageRows, now);
+    const clockStageRows = clockRows.filter(row => belongs(row) && Date.parse(String(row.ts)) >= since);
+    const excludedMs = stageStallExcludedMs(clockRows, clockStageRows, since, now);
+    const heldMs = excludedMs.pr_withheld + excludedMs.instance_down + excludedMs.instance_held;
     if (!ownerless && bound && fields.blocker_age_ms - heldMs <= bound.minutes * 60_000) return;
     // W1-T9971: `fix.dispatch` records the end of a round. Detect live rounds through the dispatched set
     // and an unfinished seed since the stage began, or through the registry for admission and worker phases.
@@ -29818,10 +29891,11 @@ async function runSweepPinned(
     const reason = `PR stage stalled: #${pr.prNumber} ${pr.prUrl} — ${fields.blocker} for ` +
       `${Math.floor(fields.blocker_age_ms / 60_000)} minutes ` +
       `${ownerless ? "(owner: none)" : `(BACKSTOP ${bound?.minutes})`}; since ${fields.blocker_since}; DIAGNOSIS: ${diagnosis}` +
-      (heldMs > 0 ? `; the fleet itself withheld the repair for ${Math.floor(heldMs / 60_000)} of those minutes` : "") +
+      (heldMs > 0 ? `; the fleet itself withheld the repair for ${Math.floor(heldMs / 60_000)} of those minutes; excluded minutes: ` +
+        Object.entries(excludedMs).map(([kind, ms]) => `${kind}=${Math.floor(ms / 60_000)}`).join(", ") : "") +
       (lastRoundEnd === undefined ? "" : `; the last fix round ended at ${lastRoundEnd}`);
     const row = { pr_number: pr.prNumber, ...fields, diagnosis, ...boundFields,
-      held_ms: heldMs, ...escalationFields };
+      held_ms: heldMs, excluded_ms: excludedMs, ...escalationFields };
     recordStuck(row);
     if (escalationHandled) return;
     if (deps.parkedPr) {
@@ -30959,125 +31033,137 @@ async function runSweepPinned(
 
   deps.markPrelude?.("anomaly_sentinels");
   if (endsForRestart("anomaly_sentinels")) return endedEarly();
-  // ── W1-T4817 MAIN COMMIT WITH NO WORKFLOW RUN ─────────────────────────────────────────────
-  // Full passes only: a light pass fans this function out one PR at a time, and the reads below
-  // are per-pass, not per-PR. The dedupe is the ledger fold handed to the effect, so a commit already handled costs no read and is never dispatched a second time.
-  let fleetStateParts: FleetStateParts | undefined;
-  if (deps.readFleetState && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
-    try {
-      const { rows, history, parts } = await deps.readFleetState(ledgerLines);
-      fleetStateParts = parts;
-      await reconcileFleetState(rows, history, (event) => {
-        appendLine(deps.ledgerPath, { ...event, run_id: deps.runId, task_id: "SWEEP" });
-        log(event.step, event);
-      }, (gap) => {
-        appendLine(deps.ledgerPath, reconcileGapIncidentRow(gap, deps.runId));
-      });
-    } catch (error) {
-      // W1-T5996 — the refusal is right, the silence was the defect: the first refusal for a reason (its unread/unclassified path list) raises ONE incident naming the remedy; a
-      // repeat, found by fingerprint in this pass's ledger read, logs only.
-      const reason = String((error as Error)?.message ?? error);
-      log("reconcile.unreadable", { reason });
-      const fingerprint = createHash("sha256").update(reason).digest("hex");
-      if (!ledgerLines.some((e) => e.step === "incident.event" && e.name === "reconcile.unreadable" && e.fingerprint === fingerprint)) {
-        appendLine(deps.ledgerPath, reconcileUnreadableIncidentRow({ reason, fingerprint, stateDir: dirname(deps.ledgerPath) }, deps.runId));
-      }
-    }
-  } else if (!deps.readFleetState && deps.reconcileMainRunGaps && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
-    try {
-      const dispatched = await deps.reconcileMainRunGaps(mainRunGapHistoryFromLedger(ledgerLines));
-      for (const d of dispatched) {
-        appendLine(deps.ledgerPath, {
-          run_id: deps.runId,
-          task_id: "SWEEP",
-          step: MAIN_RUN_GAP_STEP,
-          commit: d.commit,
-          head: d.head,
-          ref: d.ref,
-          workflows: d.workflows,
-          failed: d.failed,
-          errors: d.errors,
+  // The upkeep below reads and repairs state that no pull request's walk uses. Answers whether a decided restart ended it.
+  const upkeep = async (mark: SweepDeps["markPrelude"], ends: (stage: string) => boolean): Promise<boolean> => {
+    // ── W1-T4817 MAIN COMMIT WITH NO WORKFLOW RUN ─────────────────────────────────────────────
+    // Full passes only: a light pass fans this function out one PR at a time, and the reads below
+    // are per-pass, not per-PR. The dedupe is the ledger fold handed to the effect, so a commit already handled costs no read and is never dispatched a second time.
+    let fleetStateParts: FleetStateParts | undefined;
+    if (deps.readFleetState && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
+      try {
+        const { rows, history, parts } = await deps.readFleetState(ledgerLines);
+        fleetStateParts = parts;
+        await reconcileFleetState(rows, history, (event) => {
+          appendLine(deps.ledgerPath, { ...event, run_id: deps.runId, task_id: "SWEEP" });
+          log(event.step, event);
+        }, (gap) => {
+          appendLine(deps.ledgerPath, reconcileGapIncidentRow(gap, deps.runId));
         });
-        log(MAIN_RUN_GAP_STEP, { commit: d.commit, head: d.head, workflows: d.workflows, failed: d.failed });
-      }
-    } catch (e) {
-      log("sweep.main_run_gap.error", { phase: "reconcile", error: String((e as Error)?.message ?? e) });
-    }
-  }
-
-  deps.markPrelude?.("fleet_state", false, fleetStateParts && { fleet_state_parts: fleetStateParts });
-  if (endsForRestart("fleet_state")) return endedEarly();
-  // Full passes only: one paced list per pass, deduped on the ledger's own run_ids.
-  if (deps.pullMutationVerdicts && deps.repairAdmissionSurface !== "light" && (deps.artifactListingDue?.("mutation_verdict") ?? true)) {
-    try {
-      const pulled = await deps.pullMutationVerdicts(mutationVerdictRunIdsFromLedger(ledgerLines));
-      for (const row of pulled) appendLine(deps.ledgerPath, row as Parameters<typeof appendLine>[1]);
-      if (pulled.length > 0) log("sweep.mutation_verdict_pull.ingested", { rows: pulled.length });
-    } catch (e) {
-      log("sweep.mutation_verdict_pull.error", { phase: "ingest", error: String((e as Error)?.message ?? e) });
-    }
-  }
-  deps.markPrelude?.("mutation_verdicts");
-  if (endsForRestart("mutation_verdicts")) return endedEarly();
-  // W1-T7853: the same full passes, deduped on the workflow runs the ledger already settled.
-  if (deps.pullFoldDebt && deps.repairAdmissionSurface !== "light" && (deps.artifactListingDue?.("fold_debt") ?? true)) {
-    try {
-      for (const row of await deps.pullFoldDebt(foldDebtRunIdsFromLedger(ledgerLines))) {
-        appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", ...row } as Parameters<typeof appendLine>[1]);
-      }
-    } catch (e) {
-      log(FOLD_DEBT_PULL_ERROR_STEP, { phase: "ingest", error: String((e as Error)?.message ?? e) });
-    }
-  }
-  if (deps.pullWorkflowAlerts && !deps.dryRun && deps.repairAdmissionSurface !== "light" &&
-      (deps.artifactListingDue?.("workflow_alert") ?? true)) await deps.pullWorkflowAlerts();
-
-  deps.markPrelude?.("fold_debt");
-  if (endsForRestart("fold_debt")) return endedEarly();
-  // W1-T4838: Full passes route categorized `no_pr` refusals to amendments and record each outcome once per run.
-  // An error or unreadable lookup leaves no row, allowing retry. W1-T12199: land waiting files even without a candidate.
-  if (deps.draftRefusalAmendments && deps.repairAdmissionSurface !== "light") {
-    try {
-      const newPathCandidates = newPathScopeRefusalCandidates(ledgerLines, readWitnessContractRevision);
-      // W1-T17680: a comment-only stale proof the opener found a verified replacement for is written here, not paged.
-      const candidates: RefusalCandidate[] = [...newPathCandidates, ...commentOnlyStaleProofCandidates(ledgerLines, now)];
-      for (const row of noPrVerdictRowsFromLedger(ledgerLines, now, REFUSAL_AMENDMENT_MAX_AGE_MS, mainTipSha)) {
-        const refusals = extractRefusal(row.reportExcerpt);
-        if (refusals.length > 0) candidates.push({ ...row, refusals });
-      }
-      {
-        for (const r of await deps.draftRefusalAmendments(candidates)) {
-          if (r.outcome === "error" || r.outcome === "lookup_unreadable") {
-            log("sweep.refusal_amendment.error", { task_id: r.taskId, error: r.error,
-              ...(r.outcome === "lookup_unreadable" ? { outcome: r.outcome, code: r.code } : {}) });
-            continue;
-          }
-          appendLine(deps.ledgerPath, {
-            run_id: deps.runId,
-            task_id: r.taskId,
-            step: REFUSAL_AMENDMENT_STEP,
-            source_run_id: r.sourceRunId,
-            outcome: r.outcome,
-            classes: r.classes,
-            ...(r.prUrl !== undefined ? { pr_url: r.prUrl } : {}),
-            ...(r.superseded ? { refused_contract_revision: r.superseded.refused, live_contract_revision: r.superseded.live } : {}),
-          });
-          log(REFUSAL_AMENDMENT_STEP, { task_id: r.taskId, outcome: r.outcome, pr_url: r.prUrl });
-          const scope = newPathCandidates.find((c) => c.runId === r.sourceRunId)?.scopeRefusal;
-          if (scope && r.prUrl) appendLine(deps.ledgerPath, {
-            step: "fix.scope_amendment", run_id: deps.runId, task_id: scope.taskId,
-            outcome: "new-path-amendment-drafted", pr_number: scope.prNumber, head_sha: scope.head,
-            paths: [...scope.paths], amendment_url: r.prUrl, contract_revision: scope.revision,
-          });
+      } catch (error) {
+        // W1-T5996 — the refusal is right, the silence was the defect: the first refusal for a reason (its unread/unclassified path list) raises ONE incident naming the remedy; a
+        // repeat, found by fingerprint in this pass's ledger read, logs only.
+        const reason = String((error as Error)?.message ?? error);
+        log("reconcile.unreadable", { reason });
+        const fingerprint = createHash("sha256").update(reason).digest("hex");
+        if (!ledgerLines.some((e) => e.step === "incident.event" && e.name === "reconcile.unreadable" && e.fingerprint === fingerprint)) {
+          appendLine(deps.ledgerPath, reconcileUnreadableIncidentRow({ reason, fingerprint, stateDir: dirname(deps.ledgerPath) }, deps.runId));
         }
       }
-    } catch (e) {
-      log("sweep.refusal_amendment.error", { error: String((e as Error)?.message ?? e) });
+    } else if (!deps.readFleetState && deps.reconcileMainRunGaps && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
+      try {
+        const dispatched = await deps.reconcileMainRunGaps(mainRunGapHistoryFromLedger(ledgerLines));
+        for (const d of dispatched) {
+          appendLine(deps.ledgerPath, {
+            run_id: deps.runId,
+            task_id: "SWEEP",
+            step: MAIN_RUN_GAP_STEP,
+            commit: d.commit,
+            head: d.head,
+            ref: d.ref,
+            workflows: d.workflows,
+            failed: d.failed,
+            errors: d.errors,
+          });
+          log(MAIN_RUN_GAP_STEP, { commit: d.commit, head: d.head, workflows: d.workflows, failed: d.failed });
+        }
+      } catch (e) {
+        log("sweep.main_run_gap.error", { phase: "reconcile", error: String((e as Error)?.message ?? e) });
+      }
     }
-  }
 
-  deps.markPrelude?.("refusal_amendments");
-  if (endsForRestart("refusal_amendments")) return endedEarly();
+    mark?.("fleet_state", false, fleetStateParts && { fleet_state_parts: fleetStateParts });
+    if (ends("fleet_state")) return true;
+    // Full passes only: one paced list per pass, deduped on the ledger's own run_ids.
+    if (deps.pullMutationVerdicts && deps.repairAdmissionSurface !== "light" && (deps.artifactListingDue?.("mutation_verdict") ?? true)) {
+      try {
+        const pulled = await deps.pullMutationVerdicts(mutationVerdictRunIdsFromLedger(ledgerLines));
+        for (const row of pulled) appendLine(deps.ledgerPath, row as Parameters<typeof appendLine>[1]);
+        if (pulled.length > 0) log("sweep.mutation_verdict_pull.ingested", { rows: pulled.length });
+      } catch (e) {
+        log("sweep.mutation_verdict_pull.error", { phase: "ingest", error: String((e as Error)?.message ?? e) });
+      }
+    }
+    mark?.("mutation_verdicts");
+    if (ends("mutation_verdicts")) return true;
+    // W1-T7853: the same full passes, deduped on the workflow runs the ledger already settled.
+    if (deps.pullFoldDebt && deps.repairAdmissionSurface !== "light" && (deps.artifactListingDue?.("fold_debt") ?? true)) {
+      try {
+        for (const row of await deps.pullFoldDebt(foldDebtRunIdsFromLedger(ledgerLines))) {
+          appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", ...row } as Parameters<typeof appendLine>[1]);
+        }
+      } catch (e) {
+        log(FOLD_DEBT_PULL_ERROR_STEP, { phase: "ingest", error: String((e as Error)?.message ?? e) });
+      }
+    }
+    if (deps.pullWorkflowAlerts && !deps.dryRun && deps.repairAdmissionSurface !== "light" &&
+        (deps.artifactListingDue?.("workflow_alert") ?? true)) await deps.pullWorkflowAlerts();
+
+    mark?.("fold_debt");
+    if (ends("fold_debt")) return true;
+    // W1-T4838: Full passes route categorized `no_pr` refusals to amendments and record each outcome once per run.
+    // An error or unreadable lookup leaves no row, allowing retry. W1-T12199: land waiting files even without a candidate.
+    if (deps.draftRefusalAmendments && deps.repairAdmissionSurface !== "light") {
+      try {
+        const newPathCandidates = newPathScopeRefusalCandidates(ledgerLines, readWitnessContractRevision);
+        // W1-T17680: a comment-only stale proof the opener found a verified replacement for is written here, not paged.
+        const candidates: RefusalCandidate[] = [...newPathCandidates, ...commentOnlyStaleProofCandidates(ledgerLines, now)];
+        for (const row of noPrVerdictRowsFromLedger(ledgerLines, now, REFUSAL_AMENDMENT_MAX_AGE_MS, mainTipSha)) {
+          const refusals = extractRefusal(row.reportExcerpt);
+          if (refusals.length > 0) candidates.push({ ...row, refusals });
+        }
+        {
+          for (const r of await deps.draftRefusalAmendments(candidates)) {
+            if (r.outcome === "error" || r.outcome === "lookup_unreadable") {
+              log("sweep.refusal_amendment.error", { task_id: r.taskId, error: r.error,
+                ...(r.outcome === "lookup_unreadable" ? { outcome: r.outcome, code: r.code } : {}) });
+              continue;
+            }
+            appendLine(deps.ledgerPath, {
+              run_id: deps.runId,
+              task_id: r.taskId,
+              step: REFUSAL_AMENDMENT_STEP,
+              source_run_id: r.sourceRunId,
+              outcome: r.outcome,
+              classes: r.classes,
+              ...(r.prUrl !== undefined ? { pr_url: r.prUrl } : {}),
+              ...(r.superseded ? { refused_contract_revision: r.superseded.refused, live_contract_revision: r.superseded.live } : {}),
+            });
+            log(REFUSAL_AMENDMENT_STEP, { task_id: r.taskId, outcome: r.outcome, pr_url: r.prUrl });
+            const scope = newPathCandidates.find((c) => c.runId === r.sourceRunId)?.scopeRefusal;
+            if (scope && r.prUrl) appendLine(deps.ledgerPath, {
+              step: "fix.scope_amendment", run_id: deps.runId, task_id: scope.taskId,
+              outcome: "new-path-amendment-drafted", pr_number: scope.prNumber, head_sha: scope.head,
+              paths: [...scope.paths], amendment_url: r.prUrl, contract_revision: scope.revision,
+            });
+          }
+        }
+      } catch (e) {
+        log("sweep.refusal_amendment.error", { error: String((e as Error)?.message ?? e) });
+      }
+    }
+
+    mark?.("refusal_amendments");
+    return ends("refusal_amendments");
+  };
+  if (deps.detachFixWait !== true || deps.dryRun || deps.repairAdmissionSurface === "light") {
+    if (await upkeep(deps.markPrelude, endsForRestart)) return endedEarly();
+  } else {
+    // A plan amendment's own checks take minutes, and every pull request used to wait for them. One upkeep runs at a time.
+    const kept = passUpkeep.get(deps.ledgerPath);
+    if (kept?.work === undefined) startPassUpkeep(deps.ledgerPath, upkeep, () => deps.continueReviewAdmissions?.restartDecided?.() === true);
+    deps.markPrelude?.("upkeep", false, kept && {
+      ...(kept.work ? { upkeep_running_ms: Math.max(0, systemClock.now() - kept.startedAtMs) } : {}), ...kept.last });
+  }
   const byDisposition = ZERO_COUNTS();
   // Filled by INDEX, never pushed — post-review actions are finalized out of pass order, so
   // `actions[i]` is the only way to keep {@link SweepSummary.actions}'s "in input order" invariant while still letting reviews run concurrently.
@@ -33444,7 +33530,6 @@ async function runSweepPinned(
             }
           }
           else {
-            // The walk can settle while the round is still awaiting its progress judgment.
             const releaseTurn = deps.fixClaimTurn?.transferToRound();
             const work = claimed.run(async () => {
               const history = readLedger(deps.ledgerPath).filter((l) => l.pr_number === pr.prNumber && l.head_sha === pr.headSha &&
@@ -37530,7 +37615,6 @@ async function runSweepPinned(
     if (ordinaryAfterFlow) pendingFlowReviewLaunches.add(slot);
     let acted = true;
     let actionError: string | undefined;
-    // A budget floor stand-down is separate from a failed review.
     let standDownReason: string | undefined;
     let reason = job.reason;
     let admitted = false;
@@ -38498,7 +38582,6 @@ export class LightPassStageTiming {
     finally { this.pop(); }
   }
 
-  /** The first time `name` is reached, as ms since the batch started. */
   mark(name: string): void { if (!this.marks.has(name)) this.marks.set(name, performance.now() - this.startedAt); }
 
   /** How long the batch waited on one pull request's action; `add` sums a later refill of the same pull request. */
@@ -38581,23 +38664,27 @@ export const FIX_ROUND_REFRESH_HOLD_STEP = "sweep.update_branch.skipped_fix_roun
 
 /** W1-T16666: a live fix round's branch is not updated under it. True when {@link fixRoundHoldsBranch} reads a live round: no update-branch call and no
  * `sweep.update_branch.attempted` row, since moving the head wastes the round (core 22018, 22088). One {@link FIX_ROUND_REFRESH_HOLD_STEP} row per PR and head names
- * the round. A dead or unprobeable claim refreshes as before. */
+ * the round. A dead or unprobeable claim refreshes as before.
+ * W1-T20393: a repair that is owed files its task was just granted holds the branch as well ({@link opsAmendmentRepairOwed}, for at most half an hour). It takes main in
+ * itself, and a head moved before it starts refuses it and costs a CI run (core 25721, 2026-12-31: 34 minutes). */
 function refreshHeldByFixRound(
-  deps: Pick<SweepDeps, "fixRoundHoldsBranch" | "ledgerPath" | "runId" | "readLedger">,
+  deps: Pick<SweepDeps, "fixRoundHoldsBranch" | "ledgerPath" | "runId" | "readLedger" | "now">,
   pr: OpenPrView,
   target: ArmedStalledPr,
   lines: ReadonlyArray<Record<string, unknown>>,
   appendLine: (path: string, row: LedgerLine) => void,
   extra: Record<string, unknown> = {},
 ): boolean {
-  if (deps.fixRoundHoldsBranch?.(pr, lines) !== true) return false;
+  const live = deps.fixRoundHoldsBranch?.(pr, lines) === true;
+  const nowMs = deps.now?.() ?? systemClock.now();
+  if (!live && !opsAmendmentRepairOwed(lines, pr, nowMs)) return false;
   // `lines` is the pass snapshot. An earlier refresh path in this same pass may already have appended the row, so dedupe against the ledger as it stands now.
   lines = (deps.readLedger ?? readLiveLedgerRows)(deps.ledgerPath);
   if (lines.some((l) => l.step === FIX_ROUND_REFRESH_HOLD_STEP &&
     l.pr_number === target.prNumber && l.head_sha === target.headSha)) {
     return true;
   }
-  const round = newestFixRoundRunId(lines, target);
+  const round = live ? newestFixRoundRunId(lines, target) : undefined;
   // No `pr_url`: the row is keyed by pr_number + head_sha, and a priced-row census would claim it.
   appendLine(deps.ledgerPath, {
     run_id: deps.runId, task_id: target.taskId ?? "SWEEP", step: FIX_ROUND_REFRESH_HOLD_STEP,
@@ -38607,7 +38694,8 @@ function refreshHeldByFixRound(
     ...(target.matchingBaseFiles === undefined ? {} : { matching_base_files: target.matchingBaseFiles }),
     ...(target.matchingTestFiles === undefined ? {} : { matching_test_files: target.matchingTestFiles }),
     ...(round === undefined ? {} : { fix_round_run_id: round }),
-    reason: `a live fix round${round === undefined ? "" : ` (${round})`} holds this branch; the refresh waits for it to end`,
+    reason: live ? `a live fix round${round === undefined ? "" : ` (${round})`} holds this branch; the refresh waits for it to end`
+      : "a repair is owed the files its task was just granted and takes main in itself; the refresh waits for it to start",
     ...extra,
   });
   return true;
@@ -38655,7 +38743,6 @@ function refreshNotOpenReason(live: LiveStateResult | undefined, selectedHeadSha
       ? `head moved from ${selectedHeadSha} to ${live.headSha}` : undefined);
 }
 
-/** The live facts a `sweep.update_branch.skipped_not_open` row carries beside its reason. */
 function notOpenLiveFields(live: LiveStateResult | undefined): Record<string, string> {
   return {
     ...(live?.state === undefined ? {} : { live_state: live.state }),
@@ -38666,7 +38753,6 @@ function notOpenLiveFields(live: LiveStateResult | undefined): Record<string, st
 /** GitHub's 422 refusal of an update-branch on a PR whose head branch is gone ("head ref does not exist"). */
 const HEAD_REF_GONE = /\bhead ref does not exist\b/i;
 
-/** The raw text of a failed update-branch call. */
 function updateBranchErrorText(e: unknown): string {
   return String((e as Error)?.message ?? e);
 }
@@ -39497,7 +39583,6 @@ export function reportReviewPhase(phase: string): void {
   reviewPhaseObserver.getStore()?.(phase);
 }
 const reviewSlotWaiters = new Set<() => void>();
-/** Counts every release, so a light pass can tell that a slot freed between its selection and the arming of its refill. */
 let reviewSlotReleases = 0;
 const releaseReviewSlot = (): void => {
   reviewSlotReleases++;
@@ -39510,18 +39595,14 @@ const releaseReviewSlot = (): void => {
  *  2026-12-22 while their freed lanes stood empty. A fan-out shorter than this arms its refill as it ends, so nothing waits
  *  longer than this. bound kind: calibrated. */
 export const LIGHT_PASS_REFILL_GRACE_MS = 1_000;
-/** A light pass's refill tail waiting for any review slot to free. */
 interface LightPassRefillWait {
-  /** The order the passes made their waits in. */
   readonly order: number;
   readonly heads: () => readonly OpenPrView[];
   /** Forgets a head some pass has just reserved, so a wait is never chosen for a head that no longer waits. */
   readonly forget: (key: string) => void;
-  /** The review order as this wait's pass reads it. */
   readonly compare: (heads: readonly OpenPrView[]) => (a: OpenPrView, b: OpenPrView) => number;
   /** Starts the pass's refill. False when the wait is over and nothing ran. */
   readonly wake: () => boolean;
-  /** The last offer this wait answered, so one offer asks each wait at most once. */
   offered?: number;
 }
 let lightPassRefillWaitOrder = 0;
@@ -41337,7 +41418,6 @@ export function selectLightPassPlanMerges(
     .map((entry) => entry.pr);
 }
 
-/** Outcome keys already known, before admission, to make the action-time review guard stand down. */
 export interface ReviewAdmissionOutcomes {
   delivered: ReadonlySet<string>;
   pendingProofHolds?: ReadonlySet<string>;
@@ -42338,7 +42418,6 @@ const DISPOSITION_RENDER_ORDER: readonly Disposition[] = [
   "discriminate-only",
 ];
 
-/** One-line human render of a sweep summary, for both callers' console output. */
 export function renderSweepSummary(s: SweepSummary): string {
   const b = s.byDisposition;
   const counts = DISPOSITION_RENDER_ORDER.map((d) => `${d} ${b[d]}`).join(" · ");
@@ -42371,9 +42450,7 @@ export interface QueueGovernorFlow {
   /** Open PRs the fleet did NOT author (design (i)) — counted and ledgered for transparency,
    *  never gates dispatch. */
   foreignOpenCount?: number;
-  /** Distinct merged PRs inside the trailing flow window, including `pr.terminal` merges. */
   trailingMergedCount?: number;
-  /** New PRs opened inside the SAME trailing window (ledger `pr.opened` rows). */
   trailingOpenedCount?: number;
   stuckOwnedCount?: number;
   /** W1-T13990: the stuck owned PRs a fix lane can move (adaptive-wip.ts); carried for focus, never subtracted. */
@@ -42387,14 +42464,11 @@ export interface QueueGovernorFlow {
 export interface QueueGovernorResult {
   measuredBound?: number;
   pressure?: FixHostPressure;
-  /** Whether the host can accommodate a new implement worker. */
   pressureHeld?: boolean;
-  /** true ⇒ ordinary dispatch defers. */
   deferred: boolean;
   /** The FLEET-OWNED open-PR count the decision was made against (design (i)) — an open PR the
    *  fleet did not author never inflates this field. */
   observedOpenCount: number;
-  /** Nominal policy limit, retained for telemetry and unwired stand-ins. */
   wipLimit: number;
   /** W1-T4465 — open PRs observed but NOT counted above because the fleet did not author them
    *  (design (i)'s `observed_foreign_count`). 0 when the caller supplies no ownership split. */
@@ -42404,9 +42478,7 @@ export interface QueueGovernorResult {
    *  with or outran trailing opens — admits ONE lane rather than zero), or `growing` (at/over the
    *  limit and not draining — defers exactly as before this task). */
   tier?: QueueGovernorTier;
-  /** Merges observed in the trailing flow window. 0 when the caller supplies no flow observation. */
   trailingMergedCount?: number;
-  /** Opens observed in the SAME trailing window. 0 when the caller supplies no flow observation. */
   trailingOpenedCount?: number;
   baseWipLimit?: number;
   stuckOwnedCount?: number;
@@ -42714,9 +42786,7 @@ export function deriveWeekCostUsd(lines: ReadonlyArray<Record<string, unknown>>,
 export interface CostGovernorResult {
   /** true ⇒ the dispatch path MUST defer — do not open a new run this pass. */
   deferred: boolean;
-  /** The day's ledgered cost (notional USD) the decision was made against. */
   observedDayCostUsd: number;
-  /** The policy ceiling consulted (`policy.dailyCostCeilingUsd`, carried for the ledger line). */
   ceilingUsd: number;
   unpricedRows?: number;
   costState?: "uncertain";
@@ -42769,7 +42839,6 @@ export interface MemoryGovernorResult {
   /** The smaller of the host's `MemAvailable` and this container's own headroom (MiB): a new worker draws on
    *  both. Containers have carried memory limits since #10371/#10486, and the host figure cannot see them. */
   observedAvailableMib: number;
-  /** The policy floor consulted (`policy.memoryFloorMib`, carried for the ledger line). */
   floorMib: number;
   /** Set only when a container reading was taken: what each pool showed, and which one decided. */
   hostAvailableMib?: number;
@@ -42846,11 +42915,8 @@ export const POST_REVIEW_STALL_THRESHOLD = 8;
 export interface PostReviewStallVerdict {
   /** true ⇒ the run of consecutive failures has reached {@link POST_REVIEW_STALL_THRESHOLD}. */
   stalled: boolean;
-  /** Length of the CURRENT consecutive-failure run (0 when the newest outcome was a success). */
   consecutiveFailures: number;
-  /** `ts` of the newest failure in the run — the EPISODE KEY the escalator dedups on. */
   newestFailureTs?: string;
-  /** `ts` of the oldest failure in the run, so the escalation can state how long it has been going. */
   oldestFailureTs?: string;
   /** The run's error text with digit runs replaced by `<N>`. NORMALISATION IS LOAD-BEARING: the
    *  observed failures carried ten distinct raw strings and exactly ONE normalised string, because
@@ -42915,20 +42981,15 @@ export interface CreditCandidate {
   creditHasBuildDiff?: boolean;
 }
 
-/** One task's credit-backfill outcome this pass. */
 export interface CreditBackfillResult {
   taskId: string;
   prNumber: number;
   prUrl: string;
-  /** True ⇒ a NEW `verdict.merged` correction was appended this pass. */
   corrected: boolean;
-  /** True ⇒ the ledger already carried merge credit OR a durable backfill receipt suppressed it. */
   alreadyCredited: boolean;
-  /** True ⇒ a durable receipt from an earlier completed pass suppressed this candidate. */
   durablyBackfilled: boolean;
 }
 
-/** The whole credit-backfill pass's outcome. */
 export interface CreditBackfillSummary {
   total: number;
   corrected: number;
@@ -43147,10 +43208,8 @@ export function closedPrLookup(facts: Iterable<ClosedPrFact>): (prUrl: string) =
 }
 
 export interface PrTerminalReconcileSummary {
-  /** Distinct PRs the live file names. */
   named: number;
   appended: number;
-  /** Whether any candidate needed the archive half of the dedup. */
   unionRead: boolean;
 }
 
@@ -43267,7 +43326,6 @@ function readPrTerminalLiveCursor(ledgerPath: string): PrTerminalLiveCursor {
 export const terminalUnionScans = createSizedMemo<string, ArchivedTerminal & { signature: string }>();
 const terminalMemoKey = (ledgerPath: string, key: string): string => `${dirname(ledgerPath)}\0${key}`;
 
-/** The newest archived terminal row of a PR: its ts and state (a merged fact is final and wins). */
 interface ArchivedTerminal {
   ts: string;
   state: string;
@@ -43481,7 +43539,6 @@ export async function listRetirableEscalationIssuesAsync(issues: AsyncIssueGatew
   return [...seen.values()];
 }
 
-/** One open needs-human issue paired with its referenced task's CURRENT derived state. */
 export interface EscalationReconcileCandidate {
   issueUrl: string;
   issueNumber?: number;
@@ -43512,14 +43569,12 @@ export interface EscalationReconcileCandidate {
   };
 }
 
-/** One issue's reconcile outcome this pass. */
 export interface EscalationReconcileResult {
   issueUrl: string;
   taskId: string;
   outcome: "closed" | "left-live" | "left-indeterminate" | "deferred-cap" | "close-failed";
 }
 
-/** The whole reconcile pass's outcome. */
 export interface EscalationReconcileSummary {
   total: number;
   closed: number;
@@ -43924,7 +43979,6 @@ export interface StaleEscalationRejudgeOptions {
   };
 }
 
-/** One candidate's outcome this pass. */
 export interface StaleEscalationRejudgeResult {
   issueUrl: string;
   taskId: string;
@@ -43934,10 +43988,8 @@ export interface StaleEscalationRejudgeResult {
   reason?: string;
 }
 
-/** The whole re-judge pass's outcome. */
 export interface StaleEscalationRejudgeSummary {
   total: number;
-  /** How many candidates received a verdict this pass, including deterministic verdicts. */
   rejudged: number;
   demoted: number;
   results: StaleEscalationRejudgeResult[];
@@ -44189,6 +44241,8 @@ export const ESCALATION_TRIAGE_BIRTH_STEPS: readonly string[] = ["escalation.iss
 export interface EscalationTriageSlice {
   holder: string;
   steps: readonly string[];
+  /** A run-boundary slice reduces whole rotations, including last rows whose steps are not known in advance. */
+  reduce?: (rows: Array<Record<string, unknown>>) => Array<Record<string, unknown>>;
   /** Optional exact raw-line filter, matching a legacy resolveLedgerUnion query before row parsing. */
   rawPattern?: RegExp;
   project?: (row: Record<string, unknown>) => Record<string, unknown>;
@@ -44236,7 +44290,7 @@ export type EscalationTriageHistoryReader = ((stateDir: string, onlyKeys?: Reado
 
 /** What one {@link EscalationTriageHistoryReader} call loaded off the loop; a restarted reader's digest hits show here. */
 export interface EscalationTriageHistoryLoad {
-  rotations: number; digestHits: number; digestMisses: number;
+  rotations: number; digestHits: number; digestMisses: number; digestBytes: number; archiveBytes: number;
   /** Successful bytes and archive attempts since the last async refresh, including subsequent current() reads. */
   bytesRead: number; rotationsRead: number; snapshotHit: boolean; snapshotError?: string;
 }
@@ -44283,7 +44337,7 @@ export function createEscalationTriageHistoryReader(
   const rawPattern = slice.rawPattern === undefined ? undefined : new RegExp(slice.rawPattern.source, slice.rawPattern.flags.replace(/[gy]/g, ""));
   const projectLine = rawPattern === undefined ? undefined : ledgerRawLineProjection(project);
   const identity = { holder: slice.holder, reducerVersion: `${slice.version ?? "1"}${io.parseAll ? "-all-record-objects-v2" : ""}`, project };
-  let lastLoad: EscalationTriageHistoryLoad = { rotations: 0, digestHits: 0, digestMisses: 0,
+  let lastLoad: EscalationTriageHistoryLoad = { rotations: 0, digestHits: 0, digestMisses: 0, digestBytes: 0, archiveBytes: 0,
     bytesRead: 0, rotationsRead: 0, snapshotHit: false };
   const counted = (path: string, read: () => Buffer): Buffer => {
     if (ledgerRotationEntries([basename(path)], dirname(path)).length) lastLoad.rotationsRead++;
@@ -44416,11 +44470,11 @@ export function createEscalationTriageHistoryReader(
   };
   const rotationMemo = (source: Pick<NonNullable<Parameters<typeof createLedgerRotationMemo>[1]>, "durableDigest" | "readFile">) =>
     createLedgerRotationMemo((rows) => {
-      const matching = rows.filter((row) => typeof row.step === "string" && steps.includes(row.step));
+      const matching = slice.reduce ? slice.reduce(rows) : rows.filter((row) => typeof row.step === "string" && steps.includes(row.step));
       return projectLine === undefined ? matching.map(project) : matching;
     }, { holder: identity.holder, statKey, projectLine, ...(io.parseAll ? { requireObjects: true, pattern: rawPattern } : { pattern }), ...source });
   const load = async (stateDir: string): Promise<{ entries: LedgerCorpusEntry[]; stats: Map<string, string>; fresh: number }> => {
-    lastLoad = { rotations: 0, digestHits: 0, digestMisses: 0, bytesRead: 0, rotationsRead: 0, snapshotHit: false };
+    lastLoad = { rotations: 0, digestHits: 0, digestMisses: 0, digestBytes: 0, archiveBytes: 0, bytesRead: 0, rotationsRead: 0, snapshotHit: false };
     seedSnapshot(stateDir);
     let names: string[] = [];
     try {
@@ -44468,8 +44522,8 @@ export function createEscalationTriageHistoryReader(
           }
         }
       } else await memo.load(fresh);
-      const { digestHits = 0, digestMisses = 0 } = memo.retention();
-      Object.assign(lastLoad, { rotations: fresh.length, digestHits, digestMisses });
+      const { digestHits = 0, digestMisses = 0, digestBytes = 0, archiveBytes = 0 } = memo.retention();
+      Object.assign(lastLoad, { rotations: fresh.length, digestHits, digestMisses, digestBytes, archiveBytes });
       // W1-T9710: hand the union what the load just kept, so its pass never re-reads those digests on the loop.
       for (const entry of fresh) {
         const key = stats.get(entry.path) as string;
@@ -44589,10 +44643,8 @@ export function indexEscalationTriageHistory(rows: readonly Record<string, unkno
 export interface FixClass {
   /** Stable id for ledger lines, dedup keys, and test fixtures — never reused across rows. */
   id: string;
-  /** The merged PR whose fix resolves this class — named in every reason/ledger line. */
   fixPrNumber: number;
   description: string;
-  /** Does this PR's OBSERVED, currently-recorded failure match this class? */
   matchesFailure: (pr: OpenPrView) => boolean;
 }
 
@@ -44713,7 +44765,6 @@ export interface PostFixReverificationDeps {
   readCiFailures?: (pr: OpenPrView) => CiFailure[] | undefined | Promise<CiFailure[] | undefined>;
 }
 
-/** One PR's outcome this pass. */
 export interface PostFixReverificationResult {
   prNumber: number;
   taskId?: string;
@@ -44726,7 +44777,6 @@ export interface PostFixReverificationResult {
   strikesCredited?: number;
 }
 
-/** The whole reconciliation pass's outcome. */
 export interface PostFixReverificationSummary {
   total: number;
   redriven: number;

@@ -79,3 +79,28 @@ test("W1-T17933: a fall past several steps pages once, and a recovery starts ove
   await f.pass(9);
   assert.equal(f.pages.length, 3);
 });
+
+test("a low-disk page names repeated sizes with the time they were measured", async (t) => {
+  const f = fixture(t);
+  await f.pass(25, { ...measured({ state_backups: 23 }), consumer_measured_ts: "2026-12-15T16:30:00Z" });
+  assert.match(f.pages[0]!.detail, /Largest measured consumers at 2026-12-15T16:30:00\.000Z:\n- state_backups: 23\.0 GiB/);
+});
+
+test("sizes that several beats repeat count once, at the time they were measured", (t) => {
+  const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}low-disk-`));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const at = (minutes: number): string => fixedClock(NOW + minutes * 60_000).iso();
+  // A walk each six hours finds 6 GiB more; the beats between two walks repeat its sizes.
+  for (let hour = 0; hour <= 24; hour++) {
+    const walk = Math.floor(hour / 6);
+    const payload = { beat_ts: at(hour * 60 + 5), root_fs_device: "/dev/root", state_fs_device: "/dev/data",
+      state_fs_free_kb: String((100 - hour) * GIB), ...measured({ state_backups: 10 + 6 * walk }), consumer_measured_ts: at(walk * 360) };
+    gardener.appendNewSamples(dir, [gardener.sampleFromPayload("azure", payload)!], NOW + hour * 3_600_000);
+  }
+  const samples = gardener.readSamples(dir);
+  assert.equal(samples.length, 25, "every beat keeps its free space");
+  assert.deepEqual(samples.filter((s) => "state_backups" in s.consumers).map((s) => s.consumersTs), [0, 360, 720, 1080, 1440].map(at));
+  const projection = gardener.projectSeries(samples.map((s) => ({ x: s.tsMs, y: gardener.freeOf(s, "state")! })))!;
+  const grower = gardener.attributeGrowth(samples, projection, "state")!;
+  assert.deepEqual([grower.consumer, grower.points, Math.round(grower.growthKbPerHour)], ["state_backups", 5, GIB], "1 GiB an hour, as it grew");
+});

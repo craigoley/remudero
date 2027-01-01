@@ -210,6 +210,18 @@ test("another provider's call outside the trial, before a task entered or after 
   }
 });
 
+test("W1-T20436 criterion 7: a task whose build held a handed draft enters neither arm, and one whose draft was left out counts", () => {
+  const handed = (outcome: string) => ({ ts: iso(START + HOUR), task_id: "W1-T1", step: "implement.handed_start", outcome });
+  for (const arm of ARM_NAMES) {
+    const assigned = (extra: Array<Record<string, unknown>>) =>
+      evaluateModelTrial([...taskRows("W1-T1", arm, { merged: 5 }), ...taskRows("W1-T2", arm, { merged: 5 }), ...extra], TRIAL, START + 60 * HOUR).arms[arm];
+    assert.equal(assigned([]).assigned, 2, "the control");
+    assert.equal(assigned([handed("used")]).assigned, 1, arm);
+    assert.equal(assigned([handed("used")]).successes, 1, arm);
+    assert.equal(assigned([handed("not_used")]).assigned, 2, arm);
+  }
+});
+
 test("a merge named only by its pull request credits the task that opened it", () => {
   const rows = [...taskRows("W1-T1", "candidate"),
     { ts: iso(START + HOUR), step: "pr.opened", task_id: "W1-T1", pr_url: "https://x/9" },
