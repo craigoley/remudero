@@ -979,11 +979,12 @@ test("W1-T20445 criterion 4: a clean fold saves and resumes as before", (t) => {
   assert.deepEqual(restarted.board.rows(), first.board.rows());
 });
 
-test("W1-T20631 criterion 1: a deletion during rebuild is absent from the first derived board", (t) => {
+function deletionDuringRebuild(t: TestContext, over: Partial<BoardProjectionOptions> = {}) {
   const w = world(t, IDS.map((id, n) => ({
     ts: at(NOW0 - HOUR + n), step: "run.start", task_id: id, run_id: `run-${id}`, type: "implement",
   })));
-  const { board, steps } = resuming(w, { ingestChunkRows: 2 });
+  const cursors = factScanCursors(t, w);
+  const { board, steps } = resuming(w, { ingestChunkRows: 2, ...over });
   assert.equal(board.update({ force: true }).caughtUp, false);
   w.db.exec(`UPDATE fact SET body = json_set(body, '$.run_id', 'repaired-run'), run_id = 'repaired-run'
     WHERE seq = (SELECT min(seq) FROM fact)`);
@@ -992,9 +993,13 @@ test("W1-T20631 criterion 1: a deletion during rebuild is absent from the first 
   const removed = Number(w.db.prepare("SELECT seq FROM fact WHERE run_id = 'repaired-run'").get()!.seq);
   const firstChunk = board.update({ force: true });
   assert.equal(firstChunk.caughtUp, false);
-  assert.equal(firstChunk.newRows, 2);
+  assert.equal(firstChunk.newRows, over.ingestChunkMs === 0 ? 1 : 2);
   healBoardFacts(w, removed);
+  return { w, board, cursors };
+}
 
+test("W1-T20631 criterion 1: a deletion during rebuild is absent from the first derived board", (t) => {
+  const { w, board } = deletionDuringRebuild(t);
   let update = board.update({ force: true });
   for (let n = 0; !update.caughtUp && n < 1_000; n++) {
     assert.equal(update.derived, false);
@@ -1006,6 +1011,49 @@ test("W1-T20631 criterion 1: a deletion during rebuild is absent from the first 
   const cold = w.board({ codeVersion: "an independent full derive" });
   drain(cold);
   assert.deepEqual(readable(board), readable(cold));
+});
+
+test("W1-T20678 criterion 1: deletion recovery replay yields within the chunk budget", (t) => {
+  for (const { over, budget } of [
+    { over: { ingestChunkRows: 2 }, budget: 2 },
+    { over: { ingestChunkMs: 0 }, budget: 1 },
+  ]) {
+    const { w, board, cursors } = deletionDuringRebuild(t, over);
+    const published = structuredClone(board.rows());
+    const survivors = Number(w.db.prepare("SELECT count(*) AS n FROM fact").get()!.n);
+    assert.ok(survivors > 2 * budget);
+    let replayRows = 0;
+    let replayChunks = 0;
+    let caughtUp = false;
+    for (let n = 0; n < survivors * 3; n++) {
+      cursors.length = 0;
+      const update = board.update({ force: true });
+      assert.equal(cursors.length, 1, "one fact scan per update, including the update that detects deletion");
+      assert.ok(update.newRows <= budget);
+      if (cursors[0] === 0 || replayChunks > 0) {
+        replayRows += update.newRows;
+        replayChunks++;
+      }
+      if (update.caughtUp) {
+        assert.equal(update.derived, true);
+        caughtUp = true;
+        break;
+      }
+      assert.equal(update.derived, false);
+      assert.deepEqual(board.rows(), published);
+      if (cursors[0] === 0) {
+        assert.equal(replayChunks, 1, "an ordinary append does not restart the replay");
+        w.append([{ ts: at(NOW0), step: "run.start", task_id: IDS[0], run_id: "arrived-during-replay" }]);
+      }
+    }
+    assert.equal(caughtUp, true);
+    assert.ok(replayChunks > 1);
+    assert.equal(replayRows, survivors + 1);
+    assert.equal(board.rows().some((row) => row.run_id === "repaired-run"), false);
+    const cold = w.board();
+    drain(cold);
+    assert.deepEqual(readable(board), readable(cold));
+  }
 });
 
 test("W1-T20445 criterion 5: a refused board still reports the rows it derived", (t) => {

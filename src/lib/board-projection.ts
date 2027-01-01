@@ -1678,13 +1678,26 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     touched();
   }
 
-  function ingestCurrent(limit: number, deadline = Number.POSITIVE_INFINITY): { fresh: number; caughtUp: boolean } {
-    const result = ingest(limit, deadline);
+  let rebuildReplay: { feedThrough: number; revision: number } | undefined;
+
+  function ingestCurrent(limit: number, deadline?: number): { fresh: number; caughtUp: boolean } {
+    const result = ingest(limit, deadline, rebuildReplay?.feedThrough);
     if (!result.caughtUp) return result;
     const { count, high } = factState();
-    if (!resetNeeded && count === factCount && high >= lastSeq) return result;
+    if (!resetNeeded && count === factCount && high >= lastSeq
+      && (!rebuildReplay || watchBoardFacts(db, lease!) === rebuildReplay.revision)) {
+      rebuildReplay = undefined;
+      return result;
+    }
     if (!resetNeeded) stepReads.resets[high < lastSeq ? "behind" : "deleted"]++;
-    let feedThrough = lastSeq;
+    let feedThrough = Math.max(rebuildReplay?.feedThrough ?? 0, lastSeq);
+    if (rowsDuringRebuild !== undefined && deadline !== undefined) {
+      // The detecting scan used this update's budget. Keep the published board and restart from zero next time.
+      rebuildReplay = { feedThrough, revision: watchBoardFacts(db, lease!) };
+      resetFold();
+      return { fresh: result.fresh, caughtUp: false };
+    }
+    rebuildReplay = undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       const generation = db.meta("generation");
       resetFold();
