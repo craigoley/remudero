@@ -775,6 +775,17 @@ test("doctor: a pause held while dispatch continued is reported, not repaired", 
 
 // ── memory: /proc/meminfo, never the cgroup limit ─────────────────────────────────────────────
 
+test("memory renders an unreadable reading as UNKNOWN under WARN", () => {
+  const report = buildDoctorReport(baseInputs({ mem: {} }));
+  const check = report.checks.find((c) => c.name === "memory")!;
+  assert.equal(check.verdict, "WARN");
+  assert.match(check.measured, /UNKNOWN/);
+  assert.match(check.measured, /unreadable/);
+  assert.match(report.text, /\[WARN\] memory +measured: .*UNKNOWN/);
+  assert.equal(report.worst, "WARN");
+  assert.equal(report.exitCode, 1);
+});
+
 test("doctor: memory is judged from MemAvailable and SwapTotal, never a cgroup limit", () => {
   const info = parseMemInfo(["MemTotal:       16000000 kB", "MemAvailable:     640000 kB", "SwapTotal:             0 kB"].join("\n"));
   assert.equal(info.totalBytes, 16_000_000 * 1024);
@@ -797,6 +808,17 @@ test("doctor: memory is judged from MemAvailable and SwapTotal, never a cgroup l
 });
 
 // ── the remaining arms, each with its control ─────────────────────────────────────────────────
+
+test("disk-headroom renders an unreadable reading as UNKNOWN under WARN", () => {
+  const report = buildDoctorReport(baseInputs({ diskFreeBytes: undefined }));
+  const check = report.checks.find((c) => c.name === "disk-headroom")!;
+  assert.equal(check.verdict, "WARN");
+  assert.match(check.measured, /UNKNOWN/);
+  assert.match(check.measured, /unreadable/);
+  assert.match(report.text, /\[WARN\] disk-headroom +measured: .*UNKNOWN/);
+  assert.equal(report.worst, "WARN");
+  assert.equal(report.exitCode, 1);
+});
 
 test("doctor: disk, locks, workers and git locks each judge against a printed threshold", () => {
   assert.equal(judgeDiskHeadroom(100 * 1024 ** 2).verdict, "FAIL");

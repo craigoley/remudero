@@ -18,6 +18,7 @@ import { execFileSync } from "node:child_process";
  * FALSIFIER: test/doctor.test.ts, test/doctor-node-pin.test.ts.
  */
 
+// UNKNOWN is WARN with UNKNOWN in measured; it is never a fourth verdict.
 export type Verdict = "OK" | "WARN" | "FAIL";
 
 /** One check's result. `measured` and `threshold` are both required — no check may ever print a
@@ -137,7 +138,7 @@ export function judgeDiskHeadroom(freeBytes: number | undefined, totalBytes?: nu
       : `WARN < ${humanBytes(warnAt)} (max of ${humanBytes(DISK_WARN_BYTES)} and ${Math.round(DISK_WARN_FRACTION * 100)}% of ${humanBytes(totalBytes)}), ` +
         `FAIL < ${humanBytes(failAt)}`;
   if (freeBytes === undefined) {
-    return { name: "disk-headroom", verdict: "WARN", measured: "unreadable", threshold };
+    return { name: "disk-headroom", verdict: "WARN", measured: "UNKNOWN (unreadable)", threshold };
   }
   const verdict: Verdict = freeBytes < failAt ? "FAIL" : freeBytes < warnAt ? "WARN" : "OK";
   const measured =
@@ -158,7 +159,7 @@ export const MEM_WARN_FRACTION = 0.2;
 export function judgeMemory(availableBytes: number | undefined, totalBytes: number | undefined, swapTotalBytes: number | undefined): Check {
   const threshold = `WARN < ${Math.round(MEM_WARN_FRACTION * 100)}% available, FAIL < ${Math.round(MEM_FAIL_FRACTION * 100)}%`;
   if (availableBytes === undefined || totalBytes === undefined || totalBytes <= 0) {
-    return { name: "memory", verdict: "WARN", measured: "unreadable", threshold, detail: "/proc/meminfo did not yield MemAvailable and MemTotal" };
+    return { name: "memory", verdict: "WARN", measured: "UNKNOWN (unreadable)", threshold, detail: "/proc/meminfo did not yield MemAvailable and MemTotal" };
   }
   const frac = availableBytes / totalBytes;
   const pct = `${(frac * 100).toFixed(1)}%`;
