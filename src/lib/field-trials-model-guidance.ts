@@ -11,21 +11,19 @@
  * withholds that model's card and never the release. A model of lib/withheld-models.ts is left out without a mention.
  *
  * COPY. The owner's published text is the source of truth: it is carried unless the model is new, or its status or
- * categories changed, and only then is one draft asked for. Core stamps `stagedBy` and `stagedAt` and never a review.
+ * categories changed, and only then is it written anew, from {@link GUIDANCE_SENTENCES} alone (W1-T20543): a small model that
+ * wrote these texts said that a model "routes" or "measures" work. Core stamps `stagedBy` and `stagedAt` and never a review.
  * Falsifier: test/routing/core-generates-model-guidance-for-the-site.test.ts.
  */
-import { benchmarkNonDispatchSpawn } from "./benchmark-run.js";
 import { fixedClock } from "./clock.js";
 import type { WorkerProviderId } from "./config-schema.js";
 import { SITE_MIN_CELL, SITE_SAFE_ID_RE } from "./field-trials-field-note.js";
-import { firstBalancedJsonObject } from "./model-answer-json.js";
 import { wilsonInterval } from "./model-drift.js";
 import { claudeCandidatesFrom, claudeModelDisplayName, subscriptionOnlyModel, type Mount, type Mounts } from "./mounts.js";
 import { PUBLIC_CATEGORIES, PUBLIC_GUARDRAIL_CLASSES, publicCategoryOfLane, publicGuardrailClassOf, type GuardrailSignal,
   type PublicCategory, type PublicGuardrailClass } from "./public-model-vocabulary.js";
 import { namesWithheldModel } from "./withheld-models.js";
 import { OPENWEIGHT_RESPONSE_FORMATS, OPENWEIGHT_TEMPERATURE } from "./worker-provider.js";
-import { WorkerNotStartedError, type spawnWorker, type SpawnWorkerArgs } from "./worker.js";
 
 export const MODEL_GUIDANCE_SCHEMA = "model-guidance-v1" as const;
 export const GUIDANCE_STAGED_BY = "field-trials-collector" as const;
@@ -102,9 +100,10 @@ export interface GuidanceArm { modelId: string; category: PublicCategory; provid
 export type GuidanceGuardrails = Readonly<Record<string, { cells: { modelId: string; category: PublicCategory;
   guardrailClass: PublicGuardrailClass; opportunities: number; fires: number } }>>;
 
-export interface CopyRequest { modelId: string; displayName: string; vendor: string; status: GuidanceStatus;
-  suitedCategories: PublicCategory[]; guardrails: PublicGuardrailClass[] }
-export type GuidanceCopyDrafter = (request: CopyRequest) => Promise<unknown>;
+/** `work` is what the role sentence speaks of: the trial's work for a measuring model, else every suited category. */
+export interface CopyRequest { modelId: string; status: GuidanceStatus; work: readonly PublicCategory[]; guardrails: readonly PublicGuardrailClass[] }
+/** `leftOut` names each status, kind of work or check that has no fixed sentence. */
+export type GuidanceCopyWriter = (request: CopyRequest) => { role?: string; cautions?: string[]; leftOut?: string[] } | null;
 
 export interface ModelGuidanceInput {
   releaseId: string;
@@ -125,12 +124,13 @@ export interface ModelGuidanceInput {
   history: readonly { at: string; mounts: Mounts }[];
   /** The site's current data/model-guidance.json, or null when it has published none. */
   published: unknown;
-  draftCopy: GuidanceCopyDrafter;
+  /** Absent, {@link fixedGuidanceCopy}. */
+  writeCopy?: GuidanceCopyWriter;
   withheldModel?: (text: string) => boolean;
 }
 
 /** What happened to one model's text; the PR body says it and the private refresh row records it. */
-export interface GuidanceCopyOutcome { modelId: string; copy: "carried" | "redrafted" | "withheld"; reason?: string }
+export interface GuidanceCopyOutcome { modelId: string; copy: "carried" | "written" | "withheld"; reason?: string; leftOut?: string[] }
 
 export type ModelGuidanceResult =
   | { state: "candidate"; guidance: ModelGuidance; copy: GuidanceCopyOutcome[]; overLimit: number }
@@ -284,10 +284,11 @@ export function guidanceCell(category: PublicCategory, units: readonly GuidanceU
   if (latencies.length < SITE_MIN_CELL) return null;
   const accepted = units.filter((unit) => unit.success).length;
   const { lower, upper } = wilsonInterval(accepted, units.length, WILSON_95_Z);
-  const percent = (share: number) => Math.round(share * 100);
+  // Rounding alone may not reach an end: a Wilson bound never does, and a rate does only when every unit agrees.
+  const percent = (share: number, least = 0, most = 100) => Math.min(most, Math.max(least, Math.round(share * 100)));
   const spent = units.reduce<number | null>((sum, { costUsd }) => sum === null || costUsd === null ? null : sum + costUsd, 0);
-  return { category, nBucket: nBucketOf(units.length), attributableSuccessPct: percent(accepted / units.length), ciLowerPct: percent(lower),
-    ciUpperPct: percent(upper), interval: "wilson-95", latencyP50Bucket: latencyBucketOf(latencies[Math.floor((latencies.length - 1) / 2)]!),
+  return { category, nBucket: nBucketOf(units.length), attributableSuccessPct: percent(accepted / units.length, Math.min(accepted, 1), accepted === units.length ? 100 : 99), ciLowerPct: percent(lower, 0, 99),
+    ciUpperPct: percent(upper, 1), interval: "wilson-95", latencyP50Bucket: latencyBucketOf(latencies[Math.floor((latencies.length - 1) / 2)]!),
     costPerAcceptedBucket: spent === null || accepted === 0 ? null : costBucketOf(spent / accepted) };
 }
 
@@ -301,6 +302,49 @@ export function leadChanges(history: ModelGuidanceInput["history"]): GuidanceCha
       .map(([, { modelId, category }]): GuidanceChange => ({ date, modelId, category, change }));
     return [...moved(before, held, "now-leads"), ...moved(held, before, "no-longer-leads")];
   }).reverse();
+}
+
+/** The fixed sentences. A missing entry leaves its part out of the text; nothing else may fill it. */
+export interface GuidanceSentences {
+  role: Partial<Record<GuidanceStatus, (work: string) => string>>;
+  work: Partial<Record<PublicCategory, string>>;
+  /** In the order they are chosen: a card has room for three, so what holds for every repository change comes late. */
+  checks: Partial<Record<PublicGuardrailClass, string>>;
+}
+
+export const GUIDANCE_SENTENCES = {
+  role: {
+    routed: (work) => `Our router can give it ${work}.`,
+    measuring: (work) => `We are comparing it with other models on ${work}.`,
+    fallback: (work) => `It stands by as a backup for ${work}.`,
+    retired: (work) => `Our router no longer uses it. It took ${work}.`,
+  },
+  work: {
+    "repository-change": "repository changes", "code-review": "code reviews", "short-judgment": "short judgments", summarization: "summaries",
+    "long-context-drafting": "long drafts", "diagnosis-triage": "problem diagnosis",
+  },
+  checks: {
+    "bounded-retry-then-escalate": "It gets a limited number of new tries, and then the work goes elsewhere.",
+    "schema-validated-output": "We check that a structured answer has the form we asked for.",
+    "output-cap-truncation-check": "We check that its output was not cut off.",
+    "served-model-verification": "We check that each answer names the model that gave it.",
+    "context-and-rate-fit": "We do not send it work that is too long for it or over its rate limit.",
+    "deterministic-sampling": "We fix its sampling settings, so that its answers vary less.",
+    "per-lane-budget-cap": "Each kind of work has its own spending limit.",
+    "independent-model-review": "A separate review checks each change before it merges.",
+    "executable-acceptance-checks": "Each change must pass the checks that its task names.",
+    "strongest-model-for-high-risk": "It is one of the models that take our high-risk work.",
+  },
+} as const satisfies { role: Required<GuidanceSentences["role"]>; work: Required<GuidanceSentences["work"]>; checks: Required<GuidanceSentences["checks"]> };
+
+/** One card's text, from the fixed sentences alone. */
+export function fixedGuidanceCopy({ status, work, guardrails }: CopyRequest, sentences: GuidanceSentences = GUIDANCE_SENTENCES) {
+  const named = work.flatMap((category) => sentences.work[category] ?? []);
+  const list = named.length < 2 ? named.join("") : `${named.slice(0, -1).join(", ")} and ${named.at(-1)}`;
+  const cautions = (Object.keys(sentences.checks) as PublicGuardrailClass[]).filter((cls) => guardrails.includes(cls))
+    .flatMap((cls) => sentences.checks[cls] ?? []).slice(0, CAUTION_LIMIT);
+  return { role: list === "" ? undefined : sentences.role[status]?.(list), cautions, leftOut: [...(sentences.role[status] ? [] : [status]),
+    ...work.filter((category) => sentences.work[category] === undefined), ...guardrails.filter((cls) => sentences.checks[cls] === undefined)] };
 }
 
 interface PublishedCard { status: unknown; suited: string; copy: unknown }
@@ -317,7 +361,7 @@ function publishedCards(published: unknown): Map<string, PublishedCard> | string
   }));
 }
 
-/** Build the candidate. Only `draftCopy` leaves the process, at most once per changed model; its failure withholds that card. */
+/** Build the candidate. Nothing leaves the process. */
 export async function buildModelGuidance(input: ModelGuidanceInput): Promise<ModelGuidanceResult> {
   const withheldModel = input.withheldModel ?? namesWithheldModel;
   const prior = publishedCards(input.published);
@@ -358,7 +402,9 @@ export async function buildModelGuidance(input: ModelGuidanceInput): Promise<Mod
     const guardrails = [...(suited.has("repository-change") ? PUBLIC_GUARDRAIL_CLASSES.slice(0, 2) : []), ...mechanisms]
       .sort((a, b) => rate(b) - rate(a) || PUBLIC_GUARDRAIL_CLASSES.indexOf(a) - PUBLIC_GUARDRAIL_CLASSES.indexOf(b)).slice(0, CLASS_LIMIT)
       .sort((a, b) => PUBLIC_GUARDRAIL_CLASSES.indexOf(a) - PUBLIC_GUARDRAIL_CLASSES.indexOf(b));
-    return [{ modelId, status, cells, guardrails, suitedCategories: PUBLIC_CATEGORIES.filter((category) => suited.has(category)),
+    const suitedCategories = PUBLIC_CATEGORIES.filter((category) => suited.has(category));
+    const work = status === "measuring" ? suitedCategories.filter((category) => measured.some((arm) => arm.category === category)) : suitedCategories;
+    return [{ modelId, status, cells, guardrails, work, suitedCategories,
       suppressedCells: observed.length - cells.length,
       guardrailFires: guardrails.flatMap((guardrailClass): GuidanceModel["guardrailFires"] => {
         if ((fires.get(`${modelId}|${guardrailClass}`)?.opportunities ?? 0) < SITE_MIN_CELL) return [];
@@ -369,20 +415,17 @@ export async function buildModelGuidance(input: ModelGuidanceInput): Promise<Mod
   const models: GuidanceModel[] = [], copy: GuidanceCopyOutcome[] = [];
   for (const card of ranked.slice(0, MODEL_LIMIT)) {
     const modelId = publicModelId(card.modelId);
-    const withhold = (reason: string) => { copy.push({ modelId, copy: "withheld", reason }); };
     const name = publicModelName(card.modelId);
-    if (name === undefined || card.guardrails.length === 0) { withhold(name === undefined ? "vendor-not-named" : "no-guardrail-observed"); continue; }
-    const before = prior.get(modelId);
-    const carried = before !== undefined && before.status === card.status && before.suited === JSON.stringify([...card.suitedCategories].sort());
-    let drafted: unknown;
-    try {
-      drafted = carried ? before.copy : await input.draftCopy({ modelId, ...name, status: card.status,
-        suitedCategories: card.suitedCategories, guardrails: card.guardrails });
-    } catch (error) {
-      withhold(`draft-failed: ${error instanceof Error ? error.message : String(error)}`);
+    if (name === undefined || card.guardrails.length === 0) {
+      copy.push({ modelId, copy: "withheld", reason: name === undefined ? "vendor-not-named" : "no-guardrail-observed" });
       continue;
     }
-    const text = copyOf(drafted);
+    const before = prior.get(modelId);
+    const carried = before !== undefined && before.status === card.status && before.suited === JSON.stringify([...card.suitedCategories].sort());
+    const written = carried ? null : (input.writeCopy ?? fixedGuidanceCopy)({ modelId, status: card.status, work: card.work, guardrails: card.guardrails });
+    const leftOut = written?.leftOut?.length ? { leftOut: written.leftOut } : {};
+    const withhold = (reason: string) => { copy.push({ modelId, copy: "withheld", reason, ...leftOut }); };
+    const text = copyOf(carried ? before.copy : written);
     const strings = text === null ? [] : [name.vendor, text.role, ...text.cautions];
     const fault = text === null ? "copy-shape" : lintPublicCopy(name.displayName, "display-name")
       ?? strings.map((value) => lintPublicCopy(value) ?? (withheldModel(value) ? "withheld-model" : null)).find((reason) => reason !== null);
@@ -392,7 +435,7 @@ export async function buildModelGuidance(input: ModelGuidanceInput): Promise<Mod
       withhold(`copy-lint: ${fault}${word === undefined ? "" : ` (${word})`}`);
       continue;
     }
-    copy.push({ modelId, copy: carried ? "carried" : "redrafted" });
+    copy.push({ modelId, copy: carried ? "carried" : "written", ...leftOut });
     models.push({ modelId, displayName: name.displayName, vendor: name.vendor, status: card.status, role: text.role, suitedCategories: card.suitedCategories,
       guardrails: card.guardrails, cautions: text.cautions, cells: card.cells, suppressedCells: card.suppressedCells,
       guardrailFires: card.guardrailFires, evidenceRef: null });
@@ -408,34 +451,4 @@ export async function buildModelGuidance(input: ModelGuidanceInput): Promise<Mod
     // A change names only a model this release has a card for.
     changes: leadChanges(input.history).map((change) => ({ ...change, modelId: publicModelId(change.modelId) }))
       .filter(({ modelId }) => shown.has(modelId)).slice(0, CHANGE_LIMIT) } };
-}
-
-/** PRIMARY CONTROL: the most one card's draft may cost, at list price. */
-const DRAFT_BUDGET_USD = 0.05;
-const DRAFT_INSTRUCTIONS = `You write two short texts for one model's card on a public page about how a small engineering team uses models.
-
-Return one JSON object and nothing else: {"role": "one sentence, at most 120 characters: the work this model takes", "cautions": ["one to three sentences, each at most 180 characters: what a user should check"]}
-
-Rules:
-- Use only the facts below. Plain words, active voice.
-- No digits. No ranking or comparison of any kind. Do not name the model, the vendor, any tool, any file or any internal process.
-- Never write any of these, also not inside another word: ${["best", "worst", "winner", "top", "escalation", "ladder", "auction", "prompt"].join(", ")}. For work that moves to a stronger model, write "a second attempt".`;
-
-/**
- * The production drafter, on the inbox-draft row's cheap cash mount and the summaries' worker lane, with no tools. A process
- * that holds no cash key cannot use that pin, so there the same cheap mount goes through the ordinary provider choice.
- */
-export function guidanceCopyDrafter(opts: { cwd: string; settingsFile: () => string; mount: Mount; runId: string; cashReady: boolean;
-  spawn?: typeof spawnWorker }): GuidanceCopyDrafter {
-  const spawn = opts.spawn ?? benchmarkNonDispatchSpawn("feedback-summary");
-  return async (request) => {
-    const args: SpawnWorkerArgs = { cwd: opts.cwd, settingsFile: opts.settingsFile(), permissionMode: "bypassPermissions", tools: [], maxTurns: 2,
-      prompt: `${DRAFT_INSTRUCTIONS}\n\nFacts:\n- Status: ${request.status}\n- Work: ${request.suitedCategories.join(", ")}\n- Checks in force: ${request.guardrails.join(", ")}`,
-      promptTemplate: DRAFT_INSTRUCTIONS, model: opts.mount.model, effort: opts.mount.effort, maxBudgetUsd: DRAFT_BUDGET_USD, runId: opts.runId,
-      ...(opts.cashReady && opts.mount.provider !== undefined ? { mountProvider: opts.mount.provider } : {}) };
-    const result = await spawn(args);
-    if (result.notStarted) throw new WorkerNotStartedError(result.notStarted);
-    if (result.isError === true) throw new Error(`draft ended ${result.subtype}`);
-    return firstBalancedJsonObject(result.text, "role");
-  };
 }
