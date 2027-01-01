@@ -8,7 +8,7 @@ import { runStepsSync } from "#src/lib/git-push.js";
 import { hostWorktreeGit } from "#src/lib/worktree-git.js";
 import { GIT_REPO_FIXTURE_IDENTITY, gitRepo } from "#test/helpers/git-repo.js";
 // The shared run-task seam: the reach ratchet admits no new direct importer of src/run-task.ts.
-import { reapBranchesCommand, reapBranchesCommandAsync } from "#test/helpers/run-task-test.js";
+import { reapBranchesCommandAsync } from "#test/helpers/run-task-test.js";
 
 const KEPT = "refs/rmd-branch-reap/pulls";
 const reapRefs = (repo: ReturnType<typeof fixture>) =>
@@ -51,7 +51,7 @@ function fixture(t: TestContext, siblingCount = 0, addMainAncestor = false) {
   return { origin, checkout, ledgerPath: join(checkout, "ledger.ndjson"), git, commit, base, branches, open, mergedHead, closedHead };
 }
 
-function run(
+async function run(
   repo: ReturnType<typeof fixture>,
   opts: {
     open?: boolean;
@@ -109,7 +109,7 @@ function run(
     return hostWorktreeGit(repo.checkout, args, { input });
   };
   let leftovers: Record<string, number> | undefined;
-  reapBranchesCommand(["--prune"], {
+  await reapBranchesCommandAsync(["--prune"], {
     ...(opts.leftoverPullSets && {
       leftoverPullSets: opts.leftoverPullSets, onLeftoverPullSetsUpdate: (next: Record<string, number>) => { leftovers = next; },
     }),
@@ -127,9 +127,9 @@ function run(
   };
 }
 
-test("W1-T14462 criterion 1: a contained tip inherits merged or closed PR evidence", (t) => {
+test("W1-T14462 criterion 1: a contained tip inherits merged or closed PR evidence", async (t) => {
   const repo = fixture(t);
-  const result = run(repo);
+  const result = await run(repo);
   assert.equal(result.dryRun.reasons["merged-alias"], "merged_via_pr");
   assert.equal(result.dryRun.reasons["closed-alias"], "closed_via_pr");
   assert.equal(result.dryRun.reasons["unrelated-alias"], "no_pr_ever");
@@ -139,8 +139,8 @@ test("W1-T14462 criterion 1: a contained tip inherits merged or closed PR eviden
   assert.deepEqual(reapRefs(repo), [`${KEPT}/101 ${repo.mergedHead}`, `${KEPT}/102 ${repo.closedHead}`, `${KEPT}/103 ${repo.open}`]);
 });
 
-test("W1-T14462 criterion 2: open containment, guards, recent tips and live claims win", (t) => {
-  const result = run(fixture(t), { open: true });
+test("W1-T14462 criterion 2: open containment, guards, recent tips and live claims win", async (t) => {
+  const result = await run(fixture(t), { open: true });
   assert.equal(result.dryRun.reasons["shared-alias"], "open");
   assert.equal(result.dryRun.reasons["feedback-landing"], "protected");
   assert.equal(result.dryRun.reasons["recent-alias"], "merged_via_pr");
@@ -152,8 +152,8 @@ test("W1-T14462 criterion 2: open containment, guards, recent tips and live clai
   }
 });
 
-test("W1-T14462 criterion 3: containment uses one Git history walk for the branch corpus", (t) => {
-  const result = run(fixture(t, 12));
+test("W1-T14462 criterion 3: containment uses one Git history walk for the branch corpus", async (t) => {
+  const result = await run(fixture(t, 12));
   assert.equal(result.calls.filter(([cmd, verb]) => cmd === "git" && verb === "fetch").length, 1);
   const walks = result.calls.filter(([cmd, verb]) => cmd === "git" && verb === "rev-list");
   assert.equal(walks.length, 1);
@@ -162,15 +162,15 @@ test("W1-T14462 criterion 3: containment uses one Git history walk for the branc
   assert.equal(result.dryRun.reasons["sibling-11"], "merged_via_pr");
 });
 
-test("the final open-head reread protects tips when a containing PR reopens", (t) => {
-  const result = run(fixture(t), { reopened: true });
+test("the final open-head reread protects tips when a containing PR reopens", async (t) => {
+  const result = await run(fixture(t), { reopened: true });
   assert.equal(result.dryRun.reasons["shared-alias"], "merged_via_pr");
   assert.ok(result.prune.withheld_branches.includes("shared-alias"));
   assert.ok(!result.prune.deleted_branches.includes("shared-alias"));
 });
 
-test("a moved open PR head blocks containment-based pruning", (t) => {
-  const result = run(fixture(t), { reopened: true, movedOpen: true });
+test("a moved open PR head blocks containment-based pruning", async (t) => {
+  const result = await run(fixture(t), { reopened: true, movedOpen: true });
   assert.equal(result.dryRun.reasons["recent-alias"], "merged_via_pr");
   assert.ok(result.prune.withheld_branches.includes("shared-alias"));
   assert.ok(result.prune.withheld_branches.includes("closed-alias"));
@@ -179,10 +179,10 @@ test("a moved open PR head blocks containment-based pruning", (t) => {
 
 const pullWalks = (calls: readonly string[][]) => calls.filter(([cmd, verb]) => cmd === "git" && verb === "rev-list").length;
 
-test("an open PR that moves during the pass is walked again, so branches outside it are still pruned", (t) => {
+test("an open PR that moves during the pass is walked again, so branches outside it are still pruned", async (t) => {
   const repo = fixture(t);
   let head = repo.open;
-  const result = run(repo, { open: true, openHead: () => head, beforeOpenRead: (earlier) => {
+  const result = await run(repo, { open: true, openHead: () => head, beforeOpenRead: (earlier) => {
     if (earlier > 0) return;
     head = repo.commit("pushed during the pass", [repo.open]);
     repo.git(repo.origin, ["update-ref", "refs/pull/103/head", head]);
@@ -193,10 +193,10 @@ test("an open PR that moves during the pass is walked again, so branches outside
   assert.ok(result.dryRun.held_branches.includes("shared-alias"));
 });
 
-test("the second walk holds a branch that an open PR took in during the pass", (t) => {
+test("the second walk holds a branch that an open PR took in during the pass", async (t) => {
   const repo = fixture(t);
   let head = repo.open;
-  const result = run(repo, { reopened: true, openHead: () => head, beforeOpenRead: (earlier) => {
+  const result = await run(repo, { reopened: true, openHead: () => head, beforeOpenRead: (earlier) => {
     if (earlier > 0) return;
     head = repo.commit("takes in the unmerged branch", [repo.closedHead]);
     repo.git(repo.origin, ["update-ref", "refs/pull/103/head", head]);
@@ -206,23 +206,23 @@ test("the second walk holds a branch that an open PR took in during the pass", (
   assert.ok(!result.prune.deleted_branches.includes("closed-alias"));
 });
 
-test("an open PR that never settles is walked twice at most, and the row says why nothing was deleted", (t) => {
-  const result = run(fixture(t), { reopened: true, movedOpen: true });
+test("an open PR that never settles is walked twice at most, and the row says why nothing was deleted", async (t) => {
+  const result = await run(fixture(t), { reopened: true, movedOpen: true });
   assert.equal(pullWalks(result.calls), 2);
   assert.deepEqual(result.prune.deleted_branches, []);
   assert.equal(result.prune.open_pulls_moved, true);
 });
 
-test("a terminal state cannot certify a different PR head SHA", (t) => {
-  const result = run(fixture(t), { movedMerged: true });
+test("a terminal state cannot certify a different PR head SHA", async (t) => {
+  const result = await run(fixture(t), { movedMerged: true });
   assert.equal(result.dryRun.reasons["merged-alias"], "state_undetermined");
   assert.ok(result.prune.deleted_branches.includes("closed-alias"));
   assert.ok(!result.prune.deleted_branches.includes("merged-alias"));
 });
 
-test("a tip already in main is deleted while an open PR cut from later main contains it", (t) => {
+test("a tip already in main is deleted while an open PR cut from later main contains it", async (t) => {
   const repo = fixture(t, 0, true);
-  const result = run(repo, { open: true });
+  const result = await run(repo, { open: true });
   assert.equal(result.dryRun.reasons["base-alias"], "tip_in_main");
   assert.ok(result.prune.deleted_branches.includes("base-alias"));
   assert.ok(result.calls.some((call) => call.includes(`--force-with-lease=refs/heads/base-alias:${repo.base}`)));
@@ -230,7 +230,7 @@ test("a tip already in main is deleted while an open PR cut from later main cont
   assert.ok(!result.prune.deleted_branches.includes("shared-alias"));
 });
 
-test("a branch in main is kept while its tip is young, its task is claimed, or a PR is open on its name", (t) => {
+test("a branch in main is kept while its tip is young, its task is claimed, or a PR is open on its name", async (t) => {
   const young = `run-W1-T999998-1700000000000`, named = "open-feature";
   const repo = fixture(t);
   const recent = repo.commit("recent main", [repo.branches.main], new Date().toISOString());
@@ -238,7 +238,7 @@ test("a branch in main is kept while its tip is young, its task is claimed, or a
     repo.git(repo.origin, ["update-ref", `refs/heads/${name}`, sha]);
   }
   repo.git(repo.checkout, ["fetch", "--quiet", "origin"]);
-  const result = run(repo, { reopened: true });
+  const result = await run(repo, { reopened: true });
   for (const name of [young, claimedBranch, named]) {
     assert.equal(result.dryRun.reasons[name], "tip_in_main", name);
     assert.ok(result.prune.withheld_branches.includes(name), name);
@@ -246,41 +246,41 @@ test("a branch in main is kept while its tip is young, its task is claimed, or a
   }
 });
 
-test("a branch in main that gains a commit after it was judged survives the prune", (t) => {
+test("a branch in main that gains a commit after it was judged survives the prune", async (t) => {
   const repo = fixture(t, 0, true);
-  const result = run(repo, { open: true, beforePush: () =>
+  const result = await run(repo, { open: true, beforePush: () =>
     repo.git(repo.origin, ["update-ref", "refs/heads/base-alias", repo.commit("first commit of the build", [repo.base])]) });
   assert.equal(result.dryRun.reasons["base-alias"], "tip_in_main");
   assert.ok(!result.prune.deleted_branches.includes("base-alias"));
 });
 
-test("a branch in main is kept when the live claims cannot be read", (t) => {
-  const result = run(fixture(t, 0, true), { fail: "claims" });
+test("a branch in main is kept when the live claims cannot be read", async (t) => {
+  const result = await run(fixture(t, 0, true), { fail: "claims" });
   assert.equal(result.dryRun.reasons["base-alias"], "tip_in_main");
   assert.ok(result.prune.withheld_branches.includes("base-alias"));
   assert.deepEqual(result.prune.deleted_branches, []);
 });
 
-test("a stale tracking ref cannot certify that the live tip is in main", (t) => {
+test("a stale tracking ref cannot certify that the live tip is in main", async (t) => {
   const repo = fixture(t, 0, true);
   repo.git(repo.origin, ["update-ref", "refs/heads/base-alias", repo.open]);
-  const result = run(repo, { open: true });
+  const result = await run(repo, { open: true });
   assert.ok(result.prune.withheld_branches.includes("base-alias"));
   assert.ok(!result.prune.deleted_branches.includes("base-alias"));
 });
 
-test("an open PR that moves mid-pass, or an unreadable containment walk, holds only what main lacks", (t) => {
+test("an open PR that moves mid-pass, or an unreadable containment walk, holds only what main lacks", async (t) => {
   for (const opts of [{ open: true, movedOpen: true }, { open: true, fail: "fetch" }] as const) {
-    const result = run(fixture(t, 0, true), opts);
+    const result = await run(fixture(t, 0, true), opts);
     assert.equal(result.dryRun.reasons["base-alias"], "tip_in_main");
     assert.deepEqual(result.prune.deleted_branches, ["base-alias"], JSON.stringify(opts));
   }
 });
 
 for (const fail of ["shallow", "fetch", "list", "walk", "metadata", "open", "claims"] as const) {
-  test(`pruning retains contained tips when the ${fail} read fails`, (t) => {
+  test(`pruning retains contained tips when the ${fail} read fails`, async (t) => {
     const repo = fixture(t);
-    const result = run(repo, { fail });
+    const result = await run(repo, { fail });
     assert.ok(!result.calls.some(([, verb]) => verb === "push"));
     assert.ok(reapRefs(repo).every((ref) => ref.startsWith(`${KEPT}/`)), "a failed run leaves no set of its own");
   });
@@ -294,9 +294,9 @@ function leave(repo: ReturnType<typeof fixture>, id: string) {
   repo.git(repo.checkout, ["fetch", "--quiet", "--refmap=", "origin", `refs/pull/*/head:refs/rmd-branch-reap/${id}/*`]);
 }
 
-test("W1-T18002 criterion 1: a run downloads only the pull request heads that the last run did not have", (t) => {
+test("W1-T18002 criterion 1: a run downloads only the pull request heads that the last run did not have", async (t) => {
   const repo = fixture(t);
-  run(repo);
+  await run(repo);
   const { name, email } = GIT_REPO_FIXTURE_IDENTITY;
   const added = repo.git(repo.origin, ["-c", `user.name=${name}`, "-c", `user.email=${email}`,
     "commit-tree", `${repo.branches.main}^{tree}`, "-p", repo.open, "-m", "one new head"]);
@@ -307,7 +307,7 @@ test("W1-T18002 criterion 1: a run downloads only the pull request heads that th
   const saved = process.env.GIT_TRACE_PACKET;
   process.env.GIT_TRACE_PACKET = trace;
   try {
-    run(repo);
+    await run(repo);
   } finally {
     if (saved === undefined) delete process.env.GIT_TRACE_PACKET;
     else process.env.GIT_TRACE_PACKET = saved;
@@ -319,12 +319,12 @@ test("W1-T18002 criterion 1: a run downloads only the pull request heads that th
   assert.equal(reapRefs(repo).length, 4);
 });
 
-test("W1-T18002 criterion 2: a set that a stopped run left is removed once its wait is over, and the row counts it", (t) => {
+test("W1-T18002 criterion 2: a set that a stopped run left is removed once its wait is over, and the row counts it", async (t) => {
   const repo = fixture(t);
   leave(repo, OLD_SET);
   leave(repo, YOUNG_SET);
   const nowMs = Date.now();
-  const result = run(repo, { nowMs, leftoverPullSets: { [OLD_SET]: nowMs - DAY, [YOUNG_SET]: nowMs - DAY + 1 } });
+  const result = await run(repo, { nowMs, leftoverPullSets: { [OLD_SET]: nowMs - DAY, [YOUNG_SET]: nowMs - DAY + 1 } });
   assert.deepEqual(result.leftovers, { [YOUNG_SET]: nowMs - DAY + 1 });
   assert.deepEqual([...new Set(reapRefs(repo).map((ref) => ref.split("/")[2]))].sort(), [YOUNG_SET, "pulls"].sort());
   assert.equal(result.dryRun.leftover_pull_sets_removed, 1);
@@ -332,32 +332,32 @@ test("W1-T18002 criterion 2: a set that a stopped run left is removed once its w
   assert.equal(result.dryRun.leftover_pull_sets_waiting, 1);
 });
 
-test("W1-T18002 criterion 3: invariant:a-live-set-is-never-removed — a set seen for the first time waits, whatever its run is doing", (t) => {
+test("W1-T18002 criterion 3: invariant:a-live-set-is-never-removed — a set seen for the first time waits, whatever its run is doing", async (t) => {
   const repo = fixture(t);
   leave(repo, OLD_SET);
   const nowMs = Date.now();
-  const first = run(repo, { nowMs, leftoverPullSets: {} });
+  const first = await run(repo, { nowMs, leftoverPullSets: {} });
   assert.deepEqual(first.leftovers, { [OLD_SET]: nowMs });
   assert.equal(first.dryRun.leftover_pull_sets_removed, 0);
   assert.equal(reapRefs(repo).filter((ref) => ref.includes(OLD_SET)).length, 3);
   // The command line keeps nothing between runs, so it can prove no wait and removes no set.
-  const manual = run(repo, { nowMs: nowMs + 10 * DAY });
+  const manual = await run(repo, { nowMs: nowMs + 10 * DAY });
   assert.equal("leftover_pull_sets_removed" in manual.dryRun, false);
   assert.equal(reapRefs(repo).filter((ref) => ref.includes(OLD_SET)).length, 3);
 });
 
-test("W1-T18002: no set is removed before the kept copy exists, since the next fetch would download every head again", (t) => {
+test("W1-T18002: no set is removed before the kept copy exists, since the next fetch would download every head again", async (t) => {
   const repo = fixture(t);
   leave(repo, OLD_SET);
-  const result = run(repo, { fail: "fetch", leftoverPullSets: { [OLD_SET]: 0 } });
+  const result = await run(repo, { fail: "fetch", leftoverPullSets: { [OLD_SET]: 0 } });
   assert.deepEqual(result.leftovers, { [OLD_SET]: 0 });
   assert.equal(reapRefs(repo).length, 3);
 });
 
-test("W1-T18002: a removal that fails keeps the set for the next run and leaves the containment verdict standing", (t) => {
+test("W1-T18002: a removal that fails keeps the set for the next run and leaves the containment verdict standing", async (t) => {
   const repo = fixture(t);
   leave(repo, OLD_SET);
-  const result = run(repo, { fail: "leftovers", leftoverPullSets: { [OLD_SET]: 0 } });
+  const result = await run(repo, { fail: "leftovers", leftoverPullSets: { [OLD_SET]: 0 } });
   assert.deepEqual(result.leftovers, { [OLD_SET]: 0 });
   assert.equal(result.dryRun.leftover_pull_sets_removed, 0);
   assert.equal(result.dryRun.reasons["merged-alias"], "merged_via_pr");
@@ -379,10 +379,9 @@ test("W1-T18002: the wait survives a restart, and a damaged state file only star
   assert.deepEqual(readAutomaticBranchReapState(file).leftoverPullSets, {});
 });
 
-test("the sync and async Git defaults refuse an empty remote before consulting GitHub", async (t) => {
+test("the async Git default refuses an empty remote before consulting GitHub", async (t) => {
   const empty = gitRepo({ scope: t, bare: true });
   const { dir: checkout } = gitRepo({ scope: t, cloneFrom: empty.dir });
   const opts = { root: checkout, ownerRepo: { owner: "test", repo: "reaper" }, quiet: true };
-  assert.equal(reapBranchesCommand([], opts), 1);
   assert.equal(await reapBranchesCommandAsync([], opts), 1);
 });

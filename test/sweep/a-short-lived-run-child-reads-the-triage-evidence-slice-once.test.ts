@@ -122,15 +122,18 @@ test("W1-T9957: a stale triage slice snapshot falls back to the per-rotation loa
 test("W1-T9957: a failed snapshot publication preserves the old snapshot and removes its temporary file", async (t) => {
   const data = fixture(t);
   const daemon = createEscalationTriageHistoryReader({ slice });
-  const expected = await daemon(data.dir);
+  await daemon(data.dir);
   const path = snapshotPath(data.dir);
   const originalText = readFileSync(path, "utf8");
+  // Only a history that changed is published again.
+  writeFileSync(join(data.dir, "ledger.2026-10-03T00-00-00-000Z.ndjson.gz"), gzipSync(JSON.stringify(row("added")) + "\n"));
+  const expected = { rows: [row("old"), row("newer"), row("added"), row("live")] };
   const rename = fs.promises.rename;
   let publications = 0;
   fs.promises.rename = async (from, to) => {
     if (String(to) === path) {
       publications++;
-      assert.equal(JSON.parse(readFileSync(from, "utf8")).rotations.length, 2);
+      assert.equal(JSON.parse(readFileSync(from, "utf8")).rotations.length, 3);
       assert.equal(readFileSync(path, "utf8"), originalText, "readers still see the complete old file before rename");
       throw new Error("EIO: publication failed");
     }

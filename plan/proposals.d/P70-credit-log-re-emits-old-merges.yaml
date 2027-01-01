@@ -44,6 +44,8 @@
 # R170: R169's prediction held. The 66 ships it expected again are all here, with 13 whose runs started before the marker and were credited after it: 79
 # of 87 repeat R167, R168 or R169, and 8 are new. 56 ships come from runs past the new cap and nine more were credited after it, so 65 should be
 # printed to R171.
+# R171: R170's prediction held exactly. The 65 ships it expected again are all here and no other repeat is; the other 11 of the 76 are new. 43 ships
+# come from runs past the new cap and 16 more were credited after it, so 59 should be printed to R172.
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'
 status: adopted
