@@ -9,6 +9,7 @@
  * Nothing waits on this. A judge that can't be asked leaves no label, so a later pass asks again.
  */
 import { createHash } from "node:crypto";
+import { measurementData, measurementNote, type JudgedMeasurement } from "./build-measurement.js";
 import { systemClock, type Clock } from "./clock.js";
 import { evidenceAsks, evidenceBlock, lineOf, records, text, type EvidenceAsk } from "./judge-evidence.js";
 import { RISK_STOP_CHECKED_STEP } from "./ledger-carry.js";
@@ -28,6 +29,8 @@ export interface MergedRiskStop {
   inputDigest?: string;
   /** The operator's approval in the task's merged record. */
   operatorRuling?: string;
+  /** W1-T20354 — the measurement that the task's builder reported, or that its design asks for and nobody recorded. */
+  measurement?: JudgedMeasurement;
 }
 
 /** `confirmed`: main holds the fault. `false_alarm`: no finding holds. `unproven`: the judge never showed a place that
@@ -107,8 +110,10 @@ export function buildRiskStopPrompt(stop: MergedRiskStop, change: string, sha: s
     "- If you need to see code to decide, ask for it with \"need\" before you answer.",
     "",
     ...(stop.operatorRuling === undefined ? [] : [`The operator approved this task, and the approval is quoted below. ${OPERATOR_RULING_NOTE} A finding that only misses that approval is not real.`, ""]),
+    ...(stop.measurement === undefined ? [] : [measurementNote(stop.measurement), ""]),
     "---",
     ...(stop.operatorRuling === undefined ? [] : ["## The operator's recorded approval", stop.operatorRuling, ""]),
+    ...(stop.measurement?.state !== "recorded" ? [] : ["## The builder's measurement", ...measurementData(stop.measurement), ""]),
     "## Findings",
     ...stop.findings.map((f, i) => `${i + 1}. ${f}`),
     "",
@@ -149,6 +154,12 @@ export async function checkRiskStop(stop: MergedRiskStop, deps: RiskStopJudge,
   const change = renderChange(await deps.view(stop.prUrl));
   const mainSha = await deps.main.commit();
   const shown: string[] = [];
+  // W1-T20354: the measurement takes its room from the evidence, so the prompt stays within the same bound.
+  const measured = stop.measurement?.state === "recorded" ? stop.measurement : undefined;
+  const kept = measured?.text.slice(0, EVIDENCE_CHARS / 2) ?? "";
+  if (measured !== undefined && kept.length < measured.text.length) {
+    stop = { ...stop, measurement: { ...measured, text: kept, cut: `${kept.length} of ${measured.text.length}` } };
+  }
   let refusal = "";
   let partly: RiskStopVerdict | undefined;
   for (let asks = 1; asks <= maxAsks; asks++) {
@@ -163,7 +174,7 @@ export async function checkRiskStop(stop: MergedRiskStop, deps: RiskStopJudge,
     if (reply.kind === "need") {
       refusal = asks === maxAsks ? "it asked for evidence on the last ask" : "";
       for (const ask of reply.asks) {
-        const room = EVIDENCE_CHARS - shown.join("").length;
+        const room = EVIDENCE_CHARS - kept.length - shown.join("").length;
         if (room > 0) shown.push(evidenceBlock(ask, sources.get(ask.path), Math.min(room, EVIDENCE_CHARS / 2)));
       }
       continue;

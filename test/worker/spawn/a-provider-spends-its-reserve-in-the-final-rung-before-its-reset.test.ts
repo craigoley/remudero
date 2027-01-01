@@ -135,10 +135,11 @@ test("W1-T14200 criterion 2: each window is judged on its own rung, and both res
 // ── Criterion 3: every production caller judges with the one timing ─────────────────────────────
 
 const CAPABILITIES = loadMounts(mountsPath(REPO_ROOT)).capabilities!;
+CAPABILITIES.codex.economy.low = ["fixture-spark", "gpt-6-luna"];
 const CODEX_CONFIG = { claudeBin: "/unused", root: REPO_ROOT, workerProviders: { enabled: ["claude" as const, "codex" as const], reservePercent: 5 } };
 const SPARK: CodexModelInfo = {
-  id: "gpt-5.3-codex-spark",
-  displayName: "GPT-5.3-Codex-Spark",
+  id: "fixture-spark",
+  displayName: "Fixture Spark",
   defaultReasoningEffort: "low",
   supportedReasoningEfforts: [{ reasoningEffort: "low" }],
 };
