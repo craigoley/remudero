@@ -2143,14 +2143,13 @@ export function createHostHeadroomPage(
 
   /** The live file is read without yielding, so a page is filed on the tick that judged it. Archives are opened only
    *  when the ledger rotated during the hold; the read is bounded by the hold's start, and is not the history port. */
-  const runStartsSince = async (since: number): Promise<readonly HeadroomRow[]> => {
+  const runStartsSince = async (since: number): Promise<{ rows: readonly HeadroomRow[]; unread: number }> => {
     const sinceIso = clockFromMillisFn(() => since).iso();
     if (readdirSync(stateDir).some(name => (rotationStampIso(name) ?? "") >= sinceIso)) {
-      const read = await ledgerRowsFor(stateDir, { since: sinceIso, steps: ["run.start"] }, { refuseIncomplete: true });
-      if (!read.ok) throw new Error(`${read.unread.length} ledger source(s) unread`);
-      return read.rows;
+      const read = await ledgerRowsFor(stateDir, { since: sinceIso, steps: ["run.start"] });
+      return { rows: read.rows, unread: read.unread.length };
     }
-    return readFileSync(ctx.ledgerPath, "utf8").split("\n").flatMap(line => {
+    const rows = readFileSync(ctx.ledgerPath, "utf8").split("\n").flatMap(line => {
       if (!line.includes('"run.start"')) return [];
       try {
         return [JSON.parse(line) as HeadroomRow];
@@ -2159,6 +2158,7 @@ export function createHostHeadroomPage(
         return [];
       }
     });
+    return { rows, unread: 0 };
   };
 
   /** The page's own steps first: the older ones are 30 days of the ledger's commonest rows, and only stand in for holds
@@ -2224,13 +2224,15 @@ export function createHostHeadroomPage(
     // W1-T18728: the live-ledger scan runs only between passes and can miss a start, so a page first asks every source.
     let unverified = "";
     try {
-      const rows = await runStartsSince(since);
+      const { rows, unread } = await runStartsSince(since);
+      // A start in a readable source proves recovery even when another rotation cannot be read.
       const start = firstHeadroomStart(rows.filter(row => headroomAt(row) <= at), repo, since);
       if (start !== undefined) {
         if (episode !== undefined && episode.since < headroomAt(start)) episode = undefined;
         recordRecovery(since, start);
         return;
       }
+      if (unread > 0) throw new Error(`${unread} ledger source(s) unread`);
     } catch (error) {
       // An unreadable ledger is no evidence of a start: the page is still filed and says what was not checked.
       const reason = error instanceof Error ? error.message : String(error);
@@ -2304,7 +2306,8 @@ export function createHostHeadroomPage(
         if (ending === undefined) return {};
         // W1-T17047: the build that left nothing waiting may have started since the last scan. Its start is read before the hold goes.
         try {
-          const rows = await runStartsSince(Math.min(ending.since, pending?.at ?? Infinity));
+          const { rows, unread } = await runStartsSince(Math.min(ending.since, pending?.at ?? Infinity));
+          if (unread > 0) throw new Error(`${unread} ledger source(s) unread`);
           let close = recover(rows);
           if (episode === ending) close = recover(rows); // the page closed on an earlier start than this hold's own
           return close === undefined ? {} : { closing: close };
