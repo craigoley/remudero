@@ -242,6 +242,8 @@ const workerProofIo = {
 type FixPreflightRefusal = { reason: "typecheck-red" | "affected-suite-red"; detail: string };
 type FixPreflightResult = {
   unconfirmed?: string[]; healed?: string[]; reapplicable_heads?: string[]; main_paths_left_to_ci?: number; unread_head_reads?: number;
+  /** W1-T20608: how long the suites and the waiting typecheck ran side by side. */
+  typecheck_overlap_ms?: number;
 } & (
   { outcome: "passed"; suites: number } | { outcome: "skipped"; reason: string }
   | { outcome: "head-moved"; moved_head_sha: string; reason: string; suites_ran: number }
@@ -393,7 +395,8 @@ function passedFixTests(tap: string): Set<string> {
   return passed;
 }
 
-async function fixSuiteTap(root: string, suite: string, remaining: () => number, signal: AbortSignal): Promise<string> {
+async function fixSuiteTap(root: string, suite: string, remaining: () => number, signal: AbortSignal,
+  stop?: AbortSignal): Promise<string> {
   const setup = "./test/setup/tmp-hygiene.ts";
   const plain = authorTestRunnerArgs(["--test", "--test-reporter=tap", "--import", "tsx",
     ...(existsSync(join(root, setup)) ? ["--import", setup] : []), "./" + suite], [suite], undefined);
@@ -412,7 +415,7 @@ async function fixSuiteTap(root: string, suite: string, remaining: () => number,
     } });
     try {
       const result = await execFileRouted(command.file, command.args, { cwd: root, encoding: "utf8",
-        env: { ...proofChildEnv(home), NODE_V8_COVERAGE: undefined }, timeout: remaining(), killSignal: "SIGKILL" });
+        env: { ...proofChildEnv(home), NODE_V8_COVERAGE: undefined }, timeout: remaining(), killSignal: "SIGKILL", stop });
       return result.stdout;
     } catch (error) {
       const child = error as { code?: unknown; stdout?: string };
@@ -435,17 +438,55 @@ const preflightRepairLines = ({ reason, detail }: FixPreflightRefusal): string[]
       "Fix that failure now, inside the same files contract, without removing or skipping tests or weakening assertions."]),
   "End with the same FIX_OUTCOME and COMMIT_MESSAGE lines."];
 
-/** Typecheck the exact push candidate, then compare failures against a separate checkout of the start head. */
-async function checkFixRoundPreflight(worktree: string, start: string, head: string, onSuitesStart: (count: number) => void,
-  headGuard: { branch: string; startHead: string; unread: (reason: string) => void; retry: (attempt: number, reason: string) => void },
-  budgetMs?: number, scopeTypecheck?: PartialRepairTypecheck, typecheckPorts: MergedTypecheckPorts = {},
-): Promise<FixPreflightResult> {
-  // A stripped scope repair already compares the publishable tree with the worker's full candidate.
-  const typecheck = scopeTypecheck ?? await typecheckPartialRepair(worktree, head, typecheckPorts);
-  if (typecheck.outcome === "fails") return { outcome: "refused", reason: "typecheck-red", detail: typecheck.text };
-  const typecheckSkip = typecheck.outcome === "skipped" ? { outcome: "skipped" as const, reason: typecheck.reason } : undefined;
-  if (typecheckSkip && scopeTypecheck === undefined) return typecheckSkip;
+type FixPreflightHeadGuard = { branch: string; startHead: string; unread: (reason: string) => void; retry: (attempt: number, reason: string) => void };
 
+/** W1-T20608: a typecheck with no answer by then is most likely in line for memory. One that runs at once answers sooner. */
+const FIX_SUITES_OVERLAP_AFTER_MS = 30_000;
+
+/** Typecheck the exact push candidate and run its affected suites. Both must answer, and the typecheck's answer counts first. */
+async function checkFixRoundPreflight(worktree: string, start: string, head: string, onSuitesStart: (count: number) => void,
+  headGuard: FixPreflightHeadGuard, budgetMs?: number, scopeTypecheck?: PartialRepairTypecheck, typecheckPorts: MergedTypecheckPorts = {},
+  overlapAfterMs = FIX_SUITES_OVERLAP_AFTER_MS,
+): Promise<FixPreflightResult> {
+  const suitesOf = (typecheckSkip?: { outcome: "skipped"; reason: string }, stop?: AbortSignal) =>
+    checkFixRoundSuites(worktree, start, head, onSuitesStart, headGuard, budgetMs, typecheckSkip, stop);
+  const refusalOf = (typecheck: PartialRepairTypecheck) => typecheck.outcome === "fails"
+    ? { outcome: "refused" as const, reason: "typecheck-red" as const, detail: typecheck.text } : undefined;
+  const skipOf = (typecheck: PartialRepairTypecheck) => typecheck.outcome === "skipped"
+    ? { outcome: "skipped" as const, reason: typecheck.reason } : undefined;
+  // A stripped scope repair already compares the publishable tree with the worker's full candidate.
+  if (scopeTypecheck !== undefined) return refusalOf(scopeTypecheck) ?? await suitesOf(skipOf(scopeTypecheck));
+
+  const checking = typecheckPartialRepair(worktree, head, typecheckPorts);
+  let endPatience = () => {};
+  const waited = new Promise<undefined>(done => {
+    const timer = setTimeout(done, overlapAfterMs);
+    endPatience = () => clearTimeout(timer);
+  });
+  const first = await Promise.race([checking, waited]).finally(endPatience);
+  if (first !== undefined) return refusalOf(first) ?? skipOf(first) ?? await suitesOf();
+
+  const startedMs = performance.now();
+  const stop = new AbortController();
+  // Settled, never rejected here, so a stopped run has ended and removed its checkouts before the round goes on.
+  const suites = Promise.allSettled([suitesOf(undefined, stop.signal)]);
+  const sideBySide = Promise.race([Promise.allSettled([checking]), suites])
+    .then(() => ({ typecheck_overlap_ms: Math.round(performance.now() - startedMs) }));
+  const [checked] = await Promise.allSettled([checking]);
+  const answer = checked.status === "fulfilled" ? refusalOf(checked.value) ?? skipOf(checked.value) : undefined;
+  if (checked.status === "rejected" || answer !== undefined) stop.abort();
+  const [ran] = await suites;
+  if (checked.status === "rejected") throw checked.reason;
+  if (answer !== undefined) return { ...answer, ...await sideBySide };
+  if (ran.status === "rejected") throw ran.reason;
+  return { ...ran.value, ...await sideBySide };
+}
+
+/** Run the candidate's affected suites and compare failures against a separate checkout of the start head. */
+async function checkFixRoundSuites(worktree: string, start: string, head: string, onSuitesStart: (count: number) => void,
+  headGuard: FixPreflightHeadGuard, budgetMs: number | undefined, typecheckSkip: { outcome: "skipped"; reason: string } | undefined,
+  stop?: AbortSignal,
+): Promise<FixPreflightResult> {
   const require = createRequire(import.meta.url);
   // @ts-ignore The author capture module has no declaration file.
   const { AUTHOR_STEP_RUNTIME_MS } = await import("../../../scripts/lib/author-step-capture.mjs") as { AUTHOR_STEP_RUNTIME_MS: number };
@@ -456,8 +497,9 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
   const budget = budgetMs ?? Math.min(AUTHOR_STEP_RUNTIME_MS, ciAnswerMs ?? AUTHOR_STEP_RUNTIME_MS);
   const budgetReason = `affected-suite budget exhausted (${budget}ms${ciAnswerMs === budget ? ", CI's own answer time" : ""})`;
   const deadline = performance.now() + budget;
-  const signal = AbortSignal.timeout(budget);
+  const signal = AbortSignal.any([AbortSignal.timeout(budget), ...(stop ? [stop] : [])]);
   const remaining = () => {
+    stop?.throwIfAborted();
     const ms = Math.ceil(deadline - performance.now());
     if (ms <= 0) throw new Error(budgetReason);
     return ms;
@@ -524,6 +566,8 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
       }
     } catch (error) {
       // An unreadable probe supplies no new evidence and cannot clear an observed conflict.
+      // W1-T20608: a git read cut off because the typecheck decided is not an unreadable head.
+      stop?.throwIfAborted();
       unreadHeadReads++;
       headGuard.unread(String((error as Error)?.message ?? error).slice(0, 500));
     }
@@ -577,7 +621,7 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
       const moved = await movedHead();
       if (moved) return moved;
       const suiteStarted = performance.now();
-      const tap = await fixSuiteTap(candidate, suite, remaining, signal);
+      const tap = await fixSuiteTap(candidate, suite, remaining, signal, stop);
       const measuredCost = costs.get(suite);
       if (measuredCost !== undefined) overheads.push(Math.max(0, performance.now() - suiteStarted - measuredCost));
       completed = index + 1;
@@ -597,7 +641,7 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
         if (!existsSync(join(baseline, suite))) continue;
         const movedBeforeBaseline = await movedHead();
         if (movedBeforeBaseline) return movedBeforeBaseline;
-        const baseTap = await fixSuiteTap(baseline, suite, remaining, signal);
+        const baseTap = await fixSuiteTap(baseline, suite, remaining, signal, stop);
         if (!reported(baseTap, `${suite} did not report a completed test run at the ${sha === start ? "round start" : "merged main"}`)) continue;
         const passed = passedFixTests(baseTap);
         for (const failing of failingTestsFromTap(baseTap, baseline)) passed.delete(failing.title);
@@ -611,12 +655,12 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
       unconfirmed.push(suite);
       const movedBeforeRetry = await movedHead();
       if (movedBeforeRetry) return movedBeforeRetry;
-      const retryTap = await fixSuiteTap(candidate, suite, remaining, signal);
+      const retryTap = await fixSuiteTap(candidate, suite, remaining, signal, stop);
       const retryFailures = /^# tests [1-9]\d*$/m.test(retryTap) ? failingTestsFromTap(retryTap, candidate) : [];
       const confirmed = regressed.find(test => retryFailures.some(retry => retry.title === test.title && retry.fileLevel === test.fileLevel));
       if (confirmed) {
         // Replay once before refusing. A clean replay clears a transient failure.
-        const finalTap = await fixSuiteTap(candidate, suite, remaining, signal);
+        const finalTap = await fixSuiteTap(candidate, suite, remaining, signal, stop);
         if (/^# tests [1-9]\d*$/m.test(finalTap) && /^# fail 0$/m.test(finalTap) && /^# cancelled 0$/m.test(finalTap)) {
           unconfirmed.pop();
           healed.push(suite);
@@ -2781,6 +2825,8 @@ export type FixRungOptions = Parameters<RunTaskCommandHost["runFixRung"]>[0] & {
   /** Test seam for the stripped-tree typecheck and both checks' admission. */
   partialRepairTypecheck?: MergedTypecheckPorts;
   fixPreflightBudgetMs?: number;
+  /** Test seam: how long the affected suites wait for the typecheck's answer before they start beside it. */
+  fixSuitesOverlapAfterMs?: number;
   workerProofIo?: Parameters<typeof runWorkerAcceptanceProofs>[1];
   buildReproductionTree?: typeof buildBaseProofDirAsync;
   hostedProofReader?: HostedFixProofReader;
@@ -6493,7 +6539,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               { branch: opts.branch, startHead: priorHeadSha,
                 unread: reason => deps.log("fix.gate_read_error", { site, reason }),
                 retry: (attempt, reason) => deps.log("fix.gate_read_retry", { site, read: "remote_head_reapply", attempt, reason }) },
-              opts.fixPreflightBudgetMs, undefined, opts.partialRepairTypecheck);
+              opts.fixPreflightBudgetMs, undefined, opts.partialRepairTypecheck, opts.fixSuitesOverlapAfterMs);
             if (checked.outcome === "passed" && await onOriginalHead()) {
               await git(["merge", "--ff-only", "--no-edit", candidate]);
               repairedHead = candidate;
@@ -7829,7 +7875,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           unread: reason => deps.log("fix.gate_read_error", { site: "rung.preflight", read: "remote_head_reapply", round_id: roundId, reason }),
           retry: (attempt, reason) => deps.log("fix.gate_read_retry", { site: "rung.preflight", read: "remote_head_reapply", round_id: roundId, attempt, reason }) },
         opts.fixPreflightBudgetMs,
-        retainedTypecheck, opts.partialRepairTypecheck);
+        retainedTypecheck, opts.partialRepairTypecheck, opts.fixSuitesOverlapAfterMs);
       let result = await preflight(head, scopeTypecheck);
       if (heal && result.outcome === "refused") {
         const refusal = result;

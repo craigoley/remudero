@@ -703,7 +703,7 @@ export function aggregateWeeklyBurnByModelClass(
       runs: rs.length,
       turnsThisWeek: turns,
       costUsdThisWeek: round(cost),
-      shareOfWeeklyBurn: totalTurns === 0 ? 0 : turns / totalTurns,
+      shareOfWeeklyBurn: totalTurns === 0 ? 0 : round(turns / totalTurns),
     });
   }
   out.sort((a, b) => (a.model < b.model ? -1 : a.model > b.model ? 1 : 0));

@@ -86,6 +86,7 @@ export const CLI_ONLY = {
   "move-task": "operator-only pinned local Git catalogs in two repositories, plan-move branch pushes and plan pull requests in both; remote console clients do not possess these local objects",
   "pr-owner-recover": "operator-only, admin-authorized recovery of a stale host-local fix dispatch; it preserves the PR branch worktree and claim state and has no remote console mutation route",
   "pr-state": "host-local, ledger-first PR state read over the operator's ledger union, with one broker query for stale or missing fields; the remote console has no route for this host-local read",
+  "rebuild-credit": "Verifies a merged PR in the checkout's repository before writing manual completion to the configured instance ledger from the operator shell.",
   "improvement-action": "daemon-owned internal worker: executes an already persisted improvement operation only after daemon ownership, repository identity and ordinary admission checks; console routes save requests rather than executing this worker",
   "review-replay": "Refreshes a checked-in sample in the caller's local git checkout from its complete retained ledger and seeded reviewer-health projection; the remote console cannot write that checkout.",
   "cash-reconcile": "Reads a manually staged Azure cost export and the local ledger to reconcile operator billing; the remote console cannot read either host-local input.",

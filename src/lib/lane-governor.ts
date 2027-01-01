@@ -26,6 +26,7 @@ import {
   defaultShadowMemoryPorts,
   evaluateShadowMemory,
   gatherShadowInputs,
+  suiteSlotCoversOf,
   swapInCounters,
   swapInRateOf,
   type ContainerLift,
@@ -34,7 +35,7 @@ import {
   type SwapInReading,
 } from "./host-memory-shadow.js";
 import { loadLaneGovernorMode, type LaneGovernorMode } from "./policy.js";
-import { publishStaticWorkProjection, STATIC_WORK_PROJECTION_STALE_MS } from "./test-slot.js";
+import { publishStaticWorkProjection, readLiveSuiteSlots, STATIC_WORK_PROJECTION_STALE_MS, type SuiteSlotCover } from "./test-slot.js";
 
 export const LANE_TARGET_STEP = "dispatch.lane_target";
 
@@ -55,6 +56,8 @@ export interface LaneMemoryReading {
   hostMeasuredAvailableMib?: number | null;
   /** The part of that projection kept for merge checks that wait for memory; absent, none waits. */
   hostWaitingMergeMib?: number;
+  /** What that projection already counts of each running suite's slot; absent, no suite was recognised. */
+  hostSuiteSlots?: readonly SuiteSlotCover[];
   /** The part of that projection taken off for things that could not be measured. Absent under memory pressure, where a start
    *  waits whatever that margin is, and while this reader has not measured the host's swap-in. */
   hostMarginMib?: number;
@@ -587,7 +590,7 @@ function readLaneSwapIn(read: ShadowMemoryPorts["readFile"], nowMs: number, stal
  * Whether the host is pressed is judged with this reader's own swap-in sample; unmeasured, it counts as pressed.
  */
 export function readLaneMemory(root: string, overrides: Partial<ShadowMemoryPorts> = {}): LaneMemoryReading {
-  const base = { ...defaultShadowMemoryPorts(), ...overrides };
+  const base = { ...defaultShadowMemoryPorts(), readSuiteSlots: () => readLiveSuiteSlots(), ...overrides };
   const ports: ShadowMemoryPorts = {
     ...base,
     writeFile: () => {},
@@ -599,7 +602,7 @@ export function readLaneMemory(root: string, overrides: Partial<ShadowMemoryPort
   // The class modes only decide whether gathering may refuse an unqualified enforce; this reading enforces nothing.
   const policy: HostMemoryBudgetPolicy = { ...ports.policy(), mode: "shadow", classModes: {} };
   const inputs = gatherShadowInputs({ workerClass: "implement", root, estimateMib: 0 }, ports, policy);
-  const { numbers } = evaluateShadowMemory(inputs, policy);
+  const { numbers } = evaluateShadowMemory(inputs, policy), suiteSlots = suiteSlotCoversOf(inputs);
   const swapIn = readLaneSwapIn(base.readFile, base.clock.now(), policy.staleReadingMs);
   const pressed = "unmeasured" in swapIn || evaluateShadowMemory({ ...inputs, swapIn }, policy).reasons.some((reason) => reason === "psi" || reason === "swap-in" || reason === "container-ceiling");
   const perLaneMib = ports.estimate("implement");
@@ -628,6 +631,7 @@ export function readLaneMemory(root: string, overrides: Partial<ShadowMemoryPort
     hostBaseAvailableMib: numbers.projectedAvailableMib,
     hostMeasuredAvailableMib: numbers.memAvailableMib,
     ...(numbers.staticWorkWaitingMib === undefined ? {} : { hostWaitingMergeMib: numbers.staticWorkWaitingMib }),
+    ...(suiteSlots.length === 0 ? {} : { hostSuiteSlots: suiteSlots }),
     ...(pressed ? {} : { hostMarginMib: numbers.marginMib }),
     hostReserveMib: numbers.hostReserveMib,
     perLaneMib,
@@ -738,7 +742,7 @@ export function publishSharedHostMemory(reading: LaneMemoryReading | { unread: s
   // waiter's peak itself.
   const availableMib = reading.hostBaseAvailableMib + (reading.hostWaitingMergeMib ?? 0);
   publishStaticWorkProjection(availableMib, atMs, dir, undefined,
-    reading.hostMarginMib === undefined ? undefined : availableMib + reading.hostMarginMib - reading.hostReserveMib);
+    reading.hostMarginMib === undefined ? undefined : availableMib + reading.hostMarginMib - reading.hostReserveMib, reading.hostSuiteSlots);
   publishedSharedHostMemory = {
     atMs,
     availableMib: reading.hostBaseAvailableMib,
