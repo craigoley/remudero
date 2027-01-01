@@ -22,7 +22,7 @@ import { DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type ReviewDispatchPr,
 type Row = Record<string, unknown>;
 
 const NOW = Date.now();
-const LADDER = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol", "gpt-5.6-sol", "gpt-5.5"];
+const LADDER = ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"];
 const DIVERGED = "gpt-6.2-sol";
 const incidentId = (model: string): string => `reviewer-model-divergence-${model}`;
 const PR_URL = "https://github.com/o/r/pull/21342";
@@ -54,7 +54,7 @@ function calibrated(ledgerPath: string, over: { incident?: string; metric?: stri
 }
 
 /** A Codex app-server that lists the Sol ladder, whole by default, with plenty of headroom. */
-function appServer(listed: readonly string[] = LADDER) {
+function appServer(listed: readonly string[] = [...LADDER, "fixture-unmapped"]) {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
   const proc = Object.assign(new EventEmitter(), { stdin, stdout, stderr: new PassThrough(), kill: () => true });
@@ -185,7 +185,7 @@ test("W1-T16314 criterion 1: an auctioned review skips the diverged Codex model 
   const whole = await spawn(root, { excludeProviders: ["claude"] }, 40);
   assert.equal(whole.provider, "claude");
   assert.deepEqual(codexDecision(whole)?.mappedCandidates, []);
-  assert.deepEqual(codexDecision(whole)?.refusedModels?.map((r) => r.incidentId), LADDER.slice(0, 4).map(incidentId));
+  assert.deepEqual(codexDecision(whole)?.refusedModels?.map((r) => r.incidentId), LADDER.map(incidentId));
   assert.equal(whole.assignment.routing.decision?.considered.find((c) => c.provider === "codex")?.failureKind, undefined,
     "a refused ladder is not a failed probe");
   openIncidents(stateDir);
@@ -335,8 +335,8 @@ test("W1-T19913 criterion 3: a refused model's status row reads back divergence-
 });
 
 test("W1-T19913 criterion 4: a model the ladder never maps still reads unmapped on its option and as a bypass", async (t) => {
-  const { decision } = await incidentCapacity(t, "gpt-5.5");
-  const option = decision.options.find((o) => o.id === "gpt-5.5");
+  const { decision } = await incidentCapacity(t, "fixture-unmapped");
+  const option = decision.options.find((o) => o.id === "fixture-unmapped");
   assert.ok(option);
   assert.equal(option.reason, "unmapped");
   assert.equal(option.mapped, false);
