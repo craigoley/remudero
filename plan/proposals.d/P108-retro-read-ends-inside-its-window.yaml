@@ -38,6 +38,10 @@
 # 1 January, 18.0 hours behind (R169: 21.7). Weekly burn again counts exactly 200 runs, and nothing was repaired (DR-18(i)).
 # Forecast: the next marker is near 14:45Z on 2026-12-31. The reach was at least 18.0 hours here and 21.7 at R169, so a retro that starts before about
 # 08:45Z on 1 January should be safe, and one that starts after about 12:25Z should expect a loss.
+# R171: the start was not lost. The marker is 2026-12-31T14:44:52Z, the earliest run printed started at 15:00:15Z, and this pass started at 06:12Z on
+# 1 January, 15.5 hours behind (R170: 18.0). Weekly burn again counts exactly 200 runs, and nothing was repaired (DR-18(i)).
+# Forecast: the next marker is near 18:21Z on 2026-12-31, so a retro that starts before about 12:20Z on 1 January should be safe, and one that
+# starts after about 16:00Z should expect a loss.
 id: P108
 title: 'The retro''s bounded ledger read can end inside its own window, and the marker then moves past runs it never saw'
 status: open

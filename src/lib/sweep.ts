@@ -6260,13 +6260,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         }
 
         control?.onBranchClaim?.();
+        const timed = <T>(stage: string, run: () => T): T => timedFixStage(log, undefined, pr, stage, run);
         const dispatchNowMs = nowMsImpl();
         worktreePath = join(worktreesDir(config), `sweep-${task.id}-${dispatchNowMs}`);
         // W1-T12537: the run lane's lock, before the add, so another run's start-up prune keeps it.
         mkdirSync(worktreePath, { recursive: true });
         writeRunLock(worktreePath, runLockRecord({ pid: process.pid, run_id: runId, startedAt: clockFromMillisFn(() => dispatchNowMs).iso() }));
         try {
-          const recoveredHead = await createFixRungWorktree(repoDir, worktreePath, realBranch);
+          const recoveredHead = await timed("round-checkout", () => createFixRungWorktree(repoDir, worktreePath, realBranch));
           if (recoveredHead) {
             log("sweep.fix.checkout_recovered", {
               pr_number: pr.prNumber,
@@ -6293,15 +6294,16 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           }
           throw e;
         }
-        const birthWorktreeSnapshot = captureWorktreeSnapshotViaGit(worktreePath);
+        const birthWorktreeSnapshot = timed("round-birth-snapshot", () => captureWorktreeSnapshotViaGit(worktreePath));
 
         // W1-T4073: the contract this round is built from is the plan AT THE PR HEAD, resolved against the checkout just made (its objects are local) — never `plan`, which is the
         // daemon's boot snapshot. Everything below (prompt, scope guard, harness commit) reads it.
         if (resolveTaskContractAtHeadImpl && fixRungWantsHeadContract(pr)) {
           let resolved: PlanCriteriaAtHeadResult | undefined;
           let resolveError: string | undefined;
+          const contractTaskId = pr.taskId;
           try {
-            resolved = await resolveTaskContractAtHeadImpl(pr.prUrl, pr.taskId, worktreePath);
+            resolved = await timed("round-head-contract", () => resolveTaskContractAtHeadImpl(pr.prUrl, contractTaskId, worktreePath));
           } catch (e) {
             // A throwing resolver is exactly as unreadable as one returning `undefined`; the message rides into the stand-down reason so the ledger names WHICH it was.
             resolveError = `resolver threw: ${String((e as Error)?.message ?? e)}`;
@@ -6356,13 +6358,13 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         // as prior partial work. Best-effort: a ledger or ref that cannot be read leaves the prompt as before.
         let priorPartialWork: PriorPartialWork | undefined;
         try {
-          priorPartialWork = readPreservedOwnerPatchImpl({
+          priorPartialWork = timed("round-prior-work", () => readPreservedOwnerPatchImpl({
             repoDir,
             prNumber: pr.prNumber,
             headSha: pr.headSha,
             ledgerLines: readLedgerLines(ledgerPath), // ledger-read-intent: live
             onUnreadable: (why) => log("sweep.fix.prior_partial_work_unreadable", { pr_number: pr.prNumber, task_id: task.id, head_sha: pr.headSha, ...why }),
-          });
+          }));
         } catch (e) {
           log("sweep.fix.prior_partial_work_unreadable", {
             pr_number: pr.prNumber, task_id: task.id, head_sha: pr.headSha,
@@ -26190,7 +26192,7 @@ export interface FixDispatchChildPorts {
 export type FixDispatchRecheckPorts = Pick<FixDispatchChildPorts,
   "readLivePr" | "readTask" | "hold" | "readMergeFacts" | "log" | "stageClock" | "readLiveCiRun">;
 
-/** W1-T13427: runs one step before the fix child's admission and writes its sweep.fix.prepare_timing row, also when the step throws. */
+/** W1-T13427: runs one step on the way to a fix round's worker and writes its sweep.fix.prepare_timing row, also when the step throws. */
 export function timedFixStage<T>(
   log: FixDispatchChildPorts["log"], stageClock: (() => number) | undefined,
   pr: { prNumber: number; headSha: string }, stage: string, run: () => T,
@@ -44413,43 +44415,59 @@ export function createEscalationTriageHistoryReader(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") lastLoad.snapshotError = reason;
     }
   };
-  const snapshotContents = (stats: ReadonlyMap<string, string>, parts: ReadonlyMap<string, TriageSliceRotationRead>): string | undefined => {
-    const rotations: TriageSliceSnapshotRotation[] = [];
-    for (const [archive, key] of stats) {
-      const hit = parts.get(archive);
-      if (hit?.key !== key || statKey(archive) !== key) return undefined;
-      const [size, mtimeMs] = key.split(":").map(Number);
-      rotations.push({ name: basename(archive), size: size!, mtimeMs: mtimeMs!, read: hit.read,
-        ...(slice.strictFileIdentity ? { key } : {}) });
-    }
-    return JSON.stringify({ schema: 1, holder: identity.holder, reducerVersion: durableDigest.reducerVersion, rotations });
+  const snapshotHead = (): string =>
+    `{"schema":1,"holder":${JSON.stringify(identity.holder)},"reducerVersion":${JSON.stringify(durableDigest.reducerVersion)},"rotations":[`;
+  /** One rotation's JSON in the snapshot, or undefined when its file is no longer the one its rows were kept from. */
+  const snapshotRotation = (archive: string, key: string, parts: ReadonlyMap<string, TriageSliceRotationRead>): string | undefined => {
+    const hit = parts.get(archive);
+    if (hit?.key !== key || statKey(archive) !== key) return undefined;
+    const [size, mtimeMs] = key.split(":").map(Number);
+    return JSON.stringify({ name: basename(archive), size: size!, mtimeMs: mtimeMs!, read: hit.read,
+      ...(slice.strictFileIdentity ? { key } : {}) } satisfies TriageSliceSnapshotRotation);
+  };
+  /** Whether the snapshot this reader last read or wrote already holds exactly these rotations. */
+  const snapshotHolds = (stateDir: string, stats: ReadonlyMap<string, string>): boolean => {
+    const prior = snapshotKeys.get(stateDir);
+    return prior?.size === stats.size && [...stats].every(([archive, key]) => prior.get(archive) === key);
   };
   const publishCurrentSnapshot = (stateDir: string, parts: ReadonlyMap<string, TriageSliceRotationRead>): void => {
     if (parts.size === 0) return;
-    const prior = snapshotKeys.get(stateDir);
     const stats = new Map([...parts].map(([archive, { key }]) => [archive, key]));
-    if (prior?.size === stats.size && [...stats].every(([archive, key]) => prior.get(archive) === key)) return;
+    if (snapshotHolds(stateDir, stats)) return;
     try {
-      const content = snapshotContents(stats, parts);
-      if (content === undefined) return;
+      const rotations = [...stats].map(([archive, key]) => snapshotRotation(archive, key, parts));
+      if (rotations.includes(undefined)) return;
       const path = snapshotPath(stateDir);
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-      writeAtomic(path, content, { mode: 0o600 });
+      writeAtomic(path, `${snapshotHead()}${rotations.join(",")}]}`, { mode: 0o600 });
       snapshotKeys.set(stateDir, stats);
     } catch (error) {
       const reason = String(error);
       lastLoad.snapshotError = reason;
     }
   };
+  /** Writes one rotation at a time, so the loop runs between two of them: as one string, a full history held it for seconds. */
   const writeSnapshot = async (stateDir: string, stats: Map<string, string>): Promise<void> => {
-    if (!slice.sharedSnapshot) return;
+    if (!slice.sharedSnapshot || (stats.size > 0 && snapshotHolds(stateDir, stats))) return;
     const path = snapshotPath(stateDir);
     const temp = `${path}.${randomUUID()}.tmp`;
     try {
-      const content = snapshotContents(stats, kept);
-      if (content === undefined) return;
       await fs.promises.mkdir(dirname(path), { recursive: true, mode: 0o700 });
-      await fs.promises.writeFile(temp, content, { flag: "wx", mode: 0o600, flush: true });
+      const file = await fs.promises.open(temp, "wx", 0o600);
+      try {
+        await file.writeFile(snapshotHead());
+        let separator = "";
+        for (const [archive, key] of stats) {
+          const rotation = snapshotRotation(archive, key, kept);
+          if (rotation === undefined) return;
+          await file.writeFile(separator + rotation);
+          separator = ",";
+        }
+        await file.writeFile("]}");
+        await file.sync();
+      } finally {
+        await file.close();
+      }
       await fs.promises.rename(temp, path);
       snapshotKeys.set(stateDir, stats);
     } catch (error) {

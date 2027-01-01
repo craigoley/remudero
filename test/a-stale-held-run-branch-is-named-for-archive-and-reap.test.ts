@@ -16,7 +16,7 @@ import { runStepsSync } from "#src/lib/git-push.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { loadPolicy } from "#src/lib/policy.js";
-import { reapBranchesCommand } from "#src/run-task.js";
+import { reapBranchesCommandAsync } from "#src/run-task.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const NOW = Date.parse("2026-11-01T13:00:00Z");
@@ -94,9 +94,8 @@ test("a reap pass ledgers the stale held run branch in shadow and deletes nothin
   const { mkdtempSync, readFileSync, rmSync } = await import("node:fs");
   const { tmpdir } = await import("node:os");
   const { join } = await import("node:path");
-  const { reapBranchesCommand } = await import("#src/run-task.js");
   const { RMD_TMP_PREFIX } = await import("#src/lib/tmp.js");
-  const pass = (claims: string, liveSha = "b2b2b2") => {
+  const pass = async (claims: string, liveSha = "b2b2b2") => {
     const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}reap-hygiene-`));
     const ledgerPath = join(dir, "ledger.ndjson");
     const calls: string[][] = [];
@@ -113,21 +112,21 @@ test("a reap pass ledgers the stale held run branch in shadow and deletes nothin
     const realLog = console.log;
     console.log = () => {};
     try {
-      reapBranchesCommand([], { exec, ledgerPath, clock: { now: () => NOW }, loadPlan: () => ({ tasks: [{ id: "W1-T5" }] }) as never });
+      await reapBranchesCommandAsync([], { exec, ledgerPath, clock: { now: () => NOW }, loadPlan: () => ({ tasks: [{ id: "W1-T5" }] }) as never });
     } finally { console.log = realLog; }
     const rows = readFileSync(ledgerPath, "utf8").trim().split("\n").map((l) => JSON.parse(l));
     rmSync(dir, { recursive: true, force: true });
     return { row: rows.find((r) => r.step === "branch_reap.hygiene_shadow"), calls };
   };
-  const { row, calls } = pass("");
+  const { row, calls } = await pass("");
   assert.equal(row?.mode, "shadow");
   assert.equal(row.claims_read, true);
   assert.equal(row.would_reap, 1);
   assert.equal(row.orphan_unshipped_stale, 1);
   assert.deepEqual(row.candidates, [{ name: "run-W1-T5-1700000000000", sha: "b2b2b2", reason: "orphan_unshipped_stale", age_days: 30 }]);
   assert.ok(!calls.some((c) => c.includes("--delete") || c.includes("update-ref")), "shadow deletes and archives nothing");
-  assert.equal(pass("ff\trefs/rmd-dispatch/W1-T5\n").row?.would_reap, 0, "a live dispatch claim keeps the branch");
-  assert.equal(pass("", "c3c3c3").row?.would_reap, 0, "a live remote sha past the local tracking tip names nothing");
+  assert.equal((await pass("ff\trefs/rmd-dispatch/W1-T5\n")).row?.would_reap, 0, "a live dispatch claim keeps the branch");
+  assert.equal((await pass("", "c3c3c3")).row?.would_reap, 0, "a live remote sha past the local tracking tip names nothing");
 });
 
 test("an unreadable dispatch-claim listing names nothing and ledgers why", async () => {
@@ -149,7 +148,7 @@ const ATOMIC_PUSH = ["git", "push", "--atomic", `--force-with-lease=refs/heads/$
   `${SHA}:refs/rmd-recovery/reaped/${BRANCH}/${SHA}`, `:refs/heads/${BRANCH}`];
 
 /** One reap pass over a corpus holding one stale unshipped run branch (30 days, no PR, tip not in main). */
-function pass(rest: string[], opts: { armed?: boolean; root?: string; pushFails?: boolean; openPullMoves?: boolean } = {}) {
+async function pass(rest: string[], opts: { armed?: boolean; root?: string; pushFails?: boolean; openPullMoves?: boolean } = {}) {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}reap-act-`));
   const ledgerPath = join(dir, "ledger.ndjson");
   const calls: string[][] = [];
@@ -173,7 +172,7 @@ function pass(rest: string[], opts: { armed?: boolean; root?: string; pushFails?
   console.log = (...a: unknown[]) => { out.push(a.join(" ")); };
   console.error = (...a: unknown[]) => { out.push(a.join(" ")); };
   try {
-    reapBranchesCommand(rest, { exec, ledgerPath, clock: { now: () => NOW }, loadPlan: () => ({ tasks: [{ id: "W1-T5" }] }) as never,
+    await reapBranchesCommandAsync(rest, { exec, ledgerPath, clock: { now: () => NOW }, loadPlan: () => ({ tasks: [{ id: "W1-T5" }] }) as never,
       ...(opts.root ? { root: opts.root } : {}), ...(opts.armed !== undefined ? { armStaleBranchArchive: opts.armed } : {}) });
   } finally {
     console.log = realLog;
@@ -189,8 +188,8 @@ function pass(rest: string[], opts: { armed?: boolean; root?: string; pushFails?
   };
 }
 
-test("armed, a stale held branch is archived and deleted in ONE atomic push leased on its sha", () => {
-  const { archived, shadow, pushes, out } = pass(["--archive-stale"], { armed: true });
+test("armed, a stale held branch is archived and deleted in ONE atomic push leased on its sha", async () => {
+  const { archived, shadow, pushes, out } = await pass(["--archive-stale"], { armed: true });
   assert.deepEqual(pushes, [ATOMIC_PUSH]);
   assert.equal(archived?.mode, "act");
   assert.deepEqual(archived.archived, [{ name: BRANCH, sha: SHA, reason: "orphan_unshipped_stale",
@@ -203,14 +202,14 @@ test("armed, a stale held branch is archived and deleted in ONE atomic push leas
   assert.ok(out.includes(`  restore: git fetch origin ${ref}:${ref} && git push origin ${ref}:refs/heads/${BRANCH}`));
 });
 
-test("a stale held branch is archived although an unrelated open PR moved during the pass", () => {
-  const { archived, pushes } = pass(["--archive-stale"], { armed: true, openPullMoves: true });
+test("a stale held branch is archived although an unrelated open PR moved during the pass", async () => {
+  const { archived, pushes } = await pass(["--archive-stale"], { armed: true, openPullMoves: true });
   assert.deepEqual(pushes, [ATOMIC_PUSH]);
   assert.deepEqual([archived.would_reap, archived.withheld, archived.open_pulls_moved], [1, 0, false]);
 });
 
-test("unarmed, the stale held branch is only ledgered in shadow and nothing is pushed", () => {
-  for (const run of [pass(["--archive-stale"], { armed: false }), pass([], { armed: true })]) {
+test("unarmed, the stale held branch is only ledgered in shadow and nothing is pushed", async () => {
+  for (const run of [await pass(["--archive-stale"], { armed: false }), await pass([], { armed: true })]) {
     assert.deepEqual(run.pushes, []);
     assert.equal(run.archived, undefined);
     assert.equal(run.shadow?.mode, "shadow");
@@ -218,8 +217,8 @@ test("unarmed, the stale held branch is only ledgered in shadow and nothing is p
   }
 });
 
-test("a failed archive push is ledgered as failed and its branch is kept", () => {
-  const { archived, pushes } = pass(["--archive-stale"], { armed: true, pushFails: true });
+test("a failed archive push is ledgered as failed and its branch is kept", async () => {
+  const { archived, pushes } = await pass(["--archive-stale"], { armed: true, pushFails: true });
   assert.deepEqual(pushes, [ATOMIC_PUSH]);
   assert.deepEqual(archived.archived, []);
   assert.equal(archived.failed.length, 1);
@@ -239,7 +238,7 @@ test("the stale-hold archive cap holds: 25 pushes per pass and the rest counted 
   assert.deepEqual(outcome.archived.map((a) => a.name), candidates.slice(0, 25).map((c) => c.name));
 });
 
-test("the committed sweep.armStaleBranchArchive row is armed (operator ruling 2026-11-23), read from the checkout's policy", () => {
+test("the committed sweep.armStaleBranchArchive row is armed (operator ruling 2026-11-23), read from the checkout's policy", async () => {
   const policy = loadPolicy(join(REPO_ROOT, "plan", "policy.yaml"));
   assert.equal(policy.values.sweep.armStaleBranchArchive, true);
   assert.equal(policy.origin["sweep.armStaleBranchArchive"]?.kind, "net-new");
@@ -249,13 +248,13 @@ test("the committed sweep.armStaleBranchArchive row is armed (operator ruling 20
     mkdirSync(join(root, "plan"));
     const yaml = readFileSync(join(REPO_ROOT, "plan", "policy.yaml"), "utf8");
     writeFileSync(join(root, "plan", "policy.yaml"), yaml);
-    assert.deepEqual(pass(["--archive-stale"], { root }).pushes, [ATOMIC_PUSH], "the committed row (true) arms it");
+    assert.deepEqual((await pass(["--archive-stale"], { root })).pushes, [ATOMIC_PUSH], "the committed row (true) arms it");
     const shadowYaml = yaml.replace(/(armStaleBranchArchive:\n\s+value: )true/, "$1false");
     assert.notEqual(shadowYaml, yaml);
     writeFileSync(join(root, "plan", "policy.yaml"), shadowYaml);
-    assert.deepEqual(pass(["--archive-stale"], { root }).pushes, [], "flipping the row off leaves it in shadow");
+    assert.deepEqual((await pass(["--archive-stale"], { root })).pushes, [], "flipping the row off leaves it in shadow");
     rmSync(join(root, "plan", "policy.yaml"));
-    const unreadable = pass(["--archive-stale"], { root });
+    const unreadable = await pass(["--archive-stale"], { root });
     assert.deepEqual(unreadable.pushes, [], "an unreadable policy fails closed to shadow");
     assert.ok(unreadable.out.some((l) => l.includes("plan/policy.yaml could not be read")));
   } finally {
@@ -307,11 +306,11 @@ test("against a real remote, the leased atomic push archives and deletes togethe
 const wipeBranch = (n: number) => `run-wt-sbx-1-170000000000${n}`;
 const wipeRun = (n: number) => wipeBranch(n).slice(4);
 
-function wipeDispositionPass(opts: {
+async function wipePass(opts: {
   armed?: boolean | "absent"; indices?: number[]; measured?: number[]; states?: Record<number, string>;
   freshStates?: Record<number, string>; moved?: number; leaseFails?: number; closeFails?: number;
   readFails?: boolean; listFails?: boolean; malformed?: boolean; duplicatePr?: boolean; staleArchive?: boolean;
-  async?: boolean; freshSha?: number; listEmpty?: number; unreadablePolicy?: boolean; rest?: string[];
+  freshSha?: number; listEmpty?: number; unreadablePolicy?: boolean; rest?: string[];
 } = {}) {
   const dir = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}wipe-disposition-`));
   const indices = opts.indices ?? [1, 2, 3];
@@ -371,20 +370,12 @@ function wipeDispositionPass(opts: {
       closes: calls.filter((c) => c[0] === "gh" && c[1] === "pr" && c[2] === "close"),
       pushes: calls.filter((c) => c[1] === "push") };
   };
-  if (opts.async) return import("#src/run-task.js").then(async ({ reapBranchesCommandAsync }) => {
-    try { await reapBranchesCommandAsync(opts.rest ?? ["--prune", "--archive-stale"], options); return finish(); }
-    finally { rmSync(dir, { recursive: true, force: true }); }
-  });
-  try { reapBranchesCommand(opts.rest ?? ["--prune", "--archive-stale"], options); return finish(); }
+  try { await reapBranchesCommandAsync(opts.rest ?? ["--prune", "--archive-stale"], options); return finish(); }
   finally { rmSync(dir, { recursive: true, force: true }); }
 }
 
-// The sync pass has a sync result; the async option additionally exercises the daemon's ledger reader.
-const wipePass = (opts: Parameters<typeof wipeDispositionPass>[0] = {}) =>
-  wipeDispositionPass(opts) as Exclude<ReturnType<typeof wipeDispositionPass>, Promise<unknown>>;
-
-test("the armed disposition closes only a PR whose attempt a pair row measured, after a fresh state read", () => {
-  const { calls, closes, pushes, act } = wipePass({ armed: true, measured: [1, 2] });
+test("the armed disposition closes only a PR whose attempt a pair row measured, after a fresh state read", async () => {
+  const { calls, closes, pushes, act } = await wipePass({ armed: true, measured: [1, 2] });
   assert.deepEqual(act.closed, [101, 102]);
   assert.deepEqual(act.archived.map((a: { name: string }) => a.name), [wipeBranch(1), wipeBranch(2)]);
   assert.equal(closes.length, 2);
@@ -396,51 +387,51 @@ test("the armed disposition closes only a PR whose attempt a pair row measured, 
     assert.ok(calls[read].includes("Cache-Control: no-cache"));
     assert.match(closes[n - 1].at(-1)!, new RegExp(`${wipeRun(1)}, ${wipeRun(2)}`));
   }
-  const stale = wipePass({ armed: true, indices: [1, 2], freshStates: { 1: "merged" } });
+  const stale = await wipePass({ armed: true, indices: [1, 2], freshStates: { 1: "merged" } });
   assert.deepEqual(stale.act.failed.map((f: { name: string }) => f.name), [wipeBranch(1)]);
   assert.deepEqual(stale.act.closed, [102], "one stale PR does not block the next attempt");
   assert.deepEqual(stale.act.archived.map((a: { name: string }) => a.name), [wipeBranch(2)]);
 });
 
-test("the armed disposition never closes or deletes an unmeasured attempt", () => {
+test("the armed disposition never closes or deletes an unmeasured attempt", async () => {
   for (const armed of [false, true]) for (const state of ["open", "closed", "none", "merged"]) {
-    const run = wipePass({ armed, measured: [1], indices: [1, 2], states: { 2: state }, staleArchive: true,
+    const run = await wipePass({ armed, measured: [1], indices: [1, 2], states: { 2: state }, staleArchive: true,
       rest: armed ? ["--prune", "--archive-stale"] : ["--archive-stale"] });
     assert.equal(run.shadow.unmeasured, 1);
     assert.ok(run.pushes.every((c) => !c.some((arg) => arg.includes(wipeBranch(2)))));
     assert.ok(run.closes.every((c) => !c.some((arg) => arg.endsWith("/102"))));
     assert.deepEqual(run.act?.archived.map((a: { name: string }) => a.name) ?? [], armed ? [wipeBranch(1)] : []);
   }
-  const failedRead = wipePass({ armed: true, readFails: true });
+  const failedRead = await wipePass({ armed: true, readFails: true });
   assert.equal(failedRead.shadow.measured, 0);
   assert.match(failedRead.shadow.pair_read_error, /pair rows unavailable/);
   assert.deepEqual([failedRead.closes, failedRead.pushes, failedRead.act.archived], [[], [], []]);
 });
 
 test("the armed disposition disposes at most two attempts per pass", async () => {
-  const first = await wipeDispositionPass({ armed: true, indices: [1, 2, 3, 4, 5], async: true });
+  const first = await wipePass({ armed: true, indices: [1, 2, 3, 4, 5] });
   assert.equal(first.act.capped, 3);
   assert.deepEqual(first.act.archived.map((a: { name: string }) => a.name), [wipeBranch(1), wipeBranch(2)]);
   assert.equal(first.closes.length, 2);
   assert.equal(first.pushes.length, 2);
-  const next = wipePass({ armed: true, indices: [3, 4, 5] });
+  const next = await wipePass({ armed: true, indices: [3, 4, 5] });
   assert.equal(next.act.capped, 1);
   assert.deepEqual(next.act.archived.map((a: { name: string }) => a.name), [wipeBranch(3), wipeBranch(4)]);
-  const failed = wipePass({ armed: true, indices: [1, 2, 3], moved: 1 });
+  const failed = await wipePass({ armed: true, indices: [1, 2, 3], moved: 1 });
   assert.equal(failed.act.capped, 1);
   assert.deepEqual(failed.act.closed, [102]);
   assert.deepEqual(failed.act.failed.map((f: { name: string }) => f.name), [wipeBranch(1)]);
 });
 
 test("a disposed attempt tip is archived under refs/rmd-recovery/reaped before its branch is deleted", async () => {
-  const { pushes, act } = wipePass({ armed: true, indices: [1, 2], states: { 1: "closed", 2: "none" } });
+  const { pushes, act } = await wipePass({ armed: true, indices: [1, 2], states: { 1: "closed", 2: "none" } });
   for (const n of [1, 2]) {
     assert.deepEqual(pushes[n - 1], ["git", "push", "--atomic", `--force-with-lease=refs/heads/${wipeBranch(n)}:s${n}`,
       "origin", `s${n}:refs/rmd-recovery/reaped/${wipeBranch(n)}/s${n}`, `:refs/heads/${wipeBranch(n)}`]);
   }
   assert.deepEqual(act.archived.map((a: { reason: string }) => a.reason), ["wipe_test_measured", "wipe_test_measured"]);
   assert.deepEqual(act.closed, [], "closed PRs and attempts with no PR need no close");
-  const refused = wipePass({ armed: true, indices: [1, 2], leaseFails: 1 });
+  const refused = await wipePass({ armed: true, indices: [1, 2], leaseFails: 1 });
   assert.deepEqual(refused.act.archived.map((a: { name: string }) => a.name), [wipeBranch(2)]);
   assert.match(refused.act.failed[0].error, /lease rejected/);
   const { planMeasuredWipeTestAttemptDisposition } = await import("#src/lib/wipe-test.js");
@@ -476,17 +467,17 @@ test("a disposed attempt tip is archived under refs/rmd-recovery/reaped before i
   } finally { work.cleanup(); origin.cleanup(); }
 });
 
-test("the wipe-test attempt disposition is off by default and ledgers only the shadow", () => {
+test("the wipe-test attempt disposition is off by default and ledgers only the shadow", async () => {
   const policy = loadPolicy(join(REPO_ROOT, "plan", "policy.yaml"));
   assert.equal(policy.values.sweep.armWipeTestAttemptDisposition, false);
   assert.equal(policy.origin["sweep.armWipeTestAttemptDisposition"].kind, "net-new");
   for (const armed of [false, "absent"] as const) {
-    const run = wipePass({ armed, indices: [1, 2], staleArchive: true });
+    const run = await wipePass({ armed, indices: [1, 2], staleArchive: true });
     assert.deepEqual(run.rows.filter((r) => r.step.startsWith("wipe_test.")).map((r) => r.step), ["wipe_test.attempt_shadow"]);
     assert.equal(run.shadow.measured, 2);
     assert.deepEqual([run.closes, run.pushes], [[], []]);
     for (const measured of [[], [1]]) {
-      const ordinary = wipePass({ armed, indices: [1], measured, states: { 1: "closed" }, staleArchive: true });
+      const ordinary = await wipePass({ armed, indices: [1], measured, states: { 1: "closed" }, staleArchive: true });
       assert.deepEqual(ordinary.closes, []);
       assert.deepEqual(ordinary.rows.filter((r) => r.step.startsWith("wipe_test.")).map((r) => r.step), ["wipe_test.attempt_shadow"]);
       assert.deepEqual(ordinary.rows.find((r) => r.step === "branch_reap.pruned")?.deleted_branches, [wipeBranch(1)],
@@ -496,20 +487,20 @@ test("the wipe-test attempt disposition is off by default and ledgers only the s
     }
   }
   for (const opts of [{ unreadablePolicy: true }, { rest: [] }]) {
-    const run = wipePass({ armed: true, ...opts });
+    const run = await wipePass({ armed: true, ...opts });
     assert.equal(run.act, undefined);
     assert.deepEqual([run.closes, run.pushes], [[], []]);
   }
 });
 
-test("a refused measured attempt records its cause and preserves the next attempt's disposition", () => {
+test("a refused measured attempt records its cause and preserves the next attempt's disposition", async () => {
   for (const opts of [{ moved: 1 }, { closeFails: 1 }, { freshStates: { 1: "closed" } }, { freshSha: 1 }, { listEmpty: 1 }]) {
-    const run = wipePass({ armed: true, indices: [1, 2], ...opts });
+    const run = await wipePass({ armed: true, indices: [1, 2], ...opts });
     assert.deepEqual(run.act.failed.map((f: { name: string }) => f.name), [wipeBranch(1)]);
     assert.deepEqual(run.act.archived.map((a: { name: string }) => a.name), [wipeBranch(2)]);
   }
   for (const opts of [{ listFails: true }, { malformed: true }, { duplicatePr: true }]) {
-    const run = wipePass({ armed: true, indices: [1], ...opts });
+    const run = await wipePass({ armed: true, indices: [1], ...opts });
     assert.equal(run.act.failed.length, 1);
     assert.deepEqual([run.closes, run.pushes, run.act.archived], [[], [], []]);
   }

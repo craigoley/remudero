@@ -24,6 +24,7 @@
 # each one. The classifier has not shipped.
 # R170: four more merges that name a task are in neither ship list (#25966, #25967, #25969, #25970), beside 8 new gathered ships. The classifier has not
 # shipped.
+# R171: one more merge that names a task is in neither ship list (W1-T20513, #25990), beside 11 new gathered ships. The classifier has not shipped.
 id: P65
 title: 'Classify merges by changed files, because the run lane is no longer the whole shipping surface'
 status: open

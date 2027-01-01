@@ -157,7 +157,7 @@ test("a failing command rejects with what it printed", async () => {
 });
 
 /** An origin with one commit, a serving clone of it with a fresh install, and an empty gens dir. */
-function slotsFixture(lockReclaim?: StaleLockReclaimOptions): { origin: ReturnType<typeof gitRepo>; serving: ReturnType<typeof gitRepo>; gensDir: string; steps: Array<{ step: string; extra?: Record<string, unknown> }>; prepare: (activeDir: string) => Promise<{ dir: string; sha: string; deps?: string }> } {
+function slotsFixture(lockReclaim?: StaleLockReclaimOptions): { origin: ReturnType<typeof gitRepo>; serving: ReturnType<typeof gitRepo>; gensDir: string; calls: string[]; steps: Array<{ step: string; extra?: Record<string, unknown> }>; prepare: ReturnType<typeof createSlotPreparer> } {
   const origin = gitRepo({ kind: "slots-origin" });
   writeFileSync(join(origin.dir, "package.json"), '{"name":"slot"}\n');
   writeFileSync(join(origin.dir, "package-lock.json"), "lock-1");
@@ -170,8 +170,9 @@ function slotsFixture(lockReclaim?: StaleLockReclaimOptions): { origin: ReturnTy
   writeFileSync(installHashMarkerPath(serving.dir), hashInstallInputs(serving.dir));
   const gensDir = join(mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}gens-`)), "gens");
   const steps: Array<{ step: string; extra?: Record<string, unknown> }> = [];
-  const prepare = createSlotPreparer({ repoDir: serving.dir, gensDir, run: recordingRun([]), log: (step, extra) => steps.push({ step, extra }), lockReclaim });
-  return { origin, serving, gensDir, steps, prepare };
+  const calls: string[] = [];
+  const prepare = createSlotPreparer({ repoDir: serving.dir, gensDir, run: recordingRun(calls), log: (step, extra) => steps.push({ step, extra }), lockReclaim });
+  return { origin, serving, gensDir, calls, steps, prepare };
 }
 
 function bump(origin: ReturnType<typeof gitRepo>, version: string): string {
@@ -179,6 +180,56 @@ function bump(origin: ReturnType<typeof gitRepo>, version: string): string {
   origin.git("commit", "--quiet", "-am", `v${version}`);
   return origin.git("rev-parse", "HEAD");
 }
+
+test("W1-T20525 criterion 1: a named target sha is checked out and reported after main advances", async () => {
+  const { origin, serving, steps, calls, prepare } = slotsFixture();
+  const target = bump(origin, "2");
+  const newest = bump(origin, "3");
+  const first = await prepare(serving.dir, target);
+  assert.equal(first.sha, target);
+  assert.equal(serving.git("-C", first.dir, "rev-parse", "HEAD"), target);
+  assert.equal(readFileSync(join(first.dir, "VERSION"), "utf8"), "2\n");
+  assert.equal(serving.git("rev-parse", "refs/remotes/origin/main"), newest, "main was still fetched");
+  assert.equal(steps.find((s) => s.step === "serve.slot_prepare")?.extra?.sha, target);
+  writeFileSync(join(first.dir, "VERSION"), "local edit");
+  bump(origin, "4");
+  const reused = await prepare(serving.dir, target.toUpperCase());
+  assert.equal(reused.dir, first.dir);
+  assert.equal(reused.sha, target);
+  assert.equal(serving.git("-C", reused.dir, "rev-parse", "HEAD"), target);
+  assert.equal(readFileSync(join(reused.dir, "VERSION"), "utf8"), "2\n");
+  assert.ok(calls.some((c) => c.includes(`checkout --quiet --detach --force ${target}`)));
+  assert.ok(calls.some((c) => c.includes(`reset --quiet --hard ${target}`)));
+});
+
+test("W1-T20525 criterion 2: a malformed or unresolvable target sha rejects before any checkout", async () => {
+  const { origin, serving, calls, prepare } = slotsFixture();
+  const target = bump(origin, "2");
+  const slot = await prepare(serving.dir);
+  writeFileSync(join(slot.dir, "VERSION"), "keep local edit");
+  bump(origin, "3");
+  const malformed = ["", "main", "HEAD", target.slice(0, 12), `${target}0`, "g".repeat(40), `${target}\n`, "--help"];
+  for (const bad of [...malformed, "0".repeat(40), origin.git("rev-parse", "HEAD:VERSION")]) {
+    calls.length = 0;
+    await assert.rejects(prepare(serving.dir, bad), malformed.includes(bad) ? /target sha.*40-hex/i : /rev-parse.*failed/);
+    assert.ok(!calls.some((c) => / checkout | reset | worktree add /.test(c)), `no checkout for ${JSON.stringify(bad)}`);
+    assert.equal(serving.git("-C", slot.dir, "rev-parse", "HEAD"), slot.sha);
+    assert.equal(readFileSync(join(slot.dir, "VERSION"), "utf8"), "keep local edit");
+  }
+  assert.ok(calls.some((c) => c.includes(" fetch ")), "an unresolvable full sha still fetches before resolving");
+});
+
+test("W1-T20525 criterion 3: a preparer with no target still checks out origin's newest main", async () => {
+  const { origin, serving, prepare } = slotsFixture();
+  const firstSha = bump(origin, "2");
+  const first = await prepare(serving.dir);
+  assert.equal(first.sha, firstSha);
+  const newest = bump(origin, "3");
+  const second = await prepare(first.dir);
+  assert.equal(second.sha, newest);
+  assert.equal(serving.git("-C", second.dir, "rev-parse", "HEAD"), newest);
+  assert.equal(readFileSync(join(second.dir, "VERSION"), "utf8"), "3\n");
+});
 
 test("a slot whose git link points at a pruned admin dir is recreated and the prepare succeeds", async () => {
   const { origin, serving, gensDir, steps, prepare } = slotsFixture();

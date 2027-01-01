@@ -215,7 +215,7 @@ import { headWriteHeldByReview, headWriteHoldMessage, recordBranchUpdate, type B
 import { inspectCapabilityDecision, replayCapabilityDecisions, compareCapabilityReplays,
   loadCapabilityInspectionSource, readInspectionJson } from "./lib/capability-inspection.js";
 import { revisionedRead, type ReadGeneration } from "./lib/read-plane.js";
-import { fixRoundClaimId, mergedRiskStops, type ClosedPrFact } from "./lib/sweep.js";
+import { fixRoundClaimId, mergedRiskStops, commandVerbsAddedByDiff, isVerbRegistrationPath, type ClosedPrFact } from "./lib/sweep.js";
 import { reportReviewPhase, trackInboxDraftBatch } from "./lib/sweep.js";
 import { LANDING_REVIEW_KIND, trackInFlightReview } from "./lib/sweep.js";
 import {
@@ -1206,6 +1206,7 @@ import {
   evaluateRetroTrigger,
   gatherRuns,
   loadMastMapping,
+  markerForPublishedGather,
   mineFollowups,
   mineGitLogCitations,
   mineLedgerCitations,
@@ -1226,6 +1227,8 @@ import {
   readRetroLedgerNdjson,
   retroLedgerWindowSince,
   retroLedgerScopeNote,
+  retroCreditsForPass,
+  retroRunWindow,
   reportRetroLedgerTruncation,
   escalateRetroPublicationFailure,
   retireSettledFollowups,
@@ -1634,7 +1637,6 @@ import { reapGitObjectsAsync, runRepositoryMaintenance, maintenanceStores, activ
  *  daemon's own checkout is reaped beside the managed one. */
 export const OBJECT_REAP_CONTRACT_VERSION = "2";
 import { deriveTaskClass } from "./lib/task-class.js";
-import { guardZeroStreakRecord } from "./lib/retro-closure.js";
 import {
   buildDispatchValueContext,
   costOfDelayReadyRow,
@@ -1740,7 +1742,6 @@ import {
   runWipeTestPair,
   type WipeTestRunTask,
   readWipeTestPairRowsAsync,
-  WIPE_TEST_PAIR_STEP,
   classifyWipeTestAttemptRefs,
   planMeasuredWipeTestAttemptDisposition,
   type WipeTestMergedState,
@@ -1774,6 +1775,7 @@ import {
   defaultAsyncProofSpawner,
   nameFilteredOutcome,
   grepProofTargetKindAt,
+  grepProofTargetNamesNoFile,
   type GrepProofTargetReader,
   resolveNameFilteredCandidates,
   execWhitelistedProof,
@@ -13408,7 +13410,7 @@ function pullCoversTip(state: string | undefined, headSha: string | undefined, t
   return state === "open" || headSha === undefined || headSha === tip;
 }
 
-/** PER-HEAD PR STATE, for exactly the branches a bulk paginated walk answered `"none"` for (W1-T2246 design (i)). The bulk walk (`reapBranchesCommand`
+/** PER-HEAD PR STATE, for exactly the branches a bulk paginated walk answered `"none"` for (W1-T2246 design (i)). The bulk walk (`reapBranchesSteps`
  * below) reads `pulls?state=all` in date-descending pages capped at 8 (800 rows) — cheap for the corpus as a whole, but an old PR outside that window reads
  * identically to a branch that never had one. GitHub's `head` filter answers "every PR (any state) whose head is THIS branch" directly, so a single call
  * per candidate proves the branch's own history rather than trusting how far the bulk walk got. REPORTS ITS OWN COMPLETENESS: a failed call, or a response
@@ -13506,7 +13508,7 @@ export type ReapBranchesOpts = {
   /** W1-T6590: the plan this tick already parsed for `root`; when it answers, `loadPlan` is never called. */
   plan?: () => Plan | undefined;
   loadPlan?: (path: string) => Plan;
-  /** W1-T13325: may answer with a promise, which only an async driver awaits; the sync command keeps the sync default. */
+  /** Overrides the async driver's merge-credit reader. */
   readMergeCreditedTaskIds?: (path: string, opts: { candidates: string[] }) => MergeCreditRead | Promise<MergeCreditRead>;
   /** Overrides the merge-credit and handoff-receipt source. `ledgerPath` remains the optional report sink. */
   creditLedgerPath?: string;
@@ -13535,8 +13537,7 @@ export type ReapBranchesOpts = {
   clock?: Pick<Clock, "now">;
   /** Overrides `sweep.armStaleBranchArchive`, read from `<root>/plan/policy.yaml` only when `--archive-stale` asks. */
   armStaleBranchArchive?: boolean;
-  /** W1-T15571: the `wipetest.pair` rows under a ledger directory, for the wipe-test attempt shadow. May answer with a
-   *  promise, which only the async driver awaits; the CLI's sync command reads them itself, so both write one row. */
+  /** W1-T15571: the `wipetest.pair` rows under a ledger directory, for the wipe-test attempt shadow. */
   readWipeTestPairRows?: (stateDir: string) => Array<Record<string, unknown>> | Promise<Array<Record<string, unknown>>>;
 };
 
@@ -13550,16 +13551,10 @@ function readBranchReapArm(checkoutRoot: string,
   }
 }
 
-export function reapBranchesCommand(rest: string[], opts: ReapBranchesOpts = {}): number {
-  return runStepsSync(reapBranchesSteps(rest, {
-    ...opts,
-    readWipeTestPairRows: opts.readWipeTestPairRows ?? ((dir) => readLedgerUnionRecordsSync(dir, { step: WIPE_TEST_PAIR_STEP }).rows),
-  }, hostWorktreeGit));
-}
-
 export function reapBranchesCommandAsync(rest: string[], opts: ReapBranchesOpts = {}): Promise<number> {
   return runStepsAsync(reapBranchesSteps(rest, {
     ...opts,
+    readCredit: opts.readMergeCreditedTaskIds ?? readMergeCreditedTaskIdsAsync,
     readWipeTestPairRows: opts.readWipeTestPairRows ?? readWipeTestPairRowsAsync,
   }, hostWorktreeGitAsync, branchReapExec(opts.root ?? repoRoot)));
 }
@@ -13572,7 +13567,9 @@ function branchReapExec(root: string): BranchReapExec {
 
 function* reapBranchesSteps(
   rest: string[],
-  opts: ReapBranchesOpts & Required<Pick<ReapBranchesOpts, "readWipeTestPairRows">>,
+  opts: ReapBranchesOpts & Required<Pick<ReapBranchesOpts, "readWipeTestPairRows">> & {
+    readCredit: NonNullable<ReapBranchesOpts["readMergeCreditedTaskIds"]>;
+  },
   gitLeaf: typeof hostWorktreeGit | typeof hostWorktreeGitAsync,
   asyncExec?: BranchReapExec,
 ): Steps<number> {
@@ -13640,8 +13637,8 @@ function* reapBranchesSteps(
       }
       if (creditPath !== undefined) {
         try {
-          const readCredit = opts.readMergeCreditedTaskIds ?? readMergeCreditedTaskIds, readFrom = creditPath;
-          const creditRead = yield* step(() => readCredit(readFrom, { candidates }));
+          const readFrom = creditPath;
+          const creditRead = yield* step(() => opts.readCredit(readFrom, { candidates }));
           creditedTaskIds = creditRead.credited;
           creditReadSucceeded = true;
         } catch (err) {
@@ -18738,6 +18735,7 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
     // impl-DO: the CALL-SITE check needs to know whether a module already exists, and the linter
     // is pure — so the predicate is supplied here, the one place holding a real checkout to ask.
     opts.moduleExists = (rel: string) => existsSync(join(codeRoot, rel));
+    opts.grepProofTargetKind = filedGrepTargetKindAt(codeRoot);
     opts.localRepoName = localRepoName;
     opts.knownRepos = knownRepos;
     // W1-T9292: an unminted id BLOCKS only on a task this diff adds; one already on the base, every one in a whole-plan
@@ -18812,7 +18810,7 @@ export async function lintPlanCommand(rest: string[], deps: LintPlanStatusDeps =
     let { violations: lintViolations } = lintTask(task, opts);
     // W1-T18630: main's copy is held to the rules its edited copy is held to. Without the design-contract flag a finding
     // main already carries read as this edit's own, and an edit that only ended a hold was refused.
-    const baseLintOpts: LintOpts = { moduleExists: opts.moduleExists, knownRepos, requireDesignInvariantDeclaration: opts.requireDesignInvariantDeclaration };
+    const baseLintOpts: LintOpts = { moduleExists: opts.moduleExists, grepProofTargetKind: opts.grepProofTargetKind, knownRepos, requireDesignInvariantDeclaration: opts.requireDesignInvariantDeclaration };
     // W1-T3814: a plan-only filing is allowed to carry inherited diagnostics, but a newly added
     // or newly warned shard must not auto-merge with shared-proof, call-site, or proof-scope
     // findings. Compare the same task at the base ref; an absent base record fails closed rather
@@ -20314,6 +20312,8 @@ interface RetroTriggerContext {
   policy: Policy;
   records: ReturnType<typeof parseLedger>;
   runs: ReturnType<typeof gatherRuns>;
+  deferredRunIds: ReadonlySet<string>;
+  creditedKeys: ReadonlySet<string>;
   taskIdsWithRuns: Set<string>;
   github: ShippedGithub;
   lastAttempt: RetroAttemptRecord | undefined;
@@ -20341,6 +20341,8 @@ function retroTriggerPrelude(
   // merge with no worker run still counts); this branch supplies the SINGLE PARSE and
   // `followupsPending`, which the caller below reads and which exists nowhere on main.
   const runs = gatherRuns(records);
+  const { deferredRunIds } = retroRunWindow(runs, marker?.ts);
+  const creditedKeys = new Set(marker?.credited_keys);
   const taskIdsWithRuns = new Set(runs.map((r) => r.taskId));
 
   const backoffPolicy = retroBackoffPolicyFor(policy);
@@ -20362,7 +20364,8 @@ function retroTriggerPrelude(
     if (!backoff.eligible) {
       const cached = github.cachedMerged?.();
       if (cached !== undefined) {
-        const cachedCount = shippedSince(runs, marker?.ts, { ...cached, mergedCommits: () => commits }).shipped.length + runlessMergesEarly.length;
+        const cachedShipped = shippedSince(runs, marker?.ts, { ...cached, mergedCommits: () => commits }).shipped;
+        const cachedCount = retroCreditsForPass(cachedShipped, deferredRunIds, creditedKeys).length + runlessMergesEarly.length;
         if (cachedCount > mergesProxy) { mergesProxy = cachedCount; basis = "cached-shipped-plus-runless"; }
         backoff = evaluateRetroBackoff(lastAttempt, mergesProxy, marker?.ts, now, backoffPolicy);
       }
@@ -20372,7 +20375,7 @@ function retroTriggerPrelude(
       return { decided: undefined };
     }
   }
-  return { ledgerPath, marker, policy, records, runs, taskIdsWithRuns, github, lastAttempt, backoffPolicy };
+  return { ledgerPath, marker, policy, records, runs, deferredRunIds, creditedKeys, taskIdsWithRuns, github, lastAttempt, backoffPolicy };
 }
 
 /** The GitHub-backed rest of {@link retroTriggerCheckAsync}, given the probe's answer (`undefined` when GitHub is usable):
@@ -20412,7 +20415,7 @@ function retroTriggerProbeDeclined(now: Date, ctx: RetroTriggerContext, githubUn
 function retroTriggerDecide(now: Date, ctx: RetroTriggerContext, shipped: ShippedRecord[]): RetroTriggerDecision | undefined {
   const { marker, policy, records, taskIdsWithRuns, github } = ctx;
   const runlessMerges = runlessMergesSince(github.mergedCommits?.() ?? [], marker?.ts, taskIdsWithRuns);
-  const mergesSinceMarker = shipped.length + runlessMerges.length;
+  const mergesSinceMarker = retroCreditsForPass(shipped, ctx.deferredRunIds, ctx.creditedKeys).length + runlessMerges.length;
   // A stale hint can open the refreshed read, never a retry. Shared by both trigger paths.
   const backoff = evaluateRetroBackoff(ctx.lastAttempt, mergesSinceMarker, marker?.ts, now, ctx.backoffPolicy);
   if (!backoff.eligible) {
@@ -22693,6 +22696,7 @@ async function retroCommand(
     followupLedgerNdjson,
     learningsMd,
     sinceTs: marker?.ts,
+    creditedKeys: new Set(marker?.credited_keys),
     learningsAtMarker: marker?.learnings_count,
     github,
     mastMapping,
@@ -22958,13 +22962,8 @@ async function retroCommand(
   // remainder to the next one, and stamping `now()` would jump past runs this pass never read.
   const markerForThisGather = (nowIso: string): RetroDraft["marker"] => {
     const priorTs = marker?.ts;
-    return {
-      ts: gather.consumedThroughTs && (priorTs === undefined || gather.consumedThroughTs > priorTs) ? gather.consumedThroughTs : nowIso,
-      learnings_count: gather.learningsNow,
-      runs_seen: gather.totalRuns,
-      mast_category_counts: gather.mast.byCategory,
-      guard_zero_streak: guardZeroStreakRecord(gather.guardFireCounts),
-    };
+    const ts = gather.consumedThroughTs && (priorTs === undefined || gather.consumedThroughTs > priorTs) ? gather.consumedThroughTs : nowIso;
+    return markerForPublishedGather(gather, ts);
   };
   let resumedDraft: RetroDraft | undefined;
   try {
@@ -24380,7 +24379,7 @@ function readAvailableMibBounded(
  * DAG logic over GitHub-derived status; it STOPS ON ANY BLOCK (v1); it is headroom-aware and bounded. See lib/drain.ts for the loop; this only wires the
  * real defaults. */
 
-/** Bounded page walk — same shape and bound `reapBranchesCommand`'s own `state=all` read already
+/** Bounded page walk — same shape and bound `reapBranchesSteps`' own `state=all` read already
  *  uses (8 pages, 100/page = 800 rows), never a per-branch lookup. */
 const RUN_BRANCH_CLOSED_PR_MAX_PAGES = 8;
 
@@ -30621,8 +30620,31 @@ export function commitWorkerEdits(
     candidates: changed.filter((path) => !pathIsUnderDeclaredSurface(path, declaredPaths)),
     baseTracked: () => runGit(["ls-tree", "-r", "--name-only", "-z", "HEAD", "--", "test/"]).split("\0").filter(Boolean),
   }).admitted;
-  const registrationChanges = declaredPaths.every(isInPlanScope) ? [] :
-    readRegistrationChanges(repoDir, changed.filter((path) => !pathIsUnderDeclaredSurface(path, declaredPaths)), undefined, runGit, options.priorHeadSha);
+  const registrationPaths = changed.filter((path) => !pathIsUnderDeclaredSurface(path, declaredPaths));
+  let registrationChanges = declaredPaths.every(isInPlanScope) ? [] :
+    readRegistrationChanges(repoDir, registrationPaths, undefined, runGit, options.priorHeadSha);
+  if (registrationChanges.some((change) => isVerbRegistrationPath(change.path) && change.before !== change.after)) {
+    if (!pathIsUnderDeclaredSurface("src/run-task.ts", declaredPaths)) {
+      registrationChanges = registrationChanges.map((change) => isVerbRegistrationPath(change.path)
+        ? { ...change, error: "PR verb evidence unreadable: src/run-task.ts is outside the declared commit surface" }
+        : change);
+    } else try {
+      const head = options.priorHeadSha ?? "HEAD";
+      const base = runGit(["merge-base", "origin/main", head]).trim();
+      const beforeCommands = runGit(["show", `${base}:src/run-task.ts`]);
+      const afterCommands = readFileSync(join(repoDir, "src/run-task.ts"), "utf8");
+      const prAddedVerbs = commandVerbsAddedByDiff(beforeCommands, afterCommands);
+      registrationChanges = registrationChanges.map((change) => isVerbRegistrationPath(change.path)
+        ? prAddedVerbs === undefined
+          ? { ...change, error: "PR verb evidence unreadable: COMMANDS in src/run-task.ts has a row with no name" }
+          : { ...change, prAddedVerbs }
+        : change);
+    } catch (error) {
+      registrationChanges = registrationChanges.map((change) => isVerbRegistrationPath(change.path)
+        ? { ...change, error: `PR verb evidence unreadable: ${String(error)}` }
+        : change);
+    }
+  }
   const admittedRegistrations = registrationChanges.filter(isAdditiveRegistrationChange).map((change) => change.path);
   const declared = changed.filter((path) => pathIsUnderDeclaredSurface(path, declaredPaths) ||
     regenerable.includes(path) || proofMatchedTests.includes(path) || admittedTests.includes(path) || computedPlacementTests.has(path) ||
@@ -32379,7 +32401,7 @@ function* automaticBranchReapSteps(
       runId,
       creditLedgerPath: ledgerPath,
       // W1-T13325: the scan that keeps durable digests and loads rotations off the loop.
-      readMergeCreditedTaskIds: readMergeCreditedTaskIdsAsync,
+      readCredit: readMergeCreditedTaskIdsAsync,
       // W1-T15571: the wipe-test attempt shadow reads pair rows off the loop too.
       readWipeTestPairRows: readWipeTestPairRowsAsync,
       ...(opts.clock ? { clock: opts.clock } : {}),
@@ -34179,6 +34201,7 @@ async function triageCommandLocked(
         // W1-T20001: an alarm of core's own rules needs more than a task that existed before it fired.
         + alarmTriageNote(entry.origin, readSreLaneStore(join(config.root, "state"))[entry.origin.replace(/^incident#/, "")]?.finding)
         + (feedbackHome.destination === undefined || view !== undefined ? "" : "\nThis feedback is host-private. Never create or copy its file in this public worktree. A proposal adds exactly one new public task file, with origin: feedback#" + feedbackId + ".")
+        + triageFilingRulesNote()
         + architectFilingNote(view, source),
       log,
       run: async function triageRound(prompt, attempt, previous, askedAgain = false): Promise<TriageRound> {
@@ -34239,6 +34262,7 @@ async function triageCommandLocked(
         ...lintFiledTasks(worktreePath, reservedIds, {
           taskRepoOwner: owner,
           newMonolithIds: newMonolithIdsAgainstBase(worktreePath),
+          grepProofTargetKind: filedGrepTargetKindAt(entryRoot),
           ...(view === undefined ? {} : { localRepoName: repo }),
         }),
         ...(changedTaskLint ? planLintRelintViolations(changedTaskLint, reservedIds) : []),
@@ -34644,6 +34668,21 @@ async function publicViewUnchanged(view: ArchitectPublicView): Promise<boolean> 
   const head = (await hostWorktreeGitAsync(view.worktreePath, ["rev-parse", "HEAD"])).trim();
   const status = (await hostWorktreeGitAsync(view.worktreePath, ["status", "--porcelain", "--untracked-files=all"])).trim();
   return head === view.commit && status === "";
+}
+
+/** W1-T20491: the two rules that exhausted a triage relint loop, told before the first draft. */
+export function triageFilingRulesNote(): string {
+  return "\n\nTWO FILING RULES THAT REFUSED EARLIER DRAFTS: (1) every task's design declares `INVARIANT <slug>: <statement>` " +
+    "for each prior behaviour it must keep, or `NO-INVARIANTS: <reason>`; a design with neither is refused. " +
+    "(2) a `grep:` proof reads `grep: <pattern> in <path>`; an extensionless name such as Dockerfile is " +
+    "accepted only when that file already exists, so prove a new one with `unit test: <test title>`. " +
+    "Never create a source file to satisfy a proof.";
+}
+
+/** W1-T20491: a filing's extensionless `grep:` target is read from the code checkout. A dotted one keeps the linter's own
+ * reading, because it may be a file the filed task creates: judging it as absent refused every such filing. */
+export function filedGrepTargetKindAt(codeRoot: string): GrepProofTargetReader {
+  return (path) => (grepProofTargetNamesNoFile(path) === undefined ? undefined : grepProofTargetKindAt(codeRoot, path));
 }
 
 /** The worker's instructions for a lane in the plan destination. Empty for today's lane. `source` is the copy of the
@@ -43247,7 +43286,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   // A daemon-owned check-proof reserves host memory for itself while it runs (250-290 MB measured 2026-10-10).
   // W1-T15792: host memory admits it before that reservation opens.
   ["check-proof", (rest) => runCheckProofAdmitted(() => checkProofCommand(rest, {}, usageOf("check-proof")))],
-  ["reap-branches", (rest) => reapBranchesCommand(rest)],
+  ["reap-branches", async (rest) => await reapBranchesCommandAsync(rest)],
   ["ledger-grep", (rest) => ledgerGrepCommand(rest, { usage: usageOf("ledger-grep"), commandSyntax: commandSyntax("ledger-grep") })],
   ["inspect", (rest) => rest[0] === "selected-registry-shadow"
     ? selectedRegistryShadowMain(rest.slice(1)) : dispatchReadOnlyInspection(rest, inspectionTaskPlan)],
@@ -43911,7 +43950,7 @@ export { assertVerbScanAgreesWithRegistry };
 
 // The W1-T447 guard list, the branch-citation scan and the reverse-drift planner MOVED to
 // ./lib/branch-reaper.ts. Re-exported here so every existing import path keeps working unchanged --
-// this extraction is a move, never an interface change. `reapBranchesCommand` stays above: it calls
+// this extraction preserves the guard import paths. `reapBranchesSteps` stays above: it calls
 // repoRoot/resolveOwnerRepo/unknownArgError/commandSyntax, which the moved region touches zero times.
 export {
   DECLARED_BRANCH_GUARDS,
