@@ -17,7 +17,9 @@
  * Node builtins only, so it loads directly under Node's type stripping.
  */
 import type { SpawnSyncOptionsWithStringEncoding, SpawnSyncReturns } from "node:child_process";
-import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync } from "node:fs";
+import {
+  appendFileSync, closeSync, existsSync, fstatSync, mkdirSync, openSync, readFileSync, readSync, readdirSync, realpathSync, renameSync, statSync, writeFileSync,
+} from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
 /** The buildinfo's file name inside a checkout's git directory. */
@@ -43,13 +45,50 @@ export const TYPECHECK_WARM_PEAK_MIN_ROWS = 50;
 const TYPECHECK_WARM_PEAK_WINDOW = 200;
 const TYPECHECK_PEAK_TAIL_BYTES = 8 * 1024 ** 2;
 
-/** The warm peak a warm check names to its headroom admission (W1-T14145): the p95 of the last
- *  {@link TYPECHECK_WARM_PEAK_WINDOW} measured warm typecheck.peak rows in the ledger's bounded tail. With fewer than
- *  {@link TYPECHECK_WARM_PEAK_MIN_ROWS}, or no readable ledger, it is {@link TYPECHECK_COLD_PEAK_BYTES} (fail closed). */
-export function learnedTypecheckWarmPeakBytes(ledgerPath: string): number {
+/** The recent warm peaks beside a ledger, one typecheck.peak row per line. A busy ledger's bounded tail covers minutes and
+ *  holds a handful of checks, so a peak learned from it alone never reached {@link TYPECHECK_WARM_PEAK_MIN_ROWS}. */
+export function typecheckWarmPeaksPath(ledgerPath: string): string {
+  return join(dirname(ledgerPath), "cache", "typecheck-warm-peaks.ndjson");
+}
+
+/** The peak of a line that is one measured warm check, else undefined: a torn, foreign, cold or "unknown" row names none. */
+function measuredWarmPeak(line: string): number | undefined {
+  if (!line.includes('"typecheck.peak"')) return undefined;
+  try {
+    const row = JSON.parse(line) as Partial<TypecheckPeakRow>;
+    const peak = row.peak_rss_bytes;
+    return row.step === "typecheck.peak" && row.warm === true && typeof peak === "number" && Number.isSafeInteger(peak) && peak > 0
+      ? peak : undefined;
+  } catch {
+    // A torn or foreign line names no peak; it is skipped like an "unknown" one.
+    return undefined;
+  }
+}
+
+/** Keep a measured warm check's row for the next checks to learn from. A failure costs the next check that row, never this one. */
+export function keepTypecheckWarmPeak(ledgerPath: string, row: TypecheckPeakRow): void {
+  const line = JSON.stringify({ step: row.step, entry: row.entry, warm: row.warm, peak_rss_bytes: row.peak_rss_bytes });
+  if (measuredWarmPeak(line) === undefined) return;
+  const path = typecheckWarmPeaksPath(ledgerPath);
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    appendFileSync(path, `${line}\n`);
+    const lines = readFileSync(path, "utf8").split("\n").filter(Boolean);
+    if (lines.length <= 2 * TYPECHECK_WARM_PEAK_WINDOW) return;
+    const next = `${path}.${process.pid}.tmp`;
+    writeFileSync(next, `${lines.slice(-TYPECHECK_WARM_PEAK_WINDOW).join("\n")}\n`);
+    renameSync(next, path);
+  } catch (error) {
+    // The ledger already holds the row; only the learned peak waits for a later one.
+    process.stderr.write(`typecheck: a warm peak could not be kept for later checks (${String(error)})\n`);
+  }
+}
+
+/** The measured warm peaks in the last {@link TYPECHECK_PEAK_TAIL_BYTES} of `path`, oldest first; an absent or unreadable file has none. */
+function warmPeaksIn(path: string): number[] {
   let text: string;
   try {
-    const fd = openSync(ledgerPath, "r");
+    const fd = openSync(path, "r");
     try {
       const size = fstatSync(fd).size, length = Math.min(size, TYPECHECK_PEAK_TAIL_BYTES);
       const buffer = Buffer.alloc(length);
@@ -60,26 +99,25 @@ export function learnedTypecheckWarmPeakBytes(ledgerPath: string): number {
       closeSync(fd);
     }
   } catch (error) {
-    // No ledger yet is the common fresh-host case and names nothing; any other failure is said once per check.
+    // No file yet is the common fresh-host case and names nothing; any other failure is said once per check.
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") {
-      process.stderr.write(`typecheck: the warm peak could not be learned (${String(error)}); admitting at the cold peak\n`);
+      process.stderr.write(`typecheck: the warm peak could not be learned from ${basename(path)} (${String(error)})\n`);
     }
-    return TYPECHECK_COLD_PEAK_BYTES;
+    return [];
   }
-  const peaks: number[] = [];
-  for (const line of text.split("\n")) {
-    if (!line.includes('"typecheck.peak"')) continue;
-    try {
-      const row = JSON.parse(line) as Partial<TypecheckPeakRow>;
-      const peak = row.peak_rss_bytes;
-      if (row.step === "typecheck.peak" && row.warm === true && typeof peak === "number" && Number.isSafeInteger(peak) && peak > 0) peaks.push(peak);
-    } catch {
-      // A torn or foreign line names no peak; it is skipped like an "unknown" one.
-    }
+  return text.split("\n").map(measuredWarmPeak).filter((peak) => peak !== undefined);
+}
+
+/** The warm peak a warm check names to its headroom admission (W1-T14145): the p95 of the last
+ *  {@link TYPECHECK_WARM_PEAK_WINDOW} measured warm typecheck.peak rows, from {@link typecheckWarmPeaksPath} or, while that
+ *  holds too few, the ledger's bounded tail. With fewer than {@link TYPECHECK_WARM_PEAK_MIN_ROWS} in both, or neither
+ *  readable, it is {@link TYPECHECK_COLD_PEAK_BYTES} (fail closed). */
+export function learnedTypecheckWarmPeakBytes(ledgerPath: string): number {
+  for (const path of [typecheckWarmPeaksPath(ledgerPath), ledgerPath]) {
+    const recent = warmPeaksIn(path).slice(-TYPECHECK_WARM_PEAK_WINDOW).sort((a, b) => a - b);
+    if (recent.length >= TYPECHECK_WARM_PEAK_MIN_ROWS) return recent[Math.ceil(0.95 * recent.length) - 1]!;
   }
-  const recent = peaks.slice(-TYPECHECK_WARM_PEAK_WINDOW).sort((a, b) => a - b);
-  if (recent.length < TYPECHECK_WARM_PEAK_MIN_ROWS) return TYPECHECK_COLD_PEAK_BYTES;
-  return recent[Math.ceil(0.95 * recent.length) - 1]!;
+  return TYPECHECK_COLD_PEAK_BYTES;
 }
 
 /**
