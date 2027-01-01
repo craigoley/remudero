@@ -49,7 +49,7 @@ const SYNC_SPAWN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   buildCommitTrailerIndex: 1,
   buildProofAmendmentWritePorts: 2,
   buildRegisteredGarden: 3,
-  buildSweepEffects: 4, // The fresh reviewer tree is cut and inspected through awaited git.
+  buildSweepEffects: 2, // W1-T7747: the JSON seam default and one reader handed to a sync callee; no direct gh call.
   changeView: 1,
   changedShardProofs: 2,
   checkCliFreshness: 1,

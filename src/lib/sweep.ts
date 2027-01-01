@@ -113,7 +113,7 @@ import {
   mergeDirectViaRestAsync,
   mergeTargetFromPrUrl,
   assertOperatorMergeUnheld,
-  readHeadShaRest as readArmHeadShaRest,
+  readHeadShaRestAsync as readArmHeadShaRestAsync,
   readArmTimeline,
   readMergeQueueMembership,
   realArmDepsAsync,
@@ -121,6 +121,7 @@ import {
   readMergedRatchetsAsync,
   mainChangedPathsReader,
   stackPrerequisiteFromRest,
+  stackPrerequisiteFromRestAsync,
   directMergeOperationsInFlight,
   type DirectMergeOperation,
   type ArmAttemptResult,
@@ -3575,8 +3576,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     return { checks: required, complete: !protectionUnknown && rules !== undefined,
       evidenceComplete: evidenceComplete && rules !== undefined };
   };
-  /** One GitHub read that lets the loop go on. A fixture that gives the synchronous reader is asked through it. */
-  const readOffLoop = async (args: string[]): Promise<unknown> => deps.ghJsonImpl ? ghJsonForBuild(args) : readJsonImpl(args);
+  const fixtureGhJson = deps.ghJsonImpl;
+  /** One GitHub JSON call, read or write, that lets the loop go on. A fixture that gives the synchronous reader is asked through it. */
+  const ghOffLoop = async (args: string[]): Promise<unknown> => fixtureGhJson ? fixtureGhJson(args) : readJsonImpl(args);
   const readCiGateRollup = async (pr: OpenPrView, opts: CiGateRollupReadOptions = {}, read = readJsonImpl):
     Promise<RollupCheckEntry[] | undefined> => {
     try {
@@ -3952,7 +3954,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     // operation so a contributor push becomes a harmless ordinary-fix fallback, never a write to an obsolete head.
     let live: { headRefName?: unknown; headRefOid?: unknown; body?: unknown };
     try {
-      live = await readOffLoop(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body"]) as {
+      live = await ghOffLoop(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body"]) as {
         headRefName?: unknown;
         headRefOid?: unknown;
         body?: unknown;
@@ -4225,8 +4227,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       } : {}),
       // W1-T14748: a landing held on an unread destination-gate log asks the operator once for that head.
       escalateGateFindingsUnread: gateFindingsUnreadEscalation({ issues, ledgerPath, runId }),
-      ...(deps.ghJsonImpl ? { gh: (args: string[]) => {
-        const out = ghJsonForBuild(args);
+      ...(fixtureGhJson ? { gh: (args: string[]) => {
+        const out = fixtureGhJson(args);
         return typeof out === "string" ? out : JSON.stringify(out);
       } } : {}),
     };
@@ -4363,8 +4365,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const idleDeps: ArmDeps<true> | undefined = idleBase !== undefined ? {
         ...idleBase, ...(idleBase.sharedCommits ? passSharedCommits(openPrs) : {}),
         ...armLedgerDepsForPr(() => liveLedgerRowsNow(ledgerPath), pr.prUrl),
-        headSha: (prUrl) => readArmHeadShaRest(prUrl, (args) => {
-          const fresh = ghJsonForBuild(args) as { state?: string; auto_merge?: unknown; head?: { sha?: string } };
+        headSha: (prUrl) => readArmHeadShaRestAsync(prUrl, async (args) => {
+          const fresh = await ghOffLoop(args) as { state?: string; auto_merge?: unknown; head?: { sha?: string } };
           if (fresh.state !== "open" || !fresh.auto_merge || fresh.head?.sha !== pr.headSha) {
             throw new Error("armed-idle PR is no longer open and armed at the observed head");
           }
@@ -4502,7 +4504,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
     },
 
     // W1-T4581 — a pre-existing GitHub auto-merge request can land without another arm attempt.
-    stackPrerequisite: (pr) => stackPrerequisiteFromRest(pr.prUrl, ghJsonForBuild, pr.body),
+    // Explicit synchronous fixtures keep their seam; production never blocks the loop here.
+    stackPrerequisite: (pr) => fixtureGhJson ? stackPrerequisiteFromRest(pr.prUrl, fixtureGhJson, pr.body)
+      : stackPrerequisiteFromRestAsync(pr.prUrl, readJsonImpl, pr.body),
     withdrawStackAutoMerge: (pr) => disarmImpl(pr.prUrl),
     withdrawUnreviewedAutoMerge: (pr) => withdrawUnreviewedArm(pr.prUrl),
 
@@ -5451,7 +5455,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       let claim: InflightLockHandle | undefined;
       try {
         if (await dispatchFixPreflightStandDown(ghLiveState, pr, log)) return { outcome: "refused", reason: "the filing is terminal" };
-        const live = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
+        const live = await ghOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
           head: { ref: string; sha: string }; user: { login: string }; title: string; body: string;
         };
         if (live.head.sha !== pr.headSha || !isFleetAppAuthor(live.user.login)) {
@@ -5516,9 +5520,9 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             },
           }),
           updateMetadata: async (metadata: { title: string; body: string }) => {
-            const fresh = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
+            const fresh = await ghOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
             if (fresh.head.sha !== pr.headSha) throw new Error("the filing head moved before the metadata write");
-            ghJsonForBuild(["api", "-X", "PATCH", `repos/${owner}/${repo}/pulls/${pr.prNumber}`,
+            await ghOffLoop(["api", "-X", "PATCH", `repos/${owner}/${repo}/pulls/${pr.prNumber}`,
               "-f", `title=${metadata.title}`, "-f", `body=${metadata.body}`]);
           },
           // W1-T16520: this round's worker spawns in `worktreePath` (`spawn`, above), so its fix.done names it.
@@ -5556,7 +5560,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       const lint = lintPlanForReview;
       try {
         if (await dispatchFixPreflightStandDown(ghLiveState, pr, log)) return declined("the filing is terminal");
-        const live = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
+        const live = await ghOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as {
           head: { ref: string; sha: string }; user: { login: string }; title: string; body: string;
         };
         if (live.head.sha !== pr.headSha || !isFleetAppAuthor(live.user.login) || !isPlanFilingHead(live.head.ref)) {
@@ -5587,7 +5591,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
             return (await git(["rev-parse", "HEAD"])).trim();
           },
           push: async (sha) => {
-            const fresh = await readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
+            const fresh = await ghOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]) as { head: { sha: string } };
             if (fresh.head.sha !== pr.headSha) throw new Error("the filing head moved before the repair push");
             await gitPushRunBranchForBuild(root, {
               expectedHeadSha: sha,
@@ -5689,7 +5693,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         const headReadStarted = performance.now();
         let headRef: { headRefName?: string; headRefOid?: string; body?: string; files?: { path: string }[] };
         try {
-          headRef = await readOffLoop(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"]) as typeof headRef;
+          headRef = await ghOffLoop(["pr", "view", pr.prUrl, "--json", "headRefName,headRefOid,body,files"]) as typeof headRef;
         } catch (error) {
           if (reviewHoldApplies() && deferForLiveReview()) return false;
           throw error;
@@ -5710,7 +5714,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
           if (pr.pendingAnswer?.scopeAmendmentRetry) return { roundNotRun: true, reason: "head moved before the scope amendment retry" };
           const heads = { pr_number: pr.prNumber, from_head: pr.headSha, to_head: headRef.headRefOid };
           const moved = await adoptMovedFixHead(pr, { headRefOid: headRef.headRefOid }, evidence, {
-            readPr: () => readOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]),
+            readPr: () => ghOffLoop(["api", `repos/${owner}/${repo}/pulls/${pr.prNumber}`]),
             readRollup: (sha) => restRollupFor(owner, repo, sha, readJsonImpl),
             readRequiredContexts: () => (deps.readRequiredContextsImpl ?? ghRequiredStatusCheckContexts)(owner, repo),
             requiredQualityChecks: requiredChecks,
@@ -6583,14 +6587,14 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
               if (resumeCi && sha && prUrlArg === pr.prUrl) {
                 return fetchCiFailures(owner, repo, await restRollupFor(owner, repo, sha, (args: string[]) => readJsonImpl(args, { fresh: true })));
               }
-              const v = ghJson(["pr", "view", prUrlArg, "--json", "statusCheckRollup"]) as {
+              const v = await ghOffLoop(["pr", "view", prUrlArg, "--json", "statusCheckRollup"]) as {
                 statusCheckRollup?: RollupCheck[];
               };
               return fetchCiFailures(owner, repo, v.statusCheckRollup);
             },
             // W1-T1278 (condition A): same RAW rollup shape as the run-loop call site above — see that site's own comment for why this must stay separate from `fetchCiFailures`.
             readCiRollup: async (prUrlArg: string) => {
-              const v = ghJson(["pr", "view", prUrlArg, "--json", "statusCheckRollup"]) as {
+              const v = await ghOffLoop(["pr", "view", prUrlArg, "--json", "statusCheckRollup"]) as {
                 statusCheckRollup?: RollupCheck[];
               };
               return v.statusCheckRollup ?? [];
@@ -6821,7 +6825,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         return typeof protection?.strict === "boolean" ? protection.strict : undefined;
       };
       // Explicit synchronous fixtures keep their seam; production never blocks the loop here.
-      return deps.ghJsonImpl ? strict(ghJsonForBuild(args)) : readJsonImpl(args).then(strict);
+      return fixtureGhJson ? strict(fixtureGhJson(args)) : readJsonImpl(args).then(strict);
     },
     // W1-T7735 — the LLM overlap judge spends only for a production entrypoint, the same flag the
     // progress judge reads; a fixture gets none, and ambiguous overlap reads `judge-unavailable`.
@@ -6836,7 +6840,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       if (prFileSources.has(key)) return prFileSources.get(key);
       try {
         const args = ["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`];
-        const file = await readOffLoop(args) as { content?: unknown; encoding?: unknown } | undefined;
+        const file = await ghOffLoop(args) as { content?: unknown; encoding?: unknown } | undefined;
         if (file?.encoding !== "base64" || typeof file.content !== "string") return undefined;
         if (prFileSources.size >= 256) prFileSources.clear(); // BACKSTOP on memory, not a control
         const source = Buffer.from(file.content, "base64").toString("utf8");
@@ -7638,7 +7642,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         if (!isMachineLanePlanHead(pr.headRefName) && !filedTaskPlanRepairCandidate(pr)) return facts;
       }
       const pulls = `repos/${owner}/${repo}/pulls/${pr.prNumber}`;
-      const row = await readOffLoop(["api", pulls]) as {
+      const row = await ghOffLoop(["api", pulls]) as {
         user?: { login?: string }; title?: string; head?: { sha?: string; ref?: string; repo?: { full_name?: string } | null };
       };
       facts.authorLogin = row?.user?.login;
@@ -7653,24 +7657,24 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
         facts.filedTaskRepairReady = filedPlanTaskReady(plan.tasks.find(task => task.id === pr.taskId));
       }
       if (!gardenRecordRefusalCandidate(pr) || row?.head?.sha !== pr.headSha || row.head.ref !== pr.headRefName) return facts;
-      const files = await readOffLoop(["api", `${pulls}/files?per_page=2`]) as { filename: string; status: string }[];
+      const files = await ghOffLoop(["api", `${pulls}/files?per_page=2`]) as { filename: string; status: string }[];
       if (!Array.isArray(files) || files.length !== 1 || files[0]?.status !== "added" ||
           !/^plan\/tasks\.d\/[^/]+\.ya?ml$/.test(files[0].filename)) return facts;
       const path = files[0].filename;
-      const source = await readOffLoop(["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`]) as
+      const source = await ghOffLoop(["api", `repos/${owner}/${repo}/contents/${path.split("/").map(encodeURIComponent).join("/")}?ref=${pr.headSha}`]) as
         { content?: string; encoding?: string };
       if (source?.encoding !== "base64" || typeof source.content !== "string") return facts;
       facts.gardenRecordRefusal = gardenRecordRefusalFromSource(pr, Buffer.from(source.content, "base64").toString("utf8"));
       return facts;
     },
     readPrFileStatuses: async (pr) => prFileStatusesFromPullFiles(
-      await readOffLoop(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${pr.prNumber}/files?per_page=${PR_FILES_PAGE}`])),
+      await ghOffLoop(["api", "--paginate", "--slurp", `repos/${owner}/${repo}/pulls/${pr.prNumber}/files?per_page=${PR_FILES_PAGE}`])),
     repairPlanPr: async (pr, decision) => {
       const pulls = `repos/${owner}/${repo}/pulls/${pr.prNumber}`;
       if (decision.action === "retitle") {
         // ci.yml reads the title LIVE, so the re-run of the job that failed observes the new one.
-        ghJsonForBuild(["api", "-X", "PATCH", pulls, "-f", `title=${decision.title}`]);
-        if (decision.jobId) ghJsonForBuild(["api", "-X", "POST", `repos/${owner}/${repo}/actions/jobs/${decision.jobId}/rerun`]);
+        await ghOffLoop(["api", "-X", "PATCH", pulls, "-f", `title=${decision.title}`]);
+        if (decision.jobId) await ghOffLoop(["api", "-X", "POST", `repos/${owner}/${repo}/actions/jobs/${decision.jobId}/rerun`]);
         return { outcome: "retitled" };
       }
       if (decision.action === "handoff") {
@@ -20798,7 +20802,7 @@ export interface SweepDeps {
    *  zero times once that bit reads false. SAFE WHEN NOT ARMED, so no extra probe is needed. */
   disarmAutoMerge?: (pr: OpenPrView, hold: AutomergeHold) => void | Promise<void>;
   /** W1-T4581 — inspect an already-armed PR's explicit stack chain before GitHub can merge it. */
-  stackPrerequisite?: (pr: OpenPrView) => StackPrerequisiteCheck;
+  stackPrerequisite?: (pr: OpenPrView) => StackPrerequisiteCheck | Promise<StackPrerequisiteCheck>;
   /** W1-T4581 — withdraw an already-armed PR whose declared parent chain is not fully merged. */
   withdrawStackAutoMerge?: (pr: OpenPrView) => DisarmOutcome | void | Promise<DisarmOutcome | void>;
   /** W1-T17999 — withdraw the fleet's own arm from a head no review passed, unless GitHub itself requires that review. */
@@ -27974,11 +27978,11 @@ export function stackParentHoldReason(check: StackPrerequisiteCheck): string | u
   return `declared stack parent(s) ${open.map((n) => `#${n}`).join(", ")} still open — fix round held until they merge or close`;
 }
 
-function stackParentHold(deps: SweepDeps, pr: OpenPrView): { reason?: string; fields?: Record<string, unknown> } {
+async function stackParentHold(deps: SweepDeps, pr: OpenPrView): Promise<{ reason?: string; fields?: Record<string, unknown> }> {
   if (!deps.stackPrerequisite) return {};
   let check: StackPrerequisiteCheck;
   try {
-    check = deps.stackPrerequisite(pr);
+    check = await deps.stackPrerequisite(pr);
   } catch {
     // A failed read is not evidence of an unstacked PR: no hold, but recorded so it is never silent.
     return { fields: { stack_parent_read: "unreadable" } };
@@ -32551,7 +32555,7 @@ async function runSweepPinned(
     ) {
       let check: StackPrerequisiteCheck;
       try {
-        check = deps.stackPrerequisite(pr);
+        check = await deps.stackPrerequisite(pr);
       } catch (e) {
         // A failed stack read must remain a refusal, not become permission for GitHub to merge.
         check = {
@@ -34986,7 +34990,7 @@ async function runSweepPinned(
               if (failedArm && facts) {
                 const freshLines = readLedger(deps.ledgerPath);
                 const refused = riskRefusalStands(freshLines, priorActionsFromLedger(freshLines).riskRefused, pr);
-                const stack = deps.stackPrerequisite?.(pr);
+                const stack = await deps.stackPrerequisite?.(pr);
                 await loadArmVerdictHistory(pr, freshLines);
                 const parity = decideSweepArm(pr, freshLines, undefined, readArmLedgerUnion);
                 if (automergeHoldFromLedger(freshLines, pr.prNumber) || refused ||
@@ -36348,7 +36352,7 @@ async function runSweepPinned(
                 staleProofCloses += 1;
                 let carried = "no merged stack parent could be read";
                 try {
-                  const stack = deps.stackPrerequisite?.(pr);
+                  const stack = await deps.stackPrerequisite?.(pr);
                   if (stack?.state === "ready") carried = `merged stack parent ${stack.parentNumbers.map((n) => `#${n}`).join(", ")} carries its tests`;
                 } catch (error) {
                   const failed = String((error as Error)?.message ?? error);
@@ -36387,7 +36391,7 @@ async function runSweepPinned(
                 standDownReason = workerHold;
                 break;
               }
-              const stackHold = stackParentHold(deps, pr);
+              const stackHold = await stackParentHold(deps, pr);
               if (stackHold.fields) extraDisposedFields = { ...extraDisposedFields, ...stackHold.fields };
               if (stackHold.reason) {
                 acted = false;
@@ -36651,7 +36655,7 @@ async function runSweepPinned(
                 standDownReason = workerHold;
                 break;
               }
-              const stackHold = stackParentHold(deps, pr);
+              const stackHold = await stackParentHold(deps, pr);
               if (stackHold.fields) extraDisposedFields = { ...extraDisposedFields, ...stackHold.fields };
               if (stackHold.reason) {
                 acted = false;
@@ -38278,7 +38282,7 @@ async function runSweepPinned(
     const freshRows = () => readLedger(deps.ledgerPath).filter(row =>
       typeof row.pr_url !== "string" || row.pr_url.toLowerCase().startsWith(gardenRepo.prPrefix.toLowerCase()));
     const owners = new Map<number, OwnedConflictWrite>();
-    const currentHold = (pr: OpenPrView, rows: readonly Record<string, unknown>[], includeRegeneration = true) => {
+    const currentHold = async (pr: OpenPrView, rows: readonly Record<string, unknown>[], includeRegeneration = true) => {
       const key = `${fixLedgerTaskIdFor(pr)}@${pr.headSha}`;
       const hold = automergeHoldFromLedger(rows, pr.prNumber);
       if (hold) return `operator merge hold: ${hold.reason}`;
@@ -38291,7 +38295,7 @@ async function runSweepPinned(
       if (pr.isDraft || pr.isDependabot) return "draft or dependency-owned head";
       if (policy.mergeConflictAdmissionEnabled !== true) return "merge-conflict admission is disabled";
       if (deps.continueReviewAdmissions?.restartDecided?.()) return "daemon restart decided";
-      return workerAdmissionHoldReason(deps) ?? stackParentHold(deps, pr).reason;
+      return workerAdmissionHoldReason(deps) ?? (await stackParentHold(deps, pr)).reason;
     };
     const wedge = async (pr: OpenPrView, rows: readonly Record<string, unknown>[]) => {
       const read = fixSeedRead(rows, pr, deps.runId, { headSha: pr.headSha,
@@ -38338,7 +38342,7 @@ async function runSweepPinned(
         return active.hold === undefined && (active.seed?.kind === "ended" || active.seed?.kind === "orphaned");
       },
       hold: async pr => {
-        const held = currentHold(pr, freshRows());
+        const held = await currentHold(pr, freshRows());
         if (held) return held;
         const facts = await gardenRepo.ownerAtHead(pr);
         if (!facts) return "the same-repository head could not be verified against main";
@@ -38380,14 +38384,14 @@ async function runSweepPinned(
         const observed = conflictAt(live, rows, baseSha);
         if (observed.mergeState !== "dirty" && observed.mergeableState !== "dirty")
           return { outcome: "deferred", reason: "the fresh head is no longer conflicted" };
-        const held = currentHold(observed, rows) ?? await owned.recheck?.();
+        const held = await currentHold(observed, rows) ?? await owned.recheck?.();
         if (held) return { outcome: "deferred", reason: held };
         const parentGreen = live.checksState === "green";
         verification.delete(pr.prNumber);
         if (tier === "deterministic") {
           const key = `${deps.ledgerPath}:${pr.prNumber}:${pr.headSha}:${baseSha}`;
           const freeRegeneration = holdWhileOwned(inFlightConflictRegenerations, key);
-          const recheck = async () => currentHold(observed, freshRows(), false) ?? await owned.recheck?.();
+          const recheck = async () => await currentHold(observed, freshRows(), false) ?? await owned.recheck?.();
           try {
             const mode = conflictNoWorkerMode(pr, rows, baseSha, true);
             const probe = rows.findLast(row => row.step === "sweep.merge_probe" && row.pr_number === pr.prNumber &&
