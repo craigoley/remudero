@@ -43,6 +43,9 @@ test("W1-T13467 criterion 2: precheck models the census and refuses added bare i
   assert.deepEqual(evaluate(null, dirty), []);
   assert.deepEqual(evaluate(dirty, dirty), []);
   assert.equal(evaluate(dirty.replace("  outcome;", "  outcome; outcome;"), dirty).length, 1);
+  assert.equal(evaluate("missing at head", "declared").length, 2,
+    "parser recovery still exposes the added identifier statements in unquoted fixture text");
+  assert.deepEqual(evaluate('"missing at head";', '"declared";'), []);
 });
 
 test("W1-T13467 criterion 3: the positive control names its file and line without flagging continuations", () => {
@@ -68,4 +71,7 @@ test("W1-T13467 criterion 3: the positive control names its file and line withou
   const result = bareIdentifierCensus({ root: REPO_ROOT, files: [file], read: () => text });
   assert.equal(result.parsed, 1);
   assert.deepEqual(result.violations, [`${file}:2`, `${file}:4`]);
+  const recovered = bareIdentifierCensus({ root: REPO_ROOT, files: [file], read: () => "missing at head" });
+  assert.equal(recovered.parsed, 1);
+  assert.deepEqual(recovered.violations, [`${file}:1`, `${file}:1`, `${file}:1`]);
 });
