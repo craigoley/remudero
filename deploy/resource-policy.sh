@@ -158,10 +158,12 @@ resource_policy_memory_high() {
   # their configured floor; core and serve retain the existing floor policy.
   if [ "${container}" = "remudero-console-daemon" ] || [ "${container}" = "remudero-site-daemon" ]; then
     resource_policy_learned_peak "${container}"
-    if [ -n "${RP_PEAK}" ] && [ "${RP_PEAK_FROM}" != "floor, nothing learned" ]; then
+    local recorded_peak=""
+    recorded_peak="$(resource_policy_largest_record resource_policy_recorded_peak "${container}")" || recorded_peak=""
+    if [ -n "${recorded_peak}" ]; then
       RP_HIGH_POLICY="${share}"
       RP_HIGH="${share}"
-      RP_HIGH_NOTE="memory.high ${share} MiB = learned satellite floor, weight ${weight}/${sum} of a ${budget} MiB budget"
+      RP_HIGH_NOTE="memory.high ${share} MiB = satellite policy, weight ${weight}/${sum} of a ${budget} MiB budget"
       if [ "${RP_PEAK}" -gt "${RP_HIGH}" ]; then
         RP_HIGH="${RP_PEAK}"
         RP_HIGH_NOTE="memory.high ${RP_HIGH} MiB = satellite learned ${RP_PEAK_FROM}"
