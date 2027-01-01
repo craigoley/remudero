@@ -70,6 +70,8 @@ export interface ClassClosure {
   mergeRate: MergeRate;
   /** `null` at zero merges, or when no merged run in the class was priced (W1-T6466). */
   costPerMerge: number | null;
+  costInputRuns: number;
+  matchedMerges: number;
   /** W1-T6466: in-window runs of unknown cost kept out of `costPerMerge`; absent when none. */
   unpriced?: number;
   lastMergeTs?: string;
@@ -92,8 +94,8 @@ function inWindow<T extends { startTs: string }>(runs: readonly T[], sinceTs: st
  * `merged` counts distinct credited runs by merge time. The rate population combines them
  * with attempts started in the window, counting each run once. Filing counts have no task
  * identity to join to credits. A population below {@link CLOSURE_POPULATION_FLOOR} is refused.
- * `costPerMerge` divides every in-window run's cost, refused runs included, by `merged`, so
- * refusing more can never lower it; it is `null` at zero merges rather than a false 0.
+ * `costPerMerge` uses only priced in-window runs matched to credited merges in the window.
+ * Its input and matched-merge counts are published; no matches reads `null`, never a false 0.
  */
 export function closureByClass(
   runs: readonly ClosureRun[],
@@ -123,18 +125,16 @@ export function closureByClass(
     mergedRunIds.set(c, credits);
     if (s.mergeTs !== undefined) mergeTsByRun.set(s.runId, s.mergeTs);
   }
-  const costByClass = new Map<string, number>();
+  const costByRun = new Map<string, number>();
   const attemptsByClass = new Map<string, Set<string>>();
   const unpricedByClass = new Map<string, number>();
-  const unpricedRunIds = new Set<string>();
   for (const r of windowed) {
     const c = r.taskClass ?? UNKNOWN_CLASS;
     classes.add(c);
     // W1-T6466: an unpriced run is counted, never summed in as a free $0.
     if (r.costSource === "none") {
       unpricedByClass.set(c, (unpricedByClass.get(c) ?? 0) + 1);
-      unpricedRunIds.add(r.runId);
-    } else costByClass.set(c, (costByClass.get(c) ?? 0) + r.costUsd);
+    } else costByRun.set(r.runId, r.costUsd);
     const attempts = attemptsByClass.get(c) ?? new Set<string>();
     attempts.add(r.runId);
     attemptsByClass.set(c, attempts);
@@ -163,9 +163,9 @@ export function closureByClass(
       denominator < CLOSURE_POPULATION_FLOOR
         ? { kind: "refused", merged, denominator, floor: CLOSURE_POPULATION_FLOOR }
         : { kind: "rate", value: round(merged / denominator), merged, denominator };
-    const cost = costByClass.get(taskClass) ?? 0;
+    const matchedIds = mergedIds.filter((id) => costByRun.has(id));
+    const cost = matchedIds.reduce((sum, id) => sum + costByRun.get(id)!, 0);
     const unpriced = unpricedByClass.get(taskClass) ?? 0;
-    const pricedMerged = mergedIds.filter((id) => !unpricedRunIds.has(id)).length;
     const lastMergeTs = mergedIds
       .map((id) => mergeTsByRun.get(id) ?? startOfRun.get(id))
       .filter((ts): ts is string => typeof ts === "string")
@@ -177,7 +177,9 @@ export function closureByClass(
       merged,
       open,
       mergeRate,
-      costPerMerge: merged === 0 ? null : unpriced === 0 ? round(cost / merged) : pricedMerged === 0 || !costByClass.has(taskClass) ? null : round(cost / pricedMerged),
+      costPerMerge: matchedIds.length === 0 ? null : round(cost / matchedIds.length),
+      costInputRuns: matchedIds.length,
+      matchedMerges: matchedIds.length,
       ...(unpriced > 0 ? { unpriced } : {}),
       ...(lastMergeTs !== undefined ? { lastMergeTs } : {}),
     });
@@ -195,8 +197,9 @@ export function mergeRateCell(rate: MergeRate): string {
 /** The cost-per-merge cell: the figure, or `n/a`, with `unpriced: <n>` beside it (W1-T6466). */
 function closureCostCell(r: ClassClosure): string {
   const unpriced = r.unpriced ? ` (unpriced: ${r.unpriced})` : "";
-  if (r.costPerMerge !== null) return `$${r.costPerMerge.toFixed(3)}${unpriced}`;
-  return r.merged === 0 ? "n/a (0 merged)" : `n/a${unpriced}`;
+  const population = ` (input runs: ${r.costInputRuns}; matched merges: ${r.matchedMerges} of ${r.merged})`;
+  if (r.costPerMerge !== null) return `$${r.costPerMerge.toFixed(3)}${unpriced}${population}`;
+  return `${r.merged === 0 ? "n/a (0 merged)" : `n/a${unpriced}`}${population}`;
 }
 
 /** The `## Closure by task class` section, a markdown table with one row per class. */

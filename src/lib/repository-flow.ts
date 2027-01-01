@@ -11,6 +11,7 @@ import { projectRepairCostContext } from "./repair-cost-evidence.js";
 import { backlogSample, flowStamp, readRepositoryFlowHistory, type CheckedHead } from "./repository-flow-history.js";
 import { repositoryFlowPublication } from "./pr-open.js";
 import { notionalSpendUsd, spendAmountUsd, spendRoleOf, SPEND_STEP_ROLES } from "./spend-rows.js";
+import { parsePrefixedTaskId } from "./task-id-reservation.js";
 
 export const REPOSITORY_FLOW_VERSION = "repository-flow-v1";
 /** BACKSTOP: optional graph evidence leaves room for existing Analytics in the same response. */
@@ -353,7 +354,13 @@ export async function captureRepositoryFlow(root: string, stateDir: string, repo
     const id = taskIdFromRunBranch(p.headRefName);
     if (id) credit(p.number, id);
   }
-  const candidates = new Set([...prs.values()].flatMap(p => [...p.body.matchAll(/^Remudero-Task:[ \t]*(W\d+-T\d+[A-Za-z]?|CONSOLE-T\d+|SITE-T\d+)[ \t]*$/gm)].map(m => m[1]!)));
+  const candidates = new Set<string>();
+  for (const p of prs.values()) {
+    for (const match of p.body.matchAll(/^Remudero-Task:[ \t]*(.*?)[ \t]*$/gm)) {
+      const id = match[1]!;
+      if (parsePrefixedTaskId(id) || /^W\d+-T\d+[A-Za-z]?$/.test(id)) candidates.add(id);
+    }
+  }
   for (const id of candidates) {
     const hit = lookup?.(id);
     if (hit) credit(hit.number, id);

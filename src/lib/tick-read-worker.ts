@@ -1221,10 +1221,10 @@ export function defaultCiJobLogFetchAsync(owner: string, repo: string, jobId: st
   return ghTextAsync(["api", `repos/${owner}/${repo}/actions/jobs/${jobId}/logs`], { maxBuffer: 1 << 22 });
 }
 
-/** GitHub's job-log endpoint stamps every line; every line pattern below is anchored after it. */
+/** GitHub's job-log endpoint stamps output; anchored line patterns below run after that prefix. */
 const ACTIONS_LOG_TIMESTAMP = /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?/;
 
-/** PRIMARY CONTROL: lines of a failed step's own output kept before each `##[error]` marker. */
+/** PRIMARY CONTROL: context lines before a step error and continuation lines after a stamped error. */
 export const CI_STEP_ERROR_CONTEXT_LINES = 8;
 
 const CI_STEP_GROUP_LINE = /^##\[(?:end)?group\]/;
@@ -1242,14 +1242,22 @@ const CI_FAILING_TESTS_LINE = /(?:✖|✕|✗|x)\s+failing tests:/i;
 
 const CI_TEST_SUMMARY_LINE = /^\s*(?:#|ℹ)\s+(?:tests|suites|pass|fail|cancelled|skipped|todo|duration_ms)\b/;
 
-/** Each failed step's last output lines, from `##[error]` back to the step header: names which gate failed. */
-function stepErrorContext(lines: readonly string[]): number[] {
+function continuesMessage(raw: string | undefined): boolean {
+  return raw !== undefined && raw !== "" && !ACTIONS_LOG_TIMESTAMP.test(raw) &&
+    !raw.startsWith("##[") && !CI_FLAKE_RETRY_LINE.test(raw);
+}
+
+/** Each failed step's context before its error marker and the start of a stamped multiline message. */
+function stepErrorContext(lines: readonly string[], rawLines: readonly string[]): number[] {
   const kept: number[] = [];
   for (let index = 0; index < lines.length; index += 1) {
     if (!lines[index].startsWith("##[error]")) continue;
     let start = index;
     while (start > 0 && index - start < CI_STEP_ERROR_CONTEXT_LINES && !CI_STEP_GROUP_LINE.test(lines[start - 1])) start -= 1;
     for (let at = start; at <= index; at += 1) kept.push(at);
+    if (ACTIONS_LOG_TIMESTAMP.test(rawLines[index])) {
+      for (let at = index + 1; at <= index + CI_STEP_ERROR_CONTEXT_LINES && continuesMessage(rawLines[at]); at += 1) kept.push(at);
+    }
   }
   return kept;
 }
@@ -1269,7 +1277,8 @@ export function extractCiFailureRegion(log: string, tailLines: number): string {
 }
 
 function extractCiFailureRegionBase(log: string, tailLines: number): string {
-  const lines = log.split("\n").map((line) => line.replace(ACTIONS_LOG_TIMESTAMP, ""));
+  const rawLines = log.split("\n");
+  const lines = rawLines.map((line) => line.replace(ACTIONS_LOG_TIMESTAMP, ""));
   const kept = new Set<number>();
   const isRetryLine = (line: string) => CI_FLAKE_RETRY_LINE.test(line);
   const isCoverageReportLine = (line: string) => CI_COVERAGE_REPORT_FAILED_LINE.test(line);
@@ -1283,7 +1292,7 @@ function extractCiFailureRegionBase(log: string, tailLines: number): string {
     if (isRetryLine(line)) kept.add(index);
     if (isCoverageReportLine(line)) coverageReport.push(index);
   }
-  const stepErrors = stepErrorContext(lines);
+  const stepErrors = stepErrorContext(lines, rawLines);
   // One copy of each retry/coverage-report line: shards repeat them, and node prints the warning once per reporter.
   const region = (indexes: Iterable<number>) => {
     const repeatSeen = new Set<string>();
@@ -1456,6 +1465,7 @@ export function ciFailureRegionReducer(tailLines: number): { push(rawLine: strin
   let index = -1;
   let kept = 0;
   let stepErrors = 0;
+  let messageLinesLeft = 0;
   let inTapFailure = false;
   let failingTestsState: "unseen" | "open" | "closed" = "unseen";
   const verdict = gateVerdictRetention();
@@ -1476,6 +1486,10 @@ export function ciFailureRegionReducer(tailLines: number): { push(rawLine: strin
     push(rawLine: string): void {
       index += 1;
       const line = rawLine.replace(ACTIONS_LOG_TIMESTAMP, "");
+      if (messageLinesLeft > 0 && continuesMessage(rawLine)) {
+        select(index, line);
+        messageLinesLeft -= 1;
+      } else messageLinesLeft = 0;
       verdict.push(line);
       pool.push(line);
       rule.push(line);
@@ -1493,6 +1507,7 @@ export function ciFailureRegionReducer(tailLines: number): { push(rawLine: strin
       if (inTapFailure && !retry) select(index, line);
       if (inTapFailure && CI_TAP_BLOCK_END_LINE.test(line)) inTapFailure = false;
       if (line.startsWith("##[error]")) {
+        messageLinesLeft = ACTIONS_LOG_TIMESTAMP.test(rawLine) ? CI_STEP_ERROR_CONTEXT_LINES : 0;
         stepErrors += 1;
         let start = recent.length;
         while (start > 0 && !CI_STEP_GROUP_LINE.test(recent[start - 1].line)) start -= 1;
@@ -1539,7 +1554,7 @@ function annotationLogReducer(annotations: NonNullable<CiFailure["annotations"]>
   let inSpecFailure = false;
   let lastError: string | undefined;
   let hasFailure = false;
-  const emit = (line: string) => {
+  const emit = (line: string, rawLine: string) => {
     const tap = CI_TAP_FAILURE_LINE.test(line);
     const fail = /^\s*FAIL\b/.test(line) || CI_FAILING_TESTS_LINE.test(line.trim());
     if (tap) inFailure = true;
@@ -1551,7 +1566,7 @@ function annotationLogReducer(annotations: NonNullable<CiFailure["annotations"]>
     if (inFailure && CI_TAP_BLOCK_END_LINE.test(line)) inFailure = false;
     if (line.startsWith("##[error]")) lastError = line;
     if (tap || fail || (line.startsWith("##[error]") && !isBareExitCodeAnnotation(line.slice(9)))) hasFailure = true;
-    reducer.push(line);
+    reducer.push(rawLine);
     for (const retainer of retention) retainer.push(line);
   };
   const close = (passing: boolean) => {
@@ -1561,7 +1576,7 @@ function annotationLogReducer(annotations: NonNullable<CiFailure["annotations"]>
       annotations[index].from_passing_test = passed.has(index) && !failed.has(index);
     }
     if (!passing) for (const line of frame.lines) {
-      emit(line);
+      emit(line, `1970-01-01T00:00:00Z ${line}`);
       if (primary.length < Math.max(1, tailLines)) primary.push(line);
     }
   };
@@ -1589,7 +1604,7 @@ function annotationLogReducer(annotations: NonNullable<CiFailure["annotations"]>
           failed.add(index);
           annotations[index].from_passing_test = false;
         }
-        emit(line);
+        emit(line, rawLine);
       }
     },
     finish() {

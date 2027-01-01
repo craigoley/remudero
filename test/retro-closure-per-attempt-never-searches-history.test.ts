@@ -22,7 +22,9 @@ test("W1-T5113: the closure rate is merges over dispatched attempts, not over th
   const [row] = closureByClass([...runs, attempt("T-old", "src", before)], shipped, Array(650).fill("src"), marker);
   assert.deepEqual(row.mergeRate, { kind: "rate", value: 0.5, merged: 5, denominator: 10 });
   assert.equal(row.open, 650);
-  assert.equal(row.costPerMerge, 4);
+  assert.equal(row.costPerMerge, 2);
+  assert.equal(row.costInputRuns, 5);
+  assert.equal(row.matchedMerges, 5);
   assert.equal(mergeRateCell(row.mergeRate), "0.5 (5 of 10 attempts)");
   assert.match(renderClosureByClass([row]), /5 of 10 attempts/);
   assert.deepEqual(closureByClass(runs, shipped, [], marker)[0].mergeRate, row.mergeRate);

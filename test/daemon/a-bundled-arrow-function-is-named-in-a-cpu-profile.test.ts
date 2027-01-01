@@ -95,6 +95,12 @@ async function stallRow(profile: CpuProfile): Promise<Row> {
   }
 }
 
+function assertSourceName(fn: string): void {
+  // A machine pause is charged to the function on top, which can be the caller.
+  const expected = ["(anonymous) under finish", "declared", "plain", "read-all", "readLater", "readOnce", "run"];
+  assert.ok(expected.includes(fn), `${fn} is a function of the source`);
+}
+
 test("a stall row names the arrow functions of a bundle, and places an inline callback under its caller", async (t) => {
   const { bundle, profile } = await profiled(t);
   const names = bundleFunctionNames(readFileSync(bundle, "utf8"));
@@ -105,12 +111,34 @@ test("a stall row names the arrow functions of a bundle, and places an inline ca
   const inclusive = (row.top_inclusive as Frame[]).map((frame) => frame.function);
   for (const [fn] of held) assert.notEqual(fn, "(anonymous)", JSON.stringify(row));
   assert.equal(held.length, 5, "a row names five functions");
-  const expected = ["(anonymous) under finish", "declared", "plain", "read-all", "readLater", "readOnce"];
   for (const [fn, module] of held) {
-    assert.ok(expected.includes(fn!), `${fn} is a function of the source`);
+    assertSourceName(fn!);
     assert.equal(module, "src/lib/reader.ts");
   }
   assert.ok(inclusive.includes("run"));
+});
+
+test("W1-T20578 criterion 1: a pause of the profiled thread is charged to run and run is a source name", async (t) => {
+  const { profile } = await profiled(t);
+  const run = profile.nodes.find((node) => node.callFrame.functionName === "run");
+  const declared = profile.nodes.find((node) => node.callFrame.functionName === "declared");
+  assert.ok(run);
+  assert.ok(declared);
+  // Keep the captured call tree and give the spin and pause fixed durations.
+  const spinUs = 120_000;
+  const pauseUs = 400_000;
+  profile.samples = [declared.id, declared.id, run.id, run.id];
+  profile.timeDeltas = [0, spinUs, 0, pauseUs];
+  profile.endTime = profile.startTime + spinUs + pauseUs;
+
+  const row = await stallRow(profile);
+  const held = row.top_callers as Frame[];
+  assert.equal(held[0]?.function, "run");
+  for (const frame of held) assertSourceName(frame.function);
+});
+
+test("W1-T20578 criterion 2: a name outside the source is refused", () => {
+  assert.throws(() => assertSourceName("elsewhere"), { message: "elsewhere is a function of the source" });
 });
 
 test("what is kept of a bundle does not keep the bundle's text", () => {

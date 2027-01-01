@@ -142,6 +142,8 @@ test("buildGather includes byClass (W1-T167) alongside byType, and renderGather 
   const docs = g.byClass.find((c) => c.taskClass === "docs")!;
   assert.equal(docs.runs, 1);
   assert.equal(docs.merged, 1);
+  assert.equal(docs.turnInputRows, 2);
+  assert.equal(docs.outputTokenInputRows, 0);
   assert.match(renderGather(g), /Calibration \(BY TASK CLASS, W1-T167\)/);
   assert.match(renderGather(g), /\| docs \| 1 \| 1 \| 100%/);
 });

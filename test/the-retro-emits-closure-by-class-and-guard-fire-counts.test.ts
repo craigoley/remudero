@@ -84,7 +84,9 @@ test("closureByClass: the merge rate is REFUSED below the population floor and t
   assert.equal(src.open, 4);
   assert.deepEqual(src.mergeRate, { kind: "refused", merged: 1, denominator: 2, floor: CLOSURE_POPULATION_FLOOR }, "the dispatched-attempt population, not the open backlog, is the denominator");
   assert.equal(mergeRateCell(src.mergeRate), "REFUSED (population 2 below floor 5, P48; 1 of 2 attempts)");
-  assert.equal(src.costPerMerge, 7, "every in-window src run's cost (5 + 2), refused runs included, over 1 merge; the pre-window run is excluded");
+  assert.equal(src.costPerMerge, 5, "only the credited in-window run supplies both cost and denominator");
+  assert.equal(src.matchedMerges, 1);
+  assert.equal(src.costInputRuns, 1);
   assert.equal(src.lastMergeTs, ts(3));
   assert.equal(docs.lastMergeTs, ts(4), "the newest credited run's start ts");
 
@@ -114,6 +116,8 @@ test("closureByClass: filings have their own windowed count and each credited ru
   assert.deepEqual(gates.mergeRate, { kind: "refused", merged: 0, denominator: 0, floor: CLOSURE_POPULATION_FLOOR });
   const unknown = rows.find((r) => r.taskClass === "unknown")!;
   assert.equal(unknown.merged, 1, "a shipped credit whose run is not in the corpus is counted, never dropped");
+  assert.equal(unknown.costPerMerge, null);
+  assert.equal(unknown.matchedMerges, 0);
   assert.deepEqual(unknown.mergeRate, { kind: "refused", merged: 1, denominator: 1, floor: CLOSURE_POPULATION_FLOOR });
   assert.equal(unknown.lastMergeTs, undefined);
   assert.deepEqual(closureByClass([], [], [], undefined), []);
@@ -124,7 +128,7 @@ test("renderClosureByClass: a markdown table under the heading, with the refusal
   const md = renderClosureByClass(rows);
   assert.ok(md.startsWith("## Closure by task class\n"));
   assert.match(md, /\| class \| filed \| merged \| open \| merge rate \| cost per merge \| last merge \|/);
-  assert.match(md, /\| docs \| not supplied \| 2 \| 1 \| REFUSED \(population 2 below floor 5, P48; 2 of 2 attempts\) \| \$2\.000 \| 2026-09-04T00:00:00\.000Z \|/);
+  assert.match(md, /\| docs \| not supplied \| 2 \| 1 \| REFUSED \(population 2 below floor 5, P48; 2 of 2 attempts\) \| \$2\.000 \(input runs: 2; matched merges: 2 of 2\) \| 2026-09-04T00:00:00\.000Z \|/);
   assert.match(renderClosureByClass([]), /^## Closure by task class\n\nNo task class observed/);
 });
 
@@ -268,7 +272,7 @@ test("renderGather prints both tables and the marker carries the guard zero-stre
   const guardsAt = md.indexOf("\n## Guard fire counts since marker\n");
   assert.ok(closureAt > 0, "the closure heading is printed");
   assert.ok(guardsAt > closureAt, "the guard heading is printed, after the closure table");
-  assert.match(md, /\| src \| not supplied \| 1 \| 4 \| REFUSED \(population 2 below floor 5, P48; 1 of 2 attempts\) \| \$2\.200 \| 2026-09-04T00:00:00\.000Z \|/);
+  assert.match(md, /\| src \| not supplied \| 1 \| 4 \| REFUSED \(population 2 below floor 5, P48; 1 of 2 attempts\) \| \$2\.000 \(input runs: 1; matched merges: 1 of 1\) \| 2026-09-04T00:00:00\.000Z \|/);
   assert.match(md, /\| sandbox \| 0 \| \(none\) \| \(none\) \| 10 \| candidate for retirement/);
 
   const next: RetroMarker = { ts: ts(4), learnings_count: 0, runs_seen: 3, guard_zero_streak: guardZeroStreakRecord(g.guardFireCounts) };
@@ -333,7 +337,7 @@ test("retroCommand --dry-run prints the two operator tables and carries the prio
     assert.equal(code, 0);
     const printed = logSpy.mock.calls.map((c) => String(c.arguments[0])).join("\n");
     assert.match(printed, /## Closure by task class/);
-    assert.match(printed, /\| retro-dry-run-fixture \| not supplied \| 0 \| 0 \| REFUSED \(population 1 below floor 5, P48; 0 of 1 attempts\) \| n\/a \(0 merged\) \| \(none\) \|/);
+    assert.match(printed, /\| retro-dry-run-fixture \| not supplied \| 0 \| 0 \| REFUSED \(population 1 below floor 5, P48; 0 of 1 attempts\) \| n\/a \(0 merged\) \(input runs: 0; matched merges: 0 of 0\) \| \(none\) \|/);
     assert.match(printed, /## Guard fire counts since marker/);
     assert.match(printed, /\| containment \| 0 \| \(none\) \| \(none\) \| 10 \| candidate for retirement/);
     assert.match(printed, /\| isolation \| 1 \| inherited-functions \| W1-T-CMD1 \| 0 \|/);
