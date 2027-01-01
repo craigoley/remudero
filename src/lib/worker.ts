@@ -8362,6 +8362,43 @@ export function runConfigLockReclaimRung(
   }
 }
 
+/** The path of a registered tree that {@link pruneStaleRuns} removes, or undefined for one it leaves. A run's tree that is
+ * kept for its live lock or its age is added to `skipped`. */
+function pruneTarget(registered: RegisteredWorktree, worktreesRoot: string, opts: PruneOpts, skipped: string[]): string | undefined {
+  const { branch, path } = registered;
+  if (branch?.startsWith("run-") !== true || !path.startsWith(worktreesRoot)) return undefined;
+  // LIVENESS GUARD: a worktree whose run.lock names a live pid is IN USE. Never force-remove it — that is the bug that
+  // lost a 65-turn implement.
+  const lockRead = readRunLock(path);
+  if (lockRead.kind === "live" && (opts.isPidAlive ?? defaultIsPidAlive)(lockRead.info.pid)) {
+    skipped.push(path);
+    return undefined;
+  }
+  // AGE GUARD: a LOCKLESS or CORRUPT worktree younger than graceMs may be a run that just added but has not yet written
+  // its run.lock, or one caught mid torn-write. Protect either. A "live" lock naming a dead pid skips this guard: that
+  // pid cannot still be writing (W1-T208).
+  const graceMs = opts.graceMs ?? 0;
+  if (lockRead.kind !== "live" && graceMs > 0) {
+    let mtimeMs = 0;
+    try {
+      mtimeMs = statSync(path).mtimeMs;
+    } catch {
+      mtimeMs = 0; // Reason: a tree whose directory is gone has no age to protect.
+    }
+    if ((opts.now ?? (() => Date.now()))() - mtimeMs < graceMs) {
+      skipped.push(path);
+      return undefined;
+    }
+  }
+  return path;
+}
+
+/** The sibling lock and base record of a removed tree die with it. */
+function removePrunedRecords(worktreePath: string): void {
+  removeRunLock(worktreePath);
+  removeWorktreeBase(worktreePath);
+}
+
 /** Remove dead `run-*` worktrees, prune admin records, then delete leftover branches, best effort
  * per item. Skip live {@link runLockPath} pids. Absent and corrupt locks both require the age
  * guard so a torn read cannot repeat the mid-run worktree loss (W1-T208, docs/archive/DIAGNOSIS.md
@@ -8371,9 +8408,6 @@ export function pruneStaleRuns(
   worktreesRoot: string,
   opts: PruneOpts = {},
 ): PruneSummary {
-  const isPidAlive = opts.isPidAlive ?? defaultIsPidAlive;
-  const graceMs = opts.graceMs ?? 0;
-  const now = opts.now ?? (() => Date.now());
   const removedWorktrees: string[] = [];
   const removedBranches: string[] = [];
   const skipped: string[] = [];
@@ -8386,40 +8420,14 @@ export function pruneStaleRuns(
   // 1. Force-remove any registered worktree whose path is under our worktrees root and whose branch is a run-* branch —
   //    UNLESS a live run owns it.
   for (const registered of listRegisteredWorktrees(repoDir)) {
-    if (registered.branch) {
-      const isRun = registered.branch.startsWith("run-");
-      if (isRun && registered.path.startsWith(worktreesRoot)) {
-        // LIVENESS GUARD: a worktree whose run.lock names a live pid is IN USE. Never force-remove it — that is the bug that
-        // lost a 65-turn implement.
-        const lockRead = readRunLock(registered.path);
-        if (lockRead.kind === "live" && isPidAlive(lockRead.info.pid)) {
-          skipped.push(registered.path);
-          continue;
-        }
-        // AGE GUARD: a LOCKLESS or CORRUPT worktree younger than graceMs may be a run that just added but has not yet written
-        // its run.lock, or one caught mid torn-write. Protect either. A "live" lock naming a dead pid skips this guard: that
-        // pid cannot still be writing (W1-T208).
-        if (lockRead.kind !== "live" && graceMs > 0) {
-          let mtimeMs = 0;
-          try {
-            mtimeMs = statSync(registered.path).mtimeMs;
-          } catch {
-            mtimeMs = 0;
-          }
-          if (now() - mtimeMs < graceMs) {
-            skipped.push(registered.path);
-            continue;
-          }
-        }
-        try {
-          hostWorktreeGit(repoDir, ["worktree", "remove", "--force", registered.path]);
-          removeRunLock(registered.path); // clear the dead sibling lock so it can't linger
-          removeWorktreeBase(registered.path); // the sibling base record dies with its worktree too
-          removedWorktrees.push(registered.path);
-        } catch {
-          // best-effort
-        }
-      }
+    const path = pruneTarget(registered, worktreesRoot, opts, skipped);
+    if (path === undefined) continue;
+    try {
+      hostWorktreeGit(repoDir, ["worktree", "remove", "--force", path]);
+      removePrunedRecords(path);
+      removedWorktrees.push(path);
+    } catch {
+      // best-effort
     }
   }
 
@@ -8450,6 +8458,46 @@ export function pruneStaleRuns(
     }
   }
 
+  return { worktrees: removedWorktrees, branches: removedBranches, skipped, configLock };
+}
+
+/** {@link pruneStaleRuns} with every git call awaited, for a lane that runs inside the daemon: the same trees, branches
+ * and guards. Each tree's lock and age are read just before its own removal, so one that a run takes meanwhile is kept. */
+export async function pruneStaleRunsAsync(repoDir: string, worktreesRoot: string, opts: PruneOpts = {}): Promise<PruneSummary> {
+  const removedWorktrees: string[] = [];
+  const removedBranches: string[] = [];
+  const skipped: string[] = [];
+  const configLock = reclaimStaleConfigLock(repoDir, opts.configLock) ? configLockPath(repoDir) : null;
+  for (const registered of (await listRegisteredWorktreesAsync(repoDir)) ?? []) {
+    const path = pruneTarget(registered, worktreesRoot, opts, skipped);
+    if (path === undefined) continue;
+    try {
+      await hostWorktreeGitAsync(repoDir, ["worktree", "remove", "--force", path]);
+      removePrunedRecords(path);
+      removedWorktrees.push(path);
+    } catch {
+      // Reason: best effort, as in the synchronous form. The next prune tries this tree again.
+    }
+  }
+  try {
+    await hostWorktreeGitAsync(repoDir, ["worktree", "prune"]);
+  } catch {
+    // Reason: best effort. The records stay until the next prune.
+  }
+  let branches = "";
+  try {
+    branches = await hostWorktreeGitAsync(repoDir, ["for-each-ref", "--format=%(refname:short)", "refs/heads/run-*"]);
+  } catch {
+    // Reason: best effort. With no list of branches, none is deleted.
+  }
+  for (const branch of branches.split("\n").map((s) => s.trim()).filter(Boolean)) {
+    try {
+      await hostWorktreeGitAsync(repoDir, ["branch", "-D", branch]);
+      removedBranches.push(branch);
+    } catch {
+      // Reason: a branch still checked out in a tree that stays is kept, and git refuses to delete it.
+    }
+  }
   return { worktrees: removedWorktrees, branches: removedBranches, skipped, configLock };
 }
 
