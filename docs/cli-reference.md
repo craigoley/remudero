@@ -21,6 +21,7 @@ usage:
   rmd feedback-reconcile --root <name>=<path> [--root <name>=<path> ...] [--checkout <path>] [--apply]   # Report (or repair) feedback records an enrolled root holds that origin/main lacks.
   rmd dep-review <pr-number> [--repo <name>]   # Deterministic Dependabot-PR review lane: auto-arm minor/patch or verified action SHA pin refresh.
   rmd lint-plan [--plan <path>] [--base <git-ref>] [--merge-base]   # Deterministic task linter: sizing, headless-fitness, proof-shape, provenance.
+  rmd campaign <action> [<id>]   # List campaigns or preview their shards.
   rmd plan-reconcile [--plan <path>] [--write]   # Flip status: queued to merged on shards the credit projection reports merged.
   rmd proof-queue-audit [--plan <path>]   # Report every open task's acceptance proof that can never resolve, split by cause.
   rmd preflight [--from <ref>] [--to <ref>] [--no-fast] [--fast] [--ci-parity] [--coverage] [--proofs] [--summary-file <path>] [--step-log <path>] [--sandbox-metrics] [--light] [--ahead]   # The HAND route's commit gate: commitlint, tsc --noEmit, commit-message checks.
@@ -213,6 +214,16 @@ rmd lint-plan [--plan <path>] [--base <git-ref>] [--merge-base]
 ```
 
 §5C Layer A: deterministic task linter (sizing/headless-fitness/proof-shape/provenance); --base scopes to task ids NEW/CHANGED vs that ref (CI mode), omitted = whole plan; --merge-base (W1-T4381) scopes to the merge-base of that ref and HEAD, so a record the ref changed after the fork is not this branch's change; exits non-zero on any blocking violation, spawns nothing
+
+### `rmd campaign`
+
+List campaigns or preview their shards.
+
+```
+rmd campaign <action> [<id>]
+```
+
+Run `rmd campaign list` to print each campaign ID and its repository count after opt-outs. Run `rmd campaign shadow <id>` to print its digest and append one `campaign.shadow_pass` row to the instance ledger. Campaign specs come from the checkout. Resolving the managed repository list requires an existing instance config. The shadow pass files zero shards.
 
 ### `rmd plan-reconcile`
 

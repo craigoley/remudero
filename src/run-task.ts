@@ -157,6 +157,7 @@ import {
 export { COVERAGE_BUILD_PUSH_SITE, IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, RUN_BRANCH_FILED_FORM, RUN_BRANCH_UNFILED_FORM, WORKER_ACTIVITY_LEDGER_STEP, WORKER_RUNAWAY_TURNS_LEDGER_STEP, FALLBACK_PUSH_EVIDENCE_ABSENT, ALREADY_SATISFIED_VERIFY_ATTEMPTS, ImplementBudgetBreach, PLAN_RECORD_ABSENT, RECON_MAX_TURNS, ManagedCheckoutRefreshRefusedError };
 export type { WorkerStateSensor, SyncedPlan, BoundaryCheckpointRestore, AddedTestsAtHead, PrHeadGateway, OwnershipVerdict, RemotePresenceProbeFailure, FallbackPushCause, PollDeps, PrOpenHandoffDeclineReason, ExternalWaitFreshness, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, ReadFixRoundCommits, WorkerErrorVerdict, NoPrVerdict, AlreadySatisfiedClaim, AlreadySatisfiedRefusal, AlreadySatisfiedResolution, AlreadySatisfiedVerdict, ReconArtifact, ProbeKeyInputs, ProbeProof, ProbeVerdictCache, RunTaskContext, ManagedCheckoutRefresh, SourceSizeGatePostureResult, RunErrorCause, CensusPushRefusal, CensusChildResult, CensusChildRunner, FixRoundPushReceipt, CoveragePrecheck, CoverageRunResult, CoveragePrecheckPorts, CensusPushRungOutcome, MaterializationErrorClass, MaterializationFailure, WorkerEditCommit, RequiredCompanion, PublishAbandonedFixOwnerAheadDeps };
 import { newPublicTaskRecords, readCatalogNewTasksRow } from "./cli/commands/lint-plan.js";
+import { runCampaignVerb } from "./cli/commands/campaign.js";
 import { daemonCommand as daemonCommandFromModule, daemonMain } from "./daemon-main.js";
 import { daemonTargetCheckoutRoot, readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync, GARDEN_OPS_CACHE_FLAG, type DaemonCommandHost, type GardenBuildContext } from "./cli/commands/daemon.js";
 import { GH_CHECK_IDENTITY_UNREADABLE, ledgerCompactionNothingCompacted, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW, type DispatchObservationContext } from "./lib/daemon.js";
@@ -41901,6 +41902,12 @@ const COMMANDS: readonly CommandSpec[] = [
     detail: "§5C Layer A: deterministic task linter (sizing/headless-fitness/proof-shape/provenance); --base scopes to task ids NEW/CHANGED vs that ref (CI mode), omitted = whole plan; --merge-base (W1-T4381) scopes to the merge-base of that ref and HEAD, so a record the ref changed after the fork is not this branch's change; exits non-zero on any blocking violation, spawns nothing",
   },
   {
+    name: "campaign",
+    syntax: "rmd campaign <action> [<id>]",
+    summary: "List campaigns or preview their shards.",
+    detail: "Run `rmd campaign list` to print each campaign ID and its repository count after opt-outs. Run `rmd campaign shadow <id>` to print its digest and append one `campaign.shadow_pass` row to the instance ledger. Campaign specs come from the checkout. Resolving the managed repository list requires an existing instance config. The shadow pass files zero shards.",
+  },
+  {
     name: "plan-reconcile",
     syntax: "rmd plan-reconcile [--plan <path>] [--write]",
     summary: "Flip status: queued to merged on shards the credit projection reports merged.",
@@ -42937,6 +42944,15 @@ function cliLedgerPathWithoutConfig(): string {
   return join(root, "state", LEDGER_FILENAME);
 }
 
+function campaignStateRoot(): string {
+  const instance = existingCliRootWithoutConfig();
+  // The managed-repo overlay may resolve through loadConfig(), which bootstraps a missing config.
+  if (instance.state !== "present") {
+    throw new Error(`rmd campaign: ${instance.reason}`);
+  }
+  return instance.root ?? join(homedir(), "Remudero");
+}
+
 /** W1-T9065 — A REFUSED SELF-SYNC IS A LEDGER ROW. `checkCliFreshness`'s W1-T486 `log` was never wired, so 1,171 lane approves died with the refusal in
  * their log file alone. The row carries `verb`, the sink's `reason`/shas and, off main, `detached`; never a path. Its `task_id` is the proposal an approve
  * or reframe names, so the fleet lane finds it. A ledger that cannot be written gets the row as one stderr line. */
@@ -43240,6 +43256,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["risk-judge-eval", async (rest) => await evaluateRiskJudgeDispositionCommand(rest)],
   ["authority", (rest) => authorityCommand(rest)],
   ["lint-plan", async (rest) => await lintPlanCommand(rest)],
+  ["campaign", (rest) => runCampaignVerb(rest, { checkout: repoRoot, stateRoot: campaignStateRoot, usage: usageOf("campaign") })],
   ["plan-reconcile", async (rest) => await planReconcileCommand(rest)],
   ["proof-queue-audit", async (rest) => await proofQueueAuditCommand(rest)],
   ["preflight", async (rest) => await preflightCommand(rest)],
@@ -43489,7 +43506,7 @@ async function main(
   // It writes nothing until a gh call finds no credential; then the row names the sources tried, never a value.
   // Explicit preview precedes invocation logging, housekeeping and credential diagnostics.
   const previewArgv = stripRepoRootFlag(process.argv.slice(2));
-  if (previewArgv[0] === "migration-preview" || previewArgv[0] === "move-task" ||
+  if (previewArgv[0] === "campaign" || previewArgv[0] === "migration-preview" || previewArgv[0] === "move-task" ||
     (previewArgv[0] === "plan-destination" && isOpsTaskPrBody(previewArgv.slice(1)))) {
     if (previewArgv.includes("--help") || previewArgv.includes("-h")) {
       console.log(commandHelp(commandSpec(previewArgv[0])));
