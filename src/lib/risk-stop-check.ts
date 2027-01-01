@@ -14,7 +14,7 @@ import { systemClock, type Clock } from "./clock.js";
 import { evidenceAsks, evidenceBlock, lineOf, records, text, type EvidenceAsk } from "./judge-evidence.js";
 import { RISK_STOP_CHECKED_STEP } from "./ledger-carry.js";
 import type { ReviewFollowUpFilingPorts } from "./review-follow-up-filing.js";
-import { boundRiskJudgeDiff, OPERATOR_RULING_NOTE, type RiskJudgeChangeView } from "./risk-judge.js";
+import { boundMeasurementText, boundRiskJudgeDiff, OPERATOR_RULING_NOTE, type RiskJudgeChangeView } from "./risk-judge.js";
 import type { OriginMainReader } from "./risk-judge-facts.js";
 
 /** A merged pull request that the risk judge stopped, as its newest stop row states it. */
@@ -156,7 +156,7 @@ export async function checkRiskStop(stop: MergedRiskStop, deps: RiskStopJudge,
   const shown: string[] = [];
   // W1-T20354: the measurement takes its room from the evidence, so the prompt stays within the same bound.
   const measured = stop.measurement?.state === "recorded" ? stop.measurement : undefined;
-  const kept = measured?.text.slice(0, EVIDENCE_CHARS / 2) ?? "";
+  const { text: kept, escapedChars } = boundMeasurementText(measured?.text ?? "", EVIDENCE_CHARS / 2);
   if (measured !== undefined && kept.length < measured.text.length) {
     stop = { ...stop, measurement: { ...measured, text: kept, cut: `${kept.length} of ${measured.text.length}` } };
   }
@@ -174,7 +174,7 @@ export async function checkRiskStop(stop: MergedRiskStop, deps: RiskStopJudge,
     if (reply.kind === "need") {
       refusal = asks === maxAsks ? "it asked for evidence on the last ask" : "";
       for (const ask of reply.asks) {
-        const room = EVIDENCE_CHARS - kept.length - shown.join("").length;
+        const room = EVIDENCE_CHARS - escapedChars - shown.join("").length;
         if (room > 0) shown.push(evidenceBlock(ask, sources.get(ask.path), Math.min(room, EVIDENCE_CHARS / 2)));
       }
       continue;
