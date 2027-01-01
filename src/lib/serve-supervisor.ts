@@ -26,7 +26,7 @@
  */
 import { execFileSync } from "node:child_process";
 import cluster from "node:cluster";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readFileSync, rmSync } from "node:fs";
 import { createServer, request } from "node:http";
 import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
@@ -41,6 +41,17 @@ import { SELF_SYNC_GUARD_ENV } from "./self-sync.js";
 
 export const SERVE_HANDOFF_ENV = "RMD_SERVE_HANDOFF";
 export const HANDOFF_OFF_FILE = "handoff.off";
+/**
+ * W1-T11143: a file in the generations directory by which the host's deploy tick asks the running supervisor for a handoff
+ * (serve-policy-convergence.ts SERVE_HANDOFF_ASK_FILE, pinned equal by test): `{"id": …, "targetSha": …}`. The supervisor
+ * consumes it and answers with a `serve.handoff_ask_acked` row naming the id, so an ask nobody reads (a supervisor from
+ * before this one) is never taken for one that was.
+ */
+export const HANDOFF_ASK_FILE = "handoff.ask";
+/** How often the supervisor looks for that file; the host waits a few seconds for the answer. */
+export const HANDOFF_ASK_POLL_MS = 1_000;
+/** The environment the container's launcher names the generations directory in (serve-supervisor-main.ts SERVE_GENS_DIR_ENV). */
+const GENS_DIR_ENV_NAME = "RMD_SERVE_GENS_DIR";
 /** BACKSTOP on a wedged boot, about 5x the slowest boot measured (66 s); never a bound on a healthy one. */
 export const STANDBY_READY_BOUND_MS = 330_000;
 /** BACKSTOP: the slowest boot measured, so a healthy cold start writes no `serve.cold_start_still_degraded` row. */
@@ -279,7 +290,7 @@ export function decayedPressure(pressure: HandoffPressure | undefined, now: numb
  * the gaps balance the decay (about 1.4 an hour on the measured merges, from 2.8), and a quiet one
  * returns to the base window on its own. W1-T13534 caps the stretch at
  * {@link SERVE_HANDOFF_SPACING_MAX_MS}, so a self-sync is never held behind main past twice the base.
- * The deferred handoff prepares the newest main when it finally runs, so every merge meanwhile rides it.
+ * When the deferred handoff runs, it prepares the ask's target sha if given, or the newest main otherwise.
  */
 export function handoffSpacingMs(pressure: number, baseMs: number): number {
   return Math.min(baseMs * (1 + Math.max(0, pressure)), Math.max(baseMs, SERVE_HANDOFF_SPACING_MAX_MS));
@@ -311,8 +322,8 @@ export interface PreparedSlot {
 export interface ServeSupervisorOptions {
   /** The cold-start checkout (the entrypoint's synced clone) and its sha. */
   coldSlot: PreparedSlot;
-  /** Prepares the slot that is NOT `activeDir` at origin's newest main; rejects on failure. */
-  prepare: (activeDir: string) => Promise<PreparedSlot>;
+  /** Prepares the inactive slot at the target sha or origin's newest main; rejects on failure. */
+  prepare: (activeDir: string, targetSha?: string) => Promise<PreparedSlot>;
   /**
    * How a slot runs serve; defaults to {@link generationCommand}: the slot's run-task bundle under plain node when the
    * slot's resolver says it is current (W1-T9117), else `src/run-task.ts serve …` under the slot's own tsx.
@@ -393,6 +404,11 @@ export interface ServeSupervisorOptions {
    * forwarded to it, and each accepted delivery's follow-up is relayed to the active generation. Absent, none runs.
    */
   hookListener?: GithubHookListenerHandle;
+  /**
+   * W1-T11143: where the host's handoff ask is read and how often. Defaults to {@link HANDOFF_ASK_FILE} in the directory named
+   * by RMD_SERVE_GENS_DIR; with neither, no ask is read. `read` returns undefined for no file; a file is removed once read.
+   */
+  handoffAsks?: { file: string; everyMs?: number; read?: (path: string) => string | undefined; remove?: (path: string) => void };
 }
 
 /** W1-T9570: the free-memory reads after a tier-2 shed: the first, the one judged, how many, and what ended them. */
@@ -956,6 +972,7 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
   });
   const socketStates = opts.socketStates ?? (() => socketStatesForPort(servePort));
   let stopProbing: (() => void) | undefined;
+  let stopAsks: (() => void) | undefined;
   let probing = false;
   let probeMisses: { generation: number; count: number } = { generation: 0, count: 0 };
   let lastWedgeRestartAt: number | undefined;
@@ -1447,8 +1464,8 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
 
   /**
    * W1-T8311: a memory refusal keeps the active generation. No standby is forked and the supervisor never exits
-   * for pressure: the retry re-runs the whole handoff, so `prepare` targets the newest main and an obsolete
-   * candidate is superseded. No lock is held while it waits; `preserved` is reported only for a generation that
+   * for pressure: the retry re-runs the whole handoff and prepares the target of the retry's ask, or the newest
+   * main if no target is given. No lock is held while it waits; `preserved` is reported only for a generation that
    * positively answers its readiness.
    */
   const deferUpgrade = async (from: Generation, slot: PreparedSlot, extra: Record<string, unknown>): Promise<void> => {
@@ -1528,13 +1545,13 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
     const startedAt = clock.now();
     let slot: PreparedSlot;
     try {
-      slot = await opts.prepare(from.slot.dir);
+      // Prepare the ask's target sha when given, or the newest main otherwise.
+      slot = await opts.prepare(from.slot.dir, ask?.targetSha);
     } catch (err) {
       opts.log("serve.handoff_aborted", { criterion: "prepare", reason: errorText(err), fromSha: from.slot.sha });
       return;
     }
     if (waiver.waived) {
-      // prepare checks out the newest main, which may hold merges that landed after the ask: those never ride the waiver.
       if (slot.sha !== waiver.toSha && awaitSpacing(from, ask, `prepared ${slot.sha}, not the waived target ${waiver.toSha}`)) return;
     }
     const prepMs = clock.now() - startedAt;
@@ -1663,6 +1680,32 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
     generation.process.send({ type: GENERATION_MESSAGES.githubDelivery, checkRunCompleted: info });
   });
 
+  /**
+   * W1-T11143: the host asks for a handoff by a file. It is consumed whatever it holds, and every ask is answered with one row:
+   * `accepted` once the handoff is requested here (the same request a generation's own ask makes, which spaces and admits it),
+   * or not, with why: the kill switch (a handoff that would exit the supervisor is never asked for by the host) or a file that
+   * is not an ask. The host replaces the container for any answer but an accepted one.
+   */
+  const askSource = opts.handoffAsks ?? (process.env[GENS_DIR_ENV_NAME] ? { file: join(process.env[GENS_DIR_ENV_NAME]!, HANDOFF_ASK_FILE) } : undefined);
+  const pollAsk = (): void => {
+    if (askSource === undefined || stopping) return;
+    let text: string | undefined;
+    try {
+      text = (askSource.read ?? ((path: string) => (existsSync(path) ? readFileSync(path, "utf8") : undefined)))(askSource.file);
+      if (text !== undefined) (askSource.remove ?? ((path: string) => rmSync(path, { force: true })))(askSource.file);
+    } catch (err) {
+      return opts.log("serve.handoff_ask_acked", { accepted: false, reason: `the ask could not be read: ${errorText(err)}` });
+    }
+    if (text === undefined) return;
+    const parsed = safeJson(text) as { id?: unknown; targetSha?: unknown } | undefined;
+    const id = typeof parsed?.id === "string" ? parsed.id : undefined;
+    if (id === undefined) return opts.log("serve.handoff_ask_acked", { accepted: false, reason: "the file is not an ask: it names no id" });
+    if (!handoffEnabled()) return opts.log("serve.handoff_ask_acked", { ask_id: id, accepted: false, reason: "handoff_off" });
+    const targetSha = typeof parsed?.targetSha === "string" ? parsed.targetSha : undefined;
+    opts.log("serve.handoff_ask_acked", { ask_id: id, accepted: true, ...(targetSha ? { targetSha } : {}), fromSha: active?.slot.sha });
+    void supervisor.requestHandoff(targetSha ? { targetSha } : undefined);
+  };
+
   const supervisor: ServeSupervisor = {
     activeSha: () => active?.slot.sha,
     start: async () => {
@@ -1677,6 +1720,7 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
       askSwapProbe(up.generation, "cold_start");
       if (opts.spaceFromBoot === true && spacingBaseMs > 0) lastDoneAt = clock.now();
       budget.start(() => [process.pid, ...(active?.process.pid === undefined ? [] : [active.process.pid])]);
+      if (askSource !== undefined) stopAsks = every(pollAsk, askSource.everyMs ?? HANDOFF_ASK_POLL_MS);
       await reportAlone(up.generation, up.startedAt, up.readyMs);
     },
     requestHandoff: (given) => {
@@ -1689,7 +1733,7 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
         return inFlight;
       }
       // A memory refusal owns one retry. An external/coalesced ask must not skip its backoff and
-      // prepare/shed/restore again; that retry prepares the newest main when it actually wakes.
+      // prepare/shed/restore again; the retry prepares its ask's target sha if given, or the newest main otherwise.
       if (retryPending && handoffEnabled()) return Promise.resolve();
       inFlight = handoff(ask)
         .catch((err: unknown) => opts.log("serve.handoff_failed", { reason: errorText(err) }))
@@ -1708,6 +1752,7 @@ export function createServeSupervisor(input: ServeSupervisorOptions): ServeSuper
       if (stopping) return;
       stopping = true;
       stopProbing?.();
+      stopAsks?.();
       budget.stop();
       await restarting?.close();
       await opts.hookListener?.stop();

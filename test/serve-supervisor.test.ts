@@ -343,6 +343,34 @@ test("handoff requests coalesce, and only the active generation can ask", async 
   assert.ok(steps().filter((s) => s === "serve.handoff_done").length >= 1);
 });
 
+test("W1-T20526 criterion 1: handoff passes the ask's targetSha to prepare", async () => {
+  const targetSha = "a".repeat(40);
+  const calls: Array<[string, string | undefined]> = [];
+  const { supervisor } = decisionSupervisor(fakeFleet(), {
+    prepare: async (activeDir, target?: string) => {
+      calls.push([activeDir, target]);
+      return { dir: "/slot-a", sha: targetSha };
+    },
+  });
+  await supervisor.start();
+  await supervisor.requestHandoff({ targetSha });
+  assert.deepEqual(calls, [["/cold", targetSha]]);
+});
+
+test("W1-T20526 criterion 2: an ask with no target prepares with no target, as before", async () => {
+  const calls: Array<[string, string | undefined]> = [];
+  const { supervisor } = decisionSupervisor(fakeFleet(), {
+    prepare: async (activeDir, target?: string) => {
+      calls.push([activeDir, target]);
+      return { dir: "/slot-a", sha: "sha-2" };
+    },
+  });
+  await supervisor.start();
+  await supervisor.requestHandoff({});
+  assert.deepEqual(calls, [["/cold", undefined]]);
+  assert.equal(supervisor.activeSha(), "sha-2");
+});
+
 test("prepare failures and an unchanged sha abort or skip without touching the active generation", async () => {
   const fleet = fakeFleet();
   let calls = 0;
