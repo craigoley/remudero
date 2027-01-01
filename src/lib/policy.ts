@@ -269,6 +269,11 @@ export interface PolicyValues {
   workerRuleHeadlines: {
     enabled: boolean;
   };
+  /** W1-T16426 — the operator's off switch for the daemon's security-alert poll. Absent block: {@link DEFAULT_ALERT_POLL_ENABLED}
+   *  (on), so an existing policy keeps polling. Off: the daemon never calls the poll and writes no `ops.alert_poll` row. */
+  alertPoll: {
+    enabled: boolean;
+  };
   /** W1-T12228 — the four constants of the daemon's freshness restart (src/lib/deploy-judge.ts), as bounded rows.
    *  Optional: an absent block gives {@link DEFAULT_FRESHNESS_RESTART}. A running daemon reads them at its start. */
   freshnessRestart: FreshnessRestartValues;
@@ -424,6 +429,7 @@ const EXPECTED_ORIGIN_KIND: Record<string, PolicyOriginKind> = {
   "githubEventWake.semanticCheckMode": "net-new",
   "githubEventWake.aggregateCheckNames": "net-new",
   "workerRuleHeadlines.enabled": "net-new",
+  "alertPoll.enabled": "lifted",
   "freshnessRestart.scoreLimit": "lifted",
   "freshnessRestart.stalenessHorizonMs": "lifted",
   "freshnessRestart.quietWindowMs": "lifted",
@@ -577,6 +583,8 @@ function booleanField(
   return value;
 }
 
+/** W1-T16426: `alertPoll.enabled` when the policy has no `alertPoll` block. On, as the daemon polled before the row existed. */
+export const DEFAULT_ALERT_POLL_ENABLED = true;
 /** W1-T12710: `fix.stallRounds` when the policy has no `fix` block. */
 export const DEFAULT_FIX_STALL_ROUNDS = 3;
 /** W1-T12710: the mount names a stronger-worker remedy may take, weakest first. */
@@ -1100,6 +1108,13 @@ export function validatePolicy(raw: unknown): Policy {
     ? { enabled: booleanField("workerRuleHeadlines.enabled", workerRuleHeadlinesRaw.enabled, origin) }
     : { enabled: false };
 
+  // W1-T16426: optional block; absent means the poll stays on. A present row goes through booleanField, so a
+  // non-boolean value is refused at load and never coerced.
+  const alertPollRaw = raw.alertPoll as Record<string, unknown> | undefined;
+  const alertPoll = alertPollRaw
+    ? { enabled: booleanField("alertPoll.enabled", alertPollRaw.enabled, origin) }
+    : { enabled: DEFAULT_ALERT_POLL_ENABLED };
+
   // W1-T12228: optional block, absent means today's four constants; a present row is bounds-checked like any other.
   const freshnessRestartRaw = raw.freshnessRestart as Record<string, unknown> | undefined;
   const freshnessRow = (key: keyof typeof DEFAULT_FRESHNESS_RESTART): number => freshnessRestartRaw?.[key] !== undefined
@@ -1182,6 +1197,7 @@ export function validatePolicy(raw: unknown): Policy {
       },
       armCalibrationBands,
       workerRuleHeadlines,
+      alertPoll,
       freshnessRestart,
     },
     origin,
