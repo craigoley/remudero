@@ -2519,6 +2519,7 @@ export const SWEEP_EFFECT_SURFACE = [
   "reaggregateCiGate",
   "readSecurityMergeObservation", // W1-T13470
   "readCodeqlWorkflowRuns", // W1-T13470
+  "readApprovalHeldWorkflowCount",
   "dispatchSecurityMergeProducer", // W1-T13787
   "readMainTip",
   "readMainRepair",
