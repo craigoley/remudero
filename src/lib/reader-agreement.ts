@@ -581,11 +581,12 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
     stats.kept += lines.length;
     return parseInTurns(lines);
   };
-  const readFigures = (tokens: string[], keep: (line: string) => boolean): Promise<Row[]> => readRows(keep,
-    () => heldBy("independent", options.ledgerPath).pass(scan, tokens, keep, tokens === FIGURE_STEP_TOKENS));
-  const steps = await readFigures(FIGURE_STEP_TOKENS, keepFigureSteps(scan));
+  const figures = heldBy("independent", options.ledgerPath);
+  const keepSteps = keepFigureSteps(scan);
+  const steps = await readRows(keepSteps, () => figures.pass(scan, FIGURE_STEP_TOKENS, keepSteps, true));
   const halted = haltedTasks(steps);
-  const rows = halted.length > 0 ? await readFigures(halted.map(token), keepNamed(scan, holdsAnyOf(halted.map(token)))) : [];
+  const keepHalted = keepNamed(scan, holdsAnyOf(halted.map(token)));
+  const rows = halted.length > 0 ? await readRows(keepHalted, () => figures.pass(scan, halted.map(token), keepHalted, false)) : [];
   const dispatchStreaks = Object.fromEntries(halted.map(id => [id, independentStreak(rows, id)]));
   const healthyDeploys: Record<string, string> = {};
   const deploys = steps.filter(row => row.step === "deploy.ok" && typeof row.ts === "string")
