@@ -1921,7 +1921,8 @@ install remains gated on a green check plus explicit operator approval.
 
 Check compares **effective directives**, not bytes: comments are documentation and differ freely
 between the host and the renderer, while every directive must match exactly. Install still writes
-the full text, comments included.
+the full text, comments included, but refuses before writing if the render would remove an installed
+mount requirement, ordering dependency, persistent timer or larger heap ceiling.
 
 Check mode is read-only, so it is safe to run at any time — an installer whose reporting mode mutates
 the host cannot be run to find out whether it needs running. It reports both **missing** units and
@@ -1970,6 +1971,74 @@ there mean a daemon crash-looping under a watchdog that keeps papering over it.
 
 This installer does **not** start or stop the daemon. Bring it up with `~/rmd-relaunch.sh`, or let
 `rmd-fleet.service` do it at boot.
+
+#### Host-unit commissioning proof
+
+Commission only after the reviewed installer has merged, the W1-T2953 host guards are satisfied,
+and the operator has approved the live step. Use the host overlay and its explicit heap size;
+do not infer the desired heap from the installed launcher. From the host's managed install checkout,
+these probes are read-only:
+
+```sh
+cd /home/craigoleyagent/rmd-state2/daemon-install
+RMD_INSTANCE_REGISTRY=/etc/remudero/daemon-instances.yaml \
+  deploy/install-host-units.sh --verify --instance core
+systemctl cat rmd-fleet.service rmd-fleet-watchdog.service rmd-fleet-watchdog.timer
+systemctl show rmd-fleet-watchdog.timer -p ActiveState -p LastTriggerUSec -p NextElapseUSecMonotonic
+journalctl -u rmd-fleet-watchdog.service -n 100 --no-pager
+docker exec remudero-daemon cat /etc/rmd-build-sha
+docker exec remudero-serve cat /etc/rmd-build-sha
+git rev-parse HEAD origin/main
+```
+
+`--verify` inventories the rendered units, launcher and helpers: `INSTALLED`, `MISSING`, or
+`DIFFERS-FROM-RENDER`, with a nonzero exit for either finding. It ignores comment-only differences.
+`STRONGER` names installed mount requirements, ordering dependencies, timer persistence and heap
+ceilings that the render would remove. Read `systemctl cat` too: host drop-ins can change the effective
+configuration beyond the files this inventory compares. Neither a matching render nor a SHA alone
+proves a live deploy decision. The inventory reports image drift as `unverified: no action`; it
+does not fetch, deploy, or claim a cached remote-tracking ref is fresh.
+
+After reviewing every difference, the additive commissioning step is:
+
+```sh
+sudo env RMD_INSTANCE_REGISTRY=/etc/remudero/daemon-instances.yaml \
+  deploy/install-host-units.sh --install-missing --instance core
+```
+
+`--install-missing` adds only absent rendered artifacts, refuses to overwrite any existing artifact
+(including stronger ones), and reports unresolved differences with a nonzero exit. It does not
+change packages, cron, state, existing helpers, or systemd activation. Preserve existing differences
+for operator review; do not use the ordinary convergence `--install` as a commissioning repair.
+Once the inventory has no unresolved differences and the effective unit configuration is approved,
+activate the existing controller and collect the post-install commissioning proof:
+
+```sh
+sudo systemctl daemon-reload
+sudo systemctl enable --now rmd-fleet-watchdog.timer
+RMD_INSTANCE_REGISTRY=/etc/remudero/daemon-instances.yaml \
+  deploy/install-host-units.sh --verify --instance core
+systemctl is-enabled rmd-fleet-watchdog.timer
+systemctl is-active rmd-fleet-watchdog.timer
+systemctl list-timers rmd-fleet-watchdog.timer --all --no-pager
+systemctl show rmd-fleet-watchdog.service -p Result -p ExecMainStatus -p ExecMainStartTimestamp
+journalctl -u rmd-fleet-watchdog.service --since '15 minutes ago' --no-pager
+```
+
+Wait for a tick and retain its timestamp and complete `deploy-run` decision from the journal; an
+active timer without a last tick or a deploy decision is incomplete commissioning proof. A deferred
+or failed tick needs its stated blocker resolved and another observed tick. Do not invoke
+`deploy-run --dry-run` as a read-only probe: it fetches and can record decisions even in that mode.
+
+Interpret the two restart kinds separately. A **MOUNTED-SOURCE restart** is the daemon freshness
+exit and checkout fast-forward, with no image change. A **BAKED-IMAGE recycle** goes through
+`deploy-run` and `recycle-container.sh` only after **VERIFIED** baked-path drift: origin/main has been
+fetched, the baked SHA is known and differing, and baked paths actually changed. An unreadable SHA
+or unverified comparison means **unverified: no action**, not a deploy. Publication, idle drain,
+health checks, rollback and restart-rate limits still apply. Retain the supervisor's reason rather
+than treating differing checkout SHAs as proof of image drift. Use no direct `docker restart` or
+hand recycle outside that script process. The watchdog timer remains the single controller;
+`host-update.sh --reclaim-only` remains pull-free reclamation.
 
 #### CPU weight for SSH hand builds
 
