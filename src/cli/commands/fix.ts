@@ -8,7 +8,7 @@ import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolve
 import { ciRedCriteria, ciRedMayAnswer, decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
 import { buildFixProgressInput as buildShadowFixProgressInput, FIX_PROGRESS_REDESIGN_SITE, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, progressNotYet, conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressNotYet, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
 import { openEscalationRelease, PARKED_PR_REMEDY_STEP } from "../../lib/parked-pr-remedy.js";
-import { buildFixProgressInputWithHostedProofs, changedPathsOutsideDeclaredFiles, conflictRoundHeldHead, createEscalationTriageHistoryReader, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, type HostedFixProofReader } from "../../lib/sweep.js";
+import { buildFixProgressInputWithHostedProofs, changedPathsOutsideDeclaredFiles, conflictRoundHeldHead, createEscalationTriageHistoryReader, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, timedFixStage, type HostedFixProofReader } from "../../lib/sweep.js";
 import { parseWhitelistedProof, execWhitelistedProofAsync, proofChildCommand, buildProofEnv, proofChildEnv, proofSandboxArgv, proofSandboxStatus, resolveNameFilteredCandidatesAsync, type AsyncProofSpawner } from "../../lib/review.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { buildAffectedSuitesGraph } from "../../lib/affected-suites.js";
@@ -197,6 +197,9 @@ export interface FixCommandHost {
   readonly readWorktreeHeadReflog: RunTaskCommandHost["readWorktreeHeadReflog"];
   readonly requeueActionsJobSteps: HostFn;
   readonly spawnFixWorkerBounded: RunTaskCommandHost["spawnFixWorkerBounded"];
+  /** W1-T20472: the observer that writes one repair worker's worker.activity rows. */
+  readonly fixWorkerActivityObserver: (at: { ledgerPath: string; runId: string; taskId: string }, spawn: SpawnWorkerArgs,
+    assignment: () => WorkerAssignment | undefined) => NonNullable<SpawnWorkerArgs["streamObserver"]>;
   readonly startShellLessMergeConflictMerge: RunTaskCommandHost["startShellLessMergeConflictMerge"];
   readonly updatePrBodyViaGh: HostFn;
   readonly dispatchBodyProofRepair: HostFn;
@@ -3546,13 +3549,29 @@ async function priorFixDispatchHold(opts: FixRungOptions, host: FixCommandHost):
     : `could not verify the prior abandoned fix worker is gone: ${marker.unreadable}` };
 }
 
+type WorkerAssignment = Parameters<NonNullable<SpawnWorkerArgs["onSelectionAssignment"]>>[0];
+
 /** W1-T15758: the bounded spawn, whose abandonment row also names the PR and the worker's last activity, for
- *  {@link priorFixDispatchHold}. */
+ *  {@link priorFixDispatchHold}. W1-T20472: each event also goes to the build's activity sensor until the spawn settles. */
 function spawnFixWorkerWithActivity(opts: FixRungOptions, host: FixCommandHost): FixCommandHost["spawnFixWorkerBounded"] {
   const subject = { branch: opts.branch, pr_url: opts.prUrl };
   return async (deps, args, ctx) => {
     let abandoned = false;
     let lastActivityMs: number | undefined;
+    let assignment: WorkerAssignment | undefined;
+    let recordActivity: SpawnWorkerArgs["streamObserver"];
+    const record: NonNullable<SpawnWorkerArgs["streamObserver"]> = (event) => {
+      try {
+        recordActivity?.(event);
+      } catch (error) {
+        // Telemetry never fails a repair.
+        stopRecording(error);
+      }
+    };
+    const stopRecording = (error: unknown): void => {
+      recordActivity = undefined;
+      opts.deps.say(`fix: this worker's later tool calls are not recorded: ${String((error as Error)?.message ?? error)}`);
+    };
     const noteAbandonment = (fields: Record<string, unknown>) => {
       abandoned = true;
       deps.log(FIX_SPAWN_ABANDONED, { ...subject, ...fields, last_activity_ms: lastActivityMs ?? systemClock.now() });
@@ -3560,13 +3579,26 @@ function spawnFixWorkerWithActivity(opts: FixRungOptions, host: FixCommandHost):
     const track: NonNullable<SpawnWorkerArgs["streamObserver"]> = (event) => {
       lastActivityMs = event.tsMs;
       args.streamObserver?.(event);
+      record(event);
       if (abandoned) deps.log(FIX_SPAWN_LATE_ACTIVITY, { ...subject, run_id: ctx.runId, task_id: ctx.taskId, last_activity_ms: lastActivityMs });
     };
     try {
-      // A follow-up spawn without an observer keeps its provider's default.
+      recordActivity = host.fixWorkerActivityObserver({ ledgerPath: opts.deps.ledgerPath, runId: ctx.runId, taskId: ctx.taskId }, args, () => assignment);
+    } catch (error) {
+      // An observer that cannot start never stops the repair it would have watched.
+      stopRecording(error);
+    }
+    try {
       return await host.spawnFixWorkerBounded({ ...deps,
         log: (step, fields) => step === FIX_SPAWN_ABANDONED ? noteAbandonment(fields ?? {}) : deps.log(step, fields),
-      }, ctx.fixRound || args.streamObserver ? { ...args, streamObserver: track } : args, ctx);
+      }, {
+        ...args,
+        streamObserver: ctx.fixRound || args.streamObserver ? track : record,
+        onSelectionAssignment: (selected) => {
+          assignment = selected;
+          args.onSelectionAssignment?.(selected);
+        },
+      }, ctx);
     } catch (error) {
       if (!(error instanceof WorkerAbandonedError)) throw error;
       const { evidence } = error;
@@ -3574,6 +3606,8 @@ function spawnFixWorkerWithActivity(opts: FixRungOptions, host: FixCommandHost):
       noteAbandonment({ run_id: ctx.runId, task_id: ctx.taskId, reason: error.message, reason_class: error.reasonClass,
         elapsed_ms: evidence.elapsedMs, bound_ms: evidence.boundMs });
       throw error;
+    } finally {
+      recordActivity = undefined; // a worker that outlives its round writes only the late-activity rows above
     }
   };
 }
@@ -4571,6 +4605,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       repair_pr_url: opts.prUrl, head_sha: currentPrHeadSha, reason });
     return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
   };
+  /** One step of a round before its worker starts, with its own timing row. */
+  const timedRoundStep = <T>(stage: string, run: () => T): T => prNumber === undefined
+    ? run() : timedFixStage(deps.log, undefined, { prNumber, headSha: currentPrHeadSha }, stage, run);
   const readProgressHistory = () => readSweepRepairHistory(deps.ledgerPath, [historySubject]);
   const consultAtSite = async (parkedReason: string, forJudge = true): Promise<FixProgressResult> => {
     const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
@@ -4675,7 +4712,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         for (const { name } of added) everRedCiCheckNames.add(name);
       }
     }
-    let loopLedgerRows: ReadonlyArray<Record<string, unknown>> = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
+    let loopLedgerRows: ReadonlyArray<Record<string, unknown>> = timedRoundStep("round-ledger", deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)));
     let holdLedgerRows: ReadonlyArray<Record<string, unknown>> = [...loopLedgerRows, ...roundRows];
     const redesignHold = holdLedgerRows.findLast(row => row.step === "fix.stood_down" && row.site === FIX_PROGRESS_REDESIGN_SITE &&
       row.task_id === opts.taskId && row.repair_pr_url === opts.prUrl && row.head_sha === currentPrHeadSha &&
@@ -4724,7 +4761,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let currentTreeSnapshot: WorktreeSnapshot | undefined;
     if (deps.captureWorktreeSnapshot) {
       try {
-        currentTreeSnapshot = await deps.captureWorktreeSnapshot(opts.worktreePath);
+        currentTreeSnapshot = await timedRoundStep("round-tree-snapshot", async () => deps.captureWorktreeSnapshot!(opts.worktreePath));
       } catch (error) {
         currentTreeSnapshot = undefined; // fail open — an unreadable capture never manufactures a stand-down
         deps.log("fix.gate_read_error", { site: "rung.strike", strike: strikes + 1, read: "worktree_snapshot", error: String(error) });
@@ -4740,7 +4777,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // the current PR head, and compare the carried head to that same head when selecting its cause.
     let holdRows: ReadonlyArray<Record<string, unknown>> = holdLedgerRows;
     // W1-T13712: the rotations come from the sweep's async reader, kept across rounds, never from a synchronous union read.
-    let repairHistory = prNumber === undefined ? undefined : await readSweepRepairHistory(deps.ledgerPath, [historySubject]);
+    let repairHistory = prNumber === undefined ? undefined
+      : await timedRoundStep("round-repair-history", () => readSweepRepairHistory(deps.ledgerPath, [historySubject]));
     const holdHeadSha = prNumber === undefined || repairHistory === undefined ? currentPrHeadSha : conflictRoundHeldHead(
       { taskId: opts.taskId, prNumber, prUrl: opts.prUrl, headSha: currentPrHeadSha },
       holdLedgerRows,
@@ -4765,7 +4803,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let judgePendingChecks = pendingFixChecks;
     let rerunningReds: string[] = [];
     let scopeAnswered = false;
-    let preStrikeStandDown = await fixRungStandDownReason(
+    let preStrikeStandDown = await timedRoundStep("round-stand-down", () => fixRungStandDownReason(
       deps.readLiveState,
       opts.prUrl,
       "rung.strike",
@@ -4852,7 +4890,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               resolveClearedEscalation(deps.issues, deps.log, opts.taskId, candidate.url, clearedCause),
           }
         : undefined,
-    );
+    ));
     // W1-T1284: record for the next round first; on a stand-down there is no next round. An unreadable capture clears
     // it to `undefined`, as {@link unchangedTreeStandDownReason} expects.
     if (deps.captureWorktreeSnapshot) {
@@ -5053,7 +5091,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     ) {
       baseRefreshChecked = true;
       try {
-        const facts = await deps.readRedBaseRefreshFacts(prNumber);
+        const facts = await timedRoundStep("round-base-facts", () => deps.readRedBaseRefreshFacts!(prNumber));
         const decision = decideRedBaseRefresh(currentCiFailures, facts);
         deps.log("fix.base_refresh_checked", {
           strike: strikes + 1,

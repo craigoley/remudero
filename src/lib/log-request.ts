@@ -260,7 +260,7 @@ export function parseLogRequest(text: string): ParsedLogRequest {
     const form = LOG_REQUEST_FORMS.find((f) => f === raw.form) ?? refuse(`form must be one of ${LOG_REQUEST_FORMS.join(", ")}`);
     onlyKeys(raw, ["instance", "form", "since", "until", ...(FIXED_STEPS[form] === undefined ? ["steps", "where"] : []), ...KEYS_BY_FORM[form]], `the ${form} form`);
     const request: LogRequest = {
-      instance, form, ...selection(raw, "", FIXED_STEPS[form], ALL_STEPS_FORMS.includes(form)), sinceMs: instant(raw.since, "since"),
+      instance, form, ...selection(raw, "", FIXED_STEPS[form], ALL_STEPS_FORMS.includes(form)), sinceMs: instant(raw.since, "since") - (form === "open_prs" ? OPEN_PRS_MERGE_REACH_MS : 0),
       ...(raw.until === undefined ? {} : { untilMs: instant(raw.until, "until") }),
       by: strings(raw.by, "by", 3).map(groupField), fields: strings(raw.fields, "fields", 10).map(groupField), order: "newest", limit: LOG_REQUEST_LONG_TABLE_ROWS, runs: strings(raw.runs, "runs", 20), tasks: strings(raw.tasks, "tasks", 20),
     };
@@ -557,13 +557,22 @@ function timelineFold(request: LogRequest): Fold {
   };
 }
 
+/** TUNED: how long before its `since` an `open_prs` request starts to read, only to see merges. A sweep pass that began before the merge writes its look
+ *  after it: 25 minutes later for core 25901 (2026-12-31). A window that began between the two listed the merged pull request as open. */
+export const OPEN_PRS_MERGE_REACH_MS = 2 * 60 * 60_000;
+
 /** W1-T20392: who moves each open pull request next, so a session leaves alone what the fleet still repairs. */
-function openPrsFold(): Fold {
+function openPrsFold(request: LogRequest): Fold {
   const answer = openPrAnswer({ prOf: (row) => textField(row, "pr_number"), word: groupValue, iso: (ms) => fixedClock(ms).iso() });
+  const askedFromMs = request.sinceMs + OPEN_PRS_MERGE_REACH_MS;
+  const mergedBefore = new Set<string>();
   return {
-    add: (row, ms) => answer.add(row, ms),
+    add(row, ms) {
+      if (ms >= askedFromMs) answer.add(row, ms);
+      else if (row.step === OPEN_PR_STEPS.closed && row.state === "merged") mergedBefore.add(textField(row, "pr_number") ?? "");
+    },
     result() {
-      const rows = answer.rows();
+      const rows = answer.rows().filter(([pr]) => !mergedBefore.has(pr!));
       return { facts: [`Pull requests that ended in the window and are not listed: ${answer.closed()}`,
         `"leave it" holds for ${OPEN_PR_FLEET_TIME_MS / 3_600_000} hours after a repair became due: a push or a task record edit by hand before that repeats work that the fleet has under way`],
         tables: [table("Open pull requests, the newest first (UTC)", [...OPEN_PR_COLUMNS], rows)] };

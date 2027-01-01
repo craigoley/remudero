@@ -795,6 +795,7 @@ export const DECISION_RELEVANT_LEDGER_STEPS: ReadonlySet<string> = new Set([
   "daemon.freshness_decision", // restartCycleRow joins the decision and material-change time across lifetimes.
   "daemon_selfrestart_for_freshness",
   "daemon.admission_held",
+  "daemon.sweep_light.held", // reportStuckStage reads fleet holds; archived rows cover older stage evidence.
   "daemon.detached_action_abandoned", // restartCycleRow uses the bounded age after admission cancellation removes the wait row.
   "daemon.blocked_on_loaded_code", // W1-T15462: restartCycleRow sums its intervals into blocked_on_loaded_code_ms.
   "daemon.restart_cycle",

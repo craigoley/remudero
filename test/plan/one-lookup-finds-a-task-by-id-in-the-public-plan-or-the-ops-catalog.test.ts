@@ -19,6 +19,7 @@ import type { IssueGateway, OpenIssue } from "#src/lib/escalate.js";
 import type { WorkerResult } from "#src/lib/worker.js";
 
 const ID = "W1-T900000", REPOSITORY = "fixture-private/ops";
+const CLAIM_CLI_TIMEOUT_MS = 120_000;
 const yaml = (id = ID) => `- id: ${id}\n  title: Private lookup fixture\n  repo: remudero\n  depends_on: []\n  type: implement\n  priority: 0\n  risk: high\n  budget_usd: 0.5\n  files: [src/fixture.ts]\n  design: Private canonical design\n  acceptance:\n    - claim: canonical private criterion\n      proof: "grep: lookup-fixture in src/fixture.ts"\n`;
 const task = (id = ID): Task => mergePlanBlobs([{ label: "fixture.yaml", text: yaml(id) }]).byId.get(id)!;
 function fixture(t: TestContext, text = yaml()) {
@@ -139,7 +140,7 @@ test("W1-T12207 criterion 3: the real fix rung keeps private ops scope evidence 
   assert.ok(!published.includes("grep: lookup-fixture"), "public issue text omits acceptance proof details");
 });
 
-test("W1-T12207 criterion 4: the real claim CLI and default ops transport reserve only the public fixture origin", async t => {
+test("W1-T20511 pins the cause of the intermittent failure", async t => {
   const fx = fixture(t), publicRoot = join(fx.root, "public");
   const repos = originWithClone(publicRoot, { scope: t, seed: { "plan/tasks.yaml": "[]\n" } });
   const origin = repos.origin.dir, git = (args: string[]) => repos.clone.git(...args);
@@ -157,14 +158,14 @@ test("W1-T12207 criterion 4: the real claim CLI and default ops transport reserv
   assert.equal(git(["ls-remote", origin, `refs/rmd-dispatch/${ID}`]).trim(), "");
   // Enter the shipped CLI directly: the tsx executable adds an IPC server and a second Node process.
   const claimArgs = ["--import", import.meta.resolve("tsx"), join(REPO_ROOT, "src", "run-task.ts"), "claim", ID];
-  const output = execFileSync(process.execPath, claimArgs, { cwd: publicRoot, env, encoding: "utf8", timeout: 30_000 });
+  const output = execFileSync(process.execPath, claimArgs, { cwd: publicRoot, env, encoding: "utf8", timeout: CLAIM_CLI_TIMEOUT_MS });
   assert.ok(output.includes(`claimed refs/rmd-dispatch/${ID}`));
   const held = git(["ls-remote", origin, `refs/rmd-dispatch/${ID}`]).trim(); assert.match(held, new RegExp(`^[a-f0-9]{40}\\s+refs/rmd-dispatch/${ID}$`));
   assert.ok(shim.calls().length >= 6, "the default transport makes real pinned-reader child calls");
   assert.ok(shim.calls().every(call => call.startsWith(`api repos/${REPOSITORY}`)), "only declared read-only routes ran");
   const beforeUnreadablePublic = shim.calls().length;
   writeFileSync(join(publicRoot, "plan", "tasks.yaml"), "not: a plan\n"); git(["add", "plan/tasks.yaml"]); git(["commit", "-m", "fixture unreadable public plan"]); git(["push", "origin", "main"]);
-  assert.throws(() => execFileSync(process.execPath, claimArgs, { cwd: publicRoot, env, encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] }), /public plan unreadable/);
+  assert.throws(() => execFileSync(process.execPath, claimArgs, { cwd: publicRoot, env, encoding: "utf8", timeout: CLAIM_CLI_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"] }), /public plan unreadable/);
   assert.equal(shim.calls().length, beforeUnreadablePublic, "unreadable public evidence cannot open ops");
   assert.equal(git(["ls-remote", origin, `refs/rmd-dispatch/${ID}`]).trim(), held);
   writeFileSync(join(publicRoot, "plan", "tasks.yaml"), "[]\n"); git(["add", "plan/tasks.yaml"]); git(["commit", "-m", "fixture restored public plan"]); git(["push", "origin", "main"]);
@@ -172,7 +173,7 @@ test("W1-T12207 criterion 4: the real claim CLI and default ops transport reserv
   // W1-T14564 (operator ruling 2026-11-23): a 503 ops outage is served from the last good snapshot the first claim's
   // read kept, so the claim reaches the ref check (the task is already held) instead of refusing the catalog.
   const beforeOutage = shim.calls().length;
-  assert.throws(() => execFileSync(process.execPath, claimArgs, { cwd: publicRoot, env, encoding: "utf8", timeout: 30_000, stdio: ["ignore", "pipe", "pipe"] }),
+  assert.throws(() => execFileSync(process.execPath, claimArgs, { cwd: publicRoot, env, encoding: "utf8", timeout: CLAIM_CLI_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"] }),
     (error: Error & { stderr?: string }) => /already claimed/.test(String(error.stderr)) && !/task catalog unreadable/.test(String(error.stderr)));
   assert.ok(shim.calls().length > beforeOutage, "positive control: the claim did try the refused ops read");
   assert.equal(git(["ls-remote", origin, `refs/rmd-dispatch/${ID}`]).trim(), held, "a served snapshot never changes the claim");

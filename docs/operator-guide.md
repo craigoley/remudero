@@ -1276,8 +1276,9 @@ Vercel team access **before** commissioning. This operation adds no token and ca
 
 At boot the daemon starts one small helper process (`src/lib/spawn-helper.ts`). A routed child spawn forks in
 the helper, so the fork does not hold the daemon's loop. The cost of a fork grows with the size of the process
-that forks, and the daemon runs at 1.5 to 2 GB. The helper is on unless `RMD_SPAWN_HELPER` is `off`. Any other
-value, or no value, means on.
+that forks, and the daemon runs at 1.5 to 2 GB. Each build, repair and review that runs in its own process starts
+a helper of its own for the same reason. The helpers are on unless `RMD_SPAWN_HELPER` is `off`. Any other value, or
+no value, means on.
 
 To turn it off, set `RMD_SPAWN_HELPER=off` on the daemon container and recycle it (see the section above).
 `RMD_SPAWN_HELPER` is in `deploy/runtime-env-vars.sh`, so a later recycle keeps the value. To turn it on again,

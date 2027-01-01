@@ -1682,7 +1682,9 @@ function buildWorkerStateSensor(helperHost: Pick<RunTaskHelperHost, "WORKER_STAT
   ledgerPath: string;
   runId: string;
   taskId: string;
-  root: string;
+  /** Absent for a repair worker (W1-T20472): it gets activity rows only. Its receipt already keeps the live tail. Repairs of
+   *  one daemon can share a run id, so their mixed worker.state rows would teach the quiet bound pauses that no worker had. */
+  root?: string;
   quietFloorMs?: number;
   now?: () => number;
   pollMs?: number;
@@ -1690,7 +1692,7 @@ function buildWorkerStateSensor(helperHost: Pick<RunTaskHelperHost, "WORKER_STAT
   const { WORKER_STATE_LEDGER_STEP, capWorkerTailLines, writeWorkerTailBestEffort } = helperHost;
   const now = args.now ?? Date.now;
   const tracker = new WorkerStateTracker(args.quietFloorMs ?? DEFAULT_WORKER_QUIET_FLOOR_MS);
-  const tailPath = join(args.root, "state", "runs", `${args.runId}.tail`);
+  const tailPath = args.root === undefined ? undefined : join(args.root, "state", "runs", `${args.runId}.tail`);
   let tailLines: string[] = [];
   // W1-T2557: only `setRunawayBound` sets the bound. An unresolved bound keeps the signal quiet.
   let runawayBoundTurns: number | undefined;
@@ -1734,7 +1736,7 @@ function buildWorkerStateSensor(helperHost: Pick<RunTaskHelperHost, "WORKER_STAT
 
   const observer: WorkerStreamObserver = (event) => {
     const visibleText = event.text ? withoutPapercutDeclarations(event.text) : undefined;
-    if (visibleText) {
+    if (visibleText && tailPath !== undefined) {
       tailLines = capWorkerTailLines([...tailLines, visibleText]);
       writeWorkerTailBestEffort(tailPath, tailLines);
     }
@@ -1800,7 +1802,7 @@ function buildWorkerStateSensor(helperHost: Pick<RunTaskHelperHost, "WORKER_STAT
       activeTool = undefined;
     }
     const next = tracker.observe(event);
-    if (next) recordTransition(next);
+    if (next && args.root !== undefined) recordTransition(next);
     observeTurns();
   };
 

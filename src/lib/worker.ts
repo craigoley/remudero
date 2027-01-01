@@ -58,6 +58,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { recordedWorktreeGitDir } from "./worktree-git.js";
+import { keepCommonDirPointer } from "./common-dir-pointer.js";
 import { retireUnlinkedDependencyTrees, retireUnlinkedDependencyTreesAfterReuse, stampDependencyTreeUse } from "./dependency-tree-retire.js";
 import { engineTreesRoot, isEngineTreeEntryName } from "./engine-paths.js";
 import { readPidNamespace, resolveTestSlotDir } from "./test-slot.js";
@@ -320,12 +321,10 @@ export interface ModelUsageEntry {
   contextWindow: number;
 }
 
-/** Structured result of one worker run. */
-/** W1-T6027: declared in worker-provider.ts, whose runners produce it, so that file needs no edge back to this one. */
+/** W1-T6027: provider runners own WorkerExit, avoiding a reverse import. */
 export type { WorkerExit };
 
-/** W1-T6027: the process end an SDK error reports. The SDK's `getProcessExitError` attaches `signal` to a worker a signal
- * killed and `exitCode` to one that exited non-zero; any other throw names no process end, so it is `unobserved`. */
+/** W1-T6027: read the SDK's signal or exitCode; other throws leave the process end unobserved. */
 export function workerExitOfError(e: unknown): WorkerExit {
   const { signal, exitCode } = (typeof e === "object" && e !== null ? e : {}) as { signal?: unknown; exitCode?: unknown };
   if (typeof signal === "string" && signal.length > 0) return { kind: "signal", signal };
@@ -376,8 +375,7 @@ export interface WorkerResult {
   numTurns: number;
   /** True when the SDK stream supplied no finite num_turns; omitted by other providers and legacy fixtures. */
   numTurnsAbsent?: boolean;
-  /** Configured maxTurns INPUT, beside numTurns, never replacing it or read from the envelope.
-   * Undefined without a cap; moving mounts.yaml cannot explain old rows (RECON_MAX_TURNS moved 8 -> 20; W1-T303). */
+  /** W1-T303: configured maxTurns input, undefined without a cap; retain it because mounts change. */
   maxTurns?: number;
   /** Retained final result text; outputRetention names any loss. */
   text: string;
@@ -410,8 +408,7 @@ export interface WorkerResult {
   /** Account NAME from {@link resolveActiveAccountId}, fresh per spawn on every platform, never a secret.
    * Attributes spend; undefined when unresolved, never guessed (W1-T265, W1-T268). */
   accountLabel?: string;
-  /** The model this call was CONFIGURED to run — the caller's `SpawnWorkerArgs.model`, an INPUT, never a read-back off the
-   * envelope. `DEFAULT_MODEL_LABEL` when unspecified. */
+  /** Configured SpawnWorkerArgs.model input, never envelope data; defaults to DEFAULT_MODEL_LABEL. */
   model: string;
   /** Concrete provider model selected after health/capability routing. */
   routedModel?: string;
@@ -431,8 +428,7 @@ export interface WorkerResult {
   /** W1-T4079: set when a cash attempt found its deployment absent (HTTP 404), so the ladder walks. */
   openWeightDeploymentAbsent?: string;
   openWeightCapacityShortfall?: CapacityShortfall;
-  /** W1-T10877: the class name of a model-attributable cash failure (a truncated reply or a request timeout). A returned
-   *  result carries the error only as stderr text, which attribution never parses, so the class rides here instead. */
+  /** W1-T10877: cash failure class for attribution, which never parses returned stderr. */
   openWeightErrorClass?: string;
   openWeightEmptyReply?: OpenWeightEmptyReply;
   /** Immutable pre-execution assignment join key, carried only after its event; not proof of the served model. */
@@ -469,8 +465,7 @@ export interface WorkerResult {
    * TRAP: the key belongs to Settings, not Options; settingSources: [] leaves every call false,
    * with no live fleet channel enabling auto-compaction (W1-T2245). */
   compactionConfigured?: boolean;
-  /** Worker-home grants LOST or HEALED for this spawn (see {@link lostWorkerHomeGrants}). Absent when every grant landed, so a
-   * healthy run's verdict row grows nothing. */
+  /** Lost or healed worker-home grants; absent when all landed (see {@link lostWorkerHomeGrants}). */
   lostGrants?: WorkerHomeGrantOutcome[];
   /** W1-T2699: wiring failure reason; present means git used ambient credentials without the boundary.
    * Previously untraced; absent on healthy spawns. */
@@ -1274,8 +1269,7 @@ export function workerEgressMode(raw: string | undefined): WorkerEgressMode {
   return raw === "enforce" || raw === "off" ? raw : "observe";
 }
 
-/** W1-T11075: the routing trial a judge's cash shadow call carries. Like the inbox bake-off, a single named model
- *  pins the deployment, so the shadow asks exactly the deployment its mount row declares. */
+/** W1-T11075: judge shadow trial; its single model pins the mount's declared deployment. */
 export const JUDGE_SHADOW_TRIAL_ID = "judge-shadow";
 
 export interface SpawnWorkerArgs {
@@ -1285,9 +1279,8 @@ export interface SpawnWorkerArgs {
   permissionMode: PermissionMode;
   /** Path to the worker settings file (permissions + hooks + sandbox). */
   settingsFile: string;
-  /** W1-T1289: the per-spawn egress broker. `mode` defaults to the worker-egress env var (observe|enforce|off), else observe:
-   *  observe runs the worker WITHOUT the broker when it cannot be established and reports why, enforce refuses the
-   *  spawn, off skips it. The two hooks are test seams; production checks the CLI and starts a real broker. */
+  /** W1-T1289: egress mode defaults to worker-egress env, else observe. Broker failure reports and proceeds in observe,
+   * refuses in enforce; off skips it. Hooks replace production's CLI check and broker start in tests. */
   egress?: {
     mode?: WorkerEgressMode;
     checkVersion?: (bin: string) => string;
@@ -1312,18 +1305,15 @@ export interface SpawnWorkerArgs {
     onPulled: WorkerRulePulledSink;
     learningLookup?: WorkerLearningLookup;
   };
-  /** Tool names this spawn is never offered, threaded to the SDK's `Options.disallowedTools`. Deliberately NOT the settings
-   * `deny` list: that floor is hook-enforced, and {@link DenyFloorVerdict} exists because the block can LEAK under
-   * `bypassPermissions` (claude-code#20946), whereas a disallowed tool is never presented to the model at all. Default
-   * UNRESTRICTED for the caller (W1-T2591); the claude.ai account-connector denies are merged in on every spawn (W1-T9489). */
+  /** SDK Options.disallowedTools hides tools; settings deny can leak under bypassPermissions (claude-code#20946;
+   * {@link DenyFloorVerdict}). Caller default is unrestricted (W1-T2591); every spawn adds connector denies (W1-T9489). */
   disallowedTools?: readonly string[];
   /** W1-T15434: worktree directories `Write` is limited to on Claude and cash spawns; absent adds no limit. */
   writeScope?: readonly string[];
   /** Models whose drafts already failed this proposal's lint; context fit still applies first. */
   avoidModels?: readonly string[];
   prompt: string;
-  /** W1-T12152: this call's prompt template, taken BEFORE any task text is filled in. Its hash with the tool list is the
-   *  assignment's prompt revision; the filled `prompt` is never hashed for it, so no task text or secret enters one. */
+  /** W1-T12152: hash the unfilled template and tool list for the prompt revision; exclude task text and secrets. */
   promptTemplate?: string;
   /** Render the lane contract after routing; absent preserves the supplied prompt. */
   promptFor?: (route: { provider: WorkerProviderId; harnessOwnsGit: boolean }) => string;
@@ -1346,17 +1336,13 @@ export interface SpawnWorkerArgs {
   reviewerPreference?: ReviewerRiskPreference;
   modelTrial?: ModelTrialAssignment;
   codexTrial?: ModelTrialAssignment; // the Codex model trial's assignment, set by the router whichever provider serves
-  /** this spawn reached cash ONLY because the capacity auction found no subscription with
-   *  readable headroom (the W1-T3692 fallback). Selects `dailyCapUsd.squeezed` over `.normal`. Set
-   *  by that fallback alone -- routine mount-affinity cash work must never carry it, or the raised
-   *  ceiling becomes the everyday one. */
+  /** W1-T3692: only the no-subscription-headroom fallback selects dailyCapUsd.squeezed; mount-affinity cash must not. */
   cashSqueezed?: boolean;
   /** Only the blocked-subscription frontier fallback may select paid Foundry Opus. */
   cashOpusEmergency?: boolean;
   /** W1-T4785: only the blocked-subscription balanced fallback selects Foundry Sonnet, tried first. */
   cashSonnetEmergency?: boolean;
-  /** Set only by the two blocked-auction fallbacks, so the retried spawn records the rule and the
-   *  subscription readings that sent it there rather than claiming plain mount affinity. */
+  /** Blocked-auction fallbacks retain their rule and subscription readings instead of claiming mount affinity. */
   routingFallback?: { rule: "cash-fallback" | "cash-opus-fallback" | "cash-sonnet-fallback" | "overflow-fallback"; capacities: ProviderCapacity[];
     /** W1-T14200: the blocked auction's own clock and reset curve, so the fallback's record judges as it did. */
     headroomTiming?: ProviderHeadroomTiming };
@@ -1394,8 +1380,7 @@ export interface SpawnWorkerArgs {
     ) => Promise<ProviderCapacity>;
     /** Test seam for the selected Codex spawn; production uses the real contained CLI adapter. */
     spawnCodex?: (
-      // The Codex spawn REQUIRES the redirected per-spawn worker home, threaded explicitly rather than inferred from `process.env.HOME` or
-      // `args.env` ordering, so a test double is held to the contract the real `spawnCodexWorker` is (W1-T2800).
+      // W1-T2800: require redirected workerHome explicitly for real and test spawns; never infer it from env ordering.
       args: SpawnWorkerArgs & { workerHome: string; zdotdir?: string; fixtureSpawn?: boolean },
       config: Config,
       selection?: Pick<ProviderCapacity, "model" | "effort">,
@@ -1633,18 +1618,14 @@ export const DISPATCH_LANE_TOOL_BOUNDS = {
   alert_fix: { claude: FIX_WORKER_TOOLS },
 } as const satisfies Record<string, { claude: readonly string[]; openweight?: readonly string[] }>;
 
-/** W1-T3696 (2)/(3): non-subscription implement surface, like {@link DISPATCH_LANE_TOOL_BOUNDS}.
- * Claude lacks RunCheck; cash refuses Bash, so lists cannot be shared. Historically omitted from
- * that table because Claude implement was deliberately unrestricted (W1-T2591/W1-T3573).
- * Forge verbs stay absent: {@link harnessOwnsGitFor} assigns commit/push/PR to the harness,
- * preserving W1-T3572's removal of cheap-model forge authority. */
+/** W1-T3696 (2)/(3): separate implement lists because Claude lacks RunCheck and cash refuses Bash;
+ * Claude was historically unrestricted (W1-T2591/W1-T3573). {@link harnessOwnsGitFor} keeps forge verbs with
+ * the harness, preserving W1-T3572's removal of cheap-model forge authority. */
 export const IMPLEMENT_CASH_TOOLS: readonly string[] = ["Read", "Write", "Edit", "Grep", "Glob", "RunCheck"];
 
-/** W1-T3696 (2): Claude implement closes W1-T2591's unrestricted default; same shape as alert_fix/FIX_WORKER_TOOLS.
- * Original PR evidence: prompt names npm/git/gh, no web/subagents; bounded BUILD lanes lack web
- * (review/manual were separately granted it); W1-T210 bounded fix to stop untrusted network access.
- * Omit Task: subagents multiply cost without a ceiling. FALSIFIER: WorkerResult.permissionDenials;
- * widen only after an observed denial. */
+/** W1-T3696 (2): bound Claude implement like alert_fix/FIX_WORKER_TOOLS, closing W1-T2591's unrestricted default.
+ * Builds need npm/git/gh, not web (W1-T210) or cost-multiplying Task subagents. Review/manual retain web.
+ * FALSIFIER: WorkerResult.permissionDenials; widen only after an observed denial. */
 export const IMPLEMENT_CLAUDE_TOOLS: readonly string[] = ["Read", "Write", "Edit", "Grep", "Glob", "Bash"];
 
 /** W1-T4094: the in-process rule tool, added to a declared bound only when a spawn carries `ruleLookup`. */
@@ -1731,11 +1712,7 @@ export function createWorkerRuleTool(
   );
 }
 
-/**
- * Choose implement's tool surface from WHAT IS RUNNING IT (W1-T3696 step 2). A cash-billed mount
- * gets the bounded shell-less surface; every other provider keeps what it has today, `undefined`
- * for unrestricted included.
- */
+/** W1-T3696 step 2: cash implement gets bounded shell-less tools; other providers keep their surface, including unrestricted. */
 export function implementToolBound(
   provider: string | undefined,
   fallback: readonly string[] | undefined,
@@ -1774,12 +1751,9 @@ function writeScopeHook(cwd: string, writeScope: readonly string[]): HookCallbac
   };
 }
 
-/** W1-T3726: offer a blocked auction the lane's cash surface; undefined keeps it subscription-only.
- * TRAP: fallback reads args.cashTools ?? args.tools. Only implement supplied cashTools; recon/diagnose
- * offered Claude Bash, which cashCanServeToolSurface refuses, ignoring W1-T3656's valid table rows.
- * This is an offer, unlike {@link resolveDispatchLaneToolBound}'s dispatch: a missing cash row is
- * allowed (alert_fix commits/pushes; the check-runner cannot). Unknown lanes still throw to catch typos.
- * Equivalent surfaces live in {@link DISPATCH_LANE_TOOL_BOUNDS}. */
+/** W1-T3726: offer {@link DISPATCH_LANE_TOOL_BOUNDS}' cash surface to a blocked auction; undefined stays subscription-only.
+ * TRAP: args.cashTools ?? args.tools gave recon/diagnose Claude Bash, which cash refused despite W1-T3656's rows.
+ * Unlike {@link resolveDispatchLaneToolBound}, missing cash rows are allowed (alert_fix needs forge verbs); unknown lanes throw. */
 export function cashDivertToolsForLane(lane: string): readonly string[] | undefined {
   const byProvider = (DISPATCH_LANE_TOOL_BOUNDS as Record<string, Record<string, readonly string[] | undefined>>)[lane];
   if (byProvider === undefined) {
@@ -1911,12 +1885,8 @@ export function resolveGenericRouteToolBound(lane: string): readonly string[] {
   );
 }
 
-/**
- * The same fail-closed contract for the dispatch lanes, and deliberately a SECOND resolver rather
- * than a widened first one: `resolveGenericRouteToolBound` answers for `task.type` values the
- * generic route dispatches, while these are named rungs inside the pipeline. Merging them would
- * let a typo'd task type silently resolve a rung's bound.
- */
+/** Dispatch rungs have a separate fail-closed resolver: merging with resolveGenericRouteToolBound would let
+ * a typo in task.type silently select a pipeline rung's bound. */
 export function resolveDispatchLaneToolBound(lane: string, provider: string = "claude"): readonly string[] {
   const byProvider = (DISPATCH_LANE_TOOL_BOUNDS as Record<string, Record<string, readonly string[] | undefined>>)[lane];
   if (byProvider === undefined) {
@@ -2330,10 +2300,8 @@ export function clearClaudeCapacityCache(): void {
 }
 
 
-/** Label capacity readings with stable `oauthAccount.accountUuid` across manual account switches.
- * NEVER emailAddress OR organizationName: bind only the uuid, as in account-usage.ts.
- * FAILS OPEN, ALWAYS: missing, unreadable, unparseable or changed shapes yield `undefined`;
- * this annotation must never prevent a capacity read.
+/** Bind capacity readings only to oauthAccount.accountUuid, never email or organization (account-usage.ts).
+ * Missing, unreadable or changed shapes return undefined and never block capacity reads.
  * FALSIFIER: test/the-capacity-read-cannot-say-which-account-it-measured.test.ts. */
 /** Why a reading carries no label. Four distinct causes, kept apart for the same reason
  *  account-usage.ts keeps its own: "absent" and "unreadable" are different facts. */
@@ -2699,19 +2667,13 @@ const WORKER_SPAWN_ISOLATION: { settingSources: SettingSource[] } = {
   settingSources: [],
 };
 
-/** The `settingSources` every spawn passes below, so `~/.claude/settings.json` and every
- *  other filesystem-settings source are never loaded. Exported (W1-T2766, design iv) so a caller
- *  measuring whether a repo-owned `.claude/skills/<name>/SKILL.md` reaches a worker reads the REAL
- *  value a spawn uses — see {@link import("./skill-workshop.js").describeWorkerSkillReachability}
- *  — never a value asserted independently of it. */
+/** W1-T2766: export the actual spawn settingSources, excluding all filesystem settings.
+ * {@link import("./skill-workshop.js").describeWorkerSkillReachability} reads it to measure repo skill reachability. */
 export const WORKER_SETTING_SOURCES: SettingSource[] = WORKER_SPAWN_ISOLATION.settingSources;
 
-/** Walk the context-filtered ladder on DEPLOYMENT CAPABILITY REFUSAL; draft callers also walk
- * on failed output contracts (W1-T4067) or a draft's whole-run fit refusal.
- * Historical trigger: 21,942 of 22,356 openweight errors hit one deployment while alternatives sat idle.
- * Never walk timeouts/truncation (a second charge), oversized requests (already fit-gated), or
- * auth/cap refusals (shared across rungs). BOUNDED BY THE LADDER: one attempt per remaining
- * candidate, without looping or widening context eligibility. */
+/** Walk context-eligible candidates once on deployment capability refusal; drafts also walk failed contracts
+ * (W1-T4067) or whole-run fit refusal. One deployment historically took 21,942/22,356 errors while alternatives sat idle.
+ * Exclude timeouts/truncation (double charging), oversized requests (fit-gated), and shared auth/cap refusals. */
 export async function runOpenWeightWalkingLadder(
   run: (selection: OpenWeightModelSelection) => Promise<WorkerResult>,
   selection: OpenWeightModelSelection,
@@ -2854,11 +2816,10 @@ export function workerExecutionForProvider(args: Pick<SpawnWorkerArgs,
       ...(from === undefined ? {} : { from }), to } };
 }
 
-// W1-T14916: a daemon's worker spawn scope. runInWorkerSpawnScope runs the daemon's work in it, so every pass, timer and
-// callback inherits it and no caller outside it does. Its drain release sets `retiredBy`; from then on spawnWorker,
-// spawnRunChild and each provider adapter (after its last wait: the Codex worktree probe and registry recheck, the
-// open-weight registry invocation) refuse to launch. An adapter refuses with WorkerSpawnRetiredError, which spawnWorker
-// turns into a not-started result and a `worker.spawn_withheld` row. The scope lives beside the adapters (worker-provider.ts).
+// W1-T14916: daemon passes, timers and callbacks inherit its spawn scope; outside callers do not.
+// Drain sets retiredBy. spawnWorker, spawnRunChild and adapters refuse after their last wait (Codex worktree/registry,
+// open-weight invocation). WorkerSpawnRetiredError becomes not-started plus worker.spawn_withheld in spawnWorker.
+// The scope lives with the adapters in worker-provider.ts.
 export { currentWorkerSpawnScope, runInWorkerSpawnScope, workerSpawnRetiredBy, WorkerSpawnRetiredError, type WorkerSpawnScope } from "./worker-provider.js";
 import { workerSpawnRetiredBy, WorkerSpawnRetiredError } from "./worker-provider.js";
 
@@ -2930,9 +2891,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
     }
     return execution;
   };
-  // The ENFORCE mode of the host memory budget: under the shipped "shadow" mode this returns at once and changes
-  // nothing; under "enforce" (an operator ruling in plan/policy.yaml) it waits, tiered and in priority order, while the
-  // start would not fit. It never throws, and an error admits the start (host-memory-admission.ts).
+  // Host memory admission returns immediately in shadow mode; enforce waits by tier and priority until the start fits.
+  // plan/policy.yaml controls enforcement. Errors admit the start; see host-memory-admission.ts.
   const childReservationId = currentRunChildReservationId();
   const admissionStartedAtMs = systemClock.now();
   const retiredBy = workerSpawnRetiredBy();
@@ -5000,9 +4960,8 @@ function sealProviderExchange(binding: ProviderExchangeBindingV1, detail: Omit<P
 /** W1-T15943: the SDK's own wording when it replaces a process's exit error with the error result it already saw. */
 const SDK_ERROR_RESULT_PREFIX = "Claude Code returned an error result:";
 
-/** Collect the SDK stream separately so tests can drive error envelopes. SDK 0.3.209 can yield
- * a result with num_turns and total_cost_usd before throwing (WS-1). Keep that envelope with
- * isError set so failed runs retain their cost. Without an envelope, rethrow the transport error. */
+/** Collect SDK messages: retain num_turns and total_cost_usd with isError when a result precedes a throw (WS-1,
+ * SDK 0.3.209). Without an envelope, rethrow the transport error. */
 export async function collectWorkerResult(
   messages: AsyncIterable<unknown>,
   opts: {
@@ -5563,7 +5522,9 @@ function privateRegistryWorkerPublicScope(args: SpawnWorkerArgs, env: Record<str
       if (existsSync(commonFile)) {
         const relative = readFileSync(commonFile, "utf8").trim();
         if (!relative || relative.length > 4096 || relative.includes("\0")) throw new InstanceRegistryRuntimeError("worker_scope_unqualified");
-        metadata.push(directory(resolve(gitDir, relative)));
+        const shared = directory(resolve(gitDir, relative));
+        keepCommonDirPointer(shared); // the policy below names this file, and the sandbox makes an empty one of a missing path
+        metadata.push(shared);
       }
       for (const target of metadata) { read.add(target); if (!readOnly) write.add(target); else readOnlyRoots.add(target); }
     }
@@ -6188,12 +6149,9 @@ export function workerHeadroomTiming(nowMs: number, loadCurve?: () => HeadroomPo
   return loadCurve ? providerHeadroomTiming(nowMs, root, loadCurve) : providerHeadroomTiming(nowMs, root);
 }
 
-/** W1-T2699: point `cwd`'s PER-WORKTREE git config at the socket-based credential helper, resetting any
- *  accumulated `credential.helper` first — an empty value clears git's collected helper list
- *  (MEASURED against git 2.39.5), so the worktree entry added right after is the only one git tries
- *  in this worktree, superseding `deploy/entrypoint.sh`'s global `$GH_TOKEN`-reading helper.
- *  W1-T6133: written through the leaf, so the `config.worktree` is the PINNED gitdir's; a pointer the
- *  leaf refuses throws before the first write, and spawnWorker surfaces it as `credential_helper_unwired`. */
+/** W1-T2699: reset the per-worktree credential.helper list with an empty value, then set only the socket helper,
+ * overriding deploy/entrypoint.sh's global helper. W1-T6133: the leaf pins config.worktree before writing; a refused
+ * pointer throws before any write and spawnWorker reports credential_helper_unwired. */
 export function wireCredentialHelperSocket(
   cwd: string,
   socketPath: string,
@@ -6481,8 +6439,7 @@ export function linkWorktreeNodeModules(
     // producing a MATCH — the safest verdict with nothing to compare.
     mismatch = hashFn(worktreePath) !== hashFn(nmSourceDir) && !holdsLockedPackages(worktreePath, physicalSource);
   } catch {
-    // The hash function is documented non-throwing, so a throw means an injected fake broke that contract. Treat it as
-    // "cannot tell" and preserve the pre-fix outcome: never invent a mismatch a real read did not observe.
+    // A throwing hash fake violates the non-throwing contract; preserve "cannot tell", never invent a mismatch.
     mismatch = false;
   }
   if (mismatch) {
@@ -6800,13 +6757,9 @@ export type ReprovisionOutcome =
   | { kind: "reprovisioned"; fromHash: string; toHash: string; nodeModules: string }
   | { kind: "failed"; fromHash: string; toHash: string; stage: string; reason: string };
 
-/** W1-T10752: make a worktree's `node_modules` the tree keyed by THIS checkout's own `package.json` + `package-lock.json`.
- *  A worktree is provisioned for the lockfile it was cut with; a restored checkpoint (or a worker edit) moves HEAD onto another,
- *  and a tree pinned to the old one fails every proof as "installed Vitest does not match the checkout lockfile pin". Reads
- *  {@link hashInstallInputs} of the worktree now, and when the link's own hash differs, provisions that hash through the same
- *  {@link provisionDependencyTree} path and lock as worktree-add, then replaces the symlink. Never installs into the worktree,
- *  never removes a real `node_modules` directory, and ledgers `deps.reprovisioned` or, on a provisioning failure, the same
- *  `deps.install_failed` row the add path writes (the old link stays and the row says so). */
+/** W1-T10752: reprovision after checkpoint or worker lockfile changes; an old tree fails Vitest pin proofs.
+ * Compare {@link hashInstallInputs}, provision through {@link provisionDependencyTree}'s worktree-add lock, then relink.
+ * Never install into the worktree or remove real directories. Ledger deps.reprovisioned or deps.install_failed; failure keeps the old link. */
 export function reprovisionWorktreeDependencies(
   repoDir: string,
   worktreePath: string,
@@ -7493,10 +7446,8 @@ function ensureWorktreeConfigEnabled(repoDir: string): void {
   execFileSync("git", ["-C", repoDir, "config", "--local", "extensions.worktreeConfig", "true"]);
 }
 
-/** W1-T6147: the environment for the git that CUTS a tree. `worktree add` checks out and runs post-checkout from the SOURCE
- * clone's hooks path — a relative `core.hooksPath=hooks` is the base's tracked hooks/, none is the common gitdir's hooks/,
- * which a codex writer can write — so the leaf's {@link HOST_GIT_CONFIG} rides at command-line precedence (the env form of
- * `-c`, leaving argv unchanged) and the harness's own hooks dir is the only one git reads. */
+/** W1-T6147: worktree add runs the source clone's post-checkout, potentially writable by Codex.
+ * Apply {@link HOST_GIT_CONFIG} at command-line precedence via env, preserving argv and allowing only harness hooks. */
 function noHookGitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) if (!/^GIT_CONFIG_(?:PARAMETERS|COUNT|KEY_\d+|VALUE_\d+)$/.test(k)) env[k] = v;
@@ -7515,16 +7466,13 @@ export function worktreeAdd(
   branch: string,
   base = "origin/main",
   deps: {
-    /** Reads the CURRENT remote head for `ref`, independent of the fetch just above — see {@link assertWorktreeBaseCurrent}.
-     * Default a fresh `git ls-remote`, injectable so a test simulates stale, current or unreachable without a second real
-     * remote. */
+    /** Fresh git ls-remote reading, independent of fetch; injectable for {@link assertWorktreeBaseCurrent} tests. */
     readRemoteHead?: (repoDir: string, ref: string) => string;
     /** Surfaces the "remote head unreadable, proceeding anyway" warning and the "canonical checkout is behind" drift warning.
      * Default `console.error` for both (W1-T2618). */
     warn?: (message: string) => void;
-    /** The run's ledger logger. Absent leaves behaviour byte-identical. Present, it emits ONE `worktree.add` line per creation
-     * carrying the three-way base reading plus `ref` and `behind`, and on the fail-open branch `worktree.base_uncheckable`. A
-     * refusal stays the caller's to ledger, since only the caller decides what it means for dispatch (W1-T2621). */
+    /** W1-T2621: optional logger emits one worktree.add with three-way base, ref and behind; fail-open also emits
+     * worktree.base_uncheckable. Callers ledger refusals because they decide dispatch consequences. */
     log?: (step: string, extra?: Record<string, unknown>) => void;
     /** W1-T4193: set ONLY by runTaskBody's implement path. A same-package lockfile mismatch gets its own package set, or is
      * refused before linking when that set cannot be installed (W1-T7813); absent, every caller keeps the warn-and-link
@@ -7840,8 +7788,7 @@ export async function worktreeAddAsync(
   deps: WorktreeAddDepsArg = {},
 ): Promise<void> {
   await ensureWorktreeConfigEnabledAsync((args) => worktreeGit(["-C", repoDir, ...args]));
-  // W1-T5284: the sync form's ref-lock retry (#8043). Daemon lanes now add concurrently with dispatch,
-  // so two fetches of one repo can race for a ref lock where the sync add serialized them.
+  // W1-T5284 (#8043): concurrent daemon/dispatch fetches need the sync form's ref-lock retry.
   await fetchOriginRetryingRefLockAsync((args) => worktreeGit(["-C", repoDir, ...args], true));
   const ref = base.replace(/^origin\//, "");
   let localRefHead: string;
@@ -9034,10 +8981,8 @@ function worktreeGitLockReason(entryPath: string): string | undefined {
   }
 }
 
-/** Cadence reaper for `root` — the backstop for pruneStaleRuns' three coverage holes above. Fail-closed throughout: a live pid
- * is NEVER reaped, a branch still live upstream is NEVER reaped however old, and a per-entry failure never blocks the pass.
- * HOW an entry is removed lives in {@link planWorktreeRemoval}; a bare `rmSync` here is what stranded records as `prunable`
- * on 2026-07-31 (W1-T175). */
+/** Backstop for pruneStaleRuns' coverage holes: preserve live pids and upstream branches regardless of age.
+ * Per-entry failures never block the pass. Use {@link planWorktreeRemoval}; bare rmSync stranded prunable records (W1-T175). */
 export function reapStaleWorktrees(root: string, opts: WorktreeReapOpts = {}): WorktreeReapSummary {
   const branchIsLiveUpstream = opts.branchIsLiveUpstream ?? defaultBranchIsLiveUpstream;
   return settleReapStepsNow(worktreeReapPass(root, opts, {
@@ -9059,8 +9004,7 @@ export type AsyncWorktreeReapOpts = Omit<WorktreeReapOpts, "onCandidate" | "bran
   branchIsLiveUpstream?: (branch: string, repoDir: string) => MaybeAwaited<boolean>;
 };
 
-/** The same gates as the synchronous reaper, with its git calls, its activity walk and its removals off the event loop. What
- * may change while an answer is awaited is read again in the turn that starts the removal. */
+/** Async reaper with the same gates; reread mutable facts in the turn that starts removal. */
 export async function reapStaleWorktreesAsync(root: string, opts: AsyncWorktreeReapOpts = {}): Promise<WorktreeReapSummary> {
   return settleReapStepsAwaited(worktreeReapPass(root, opts, {
     awaited: true,
