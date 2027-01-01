@@ -19,7 +19,7 @@ import { ghIssueGateway, tryEscalate } from "./escalate.js";
 import { appendLedger, type LedgerLine, type LedgerWriterDeps } from "./ledger.js";
 import { promotionTaint } from "./learnings.js";
 import type { Lifecycle, LearningEntry, PromotionResult, PromotionTaintResult } from "./learnings.js";
-import { resolveMountForClass, type Mounts } from "./mounts.js";
+import type { Mounts } from "./mounts.js";
 import { isNeverWorkedVerdict } from "./never-worked.js";
 import {
   scanPlanCoherence,
@@ -31,7 +31,6 @@ import { systemClock } from "./clock.js";
 import { findExportDefinition, isExportReachable } from "./reachability.js";
 import { REPLAY_RESULT_STEP } from "./replay.js";
 import { utcWeekWindowMs } from "./time-window.js";
-import { DEFAULT_TASK_CLASS } from "./task-class.js";
 import { lintTask, MINTED_TASK_ID_RE, type LintOpts, type LintViolation } from "./task-linter.js";
 import type { QuestionEntry } from "./worker.js";
 import { renderSkillDraft, renderSkillDrafts, type SkillDraft } from "./skill-workshop.js";
@@ -645,9 +644,9 @@ export function aggregateByClass(runs: RunSummary[], shipped?: ShippedRecord[]):
   return out;
 }
 
-/** A MODEL TIER's share of this week's burn (P34 (d), W1-T250), in turns since weekly caps meter model time. */
+/** A recorded model's share of this week's burn (P34 (d), W1-T250), measured in turns. */
 export interface ModelClassWeeklyBurn {
-  /** Model tier, or `"unresolved"` when (task_type, risk) has no route: surfaced, never a crash. */
+  /** Model recorded for the run, or `"unattributed"` when model evidence is missing. */
   model: string;
   runs: number;
   turnsThisWeek: number;
@@ -657,9 +656,10 @@ export interface ModelClassWeeklyBurn {
   shareOfWeeklyBurn: number;
 }
 
-/** THIS WEEK's runs by the model each resolves to in `.remudero/mounts.yaml` (the P34 (d) join). `now` fixes
- *  the week ({@link utcWeekWindowMs}); no route reads `"unresolved"`. */
-export function aggregateWeeklyBurnByModelClass(runs: RunSummary[], mounts: Mounts, now: number): ModelClassWeeklyBurn[] {
+/** Group runs in the UTC week by their recorded model. Runs with only a start route or no model are unattributed. */
+export function aggregateWeeklyBurnByModelClass(
+  runs: RunSummary[], modelsByRun: ReadonlyMap<string, RunModelAttribution>, now: number,
+): ModelClassWeeklyBurn[] {
   const [weekStart, weekEnd] = utcWeekWindowMs(now);
   const inWeek = runs.filter((r) => {
     const ts = Date.parse(r.startTs);
@@ -667,12 +667,8 @@ export function aggregateWeeklyBurnByModelClass(runs: RunSummary[], mounts: Moun
   });
   const byModel = new Map<string, RunSummary[]>();
   for (const r of inWeek) {
-    let model: string;
-    try {
-      model = resolveMountForClass(mounts, r.type, r.risk ?? "unknown", r.taskClass ?? DEFAULT_TASK_CLASS).mount.model;
-    } catch {
-      model = "unresolved"; // no route for this run's (task_type, risk) — a config gap, surfaced not thrown
-    }
+    const attribution = modelsByRun.get(r.runId);
+    const model = attribution && attribution.source !== "run.start.mount.model" ? attribution.model : UNATTRIBUTED_MODEL;
     const arr = byModel.get(model) ?? [];
     arr.push(r);
     byModel.set(model, arr);
@@ -687,7 +683,7 @@ export function aggregateWeeklyBurnByModelClass(runs: RunSummary[], mounts: Moun
       runs: rs.length,
       turnsThisWeek: turns,
       costUsdThisWeek: round(cost),
-      shareOfWeeklyBurn: totalTurns === 0 ? 0 : round(turns / totalTurns),
+      shareOfWeeklyBurn: totalTurns === 0 ? 0 : turns / totalTurns,
     });
   }
   out.sort((a, b) => (a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
@@ -1862,7 +1858,7 @@ export interface RetroGather {
   creditTimes: ReadonlyMap<string, number>;
   byType: TypeCalibration[];
   byClass: ClassCalibration[];
-  /** This week's burn by model tier (W1-T250), present only with `mounts`: never an empty-array zero. */
+  /** This week's burn by recorded model (W1-T250), present only with `mounts`. */
   weeklyBurnByModelClass?: ModelClassWeeklyBurn[];
   verdicts: Record<string, number>;
   mergedSince: RunSummary[];
@@ -2006,7 +2002,9 @@ export function buildGather(opts: {
     byClass: aggregateByClass(scoped, shipped),
     // FULL `runs`, never `scoped`: "this week" is an absolute calendar window, so a fresh
     // `sinceTs` must not truncate a week in progress. Omitted entirely without a `mounts` table.
-    ...(opts.mounts ? { weeklyBurnByModelClass: aggregateWeeklyBurnByModelClass(runs, opts.mounts, opts.now ?? Date.now()) } : {}),
+    ...(opts.mounts ? {
+      weeklyBurnByModelClass: aggregateWeeklyBurnByModelClass(runs, runModelAttribution(records), opts.now ?? Date.now()),
+    } : {}),
     verdicts: verdictDistribution(scoped),
     unmovedGoals: [...new Map(records.filter((r) => ["goal.unmoved", "goal.moved", "goal.unmeasured"].includes(r.step ?? "") && typeof r.goal_id === "string").map((r) => [r.goal_id, r])).values()].filter((r) => r.step !== "goal.moved"),
     mergedSince: publishedMerged,
@@ -2089,7 +2087,7 @@ export function classCalibrationTable(byClass: ClassCalibration[]): string {
   ].join("\n");
 }
 
-/** Per-model-tier weekly burn (W1-T250): is cheap work staying off the capable model's cap? */
+/** Weekly burn by recorded model (W1-T250). */
 export function modelClassWeeklyBurnTable(byModel: ModelClassWeeklyBurn[]): string {
   const rows = byModel.map(
     (m) => `| ${m.model} | ${m.runs} | ${m.turnsThisWeek} | ${(m.shareOfWeeklyBurn * 100).toFixed(1)}% | $${m.costUsdThisWeek.toFixed(3)} |`,

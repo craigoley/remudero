@@ -14,9 +14,9 @@ import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { stringify } from "yaml";
 import { armIfVerdictPermitsAsync } from "#src/lib/arm-auto-merge.js";
-import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand, guidanceArms, guidanceDrafterOf, guidanceRouting, modelGuidanceEvidence, projectFlowRow, unavailableLedger,
+import { buildFieldTrialsFlowSnapshot, fieldTrialsCommand, guidanceArms, guidanceRouting, modelGuidanceEvidence, projectFlowRow, unavailableLedger,
   type FieldTrialsConsent, type FieldTrialsLedgerRead } from "#src/lib/field-trials-flow.js";
-import { buildModelGuidance, guidanceCell, guidanceCopyDrafter, INTERNAL_LANE_NAMES, INTERNAL_RE, lintPublicCopy, publicModelId, refusedPublicWord,
+import { buildModelGuidance, fixedGuidanceCopy, guidanceCell, GUIDANCE_SENTENCES, INTERNAL_LANE_NAMES, INTERNAL_RE, lintPublicCopy, publicModelId, refusedPublicWord,
   publicModelName, RANKING_RE, routingPositions, SITE_INTERNAL_WORDS, SITE_RANKING_WORDS, type GuidanceUnit, type ModelGuidance, type ModelGuidanceInput, type ModelGuidanceResult } from "#src/lib/field-trials-model-guidance.js";
 import { emptyRepoStore, parseGithubStore, type GithubPull, type GithubRepoStore } from "#src/lib/field-trials-github.js";
 import { buildGuidanceFromSite, SITE_CONSENTED_DATA_BRANCH, SITE_CONSENTED_DATA_FILES, SITE_GUIDANCE_BRANCH, SITE_GUIDANCE_FILE, SITE_GUIDANCE_STAGE_SCRIPT,
@@ -25,9 +25,9 @@ import { buildGuidanceFromSite, SITE_CONSENTED_DATA_BRANCH, SITE_CONSENTED_DATA_
 import type { ModelFieldNoteBody } from "#src/lib/field-trials-field-note.js";
 import { validateMounts } from "#src/lib/mounts.js";
 import type { GhApiFetcher } from "#src/lib/open-prs-rest.js";
-import { laneMappedExplicitly } from "#src/lib/public-model-vocabulary.js";
+import { laneMappedExplicitly, PUBLIC_CATEGORIES, PUBLIC_GUARDRAIL_CLASSES } from "#src/lib/public-model-vocabulary.js";
 import { deriveDisposition, type OpenPrView } from "#src/lib/sweep.js";
-import type { SpawnWorkerArgs, WorkerResult } from "#src/lib/worker.js";
+import { namesWithheldModel } from "#src/lib/withheld-models.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -89,11 +89,13 @@ function observed(rows: Record<string, unknown>[], github?: GithubRepoStore) {
   const { state: _state, ...rest } = evidence;
   return rest;
 }
-const noDraft = async () => { throw new Error("no draft expected"); };
+/** No text at all, so a card that is not carried is withheld. */
+const noText = () => null;
+const noBuild = async (): Promise<ModelGuidanceResult> => { throw new Error("no build expected"); };
 const COPY = { role: "Takes everyday repository work.", cautions: ["Check that the reply is complete."] };
 /** One pass's input over the fixture routing table, with nothing measured unless a case says so. */
 const input = (over: Partial<ModelGuidanceInput> = {}): ModelGuidanceInput => ({ ...observed([]), releaseId: "model-guidance-2026-10-27", nowIso: NOW,
-  routerRevision: "a".repeat(64), mounts: after, arms: [], history: [], published: null, draftCopy: async () => COPY, ...over });
+  routerRevision: "a".repeat(64), mounts: after, arms: [], history: [], published: null, writeCopy: () => COPY, ...over });
 async function built(over: Partial<ModelGuidanceInput> = {}) {
   const result = await buildModelGuidance(input(over));
   assert.ok(result.state === "candidate", JSON.stringify(result));
@@ -116,7 +118,7 @@ test("W1-T10878: the generator reproduces the golden model-guidance fixture", as
     // The two digests name bytes the contract does not publish; every other field is derived.
     routerRevision: golden.routerRevision, sourceDigest: golden.sourceDigest,
     history: [{ at: "2026-09-20T00:00:00.000Z", mounts: before }, { at: "2026-10-27T03:00:00.000Z", mounts: after }], published: golden,
-    draftCopy: async ({ modelId }) => { assert.fail(`carried copy is never redrafted: ${modelId}`); } });
+    writeCopy: ({ modelId }) => assert.fail(`carried copy is never written again: ${modelId}`) });
   assert.ok(result.state === "candidate", JSON.stringify(result));
   assert.equal(`${JSON.stringify(result.guidance, null, 2)}\n`, goldenText);
   assert.match(evidence.sourceDigest, /^[0-9a-f]{64}$/);
@@ -147,6 +149,16 @@ test("W1-T10878: a small cell is suppressed and only buckets leave core", async 
   const firing = async (opportunities: number, fires: number) => (await built({ guardrails: family(opportunities, fires) })).guidance.models
     .find(({ modelId }) => modelId === "claude-sonnet-5.5")!.guardrailFires.map(({ rateBucket }) => rateBucket);
   assert.deepEqual([await firing(9, 9), await firing(1000, 9), await firing(100, 1), await firing(100, 5), await firing(100, 6)], [[], ["rare"], ["occasional"], ["occasional"], ["frequent"]]);
+});
+
+test("W1-T20544 criterion 1: a rate reads 100 or 0 only when every unit agrees, and its interval never shrinks to that end", () => {
+  const shown = (good: number, bad: number) => { const cell = guidanceCell("code-review", [...units(good), ...units(bad, { success: false })])!;
+    return [cell.attributableSuccessPct, cell.ciLowerPct, cell.ciUpperPct]; };
+  assert.deepEqual(shown(5_000, 0), [100, 99, 100], "nothing failed, and the data still leaves room");
+  assert.deepEqual(shown(4_999, 1), [99, 99, 100], "one failure is not 100%");
+  assert.deepEqual(shown(0, 5_000), [0, 0, 1]);
+  assert.deepEqual(shown(1, 4_999), [1, 0, 1]);
+  assert.deepEqual(shown(960, 40), [96, 95, 97], "every other figure is rounded as before");
 });
 
 test("W1-T10878 a unit is counted only when the model decided it", () => {
@@ -192,18 +204,18 @@ test("W1-T10878: copy that fails the public lint withholds only its card", async
   for (const lane of INTERNAL_LANE_NAMES) assert.ok(laneMappedExplicitly(lane), `${lane} is a lane the vocabulary knows`);
 
   for (const bad of [{ ...COPY, role: "Takes 2 kinds of work." }, { ...COPY, cautions: ["Outperforms the others."] }, { ...COPY, role: "x".repeat(141) }, { ...COPY, cautions: [] }, null]) {
-    const { guidance, copy } = await built({ draftCopy: async ({ modelId }) => modelId === SOL ? bad : COPY });
+    const { guidance, copy } = await built({ writeCopy: ({ modelId }) => modelId === SOL ? bad : COPY });
     assert.equal(guidance.models.some(({ modelId }) => modelId === SOL), false, JSON.stringify(bad));
     assert.ok(guidance.models.some(({ modelId }) => modelId === "claude-sonnet-5.5"), "the other cards still go out");
     assert.match(copy.find(({ modelId }) => modelId === SOL)!.reason!, /^copy-lint: /);
   }
-  // Carried copy is linted too, a failed draft costs its own card alone, and a family with no public name is withheld.
-  const carriedBad = await built({ published: { ...golden, models: golden.models.map((card) => card.modelId === SOL ? { ...card, role: "Ranks #1." } : card) }, draftCopy: noDraft });
+  // Carried copy is linted too, a missing text costs its own card alone, and a family with no public name is withheld.
+  const carriedBad = await built({ published: { ...golden, models: golden.models.map((card) => card.modelId === SOL ? { ...card, role: "Ranks #1." } : card) }, writeCopy: noText });
   assert.deepEqual([carriedBad.guidance.models.map(({ modelId }) => modelId), carriedBad.copy.find(({ modelId }) => modelId === SOL)!.reason], [["claude-sonnet-5.5"], "copy-lint: digit"]);
-  const failed = await built({ draftCopy: async ({ modelId }) => { if (modelId === SOL) throw new Error("budget refused"); return COPY; } });
-  assert.deepEqual(failed.copy.filter(({ copy }) => copy === "withheld"), [{ modelId: SOL, copy: "withheld", reason: "draft-failed: budget refused" },
+  const failed = await built({ writeCopy: ({ modelId }) => modelId === SOL ? null : COPY });
+  assert.deepEqual(failed.copy.filter(({ copy }) => copy === "withheld"), [{ modelId: SOL, copy: "withheld", reason: "copy-lint: copy-shape" },
     { modelId: DRAFTER, copy: "withheld", reason: "vendor-not-named" }]);
-  const none = await buildModelGuidance(input({ draftCopy: noDraft }));
+  const none = await buildModelGuidance(input({ writeCopy: noText }));
   assert.ok(none.state === "withheld" && none.reason === "no-publishable-card" && none.copy!.length > 0);
 
   // A model whose results may not be published leaves no trace, not even as a withheld card.
@@ -214,25 +226,25 @@ test("W1-T10878: copy that fails the public lint withholds only its card", async
 
 test("W1-T10878: published copy is carried unless the routing moved", async (t) => {
   const drafts: string[] = [];
-  const draftCopy = async ({ modelId }: { modelId: string }) => { drafts.push(modelId); return COPY; };
+  const writeCopy = ({ modelId }: { modelId: string }) => { drafts.push(modelId); return COPY; };
   const published = (over: (card: ModelGuidance["models"][number]) => object) => ({ ...golden, models: golden.models.map((card) => ({ ...card, ...over(card) })) });
-  const same = await built({ published: golden, draftCopy });
+  const same = await built({ published: golden, writeCopy });
   assert.deepEqual(same.copy.filter(({ modelId }) => golden.models.some((card) => card.modelId === modelId)).map(({ copy }) => copy), ["carried", "carried"]);
-  assert.deepEqual(drafts, [], "nothing moved, so nothing is drafted");
-  await built({ published: { ...golden, models: golden.models.slice(0, 1) }, draftCopy });
-  assert.deepEqual(drafts, ["claude-sonnet-5.5"], "a model the site has never shown is drafted once");
+  assert.deepEqual(drafts, [], "nothing moved, so nothing is written");
+  await built({ published: { ...golden, models: golden.models.slice(0, 1) }, writeCopy });
+  assert.deepEqual(drafts, ["claude-sonnet-5.5"], "a model the site has never shown is written once");
   assert.equal(same.guidance.models.find(({ modelId }) => modelId === SOL)!.role, golden.models[0]!.role);
   for (const [why, over] of [["status", { status: "fallback" }], ["categories", { suitedCategories: ["code-review"] }]] as const) {
     drafts.length = 0;
-    const moved = await built({ draftCopy, published: published((card) => card.modelId === SOL ? over : {}) });
-    assert.deepEqual([drafts.filter((id) => id === SOL).length, moved.guidance.models.find(({ modelId }) => modelId === SOL)!.role], [1, COPY.role], `${why}: one draft`);
+    const moved = await built({ writeCopy, published: published((card) => card.modelId === SOL ? over : {}) });
+    assert.deepEqual([drafts.filter((id) => id === SOL).length, moved.guidance.models.find(({ modelId }) => modelId === SOL)!.role], [1, COPY.role], `${why}: one new text`);
     assert.equal(moved.copy.find(({ modelId }) => modelId === "claude-sonnet-5.5")!.copy, "carried");
   }
   assert.deepEqual(await buildModelGuidance(input({ published: { schema: "other" } })), { state: "withheld", reason: "published-guidance-invalid" });
 
   // The PR body says which of the three happened, model by model.
-  const { bodies } = await importPass(t, { published: published((card) => card.modelId === SOL ? { status: "fallback" } : { role: "Ranks #1." }), draftCopy });
-  assert.match(bodies[0]!, /^- gpt-6\.1-sol: copy redrafted \(new card, or its status or categories changed\)$/m);
+  const { bodies } = await importPass(t, { published: published((card) => card.modelId === SOL ? { status: "fallback" } : { role: "Ranks #1." }), writeCopy });
+  assert.match(bodies[0]!, /^- gpt-6\.1-sol: copy written from the fixed sentences \(new card, or its status or categories changed\)$/m);
   assert.match(bodies[0]!, /^- claude-sonnet-5\.5: card withheld \(copy failed lint\)$/m);
   assert.match((await importPass(t, { published: weekOld })).bodies[0]!, /^- claude-sonnet-5\.5: copy carried$/m);
 });
@@ -299,14 +311,14 @@ function recordedPublish() {
   return { pulls, bodies, fetch, filesOf: (branch: string) => [...pulls.get(branch)?.files.keys() ?? []], heads: () => [...pulls.keys()] };
 }
 type Remote = ReturnType<typeof recordedPublish>;
-async function importPass(t: TestContext, opts: { published?: unknown; script?: string | null; figures?: string; note?: boolean; draftCopy?: ModelGuidanceInput["draftCopy"];
+async function importPass(t: TestContext, opts: { published?: unknown; script?: string | null; figures?: string; note?: boolean; writeCopy?: ModelGuidanceInput["writeCopy"];
   build?: (published: unknown) => Promise<ModelGuidanceResult>; remote?: Remote; nowIso?: string; writes?: boolean; withheld?: (text: string) => boolean }) {
   const github = opts.remote ?? recordedPublish(), nowIso = opts.nowIso ?? NOW;
   const exported: FieldNoteExport = opts.note === true
     ? { state: "candidate", note: { releaseId: "fn-1", asOf: NOW } as ModelFieldNoteBody } : { state: "withheld", reason: "daily-field-note-dropped" };
   const outcome = await syncFieldNoteSiteImport({ workRoot: ownedFixtureDir(t, "guidance-work").dir, nowIso, exportCandidate: () => exported,
     modelGuidance: opts.build ?? ((published) => buildModelGuidance(input({ published, nowIso, releaseId: `model-guidance-${nowIso.slice(0, 10)}`,
-      ...(opts.draftCopy ? { draftCopy: opts.draftCopy } : {}) }))) },
+      ...(opts.writeCopy ? { writeCopy: opts.writeCopy } : {}) }))) },
   { siteUrl: siteMain(t, opts.published, opts.script === undefined ? STAGE(0) : opts.script, opts.figures), fetch: github.fetch, withheld: opts.withheld,
     writeProof: async () => opts.writes === false ? { ok: false, reason: "no grant", missing: ["contents:write"] } : { ok: true } });
   return { outcome, guidance: outcome.modelGuidance, reason: (outcome.modelGuidance as { reason?: string } | undefined)?.reason, ...github };
@@ -343,7 +355,7 @@ test("W1-T20018 criterion 1: the figures and the guidance leave in two pull requ
     [{ published: "not json" }, /^guidance-failed: /],
     [{ build: async () => { throw new Error("no history"); } }, /^guidance-failed: no history$/],
     [{ build: async () => ({ state: "withheld", reason: "no evidence" }) }, /^no evidence$/],
-    [{ draftCopy: noDraft }, /^no-publishable-card$/],
+    [{ writeCopy: noText }, /^no-publishable-card$/],
   ];
   for (const [opts, reason] of faults) {
     const { outcome, heads, filesOf, reason: said } = await importPass(t, { ...opts, note: true });
@@ -381,14 +393,14 @@ test("W1-T20018 criterion 3: at most one guidance pull request is open, and it a
   const first = await importPass(t, { published: null, remote });
   assert.deepEqual([(first.guidance as { pr: string }).pr, open().pushes], ["opened", 1]);
 
-  // The next day the open PR's own text is carried: nothing is drafted and nothing is pushed.
-  const next = await importPass(t, { published: null, remote, nowIso: day(1), draftCopy: noDraft });
+  // The next day the open PR's own text is carried: nothing is written and nothing is pushed.
+  const next = await importPass(t, { published: null, remote, nowIso: day(1), writeCopy: noText });
   assert.deepEqual([next.reason, open()], ["open-pr-text-stands", { number: 7, pushes: 1, role: COPY.role }]);
 
   // A text the owner edits on the PR's branch survives the update that brings newer figures.
   const edited = remote.pulls.get(SITE_GUIDANCE_BRANCH)!;
   edited.files.set(SITE_GUIDANCE_FILE, edited.files.get(SITE_GUIDANCE_FILE)!.replaceAll(COPY.role, "Takes the work the owner names."));
-  const later = await importPass(t, { published: null, remote, nowIso: day(7), draftCopy: noDraft });
+  const later = await importPass(t, { published: null, remote, nowIso: day(7), writeCopy: noText });
   assert.deepEqual([(later.guidance as { pr: string }).pr, remote.heads(), open()], ["updated", [SITE_GUIDANCE_BRANCH], { number: 7, pushes: 2, role: "Takes the work the owner names." }]);
 
   // A card that changed is new text, so it does not wait for the week.
@@ -399,7 +411,7 @@ test("W1-T20018 criterion 3: at most one guidance pull request is open, and it a
 
   // Merged: the published release counts the same way, so the owner does not get a new PR the day after.
   const merged = JSON.parse(edited.files.get(SITE_GUIDANCE_FILE)!) as ModelGuidance;
-  const after = await importPass(t, { published: merged, nowIso: day(9), draftCopy: noDraft });
+  const after = await importPass(t, { published: merged, nowIso: day(9), writeCopy: noText });
   assert.deepEqual([after.heads(), after.reason], [[], "published-text-stands"]);
   // Newer text on main wins over an older open PR.
   const newer = { ...merged, publishedAt: day(9), models: merged.models.map((card) => ({ ...card, role: "Takes what main says." })) };
@@ -441,7 +453,7 @@ test("W1-T10878 the refresh pass builds the guidance from this checkout's routin
     const github = recordedPublish(), lines: string[] = [];
     const code = await fieldTrialsCommand(["--source", `core=${REPOS[0]}`, "--ledger", `core=${stateDir}`, "--out-dir", outDir, "--consent", join(root, "consent.json"), ...args],
       build, { nowIso, repoRoot: checkout.dir, print: (line) => lines.push(line), printError: () => {}, resolveConfig: () => ({ root }),
-        fetch: async () => ({ ok: true, items: [] }), startTokenRefresh: () => ({ armed: false }) as never, draftGuidanceCopy: async () => COPY,
+        fetch: async () => ({ ok: true, items: [] }), startTokenRefresh: () => ({ armed: false }) as never, writeGuidanceCopy: () => COPY,
         refreshIssues: { create: () => { throw new Error("no alert expected"); }, listOpen: () => [] },
         readLedger: async () => readOf([call({ ts: new Date(Date.parse(nowIso) - 2 * 86_400_000).toISOString(), lane: "review", task_id: "W1-T555", served_model: SOL })]),
         siteImport: { siteUrl: siteMain(t, undefined, script), fetch: github.fetch, writeProof: async () => ({ ok: true }) } });
@@ -478,10 +490,10 @@ test("W1-T10878 the refresh pass builds the guidance from this checkout's routin
 });
 
 test("W1-T10878 a site that cannot be read withholds the guidance", async (t) => {
-  const result = await buildGuidanceFromSite(ownedFixtureDir(t, "guidance-nosite").dir, noDraft, { siteUrl: pathToFileURL("/nonexistent/site").href });
+  const result = await buildGuidanceFromSite(ownedFixtureDir(t, "guidance-nosite").dir, noBuild, { siteUrl: pathToFileURL("/nonexistent/site").href });
   assert.ok(result.state === "withheld" && result.reason.startsWith("site-checkout-failed: git-clone-exit-"), JSON.stringify(result));
-  assert.deepEqual(await buildGuidanceFromSite(ownedFixtureDir(t, "guidance-throws").dir, noDraft, { siteUrl: siteMain(t, null, STAGE(0)) }),
-    { state: "withheld", reason: "guidance-failed: no draft expected" });
+  assert.deepEqual(await buildGuidanceFromSite(ownedFixtureDir(t, "guidance-throws").dir, noBuild, { siteUrl: siteMain(t, null, STAGE(0)) }),
+    { state: "withheld", reason: "guidance-failed: no build expected" });
 });
 
 test("W1-T10878 status, arms and names come from the live routing table and trial registrations", async () => {
@@ -509,25 +521,62 @@ test("W1-T10878 status, arms and names come from the live routing table and tria
   assert.ok(preferred.guidance.models.find(({ modelId }) => modelId === SOL)!.suitedCategories.includes("code-review"), "a backup position is work the router trusts it with");
 });
 
-test("W1-T10878 the drafter asks a cheap mount once, with no tools and no internal words", async (t) => {
-  const seen: SpawnWorkerArgs[] = [];
-  const reply = (over: Partial<WorkerResult>) => async (args: SpawnWorkerArgs) => { seen.push(args); return { text: `Here: ${JSON.stringify(COPY)}`, ...over } as WorkerResult; };
-  const drafter = (over: Partial<WorkerResult>, cashReady = true) => guidanceCopyDrafter({ cwd: ownedFixtureDir(t, "guidance-draft").dir, settingsFile: () => "settings.json",
-    mount: after.synthesis.inbox_draft, runId: "guidance-copy-x", cashReady, spawn: reply(over) });
-  const request = { modelId: SOL, displayName: "GPT-6.1 Sol", vendor: "OpenAI", status: "routed" as const, suitedCategories: ["code-review" as const], guardrails: ["served-model-verification" as const] };
-  assert.deepEqual(await drafter({})(request), COPY);
-  await drafter({}, false)(request);
-  assert.deepEqual(seen.map(({ mountProvider, model, tools }) => [mountProvider, model, tools]), [["cash", "haiku", []], [undefined, "haiku", []]], "without a cash key the same mount is routed");
-  assert.match(seen[0]!.prompt, /Work: code-review\n- Checks in force: served-model-verification$/);
-  assert.doesNotMatch(seen[0]!.prompt, /sol|openai/i);
-  await assert.rejects(drafter({ isError: true, subtype: "openweight_error" })(request), /draft ended openweight_error/);
-  await assert.rejects(drafter({ notStarted: "fleet-hold" })(request), /worker not started/);
+const EVERY_MOVE = (["routed", "measuring", "fallback", "retired"] as const).flatMap((status) =>
+  [...PUBLIC_CATEGORIES.map((category) => [category]), [...PUBLIC_CATEGORIES]].flatMap((work) =>
+    [...PUBLIC_GUARDRAIL_CLASSES.map((cls) => [cls]), [...PUBLIC_GUARDRAIL_CLASSES]].map((guardrails) => ({ modelId: SOL, status, work, guardrails }))));
 
-  // The pass's own wiring renders this checkout's worker settings, and its run id never repeats the release id.
-  const outDir = ownedFixtureDir(t, "guidance-settings").dir;
-  assert.deepEqual(await guidanceDrafterOf({ repoRoot: REPO_ROOT, root: outDir, outDir, day: "2026-10-27", mount: after.synthesis.inbox_draft, spawn: reply({}) })(request), COPY);
-  assert.deepEqual([seen.at(-1)!.runId, seen.at(-1)!.settingsFile], ["guidance-copy-2026-10-27", join(outDir, "model-guidance-worker-settings.json")]);
-  assert.match(readFileSync(seen.at(-1)!.settingsFile, "utf8"), new RegExp(`${REPO_ROOT.replace(/\/$/, "")}/hooks`));
+test("W1-T20543 criterion 1: a card's text is made of fixed sentences that fit every status, kind of work and check", async () => {
+  for (const request of EVERY_MOVE) {
+    const { role, cautions, leftOut } = fixedGuidanceCopy(request);
+    assert.deepEqual(leftOut, [], JSON.stringify(request));
+    assert.ok(role !== undefined && role.length <= 140 && cautions.length >= 1 && cautions.length <= 3, JSON.stringify([role, cautions]));
+    for (const text of [role, ...cautions]) {
+      assert.deepEqual([lintPublicCopy(text), namesWithheldModel(text)], [null, false], text);
+      assert.doesNotMatch(text, /\b(?:model|it) (?:routes|measures|ensures|runs)\b/i, "the status is never the model's own deed");
+    }
+  }
+  const roles = (["routed", "measuring", "fallback", "retired"] as const).map((status) => fixedGuidanceCopy({ modelId: SOL, status, work: ["repository-change", "code-review", "diagnosis-triage"], guardrails: [] }).role);
+  assert.deepEqual(roles, ["Our router can give it repository changes, code reviews and problem diagnosis.",
+    "We are comparing it with other models on repository changes, code reviews and problem diagnosis.",
+    "It stands by as a backup for repository changes, code reviews and problem diagnosis.",
+    "Our router no longer uses it. It took repository changes, code reviews and problem diagnosis."]);
+
+  // A build asks nobody for text: every card of the live routing table and its trials gets these sentences.
+  const live = await guidanceRouting(REPO_ROOT, new Date(Date.now() - 86_400_000).toISOString());
+  const { guidance, copy } = await built({ mounts: live.mounts, arms: guidanceArms(REPO_ROOT, "/nonexistent-state", "2026-12-28"), writeCopy: undefined });
+  assert.ok(guidance.models.length >= 10, `${guidance.models.length} cards`);
+  const fixed = new Set<string>(Object.values(GUIDANCE_SENTENCES.checks));
+  for (const { role, cautions } of guidance.models) {
+    assert.match(role, /^(?:Our router can give it|We are comparing it with other models on|It stands by as a backup for|Our router no longer uses it\. It took) /);
+    assert.ok(cautions.every((text) => fixed.has(text)), cautions.join(" "));
+  }
+  assert.ok(copy.every((outcome) => outcome.copy !== "carried" && outcome.leftOut === undefined && !outcome.reason?.startsWith("copy-lint")), JSON.stringify(copy));
+
+  // A model held for one kind of work and tried out on another is described by its trial alone.
+  const trial = await built({ mounts: before, writeCopy: undefined, arms: [{ modelId: "gpt-5-nano", category: "summarization", provider: "cash" }] });
+  assert.equal(trial.guidance.models.find(({ modelId }) => modelId === "gpt-5-nano")!.role, "We are comparing it with other models on summaries.");
+});
+
+test("W1-T20543 criterion 2: a status, kind of work or check without a fixed sentence is left out and named in the private row", async () => {
+  const { "code-review": _review, ...work } = GUIDANCE_SENTENCES.work;
+  const { "output-cap-truncation-check": _cap, ...checks } = GUIDANCE_SENTENCES.checks;
+  const { fallback: _fallback, ...role } = GUIDANCE_SENTENCES.role;
+  const request = { modelId: SOL, status: "routed" as const, work: ["repository-change", "code-review"] as const, guardrails: ["independent-model-review", "output-cap-truncation-check"] as const };
+  assert.deepEqual(fixedGuidanceCopy(request, { role, work, checks }), { role: "Our router can give it repository changes.",
+    cautions: [GUIDANCE_SENTENCES.checks["independent-model-review"]], leftOut: ["code-review", "output-cap-truncation-check"] });
+  assert.deepEqual(fixedGuidanceCopy({ ...request, status: "fallback", work: ["code-review"], guardrails: [] }, { role, work, checks }), { role: undefined, cautions: [], leftOut: ["fallback", "code-review"] });
+  const { guidance, copy } = await built({ writeCopy: (asked) => fixedGuidanceCopy(asked, { role: {}, work, checks: GUIDANCE_SENTENCES.checks }), published: { ...golden, models: golden.models.slice(0, 1) } });
+  assert.deepEqual(guidance.models.map(({ modelId }) => modelId), [SOL], "a card without a role is withheld, and nothing else fills the gap");
+  assert.deepEqual(copy.find(({ modelId }) => modelId === "claude-sonnet-5.5"), { modelId: "claude-sonnet-5.5", copy: "withheld", reason: "copy-lint: copy-shape", leftOut: ["routed", "code-review"] });
+});
+
+test("W1-T20543 criterion 3: a text the owner published stays word for word", async () => {
+  const own = { role: "The owner's own words for this model.", cautions: ["The owner's own caution."] };
+  const { guidance, copy } = await built({ writeCopy: undefined, published: { ...golden, models: golden.models.map((card) => ({ ...card, ...own })) } });
+  for (const { modelId } of golden.models) {
+    const { role, cautions } = guidance.models.find((card) => card.modelId === modelId)!;
+    assert.deepEqual([{ role, cautions }, copy.find((outcome) => outcome.modelId === modelId)], [own, { modelId, copy: "carried" }]);
+  }
 });
 
 /** A site stage that refuses every release with a card that holds `word`, as the site's own importer does. */
@@ -544,7 +593,7 @@ test("W1-T20333 criterion 1: a text with a word that the site refuses costs only
   for (const word of [...SITE_RANKING_WORDS, ...SITE_INTERNAL_WORDS]) assert.notEqual(lintPublicCopy(`Check it ${word}y first.`), null, word);
   assert.deepEqual(refusedPublicWord("Check the result after an Escalation."), { reason: "internal-token", word: "escalation" });
   assert.equal(refusedPublicWord("Check the result."), undefined);
-  const { guidance, copy } = await built({ draftCopy: async ({ modelId }) => modelId === SOL ? { ...COPY, role: "Takes work after an escalation." } : COPY });
+  const { guidance, copy } = await built({ writeCopy: ({ modelId }) => modelId === SOL ? { ...COPY, role: "Takes work after an escalation." } : COPY });
   assert.equal(guidance.models.some(({ modelId }) => modelId === SOL), false);
   assert.ok(guidance.models.length > 0);
   assert.deepEqual(copy.find(({ modelId }) => modelId === SOL), { modelId: SOL, copy: "withheld", reason: "copy-lint: internal-token (escalation)" });
@@ -552,9 +601,9 @@ test("W1-T20333 criterion 1: a text with a word that the site refuses costs only
 
 test("W1-T20333 criterion 2: a card that only the site refuses is left out, and the other cards still go to the owner", async (t) => {
   const odd = "Takes work with a newword.";
-  const draftCopy = async ({ modelId }: { modelId: string }) => modelId === SOL ? { ...COPY, role: odd } : COPY;
+  const writeCopy = ({ modelId }: { modelId: string }) => modelId === SOL ? { ...COPY, role: odd } : COPY;
   const remote = recordedPublish();
-  const pass = await importPass(t, { published: null, note: true, script: REFUSING("newword"), draftCopy, remote });
+  const pass = await importPass(t, { published: null, note: true, script: REFUSING("newword"), writeCopy, remote });
   assert.deepEqual(pass.heads(), [SITE_CONSENTED_DATA_BRANCH, SITE_GUIDANCE_BRANCH], "the figures leave as before");
   const { files, body } = pass.pulls.get(SITE_GUIDANCE_BRANCH)!;
   const release = JSON.parse(files.get(SITE_GUIDANCE_FILE)!) as ModelGuidance;
@@ -567,9 +616,9 @@ test("W1-T20333 criterion 2: a card that only the site refuses is left out, and 
   assert.deepEqual([said.copy, said.reason!.includes(odd)], ["withheld", true], "the private refresh row holds the text");
 
   // The next day the open pull request already holds every card that the site takes, so nothing is pushed.
-  const next = await importPass(t, { published: null, script: REFUSING("newword"), draftCopy, remote, nowIso: new Date(Date.parse(NOW) + 86_400_000).toISOString() });
+  const next = await importPass(t, { published: null, script: REFUSING("newword"), writeCopy, remote, nowIso: new Date(Date.parse(NOW) + 86_400_000).toISOString() });
   assert.deepEqual([next.reason, remote.pulls.get(SITE_GUIDANCE_BRANCH)!.pushes], ["open-pr-text-stands", 1]);
 
-  const none = await importPass(t, { published: null, script: REFUSING("newword"), draftCopy: async () => ({ ...COPY, role: odd }) });
+  const none = await importPass(t, { published: null, script: REFUSING("newword"), writeCopy: () => ({ ...COPY, role: odd }) });
   assert.deepEqual([none.heads(), none.reason], [[], 'site-stage-exit-1: {"outcome":"refused","reason":"public copy"}'], "no card is left to send");
 });
