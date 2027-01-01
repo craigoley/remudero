@@ -161,6 +161,31 @@ test("W1-T11143 criterion 1: a finished handoff whose record cannot be written i
   assert.throws(() => readFileSync(h.record(), "utf8"), /EISDIR/, "control: the record was not written");
 });
 
+test("W1-T11143 criterion 2: an unreadable handoff ledger waits only until the deadline, then replaces", (t) => {
+  const h = host(t, { source: 3, other: 0, supervisor: "accepts", published: true });
+  h.tick(NOW);
+  appendFileSync(h.ledgerPath, "not json\n");
+  const waiting = h.tick(NOW + MIN);
+  assert.equal(h.replaced(), 0, "an unreadable row cannot prove the handoff failed early");
+  assert.match(waiting.out.reason, /handoff asked .* min ago is not done/);
+  const expired = h.tick(NOW + SERVE_SOURCE_HANDOFF_DEADLINE_MS + MIN);
+  assert.equal(expired.out.deliveredBy, "replace", expired.out.reason);
+  assert.equal(h.replaced(), 1, "the unreadable ledger leaves the deadline as the fallback");
+});
+
+test("W1-T11143 criterion 2: a failed ancestor check leaves completion unproven until replace", (t) => {
+  const world: World = { source: 3, other: 0, supervisor: "accepts", published: true, onContains: () => { throw new Error("git unavailable"); } };
+  const h = host(t, world);
+  h.tick(NOW);
+  appendFileSync(h.ledgerPath, row(NOW + MIN, "serve.handoff_done", { fromSha: BUILD, toSha: HEAD }));
+  const waiting = h.tick(NOW + 2 * MIN);
+  assert.equal(h.replaced(), 0, "a failed ancestor check cannot certify handoff completion");
+  assert.match(waiting.out.reason, /handoff asked .* min ago is not done/);
+  const expired = h.tick(NOW + SERVE_SOURCE_HANDOFF_DEADLINE_MS + MIN);
+  assert.equal(expired.out.deliveredBy, "replace", expired.out.reason);
+  assert.equal(h.replaced(), 1, "an unproven handoff falls back to replace at its deadline");
+});
+
 test("W1-T11143 criterion 1: the first tick takes the handoff before any image is published, which a replace would wait for", (t) => {
   const h = host(t, { source: 1, other: 0, supervisor: "accepts", published: false });
   const out = h.tick(NOW);
