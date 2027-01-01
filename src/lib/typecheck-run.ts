@@ -45,6 +45,7 @@ import {
   globalPackageFiles,
   hasUsableTypecheckBuildInfo,
   installedTypescriptVersion,
+  keepTypecheckWarmPeak,
   learnedTypecheckWarmPeakBytes,
   lowMemoryTypecheckArgs,
   measuredTypecheckInvocation,
@@ -222,7 +223,11 @@ function typecheckLedgerPath(root: string): string {
 }
 
 export function typecheckPeakWriter(root: string): (row: TypecheckPeakRow) => void {
-  return row => appendProducerLedger(typecheckLedgerPath(root), "CLI", { run_id: "unattributed", ...row });
+  return row => {
+    const ledgerPath = typecheckLedgerPath(root);
+    appendProducerLedger(ledgerPath, "CLI", { run_id: "unattributed", ...row });
+    keepTypecheckWarmPeak(ledgerPath, row);
+  };
 }
 
 /** The peak a check names to its admission: the cold one, or the warm peak learned from the ledger (W1-T14145). */
