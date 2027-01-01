@@ -736,7 +736,7 @@ if [ -n "$INSTANCE_NAME" ]; then
     exit 2
   fi
   repo=""; github_repo=""; state_dir=""; container_name=""; image_ref=""; claude_dir=""; codex_dir=""; container_config_dir=""
-  max_old_space_mb=""; gh_app_id=""; gh_app_installation_id=""; gh_app_private_key_path=""
+  max_old_space_mb=""; malloc_arena_max=""; gh_app_id=""; gh_app_installation_id=""; gh_app_private_key_path=""
   instance_mode_seen=0
   while IFS='=' read -r key value; do
     # The shell shadow names its target by owner/name, the identity the selected binding matches.
@@ -756,6 +756,7 @@ if [ -n "$INSTANCE_NAME" ]; then
       container_config_dir) container_config_dir="$value" ;;
       # W1-T4198: these four are applied to the container's environment after the capture below.
       max_old_space_mb) max_old_space_mb="$value" ;;
+      malloc_arena_max) malloc_arena_max="$value" ;;
       gh_app_id) gh_app_id="$value" ;;
       gh_app_installation_id) gh_app_installation_id="$value" ;;
       gh_app_private_key_path) gh_app_private_key_path="$value" ;;
@@ -777,6 +778,10 @@ EOF
   case "$max_old_space_mb" in
     "") : ;;
     *[!0-9]*|0*) recycle_reason "recycle-container: REFUSING -- instance '${INSTANCE_NAME}' has a malformed max_old_space_mb '${max_old_space_mb}'." >&2; exit 2 ;;
+  esac
+  case "$malloc_arena_max" in
+    "") : ;;
+    *[!0-9]*|0*) recycle_reason "recycle-container: REFUSING -- instance '${INSTANCE_NAME}' has a malformed malloc_arena_max '${malloc_arena_max}'." >&2; exit 2 ;;
   esac
   case "$container_name" in *[!a-zA-Z0-9_.-]*|"") recycle_reason "recycle-container: REFUSING -- malformed container_name '${container_name}'." >&2; exit 2 ;; esac
   case "$image_ref" in */*:*) : ;; *) recycle_reason "recycle-container: REFUSING -- image must be a registry/name:tag reference for instance '${INSTANCE_NAME}'." >&2; exit 2 ;; esac
@@ -1360,6 +1365,8 @@ CAPTURED_SOURCE_get() { local ref="CAPTURED_SOURCE__$1"; printf '%s' "${!ref-}";
 # carries one has not drifted: RMD_INSTANCE_NAME (from --instance), GLIBC_TUNABLES (from the resource policy's
 # build args, operator ruling 2026-10-19) and RMD_SERVE_API_URL (W1-T16747, from SERVE_API_URL). None of them is
 # in deploy/runtime-env-vars.sh, which lists pass-through and scratch-derived names.
+# MALLOC_ARENA_MAX (W1-T9404) comes from the instance's registry row alone. It is never captured, so removing
+# the row's key ends it at the next recycle.
 is_declared_runtime_var() {
   local needle="$1" candidate
   if [ "${SELECTED_REGISTRY_ACTIVE}" = 1 ] || [ "${SELECTED_REGISTRY_LEAVING}" = 1 ]; then
@@ -1370,7 +1377,7 @@ is_declared_runtime_var() {
   if [ "${SELECTED_REGISTRY_ENV_PRESENT:-0}" = 1 ] && [ "${needle}" = RMD_SELECTED_INSTANCE_REGISTRY ]; then
     return 0
   fi
-  for candidate in "${RMD_DAEMON_RUNTIME_ENV_VARS[@]}" "${RMD_DERIVED_RUNTIME_ENV_VARS[@]-}" RMD_INSTANCE_NAME GLIBC_TUNABLES RMD_SERVE_API_URL; do
+  for candidate in "${RMD_DAEMON_RUNTIME_ENV_VARS[@]}" "${RMD_DERIVED_RUNTIME_ENV_VARS[@]-}" RMD_INSTANCE_NAME GLIBC_TUNABLES MALLOC_ARENA_MAX RMD_SERVE_API_URL; do
     [ "${candidate}" = "${needle}" ] && return 0
   done
   return 1
@@ -2050,11 +2057,20 @@ RESOURCE_POLICY_HIGH_MIB=""
 if [ -f "${SCRIPT_DIR:-}/resource-policy.sh" ]; then
   # shellcheck source=./resource-policy.sh
   . "${SCRIPT_DIR}/resource-policy.sh"
+  # W1-T9404: the policy's tunables already name an arena count, so the instance's value replaces that term too.
+  if [ -n "${INSTANCE_NAME}" ] && [ -n "${malloc_arena_max}" ]; then
+    RESOURCE_POLICY_GLIBC_TUNABLES="$(printf '%s' "${RESOURCE_POLICY_GLIBC_TUNABLES}" | sed "s/glibc\.malloc\.arena_max=[0-9]*/glibc.malloc.arena_max=${malloc_arena_max}/")"
+  fi
   resource_policy_build_args "${CONTAINER_NAME}"
   RESOURCE_POLICY_HIGH_MIB="${RP_HIGH:-}"
   echo "recycle-container: resource policy — ${RESOURCE_POLICY_NOTE}"
 else
   echo "recycle-container: resource policy NOT applied — ${SCRIPT_DIR:-<unknown>}/resource-policy.sh is absent"
+fi
+# W1-T9404: added to RUN_ENV_ARGS so the smoke and the daemon run the same allocator setting.
+if [ -n "${INSTANCE_NAME}" ] && [ -n "${malloc_arena_max}" ]; then
+  RUN_ENV_ARGS+=(-e "MALLOC_ARENA_MAX=${malloc_arena_max}")
+  echo "recycle-container: MALLOC_ARENA_MAX=${malloc_arena_max} (source: registry)"
 fi
 SMOKE_TIMEOUT_S="${RMD_RECYCLE_SMOKE_TIMEOUT_S:-300}"
 SMOKE_ARGS=(
