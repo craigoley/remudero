@@ -10,6 +10,11 @@ import { storedZip } from "#test/helpers/hosted-gate-world.js";
 const lcovText = "SF:a.ts\nDA:1,1\nend_of_record\n";
 const jobsEndpoint = "repos/o/r/actions/runs/203/jobs?per_page=100";
 
+// W1-T9521 retries merged PRs when a successful run has no live coverage artifact; W1-T18834
+// does the same for an artifact containing only the `skipped` marker. Both remedies begin after
+// the jobs lookup succeeds. The measured refusals stopped earlier at this endpoint with HTTP
+// 502, so neither prior fix could reach its artifact-selection logic. These cases exercise that
+// open failure: a transient 502 recovers, while a persistent one still records the refusal.
 function readCoverageWithJobsFailure(stderr: string, recover = false) {
   return withGhShim([
     {
