@@ -29,7 +29,7 @@ import { acceptanceProofTargets, ASSERTION_DROP, ASSERTION_TEST_FILE, proofHeldA
 import { outdatedTestNote, PIN_REQUEST_STEP, PIN_REQUEST_TRIAL_END_MS, pinRequestJudgeInput, pinRequestKey, pinRequestRefusedBefore, pinsThatAdmit, rulePinRequest } from "../../lib/fix-pin-request.js";
 import { PROOF_ANCHOR_LOST, readProofAnchorRefusal } from "../../lib/fix-round-proof-anchor.js";
 import { INVARIANT_DROP, readInvariantDropRefusal } from "../../lib/fix-round-invariant-drop.js";
-import { typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypecheckPorts } from "../../lib/merge-probe.js";
+import { RepairPlace, startEarlyMergedTypecheck, typecheckPartialRepair, type PartialRepairTypecheck, type MergedTypecheckPorts } from "../../lib/merge-probe.js";
 import { admittedFixTestPaths } from "../../lib/fix-test-scope.js";
 import { readFixScopeHistory } from "../../lib/fix-scope-history.js";
 import { CONFLICT_REPAIR_HANDOFF_REASON, fixRungInputFields, fixRungRedCheckFields, fixRungInputsUnchanged, productionFixProgressJudge, CHECK_REQUEUE_DEFERRED_STEP, CHECK_REQUEUE_STEP, jobRequeueOutcome, checksFailedAgainAfterRerun, requeuedCheckKeysFromLedger, type JobRequeueOutcome } from "../../lib/sweep.js";
@@ -457,7 +457,13 @@ async function checkFixRoundPreflight(worktree: string, start: string, head: str
   // A stripped scope repair already compares the publishable tree with the worker's full candidate.
   if (scopeTypecheck !== undefined) return refusalOf(scopeTypecheck) ?? await suitesOf(skipOf(scopeTypecheck));
 
-  const checking = typecheckPartialRepair(worktree, head, typecheckPorts);
+  // W1-T20609: once the head passes, its merge with main is compiled in the same memory place, so the push need not wait for one.
+  const place = new RepairPlace();
+  const checking = typecheckPartialRepair(worktree, head, { ...typecheckPorts, place }).then(answer => {
+    if (answer.outcome === "passes") startEarlyMergedTypecheck(worktree, head, { ...typecheckPorts, place });
+    else place.release();
+    return answer;
+  }, (error: unknown) => { place.release(); throw error; });
   let endPatience = () => {};
   const waited = new Promise<undefined>(done => {
     const timer = setTimeout(done, overlapAfterMs);
