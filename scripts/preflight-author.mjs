@@ -13,6 +13,7 @@ import { admitStaticWork, enqueueTestSlot, lowPriorityCommand, memoryTestConcurr
   readVmStat, TEST_FILE_PEAK_BYTES, testRunArgv, testRunConcurrency, testSlotExecutionAllowed } from '../src/lib/test-slot.ts';
 import { TYPECHECK_COLD_PEAK_BYTES } from '../src/lib/typecheck-buildinfo.ts';
 import { fixedClock, systemClock } from '../src/lib/clock.ts';
+import { appendPreflightCheckHistory, preflightCheckHistoryPath } from '../src/lib/preflight-check-gardener.ts';
 import { configPath } from '../src/lib/config.ts';
 import { writeAtomic } from '../src/lib/fs-race-safe.ts';
 import { appendLedger, deriveLedgerActor } from '../src/lib/ledger.ts';
@@ -564,6 +565,20 @@ function staticFailureMetadata(path) {
   } catch (error) {
     return { failureNameUnavailable: error.message };
   }
+}
+
+function staticCheckMeasurements(path, head, rulesAnswer) {
+  const summary = JSON.parse(readFileSync(path, 'utf8'));
+  if (summary.headSha !== head || !Array.isArray(summary.steps)) throw new Error('static check summary does not describe this head');
+  return summary.steps.flatMap(step => {
+    const outcomeLine = step.detail?.split('\n', 1)[0] ?? '';
+    if (outcomeLine.startsWith(`${step.name}: SKIPPED`) || outcomeLine.startsWith(`${step.name}: NOT_RUN`) ||
+        (step.name === 'census-precheck' && outcomeLine.endsWith('; not run again')) ||
+        (rulesAnswer && step.name === 'rule-checks')) return [];
+    return [{ check: step.name, at: summary.finishedAt,
+      durationMs: step.checkDurationMs ?? step.staticTiming?.durationMs ?? null,
+      result: outcomeLine.includes('UNMEASURED') ? 'not-measured' : step.ok ? 'passed' : 'failed' }];
+  });
 }
 
 /** The branch a run's row names: the declared publication target, else the checked-out branch; null when unreadable. */
@@ -1397,6 +1412,7 @@ function authorRun(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap = n
   readTaskHold = deriveLedgerActor() === 'test' ? undefined : readTaskHoldInChild,
   // W1-T16438: likewise, a test names its own ops reader, so no suite reads the live ops catalog.
   readOpsScopes = deriveLedgerActor() === 'test' ? undefined : readTrailerOpsScopesInChild, receiptIo,
+  checkHistoryPath = deriveLedgerActor() === 'test' ? null : preflightCheckHistoryPath(),
   // W1-T11850: only a run of this script's own checkout joins the account's record; a fixture root names its own `recordRoot`.
   singleFlight = root === REPO_ROOT && deriveLedgerActor() !== 'test' ? { recordRoot: defaultAuthorFlightRoot() } : undefined }, seat) {
   const { values, helpRequested } = parseArgv(argv, {
@@ -1417,6 +1433,26 @@ function authorRun(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap = n
   catch (error) { previous = { unreadable: String(error.code ?? error.message) }; }
   let reusable = [];
   let diagnosticsRoot;
+  let checksRecorded = 0;
+  const recordChecks = (rulesAnswer) => {
+    if (!checkHistoryPath || receipt.dryRun) return;
+    const steps = receipt.steps.slice(checksRecorded);
+    checksRecorded = receipt.steps.length;
+    const entries = steps.flatMap(step => {
+      if (step.reused || step.name === 'single-flight-follow' || step.durationMs === null) return [];
+      if (step.name === 'static-preflight') {
+        try { return staticCheckMeasurements(join(root, receipt.staticSummaryPath), receipt.headSha, rulesAnswer); }
+        catch (error) { console.error(`author preflight: static check history unavailable (${error.message})`); }
+      }
+      return [{ check: step.name, at: step.finishedAt, durationMs: step.durationMs,
+        result: step.notMeasured || step.error || step.signal ? 'not-measured' : step.ok ? 'passed' : 'failed' }];
+    });
+    try {
+      appendPreflightCheckHistory(checkHistoryPath, entries.map(entry => ({ ...entry, head: receipt.headSha, selection: receipt.selection })));
+    } catch (error) {
+      console.error(`author preflight: check history could not be recorded (${error.message})`);
+    }
+  };
   // W1-T12842: the class and stage the refusal site named, when the run ends at one.
   let refusedAt = {};
   // W1-T11850: the finished run of the same identity this one took its verdict from.
@@ -1981,6 +2017,7 @@ function authorRun(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap = n
           } finally {
             releaseWhenClosed(staticAdmission, 'static-admission');
             staticEndedAt = Date.now();
+            recordChecks(rulesAnswer);
           }
           if (staticOk && lintOk) {
             const dependencyAfterStatic=authorDependencyProvenance(root);
@@ -2119,6 +2156,7 @@ function authorRun(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap = n
               report(testsName, tests, testsOk, { judge: { complete: judge.verdict.complete, given: judge.verdict.given,
                 reported: judge.verdict.reported, unreported: judge.verdict.missing.slice(0, 20), lastStarted: judge.verdict.lastStarted,
                 exitSite: judge.verdict.exitSite } });
+              recordChecks();
               // W1-T13215: only a run that ended with failing tests is compared with the merge base; the verdict never reads it.
               const headSummary = testSummary(`${tests.stdout ?? ''}\n${tests.stderr ?? ''}`);
               if (headSummary?.fail > 0) {
@@ -2213,6 +2251,7 @@ function authorRun(argv, { root = REPO_ROOT, spawn = spawnSync, fetchReadMap = n
     console.error(`author preflight ${overCapacity ? 'NOT_RUN' : 'REFUSED'}: ${error.message}`);
     for (const line of refusalLines) console.error(line);
   }
+  recordChecks();
   // W1-T11914: the one place a caller reads "may I push?"; derived from the verdict just set, never an input to it.
   Object.assign(receipt, followed ? { pushEligible: followed.pushEligible === true,
     pushEligibleReason: `the identical run it followed: ${followed.pushEligibleReason}` } : authorPushEligibility(receipt));
