@@ -94,7 +94,8 @@ test("W1-T13330 criterion 1: a refresh whose branch still names the kept commit 
 
 test("W1-T13330 criterion 2: a moved branch or a failed ref GET rereads the whole catalog", async () => {
   const h = host(), old = source(record("OPS-T1")), fresh = source(record("OPS-T2"));
-  const responses = await routesFor(h.state, old, fresh);
+  // Recorded through another state dir: a prune leaves blob files this recent, and a cached blob would need no GET.
+  const responses = await routesFor(host().state, old, fresh);
   const refPath = `repos/${repository}/git/ref/heads/main`, refFile = join(h.root, "ref.json");
   writeFileSync(refFile, JSON.stringify(old.responses.get(refPath)));
   const routes: GhShimRoute[] = [...responses].sort((a, b) => b[0].length - a[0].length)

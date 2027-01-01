@@ -6,7 +6,7 @@ import { fileURLToPath } from "node:url";
 import { writeAtomic } from "../../lib/fs-race-safe.js";
 import { loadConfig, type Config } from "../../lib/config.js";
 import { ledgerPathFor } from "../../lib/ledger-path.js";
-import { FIX_CONTEXT_DEFERRED_STEP, settleReaderAgreement, sharedPriorReviewArchiveReader } from "../../lib/sweep.js";
+import { FIX_CONTEXT_DEFERRED_STEP, settlePassUpkeep, settleReaderAgreement, sharedPriorReviewArchiveReader } from "../../lib/sweep.js";
 import { appendLedger, deriveLedgerActor } from "../../lib/ledger.js";
 import { SWEEP_OPEN_PRS_STEP } from "../../lib/ledger-carry.js";
 import { systemClock, type Clock } from "../../lib/clock.js";
@@ -1116,9 +1116,9 @@ export async function sweepCommand(host: SweepCommandHost & Required<Pick<SweepC
     root: repo === self.repo ? repoRoot : join(config.root, "repos", repo),
   });
 
-  // W1-T13884: the pass started the reader agreement check and went on; every rung above ran beside it. This
-  // process exits next, so it waits here, last, for the check to log its findings (#19789 review).
-  await settleReaderAgreement(ledgerPath);
+  // W1-T13884: the pass started the reader agreement check and its upkeep and went on; every rung above ran beside them.
+  // This process exits next, so it waits here, last, for both to finish (#19789 review).
+  await Promise.all([settleReaderAgreement(ledgerPath), settlePassUpkeep(ledgerPath)]);
 
   console.log(
     `### rmd sweep${dryRun ? " --dry-run" : ""} — ${owner}/${repo}\n` +

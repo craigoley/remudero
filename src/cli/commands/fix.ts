@@ -8,7 +8,7 @@ import { buildBaseProofDir, buildBaseProofDirAsync, releaseBaseProofDir, resolve
 import { ciRedCriteria, ciRedMayAnswer, decideFixReproduction, measureFixReproduction, reproductionCriteria, type FixReproductionDecision } from "../../lib/fix-reproduction-check.js";
 import { buildFixProgressInput as buildShadowFixProgressInput, FIX_PROGRESS_REDESIGN_SITE, newFindingsRedesignReason, NEW_FINDINGS_REDESIGN_REASON, progressNotYet, conflictRoundProgressVerdict, fixRoundCapabilityFor, judgeFixProgress, resolveFixProgress, rowPrNumber, type FixProgressJudge, type FixProgressNotYet, type FixProgressResult, type FixProgressVerdict, type FixProgressWorkerProofResult, reviewerProofFailures, unfiledScopeGrant, UNFILED_SCOPE_GRANT_ANSWER } from "../../lib/fix-progress-judge.js";
 import { openEscalationRelease, PARKED_PR_REMEDY_STEP } from "../../lib/parked-pr-remedy.js";
-import { buildFixProgressInputWithHostedProofs, changedPathsOutsideDeclaredFiles, conflictRoundHeldHead, createEscalationTriageHistoryReader, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, type HostedFixProofReader } from "../../lib/sweep.js";
+import { buildFixProgressInputWithHostedProofs, changedPathsOutsideDeclaredFiles, conflictRoundHeldHead, createEscalationTriageHistoryReader, fixRoundArchiveRows, readHostedFixProofResults, readSweepRepairHistory, reservePlanRepairTaskId, timedFixStage, type HostedFixProofReader } from "../../lib/sweep.js";
 import { parseWhitelistedProof, execWhitelistedProofAsync, proofChildCommand, buildProofEnv, proofChildEnv, proofSandboxArgv, proofSandboxStatus, resolveNameFilteredCandidatesAsync, type AsyncProofSpawner } from "../../lib/review.js";
 import { execFileRouted } from "../../lib/spawn-helper.js";
 import { buildAffectedSuitesGraph } from "../../lib/affected-suites.js";
@@ -4605,6 +4605,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       repair_pr_url: opts.prUrl, head_sha: currentPrHeadSha, reason });
     return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
   };
+  /** One step of a round before its worker starts, with its own timing row. */
+  const timedRoundStep = <T>(stage: string, run: () => T): T => prNumber === undefined
+    ? run() : timedFixStage(deps.log, undefined, { prNumber, headSha: currentPrHeadSha }, stage, run);
   const readProgressHistory = () => readSweepRepairHistory(deps.ledgerPath, [historySubject]);
   const consultAtSite = async (parkedReason: string, forJudge = true): Promise<FixProgressResult> => {
     const persisted = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
@@ -4709,7 +4712,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         for (const { name } of added) everRedCiCheckNames.add(name);
       }
     }
-    let loopLedgerRows: ReadonlyArray<Record<string, unknown>> = (deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)))();
+    let loopLedgerRows: ReadonlyArray<Record<string, unknown>> = timedRoundStep("round-ledger", deps.ledgerLines ?? (() => readLedgerLines(deps.ledgerPath)));
     let holdLedgerRows: ReadonlyArray<Record<string, unknown>> = [...loopLedgerRows, ...roundRows];
     const redesignHold = holdLedgerRows.findLast(row => row.step === "fix.stood_down" && row.site === FIX_PROGRESS_REDESIGN_SITE &&
       row.task_id === opts.taskId && row.repair_pr_url === opts.prUrl && row.head_sha === currentPrHeadSha &&
@@ -4758,7 +4761,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let currentTreeSnapshot: WorktreeSnapshot | undefined;
     if (deps.captureWorktreeSnapshot) {
       try {
-        currentTreeSnapshot = await deps.captureWorktreeSnapshot(opts.worktreePath);
+        currentTreeSnapshot = await timedRoundStep("round-tree-snapshot", async () => deps.captureWorktreeSnapshot!(opts.worktreePath));
       } catch (error) {
         currentTreeSnapshot = undefined; // fail open — an unreadable capture never manufactures a stand-down
         deps.log("fix.gate_read_error", { site: "rung.strike", strike: strikes + 1, read: "worktree_snapshot", error: String(error) });
@@ -4774,7 +4777,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // the current PR head, and compare the carried head to that same head when selecting its cause.
     let holdRows: ReadonlyArray<Record<string, unknown>> = holdLedgerRows;
     // W1-T13712: the rotations come from the sweep's async reader, kept across rounds, never from a synchronous union read.
-    let repairHistory = prNumber === undefined ? undefined : await readSweepRepairHistory(deps.ledgerPath, [historySubject]);
+    let repairHistory = prNumber === undefined ? undefined
+      : await timedRoundStep("round-repair-history", () => readSweepRepairHistory(deps.ledgerPath, [historySubject]));
     const holdHeadSha = prNumber === undefined || repairHistory === undefined ? currentPrHeadSha : conflictRoundHeldHead(
       { taskId: opts.taskId, prNumber, prUrl: opts.prUrl, headSha: currentPrHeadSha },
       holdLedgerRows,
@@ -4799,7 +4803,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     let judgePendingChecks = pendingFixChecks;
     let rerunningReds: string[] = [];
     let scopeAnswered = false;
-    let preStrikeStandDown = await fixRungStandDownReason(
+    let preStrikeStandDown = await timedRoundStep("round-stand-down", () => fixRungStandDownReason(
       deps.readLiveState,
       opts.prUrl,
       "rung.strike",
@@ -4886,7 +4890,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
               resolveClearedEscalation(deps.issues, deps.log, opts.taskId, candidate.url, clearedCause),
           }
         : undefined,
-    );
+    ));
     // W1-T1284: record for the next round first; on a stand-down there is no next round. An unreadable capture clears
     // it to `undefined`, as {@link unchangedTreeStandDownReason} expects.
     if (deps.captureWorktreeSnapshot) {
@@ -5087,7 +5091,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     ) {
       baseRefreshChecked = true;
       try {
-        const facts = await deps.readRedBaseRefreshFacts(prNumber);
+        const facts = await timedRoundStep("round-base-facts", () => deps.readRedBaseRefreshFacts!(prNumber));
         const decision = decideRedBaseRefresh(currentCiFailures, facts);
         deps.log("fix.base_refresh_checked", {
           strike: strikes + 1,

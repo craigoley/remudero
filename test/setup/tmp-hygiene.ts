@@ -308,15 +308,27 @@ export function allowGhRefusals(reason: string): void {
  *  the other half of "make the stub's refusal count visible" (W1-T4226): a test can assert on
  *  this directly, not just observe it as a file-level exit code. */
 export function ghRefusalCount(): number {
-  if (refusalsLogPath === undefined) return 0;
+  return ghRefusals().length;
+}
+
+/** The arguments of each refused `gh` invocation so far, in order. */
+function ghRefusals(): string[] {
+  if (refusalsLogPath === undefined) return [];
   try {
     return fs
       .readFileSync(refusalsLogPath, "utf8")
       .split("\n")
-      .filter((line) => line.length > 0).length;
+      .filter((line) => line.length > 0);
   } catch {
-    return 0;
+    return [];
   }
+}
+
+/** The refused calls for the exit message: each distinct one once, the first few only, each cut to one readable line. */
+function namedRefusals(refused: readonly string[]): string[] {
+  const distinct = [...new Set(refused)];
+  const shown = distinct.slice(0, 5).map((argv) => `    gh ${argv.length > 200 ? `${argv.slice(0, 200)}…` : argv}`);
+  return distinct.length > shown.length ? [...shown, `    and ${distinct.length - shown.length} more`] : shown;
 }
 
 /** W1-T5550: the refusal stub's dir prefix. The owning pid follows it in every name, so a later
@@ -531,7 +543,7 @@ if (childCoverage !== undefined) {
 process.on("exit", () => {
   // W1-T4226: read BEFORE the tmp-dir sweep below removes the stub's own dir (and the log
   // inside it) — this is the only point this process ever reads it.
-  const refusals = ghRefusalCount();
+  const refused = ghRefusals();
 
   for (const dir of created) {
     const retainedReason = fixtureRetentionReason(dir);
@@ -551,15 +563,19 @@ process.on("exit", () => {
   // credit scoping actually exercises "GitHub unreachable", and still reports green. Make the
   // refusal visible: an unexplained one now fails the WHOLE FILE, so the next silent caller is a
   // red test instead of a passed one.
-  if (refusals > 0 && !optedIn) {
+  if (refused.length > 0 && !optedIn) {
     console.error(
       [
         "",
-        `test setup REFUSED: this test file triggered the shared gh refusal stub ${refusals} time(s) and did not opt in.`,
+        `test setup REFUSED: this test file triggered the shared gh refusal stub ${refused.length} time(s) and did not opt in.`,
         "",
-        "  WHAT HAPPENED: a shell-out to gh was refused (see the 'test setup REFUSED' line(s) above),",
-        "  and whatever caught that failure let the file finish and report green anyway — exercising",
-        "  the 'GitHub unreachable' branch instead of the one the test names.",
+        "  REFUSED:",
+        ...namedRefusals(refused),
+        "",
+        "  WHAT HAPPENED: a shell-out to gh was refused, and whatever caught that failure let the file",
+        "  finish and report green anyway — exercising the 'GitHub unreachable' branch instead of the",
+        "  one the test names. If the call has a stub, the work that made it may have outlived the test",
+        "  and its stub: wait for that work before the stub is removed.",
         "",
         "  FIX: give the call its own deps seam (e.g. offline: true plus a recording fake gateway —",
         "  see test/policy.test.ts's offlineLintDeps), or its own gh stub ahead of this one",

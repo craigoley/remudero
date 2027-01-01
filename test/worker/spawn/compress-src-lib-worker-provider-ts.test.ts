@@ -173,3 +173,27 @@ test("W1-T19912: comment compression preserves executable code", (t) => {
   assert.ok(actual.commentBytes < previous.commentBytes, "comment bytes decrease");
   t.diagnostic(`comment lines: ${previous.commentLines} -> ${actual.commentLines}; bytes: ${previous.commentBytes} -> ${actual.commentBytes}`);
 });
+
+test("W1-T20506: comment compression preserves executable code", (t) => {
+  const sourcePath = "src/lib/worker-provider.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const actual = snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8"));
+  const previous = snapshot(before);
+  assertSameTokens(actual.tokens, previous.tokens, "all executable tokens survive compression");
+  assert.equal(actual.astDigest, previous.astDigest, "syntax and automatic semicolon insertion survive");
+  assert.ok(actual.commentLines > 0 && actual.commentLines < previous.commentLines, "comment lines decrease");
+  assert.ok(actual.commentBytes < previous.commentBytes, "comment bytes decrease");
+  t.diagnostic(`comment lines: ${previous.commentLines} -> ${actual.commentLines}; bytes: ${previous.commentBytes} -> ${actual.commentBytes}`);
+});
+
+test("W1-T20506: the compressed file keeps its executable tokens", () => {
+  const sourcePath = "src/lib/worker-provider.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const actual = snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8"));
+  const previous = snapshot(before);
+  assertSameTokens(actual.tokens, previous.tokens, "all executable tokens survive compression");
+  assert.equal(actual.astDigest, previous.astDigest, "syntax and automatic semicolon insertion survive");
+  assert.ok(actual.commentLines < previous.commentLines, "the token comparison accompanies a real compression");
+});

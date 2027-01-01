@@ -8,8 +8,10 @@ import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
 import { parse as parseYaml, stringify as stringifyYaml } from "yaml";
 import {
   clearDailyCostCeilingOverride,
+  DEFAULT_ALERT_POLL_ENABLED,
   DEFAULT_PLAN_HEALTH_QUIET_AGE_DAYS,
   dailyCostCeilingOverridePath,
+  GATED_RUNGS,
   loadPolicy,
   parseOrigin,
   policyPath,
@@ -20,6 +22,8 @@ import {
   type Policy,
 } from "../src/lib/policy.js";
 import {
+  ALERT_POLL_CONTRACT_VERSION,
+  RUNG_CONTRACT_VERSIONS,
   armAutoMerge,
   armFailureAction,
   buildSweepEffects,
@@ -280,7 +284,7 @@ test("the SHIPPED plan/policy.yaml loads, and every row's value sits within its 
     "fixSpawnWallClockBoundMs",
     "keychainProvisionLockWaitMs",
     "sweep", "drain", "retro", "autoTriage", "boardReview", "measurementCadence", "digestCadence", "intakeCadence", "ciLearningCadence", "wipeTestCadence", "headroom", "launchd", "worktreeReapBoot", "objectReap", "githubEventWake",
-    "armCalibrationBands", "workerRuleHeadlines", "freshnessRestart",
+    "armCalibrationBands", "workerRuleHeadlines", "alertPoll", "freshnessRestart",
     "fix", // W1-T12710
   ];
   assert.deepEqual(Object.keys(p.values).sort(), expectedTopLevelKeys.sort());
@@ -1325,4 +1329,54 @@ test("a draft pull request is never direct-merged", () => {
   });
   assert.equal(armAutoMerge("url/591", "PR-591", deps), "arm-error-ignored");
   assert.deepEqual(merged, [], "the clean-status direct-merge fallback never fires for a draft refusal");
+});
+
+// ── W1-T16426: the operator's off switch for the alert poll ─────────────────────────────────
+
+function shippedRaw(): Record<string, unknown> {
+  return parseYaml(readFileSync(SHIPPED, "utf8")) as Record<string, unknown>;
+}
+
+test("W1-T16426 criterion 1: the committed alertPoll.enabled row loads as true", () => {
+  assert.deepEqual(shippedRaw().alertPoll, {
+    enabled: { value: true, origin: "lifted:src/lib/daemon.ts:5227 (pollAlertsWhenIdle's enabled: true literal)" },
+  });
+  const p = loadPolicy(SHIPPED);
+  assert.equal(p.values.alertPoll.enabled, true);
+  assert.equal(p.origin["alertPoll.enabled"]?.kind, "lifted");
+  assert.equal(validatePolicy({ ...shippedRaw(), alertPoll: { enabled: { value: false, origin: "lifted:src/lib/daemon.ts:5227" } } }).values.alertPoll.enabled, false);
+});
+
+test("W1-T16426 criterion 2: an absent alertPoll block loads with the poll enabled", () => {
+  const { alertPoll: _shipped, ...withoutBlock } = shippedRaw();
+  const p = validatePolicy(withoutBlock);
+  assert.equal(DEFAULT_ALERT_POLL_ENABLED, true);
+  assert.deepEqual(p.values.alertPoll, { enabled: true });
+  assert.equal(p.origin["alertPoll.enabled"], undefined, "an absent row records no origin");
+  assert.deepEqual(validatePolicy(goodRaw()).values.alertPoll, { enabled: true });
+});
+
+test("W1-T16426 criterion 3: a non-boolean alertPoll.enabled is refused at load", () => {
+  for (const value of ["false", "no", 0, 1, null]) {
+    const raw = shippedRaw();
+    raw.alertPoll = { enabled: { value, origin: "lifted:src/lib/daemon.ts:5227" } };
+    throwsPolicyError(() => validatePolicy(raw), /alertPoll\.enabled\.value' must be a boolean/);
+  }
+  const bare = shippedRaw();
+  bare.alertPoll = { enabled: false };
+  throwsPolicyError(() => validatePolicy(bare), /alertPoll\.enabled' must be a mapping/);
+});
+
+test("W1-T16426 criterion 4: alertPoll.enabled origin is registered and a relabel is refused", () => {
+  assert.equal(parseOrigin("alertPoll.enabled", "lifted:src/lib/daemon.ts:5227").kind, "lifted");
+  throwsPolicyError(() => parseOrigin("alertPoll.enabled", "net-new"), /alertPoll\.enabled\.origin.*must be lifted:<src-site>/);
+  const raw = shippedRaw();
+  raw.alertPoll = { enabled: { value: true, origin: "net-new" } };
+  throwsPolicyError(() => validatePolicy(raw), /alertPoll\.enabled\.origin.*must be lifted:<src-site>/);
+});
+
+test("W1-T16426 criterion 5: alertPoll is a gated rung pinned to its contract version", () => {
+  assert.ok(GATED_RUNGS.includes("alertPoll"));
+  assert.equal(ALERT_POLL_CONTRACT_VERSION, "v1");
+  assert.equal(RUNG_CONTRACT_VERSIONS.alertPoll, ALERT_POLL_CONTRACT_VERSION);
 });
