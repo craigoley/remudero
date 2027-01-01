@@ -40,6 +40,7 @@ import {
   buildLedgerIndex,
   projectPlan,
   readLedgerLines,
+  createLedgerLinesReader,
   readMergeCreditedTaskIds,
   readMergeCreditedTaskIdsAsync,
   SERVE_KEEPS_CREDITS_IN_MEMORY,
@@ -2116,7 +2117,7 @@ interface InboxClassifyState {
   grep: AnchorGrepCache;
   fragments: FragmentMemo;
   /** The last ledger read, reused while the ledger's stamp is unchanged. */
-  ledger?: { stamp: string | null; receiptsKey?: string; lines: LedgerLines; verdictDigest: string };
+  ledger?: { path: string; incremental: boolean; read?: () => LedgerLines; stamp: string | null; receiptsKey?: string; lines: LedgerLines; verdictDigest: string };
   last?: InboxMemoEntry;
   generation?: object;
   /** A sliced refresh in progress, so a second caller with the same inputs awaits it instead of starting another. */
@@ -2518,14 +2519,16 @@ interface InboxFingerprintStage {
  * unrelated row.
  */
 function inboxFingerprintStage(deps: PanelGraphDeps, state: InboxClassifyState, readPlanSnapshot?: () => Plan, archiveReleases?: ReadonlyMap<string, string>, inputs = stampInboxInputs(deps),
-  verdictReceipts: readonly VerdictReceipt[] = readVerdictReceipts(join(deps.inboxRoot, "state"))): InboxFingerprintStage {
+  verdictReceipts: readonly VerdictReceipt[] = readVerdictReceipts(join(deps.inboxRoot, "state")), incremental = false): InboxFingerprintStage {
   const { stamps, sha, ledgerStamp } = inputs;
   const receiptsKey = createHash("sha256").update(JSON.stringify(verdictReceipts)).digest("hex");
-  if (state.ledger === undefined || state.ledger.stamp !== ledgerStamp || state.ledger.receiptsKey !== receiptsKey) {
-    const lines = state.ledger?.stamp === ledgerStamp ? state.ledger.lines : readLedgerLines(deps.ledgerPath);
-    state.ledger = { stamp: ledgerStamp, receiptsKey, lines, verdictDigest: ledgerVerdictDigest(lines, verdictReceipts) };
+  const previous = state.ledger?.path === deps.ledgerPath && state.ledger.incremental === incremental ? state.ledger : undefined;
+  if (previous === undefined || previous.stamp !== ledgerStamp || previous.receiptsKey !== receiptsKey) {
+    const read = incremental ? previous?.read ?? createLedgerLinesReader(deps.ledgerPath) : undefined;
+    const lines = previous?.stamp === ledgerStamp ? previous.lines : (read ?? (() => readLedgerLines(deps.ledgerPath)))();
+    state.ledger = { path: deps.ledgerPath, incremental, read, stamp: ledgerStamp, receiptsKey, lines, verdictDigest: ledgerVerdictDigest(lines, verdictReceipts) };
   }
-  const { lines: ledgerLines, verdictDigest } = state.ledger;
+  const { lines: ledgerLines, verdictDigest } = state.ledger!;
 
   const snapshot = readPlanSnapshot?.();
   let plan: Plan;
@@ -2552,17 +2555,17 @@ function inboxFingerprintStage(deps: PanelGraphDeps, state: InboxClassifyState, 
 }
 
 /** The synchronous fingerprint: merge credit through the whole-archive reader, for callers off the serve path. */
-function inboxFingerprint(...args: Parameters<typeof inboxFingerprintStage>): InboxFingerprint {
-  const stage = inboxFingerprintStage(...args);
-  const deps = args[0];
+function inboxFingerprint(deps: PanelGraphDeps, state: InboxClassifyState, readPlanSnapshot?: () => Plan,
+  archiveReleases?: ReadonlyMap<string, string>, inputs?: ReturnType<typeof stampInboxInputs>, verdictReceipts?: readonly VerdictReceipt[]): InboxFingerprint {
+  const stage = inboxFingerprintStage(deps, state, readPlanSnapshot, archiveReleases, inputs, verdictReceipts, false);
   return stage.finish(stage.creditCandidates.size === 0 ? new Set<string>()
     : readMergeCreditedTaskIds(deps.ledgerPath, { candidates: stage.creditCandidates, readLive: () => stage.ledgerLines }).credited);
 }
 
 /** The serve-path fingerprint: the same credit, read through the sliced async reader so no archive walk holds the loop. */
-async function inboxFingerprintSliced(...args: Parameters<typeof inboxFingerprintStage>): Promise<InboxFingerprint> {
-  const stage = inboxFingerprintStage(...args);
-  const deps = args[0];
+async function inboxFingerprintSliced(deps: PanelGraphDeps, state: InboxClassifyState, readPlanSnapshot?: () => Plan,
+  archiveReleases?: ReadonlyMap<string, string>, inputs?: ReturnType<typeof stampInboxInputs>, verdictReceipts?: readonly VerdictReceipt[]): Promise<InboxFingerprint> {
+  const stage = inboxFingerprintStage(deps, state, readPlanSnapshot, archiveReleases, inputs, verdictReceipts, true);
   return stage.finish(stage.creditCandidates.size === 0 ? new Set<string>()
     : (await readMergeCreditedTaskIdsAsync(deps.ledgerPath, { candidates: stage.creditCandidates, readLive: () => stage.ledgerLines })).credited);
 }

@@ -2959,6 +2959,8 @@ export interface LedgerRotationLineStore {
   readonly steps: readonly string[];
   get(entry: LedgerCorpusEntry): Promise<string[] | undefined>;
   put(entry: LedgerCorpusEntry, lines: string[]): Promise<void>;
+  /** Removes what is stored of archives that no longer exist. The first `get` does so too. */
+  prune(): Promise<void>;
   counts(): LedgerRotationDigestCounts;
 }
 
@@ -2993,6 +2995,7 @@ export function ledgerLineDigests(
   };
   return {
     steps,
+    prune,
     async get(entry) {
       pruning ??= prune();
       await pruning;

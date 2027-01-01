@@ -526,8 +526,9 @@ function blobFilesBeforeRead(stateDir: string | undefined): ReadonlyMap<string, 
 }
 
 /**
- * After an ok read, prune only unbound files whose identity has not changed since the read began (W1-T20553).
- * Atomic writes replace the inode; no comparison with the system clock judges a concurrent writer's files.
+ * After an ok read, prune unbound files observed before it only if their identity is unchanged (W1-T20553).
+ * Atomic writes replace the inode, and a newer cache hit changes ctime, so concurrent writes and reuses stay safe
+ * without comparing against the system clock. A later read prunes what remains unbound and unchanged.
  */
 function pruneBlobFiles(files: BlobFiles, keep: ReadonlySet<string>, before: ReadonlyMap<string, fs.BigIntStats>): void {
   for (const [path, previous] of before) {
@@ -664,6 +665,15 @@ async function readBlob(api: OpsCatalogApi, repo: string, blobSha: string, pass:
     counts.bytes += kept.bytes;
     checkBytes(pass);
     pass.used.blobs.set(blobSha, kept);
+    if (pass.blobFiles) {
+      try {
+        // A newer read can reuse memory, a pack or a single file; an older prune must leave its blob file too.
+        const now = systemClock.now() / 1000;
+        fs.utimesSync(join(pass.blobFiles.dir, blobSha), now, now);
+      } catch (error) {
+        void error; // A missing or unwritable cache file costs a later fetch; verified cached bytes still answer.
+      }
+    }
     return kept.text;
   }
   pass.fetched++;
