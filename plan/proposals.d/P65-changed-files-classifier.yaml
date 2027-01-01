@@ -2,12 +2,11 @@
 # Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
-# Its CHANGED-FILES CLASSIFIER is the one release condition of the mount-table freeze, and it has not shipped.
+# Its CHANGED-FILES CLASSIFIER is the one release condition of the mount-table freeze.
 # R160 to R173: in every cycle, merges that name a task were in neither ship list, from 1 (R171, R172) to 57 (R161) of them. MASTER-PLAN's SHIPPED
 # log names each one under `neither list`, and git holds the per-cycle readings. R173 adds two: W1-T20543 #26029 and W1-T20544 #26030.
-# The classifier has not shipped.
 id: P65
 title: 'Classify merges by changed files, because the run lane is no longer the whole shipping surface'
-status: open
-falsifier: 'grep: changedFiles in src/lib/retro.ts'
+status: adopted
+falsifier: 'grep: uncreditedMergesSince( in src/lib/retro.ts'
 source: 'R41 mint; the mount freeze''s release condition'

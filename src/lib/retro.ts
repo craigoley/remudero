@@ -826,6 +826,7 @@ export interface ShippedGithub {
   /** Every commit merged into the default branch, backing {@link runlessMergesSince}. Optional; absent adds no
    *  merges and never throws (W1-T2288). */
   mergedCommits?(): GitLogCommit[];
+  mergedCommitChanges?(): GitLogChange[];
   cachedMerged?(): ShippedGithub | undefined;
 }
 
@@ -1017,6 +1018,41 @@ export function runlessMergesSince(
     const taskId = RETRO_TRAILER_RE.exec(c.message)?.[1];
     return !taskId || !taskIdsWithRuns.has(taskId);
   });
+}
+
+export interface GitLogChange {
+  sha: string;
+  date: string;
+  subject: string;
+  body: string;
+  files: string[];
+}
+
+type ChangedFileClass = "plan-only" | "code" | "other";
+
+export function classifyChangedFiles(files: readonly string[]): ChangedFileClass {
+  if (files.some((file) => /^(src|test|scripts|\.github)\//.test(file))) return "code";
+  if (files.every((file) => /^(plan|docs|doctrine)\/|^[^/]*\.md$/.test(file))) return "plan-only";
+  return "other";
+}
+
+export function uncreditedMergesSince(
+  changes: readonly GitLogChange[],
+  sinceTs: string | undefined,
+  creditedTaskIds: ReadonlySet<string>,
+) {
+  const listed: { sha: string; subject: string; taskId: string; fileClass: ChangedFileClass }[] = [];
+  const unidentifiedByClass = { "plan-only": 0, code: 0, other: 0 };
+  const sinceMs = Date.parse(sinceTs ?? "");
+  for (const { sha, date, subject, body, files } of changes) {
+    if (!(Date.parse(date) > sinceMs)) continue;
+    const taskId = RETRO_TRAILER_RE.exec(body)?.[1] ?? /\bW1-T\d+\b/.exec(subject)?.[0];
+    if (taskId && creditedTaskIds.has(taskId)) continue;
+    const fileClass = classifyChangedFiles(files);
+    if (taskId) listed.push({ sha, subject, taskId, fileClass });
+    else unidentifiedByClass[fileClass]++;
+  }
+  return { listed, unidentifiedByClass };
 }
 
 /** Count LEARNINGS entries (top-level `- ` bullets) — used for the added-since delta. */
@@ -1874,6 +1910,7 @@ export interface RetroGather {
   shipped: ShippedRecord[];
   /** Every named discrepancy the union found (gate-side additions AND rejected foreign trailers). */
   discrepancies: string[];
+  uncredited?: ReturnType<typeof uncreditedMergesSince>;
   /** W1-T73: every MERGED run whose `review.posted` matched a degraded-success signal. */
   degradedSuccess: DegradedSuccessFinding[];
   /** Merged-run shapes shared by 2+ runs: procedural-learning candidates (W1-T87/P13). */
@@ -2018,6 +2055,9 @@ export function buildGather(opts: {
     mergedSince: publishedMerged,
     shipped: publishedShipped,
     discrepancies,
+    ...(opts.sinceTs && opts.github?.mergedCommitChanges ? {
+      uncredited: uncreditedMergesSince(opts.github.mergedCommitChanges(), opts.sinceTs, new Set(shipped.map((row) => row.taskId))),
+    } : {}),
     // Mined over the SAME scoped-merged set the marker window bounds, so a finding never
     // re-surfaces for a run the marker has moved past (W1-T73).
     degradedSuccess: mineDegradedSuccess(merged, records),
@@ -2176,6 +2216,12 @@ export function renderGather(g: RetroGather): string {
     ...(g.discrepancies.length
       ? ["", "## Discrepancies (ledger vs GitHub — every gate-side addition, ledger-credited merge and rejected foreign trailer)", ...g.discrepancies.map((d) => `- ${d}`)]
       : []),
+    ...(g.uncredited ? [
+      "",
+      "## MERGED BUT CREDITED NOWHERE",
+      ...g.uncredited.listed.map(({ taskId, fileClass, sha, subject }) => `- ${taskId} · ${fileClass} · ${sha.slice(0, 12)} · ${subject}`),
+      `Merges without a task ID by changed-file class — ${Object.entries(g.uncredited.unidentifiedByClass).map(([key, count]) => `${key} ${count}`).join(", ")}`,
+    ] : []),
     "",
     "## Failure distribution BY MAST CATEGORY (W1-T89, ratifies P18 — plan/mast-mapping.yaml)",
     mastDistributionTable(g.mast, g.priorMastCategoryCounts, g.githubUnavailable),
