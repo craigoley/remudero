@@ -25162,7 +25162,7 @@ export function refusedTwiceOverride(
 /** W1-T2981 widened this from the single `"fix-dispatch"` literal: the registry was always a
  *  DAEMON-LIFETIME seam (the freshness exit drains it), and the retro is the loop's other long await. */
 export type DetachedActionKind = "fix-dispatch" | "retro" | "auto-triage" | "ci-learning" | "measurement-cadence" | "benchmark-cohort"
-  | "light-pass-action" | "plan-task-move" | "test-probe";
+  | "light-pass-action" | "plan-task-move" | "test-probe" | "pass-upkeep";
 export type DetachedFixPhase = "admission" | "worker" | "ci-wait";
 export type DetachedFixPhaseObserver = (phase: DetachedFixPhase, wait?: { sinceMs: number; attempts: number }) => void;
 export interface DetachedFixControl {
@@ -28581,6 +28581,22 @@ const readerAgreementInFlight = new Map<string, Promise<void>>();
 export function settleReaderAgreement(ledgerPath: string): Promise<void> {
   return readerAgreementInFlight.get(ledgerPath) ?? Promise.resolve();
 }
+/** The upkeep each ledger's full passes started: the one still running, and how long each stage of the last one took. */
+const passUpkeep = new Map<string, { startedAtMs: number; work?: Promise<void>; last?: Record<string, unknown> }>();
+
+/** Starts a full pass's upkeep beside its walk. A restart releases it: the next daemon's first full pass does it again. */
+function startPassUpkeep(
+  ledgerPath: string, upkeep: (mark: SweepDeps["markPrelude"], ends: () => boolean) => Promise<boolean>, restartDecided: () => boolean,
+): void {
+  const timer = createFullPreludeTimer(({ elapsed_ms, stages, ...fields }) => {
+    passUpkeep.set(ledgerPath, { ...entry, work: undefined, last: { ...fields, upkeep_ms: elapsed_ms, upkeep_stages: stages } });
+  });
+  const entry = { startedAtMs: timer.startedAtMs, work: upkeep(timer.mark, restartDecided)
+    .then(() => undefined, (error: unknown) => timer.note({ upkeep_error: String((error as Error)?.message ?? error) }))
+    .finally(() => timer.write(false)) };
+  passUpkeep.set(ledgerPath, entry);
+  detachSweepAction(entry.work, { actionKind: "pass-upkeep", taskId: "SWEEP", startedAtMs: entry.startedAtMs });
+}
 const strikeLadderMergeBases = new Map<string, Map<string, string>>();
 
 /** Deployment deltas alone admit this full-sweep rung; elapsed time never makes a model due. */
@@ -30972,125 +30988,137 @@ async function runSweepPinned(
 
   deps.markPrelude?.("anomaly_sentinels");
   if (endsForRestart("anomaly_sentinels")) return endedEarly();
-  // ── W1-T4817 MAIN COMMIT WITH NO WORKFLOW RUN ─────────────────────────────────────────────
-  // Full passes only: a light pass fans this function out one PR at a time, and the reads below
-  // are per-pass, not per-PR. The dedupe is the ledger fold handed to the effect, so a commit already handled costs no read and is never dispatched a second time.
-  let fleetStateParts: FleetStateParts | undefined;
-  if (deps.readFleetState && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
-    try {
-      const { rows, history, parts } = await deps.readFleetState(ledgerLines);
-      fleetStateParts = parts;
-      await reconcileFleetState(rows, history, (event) => {
-        appendLine(deps.ledgerPath, { ...event, run_id: deps.runId, task_id: "SWEEP" });
-        log(event.step, event);
-      }, (gap) => {
-        appendLine(deps.ledgerPath, reconcileGapIncidentRow(gap, deps.runId));
-      });
-    } catch (error) {
-      // W1-T5996 — the refusal is right, the silence was the defect: the first refusal for a reason (its unread/unclassified path list) raises ONE incident naming the remedy; a
-      // repeat, found by fingerprint in this pass's ledger read, logs only.
-      const reason = String((error as Error)?.message ?? error);
-      log("reconcile.unreadable", { reason });
-      const fingerprint = createHash("sha256").update(reason).digest("hex");
-      if (!ledgerLines.some((e) => e.step === "incident.event" && e.name === "reconcile.unreadable" && e.fingerprint === fingerprint)) {
-        appendLine(deps.ledgerPath, reconcileUnreadableIncidentRow({ reason, fingerprint, stateDir: dirname(deps.ledgerPath) }, deps.runId));
-      }
-    }
-  } else if (!deps.readFleetState && deps.reconcileMainRunGaps && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
-    try {
-      const dispatched = await deps.reconcileMainRunGaps(mainRunGapHistoryFromLedger(ledgerLines));
-      for (const d of dispatched) {
-        appendLine(deps.ledgerPath, {
-          run_id: deps.runId,
-          task_id: "SWEEP",
-          step: MAIN_RUN_GAP_STEP,
-          commit: d.commit,
-          head: d.head,
-          ref: d.ref,
-          workflows: d.workflows,
-          failed: d.failed,
-          errors: d.errors,
+  // The upkeep below reads and repairs state that no pull request's walk uses. Answers whether a decided restart ended it.
+  const upkeep = async (mark: SweepDeps["markPrelude"], ends: (stage: string) => boolean): Promise<boolean> => {
+    // ── W1-T4817 MAIN COMMIT WITH NO WORKFLOW RUN ─────────────────────────────────────────────
+    // Full passes only: a light pass fans this function out one PR at a time, and the reads below
+    // are per-pass, not per-PR. The dedupe is the ledger fold handed to the effect, so a commit already handled costs no read and is never dispatched a second time.
+    let fleetStateParts: FleetStateParts | undefined;
+    if (deps.readFleetState && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
+      try {
+        const { rows, history, parts } = await deps.readFleetState(ledgerLines);
+        fleetStateParts = parts;
+        await reconcileFleetState(rows, history, (event) => {
+          appendLine(deps.ledgerPath, { ...event, run_id: deps.runId, task_id: "SWEEP" });
+          log(event.step, event);
+        }, (gap) => {
+          appendLine(deps.ledgerPath, reconcileGapIncidentRow(gap, deps.runId));
         });
-        log(MAIN_RUN_GAP_STEP, { commit: d.commit, head: d.head, workflows: d.workflows, failed: d.failed });
-      }
-    } catch (e) {
-      log("sweep.main_run_gap.error", { phase: "reconcile", error: String((e as Error)?.message ?? e) });
-    }
-  }
-
-  deps.markPrelude?.("fleet_state", false, fleetStateParts && { fleet_state_parts: fleetStateParts });
-  if (endsForRestart("fleet_state")) return endedEarly();
-  // Full passes only: one paced list per pass, deduped on the ledger's own run_ids.
-  if (deps.pullMutationVerdicts && deps.repairAdmissionSurface !== "light" && (deps.artifactListingDue?.("mutation_verdict") ?? true)) {
-    try {
-      const pulled = await deps.pullMutationVerdicts(mutationVerdictRunIdsFromLedger(ledgerLines));
-      for (const row of pulled) appendLine(deps.ledgerPath, row as Parameters<typeof appendLine>[1]);
-      if (pulled.length > 0) log("sweep.mutation_verdict_pull.ingested", { rows: pulled.length });
-    } catch (e) {
-      log("sweep.mutation_verdict_pull.error", { phase: "ingest", error: String((e as Error)?.message ?? e) });
-    }
-  }
-  deps.markPrelude?.("mutation_verdicts");
-  if (endsForRestart("mutation_verdicts")) return endedEarly();
-  // W1-T7853: the same full passes, deduped on the workflow runs the ledger already settled.
-  if (deps.pullFoldDebt && deps.repairAdmissionSurface !== "light" && (deps.artifactListingDue?.("fold_debt") ?? true)) {
-    try {
-      for (const row of await deps.pullFoldDebt(foldDebtRunIdsFromLedger(ledgerLines))) {
-        appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", ...row } as Parameters<typeof appendLine>[1]);
-      }
-    } catch (e) {
-      log(FOLD_DEBT_PULL_ERROR_STEP, { phase: "ingest", error: String((e as Error)?.message ?? e) });
-    }
-  }
-  if (deps.pullWorkflowAlerts && !deps.dryRun && deps.repairAdmissionSurface !== "light" &&
-      (deps.artifactListingDue?.("workflow_alert") ?? true)) await deps.pullWorkflowAlerts();
-
-  deps.markPrelude?.("fold_debt");
-  if (endsForRestart("fold_debt")) return endedEarly();
-  // W1-T4838: Full passes route categorized `no_pr` refusals to amendments and record each outcome once per run.
-  // An error or unreadable lookup leaves no row, allowing retry. W1-T12199: land waiting files even without a candidate.
-  if (deps.draftRefusalAmendments && deps.repairAdmissionSurface !== "light") {
-    try {
-      const newPathCandidates = newPathScopeRefusalCandidates(ledgerLines, readWitnessContractRevision);
-      // W1-T17680: a comment-only stale proof the opener found a verified replacement for is written here, not paged.
-      const candidates: RefusalCandidate[] = [...newPathCandidates, ...commentOnlyStaleProofCandidates(ledgerLines, now)];
-      for (const row of noPrVerdictRowsFromLedger(ledgerLines, now, REFUSAL_AMENDMENT_MAX_AGE_MS, mainTipSha)) {
-        const refusals = extractRefusal(row.reportExcerpt);
-        if (refusals.length > 0) candidates.push({ ...row, refusals });
-      }
-      {
-        for (const r of await deps.draftRefusalAmendments(candidates)) {
-          if (r.outcome === "error" || r.outcome === "lookup_unreadable") {
-            log("sweep.refusal_amendment.error", { task_id: r.taskId, error: r.error,
-              ...(r.outcome === "lookup_unreadable" ? { outcome: r.outcome, code: r.code } : {}) });
-            continue;
-          }
-          appendLine(deps.ledgerPath, {
-            run_id: deps.runId,
-            task_id: r.taskId,
-            step: REFUSAL_AMENDMENT_STEP,
-            source_run_id: r.sourceRunId,
-            outcome: r.outcome,
-            classes: r.classes,
-            ...(r.prUrl !== undefined ? { pr_url: r.prUrl } : {}),
-            ...(r.superseded ? { refused_contract_revision: r.superseded.refused, live_contract_revision: r.superseded.live } : {}),
-          });
-          log(REFUSAL_AMENDMENT_STEP, { task_id: r.taskId, outcome: r.outcome, pr_url: r.prUrl });
-          const scope = newPathCandidates.find((c) => c.runId === r.sourceRunId)?.scopeRefusal;
-          if (scope && r.prUrl) appendLine(deps.ledgerPath, {
-            step: "fix.scope_amendment", run_id: deps.runId, task_id: scope.taskId,
-            outcome: "new-path-amendment-drafted", pr_number: scope.prNumber, head_sha: scope.head,
-            paths: [...scope.paths], amendment_url: r.prUrl, contract_revision: scope.revision,
-          });
+      } catch (error) {
+        // W1-T5996 — the refusal is right, the silence was the defect: the first refusal for a reason (its unread/unclassified path list) raises ONE incident naming the remedy; a
+        // repeat, found by fingerprint in this pass's ledger read, logs only.
+        const reason = String((error as Error)?.message ?? error);
+        log("reconcile.unreadable", { reason });
+        const fingerprint = createHash("sha256").update(reason).digest("hex");
+        if (!ledgerLines.some((e) => e.step === "incident.event" && e.name === "reconcile.unreadable" && e.fingerprint === fingerprint)) {
+          appendLine(deps.ledgerPath, reconcileUnreadableIncidentRow({ reason, fingerprint, stateDir: dirname(deps.ledgerPath) }, deps.runId));
         }
       }
-    } catch (e) {
-      log("sweep.refusal_amendment.error", { error: String((e as Error)?.message ?? e) });
+    } else if (!deps.readFleetState && deps.reconcileMainRunGaps && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
+      try {
+        const dispatched = await deps.reconcileMainRunGaps(mainRunGapHistoryFromLedger(ledgerLines));
+        for (const d of dispatched) {
+          appendLine(deps.ledgerPath, {
+            run_id: deps.runId,
+            task_id: "SWEEP",
+            step: MAIN_RUN_GAP_STEP,
+            commit: d.commit,
+            head: d.head,
+            ref: d.ref,
+            workflows: d.workflows,
+            failed: d.failed,
+            errors: d.errors,
+          });
+          log(MAIN_RUN_GAP_STEP, { commit: d.commit, head: d.head, workflows: d.workflows, failed: d.failed });
+        }
+      } catch (e) {
+        log("sweep.main_run_gap.error", { phase: "reconcile", error: String((e as Error)?.message ?? e) });
+      }
     }
-  }
 
-  deps.markPrelude?.("refusal_amendments");
-  if (endsForRestart("refusal_amendments")) return endedEarly();
+    mark?.("fleet_state", false, fleetStateParts && { fleet_state_parts: fleetStateParts });
+    if (ends("fleet_state")) return true;
+    // Full passes only: one paced list per pass, deduped on the ledger's own run_ids.
+    if (deps.pullMutationVerdicts && deps.repairAdmissionSurface !== "light" && (deps.artifactListingDue?.("mutation_verdict") ?? true)) {
+      try {
+        const pulled = await deps.pullMutationVerdicts(mutationVerdictRunIdsFromLedger(ledgerLines));
+        for (const row of pulled) appendLine(deps.ledgerPath, row as Parameters<typeof appendLine>[1]);
+        if (pulled.length > 0) log("sweep.mutation_verdict_pull.ingested", { rows: pulled.length });
+      } catch (e) {
+        log("sweep.mutation_verdict_pull.error", { phase: "ingest", error: String((e as Error)?.message ?? e) });
+      }
+    }
+    mark?.("mutation_verdicts");
+    if (ends("mutation_verdicts")) return true;
+    // W1-T7853: the same full passes, deduped on the workflow runs the ledger already settled.
+    if (deps.pullFoldDebt && deps.repairAdmissionSurface !== "light" && (deps.artifactListingDue?.("fold_debt") ?? true)) {
+      try {
+        for (const row of await deps.pullFoldDebt(foldDebtRunIdsFromLedger(ledgerLines))) {
+          appendLine(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", ...row } as Parameters<typeof appendLine>[1]);
+        }
+      } catch (e) {
+        log(FOLD_DEBT_PULL_ERROR_STEP, { phase: "ingest", error: String((e as Error)?.message ?? e) });
+      }
+    }
+    if (deps.pullWorkflowAlerts && !deps.dryRun && deps.repairAdmissionSurface !== "light" &&
+        (deps.artifactListingDue?.("workflow_alert") ?? true)) await deps.pullWorkflowAlerts();
+
+    mark?.("fold_debt");
+    if (ends("fold_debt")) return true;
+    // W1-T4838: Full passes route categorized `no_pr` refusals to amendments and record each outcome once per run.
+    // An error or unreadable lookup leaves no row, allowing retry. W1-T12199: land waiting files even without a candidate.
+    if (deps.draftRefusalAmendments && deps.repairAdmissionSurface !== "light") {
+      try {
+        const newPathCandidates = newPathScopeRefusalCandidates(ledgerLines, readWitnessContractRevision);
+        // W1-T17680: a comment-only stale proof the opener found a verified replacement for is written here, not paged.
+        const candidates: RefusalCandidate[] = [...newPathCandidates, ...commentOnlyStaleProofCandidates(ledgerLines, now)];
+        for (const row of noPrVerdictRowsFromLedger(ledgerLines, now, REFUSAL_AMENDMENT_MAX_AGE_MS, mainTipSha)) {
+          const refusals = extractRefusal(row.reportExcerpt);
+          if (refusals.length > 0) candidates.push({ ...row, refusals });
+        }
+        {
+          for (const r of await deps.draftRefusalAmendments(candidates)) {
+            if (r.outcome === "error" || r.outcome === "lookup_unreadable") {
+              log("sweep.refusal_amendment.error", { task_id: r.taskId, error: r.error,
+                ...(r.outcome === "lookup_unreadable" ? { outcome: r.outcome, code: r.code } : {}) });
+              continue;
+            }
+            appendLine(deps.ledgerPath, {
+              run_id: deps.runId,
+              task_id: r.taskId,
+              step: REFUSAL_AMENDMENT_STEP,
+              source_run_id: r.sourceRunId,
+              outcome: r.outcome,
+              classes: r.classes,
+              ...(r.prUrl !== undefined ? { pr_url: r.prUrl } : {}),
+              ...(r.superseded ? { refused_contract_revision: r.superseded.refused, live_contract_revision: r.superseded.live } : {}),
+            });
+            log(REFUSAL_AMENDMENT_STEP, { task_id: r.taskId, outcome: r.outcome, pr_url: r.prUrl });
+            const scope = newPathCandidates.find((c) => c.runId === r.sourceRunId)?.scopeRefusal;
+            if (scope && r.prUrl) appendLine(deps.ledgerPath, {
+              step: "fix.scope_amendment", run_id: deps.runId, task_id: scope.taskId,
+              outcome: "new-path-amendment-drafted", pr_number: scope.prNumber, head_sha: scope.head,
+              paths: [...scope.paths], amendment_url: r.prUrl, contract_revision: scope.revision,
+            });
+          }
+        }
+      } catch (e) {
+        log("sweep.refusal_amendment.error", { error: String((e as Error)?.message ?? e) });
+      }
+    }
+
+    mark?.("refusal_amendments");
+    return ends("refusal_amendments");
+  };
+  if (deps.detachFixWait !== true || deps.dryRun || deps.repairAdmissionSurface === "light") {
+    if (await upkeep(deps.markPrelude, endsForRestart)) return endedEarly();
+  } else {
+    // A plan amendment's own checks take minutes, and every pull request used to wait for them. One upkeep runs at a time.
+    const kept = passUpkeep.get(deps.ledgerPath);
+    if (kept?.work === undefined) startPassUpkeep(deps.ledgerPath, upkeep, () => deps.continueReviewAdmissions?.restartDecided?.() === true);
+    deps.markPrelude?.("upkeep", false, kept && {
+      ...(kept.work ? { upkeep_running_ms: Math.max(0, systemClock.now() - kept.startedAtMs) } : {}), ...kept.last });
+  }
   const byDisposition = ZERO_COUNTS();
   // Filled by INDEX, never pushed — post-review actions are finalized out of pass order, so
   // `actions[i]` is the only way to keep {@link SweepSummary.actions}'s "in input order" invariant while still letting reviews run concurrently.
