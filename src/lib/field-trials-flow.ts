@@ -38,7 +38,7 @@ export type { AdoptionSelectedCell } from "./field-trials-field-note.js";
 import { joinVerifiedTaskOutcomes, type VerifiedAssignment } from "./benchmark-verified-outcome.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { quarantinedLedgerFingerprints } from "./field-trials-ledger-quarantine.js";
-import { enabledWorkerProviders, loadConfig } from "./config.js";
+import { loadConfig } from "./config.js";
 import { ghInteractiveRead } from "./github-transport.js";
 import { startInstallationTokenRefresh } from "./github-app.js";
 import { buildGuidanceFromSite, coreVerifiedOutcomeReceipts, syncFieldNoteSiteImport, VERIFIED_OUTCOME_SOURCE_REPO, type FieldNoteExport, type SiteCrossLabReviewSource,
@@ -47,12 +47,11 @@ import { decisionModelsTriageRequests, deriveDecisionModelsInput } from "./field
 import { deriveCrossLabReviewInput, readCrossLabReviewLines } from "./field-trials-cross-lab-review.js";
 import { deriveModelTrialsInput, readModelTrialRows } from "./field-trials-model-trials.js";
 import { modelTrialActive, readCodexModelTrials, readModelTrialResult, readModelTrials, type ModelTrial } from "./model-trial.js";
-import { buildModelGuidance, guidanceCopyDrafter, type GuidanceArm, type GuidanceCopyDrafter, type GuidanceGuardrails, type GuidanceUnit,
+import { buildModelGuidance, type GuidanceArm, type GuidanceCopyWriter, type GuidanceGuardrails, type GuidanceUnit,
   type ModelGuidanceInput, type ModelGuidanceResult } from "./field-trials-model-guidance.js";
 import { BAKEOFF_CANDIDATES } from "./inbox-bakeoff.js";
 import { loadMounts, mountsPath, validateMounts } from "./mounts.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
-import { renderWorkerSettings } from "./worker.js";
 import { parse as parseYaml } from "yaml";
 import { readReviewTriageLines, REVIEW_TRIAGE_ROLE, reviewTriageScores } from "./review-triage.js";
 import { BENCHMARK_PAID_PILOT_VERSION, loadPaidPilotProtocol } from "./benchmark-paid-pilot.js";
@@ -78,7 +77,7 @@ import { publicCategoryOfLane, publicGuardrailClassOf, type GuardrailSignal, typ
   type PublicGuardrailClass } from "./public-model-vocabulary.js";
 import { probeHostSecondaryUse, verifySecondaryUseReceipt, type HostSecondaryUse } from "./secondary-use-receipt.js";
 import { resolvePrivateOfflineEval, type OfflineEvalResult } from "./offline-eval-resolver.js";
-import { OPENWEIGHT_API_KEY_ENV, OpenWeightTruncatedReplyError } from "./worker-provider.js";
+import { OpenWeightTruncatedReplyError } from "./worker-provider.js";
 
 export const FIELD_TRIALS_FLOW_VERSION = "field-trials-flow-v1" as const;
 export const FIELD_TRIALS_RELEASE_VERSION = "field-trials-release-v1" as const;
@@ -1965,8 +1964,8 @@ export interface FieldTrialsCommandInput {
   readRows?: (stateDir: string) => Promise<Record<string, unknown>[]>;
   /** W1-T10832: the site import's git, stage and REST seams. */
   siteImport?: Parameters<typeof syncFieldNoteSiteImport>[1];
-  /** W1-T10878: drafts the text of a guidance card whose routing moved; absent, {@link guidanceCopyDrafter}. */
-  draftGuidanceCopy?: GuidanceCopyDrafter;
+  /** W1-T10878: writes the text of a guidance card whose routing moved; absent, the fixed sentences. */
+  writeGuidanceCopy?: GuidanceCopyWriter;
 }
 
 /**
@@ -2133,29 +2132,17 @@ export async function decisionModelsSource(args: { snapshot: Pick<FieldTrialsFlo
     } }) };
 }
 
-/** W1-T10878: the drafter of one pass, with this checkout's worker settings and the cash pin only where a cash key is present. */
-export function guidanceDrafterOf(args: { repoRoot: string; root: string; outDir: string; day: string; mount: Parameters<typeof guidanceCopyDrafter>[0]["mount"];
-  spawn?: Parameters<typeof guidanceCopyDrafter>[0]["spawn"] }): GuidanceCopyDrafter {
-  return guidanceCopyDrafter({ cwd: args.root, mount: args.mount, spawn: args.spawn,
-    // Never the release id: a run id is a private join key, and a second pass that day would then find it in its own candidate.
-    runId: `guidance-copy-${args.day}`,
-    cashReady: Boolean(process.env[OPENWEIGHT_API_KEY_ENV]) && enabledWorkerProviders(loadConfig()).includes("cash"),
-    settingsFile: () => renderWorkerSettings({ templatePath: join(args.repoRoot, "settings", "worker.json"), hooksDir: join(args.repoRoot, "hooks"),
-      outPath: join(args.outDir, "model-guidance-worker-settings.json") }) });
-}
-
 /**
  * W1-T10878: this pass's guidance candidate, from the evidence taken before the snapshot's rows were released. A candidate is
  * kept privately beside the snapshot. A private join key anywhere in it withholds it, as it refuses a release.
  */
-async function guidanceCandidate(args: { evidence: GuidanceEvidence; published: unknown; repoRoot: string; root: string; stateDir: string; outDir: string;
-  nowIso: string; privateKeys: readonly string[]; draftCopy: GuidanceCopyDrafter | undefined }): Promise<ModelGuidanceResult> {
+async function guidanceCandidate(args: { evidence: GuidanceEvidence; published: unknown; repoRoot: string; stateDir: string; outDir: string;
+  nowIso: string; privateKeys: readonly string[]; writeCopy: GuidanceCopyWriter | undefined }): Promise<ModelGuidanceResult> {
   if (args.evidence.state !== "observed") return { state: "withheld", reason: args.evidence.reason };
   const { state: _state, ...evidence } = args.evidence;
   const routing = await guidanceRouting(args.repoRoot, evidence.windowStart);
   const releaseId = `model-guidance-${evidence.windowEnd.slice(0, 10)}`;
-  const draftCopy = args.draftCopy ?? guidanceDrafterOf({ ...args, mount: routing.mounts.synthesis.inbox_draft, day: evidence.windowEnd.slice(0, 10) });
-  const result = await buildModelGuidance({ ...evidence, ...routing, releaseId, nowIso: args.nowIso, published: args.published, draftCopy,
+  const result = await buildModelGuidance({ ...evidence, ...routing, releaseId, nowIso: args.nowIso, published: args.published, writeCopy: args.writeCopy,
     arms: guidanceArms(args.repoRoot, args.stateDir, args.nowIso.slice(0, 10)) });
   if (result.state !== "candidate") return result;
   if (findPrivateReleaseKey(args.privateKeys, releaseStrings(result.guidance)) !== undefined) return { state: "withheld", reason: "private-join-key-in-guidance" };
@@ -2374,7 +2361,7 @@ export async function fieldTrialsCommand(rest: string[], build: (input: FieldTri
   const evidence = repoRoot === undefined || values.offline === true || snapshot.state === "unavailable" || (!refreshSteps && values.guidance !== true) ? undefined
     : guidanceEvidenceOrReason({ sources, github, consent, nowIso, salt: pseudonymSalt(outDir) });
   const modelGuidance = repoRoot === undefined || evidence === undefined ? undefined : (published: unknown) => guidanceCandidate({ evidence, published,
-    repoRoot, root: config.root, stateDir, outDir, nowIso, privateKeys: snapshot.privateKeys, draftCopy: input.draftGuidanceCopy });
+    repoRoot, stateDir, outDir, nowIso, privateKeys: snapshot.privateKeys, writeCopy: input.writeGuidanceCopy });
   // W1-T18832: only the snapshot needs the rows; the site import below runs for an hour and reads the ledger again.
   for (const source of sources) source.ledger = { ...source.ledger, rows: [] };
   if (lessonCatalog.lessonCatalogComplete === false) snapshot.reasons.push("learning-chain:lesson-catalog-incomplete");

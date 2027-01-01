@@ -19,7 +19,7 @@ import { ghIssueGateway, tryEscalate } from "./escalate.js";
 import { appendLedger, type LedgerLine, type LedgerWriterDeps } from "./ledger.js";
 import { promotionTaint } from "./learnings.js";
 import type { Lifecycle, LearningEntry, PromotionResult, PromotionTaintResult } from "./learnings.js";
-import { resolveMountForClass, type Mounts } from "./mounts.js";
+import type { Mounts } from "./mounts.js";
 import { isNeverWorkedVerdict } from "./never-worked.js";
 import {
   scanPlanCoherence,
@@ -31,7 +31,6 @@ import { systemClock } from "./clock.js";
 import { findExportDefinition, isExportReachable } from "./reachability.js";
 import { REPLAY_RESULT_STEP } from "./replay.js";
 import { utcWeekWindowMs } from "./time-window.js";
-import { DEFAULT_TASK_CLASS } from "./task-class.js";
 import { lintTask, MINTED_TASK_ID_RE, type LintOpts, type LintViolation } from "./task-linter.js";
 import type { QuestionEntry } from "./worker.js";
 import { renderSkillDraft, renderSkillDrafts, type SkillDraft } from "./skill-workshop.js";
@@ -41,7 +40,7 @@ import {
   type LedgerRowsForSyncResult, type LedgerUnionStreamIO,
 } from "./ledger-union.js";
 import { findTaskInCatalogs, type TaskLookupOptions, type TaskLookupResult } from "./task-lookup.js";
-import { closureByClass, guardFireCounts, renderClosureByClass, renderGuardFireCounts, type ClassClosure, type GuardFireCount } from "./retro-closure.js";
+import { closureByClass, guardFireCounts, guardZeroStreakRecord, renderClosureByClass, renderGuardFireCounts, type ClassClosure, type GuardFireCount } from "./retro-closure.js";
 
 /** Hold the retro lane through async synthesis and publication; re-query pending sync PRs after acquisition.
  * Contenders defer a tick. Reuse dead-owner lock recovery, never an expiring lease. */
@@ -645,9 +644,9 @@ export function aggregateByClass(runs: RunSummary[], shipped?: ShippedRecord[]):
   return out;
 }
 
-/** A MODEL TIER's share of this week's burn (P34 (d), W1-T250), in turns since weekly caps meter model time. */
+/** A recorded model's share of this week's burn (P34 (d), W1-T250), measured in turns. */
 export interface ModelClassWeeklyBurn {
-  /** Model tier, or `"unresolved"` when (task_type, risk) has no route: surfaced, never a crash. */
+  /** Model recorded for the run, or `"unattributed"` when model evidence is missing. */
   model: string;
   runs: number;
   turnsThisWeek: number;
@@ -657,9 +656,10 @@ export interface ModelClassWeeklyBurn {
   shareOfWeeklyBurn: number;
 }
 
-/** THIS WEEK's runs by the model each resolves to in `.remudero/mounts.yaml` (the P34 (d) join). `now` fixes
- *  the week ({@link utcWeekWindowMs}); no route reads `"unresolved"`. */
-export function aggregateWeeklyBurnByModelClass(runs: RunSummary[], mounts: Mounts, now: number): ModelClassWeeklyBurn[] {
+/** Group runs in the UTC week by their recorded model. Runs with only a start route or no model are unattributed. */
+export function aggregateWeeklyBurnByModelClass(
+  runs: RunSummary[], modelsByRun: ReadonlyMap<string, RunModelAttribution>, now: number,
+): ModelClassWeeklyBurn[] {
   const [weekStart, weekEnd] = utcWeekWindowMs(now);
   const inWeek = runs.filter((r) => {
     const ts = Date.parse(r.startTs);
@@ -667,12 +667,8 @@ export function aggregateWeeklyBurnByModelClass(runs: RunSummary[], mounts: Moun
   });
   const byModel = new Map<string, RunSummary[]>();
   for (const r of inWeek) {
-    let model: string;
-    try {
-      model = resolveMountForClass(mounts, r.type, r.risk ?? "unknown", r.taskClass ?? DEFAULT_TASK_CLASS).mount.model;
-    } catch {
-      model = "unresolved"; // no route for this run's (task_type, risk) — a config gap, surfaced not thrown
-    }
+    const attribution = modelsByRun.get(r.runId);
+    const model = attribution && attribution.source !== "run.start.mount.model" ? attribution.model : UNATTRIBUTED_MODEL;
     const arr = byModel.get(model) ?? [];
     arr.push(r);
     byModel.set(model, arr);
@@ -687,7 +683,7 @@ export function aggregateWeeklyBurnByModelClass(runs: RunSummary[], mounts: Moun
       runs: rs.length,
       turnsThisWeek: turns,
       costUsdThisWeek: round(cost),
-      shareOfWeeklyBurn: totalTurns === 0 ? 0 : round(turns / totalTurns),
+      shareOfWeeklyBurn: totalTurns === 0 ? 0 : turns / totalTurns,
     });
   }
   out.sort((a, b) => (a.model < b.model ? -1 : a.model > b.model ? 1 : 0));
@@ -704,6 +700,16 @@ export function verdictDistribution(runs: RunSummary[]): Record<string, number> 
 /** Merged runs strictly AFTER the marker ts, keyed by task (Remudero-Task trailer). */
 export function mergedSince(runs: RunSummary[], sinceTs: string | undefined): RunSummary[] {
   return runs.filter((r) => r.verdict === "merged" && (!sinceTs || r.startTs > sinceTs));
+}
+
+type CreditRow = { runId: string; prUrl?: string };
+
+function creditedKey(row: CreditRow): string {
+  return `${row.runId}|${row.prUrl ?? ""}`;
+}
+
+export function withoutCredited<T extends CreditRow>(rows: T[], keys?: ReadonlySet<string>): T[] {
+  return keys?.size ? rows.filter((row) => !keys.has(creditedKey(row))) : rows;
 }
 
 // ── W1-T51: the SHIPPED union (ledger ∪ GitHub-derived trailered merges) ──
@@ -1826,15 +1832,33 @@ function renderReconWithoutSpec(r: ReconWithoutSpec): string {
 /** PRIMARY CONTROL: caps one retro pass so an OOM retry cannot re-scope a larger window. */
 export const RETRO_MAX_RUNS_PER_PASS = 40;
 
+export function retroRunWindow(runs: RunSummary[], sinceTs?: string, runCap = RETRO_MAX_RUNS_PER_PASS) {
+  const inWindow = sinceTs ? runs.filter((run) => run.startTs > sinceTs) : runs;
+  const scoped = inWindow.length > runCap ? inWindow.slice(0, runCap) : inWindow;
+  const consumedThroughTs = scoped.at(-1)?.startTs ?? sinceTs;
+  // The next window starts strictly after the cursor. A run tied with it has this pass to publish.
+  const deferredRunIds = new Set(inWindow.slice(scoped.length)
+    .filter((run) => consumedThroughTs === undefined || run.startTs > consumedThroughTs)
+    .map((run) => run.runId));
+  return { scoped, consumedThroughTs, runsDeferred: inWindow.length - scoped.length, deferredRunIds };
+}
+
+export function retroCreditsForPass<T extends CreditRow>(
+  rows: T[], deferredRunIds: ReadonlySet<string>, creditedKeys?: ReadonlySet<string>,
+): T[] {
+  return withoutCredited(rows.filter((row) => !deferredRunIds.has(row.runId)), creditedKeys);
+}
+
 export interface RetroGather {
   sinceTs?: string;
   totalRuns: number;
   unmovedGoals?: LedgerRecord[];
   consumedThroughTs?: string;
   runsDeferred: number;
+  creditTimes: ReadonlyMap<string, number>;
   byType: TypeCalibration[];
   byClass: ClassCalibration[];
-  /** This week's burn by model tier (W1-T250), present only with `mounts`: never an empty-array zero. */
+  /** This week's burn by recorded model (W1-T250), present only with `mounts`. */
   weeklyBurnByModelClass?: ModelClassWeeklyBurn[];
   verdicts: Record<string, number>;
   mergedSince: RunSummary[];
@@ -1891,6 +1915,7 @@ export function buildGather(opts: {
   ledgerNdjson: string;
   learningsMd: string;
   sinceTs?: string;
+  creditedKeys?: ReadonlySet<string>;
   maxRunsPerPass?: number;
   learningsAtMarker?: number;
   /** GitHub gateway for the SHIPPED union (W1-T51/P9). Omit to fall back ledger-only. */
@@ -1923,16 +1948,25 @@ export function buildGather(opts: {
       `and kept ${priorRead.rows_kept} of ${priorRead.rows_read} lines read (${priorRead.bytes_read} bytes, ${priorRead.ms} ms).`
     : undefined;
   const runs = gatherRuns(records);
-  const inWindow = opts.sinceTs ? runs.filter((r) => r.startTs > opts.sinceTs!) : runs;
-  const runCap = opts.maxRunsPerPass ?? RETRO_MAX_RUNS_PER_PASS;
-  const scoped = inWindow.length > runCap ? inWindow.slice(0, runCap) : inWindow;
-  const runsDeferred = inWindow.length - scoped.length;
-  const consumedThroughTs = scoped.length > 0 ? scoped[scoped.length - 1].startTs : opts.sinceTs;
+  const { scoped, consumedThroughTs, runsDeferred, deferredRunIds } = retroRunWindow(runs, opts.sinceTs, opts.maxRunsPerPass);
   const merged = mergedSince(runs, opts.sinceTs);
   const union = opts.github
     ? shippedSince(runs, opts.sinceTs, opts.github)
     : { shipped: ledgerOnlyShipped(runs, opts.sinceTs), discrepancies: [] as string[] };
   const shipped = union.shipped;
+  const creditedKeys = opts.creditedKeys ?? new Set<string>();
+  const publishedMerged = retroCreditsForPass(merged, deferredRunIds, creditedKeys);
+  const publishedShipped = retroCreditsForPass(shipped, deferredRunIds, creditedKeys);
+  const publishedKeys = new Set([...publishedMerged, ...publishedShipped].map(creditedKey));
+  const startTimes = new Map(runs.map((run) => [run.runId, run.startTs]));
+  const creditTimes = new Map<string, number>();
+  // Carry still-live prior keys as well as newly published ones.
+  for (const row of [...merged, ...shipped]) {
+    const key = creditedKey(row);
+    if (!publishedKeys.has(key) && !creditedKeys.has(key)) continue;
+    const time = Date.parse(row.mergeTs ?? startTimes.get(row.runId) ?? "");
+    if (time > (creditTimes.get(key) ?? -Infinity)) creditTimes.set(key, time);
+  }
   const discrepancies = [...union.discrepancies, ...ledgerCreditDiscrepancies(runs, opts.sinceTs)];
   // Checked ONCE, after the union so a healthy one gets full credit; a reason means reads are untrusted (W1-T132).
   const githubUnavailable = opts.github?.unavailable?.();
@@ -1961,17 +1995,20 @@ export function buildGather(opts: {
     ...(priorLedgerRead === undefined ? {} : { priorLedgerRead }),
     consumedThroughTs,
     runsDeferred,
+    creditTimes,
     byType: aggregateByType(scoped),
     // `shipped` is ALWAYS passed: it is the more-accurate-or-equal merge count, so the per-merge
     // figures never divide by the ledger-verdict count MASTER-PLAN says undercounts by over half.
     byClass: aggregateByClass(scoped, shipped),
     // FULL `runs`, never `scoped`: "this week" is an absolute calendar window, so a fresh
     // `sinceTs` must not truncate a week in progress. Omitted entirely without a `mounts` table.
-    ...(opts.mounts ? { weeklyBurnByModelClass: aggregateWeeklyBurnByModelClass(runs, opts.mounts, opts.now ?? Date.now()) } : {}),
+    ...(opts.mounts ? {
+      weeklyBurnByModelClass: aggregateWeeklyBurnByModelClass(runs, runModelAttribution(records), opts.now ?? Date.now()),
+    } : {}),
     verdicts: verdictDistribution(scoped),
     unmovedGoals: [...new Map(records.filter((r) => ["goal.unmoved", "goal.moved", "goal.unmeasured"].includes(r.step ?? "") && typeof r.goal_id === "string").map((r) => [r.goal_id, r])).values()].filter((r) => r.step !== "goal.moved"),
-    mergedSince: merged,
-    shipped,
+    mergedSince: publishedMerged,
+    shipped: publishedShipped,
     discrepancies,
     // Mined over the SAME scoped-merged set the marker window bounds, so a finding never
     // re-surfaces for a run the marker has moved past (W1-T73).
@@ -2050,7 +2087,7 @@ export function classCalibrationTable(byClass: ClassCalibration[]): string {
   ].join("\n");
 }
 
-/** Per-model-tier weekly burn (W1-T250): is cheap work staying off the capable model's cap? */
+/** Weekly burn by recorded model (W1-T250). */
 export function modelClassWeeklyBurnTable(byModel: ModelClassWeeklyBurn[]): string {
   const rows = byModel.map(
     (m) => `| ${m.model} | ${m.runs} | ${m.turnsThisWeek} | ${(m.shareOfWeeklyBurn * 100).toFixed(1)}% | $${m.costUsdThisWeek.toFixed(3)} |`,
@@ -4345,9 +4382,22 @@ export interface RetroMarker {
   ts: string;
   learnings_count: number;
   runs_seen: number;
+  credited_keys?: string[];
   /** This cycle's `mast.byCategory` for the next trend; old markers yield no trend (W1-T89/P18). */
   mast_category_counts?: Record<string, number>;
   guard_zero_streak?: Record<string, number>;
+}
+
+export function markerForPublishedGather(gather: RetroGather, ts: string): RetroMarker {
+  const markerTime = Date.parse(ts);
+  return {
+    ts,
+    learnings_count: gather.learningsNow,
+    runs_seen: gather.totalRuns,
+    mast_category_counts: gather.mast.byCategory,
+    guard_zero_streak: guardZeroStreakRecord(gather.guardFireCounts),
+    credited_keys: [...gather.creditTimes].filter(([, time]) => time > markerTime).map(([key]) => key),
+  };
 }
 
 /** state/last-retro.json exists but will not parse. Not "absent": that would replay the consumed window and
@@ -4376,7 +4426,12 @@ export function loadMarker(path: string): RetroMarker | undefined {
     throw e;
   }
   try {
-    return JSON.parse(raw) as RetroMarker;
+    const marker = JSON.parse(raw) as RetroMarker;
+    if (marker?.credited_keys !== undefined &&
+        (!Array.isArray(marker.credited_keys) || !marker.credited_keys.every((key) => typeof key === "string"))) {
+      throw new TypeError("credited_keys must be an array of strings");
+    }
+    return marker;
   } catch (e) {
     throw new MarkerCorruptError(path, e);
   }
