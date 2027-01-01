@@ -165,8 +165,7 @@ export interface DeploymentBakeoffInput {
   /** W1-T14841: what the judge replay is keyed on beside each model's readiness digest (judge-shadow.ts judgeReplayKey):
    *  the `shadow: auto` roles and the decision reader revision. A change replays every judge-trialed model once. */
   judgeReplayKey?: string;
-  /** W1-T14841: the `shadow: auto` roles. A trialed model whose pool figures for one are older than
-   *  JUDGE_REPLAY_STALE_DAYS is replayed once more. */
+  /** The `shadow: auto` roles used to check for missing or stale pool figures. */
   judgeReplayRoles?: readonly string[];
   /** The clock, for a test; production reads the system clock. */
   clock?: Pick<Clock, "now" | "iso">;
@@ -180,8 +179,8 @@ function judgeKeyed(model: DeployedModel, replayKey: string | undefined): Deploy
   return { ...model, readinessDigest: createHash("sha256").update(`${model.readinessDigest}\u0000${replayKey}`).digest("hex") };
 }
 
-/** W1-T14841: a judge-trialed model is stale when its pool figures for an auto role are older than the bound and its
- *  last replay started before the bound too. An unreadable pool record names no model stale. */
+/** A judge-trialed model is stale when its pool figures for an auto role are missing or at least as old as the bound.
+ *  A replay started inside the bound blocks stale selection. An unreadable pool record names no model stale. */
 function staleJudgeModels(models: readonly DeployedModel[], input: DeploymentBakeoffInput, state: TrialState, nowMs: number): DeployedModel[] {
   const roles = input.judgeReplayRoles ?? [];
   if (roles.length === 0) return [];
@@ -199,7 +198,7 @@ function staleJudgeModels(models: readonly DeployedModel[], input: DeploymentBak
     if (started !== undefined && Date.parse(started) > bound) return false;
     return roles.some((role) => {
       const figures = record.replays[role]?.[id];
-      return figures !== undefined && Date.parse(figures.finishedAt) <= bound;
+      return figures === undefined || Date.parse(figures.finishedAt) <= bound;
     });
   });
 }
