@@ -979,6 +979,35 @@ test("W1-T20445 criterion 4: a clean fold saves and resumes as before", (t) => {
   assert.deepEqual(restarted.board.rows(), first.board.rows());
 });
 
+test("W1-T20631 criterion 1: a deletion during rebuild is absent from the first derived board", (t) => {
+  const w = world(t, IDS.map((id, n) => ({
+    ts: at(NOW0 - HOUR + n), step: "run.start", task_id: id, run_id: `run-${id}`, type: "implement",
+  })));
+  const { board, steps } = resuming(w, { ingestChunkRows: 2 });
+  assert.equal(board.update({ force: true }).caughtUp, false);
+  w.db.exec(`UPDATE fact SET body = json_set(body, '$.run_id', 'repaired-run'), run_id = 'repaired-run'
+    WHERE seq = (SELECT min(seq) FROM fact)`);
+  drain(board);
+  assert.equal(steps().at(-1), "read_model.board_save_failed");
+  const removed = Number(w.db.prepare("SELECT seq FROM fact WHERE run_id = 'repaired-run'").get()!.seq);
+  const firstChunk = board.update({ force: true });
+  assert.equal(firstChunk.caughtUp, false);
+  assert.equal(firstChunk.newRows, 2);
+  healBoardFacts(w, removed);
+
+  let update = board.update({ force: true });
+  for (let n = 0; !update.caughtUp && n < 1_000; n++) {
+    assert.equal(update.derived, false);
+    update = board.update({ force: true });
+  }
+  assert.equal(update.caughtUp, true);
+  assert.equal(update.derived, true);
+  assert.equal(board.rows().some((row) => row.run_id === "repaired-run"), false);
+  const cold = w.board({ codeVersion: "an independent full derive" });
+  drain(cold);
+  assert.deepEqual(readable(board), readable(cold));
+});
+
 test("W1-T20445 criterion 5: a refused board still reports the rows it derived", (t) => {
   const { board } = refusedBoard(t);
   const refusedRows = structuredClone(board.rows());

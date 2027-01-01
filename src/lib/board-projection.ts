@@ -2518,9 +2518,7 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
         readerNowMs = readers;
         releasePastWindows();
       }
-      // The revision check will refuse a rebuild crossed by a deletion. Keep that replay within the chunk budget.
-      const read = rowsDuringRebuild === undefined ? ingestCurrent : ingest;
-      const { fresh: newRows, caughtUp } = read(chunkRows, startedAt + chunkMs);
+      const { fresh: newRows, caughtUp } = ingestCurrent(chunkRows, startedAt + chunkMs);
       if (!caughtUp) return { derived: false, deferred: false, caughtUp, newRows, rederived: [], reused: 0, full: false, elapsedMs: clock.now() - startedAt };
       const now = clock.now();
       const oracleDue = lastOracleAt === undefined ? false : now - lastOracleAt >= BOARD_ORACLE_INTERVAL_MS;
