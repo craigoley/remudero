@@ -26,7 +26,3 @@ action: Remove the report's `docs/docs-index.json` index entry in a scope-author
 FINDING_DISPOSITION: criterion=1 | DISPUTED | evidence=src/lib/queue-judge-gardener.ts:857 and test/gardeners/scout-queue-judge-row-refused-unknown-id-not-a-queued-task-in-this-w1-t20216.test.ts:64
 
 Verdict: follow-up implement task named (one or more unknown-id rows after landing; before: 9, after: 1)
-
-FIX_OUTCOME: FIXED — the saved edits fix this head; name COMMIT_MESSAGE if you can.
-COMMIT_MESSAGE: docs(queue-judge): clarify unknown-id diagnosis (W1-T20586)
-PR_URL: <url>
