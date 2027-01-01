@@ -151,6 +151,8 @@ test("W1-T19822: the log says what each due renewal did, and is silent when noth
   const usage = async (renew: (dir: string) => Promise<void>) => {
     const session = openUsageProbeSession((() => ({ usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET: async () => ({}),
       return: async () => undefined })) as never, { realHome: f.realHome, platform: "linux", ...sinks,
+      // The probe's bounded wait reads a clock too: the test's own, so the wall clock passing T0 cannot change it.
+      refresh: { clock: fixedClock(T0), sleep: async () => undefined },
       earlyRefresh: () => refreshClaudeFleetCredentialEarly({ realHome: f.realHome, clock: fixedClock(T0), renew }) });
     await session.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET!();
     await session.return?.(undefined);
