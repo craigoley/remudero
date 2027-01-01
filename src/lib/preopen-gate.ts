@@ -52,7 +52,6 @@ import { spoolEscalation, withdrawSpooledEscalation } from "./host-escalation-sp
 import { LEDGER_COLD_READERS_FILE } from "./ledger-cold-readers.js";
 import { BROKEN_SUITE_STEP, hostedGateStanding, hostedSuitesWaitMs, hostGateRow, preopenGateHealth, type HostedGateStanding, type PreopenGateHealth } from "./preopen-gate-health.js";
 import { acquireInflightLock, InflightLockError, type InflightLockHandle } from "./inflight-lock.js";
-import { producerAudit, producerAuditLedgerField, PRODUCER_AUDIT_METHOD, type ProducerAudit } from "./producer-audit.js";
 import { hostedGateLedgerFields, startHostedGate, type HostedGate, type HostedGateFiles, type HostedGateRecord, type HostedGateRun, type HostedGateVerdict, type HostedSuites } from "./preopen-gate-hosted.js";
 import { HOSTED_LIMITS, type FailingSuite } from "./nearby-suites.js";
 import { worktreeBuildInfoPath } from "./typecheck-buildinfo.js";
@@ -158,8 +157,6 @@ export type PreopenGateResult = (
   progress?: GateProgress;
   /** W1-T17962: the same gate's answer from GitHub's runner. W1-T18857: `decidedBy` says whether this result is that answer. */
   hosted?: HostedGateRecord;
-  /** W1-T11257: the shadow producer audit of a measured tree; it never changes the kind or the steps. */
-  producerAudit?: ProducerAudit;
   /** W1-T20311: generated files the harness regenerated and committed before this answer. */
   regenerated?: string[];
   /** How many commit subjects the harness reworded before this answer. */
@@ -366,26 +363,12 @@ export interface PreopenGateOptions {
   runPushGate?: (cwd: string, onScanned?: (key: PushGateKeyFields) => void) => Promise<PushGateOutcome>;
   /** W1-T10267: the procfs-write census asked of the changed test files; default {@link changedProcfsWriteOffences}. */
   scanProcfsWrites?: (cwd: string) => string[];
-  /** W1-T11257: the shadow producer audit; default {@link producerAudit} when the gate runner is the harness's own. */
-  auditProducers?: (cwd: string) => Promise<ProducerAudit>;
   /** W1-T17962: where this build's hosted run goes, or undefined for a build that has none. Absent: no build has one. */
   hosted?: (cwd: string) => Promise<HostedGateRun | undefined>;
   /** W1-T18857: when a build waiting for its hosted answer asks for it; default the hosted gate's own times. */
   hostedLooks?: { firstLookMs: number; lookEveryMs: number };
   /** Where {@link PREOPEN_GATE_MODE_ENV} is read when the hosted answer could decide; default this process's own. */
   env?: NodeJS.ProcessEnv;
-}
-
-/** W1-T11257: run the shadow producer audit, recording a throw as unaudited; undefined when no audit applies. */
-async function shadowProducerAudit(worktreePath: string, deps: PreopenGateOptions): Promise<ProducerAudit | undefined> {
-  // An injected gate runner owns the whole gate; it gets the audit only when it injects one too.
-  const audit = deps.auditProducers ?? (deps.runGate ? undefined : (cwd: string) => producerAudit(cwd));
-  if (!audit) return undefined;
-  try {
-    return await audit(worktreePath);
-  } catch (error) {
-    return { audited: false, method: PRODUCER_AUDIT_METHOD, durationMs: 0, reason: `the producer audit threw: ${String((error as Error)?.message ?? error).slice(0, 160)}` };
-  }
 }
 
 /** W1-T10267: fs entry points that block when handed a procfs path (same list as the W1-T3345 census). */
@@ -1484,17 +1467,11 @@ async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions
     beside.suites = beside.gate.suites({ waitMs: beside.suitesWaitMs!, lookEveryMs: deps.hostedLooks?.lookEveryMs,
       signal: AbortSignal.any([beside.over.signal, ...(deps.signal ? [deps.signal] : [])]) });
   }
-  // W1-T11257: in shadow, recorded beside the gate's own verdict and never handed to the worker.
-  const audited = await shadowProducerAudit(worktreePath, deps);
-  const shadow = <R extends PreopenGateResult>(result: R): R => {
-    const lit = lightShadow(result);
-    return audited === undefined ? lit : { ...lit, producerAudit: audited };
-  };
   // W1-T10267: a procfs write in a changed test blocks until timeout-minutes in CI; refuse it here, before a PR opens.
   const procfs = (deps.scanProcfsWrites ?? changedProcfsWriteOffences)(worktreePath);
   if (procfs.length > 0) {
     const steps = [...(fast.kind === "fail" ? fast.failedSteps : []), `procfs-write: a test aims a write-shaped call at /proc (it blocks, use a FILE where a directory must be): ${procfs.join("; ")}`];
-    return shadow({ kind: "fail", failedSteps: steps, durationMs: fast.durationMs, ...preopenGateStepDetail(fast), ...(fast.containment ? { containment: fast.containment } : {}), ...(fast.sandboxMetrics ? { sandboxMetrics: fast.sandboxMetrics } : {}) });
+    return lightShadow({ kind: "fail", failedSteps: steps, durationMs: fast.durationMs, ...preopenGateStepDetail(fast), ...(fast.containment ? { containment: fast.containment } : {}), ...(fast.sandboxMetrics ? { sandboxMetrics: fast.sandboxMetrics } : {}) });
   }
   // W1-T9602: the same harness push gate the push leaf runs, asked now on the clean committed tree. A pass is
   // recorded and the push of that identical tree reuses it; a refusal joins the steps handed back, as push-gate.
@@ -1508,9 +1485,9 @@ async function measurePreopenGate(worktreePath: string, deps: PreopenGateOptions
     ...(asked.kind === "pass" ? { reused: asked.reused } : asked.kind === "skipped" ? { reason: asked.reason } : {}),
     ...(asked.key ? { key: asked.key } : {}),
   };
-  if (asked.kind !== "refused") return shadow({ ...fast, pushGate });
+  if (asked.kind !== "refused") return lightShadow({ ...fast, pushGate });
   const failedSteps = [...(fast.kind === "fail" ? fast.failedSteps : []), `${PUSH_GATE_STEP_NAME}: ${asked.detail}`];
-  return shadow({ kind: "fail", failedSteps, durationMs: fast.durationMs, ...preopenGateStepDetail(fast), ...(fast.containment ? { containment: fast.containment } : {}), ...(fast.sandboxMetrics ? { sandboxMetrics: fast.sandboxMetrics } : {}), pushGate });
+  return lightShadow({ kind: "fail", failedSteps, durationMs: fast.durationMs, ...preopenGateStepDetail(fast), ...(fast.containment ? { containment: fast.containment } : {}), ...(fast.sandboxMetrics ? { sandboxMetrics: fast.sandboxMetrics } : {}), pushGate });
 }
 
 /**
@@ -1645,7 +1622,6 @@ export function preopenGateLedgerFields(result: PreopenGateResult): Record<strin
     ...(result.typecheckRecovered ? { typecheck_recovered: true } : {}),
     ...(result.regenerated ? { regenerated_artifacts: result.regenerated } : {}),
     ...(result.reworded ? { reworded_commits: result.reworded } : {}),
-    ...(result.producerAudit ? { producer_audit: producerAuditLedgerField(result.producerAudit) } : {}),
     ...(push ? {
       push_gate: push.outcome,
       push_gate_ms: push.durationMs,

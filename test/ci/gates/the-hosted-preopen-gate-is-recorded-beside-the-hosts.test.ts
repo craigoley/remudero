@@ -511,11 +511,10 @@ test("W1-T17962 criterion 7: invariant:host-decides: every check the host runs t
         runGate: async () => { await settled(); calls.push("gate"); return host; },
         scanProcfsWrites: () => { calls.push("procfs"); return []; },
         runPushGate: async (_cwd, onScanned) => { calls.push("push gate"); onScanned?.(KEY); return { kind: "pass", reused: true, key: KEY }; },
-        auditProducers: async () => { calls.push("producers"); return { files: 0, flagged: [] } as never; },
       });
       const alone = await runPreopenGate("/nowhere", gateDeps(host, recorded()));
       const today = calls.splice(0);
-      assert.deepEqual([...today].sort(), ["gate", "procfs", "producers", "push gate"], "positive control: the checks were seen");
+      assert.deepEqual([...today].sort(), ["gate", "procfs", "push gate"], "positive control: the checks were seen");
       const beside = await gateBeside({ zip: (id) => zipOf(zip(id)) }, host, recorded());
       assert.deepEqual(calls, ["push gate", ...today.filter((call) => call !== "push gate")], "the same checks, the pre-push checks first and once");
       assert.equal(beside.row.hosted_outcome, "answered");
