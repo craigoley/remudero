@@ -25,7 +25,7 @@ import type { OpenPrView, SweepDeps } from "#src/lib/sweep.js";
 import { createTickReadProducer, type TickReadFacts } from "#src/lib/tick-read-worker.js";
 import { loadPlan, type Plan } from "#src/lib/plan.js";
 import { ghShim, type GhShim } from "#test/helpers/gh-shim.js";
-import { drainGhShim } from "#test/setup/gh-shim-drain.js";
+import { drainGhShim, fixtureWork } from "#test/setup/gh-shim-drain.js";
 import { removeGithubReadGap } from "#test/helpers/no-github-read-gap.js";
 import { buildSweepLightHook } from "#test/helpers/run-task-test.js";
 
@@ -88,6 +88,7 @@ function fixture() {
   const repo = `r${++fixtures}`;
   const keys = ["PATH", "RMD_GH_CACHE_HOME", "RMD_GH_TRANSPORT_FLOOR", "RMD_GH_SHARED_READ_GAP_MS"] as const;
   const oldEnv = keys.map((key) => [key, process.env[key]] as const);
+  const work = fixtureWork();
   const basePath = process.env.PATH;
   const shims: GhShim[] = [];
   process.env.RMD_GH_TRANSPORT_FLOOR = "advisory";
@@ -99,7 +100,7 @@ function fixture() {
   // Drain before `PATH` is restored, so no read reaches the real `gh`.
   // W1-T12530: a paced read waits with no call open, so `fixture` takes the pacer's gap away.
   const settle = async () => {
-    await drainGhShim(shims);
+    await drainGhShim(shims, work);
   };
   const useShim = (headSha: string): GhShim => {
     const gh = shimFor(headSha, repo);
@@ -124,10 +125,10 @@ function fixture() {
   // W1-T13709: what each pass handed the effects builder, so a test sees whether the pass merges at a list's head.
   const builds: Array<{ armImpl?: unknown }> = [];
   const hook = (openPrViews?: ReturnType<typeof servedOpenPrViews>) =>
-    buildSweepLightHook("o", repo, { root } as never, effects.ledgerPath, "T12236", NO_PLAN,
+    work.wrap(buildSweepLightHook("o", repo, { root } as never, effects.ledgerPath, "T12236", NO_PLAN,
       (step, extra) => { logs.push({ step, ...extra }); }, undefined, () => false, () => NO_PLAN, undefined, undefined,
       { effects: (built) => { builds.push(built); return effects; }, readCompare: async () => ({ ahead_by: 0, files: [] }),
-        ...(openPrViews ? { openPrViews } : {}) });
+        ...(openPrViews ? { openPrViews } : {}) }));
   const timing = () => logs.filter((row) => row.step === "sweep_light.pre_review_timing");
   const storePath = join(root, "state", "cache", "plan-filing-files.json");
   return { root, repo, logs, posted, rows, hook, timing, storePath, useShim, effects, builds,

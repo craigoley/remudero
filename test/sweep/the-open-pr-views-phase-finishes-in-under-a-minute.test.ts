@@ -18,7 +18,7 @@ import {
   buildOpenPrViewsAsync, createOpenPrStageReuse, fetchOpenPrsWithPostedIdsAsync, type OpenPrStageReuse,
 } from "#src/lib/tick-read-worker.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
-import { drainGhShim } from "#test/setup/gh-shim-drain.js";
+import { drainGhShim, fixtureWork } from "#test/setup/gh-shim-drain.js";
 import { removeGithubReadGap } from "#test/helpers/no-github-read-gap.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { buildSweepLightHook } from "#test/helpers/run-task-test.js";
@@ -159,10 +159,11 @@ test("W1-T12530 criterion 1: the light pass timing row names the time of each vi
     escalate: () => assert.fail("unexpected escalation"),
     readLiveState: (p) => ({ ok: true, state: "OPEN", headSha: p.headSha }), rereadPrAtAct: async (p) => p,
   };
+  const work = fixtureWork();
   try {
-    const hook = buildSweepLightHook("o", repo, { root } as never, effects.ledgerPath, "T12530", NO_PLAN,
+    const hook = work.wrap(buildSweepLightHook("o", repo, { root } as never, effects.ledgerPath, "T12530", NO_PLAN,
       (step, extra) => { logs.push({ step, ...extra }); }, undefined, () => false, () => NO_PLAN, undefined, undefined,
-      { effects: () => effects, readCompare: async () => ({ ahead_by: 0, files: [] }) });
+      { effects: () => effects, readCompare: async () => ({ ahead_by: 0, files: [] }) }));
     await hook({ reviewOnly: true, scope: "idle" });
     const timing = logs.filter((row) => row.step === "sweep_light.pre_review_timing");
     assert.equal(timing.length, 1, JSON.stringify(logs.filter((row) => String(row.step).includes("error"))));
@@ -177,7 +178,7 @@ test("W1-T12530 criterion 1: the light pass timing row names the time of each vi
   } finally {
     // A posted review frees a lane, and its refill reads the views after the hook returns. A read can
     // wait with no `gh` call open, so drain the shim before PATH is restored.
-    await drainGhShim(gh);
+    await drainGhShim(gh, work);
     restoreReadGap();
     for (const [key, value] of oldEnv) {
       if (value === undefined) delete process.env[key]; else process.env[key] = value;

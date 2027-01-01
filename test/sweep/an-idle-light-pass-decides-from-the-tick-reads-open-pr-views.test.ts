@@ -12,7 +12,7 @@ import { reviewInputDigest } from "#src/lib/review.js";
 import type { BuildSweepEffectsDeps, LiveStateResult, SweepDeps } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim, type GhShim } from "#test/helpers/gh-shim.js";
-import { drainGhShim } from "#test/setup/gh-shim-drain.js";
+import { drainGhShim, fixtureWork } from "#test/setup/gh-shim-drain.js";
 import { buildSweepLightHook } from "#test/helpers/run-task-test.js";
 import { TICK_READ_MAX_AGE_MS, freshReadGeneration, type ReadGeneration } from "#src/lib/read-plane.js";
 import type { LightPassScope } from "#src/lib/daemon.js";
@@ -71,6 +71,7 @@ function hookFixture(ownPr: OpenPrView) {
   ], { kind: "t13709" });
   const keys = ["PATH", "RMD_GH_CACHE_HOME", "RMD_GH_TRANSPORT_FLOOR", "RMD_GH_SHARED_READ_GAP_MS", LIVE_WRITE_OVERRIDE_ENV] as const;
   const oldEnv = keys.map((key) => [key, process.env[key]] as const);
+  const work = fixtureWork();
   process.env.PATH = `${gh.dir}:${process.env.PATH}`;
   process.env.RMD_GH_CACHE_HOME = join(root, "gh-cache");
   process.env.RMD_GH_TRANSPORT_FLOOR = "advisory";
@@ -101,15 +102,15 @@ function hookFixture(ownPr: OpenPrView) {
     clock: { now: () => STARTED_AT + 30 },
     pacer: createGhCallPacer({ minGapMs: 0, rateLimitGapMs: 0, sleep: async () => {} }),
   };
-  const hook = buildSweepLightHook("o", repo, { root } as never, effects.ledgerPath, "T13709", { tasks: [], byId: new Map() },
+  const hook = work.wrap(buildSweepLightHook("o", repo, { root } as never, effects.ledgerPath, "T13709", { tasks: [], byId: new Map() },
     (step, extra = {}) => { logs.push({ step, ...extra }); }, undefined, () => false, () => ({ tasks: [], byId: new Map() }),
-    undefined, undefined, io);
+    undefined, undefined, io));
   return { effects, effectsDeps, gh, hook, live, logs, posted, rows,
     serve(views: OpenPrView[], readStartedAtMs: number) {
       served = Object.assign(Promise.resolve(structuredClone(views)), { servedReadStartedAtMs: readStartedAtMs });
     },
     async cleanup() {
-      await drainGhShim(gh);
+      await drainGhShim(gh, work);
       for (const [key, value] of oldEnv) {
         if (value === undefined) delete process.env[key]; else process.env[key] = value;
       }
