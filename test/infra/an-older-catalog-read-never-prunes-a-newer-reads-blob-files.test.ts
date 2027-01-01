@@ -81,7 +81,10 @@ test("W1-T14240 criterion 1: an older read that finishes last leaves the newer r
   await atClosingRef;
 
   const newerBlob = up.commit("OPS-T2");
-  assert.equal((await readOpsCatalogSnapshotAsync(target, up.instance().api, { stateDir: state })).outcome, "ok");
+  // The reads overlap: the older read's blob is dated while the newer read runs, so that read's prune leaves it too.
+  // Left undated, its survival turned on how soon after the write the newer read began.
+  const newer = up.instance(async () => { const now = new Date(); fs.utimesSync(join(dir, olderBlob), now, now); });
+  assert.equal((await readOpsCatalogSnapshotAsync(target, newer.api, { stateDir: state })).outcome, "ok");
   const inFlight = tempName(newerBlob);
   fs.writeFileSync(join(dir, inFlight), "half");
   release();
