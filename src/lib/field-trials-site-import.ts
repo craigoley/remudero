@@ -180,7 +180,7 @@ async function shipGuidance(siteDir: string, workDir: string, build: NonNullable
       const cleaned = await runGit(args, siteDir);
       if (cleaned.status !== 0) return { state: "not-written", reason: `git-${args[0]}-failed: ${cleaned.stderr.trim()}` };
     }
-    // Proven before the build, so a pass that cannot write asks for no draft.
+    // Proven before the build, so a pass that cannot write builds nothing.
     const proof = await (deps.writeProof ?? appWriteProof())(`${SITE_IMPORT_OWNER}/${SITE_IMPORT_REPO}`);
     if (!proof.ok) return { state: "not-written", reason: `site-grant-missing: ${proof.reason}` };
     const fetch = deps.fetch ?? siteTokenFetch(proof.token);
@@ -251,7 +251,7 @@ async function siteAccepted(guidance: ModelGuidance, siteDir: string, stage: (gu
 /** The PR body's account of the guidance: what moved, model by model, so the owner reviews exactly that. */
 function modelGuidanceLines(outcomes: readonly GuidanceCopyOutcome[]): string {
   return `### Text by model\n${outcomes.map(({ modelId, copy, reason }) => `- ${modelId}: ${copy === "carried" ? "copy carried"
-    : copy === "redrafted" ? "copy redrafted (new card, or its status or categories changed)"
+    : copy === "written" ? "copy written from the fixed sentences (new card, or its status or categories changed)"
     : reason?.startsWith("copy-lint") ? "card withheld (copy failed lint)" : "card withheld (no copy or public name)"}\n`).join("")}`;
 }
 
