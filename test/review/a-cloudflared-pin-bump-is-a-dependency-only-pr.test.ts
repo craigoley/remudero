@@ -2,8 +2,13 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 
 import { isDependencyDeclarationPath, offendingFiles } from "#src/lib/dep-review.js";
+import { isDependencyDeclarationPath as isSharedDependencyDeclarationPath } from "#src/lib/head-shapes.js";
 // @ts-expect-error The executable gate is an .mjs module outside tsconfig.
 import { evaluateHeadIdentityGate, isDependencyDeclarationPath as isHeadDependencyDeclarationPath } from "#scripts/head-identity-gate.mjs";
+
+test("W1-T20592 criterion 1: dep-review exports the predicate that the head gate calls", () => {
+  assert.strictEqual(isDependencyDeclarationPath, isSharedDependencyDeclarationPath);
+});
 
 test("dependency review and the head gate agree on the existing declaration boundary", () => {
   for (const path of ["deploy/package.json", "deploy/package-lock.json", "deploy/Dockerfile", ".nvmrc", "package.json", "packages/api-client/package.json"]) {

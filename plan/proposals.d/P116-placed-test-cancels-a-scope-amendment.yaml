@@ -1,0 +1,22 @@
+# P116 — minted by R174 (RETRO-1798828485786). Highest prior id was P115, minted in the same pass; P114 before it.
+# A review bounds an ops task's diff by the files its record declared at the merge base. When that refuses a path, `boundingOpsScope`
+# (src/cli/commands/review.ts) may use the record on ops main instead, which is how a merged scope amendment reaches an open PR. It does so only when
+# the current record lists every changed path.
+# The defect: a new test in the folder the placement rule gives is allowed without being listed, but that rule (`opsScopeAdmission`) runs after the
+# scope has been chosen. One such test makes the current record look too narrow, the old record is kept, and the amended paths are refused.
+# R174 evidence:
+#   - run at 536f44b1c7 with the real `canonicalScopeRefusal`: an amended scope of two files passes their diff, and refuses the same diff plus one new test;
+#   - W1-T18624 (#26053): its 14:59Z fix round on 2027-01-01 found its amendment merged and still without effect, and named this cause. Its branch then
+#     merged main at 16:36Z and moved test coverage into another file at 17:04Z. The PR has not merged at this base.
+# Cost: the refusal asks for a separate scope amendment, which has already been merged, so a worker that obeys it can make no progress.
+# Remedy: subtract the admitted test paths before asking whether the current record covers the diff. W1-T17883 requires the placement rule to read the
+# files that bound the diff and never the current record's, so the repair must keep that order for the decision itself.
+# Distinct from P63 (the remedy is outside the task's scope): here the remedy was granted and is ignored. Distinct from P98 (a branch behind main):
+# the amendment is on ops main, and this function exists so that the branch does not have to catch up.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
+# identifier is a proposed name, so a remedy shipped under another name must update this record.
+id: P116
+title: 'A merged scope amendment is ignored when the diff also holds a correctly placed test'
+status: open
+falsifier: 'grep: placedTestsBeforeBound in src/cli/commands/review.ts'
+source: 'R174 mint; W1-T18624 fix round on #26053'

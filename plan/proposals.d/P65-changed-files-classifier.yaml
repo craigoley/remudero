@@ -5,6 +5,12 @@
 # Its CHANGED-FILES CLASSIFIER is the one release condition of the mount-table freeze.
 # R160 to R173: in every cycle, merges that name a task were in neither ship list, from 1 (R171, R172) to 57 (R161) of them. MASTER-PLAN's SHIPPED
 # log names each one under `neither list`, and git holds the per-cycle readings. R173 adds two: W1-T20543 #26029 and W1-T20544 #26030.
+# Settled by W1-T20251 (#26079). R174 is the first gather with the list: 16 merges that name a task, 11 of them task builds and 5 retro plan-syncs, plus 29
+# that name none (26 code, 3 plan-only). R174 recounted the 29 from git and agrees. Five of the 11 builds were new to the SHIPPED log. This ends the
+# mount freeze. Two limits remain. The list compares task ids, so a second merge of a credited task is not shown. And it can name a merge an earlier
+# retro credited: W1-T10736 (#25943) is in R171's ships, and its run has probably left the ledger's reach (P108).
+# R175: the list names two more merges that a retro had credited, W1-T11158 (R173) and W1-T11143 (R174). Both merged after this marker, from runs that
+# started at 23:04Z and 23:05Z on 12-31, before the oldest run the ledger still reaches. `uncreditedMergesSince` knows only the ships it can still see.
 id: P65
 title: 'Classify merges by changed files, because the run lane is no longer the whole shipping surface'
 status: adopted

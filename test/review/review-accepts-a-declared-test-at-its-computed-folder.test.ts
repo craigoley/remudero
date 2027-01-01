@@ -43,22 +43,26 @@ const recordOf = (criteria: typeof CRITERIA, files: readonly string[]) => `- id:
 ${criteria.map(({ claim, proof }) => `    - claim: ${claim}\n      proof: "${proof}"\n`).join("")}`;
 const RECORD = recordOf(CRITERIA, ["src/a.ts", SKETCH]);
 
-/** The ops catalog's GitHub API: the one record above, on main and in its history. */
-function opsApi(record: string) {
+/** The ops catalog's GitHub API: `record` on main, and `filed` in its history as of the PR's merge base. */
+function opsApi(record: string, filed = record) {
   const base = "repos/fixture-private/ops-17883";
   const hash = (value: string) => createHash("sha1").update(value).digest("hex");
-  const [commit, tree, plan] = [hash("commit"), hash("tree"), hash("plan")];
-  const blob = hash(`blob ${Buffer.byteLength(record)}\0${record}`);
-  const answers: Record<string, unknown> = {
-    [base]: { id: 42, full_name: "fixture-private/ops-17883", default_branch: "main" },
-    [`${base}/git/ref/heads/main`]: { object: { type: "commit", sha: commit } },
-    [`${base}/git/commits/${commit}`]: { sha: commit, tree: { sha: tree } },
-    [`${base}/git/trees/${tree}`]: { sha: tree, truncated: false, tree: [{ path: "plan", sha: plan, type: "tree", mode: "040000" }] },
-    [`${base}/git/trees/${plan}`]: { sha: plan, truncated: false, tree: [{ path: "tasks.yaml", sha: blob, type: "blob", mode: "100644" }] },
-    [`${base}/git/blobs/${blob}`]: { sha: blob, encoding: "base64", size: Buffer.byteLength(record), content: Buffer.from(record).toString("base64") },
+  const answers: Record<string, unknown> = { [base]: { id: 42, full_name: "fixture-private/ops-17883", default_branch: "main" } };
+  const commitOf = (text: string): string => {
+    const [commit, tree, plan] = [hash(`commit ${text}`), hash(`tree ${text}`), hash(`plan ${text}`)];
+    const blob = hash(`blob ${Buffer.byteLength(text)}\0${text}`);
+    Object.assign(answers, {
+      [`${base}/git/commits/${commit}`]: { sha: commit, tree: { sha: tree } },
+      [`${base}/git/trees/${tree}`]: { sha: tree, truncated: false, tree: [{ path: "plan", sha: plan, type: "tree", mode: "040000" }] },
+      [`${base}/git/trees/${plan}`]: { sha: plan, truncated: false, tree: [{ path: "tasks.yaml", sha: blob, type: "blob", mode: "100644" }] },
+      [`${base}/git/blobs/${blob}`]: { sha: blob, encoding: "base64", size: Buffer.byteLength(text), content: Buffer.from(text).toString("base64") },
+    });
+    return commit;
   };
+  answers[`${base}/git/ref/heads/main`] = { object: { type: "commit", sha: commitOf(record) } };
+  const filedCommit = commitOf(filed);
   return async (path: string): Promise<unknown> => {
-    if (path.startsWith(`${base}/commits?`)) return [{ sha: commit }];
+    if (path.startsWith(`${base}/commits?`)) return [{ sha: filedCommit }];
     assert.ok(path in answers, `unexpected ops catalog read: ${path}`);
     return answers[path];
   };
@@ -96,7 +100,7 @@ function ship(t: TestContext, added: (folder: string) => Record<string, string>)
   return { root, dir: clone.dir, git: (...args) => clone.git(...args), folder, diff: `${clone.git("diff", "origin/main...HEAD")}\n` };
 }
 
-async function review(t: TestContext, shipped: Shipped, record = RECORD) {
+async function review(t: TestContext, shipped: Shipped, record = RECORD, filed = record) {
   const { root } = shipped, head = shipped.git("rev-parse", "HEAD").trim(), prUrl = "https://github.com/fixture/subject/pull/42";
   writeFileSync(join(root, "state", "plan-destination.json"), JSON.stringify({ repository: "fixture-private/ops-17883", kinds: [] }));
   const view = { number: 42, state: "open", merged: false, html_url: prUrl, body: `Remudero-Task: ${TASK}`,
@@ -121,7 +125,7 @@ async function review(t: TestContext, shipped: Shipped, record = RECORD) {
     await reviewCommand(host, "42", ["--repo", "subject"], {
       loadConfig: () => ({ root }) as never,
       resolveOwnerRepo: () => ({ owner: "fixture", repo: "controller" }), fetchView: () => view,
-      fetchHead: () => {}, taskLookup: { api: opsApi(record) },
+      fetchHead: () => {}, taskLookup: { api: opsApi(record, filed) },
       materialize: () => ({ worktreePath: shipped.dir }) as never,
       withMaterialized: async (_path, _repo, body) => body(), buildBaseProof: async () => undefined as never,
       reviewerCodeFreshness: () => ({ status: "unreadable", reason: "fixture has no deployment identity" }),
@@ -219,4 +223,37 @@ test("W1-T19000: an existing test that a build edits to hold the proof title is 
   assert.equal(state, "failure");
   assert.equal(scope.length, 1);
   assert.ok(scope[0]!.includes(`"${path}"`), scope[0]);
+});
+
+/** W1-T20655: core #26127. The record was corrected to declare the refused source file, and the diff also holds the task's own test
+ *  in its computed folder. The corrected record leaves that path out, as the filed one did, and both admit it by rule. */
+const ADDED = "src/undeclared.ts", OTHER = "src/other.ts";
+const SOURCE = { [ADDED]: "export const extra = 1;\n" };
+const corrected = recordOf(CRITERIA, ["src/a.ts", SKETCH, ADDED]);
+
+test("W1-T20655 criterion 1: a corrected record counts at once when the only path it leaves out is a test the review admits by its own rules", async t => {
+  const placed = await review(t, ship(t, (folder) => ({ [`test/${folder}/${NAME}`]: BODY, ...SOURCE })), corrected, RECORD);
+  assert.deepEqual(placed.scope, [], "the declared test in its computed folder");
+  assert.equal(placed.state, "success", placed.said);
+  assert.ok(placed.said.includes(`bounded by the corrected record on ops main, which now declares ${ADDED}`), placed.said);
+
+  const titled = await review(t, ship(t, () => ({ "test/feature/names-its-proof.test.ts": titledTest(TITLE), ...SOURCE })),
+    TITLED.replace("files: [src/a.ts]", `files: [src/a.ts, ${ADDED}]`), TITLED);
+  assert.deepEqual(titled.scope, [], "a new test that declares the title of the task's own proof");
+});
+
+test("W1-T20655 criterion 2: invariant:an-unadmitted-path-still-refuses — a path neither record declares nor a rule admits keeps the filed record in charge", async t => {
+  const extra = await review(t, ship(t, (folder) => ({ [`test/${folder}/${NAME}`]: BODY, ...SOURCE, [OTHER]: "export const other = 1;\n" })), corrected, RECORD);
+  assert.equal(extra.state, "failure");
+  assert.deepEqual(extra.scope, [`canonical-task-scope-exceeded: ${TASK} changes paths outside its merge-base scope: "${OTHER}", "${ADDED}". ` +
+    "Merge a separate scope amendment before changing those paths."]);
+
+  const misplaced = await review(t, ship(t, () => ({ [`test/not-the-computed-folder/${NAME}`]: BODY, ...SOURCE })), corrected, RECORD);
+  assert.equal(misplaced.state, "failure");
+  assert.equal(misplaced.scope.length, 1);
+  for (const path of [ADDED, `test/not-the-computed-folder/${NAME}`]) assert.ok(misplaced.scope[0]!.includes(`"${path}"`), misplaced.scope[0]);
+
+  const uncorrected = await review(t, ship(t, (folder) => ({ [`test/${folder}/${NAME}`]: BODY, ...SOURCE })));
+  assert.equal(uncorrected.scope.length, 1, "no correction was made");
+  assert.ok(!uncorrected.said.includes("bounded by the corrected record"), uncorrected.said);
 });

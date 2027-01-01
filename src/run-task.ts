@@ -1668,6 +1668,7 @@ import {
   riskJudgePlanContextDigest,
   riskJudgePlanContextDigestFor,
   riskJudgeSpendCollector,
+  CHECKS_STILL_RUNNING,
   type RiskJudgeChangedFile,
   type RiskJudgeChangeView,
   type RiskJudgeInput,
@@ -3247,7 +3248,7 @@ export function handedOffHeadRiskJudge(
       input: {
         change: { description: `${task?.title ?? `PR #${pr.prNumber}`} — ${pr.prUrl}`, files: task?.files },
         gatesState: { review_state: pr.reviewState, owner: "sweep (handed-off head)",
-          checks_state: pr.checksState === "pending" ? "still running; this head merges only if every required check passes" : pr.checksState },
+          checks_state: pr.checksState === "pending" ? CHECKS_STILL_RUNNING : pr.checksState },
         planContext: riskJudgePlanContext(pr.taskId, task),
         planContextDigest: riskJudgePlanContextDigest(task),
         ...(measurement === undefined ? {} : { measurement }),

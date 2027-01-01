@@ -3,37 +3,9 @@
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # Remedy (moved from DEBT (4) by R161): give the retro lane a per-run key.
-# R123: RETRO-1796846393296 refused on #18670; R122's plan-sync #20644 is in neither ship list; TRIAGE-evidence-
-# coverage-inbox-draft-served-model refused on #10932 24 times.
-# R129: R128's plan-sync #22829 merged under `chore(plan): regenerate docs/ORIENTATION.md` and is in neither ship
-# list, the eleventh in a row. Eight RETRO runs are refused against #18670 (branch run-RETRO-1794737755052), and
-# retro closure reads 0 of 8 attempts.
-# R130: R129's plan-sync #23583 merged 2026-12-24T00:28Z under `chore(plan): regenerate docs/ORIENTATION.md`, the
-# twelfth in a row, and is in neither ship list; eight RETRO runs, R129's among them, are refused against #18670.
-# The marker (2026-12-23T02:56Z) therefore precedes R129's merged sync, and the window re-reads R129's (see P70).
-# R131: R130's plan-sync #23605 merged 2026-12-24T02:59Z under the orientation subject, the thirteenth in a row, and is
-# in neither ship list; five RETRO runs, R130's among them, are refused against #18670.
-# R132: R131's plan-sync #23626 merged 2026-12-24T04:16Z under the orientation subject, the fourteenth in a row, and is
-# in neither ship list; R130's and R131's RETRO runs are both refused against #18670.
-# R133: R132's plan-sync #23668 merged 2026-12-24T08:48Z under the orientation subject, the fifteenth in a row, and is
-# in neither ship list; R132's RETRO run is refused against #18670.
-# R134: R133's plan-sync #23722 merged 12-24T13:05Z under `chore(plan): regenerate docs/ORIENTATION.md`, the sixteenth
-# in a row, in neither ship list; R133's RETRO run is refused against #18670.
-# R138: the marker (2026-12-25T10:24Z) precedes R137's plan-sync (#23997, 12:54Z, the twentieth under
-# `chore(plan): regenerate docs/ORIENTATION.md`) by 2.5 hours; R137's RETRO run is refused against #18670, and
-# TRIAGE-evidence-coverage-review-cost is refused against #11574 (branch run-TRIAGE-evidence-coverage-review-cost-1791951528040).
-# R160: R159's plan-sync #25196 merged 2026-12-28T21:18Z under `chore(plan): regenerate docs/ORIENTATION.md`, in neither
-# ship list; three RETRO runs are refused against #18670 and two TRIAGE runs against #11574 again.
-# R161: R160's plan-sync #25252 merged 2026-12-29T00:52Z in no ship list, and RETRO-1798542763223 is refused against
-# #18670.
-# R162: R161's plan-sync #25421 merged 2026-12-29T17:55Z in no ship list, and RETRO-1798559312732 is refused against #18670.
-# R163: R162's plan-sync #25523 merged 2026-12-30T02:34Z in no ship list, and RETRO-1798592151776 is refused against #18670.
-# R164: R163's plan-sync #25534 merged 2026-12-30T03:44Z in no ship list, and three retro runs (RETRO-1798592151776, RETRO-1798600121109,
-# RETRO-1798624640897) are refused against #18670.
-# R166: R165's plan-sync #25684 merged 2026-12-30T19:13Z in no ship list, and four retro runs (RETRO-1798624640897, RETRO-1798651032746,
-# RETRO-1798654660982, RETRO-1798674284483) are refused against #18670.
-# R167: R166's plan-sync #25757 merged 2026-12-31T06:05Z in no ship list, and five retro runs (RETRO-1798651032746, RETRO-1798654660982,
-# RETRO-1798674284483, RETRO-1798691056453, RETRO-1798715081652) are refused against #18670.
+# R123 to R174: every cycle reads the same. Each retro's plan-sync merges under `chore(plan): regenerate docs/ORIENTATION.md` and is in no ship list, and
+# its run is refused against #18670 (branch run-RETRO-1794737755052), the one merged PR the shared key finds. Triage runs are refused the same way against
+# #10932 and #11574. Retro closure reads 0 merged of 8 attempts in R129 and 0 of 4 in R174. Git holds the per-cycle readings.
 id: P69
 title: 'A lane whose runs share one task key cannot be credited, and the retro lane is that lane'
 status: open

@@ -8,6 +8,7 @@
 # R173: the first half is seen working: none of the 38 ships comes from a run past the cap. 36 of them repeat, because the marker R172 wrote came from a
 # process older than the repair and held no keys. R174 should list none of these 38. It can still list up to 20 ships that R171 and R172 logged from runs
 # started after R173's cap, because this pass did not list them. If any of the 38 returns, the second half of the repair failed.
+# R174: the second half works too. None of R173's 38 ships came back, and the 20 repeats are exactly the 20 forecast above.
 # P113 is a side effect of this repair.
 id: P70
 title: 'A credit log selected by reconciliation time re-emits old merges'

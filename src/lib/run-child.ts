@@ -280,7 +280,7 @@ export function pruneTerminalRunDirs(stateRoot: string, prefix: string, keep: nu
   return removed;
 }
 
-/** Asks for an engine cut from this process's own code when the newest engine lags main; never awaited by a spawn. */
+/** Asks for an engine cut from this process's own code when none exists or the newest lags main; never awaited by a spawn. */
 export type EngineRefresh = (input: { stateRoot: string; root: string }, lag: EngineRefreshLag, log: Log) => Promise<void> | undefined;
 /** This package's root, from src/lib or the dist/child-entries bundle alike (child-entry-argv.ts's OWN_TREE). */
 const OWN_TREE = fileURLToPath(new URL("../../", import.meta.url));
@@ -313,7 +313,7 @@ export interface RunChildProbeInput {
 }
 
 export interface RunChildProbePorts {
-  /** Asked when the newest engine lags main; default {@link refreshEngineOnLag}. */
+  /** Asked when no engine exists or the newest lags main; default {@link refreshEngineOnLag}. */
   refreshEngine?: EngineRefresh;
   /** `sweep.runChild.mode`; the default reads this installation's policy.yaml. */
   readMode?: () => RunChildMode;
@@ -363,6 +363,21 @@ export async function mainTipSha(repoDir: string): Promise<string> {
   } catch (error) {
     throw new Error(`origin/main tip unreadable: ${reasonOf(error)}`);
   }
+}
+
+async function askForFirstEngine(
+  input: Pick<RunChildProbeInput, "stateRoot" | "root" | "repoDir">,
+  ports: Pick<RunChildProbePorts, "mainSha" | "refreshEngine">,
+  log: Log,
+): Promise<void> {
+  let mainSha: string;
+  try {
+    mainSha = (await (ports.mainSha ?? mainTipSha)(input.repoDir)).trim();
+  } catch (error) {
+    void error; // Without main's tip there is no refresh to request, and the empty-engine reason still applies.
+    return;
+  }
+  askForCurrentEngine(ports.refreshEngine, input, undefined, mainSha, log);
 }
 
 function sanitiseId(id: string): string {
@@ -451,7 +466,10 @@ export async function startRunChildProbe(input: RunChildProbeInput, seams: RunCh
   const nodeArgs = childHeapPolicyArgs();
   const runId = `probe-${sanitiseId(input.taskId)}-${clock()}-${randomBytes(2).toString("hex")}`;
   try {
-    if (listEngines(input.stateRoot).length === 0) return skip("no engine tree has been built yet");
+    if (listEngines(input.stateRoot).length === 0) {
+      await askForFirstEngine(input, seams, log);
+      return skip("no engine tree has been built yet");
+    }
     let mainSha: string;
     try {
       mainSha = (await (seams.mainSha ?? mainTipSha)(input.repoDir)).trim();
@@ -713,7 +731,7 @@ export interface RunChildPending {
 }
 
 export interface SpawnRunChildPorts {
-  /** Asked when the newest engine lags main; default {@link refreshEngineOnLag}. */
+  /** Asked when no engine exists or the newest lags main; default {@link refreshEngineOnLag}. */
   refreshEngine?: EngineRefresh;
   mainSha?: (repoDir: string) => Promise<string>;
   engine?: Pick<NewestEngineOptions, "git" | "isCurrent">;
@@ -1042,7 +1060,10 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
   let startTicks: string | undefined;
   try {
     options.selectedRegistryIntent = await qualifySelectedRegistryIntent(options.selectedRegistryIntent);
-    if (listEngines(input.stateRoot).length === 0) return unavailable("no engine tree has been built yet");
+    if (listEngines(input.stateRoot).length === 0) {
+      await askForFirstEngine(input, ports, log);
+      return unavailable("no engine tree has been built yet");
+    }
     const chooseEngine = async (): Promise<EngineRef | undefined> => {
       const mainSha = (await (ports.mainSha ?? mainTipSha)(input.repoDir)).trim();
       const newest = await newestCurrentEngine(input.stateRoot, mainSha, { repoDir: input.repoDir, log, ...ports.engine });
