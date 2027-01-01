@@ -29362,6 +29362,15 @@ function recordedRecoveryGate(records: ReadRecoveries, record: RecordedRecovery,
   const gate = recoveryEscalationGate(record, nowMs);
   // An unidentified opening makes ownership unreliable, but the intact record and receipt history still fence paging.
   if (records.unidentifiedOpening && !record.terminal) return { kind: "escalate" };
+  const wake_at = record.opened?.wake_at;
+  if (gate.kind === "defer" && !gate.acted && !gate.delivered && record.woke && wake_at && gate.deadline_at) {
+    const wake = recoveryTransition(record.key, { step: "pr.recovery.woke", at: record.woke.at }, wake_at);
+    const attempts = [...(record.operations?.values() ?? [])].filter(receipt =>
+      receipt.transition_id === wake.transition_id && receipt.action === "update-branch");
+    if (attempts.length && attempts.every(receipt => receipt.phase === "stale" || receipt.phase === "unobservable")) {
+      return { kind: "wake", owner: gate.owner, action: record.opened!.action, wake_at, deadline_at: gate.deadline_at };
+    }
+  }
   return gate;
 }
 
@@ -29585,7 +29594,7 @@ async function runSweepPinned(
           }
           const wake = recoveryTransition(key, { step: "pr.recovery.woke", at: clockFromMillisFn(() => at).iso(),
             action: gate.action, deadline_at: gate.deadline_at }, gate.wake_at);
-          write(wake);
+          if (!records.seen.has(wake.transition_id)) write(wake);
           const blocker = RECOVERY_BLOCKER[cause];
           const windowMs = Date.parse(gate.deadline_at) - Date.parse(gate.wake_at);
           const outcome = await applyStrikeLadder(pr, { blocker, owner: gate.owner, ageMs: windowMs + at - Date.parse(gate.wake_at) + 1,
@@ -29612,6 +29621,11 @@ async function runSweepPinned(
         }
         const gate = recordedRecoveryGate(records, record, deps.now?.() ?? systemClock.now());
         if (gate.kind === "defer") return defer(gate);
+        if (gate.kind === "escalate" && !gate.missed && !record.terminal && record.operations === undefined &&
+            record.opened!.owner.toLowerCase() === "none") {
+          await sweepDeps.escalate(pr, reason, question);
+          return;
+        }
         const hold = (reason: string) => ({ recovery_owner: record.opened!.owner,
           recovery_deadline_at: record.woke?.deadline_at ?? record.opened!.deadline_at, reason });
         return withRecoveryLock(deps.ledgerPath, async () => {

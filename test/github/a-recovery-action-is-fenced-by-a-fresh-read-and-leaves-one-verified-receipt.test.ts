@@ -72,6 +72,22 @@ test("a recovery action acts only when a fresh read matches the record", async t
   assert.equal(f.updateRequests(), 0);
   assert.deepEqual(f.operation().map(row => [row.base_sha, row.phase, row.reason]),
     [[BASE, "stale", "recovery_pr_base_moved"]]);
+
+  const legacy = fixture(t);
+  await legacy.pass(START, false, [PR], { readRecoveryPr: undefined });
+  const [opening] = legacy.rows("pr.recovery.opened");
+  assert.ok(opening);
+  const due = Date.parse(String(opening.wake_at));
+  await legacy.pass(due);
+  assert.equal(legacy.updateRequests(), 0);
+  assert.deepEqual(legacy.operation().map(row => [row.phase, row.reason]),
+    [["unobservable", "recovery_evidence_unobservable"]]);
+  await legacy.pass(due + 1);
+  assert.equal(legacy.updateRequests(), 1);
+  const [original, retry] = legacy.operation();
+  assert.equal(retry.phase, "pending");
+  assert.equal(retry.transition_id, original.transition_id);
+  assert.equal(legacy.rows("pr.recovery.woke").length, 1);
 });
 
 const PR: OpenPrView = {
@@ -140,7 +156,7 @@ function fixture(t: TestContext, pr = PR) {
     readLiveState: async () => ({ ok: true, state: "OPEN", headSha: HEAD }),
     readMainRepair: effects.readMainRepair,
     updateBranch: async () => {
-      assert.deepEqual(operation().map(row => [row.action, row.phase]), [["update-branch", "pending"]]);
+      assert.deepEqual(operation().filter(row => row.phase === "pending").map(row => row.action), ["update-branch"]);
       updateRequests++;
       return "updated" as const;
     },
