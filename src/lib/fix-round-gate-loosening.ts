@@ -84,7 +84,8 @@ function changes(diff: string): FileChange[] {
   let inHunk = false;
   for (const line of diff.split("\n")) {
     if (line.startsWith("diff --git ")) { current = undefined; inHunk = false; }
-    else if (line.startsWith("+++ ")) {
+    // Inside a hunk, "+++ " can be Git's addition marker followed by source beginning with "++ ".
+    else if (!inHunk && line.startsWith("+++ ")) {
       const raw = line.slice(4);
       if (raw === "/dev/null") continue;
       const path = raw.startsWith('"') ? JSON.parse(raw.replace(/(?:\\[0-7]{3})+/g, bytes =>

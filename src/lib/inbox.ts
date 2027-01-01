@@ -1454,8 +1454,15 @@ export function classifyProposal(
   if (declinedReason !== undefined) {
     return { proposalId: proposal.id, state: "declined", reasons: [], declinedReason };
   }
-  const taskIdForProtection = deriveTaskReferent(proposal.id) ?? mechanicalAskPurpose(proposal)?.taskId;
-  const held = taskIdForProtection === "W1-T216" || (taskIdForProtection && ctx.plan.byId.get(taskIdForProtection)?.dispatch_hold === true);
+  const referentTaskId = askTaskReferent(proposal);
+  const projectedPlan = ctx.plan;
+  const draftScope = catalogDraftScopes.get(projectedPlan);
+  if (draftScope) {
+    const plan = referentTaskId !== undefined && draftScope.publicPlan.byId.has(referentTaskId)
+      ? draftScope.publicPlan : draftScope.namedPlan;
+    ctx = { ...ctx, plan };
+  }
+  const held = referentTaskId === "W1-T216" || (referentTaskId && ctx.plan.byId.get(referentTaskId)?.dispatch_hold === true);
   const purpose = mechanicalAskPurpose(proposal), purposeTask = purpose && ctx.plan.byId.get(purpose.taskId);
   if (proposal.automaticRetirement && !purpose || purpose && (!purposeTask || purpose.taskDigest !== inboxMechanicalTaskDigest(purposeTask)))
     return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: mechanical producer task facts changed" }], needsTriageReason: "Mechanical purpose no longer matches current task ownership or criteria" };
@@ -1493,13 +1500,13 @@ export function classifyProposal(
       retiredReason: `${proposal.id}'s task ${releasedTaskId} was released to the fleet; its prior operator ask remains in history`,
     };
   }
-  const currentTaskReferent = taskIdForProtection ? ctx.plan.byId.get(taskIdForProtection) : undefined;
+  const currentTaskReferent = referentTaskId ? ctx.plan.byId.get(referentTaskId) : undefined;
   if (currentTaskReferent && ((currentTaskReferent.status === "blocked" && currentTaskReferent.retirement) ||
     ctx.depsUnobservable?.(currentTaskReferent.id) === undefined && ctx.isMerged(currentTaskReferent)))
     return { proposalId: proposal.id, state: "not_ready", reasons: [{ predicate: "lint_clean", detail: "needs-triage: terminal task facts require an exact reversible ask receipt" }], needsTriageReason: "A task's terminal state alone does not answer an unqualified operator ask; source revalidation is required" };
   // Typed mechanical asks retire through the journal. Untyped human asks never gain terminal authority from an ID,
   // verify mode or related merge; only their own task's release receipt above does (W1-T14976).
-  const automaticTerminal = !held && !proposal.automaticRetirement && !taskIdForProtection;
+  const automaticTerminal = !held && !proposal.automaticRetirement && !referentTaskId;
   // W1-T2451: RESOLVED is a terminal override. UNREADABLE only sets a flag, so a failed read never blocks a READY.
   const referent = resolveBoardReferent(proposal, ctx.boardReferents);
   if (automaticTerminal && referent.kind === "resolved" && proposal.id.startsWith("board-review:")) {
@@ -1635,7 +1642,8 @@ export function classifyProposal(
       : { proposalId: proposal.id, state: "ready", reasons, releaseTaskId: draft.releaseTaskId, proposal, ...referentUnverified };
   }
 
-  const verdict = fragmentVerdict(ctx.fragmentMemo, ctx.plan, draft.fragmentYaml, proposal.id);
+  const draftPlan = referentTaskId === undefined ? draftScope?.combined ?? ctx.plan : ctx.plan;
+  const verdict = fragmentVerdict(ctx.fragmentMemo, projectedPlan, draft.fragmentYaml, proposal.id);
   const fragment = verdict.parsed;
   if ("error" in fragment) {
     reasons.push({ predicate: "lint_clean", detail: `draft-unclean: fragment failed to parse — ${fragment.error}` });
@@ -1643,7 +1651,7 @@ export function classifyProposal(
     reasons.push({ predicate: "lint_clean", detail: `draft-unclean: ${EMPTY_DRAFT}` });
   } else {
     const stampLine = composeStampLine(proposal.id, draft.stampLine, fragment.plan.tasks.map((t) => t.id), ctx.clock);
-    const dependencies = unmetOutsideDeps(ctx.plan, fragment.plan, ctx.isMerged, ctx.depsUnobservable);
+    const dependencies = unmetOutsideDeps(draftPlan, fragment.plan, ctx.isMerged, ctx.depsUnobservable);
     reasons.push(...dependencyReasons(dependencies));
     if (dependencies.missing.length > 0) {
       reasons.push({ predicate: "lint_clean", detail: `${DRAFT_DEPENDENCY_MISSING} ${dependencies.missing.join(", ")} absent from the filing plan` });
@@ -1654,7 +1662,7 @@ export function classifyProposal(
     }
     draft = { ...draft, fragmentYaml: verdict.judged, stampLine };
     const repoFacts = ctx.draftRepoFacts ?? HARNESS_FACTS;
-    verdict.blocking ??= blockingLintMessages(ctx.plan, fragment.plan, lintPlan, repoFacts)
+    verdict.blocking ??= blockingLintMessages(draftPlan, fragment.plan, lintPlan, repoFacts)
       .filter((message) => !message.includes("[draft-path-missing]"));
     const blocking = [
       ...verdict.blocking,
@@ -5598,31 +5606,51 @@ export function renderRatifyTelemetry(t: RatifyTelemetry): string {
   ].join("\n");
 }
 
-export function missingAskTasks(plan: Plan, proposals: readonly Proposal[]): Set<string> {
-  const named = new Set<string>();
+const askTaskReferent = (proposal: Proposal): string | undefined =>
+  deriveTaskReferent(proposal.id) ?? mechanicalAskPurpose(proposal)?.taskId;
+
+/** Undefined requests the catalog for a proposal whose dependencies can only be known from its draft. */
+export function missingAskTasks(plan: Plan, proposals: readonly Proposal[]): Set<string | undefined> {
+  const requested = new Set<string | undefined>();
   for (const proposal of proposals) {
-    const id = deriveTaskReferent(proposal.id) ?? mechanicalAskPurpose(proposal)?.taskId;
-    if (id !== undefined && !plan.byId.has(id)) named.add(id);
+    const id = askTaskReferent(proposal);
+    if (id === undefined || !plan.byId.has(id)) requested.add(id);
   }
-  return named;
+  return requested;
 }
 
 export function askTaskPlan(plan: Plan, proposals: readonly Proposal[], readCombined: () => Plan | undefined): Plan {
-  const named = missingAskTasks(plan, proposals);
-  if (named.size === 0) return plan;
+  const requested = missingAskTasks(plan, proposals);
+  if (requested.size === 0) return plan;
   const combined = readCombined();
-  const tasks = combined && combined !== plan ? [...named].sort().flatMap(id => combined.byId.get(id) ?? []) : [];
-  if (tasks.length === 0) return plan;
-  const ids = [...new Set(tasks.map(task => task.id))].sort().join("\0");
+  if (!combined || combined === plan) return plan;
+  const tasks = [...requested].sort().flatMap(id => id === undefined ? [] : combined.byId.get(id) ?? []);
+  const ids = tasks.map(task => task.id).join("\0");
   let byCombined = askTaskPlanMemo.get(plan);
   if (!byCombined) askTaskPlanMemo.set(plan, byCombined = new WeakMap());
-  let byIds = byCombined.get(combined!);
-  if (!byIds) byCombined.set(combined!, byIds = new Map());
-  const cached = byIds.get(ids);
-  if (cached) return cached;
-  const composed = { tasks: [...plan.tasks, ...tasks], byId: new Map([...plan.byId, ...tasks.map(task => [task.id, task] as const)]) };
-  byIds.set(ids, composed);
-  return composed;
+  let byIds = byCombined.get(combined);
+  if (!byIds) byCombined.set(combined, byIds = new Map());
+  let namedPlan = byIds.get(ids);
+  if (!namedPlan) {
+    namedPlan = tasks.length === 0 ? plan : extendAskPlan(plan, tasks);
+    byIds.set(ids, namedPlan);
+  }
+  if (!requested.has(undefined)) return namedPlan;
+
+  const draftKey = `\0${ids}`;
+  let projectedPlan = byIds.get(draftKey);
+  if (!projectedPlan) {
+    // Projection consumers use the public prefix and project the appended tasks for merge evidence.
+    projectedPlan = extendAskPlan(plan, combined.tasks.filter(task => !plan.byId.has(task.id)));
+    byIds.set(draftKey, projectedPlan);
+    catalogDraftScopes.set(projectedPlan, { publicPlan: plan, namedPlan, combined });
+  }
+  return projectedPlan;
 }
 
+function extendAskPlan(plan: Plan, tasks: Plan["tasks"]): Plan {
+  return { tasks: [...plan.tasks, ...tasks], byId: new Map([...plan.byId, ...tasks.map(task => [task.id, task] as const)]) };
+}
+
+const catalogDraftScopes = new WeakMap<Plan, { publicPlan: Plan; namedPlan: Plan; combined: Plan }>();
 const askTaskPlanMemo = new WeakMap<Plan, WeakMap<Plan, Map<string, Plan>>>(); // FragmentMemo keys drafts by Plan identity

@@ -41,6 +41,9 @@
 # verified, and W1-T12275 needs src/lib/sweep.ts, the only producer of the value its change decides on.
 # R173: two more tasks need a baseline file outside their scope. W1-T7747 (#26026) lowered a count that an exact census pins, and the check on expected
 # values refuses the edit the census demands. W1-T15885 (#26036) needs scripts/census-precheck-parity-baseline.json for a deletion.
+# R174: five more tasks need a file outside their scope. W1-T14017 (#26096) needed seven caller and fixture paths before its tested change could be
+# published, W1-T13467 (#26106) needs src/lib/rule-suites.ts and a census test that pins the old text, W1-T8953 the writer and the reader it changes,
+# W1-T12118 (#26116) one sweep test, and W1-T18624 (#26053) three paths, where a merged amendment then had no effect (P116).
 id: P63
 title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open

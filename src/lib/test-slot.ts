@@ -3891,7 +3891,7 @@ export interface StaticAdmission {
 }
 
 /** One peak a static admission's scan counted: a slot's, or a static record's with when (if ever) it was admitted. */
-interface CountedPeak { bytes: number; slot: boolean; admittedAtMs?: number }
+interface CountedPeak { bytes: number; slot: boolean; admittedAtMs?: number; name: string; ownerNonce?: string }
 
 const SLOT_RECORD = /^slot-[1-9][0-9]*\.json$/;
 
@@ -4042,6 +4042,38 @@ export function readLiveStaticWork(opts: Pick<TestSlotOptions, "dir" | "hostname
   return { records };
 }
 
+/** A suite's slot record, as the host memory projection reads it: who holds it and the peak its run named. */
+export interface LiveSuiteSlot { name: string; ownerNonce: string; pid: number; processStart: string; memoryBytes: number }
+
+/** How much of the peak one suite's slot names the published projection has already taken off for that suite's own test run. */
+export interface SuiteSlotCover { name: string; ownerNonce: string; coveredBytes: number }
+
+/** The suite slots whose holder can be recognised. Any other slot is left out, and an admission charges it in full. */
+export function readLiveSuiteSlots(dir?: string): LiveSuiteSlot[] {
+  const found: LiveSuiteSlot[] = [];
+  let at: string, names: string[];
+  try {
+    at = dir ?? resolveTestSlotDir().dir;
+    names = readdirSync(at).filter((name) => SLOT_RECORD.test(name)).sort();
+  } catch (error) {
+    void error; // No readable slot directory: nothing is recognised, so every slot keeps its full charge.
+    return found;
+  }
+  for (const name of names) {
+    try {
+      const path = join(at, name), st = lstatSync(path);
+      if (!st.isFile() || (st.mode & 0o077) === 0) continue;
+      const text = readTestSlotRecordText(path, st), held = text === null ? null : parseTestSlotHolder(text);
+      if (held?.ownerNonce && held.processStart?.startsWith("proc:") && typeof held.memoryBytes === "number" && held.memoryBytes > 0) {
+        found.push({ name, ownerNonce: held.ownerNonce, pid: held.pid, processStart: held.processStart, memoryBytes: held.memoryBytes });
+      }
+    } catch (error) {
+      void error; // Released or unreadable since the listing: it is left out, so an admission charges it in full.
+    }
+  }
+  return found;
+}
+
 /** W1-T15179 — a published projection older than this is not read (the shared host memory snapshot's own bound). */
 export const STATIC_WORK_PROJECTION_STALE_MS = 10 * 60_000;
 const STATIC_WORK_PROJECTION_FILE = "host-memory-projection.json";
@@ -4052,24 +4084,36 @@ const STATIC_WORK_PROJECTION_FILE = "host-memory-projection.json";
  * admitted only while that projection holds its own peak. Null clears it: the raw headroom alone decides.
  * `startRoomMib` (W1-T18591) is the room a new start has once the margin for unmeasured things no longer holds it: the
  * projection with that margin back and the host reserve kept free. Absent under memory pressure, and may be negative.
+ * `suiteSlots`: what the projection already counts of each running suite's named peak.
  */
 export function publishStaticWorkProjection(availableMib: number | null, atMs: number, dir?: string,
-  self: ProjectionPublisher = { pidNs: readPidNamespace(), bootId: readBootId(), host: hostname() }, startRoomMib?: number): void {
+  self: ProjectionPublisher = { pidNs: readPidNamespace(), bootId: readBootId(), host: hostname() }, startRoomMib?: number,
+  suiteSlots: readonly SuiteSlotCover[] = []): void {
   try {
     const path = join(dir ?? resolveTestSlotDir().dir, STATIC_WORK_PROJECTION_FILE);
     if (availableMib === null || !Number.isFinite(availableMib)) unlinkSync(path);
     // W1-T15480: the publisher (the daemon, never a sandbox) names its own namespace, so a scanner can tell it is that root.
     else writeAtomic(path, JSON.stringify({ availableBytes: Math.max(0, availableMib) * 1024 ** 2, atMs, publisher: self,
-      ...(startRoomMib === undefined ? {} : { startRoomBytes: startRoomMib * 1024 ** 2 }) }), { mode: 0o644 });
+      ...(startRoomMib === undefined ? {} : { startRoomBytes: startRoomMib * 1024 ** 2 }),
+      ...(suiteSlots.length === 0 ? {} : { suiteSlots }) }), { mode: 0o644 });
   } catch { /* A missing shared directory leaves warm admission on its raw headroom, as before. */ }
 }
 
-function freshStaticWorkProjection(nowMs: number, dir: string): { availableBytes: number; atMs: number; startRoomBytes?: number } | undefined {
+/** What a projection says it already counts of each suite's slot; anything malformed covers nothing. */
+function suiteSlotCoversFrom(raw: unknown): SuiteSlotCover[] {
+  return !Array.isArray(raw) ? [] : raw.filter((slot: Partial<SuiteSlotCover> | null): slot is SuiteSlotCover =>
+    typeof slot?.name === "string" && typeof slot.ownerNonce === "string" && typeof slot.coveredBytes === "number" &&
+    Number.isFinite(slot.coveredBytes) && slot.coveredBytes > 0);
+}
+
+function freshStaticWorkProjection(nowMs: number, dir: string):
+  { availableBytes: number; atMs: number; startRoomBytes?: number; suiteSlots: SuiteSlotCover[] } | undefined {
   try {
-    const p = JSON.parse(readFileSync(join(dir, STATIC_WORK_PROJECTION_FILE), "utf8")) as { availableBytes?: unknown; atMs?: unknown; startRoomBytes?: unknown };
+    const p = JSON.parse(readFileSync(join(dir, STATIC_WORK_PROJECTION_FILE), "utf8")) as
+      { availableBytes?: unknown; atMs?: unknown; startRoomBytes?: unknown; suiteSlots?: unknown };
     if (typeof p.availableBytes !== "number" || !Number.isFinite(p.availableBytes) || typeof p.atMs !== "number" ||
       !Number.isFinite(p.atMs) || nowMs - p.atMs < 0 || nowMs - p.atMs > STATIC_WORK_PROJECTION_STALE_MS) return undefined;
-    return { availableBytes: p.availableBytes, atMs: p.atMs,
+    return { availableBytes: p.availableBytes, atMs: p.atMs, suiteSlots: suiteSlotCoversFrom(p.suiteSlots),
       ...(typeof p.startRoomBytes === "number" && Number.isFinite(p.startRoomBytes) ? { startRoomBytes: p.startRoomBytes } : {}) };
   } catch (error) {
     // An absent, malformed, stale, or unreadable shared snapshot leaves the pre-existing raw-headroom fallback in force.
@@ -4211,9 +4255,9 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
   /** The live peers' named peaks, or why memory cannot judge them (a private or unreadable slot record). */
   const scan = (): { peaks: number; holders: string[]; counted: CountedPeak[]; inheritedFrom?: string; unjudgeable?: string } => {
     const seen = { peaks: 0, holders: [] as string[], counted: [] as CountedPeak[] };
-    const count = (held: TestSlotHolder & { admittedAt?: string }, slot: boolean): void => {
+    const count = (name: string, held: TestSlotHolder & { admittedAt?: string }, slot: boolean): void => {
       seen.peaks += held.memoryBytes ?? 0;
-      seen.counted.push({ bytes: held.memoryBytes ?? 0, slot, admittedAtMs: held.admittedAt === undefined ? undefined : Date.parse(held.admittedAt) });
+      seen.counted.push({ name, ownerNonce: held.ownerNonce, bytes: held.memoryBytes ?? 0, slot, admittedAtMs: held.admittedAt === undefined ? undefined : Date.parse(held.admittedAt) });
       seen.holders.push(`${held.label} (pid ${held.pid}${held.memoryBytes ? `, ${mib(held.memoryBytes)} MiB` : ""})`);
     };
     const foreign: StaticRead[] = [];
@@ -4255,7 +4299,7 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
       // Another namespace on this boot: judged after every read, so the scan postdates each record it clears.
       if (!slot && linux && !ownNs && held.bootId !== undefined && held.bootId === bootId() &&
         /^proc:[0-9]+$/.test(held.processStart ?? "")) foreign.push(record);
-      else count(held, slot);
+      else count(name, held, slot);
     }
     const starts = foreign.length > 0 ? (opts.processStartScan ?? scanProcessStarts)() : undefined;
     let rootView: ReadonlySet<string> | undefined | null = null;
@@ -4270,7 +4314,7 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
         const ended = endedUnderContainerRoot(record.held, self(), rootView);
         if (ended && removeDead(record, "container-root", ended)) continue;
       }
-      count(record.held, false);
+      count(record.name, record.held, false);
     }
     return seen;
   };
@@ -4307,7 +4351,10 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
     // W1-T15478: the projection already charged each static stage admitted by its cut, at peak less what its tree holds,
     // and nothing for a holder it cannot see. Charging those again at full peak against raw headroom waits on room the
     // projection shows free; only what it has not charged (a slot, an earlier waiter, a later admission) is added.
-    const uncharged = projection === undefined ? 0 : seen.counted.reduce((sum, held) => sum + (held.slot ||
+    // A running suite's memory reservation is in the projection too, so its slot adds only what that reservation leaves out.
+    const slotCharge = (held: CountedPeak): number => Math.max(0, held.bytes -
+      (projection?.suiteSlots.find((slot) => slot.name === held.name && slot.ownerNonce === held.ownerNonce)?.coveredBytes ?? 0));
+    const uncharged = projection === undefined ? 0 : seen.counted.reduce((sum, held) => sum + (held.slot ? slotCharge(held) :
       held.admittedAtMs === undefined || !Number.isFinite(held.admittedAtMs) || held.admittedAtMs > projection.atMs ? held.bytes : 0), 0);
     const projectedNeed = opts.memoryBytes + uncharged;
     // W1-T18591: a fresh projection gives a waiting merge check the same margin as a new start, keeping the host reserve.

@@ -125,7 +125,7 @@ export function neededReviewerCalls<T extends CarriedRow>(rows: readonly T[], ne
  * A CLOSED pull request keeps its rows: it can be reopened on the same head. {@link CLOSED_PR_SPENT_STEPS} are the exception.
  */
 export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
-  "pr.recovery.opened", "pr.recovery.acted", "pr.recovery.woke", "pr.recovery.terminal",
+  "pr.recovery.opened", "pr.recovery.evidence", "pr.recovery.acted", "pr.recovery.woke", "pr.recovery.terminal", "pr.recovery.operation",
   "refresh.clearance", "fix.progress_judged", "fix.progress_reused", "fix.learnings_shadow", "review.finding",
   "fix.remedy_path_execution", // W1-T10955: both of its readers take the archives too.
   "risk_judge.decision", "sweep.ratchet_judge.decided", "sweep.update_branch.skipped_not_open", "automerge.arm_skipped",
