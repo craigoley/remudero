@@ -1426,7 +1426,7 @@ workerBoundaryStack.loadedModule = captureImportedModule(fileURLToPath(import.me
 // Preserve the component evidence capture at entrypoint initialization.
 fixCommandHelpers(fixCommandHost());
 import { benchmarkCohortCadence, type BenchmarkCohortCadence, type BenchmarkCohortCadenceDeps } from "./lib/benchmark-cohort.js";
-import { benchmarkAaCommand, buildBenchmarkAaReport } from "./lib/benchmark-aa.js";
+import { benchmarkAaCommand, buildBenchmarkAaReport, recordAaNoiseFloor } from "./lib/benchmark-aa.js";
 import { activateBenchmarkPaidPilot, benchmarkPaidPilotCommand } from "./lib/benchmark-paid-pilot.js";
 import { PAIRED_ATTEMPT_MAX_BUDGET_USD, pairedPilotReportView, sealedPairedAttemptDispatcher } from "./lib/paired-trial.js";
 import { prospectiveAaCommand, runProspectiveAa } from "./lib/benchmark-aa-prospective.js";
@@ -21433,6 +21433,8 @@ export function buildMeasurementCadenceDaemonHooks(deps: {
       if (deps.recordFire !== false) recordMeasurementCadenceFire(measurementCadenceMarkerPath(root), cadenceClock.date(), 24 * 60 * 60 * 1000);
       const coverageRunId = `MEASUREMENT-CADENCE-${cadenceClock.now()}`;
       noteMeasurementCadencePhase("routing_experiment_results");
+      // W1-T12155: before the results, which quote the newest noise floor.
+      await recordAaNoiseFloor({ stateDir: join(root, "state"), today: cadenceClock.iso().slice(0, 10) });
       await recordRoutingExperimentResults({ stateDir: join(root, "state"), today: cadenceClock.iso().slice(0, 10) });
       noteMeasurementCadencePhase("model_trial_results");
       await recordModelTrialResults({ stateDir: join(root, "state"), nowMs: cadenceClock.now(), trials: deps.modelTrials,
