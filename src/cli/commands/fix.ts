@@ -1452,7 +1452,15 @@ async function fixRungStandDownReason(
     previousFailure: { gateKey: string; snapshot: WorktreeSnapshot } | undefined;
     currentSnapshot: WorktreeSnapshot | undefined;
   },
-  foreignTree?: { round: number; branch: string; currentWorktreePath: string; birthSnapshot: WorktreeSnapshot | undefined; currentSnapshot: WorktreeSnapshot | undefined; registeredWorktrees?: readonly RegisteredWorktree[] },
+  foreignTree?: {
+    round: number;
+    branch: string;
+    currentWorktreePath: string;
+    birthSnapshot: WorktreeSnapshot | undefined;
+    currentSnapshot: WorktreeSnapshot | undefined;
+    refreshCurrentSnapshot?: () => Promise<WorktreeSnapshot | undefined>;
+    registeredWorktrees?: readonly RegisteredWorktree[];
+  },
   /** W1-T2799: probe duplicate escalations last. W1-T3579 shares the contract revision with {@link openEscalationStandDownReason}. */
   openEscalation?: {
     headSha: string;
@@ -1533,8 +1541,6 @@ async function fixRungStandDownReason(
     if (unchanged) return { ...unchanged, unchangedTree: true };
   }
 
-  if (foreignTree) { const foreign = foreignTreeStandDownReason(foreignTree); if (foreign) return { reason: foreign.reason, foreignTree: foreign }; }
-
   if (openEscalation) {
     // Check every match so a released issue that fails to close cannot hide an unanswered one.
     for (const candidate of openEscalation.find(openEscalation.key)) {
@@ -1563,6 +1569,21 @@ async function fixRungStandDownReason(
         : atHeldHead && openEscalation.current ? clearedConflictEscalationCause(candidate.body, openEscalation.current) : undefined;
       if (clearedCause) openEscalation.resolve?.(candidate, clearedCause);
     }
+  }
+
+  if (foreignTree) {
+    let currentSnapshot = foreignTree.currentSnapshot;
+    if (foreignTree.refreshCurrentSnapshot) {
+      try {
+        const refreshedSnapshot = await foreignTree.refreshCurrentSnapshot();
+        if (refreshedSnapshot) currentSnapshot = refreshedSnapshot;
+        else log("fix.gate_read_error", { site, read: "worktree_snapshot", error: "snapshot unavailable" });
+      } catch (error) {
+        log("fix.gate_read_error", { site, read: "worktree_snapshot", error: String(error) });
+      }
+    }
+    const foreign = foreignTreeStandDownReason({ ...foreignTree, currentSnapshot });
+    if (foreign) return { reason: foreign.reason, foreignTree: foreign };
   }
 
   return undefined;
@@ -4861,7 +4882,17 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         ? { prNumber, readMergeFacts: deps.readMergeFacts }
         : undefined,
       deps.captureWorktreeSnapshot && consecutiveMergeRefusalReasons.length === 0 ? { gateKey, previousFailure: lastGateSnapshot, currentSnapshot: currentTreeSnapshot } : undefined,
-      opts.birthWorktreeSnapshot ? { round: strikes + retriggers + 1, branch: opts.branch, currentWorktreePath: opts.worktreePath, birthSnapshot: opts.birthWorktreeSnapshot, currentSnapshot: currentTreeSnapshot, registeredWorktrees } : undefined,
+      opts.birthWorktreeSnapshot ? {
+        round: strikes + retriggers + 1,
+        branch: opts.branch,
+        currentWorktreePath: opts.worktreePath,
+        birthSnapshot: opts.birthWorktreeSnapshot,
+        currentSnapshot: currentTreeSnapshot,
+        refreshCurrentSnapshot: deps.captureWorktreeSnapshot
+          ? async () => deps.captureWorktreeSnapshot!(opts.worktreePath)
+          : undefined,
+        registeredWorktrees,
+      } : undefined,
       // W1-T2799: share the false-block escalation's dedup key. Include `opts.prUrl` for `extractPrRef`.
       deps.issues.listOpen
         ? {
