@@ -20,6 +20,6 @@
 # section needs a sentence for its empty case as well as the reason R165 asked for.
 id: P48
 title: 'A boundary read''s empty answer must say which empty it is; no naked zero enters a decision without a positive control'
-status: open
-falsifier: 'grep: emptyBecause in src/lib/retro.ts'
+status: adopted
+falsifier: 'grep: row.reason in src/lib/retro.ts'
 source: 'session-mined oper#outcome-proposal-2026-08-05; pending ratification'
