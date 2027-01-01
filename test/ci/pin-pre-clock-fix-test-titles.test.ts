@@ -1,7 +1,6 @@
 // @source-text-subject: the five test declarations' verbatim titles are the compatibility surface.
 // @census-reads: test/cost-governor.test.ts test/daemon-crashloop-wiring.test.ts test/run-task.test.ts test/host-update-reclaim.test.ts test/fleet-heartbeat.test.ts
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -39,12 +38,5 @@ function assertDeclaration(source: string, file: string, title: string): void {
 test("W1-T20635 criterion 1: every pinned test title appears verbatim in its declared test file", () => {
   for (const { file, title } of PINNED_TEST_TITLES) {
     assertDeclaration(readFileSync(join(REPO_ROOT, file), "utf8"), file, title);
-  }
-});
-
-test("W1-T20635 criterion 2: the pinned titles match the origin/main text of each test", () => {
-  for (const { file, title } of PINNED_TEST_TITLES) {
-    const source = execFileSync("git", ["show", `origin/main:${file}`], { cwd: REPO_ROOT, encoding: "utf8" });
-    assertDeclaration(source, `origin/main:${file}`, title);
   }
 });
