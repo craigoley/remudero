@@ -5,14 +5,14 @@ import { join } from "node:path";
 import { mock, test } from "node:test";
 
 import { readNamedInSource } from "#src/lib/branch-reaper.js";
-import { reapBranchesCommand } from "#src/run-task.js";
+import { reapBranchesCommandAsync } from "#src/run-task.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 function gitGrepFailure(status: number | null, message: string): Error {
   return Object.assign(new Error(message), { status });
 }
 
-test("W1-T4205: a git-grep error keeps the branch held", () => {
+test("W1-T4205: a git-grep error keeps the branch held", async () => {
   const exec = (cmd: string, args: string[]): string => {
     if (cmd === "gh") return args.join(" ").includes("pulls?state=all") ? "stale-topic\tclosed\tfalse\n" : "";
     if (args[0] === "ls-remote") return ["main", "stale-topic"].map((n) => `tip-${n}\trefs/heads/${n}`).join("\n");
@@ -26,7 +26,7 @@ test("W1-T4205: a git-grep error keeps the branch held", () => {
   const log = mock.method(console, "log", (...a: unknown[]) => { lines.push(a.join(" ")); });
   const err = mock.method(console, "error", (...a: unknown[]) => { lines.push(a.join(" ")); });
   try {
-    reapBranchesCommand([], { exec, mergedHeadShaCache: new Map(), root: process.cwd() });
+    await reapBranchesCommandAsync([], { exec, mergedHeadShaCache: new Map(), root: process.cwd() });
   } finally {
     log.mock.restore();
     err.mock.restore();

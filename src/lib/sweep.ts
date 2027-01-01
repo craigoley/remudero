@@ -44415,43 +44415,59 @@ export function createEscalationTriageHistoryReader(
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") lastLoad.snapshotError = reason;
     }
   };
-  const snapshotContents = (stats: ReadonlyMap<string, string>, parts: ReadonlyMap<string, TriageSliceRotationRead>): string | undefined => {
-    const rotations: TriageSliceSnapshotRotation[] = [];
-    for (const [archive, key] of stats) {
-      const hit = parts.get(archive);
-      if (hit?.key !== key || statKey(archive) !== key) return undefined;
-      const [size, mtimeMs] = key.split(":").map(Number);
-      rotations.push({ name: basename(archive), size: size!, mtimeMs: mtimeMs!, read: hit.read,
-        ...(slice.strictFileIdentity ? { key } : {}) });
-    }
-    return JSON.stringify({ schema: 1, holder: identity.holder, reducerVersion: durableDigest.reducerVersion, rotations });
+  const snapshotHead = (): string =>
+    `{"schema":1,"holder":${JSON.stringify(identity.holder)},"reducerVersion":${JSON.stringify(durableDigest.reducerVersion)},"rotations":[`;
+  /** One rotation's JSON in the snapshot, or undefined when its file is no longer the one its rows were kept from. */
+  const snapshotRotation = (archive: string, key: string, parts: ReadonlyMap<string, TriageSliceRotationRead>): string | undefined => {
+    const hit = parts.get(archive);
+    if (hit?.key !== key || statKey(archive) !== key) return undefined;
+    const [size, mtimeMs] = key.split(":").map(Number);
+    return JSON.stringify({ name: basename(archive), size: size!, mtimeMs: mtimeMs!, read: hit.read,
+      ...(slice.strictFileIdentity ? { key } : {}) } satisfies TriageSliceSnapshotRotation);
+  };
+  /** Whether the snapshot this reader last read or wrote already holds exactly these rotations. */
+  const snapshotHolds = (stateDir: string, stats: ReadonlyMap<string, string>): boolean => {
+    const prior = snapshotKeys.get(stateDir);
+    return prior?.size === stats.size && [...stats].every(([archive, key]) => prior.get(archive) === key);
   };
   const publishCurrentSnapshot = (stateDir: string, parts: ReadonlyMap<string, TriageSliceRotationRead>): void => {
     if (parts.size === 0) return;
-    const prior = snapshotKeys.get(stateDir);
     const stats = new Map([...parts].map(([archive, { key }]) => [archive, key]));
-    if (prior?.size === stats.size && [...stats].every(([archive, key]) => prior.get(archive) === key)) return;
+    if (snapshotHolds(stateDir, stats)) return;
     try {
-      const content = snapshotContents(stats, parts);
-      if (content === undefined) return;
+      const rotations = [...stats].map(([archive, key]) => snapshotRotation(archive, key, parts));
+      if (rotations.includes(undefined)) return;
       const path = snapshotPath(stateDir);
       mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
-      writeAtomic(path, content, { mode: 0o600 });
+      writeAtomic(path, `${snapshotHead()}${rotations.join(",")}]}`, { mode: 0o600 });
       snapshotKeys.set(stateDir, stats);
     } catch (error) {
       const reason = String(error);
       lastLoad.snapshotError = reason;
     }
   };
+  /** Writes one rotation at a time, so the loop runs between two of them: as one string, a full history held it for seconds. */
   const writeSnapshot = async (stateDir: string, stats: Map<string, string>): Promise<void> => {
-    if (!slice.sharedSnapshot) return;
+    if (!slice.sharedSnapshot || (stats.size > 0 && snapshotHolds(stateDir, stats))) return;
     const path = snapshotPath(stateDir);
     const temp = `${path}.${randomUUID()}.tmp`;
     try {
-      const content = snapshotContents(stats, kept);
-      if (content === undefined) return;
       await fs.promises.mkdir(dirname(path), { recursive: true, mode: 0o700 });
-      await fs.promises.writeFile(temp, content, { flag: "wx", mode: 0o600, flush: true });
+      const file = await fs.promises.open(temp, "wx", 0o600);
+      try {
+        await file.writeFile(snapshotHead());
+        let separator = "";
+        for (const [archive, key] of stats) {
+          const rotation = snapshotRotation(archive, key, kept);
+          if (rotation === undefined) return;
+          await file.writeFile(separator + rotation);
+          separator = ",";
+        }
+        await file.writeFile("]}");
+        await file.sync();
+      } finally {
+        await file.close();
+      }
       await fs.promises.rename(temp, path);
       snapshotKeys.set(stateDir, stats);
     } catch (error) {

@@ -3,11 +3,11 @@ import { test } from "node:test";
 import { mkdtempSync, readFileSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { DECLARED_BRANCH_GUARDS, reapBranchesCommand } from "#src/run-task.js";
+import { DECLARED_BRANCH_GUARDS, reapBranchesCommandAsync } from "#src/run-task.js";
 
 const branchNames = ["main", "needs-review", "closed-unmerged"];
 
-function runReaper() {
+async function runReaper() {
   const dir = mkdtempSync(join(tmpdir(), "rmd-branch-reap-names-"));
   const ledgerPath = join(dir, "ledger.ndjson");
   const calls: string[][] = [];
@@ -38,7 +38,7 @@ function runReaper() {
   };
 
   try {
-    const code = reapBranchesCommand([], { exec, ledgerPath });
+    const code = await reapBranchesCommandAsync([], { exec, ledgerPath });
     const rows = readFileSync(ledgerPath, "utf8")
       .trim()
       .split("\n")
@@ -50,29 +50,29 @@ function runReaper() {
   }
 }
 
-test("W1-T2445: the reaper prints the names it holds", () => {
-  const result = runReaper();
+test("W1-T2445: the reaper prints the names it holds", async () => {
+  const result = await runReaper();
   assert.equal(result.code, 0);
   assert.match(result.output, /held branches:/);
   assert.match(result.output, /needs-review/);
   assert.match(result.output, /no PR ever opened/);
 });
 
-test("W1-T2445: the dry-run row carries a reason for every branch", () => {
-  const result = runReaper();
+test("W1-T2445: the dry-run row carries a reason for every branch", async () => {
+  const result = await runReaper();
   assert.ok(result.row);
   assert.deepEqual(Object.keys(result.row.reasons as Record<string, unknown>).sort(), branchNames.sort());
   assert.equal((result.row.reasons as Record<string, unknown>)["needs-review"], "no_pr_ever");
 });
 
-test("W1-T2445: closed_unmerged reaches the ledger as a reason and not a tally", () => {
-  const result = runReaper();
+test("W1-T2445: closed_unmerged reaches the ledger as a reason and not a tally", async () => {
+  const result = await runReaper();
   assert.equal((result.row?.reasons as Record<string, unknown>)["closed-unmerged"], "closed_unmerged");
   assert.deepEqual(result.row?.held_branches, ["needs-review"]);
 });
 
-test("W1-T2445: the reaper reports held names without adding a deletion path", () => {
-  const result = runReaper();
+test("W1-T2445: the reaper reports held names without adding a deletion path", async () => {
+  const result = await runReaper();
   assert.match(result.output, /held branches:\s+needs-review — .* \[no_pr_ever\]/);
   const destructive = result.calls.filter((call) =>
     call.includes("--delete") || call.includes("refs/heads/") && call.includes("push") || call.includes("-D") || call.includes("--force"),

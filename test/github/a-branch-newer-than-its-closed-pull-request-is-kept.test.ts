@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { DECLARED_BRANCH_GUARDS } from "#src/lib/branch-reaper.js";
-import { reapBranchesCommand } from "#test/helpers/run-task-test.js";
+import { reapBranchesCommandAsync } from "#test/helpers/run-task-test.js";
 
 const OLD_HEAD = "a".repeat(40);
 const NEW_HEAD = "b".repeat(40);
@@ -12,7 +12,7 @@ const BRANCH = "run-W1-T1-1700000000000";
 
 /** Run the real cleanup with `--prune` for one branch whose only pull request ended on OLD_HEAD. The pull request is seen
  *  in the bulk list, or only by the branch's own lookup. Returns the names it asked GitHub to delete. */
-function deletedBranches(opts: { state: "closed" | "merged"; tip: string; seenBy: "bulk list" | "own lookup" }): string[] {
+async function deletedBranches(opts: { state: "closed" | "merged"; tip: string; seenBy: "bulk list" | "own lookup" }): Promise<string[]> {
   const dir = mkdtempSync(join(tmpdir(), "rmd-newer-than-closed-pr-"));
   const pushes: string[][] = [];
   const realLog = console.log;
@@ -36,7 +36,7 @@ function deletedBranches(opts: { state: "closed" | "merged"; tip: string; seenBy
     return "";
   };
   try {
-    assert.equal(reapBranchesCommand(["--prune"], { exec, ledgerPath: join(dir, "ledger.ndjson") }), 0);
+    assert.equal(await reapBranchesCommandAsync(["--prune"], { exec, ledgerPath: join(dir, "ledger.ndjson") }), 0);
     return pushes.filter((args) => args.includes("--delete")).flat().filter((arg) => arg.includes(BRANCH));
   } finally {
     console.log = realLog;
@@ -46,18 +46,19 @@ function deletedBranches(opts: { state: "closed" | "merged"; tip: string; seenBy
 
 const lookups = ["bulk list", "own lookup"] as const;
 
-test("W1-T18507: a branch pushed again after its pull request closed is kept", () => {
-  for (const seenBy of lookups) assert.deepEqual(deletedBranches({ state: "closed", tip: NEW_HEAD, seenBy }), [], seenBy);
+test("W1-T18507: a branch pushed again after its pull request closed is kept", async () => {
+  for (const seenBy of lookups) assert.deepEqual(await deletedBranches({ state: "closed", tip: NEW_HEAD, seenBy }), [], seenBy);
 });
 
-test("W1-T18507: a branch pushed again after its pull request merged is kept", () => {
-  for (const seenBy of lookups) assert.deepEqual(deletedBranches({ state: "merged", tip: NEW_HEAD, seenBy }), [], seenBy);
+test("W1-T18507: a branch pushed again after its pull request merged is kept", async () => {
+  for (const seenBy of lookups) assert.deepEqual(await deletedBranches({ state: "merged", tip: NEW_HEAD, seenBy }), [], seenBy);
 });
 
-test("W1-T18507: a branch that still ends on its closed or merged pull request's commit is deleted", () => {
+test("W1-T18507: a branch that still ends on its closed or merged pull request's commit is deleted", async () => {
   for (const seenBy of lookups) {
     for (const state of ["closed", "merged"] as const) {
-      assert.equal(deletedBranches({ state, tip: OLD_HEAD, seenBy }).length, 1, `${state}, ${seenBy}`);
+      const deleted = await deletedBranches({ state, tip: OLD_HEAD, seenBy });
+      assert.equal(deleted.length, 1, `${state}, ${seenBy}`);
     }
   }
 });

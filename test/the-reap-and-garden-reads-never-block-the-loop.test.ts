@@ -10,7 +10,7 @@ import * as garden from "../src/lib/gardener.js";
 import * as daemon from "../src/lib/daemon.js";
 import { ghJsonAsync } from "../src/lib/github-transport.js";
 import * as runTask from "../src/run-task.js";
-import { runAutomaticBranchReapRung, reapBranchesCommand, reapBranchesCommandAsync } from "../src/run-task.js";
+import { DECLARED_BRANCH_GUARDS, runAutomaticBranchReapRung, reapBranchesCommandAsync } from "#src/run-task.js";
 import type { AutomaticBranchReapState } from "../src/lib/branch-reaper.js";
 import type { Config } from "../src/lib/config.js";
 import { ghShim, type GhShimRoute } from "./helpers/gh-shim.js";
@@ -151,25 +151,47 @@ describe("test/the-reap-and-garden-reads-never-block-the-loop.test.ts", () => {
   test("the async reaper preserves CLI verdicts, caches and ledger rows", async () => {
     const fx = slowChildren();
     try {
-      const run = (async: boolean) => {
-        const ledgerPath = join(fx.root, async ? "async.ndjson" : "sync.ndjson");
-        const cache: Record<string, unknown> = {};
-        const opts = {
-          root: fx.root, ownerRepo: { owner: "acme", repo: "demo" }, ledgerPath, runId: "SAME", quiet: true,
-          onMergedHeadCacheUpdate: (next: unknown) => { cache.merged = next; },
-          onNoPrHeadCacheUpdate: (next: unknown) => { cache.none = next; },
-          onExitReason: (reason: string) => { cache.reason = reason; },
-        };
-        return { result: async ? reapBranchesCommandAsync(["--prune"], opts) : reapBranchesCommand(["--prune"], opts), cache, ledgerPath };
-      };
-      const sync = run(false), async = run(true);
-      assert.equal(await async.result, sync.result);
-      assert.deepEqual(async.cache, sync.cache);
-      const rows = (path: string) => readFileSync(path, "utf8").trim().split("\n").map((line) => {
-        const { ts, ...row } = JSON.parse(line);
+      const ledgerPath = join(fx.root, "ledger.ndjson");
+      const cache: Record<string, unknown> = {};
+      const code = await reapBranchesCommandAsync(["--prune"], {
+        root: fx.root, ownerRepo: { owner: "acme", repo: "demo" }, ledgerPath, runId: "SAME", quiet: true,
+        onMergedHeadCacheUpdate: (next) => { cache.merged = next; },
+        onNoPrHeadCacheUpdate: (next) => { cache.none = next; },
+        onExitReason: (reason) => { cache.reason = reason; },
+      });
+      // Recorded from the synchronous CLI over this fixture.
+      const missing = DECLARED_BRANCH_GUARDS.filter((name) => name !== "main" && name !== "old");
+      assert.equal(code, 1);
+      assert.deepEqual(cache, {
+        merged: { main: "main-sha", old: "old-sha" },
+        none: {},
+        reason: `guard-list drift: orphan_declarations=${DECLARED_BRANCH_GUARDS.length} dead_declared_guards=${missing.length}`,
+      });
+      const rows = readFileSync(ledgerPath, "utf8").trim().split("\n").map((line) => {
+        const { ts, host, actor_pid, actor, ...row } = JSON.parse(line);
         return row;
       });
-      assert.deepEqual(rows(async.ledgerPath), rows(sync.ledgerPath));
+      const common = { run_id: "SAME", task_id: "REAP" };
+      assert.deepEqual(rows, [
+        {
+          ...common, step: "branch_reap.dry_run", branches: 2, deletable: 1, guarded: 1, hold: 0, undetermined: 0,
+          undeclared_guards: [], dangling_citations: [], orphan_declarations: DECLARED_BRANCH_GUARDS, missing_branches: missing,
+          held_branches: [], kept_reversible_close_branches: [], kept_handoff_receipt_branches: [],
+          patch_ids_compared: 0, patch_ids_reused: 0, reasons: { main: "protected", old: "merged" },
+        },
+        {
+          ...common, step: "branch_reap.hygiene_shadow", mode: "shadow", claims_read: true, would_reap: 0,
+          credited_sibling_stale: 0, orphan_unshipped_stale: 0, candidates: [],
+        },
+        {
+          ...common, step: "wipe_test.attempt_shadow", mode: "shadow", repo: "acme/demo", pair_rows_read: false,
+          attempts: 0, measured: 0, unmeasured: 0, open_pr: 0, names: [],
+        },
+        {
+          ...common, step: "branch_reap.pruned", withheld: 0, withheld_branches: [], open_pulls_moved: false,
+          deleted: 1, skipped: 0, failed: 0, deleted_branches: ["old"],
+        },
+      ]);
     } finally { fx.close(); }
   });
 

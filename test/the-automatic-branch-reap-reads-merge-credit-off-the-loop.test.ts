@@ -1,7 +1,7 @@
 // W1-T13325 — the daemon's automatic branch reap read merge credit with the synchronous reader, whose memo
 // dies with the process: the first reap after each daemon start decompressed every rotation on the loop.
 // These tests pin that the automatic pass awaits the scan that keeps durable digests, that a failed read
-// still gives no credit answer, and that the synchronous command keeps the synchronous reader.
+// still gives no credit answer.
 import assert from "node:assert/strict";
 import fs, { readdirSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
@@ -13,7 +13,7 @@ import type { Plan } from "#src/lib/plan.js";
 import { createCreditScanMemo, readLedgerLines, readMergeCreditedTaskIdsAsync } from "#src/lib/status.js";
 import { writeLedger, type LedgerFixture } from "#test/helpers/ledger-fixture.js";
 import {
-  DECLARED_BRANCH_GUARDS, reapBranchesCommand, reapBranchesCommandAsync, runAutomaticBranchReapRung,
+  DECLARED_BRANCH_GUARDS, reapBranchesCommandAsync, runAutomaticBranchReapRung,
 } from "#test/helpers/run-task-test.js";
 
 const NOW = Date.parse("2026-11-17T12:00:00Z");
@@ -22,13 +22,15 @@ const TIP_S = Math.floor((NOW - 30 * 86_400_000) / 1000);
 const MTIME_S = 1_791_000_000;
 const CREDITED_SLUG = "w1t1060-instrument-declare", OPEN_SLUG = "w1t1061-instrument-read";
 const CREDITED_RUN = "run-W1-T2000-1700000000000", OPEN_RUN = "run-W1-T2001-1700000000000";
-const NAMES = [CREDITED_SLUG, OPEN_SLUG, CREDITED_RUN, OPEN_RUN];
+const UNNAMED = "tmp-experiment", IN_MAIN = "integrated-experiment";
+const HELD = [CREDITED_SLUG, OPEN_SLUG, CREDITED_RUN, OPEN_RUN, UNNAMED];
+const NAMES = [...HELD, IN_MAIN];
 const plan = (): Plan => ({ tasks: ["W1-T1060", "W1-T1061", "W1-T2000", "W1-T2001"].map((id) => ({ id })), byId: new Map() }) as never;
 
 /** What a pass reports once it has a credit answer, and what it reports with none (as at origin/main). */
 const CREDIT_READ = { slug: { [CREDITED_SLUG]: "named_task_credited", [OPEN_SLUG]: "named_task_open" },
-  run: { [CREDITED_RUN]: "credited_sibling_stale", [OPEN_RUN]: "orphan_unshipped_stale" }, held: [...NAMES].sort() };
-const NO_ANSWER = { slug: { [CREDITED_SLUG]: "named_task_open", [OPEN_SLUG]: "named_task_open" }, run: {}, held: [...NAMES].sort() };
+  run: { [CREDITED_RUN]: "credited_sibling_stale", [OPEN_RUN]: "orphan_unshipped_stale" }, held: [...HELD].sort() };
+const NO_ANSWER = { slug: { [CREDITED_SLUG]: "named_task_open", [OPEN_SLUG]: "named_task_open" }, run: {}, held: [...HELD].sort() };
 
 /** Merge credit for W1-T1060 and W1-T2000, held ONLY in two gzip archives; the live file starts empty. */
 function corpus(t: TestContext): LedgerFixture {
@@ -43,12 +45,16 @@ function corpus(t: TestContext): LedgerFixture {
   return fixture;
 }
 
-/** A remote with two slug branches and two stale run branches, no pull request, and no dispatch claim. */
+/** A remote with slug, run and unnamed branches, no pull request, and no dispatch claim. */
 function remote(onCall?: (cmd: string, args: string[]) => void): (cmd: string, args: string[]) => string {
   return (cmd, args) => {
     onCall?.(cmd, args);
-    if (args[0] === "ls-remote") return args.includes("refs/rmd-dispatch/*") ? "" : ["a1\trefs/heads/main", ...NAMES.map((name, i) => `b${i}\trefs/heads/${name}`)].join("\n");
-    if (args.includes("--merged=origin/main")) return "origin/main";
+    if (args[0] === "ls-remote") {
+      if (args.includes("refs/rmd-dispatch/*")) return "";
+      if (args.includes(`refs/heads/${IN_MAIN}`)) return `b${NAMES.indexOf(IN_MAIN)}\trefs/heads/${IN_MAIN}`;
+      return ["a1\trefs/heads/main", ...NAMES.map((name, i) => `b${i}\trefs/heads/${name}`)].join("\n");
+    }
+    if (args.includes("--merged=origin/main")) return `origin/main\norigin/${IN_MAIN}`;
     if (args[0] === "for-each-ref") return ["origin/main\ta1\t1", ...NAMES.map((name, i) => `origin/${name}\tb${i}\t${TIP_S}`)].join("\n");
     if (cmd !== "git") return "";
     if (args[0] === "merge-base") throw new Error("not an ancestor");
@@ -135,10 +141,6 @@ test("W1-T13325 criterion 2: a credit read that throws or rejects leaves slug an
       assert.deepEqual(reported(fixture), NO_ANSWER);
     });
   }
-  // The synchronous driver over a throwing reader, the only form origin/main had, reports the same.
-  const fixture = corpus(t);
-  reapBranchesCommand([], { ...commandOpts(fixture), readMergeCreditedTaskIds: failures[0]![1] });
-  assert.deepEqual(reported(fixture), NO_ANSWER);
 });
 
 test("W1-T13325 criterion 3: a restarted process reads the credit from the digests the automatic pass left", async (t) => {
@@ -169,11 +171,28 @@ test("W1-T13325 criterion 4: the automatic pass reads no rotation synchronously 
   assert.deepEqual(reported(fixture), CREDIT_READ);
 });
 
-test("W1-T13325 criterion 5: the synchronous command still reads credit with the synchronous reader", async (t) => {
+test("W1-T19212 criterion 3: the async driver keeps and reasons the same fixture branches as before", async (t) => {
   const fixture = corpus(t);
-  let code: unknown;
-  const counts = await countingSyncReads(async () => { code = reapBranchesCommand([], commandOpts(fixture)); });
-  assert.equal(typeof code, "number", "the synchronous driver returns its exit code, not a promise");
+  const stdout = t.mock.method(console, "log", () => {});
+  t.mock.method(console, "error", () => {});
+  const counts = await countingSyncReads(async () => {
+    await reapBranchesCommandAsync(["--prune"], { ...commandOpts(fixture), quiet: false });
+  });
   assert.deepEqual(reported(fixture), CREDIT_READ);
-  assert.deepEqual(counts, { rotationReads: 2, gunzips: 2 }, "both archives were read on the caller's stack");
+  const rows = readLedgerLines(fixture.path);
+  const report = rows.find((row) => row.step === "branch_reap.dry_run");
+  assert.deepEqual(report?.reasons, {
+    main: "protected",
+    [CREDITED_SLUG]: "named_task_credited",
+    [OPEN_SLUG]: "named_task_open",
+    [CREDITED_RUN]: "no_pr_ever",
+    [OPEN_RUN]: "no_pr_ever",
+    [UNNAMED]: "no_pr_ever",
+    [IN_MAIN]: "tip_in_main",
+  });
+  assert.deepEqual(rows.find((row) => row.step === "branch_reap.pruned")?.deleted_branches, [IN_MAIN]);
+  const lines = stdout.mock.calls.map(({ arguments: args }) => args.join(" "));
+  assert.ok(lines.some((line) => line.includes(`${CREDITED_SLUG} — `) && line.endsWith("[named_task_credited]")));
+  assert.ok(lines.some((line) => line.includes(`${UNNAMED} — `) && line.endsWith("[no_pr_ever]")));
+  assert.deepEqual(counts, { rotationReads: 0, gunzips: 0 });
 });
