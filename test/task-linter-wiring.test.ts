@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join, relative } from "node:path";
@@ -16,7 +16,7 @@ import { gitRepo, type GitRepo } from "./helpers/git-repo.js";
 
 const runTaskSrc = readFileSync(fileURLToPath(new URL("../src/cli/commands/run-task-verb.ts", import.meta.url)), "utf8");
 const REPO_ROOT = join(dirname(fileURLToPath(import.meta.url)), "..");
-const PLAN_PORCELAIN_BEFORE = execFileSync("git", ["-C", REPO_ROOT, "status", "--porcelain", "--", "plan/"], { encoding: "utf8" });
+const PLAN_PORCELAIN_BEFORE = captureBeforeSnapshot(() => execFileSync("git", ["-C", REPO_ROOT, "status", "--porcelain", "--", "plan/"], { encoding: "utf8" }));
 
 // ── §5C Layer A pre-dispatch guard is WIRED into the run path (W1-T20c) ───────
 
@@ -737,6 +737,22 @@ test("the wiring probe shard lands outside the live plan tree", () => {
 // naming that exact path and nothing else.
 const CONCURRENT_FEEDBACK_WRITE = /^\?\? plan\/feedback\//;
 
+type BeforeSnapshot = { ok: true; porcelain: string } | { ok: false; message: string };
+
+function captureBeforeSnapshot(read: () => string): BeforeSnapshot {
+  try {
+    return { ok: true, porcelain: read() };
+  } catch (error) {
+    return { ok: false, message: `Before-snapshot unavailable: ${error instanceof Error ? error.message : String(error)}` };
+  }
+}
+
+function checkPlanTreeUnchanged(snapshot: BeforeSnapshot, after: string): string | null {
+  if (!snapshot.ok) return snapshot.message;
+  const result = classifyPlanPorcelainDelta(snapshot.porcelain, after);
+  return result.status === "clean" ? null : result.message;
+}
+
 function planPorcelainPaths(porcelain: string): string[] {
   return porcelain.split("\n")
     .filter(Boolean)
@@ -798,10 +814,87 @@ test("two empty snapshots classify clean with no finding", () => {
   assert.deepEqual(classifyPlanPorcelainDelta("", ""), { status: "clean" });
 });
 
+test("W1-T20498 criterion 1: a throwing before-snapshot read is captured, not thrown", () => {
+  assert.deepEqual(captureBeforeSnapshot(() => { throw new Error("git status failed: permission denied"); }), {
+    ok: false,
+    message: "Before-snapshot unavailable: git status failed: permission denied",
+  });
+  assert.deepEqual(captureBeforeSnapshot(() => { throw "git unavailable"; }), {
+    ok: false,
+    message: "Before-snapshot unavailable: git unavailable",
+  });
+  assert.deepEqual(captureBeforeSnapshot(() => "?? plan/tasks.d/inherited.yaml\n"), {
+    ok: true,
+    porcelain: "?? plan/tasks.d/inherited.yaml\n",
+  });
+});
+
+test("W1-T20498 criterion 2: an unavailable before-snapshot reports its message as the plan-tree failure", () => {
+  const snapshot = captureBeforeSnapshot(() => { throw new Error("git status failed: permission denied"); });
+  assert.equal(checkPlanTreeUnchanged(snapshot, ""), "Before-snapshot unavailable: git status failed: permission denied");
+
+  // Fail only the startup git read in a fresh process; the after-read still uses real git.
+  const preload = `
+    import childProcess from "node:child_process";
+    import { syncBuiltinESMExports } from "node:module";
+    const original = childProcess.execFileSync;
+    let failed = false;
+    childProcess.execFileSync = function(command, args, ...rest) {
+      if (!failed && command === "git" && args.includes("status") && args.includes("plan/")) {
+        failed = true;
+        throw new Error("git status failed: permission denied");
+      }
+      return original.call(this, command, args, ...rest);
+    };
+    syncBuiltinESMExports();
+  `;
+  const child = spawnSync(process.execPath, [
+    "--import", "tsx", "--import", "./test/setup/tmp-hygiene.ts",
+    "--import", `data:text/javascript,${encodeURIComponent(preload)}`,
+    "--test", "--test-reporter=tap",
+    "--test-name-pattern=^(the run path INVOKES|the plan tree is unchanged after the suite runs)",
+    fileURLToPath(import.meta.url),
+  ], {
+    cwd: REPO_ROOT,
+    encoding: "utf8",
+    timeout: 180_000,
+    env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+  });
+  assert.ifError(child.error);
+  const output = child.stdout + child.stderr;
+  assert.equal(child.status, 1, output);
+  assert.match(output, /ok [0-9]+ - the run path INVOKES/, output);
+  assert.match(output, /not ok [0-9]+ - the plan tree is unchanged after the suite runs/, output);
+  assert.match(output, /Before-snapshot unavailable: git status failed: permission denied/, output);
+  assert.match(output, /# pass 1\n# fail 1/, output);
+});
+
+test("W1-T20498 criterion 3: clean, pre-existing and introduced plan deltas classify as before", () => {
+  const inherited = "plan/tasks.d/inherited.yaml";
+  const introduced = "plan/tasks.d/introduced.yaml";
+  for (const [before, after, status, message] of [
+    ["", "", "clean", null],
+    [`?? ${inherited}\n`, ` M ${inherited}\n`, "pre_existing",
+      `This plan dirt predates this suite and was already present at startup (not a regression in this file)\n${inherited}`],
+    [`?? ${inherited}\n`, ` M ${inherited}\n?? ${introduced}\n`, "introduced",
+      `This suite's run left new plan dirt behind\n${introduced}`],
+  ] as const) {
+    assert.equal(classifyPlanPorcelainDelta(before, after).status, status);
+    assert.equal(checkPlanTreeUnchanged(captureBeforeSnapshot(() => before), after), message);
+  }
+});
+
+test("W1-T20498 criterion 4: a suite-introduced plan path still fails the check and is named", () => {
+  const path = "plan/tasks.d/zzz-w1-t497-wiring-probe.yaml";
+  const message = checkPlanTreeUnchanged(captureBeforeSnapshot(() => ""), `?? ${path}\n`);
+  assert.equal(message, `This suite's run left new plan dirt behind\n${path}`);
+  assert.throws(() => { if (message !== null) assert.fail(message); }, { message });
+});
+
 test("the plan tree is unchanged after the suite runs", () => {
   const after = execFileSync("git", ["-C", REPO_ROOT, "status", "--porcelain", "--", "plan/"], { encoding: "utf8" });
-  const result = classifyPlanPorcelainDelta(PLAN_PORCELAIN_BEFORE, after);
-  if (result.status !== "clean") assert.fail(result.message);
+  const message = checkPlanTreeUnchanged(PLAN_PORCELAIN_BEFORE, after);
+  if (message !== null) assert.fail(message);
 });
 
 test("the concurrent-writer exclusion cannot hide anything this suite could leave behind", () => {
