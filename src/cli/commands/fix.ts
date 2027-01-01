@@ -6203,7 +6203,11 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         row.task_id === opts.taskId && row.pr_number === prNumber && row.head_sha === priorHeadSha);
       if (waiting?.catalog === "ops" && waiting.outcome === "refused" && waiting.reason === "ops-landing-waiting" &&
           Array.isArray(waiting.paths) && waiting.paths.length > 0 && waiting.paths.every(path => typeof path === "string")) {
-        landingAnswer = await amendScope(waiting.paths, waiting.paths, priorHeadSha, true);
+        const waitingPins = readReplacedPins(waiting.replaces_pinned) ?? [];
+        landingAnswer = await amendScope(waiting.paths, waiting.paths, priorHeadSha, true, {
+          ...(waitingPins.length > 0 ? { replaces_pinned: waitingPins } : {}),
+          ...(Array.isArray(waiting.saved_paths) ? { saved_paths: waiting.saved_paths as string[] } : {}),
+        }, undefined, waiting.paths);
         if (landingAnswer.kind !== "refused") askedScope = waiting;
       }
     }

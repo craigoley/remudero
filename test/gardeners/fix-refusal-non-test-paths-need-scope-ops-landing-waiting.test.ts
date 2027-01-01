@@ -22,6 +22,7 @@ const opsUrl = "https://github.com/acme/ops/pull/17";
 const declared = "src/declared.ts";
 const shared = "src/shared.ts";
 const other = "src/other.ts";
+const pinnedTest = "test/worker/pinned.test.ts";
 const baseText = "export const value = 1;\n";
 const workerText = "export const value = 2;\n";
 const mount = { model: "sonnet", effort: "medium" as const, maxTurns: 20, contextBudget: 120000 };
@@ -76,6 +77,7 @@ function fixture(t: TestContext, { opsText = record(), requested = [shared] } = 
   const opsDir = join(root, "repos", "ops");
   const { clone: repo } = originWithClone(repoDir, { scope: t, seed: {
     "plan/tasks.yaml": "[]\n", [declared]: baseText, [shared]: baseText, [other]: baseText,
+    [pinnedTest]: 'import assert from "node:assert/strict";\nconst value = 1;\nassert.equal(value, 1);\n',
   } });
   repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
@@ -212,4 +214,33 @@ test("W1-T20529: a failure the remedy does not heal still gets its fix round", a
       assert.ok(f.observedWorkerFiles.length > workers);
     });
   }
+});
+
+test("W1-T20529: queued pin amendments retain their ruling and all saved work", async t => {
+  const f = fixture(t);
+  const testPath = pinnedTest;
+  const pins = [{ path: testPath, value: "assert.equal(value, 1)" }];
+  const savedPaths = [testPath, other];
+  put(f.repo.dir, testPath, workerText);
+  put(f.repo.dir, other, workerText);
+  // requestReplacedPins records the approved pins and the complete worker edit set,
+  // which can contain more files than the amendment itself asks to admit.
+  f.rows.push({ step: "fix.scope_amendment", task_id: taskId, pr_number: 25387,
+    head_sha: f.head, catalog: "ops", outcome: "refused", reason: "ops-landing-waiting",
+    paths: [testPath], replaces_pinned: pins, saved_paths: savedPaths });
+  const { result } = await f.round();
+  assert.equal(f.observedWorkerFiles.length, 0);
+  assert.equal(result.reason, "awaiting scope amendment branch update");
+  assert.equal(f.inputs.length, 1);
+  const amended = parseTasksFromYaml(f.inputs[0]!.content, recordPath)[0]!;
+  assert.deepEqual(amended.files, [declared, testPath]);
+  assert.deepEqual(amended.replaces_pinned, pins);
+  const resumed = f.scopeRows().at(-1)!;
+  assert.deepEqual(resumed.replaces_pinned, pins);
+  assert.deepEqual(resumed.saved_paths, savedPaths);
+  assert.equal(resumed.recovery_status, "saved");
+  const recovery = JSON.parse(readFileSync(resumed.recovery_path as string, "utf8"));
+  const entries = JSON.parse(recovery.payload) as { path: string; data: string }[];
+  assert.deepEqual(entries.map(entry => entry.path).sort(), [...savedPaths].sort());
+  assert.ok(entries.every(entry => entry.data === Buffer.from(workerText).toString("base64")));
 });
