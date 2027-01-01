@@ -169,11 +169,13 @@ test("W1-T14352 criterion 3: a dismissed incident does not reopen on the same ro
   assert.equal(h.state().closed.some((c) => c.id === incident.id), false, "the dismissed record is consumed by the reopening");
 });
 
-test("W1-T14352 criterion 4: with no matching answer the incident runs as today (an-unanswered-incident-runs-as-today)", async (t) => {
+test("W1-T20619 criterion 2: an unmatched answer evaluation leaves reviewer sequence unchanged; W1-T14352 criterion 4: with no matching answer the incident runs as today (an-unanswered-incident-runs-as-today)", async (t) => {
   const { h, incident } = await openIncident(t);
   const opened = h.state().incident!;
+  const seqBeforeAnswerEvaluation = h.state().seq;
   h.queue.push(answerRow("reviewer-regression-000000000000", "Close as a false alarm"), answerRow("W1-T1", "Close as a false alarm"));
   const decision = await h.evaluate(REGRESSED);
+  assert.equal(h.state().seq, seqBeforeAnswerEvaluation, "unmatched answers leave the reviewer sequence unchanged");
   assert.equal(decision.route, "healed", "the healed route stands");
   assert.equal(h.state().incident?.id, incident.id);
   assert.deepEqual(h.state().incident, opened, "the incident is unchanged");
@@ -185,6 +187,5 @@ test("W1-T14352 criterion 4: with no matching answer the incident runs as today 
   assert.equal(h.state().incident, null, "returning to baseline closes it");
   assert.equal(h.state().closed.find((c) => c.id === incident.id)?.closedReason, undefined, "its reason is the legacy return to baseline");
   assert.equal(h.steps("reviewer.regression_closed").at(-1)!.extra.closed_reason, "returned-to-baseline");
-  assert.equal(h.state().seq, h.state().seq);
   assert.equal(health.REVIEWER_HEALTH_READ_STEPS.includes("panel.question_answered"), true, "the answer step is read");
 });
