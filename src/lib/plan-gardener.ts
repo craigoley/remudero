@@ -184,32 +184,34 @@ function codeTrailerCommits(log: string): Map<string, string> {
 const OPS_TRAILER_LOG_ARGS = ["log", "--grep=^Remudero-Task:", "--format=%x1e%H%n%B%x1d", "--name-only"];
 
 interface UpstreamPlanInventory {
+  pin?: string;
   taskIds?: readonly string[];
   trailerIds: ReadonlySet<string>;
 }
 
-/** Both upstream reads use the same commit even if a concurrent fetch advances origin/main. */
+/** Keep the commit for moved-function detection even if a concurrent fetch advances origin/main. */
 async function upstreamPlanInventory(repoRoot: string): Promise<UpstreamPlanInventory> {
   const runGit = (args: string[], input?: string, opts?: { maxBuffer?: number }) =>
     hostWorktreeGitAsync(repoRoot, args, { input, maxBuffer: opts?.maxBuffer ?? TRAILER_LOG_MAX_BUFFER });
   const ref = "refs/remotes/origin/main";
+  let pin: string | undefined;
   let trailerIds = new Set<string>();
   try {
     const refs = await runGit(["for-each-ref", "--format=%(refname) %(objectname)", ref]);
     const row = refs.split("\n").find(line => line.startsWith(`${ref} `));
     if (!row) return { taskIds: [], trailerIds };
-    const tip = row.slice(ref.length + 1);
-    trailerIds = trailerTaskIds(await runGit([...TRAILER_LOG_ARGS, tip]));
+    pin = row.slice(ref.length + 1);
+    trailerIds = trailerTaskIds(await runGit([...TRAILER_LOG_ARGS, pin]));
     const monolith = relative(repoRoot, resolveRepoLayout(repoRoot).planMonolith);
     const shardDir = join(dirname(monolith), "tasks.d");
-    const listing = await runGit(["ls-tree", "-r", "--name-only", "-z", tip, "--", shardDir]);
+    const listing = await runGit(["ls-tree", "-r", "--name-only", "-z", pin, "--", shardDir]);
     const paths = [monolith, ...listing.split("\0").filter(file => /\.ya?ml$/.test(file))];
-    const texts = await readBlobsAtRefAsync(runGit, tip, paths);
-    const taskIds = texts.flatMap((blob, index) => planTextTaskIds(blob, `${tip}:${paths[index]}`));
-    return { taskIds, trailerIds };
+    const texts = await readBlobsAtRefAsync(runGit, pin, paths);
+    const taskIds = texts.flatMap((blob, index) => planTextTaskIds(blob, `${pin}:${paths[index]}`));
+    return { pin, taskIds, trailerIds };
   } catch {
     // A present but unreadable upstream plan cannot prove that a dependency is unknown.
-    return { trailerIds };
+    return { pin, trailerIds };
   }
 }
 
@@ -696,11 +698,12 @@ export function planStateAgreementGarden(
   };
 }
 
-/** W1-T20473: read at origin/main, as the ops catalog's own reads are; a failed read is named on the scorecard. */
-async function codeThatMoved(inv: PlanInventory, repoRoot: string, claimedIds: NonNullable<PlanGardenOps["claimedIds"]>): Promise<PlanInventory["moved"]> {
+/** Read code at the upstream plan pin. The scorecard names failed reads. */
+async function codeThatMoved(inv: PlanInventory, repoRoot: string, pin: string | undefined, claimedIds: NonNullable<PlanGardenOps["claimedIds"]>): Promise<PlanInventory["moved"]> {
+  if (pin === undefined) return { unreadable: "origin/main commit is unavailable" };
   try {
     const waiting = inv.open.filter((t) => t.type === "implement");
-    const [functions, claimed] = await Promise.all([movedFunctions(waiting, repoRoot, "refs/remotes/origin/main"), claimedIds()]);
+    const [functions, claimed] = await Promise.all([movedFunctions(waiting, repoRoot, pin), claimedIds()]);
     return { functions, claimed };
   } catch (error) {
     return { unreadable: String((error as Error)?.message ?? error) };
@@ -731,7 +734,7 @@ export function planGardenSpec(deps: GardenerDeps, opsSeam?: PlanGardenOps): Gar
       const [opsRead, upstream] = await Promise.all([opsSeam.read(), upstreamPlanInventory(deps.repoRoot)]);
       const reserved = opsSeam.reservedIds ? (await opsSeam.reservedIds()) ?? "unreadable" : undefined;
       const inv = inventoryOf(opsRead, reserved, upstream);
-      if (opsSeam.claimedIds) inv.moved = await codeThatMoved(inv, deps.repoRoot, opsSeam.claimedIds);
+      if (opsSeam.claimedIds) inv.moved = await codeThatMoved(inv, deps.repoRoot, upstream.pin, opsSeam.claimedIds);
       return inv;
     } } : {}),
     fingerprint: (inv) => `${inv.all.length}:${inv.open.map((t) => t.id).join(",")}${repointCandidates(inv).map((a) => `:${a.target}+${a.addFiles!.join("+")}`).join("")}`,
