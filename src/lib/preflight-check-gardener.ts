@@ -5,7 +5,7 @@ import { fixedClock, systemClock } from "./clock.js";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { prepareGardenTaskIds, type GardenAction, type GardenCheckout, type GardenerDeps, type GardenSpec, type GardenTaskIdMinter } from "./gardener.js";
-import { machineShardHeaderLines, machineShardLandingGuard, machineShardLintRefusal } from "./machine-filing.js";
+import { machineShardLandingGuard, machineShardLintRefusal } from "./machine-filing.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 
 export const PREFLIGHT_CHECK_GARDEN = "preflight-check";
@@ -125,7 +125,8 @@ export function renderPreflightCheckFinding(id: string, action: Pick<Action, "ta
   const title = `Review the cost of the author preflight check ${action.target}`;
   return [
     `- id: ${id}`, `  title: ${JSON.stringify(title)}`, "  repo: remudero", "  depends_on: []",
-    "  type: manual", ...machineShardHeaderLines([]), "  dispatch_hold: true", "  budget_usd: 0", "  files: []",
+    "  type: manual", "  verify: human", "  risk: low", "  status: queued", "  attempts: 0", "  author_class: machine",
+    "  dispatch_hold: true", "  budget_usd: 0", "  files: []",
     `  origin: ${JSON.stringify(action.origin)}`,
     `  rationale: ${JSON.stringify(action.reason)}`,
     '  design: "Ask a person to judge whether the check earns its author time using this evidence."',
