@@ -979,14 +979,11 @@ export function fitAcceptanceBullet(bullet: string, max: number = COMMIT_BODY_MA
   return bullet.length <= max ? bullet : bullet.slice(0, max - 1) + "\u2026";
 }
 
-/** The executable proof for a triage outcome, in the house `grep: <pattern> in <path>` dialect
- *  {@link "./review.js".parseWhitelistedProof} accepts \u2014 a fixed English phrase here used to cap
- *  every triage PR at 0 proofs executed. Derived from `decision.status`, never re-typed, so it
- *  can't drift from the status `setFeedbackStatus` writes into the same diff; it discriminates
- *  because the entry reads `status: new` at the merge base. */
+/** Match the complete top-level status line the feedback writer adds. Triage starts with a `new`
+ *  entry, and quoted or nested statuses inside that entry are indented. */
 // Why: docs/forensics/triage.md#triageacceptanceproof (the fixed-phrase capped-verdict incident).
 export function triageAcceptanceProof(feedbackId: string, status: FeedbackStatus): string {
-  return `grep: status: ${status} in ${feedbackEntryRepoPath(feedbackId)}`;
+  return `grep: ^status: ${status}$ in ${feedbackEntryRepoPath(feedbackId)}`;
 }
 
 /** One Acceptance criterion as the labelled two-line form (`- claim: \u2026` + indented `proof: \u2026`),
@@ -997,6 +994,16 @@ export function triageAcceptanceProof(feedbackId: string, status: FeedbackStatus
 // Why: docs/forensics/triage.md#acceptancecriterionlines (the mid-phrase-ellipsis incident).
 export function acceptanceCriterionLines(claim: string, proof: string, max: number = COMMIT_BODY_MAX_LINE): string[] {
   return [fitAcceptanceBullet(`- claim: ${claim}`, max), ` proof: ${proof}`];
+}
+
+function closureAcceptanceLines(claim: string, feedbackId: string, status: FeedbackStatus): string[] {
+  const proof = triageAcceptanceProof(feedbackId, status);
+  const lines = acceptanceCriterionLines(claim, proof);
+  // The parser also accepts a bare proof bullet, which saves room for longer entry paths.
+  if (lines[1].length > COMMIT_BODY_MAX_LINE && proof.length + 2 <= COMMIT_BODY_MAX_LINE) {
+    return [`- ${proof}`];
+  }
+  return lines;
 }
 
 /** The commit message (and PR title+body) the HARNESS authors for a triage outcome — never the
@@ -1021,9 +1028,9 @@ export function triageCommitMessage(opts: {
       ...wrapBodyLine(`Grounding found this already answered — adds NO redundant task: ${decision.detail}`),
       "",
       "Acceptance:",
-      ...acceptanceCriterionLines(
+      ...closureAcceptanceLines(
         `feedback#${feedbackId} already decided, NO task — the entry is closed out, not left open`,
-        triageAcceptanceProof(feedbackId, decision.status),
+        feedbackId, decision.status,
       ),
       "",
       `Remudero-Task: ${taskId}`,
@@ -1040,9 +1047,9 @@ export function triageCommitMessage(opts: {
       ),
       "",
       "Acceptance:",
-      ...acceptanceCriterionLines(
+      ...closureAcceptanceLines(
         `feedback#${feedbackId} grilled: ambiguous, NO task — parked on a needs-human issue`,
-        triageAcceptanceProof(feedbackId, decision.status),
+        feedbackId, decision.status,
       ),
       "",
       `Remudero-Task: ${taskId}`,
@@ -1058,7 +1065,7 @@ export function triageCommitMessage(opts: {
     "Acceptance:",
     ...acceptanceCriterionLines(
       `feedback#${feedbackId} proposal filed — in-diff provenance back to the entry`,
-      opts.proposalTaskPath === undefined ? triageAcceptanceProof(feedbackId, decision.status)
+      opts.proposalTaskPath === undefined ? `grep: status: ${decision.status} in ${feedbackEntryRepoPath(feedbackId)}`
         : `grep: ^- id: ${opts.proposalTaskId ?? taskId} in ${opts.proposalTaskPath}`,
     ),
     "",
