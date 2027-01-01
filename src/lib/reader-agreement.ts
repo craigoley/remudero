@@ -5,7 +5,7 @@ import { setImmediate as turn } from "node:timers/promises";
 import { instanceBoardSnapshotSeed, OPEN_SNAPSHOT_RESAVE_MS } from "./board-snapshot-cache.js";
 import { appendLedger } from "./ledger.js";
 import { createGithubKeepWarm } from "./github-refresh-pacer.js";
-import { readLedgerUnionRawLinesAsync, rotationStatKey, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerUnionRawRead, type LedgerUnionRawReadOptions } from "./ledger-union.js";
+import { ledgerLineDigests, readLedgerUnionRawLinesAsync, rotationStatKey, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationLineStore, type LedgerUnionRawRead, type LedgerUnionRawReadOptions } from "./ledger-union.js";
 import { TASK_STATUSES, type Plan } from "./plan.js";
 import {
   buildBatchedGithub, buildLedgerIndex, defaultCreditStorePath, dispatchesWithoutNewOwnedPr, infrastructureRefusal,
@@ -150,15 +150,45 @@ interface HeldPass {
   keep: (line: string) => boolean;
   heldLines: HeldLines;
   /** Holds what the read took from each archive it read whole, and lets go of those outside its window. */
-  finish: (unread: readonly string[]) => void;
+  finish: (unread: readonly string[]) => Promise<void>;
 }
 
-/** One reader's archives, held in memory between checks. An archive never changes once written (its size and mtime are
- *  checked all the same), so each is unpacked again only for a token it was not read for. The board's and the
- *  independent reader's are separate, so neither figure rests on what the other one read. */
+/** What one holder took from each archive, kept beside the ledger for the next check and the next process. The stored
+ *  lines open with one that says what was taken, so a read asking for anything else opens the archive again. */
+class KeptArchives<About extends object> {
+  private readonly store: LedgerRotationLineStore;
+
+  constructor(ledgerPath: string, holder: string, steps: readonly string[]) {
+    this.store = ledgerLineDigests(dirname(ledgerPath), { holder: `reader-agreement-${holder}`, version: "1", steps });
+  }
+
+  /** Asked before {@link put}, which files the lines under the archive as it was when this was asked. */
+  async get(entry: LedgerCorpusEntry): Promise<{ about: About; lines: string[] } | undefined> {
+    const stored = await this.store.get(entry);
+    return stored === undefined ? undefined : { about: JSON.parse(stored[0]!) as About, lines: stored.slice(1) };
+  }
+
+  put(entry: LedgerCorpusEntry, about: About, lines: readonly string[]): Promise<void> {
+    return this.store.put(entry, [JSON.stringify(about), ...lines]);
+  }
+
+  /** Removes what is kept of archives that are gone. The first {@link get} does so too. */
+  prune(): Promise<void> {
+    return this.store.prune();
+  }
+}
+
+/** The part of a {@link HeldArchive} that its lines and its file do not say. */
+interface AboutHeld { tokens: string[]; scanned: number; newestAt: number; newestMs?: number; newestLine?: string }
+
+/** One reader's archives, held in memory between checks and in its own files between processes. An archive never changes
+ *  once written (its size and mtime are checked all the same), so each is unpacked again only for a token it was not read
+ *  for. The board's and the independent reader's are separate, so neither figure rests on what the other one read. */
 class HeldArchives {
   private archives = new Map<string, HeldArchive>();
   private tokens: ReadonlySet<string> = new Set(FIGURE_STEP_TOKENS);
+
+  constructor(private readonly ledgerPath: string, private readonly reader: keyof typeof heldArchives) {}
 
   /** Has the archives read from now on held for `tokens` too. A read for other ones still opens what it needs. */
   expect(tokens: readonly string[]): void {
@@ -173,6 +203,8 @@ class HeldArchives {
     const wanted = holdsAnyOf([...this.tokens]);
     const asked = holdsAnyOf(tokens);
     const inWindow = new Map<string, HeldArchive>();
+    const kept = new KeptArchives<AboutHeld>(this.ledgerPath, this.reader, FIGURE_STEP_TOKENS);
+    const read: LedgerCorpusEntry[] = [];
     let reading: HeldArchive | undefined;
     let noted = false;
     const settle = (): void => {
@@ -202,8 +234,13 @@ class HeldArchives {
           return undefined;
         }
         const held = this.archives.get(entry.path);
-        const same = held?.key === key ? held : undefined;
-        if (same && tokens.every(name => same.tokens.has(name))) {
+        let same = held?.key === key ? held : undefined;
+        const answers = (): boolean => same !== undefined && tokens.every(name => same!.tokens.has(name));
+        if (!answers()) {
+          const stored = await kept.get(entry);
+          if (stored) same = { ...stored.about, key, tokens: new Set(stored.about.tokens), lines: stored.lines };
+        }
+        if (same && answers()) {
           inWindow.set(entry.path, same);
           scan.scanned += same.scanned - same.lines.length;
           return same.lines;
@@ -212,9 +249,10 @@ class HeldArchives {
         noted = same !== undefined;
         reading = { ...same, key, tokens: this.tokens, scanned: 0, lines: [], newestAt: 0 };
         inWindow.set(entry.path, reading);
+        read.push(entry);
         return undefined;
       },
-      finish: unread => {
+      finish: async unread => {
         settle();
         for (const path of unread) inWindow.delete(path);
         for (const [path, held] of inWindow) {
@@ -224,7 +262,14 @@ class HeldArchives {
             held.lines.splice(held.newestAt, 0, held.newestLine);
           }
         }
+        if ([...this.archives.keys()].some(path => !inWindow.has(path))) await kept.prune();
         this.archives = inWindow;
+        for (const entry of read) {
+          const held = inWindow.get(entry.path);
+          if (held === undefined) continue;
+          const { scanned, newestAt, newestMs, newestLine, lines } = held;
+          await kept.put(entry, { tokens: [...held.tokens], scanned, newestAt, newestMs, newestLine }, lines);
+        }
       },
     };
   }
@@ -234,7 +279,7 @@ const heldArchives = { board: new Map<string, HeldArchives>(), independent: new 
 
 function heldBy(reader: keyof typeof heldArchives, ledgerPath: string): HeldArchives {
   let held = heldArchives[reader].get(ledgerPath);
-  if (!held) heldArchives[reader].set(ledgerPath, held = new HeldArchives());
+  if (!held) heldArchives[reader].set(ledgerPath, held = new HeldArchives(ledgerPath, reader));
   return held;
 }
 
@@ -266,7 +311,7 @@ export async function readBoardLedgerWindow(path: string, opts: { keep: (line: s
     liveFirst: true, order: "newest-first", rotationWindowMs: STATUS_BOARD_WINDOW_MS,
     minRotations: STATUS_BOARD_MIN_ROTATIONS, keep: opts.held?.keep ?? opts.keep, heldLines: opts.held?.heldLines,
   });
-  opts.held?.finish(union.unread);
+  await opts.held?.finish(union.unread);
   // The union read skips a live file it cannot read; readLedgerUnionBounded threw on it, so the board still does.
   if (union.liveFileRead) await readLiveFile(path);
   const rows: Row[] = [];
@@ -423,6 +468,69 @@ export function projectionLines(tasks: Plan["tasks"]): (line: string) => boolean
   };
 }
 
+/** What the queued count took from one archive: every line it could look up then, and whose rows it left. */
+interface AboutCounted { leftOut: string[]; scanned: number }
+
+/** The tasks and senders a row is about: its own `task_id` and `task`. Nearly every row opens with its plain fields, so
+ *  one is parsed only when a later part of it could hold either name. A line that is no row is about nobody. */
+export function rowIsAbout(line: string): string[] {
+  const about: string[] = [];
+  const field = /[{,]"(\w+)":(?:"([^"\\]*)"|-?\d[\d.eE+-]*|true|false|null)/y;
+  let end = 0;
+  for (let found = field.exec(line); found; found = field.exec(line)) {
+    if ((found[1] === "task_id" || found[1] === "task") && found[2] !== undefined) about.push(found[2]);
+    end = field.lastIndex;
+  }
+  if (line.indexOf('"task":', end) < 0 && line.indexOf('"task_id":', end) < 0) return about;
+  try {
+    const row = JSON.parse(line) as Row | null;
+    return [row?.task_id, row?.task].filter((id): id is string => typeof id === "string");
+  } catch {
+    // deliberate: the read keeps a line that does not parse, so it is never among the lines left out.
+    return [];
+  }
+}
+
+/** The queued count's read of the window: an archive read before answers from what was kept of it, unless it left out a
+ *  row of a task that is asked for now. Most of a week's rows are of merged tasks or of none, and reading all of them
+ *  again at every check was the daemon's largest single cost. */
+function countedPass(ledgerPath: string, scan: WindowScan, tasks: Plan["tasks"]): HeldPass {
+  const looksUp = projectionLines(tasks);
+  const kept = new KeptArchives<AboutCounted>(ledgerPath, "queued", [...CREDIT_STEPS].map(String));
+  const read = new Map<LedgerCorpusEntry, { leftOut: Set<string>; scanned: number; lines: string[] }>();
+  let reading: { leftOut: Set<string>; scanned: number; lines: string[] } | undefined;
+  return {
+    keep: line => {
+      scan.scanned++;
+      const wanted = looksUp(line);
+      if (reading !== undefined) {
+        reading.scanned++;
+        if (wanted) reading.lines.push(line);
+        else for (const id of rowIsAbout(line)) reading.leftOut.add(id);
+      }
+      return wanted || line === scan.newestLine;
+    },
+    heldLines: async entry => {
+      reading = undefined;
+      const stored = await kept.get(entry);
+      const leftOut = new Set(stored?.about.leftOut);
+      if (stored && !tasks.some(task => leftOut.has(task.id))) {
+        scan.scanned += stored.about.scanned - stored.lines.length;
+        return stored.lines;
+      }
+      reading = { leftOut: new Set(), scanned: 0, lines: [] };
+      read.set(entry, reading);
+      return undefined;
+    },
+    finish: async unread => {
+      for (const [entry, taken] of read) {
+        if (unread.includes(entry.path)) continue;
+        await kept.put(entry, { leftOut: [...taken.leftOut].sort(), scanned: taken.scanned }, taken.lines);
+      }
+    },
+  };
+}
+
 /** By ledger, the tasks that the saved credit names and a projection still left unmerged (an override, a revert). */
 const refusedCredits = new Map<string, Set<string>>();
 
@@ -430,7 +538,7 @@ const refusedCredits = new Map<string, Set<string>>();
  *  window. One whose credit the projection refuses has its rows read too, now and by every later check. */
 async function projectedQueueCount(
   plan: Plan, ledgerPath: string, github: GitHub,
-  readKept: (keep: (line: string) => boolean) => Promise<Row[]>,
+  readKept: (tasks: Plan["tasks"]) => Promise<Row[]>,
 ): Promise<number> {
   const refused = refusedCredits.get(ledgerPath) ?? new Set<string>();
   refusedCredits.set(ledgerPath, refused);
@@ -438,7 +546,7 @@ async function projectedQueueCount(
   const credited = new Set(plan.tasks.map(task => task.id)
     .filter(id => !refused.has(id) && (saved[id]?.trailer ?? saved[id]?.["head-branch"]) !== undefined));
   for (;;) {
-    const rows = await readKept(projectionLines(plan.tasks.filter(task => !credited.has(task.id))));
+    const rows = await readKept(plan.tasks.filter(task => !credited.has(task.id)));
     const projections = projectPlan(plan, { ledgerPath, readLedger: () => rows, github, writeCreditStore: () => {} });
     if (github.readFailed?.()) throw new Error("independent queue projection is unavailable");
     const unmerged = [...credited].filter(id => projections.get(id)?.merged !== true);
@@ -456,25 +564,28 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
   const read = options.independentCorpus ?? readLedgerUnionRawLinesAsync;
   const scan: WindowScan = { scanned: 0 };
   // Each pass parses only the lines it kept, and its raw lines are dropped once parsed.
-  // With `tokens`, an archive already read for them answers from memory.
-  const readRows = async (keep: (line: string) => boolean, tokens?: string[]): Promise<Row[]> => {
-    const held = tokens && !options.independentCorpus
-      ? heldBy("independent", options.ledgerPath).pass(scan, tokens, keep, tokens === FIGURE_STEP_TOKENS) : undefined;
+  // An archive already read for what `pass` asks answers from what was held of it.
+  const readRows = async (keep: (line: string) => boolean, pass: () => HeldPass): Promise<Row[]> => {
+    const held = options.independentCorpus ? undefined : pass();
     const window: LedgerUnionRawReadOptions & { heldLines?: HeldLines } = {
       liveFirst: true, order: "newest-first", rotationWindowMs: STATUS_BOARD_WINDOW_MS,
       minRotations: STATUS_BOARD_MIN_ROTATIONS, refuseIncomplete: true, keep: held?.keep ?? keep, heldLines: held?.heldLines,
     };
     const union = await read(dirname(options.ledgerPath), window);
-    held?.finish(union.unread);
+    await held?.finish(union.unread);
     stats.scanned = scan.scanned;
     if (!union.ok || !union.liveFileRead || union.unclassified.length) throw new Error("independent ledger corpus is incomplete");
     if (scan.malformed !== undefined) throw scan.malformed;
-    stats.kept += union.rawLines.length;
-    return parseInTurns(union.rawLines);
+    // "Now" is the newest row's time, and what was kept of an archive need not hold that row.
+    const lines = scan.newestLine === undefined || union.rawLines.includes(scan.newestLine) ? union.rawLines : [...union.rawLines, scan.newestLine];
+    stats.kept += lines.length;
+    return parseInTurns(lines);
   };
-  const steps = await readRows(keepFigureSteps(scan), FIGURE_STEP_TOKENS);
+  const readFigures = (tokens: string[], keep: (line: string) => boolean): Promise<Row[]> => readRows(keep,
+    () => heldBy("independent", options.ledgerPath).pass(scan, tokens, keep, tokens === FIGURE_STEP_TOKENS));
+  const steps = await readFigures(FIGURE_STEP_TOKENS, keepFigureSteps(scan));
   const halted = haltedTasks(steps);
-  const rows = halted.length > 0 ? await readRows(keepNamed(scan, holdsAnyOf(halted.map(token))), halted.map(token)) : [];
+  const rows = halted.length > 0 ? await readFigures(halted.map(token), keepNamed(scan, holdsAnyOf(halted.map(token)))) : [];
   const dispatchStreaks = Object.fromEntries(halted.map(id => [id, independentStreak(rows, id)]));
   const healthyDeploys: Record<string, string> = {};
   const deploys = steps.filter(row => row.step === "deploy.ok" && typeof row.ts === "string")
@@ -498,7 +609,7 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
     // W1-T6246: a cross-check never waits on GitHub. Until the off-loop walk has fresh facts the figure is absent.
     if (github.factsStale?.() !== false) return { dispatchStreaks, healthyDeploys, openPrCount, queuedTaskCount };
     queuedTaskCount = await projectedQueueCount(options.plan, options.ledgerPath, github,
-      keep => readRows(keepNamed(scan, keep)));
+      tasks => readRows(keepNamed(scan, projectionLines(tasks)), () => countedPass(options.ledgerPath, scan, tasks)));
   }
   return { dispatchStreaks, healthyDeploys, openPrCount, queuedTaskCount };
 }
