@@ -24,6 +24,6 @@
 # runs, sonnet 76, haiku 1, 29 unresolved and no GPT row.
 id: P105
 title: 'The weekly-burn table names the model the mount table would route, not the model that ran'
-status: open
-falsifier: 'grep: observedRunModel in src/lib/retro.ts'
+status: adopted
+falsifier: 'grep: UNATTRIBUTED_MODEL in src/lib/retro.ts'
 source: 'R162 mint'
