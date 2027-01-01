@@ -80,6 +80,14 @@ export function savedBoardCode(db: ReadModelDb): string | undefined {
   return db.prepare("SELECT code FROM board_resume WHERE id = 0").get()?.code as string | undefined;
 }
 
+/** W1-T20493: whether the saved board stands a whole save step or more below the newest fact, as after a load that was cut
+ *  short. Whoever resumes it first would wait for the rest. Two index reads. */
+export function savedBoardTrails(db: ReadModelDb): boolean {
+  if (savedBoardCode(db) === undefined) return false;
+  const row = db.prepare("SELECT (SELECT through FROM board_resume WHERE id = 0) AS through, (SELECT max(seq) FROM fact) AS high").get()!;
+  return Number(row.high ?? 0) - Number(row.through) >= BOARD_RESUME_SAVE_ROWS;
+}
+
 /** Returns the committed size, or undefined if the store changed while the fold was being built. */
 export function writeBoardResume(db: ReadModelDb, lease: ReadModelLease, code: string, through: number, revision: number, state: unknown): number | undefined {
   const watched = db.prepare("SELECT revision FROM board_resume_guard WHERE id = 0");

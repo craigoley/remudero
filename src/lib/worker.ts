@@ -58,6 +58,7 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { promisify } from "node:util";
 import { recordedWorktreeGitDir } from "./worktree-git.js";
+import { keepCommonDirPointer } from "./common-dir-pointer.js";
 import { retireUnlinkedDependencyTrees, retireUnlinkedDependencyTreesAfterReuse, stampDependencyTreeUse } from "./dependency-tree-retire.js";
 import { engineTreesRoot, isEngineTreeEntryName } from "./engine-paths.js";
 import { readPidNamespace, resolveTestSlotDir } from "./test-slot.js";
@@ -5563,7 +5564,9 @@ function privateRegistryWorkerPublicScope(args: SpawnWorkerArgs, env: Record<str
       if (existsSync(commonFile)) {
         const relative = readFileSync(commonFile, "utf8").trim();
         if (!relative || relative.length > 4096 || relative.includes("\0")) throw new InstanceRegistryRuntimeError("worker_scope_unqualified");
-        metadata.push(directory(resolve(gitDir, relative)));
+        const shared = directory(resolve(gitDir, relative));
+        keepCommonDirPointer(shared); // the policy below names this file, and the sandbox makes an empty one of a missing path
+        metadata.push(shared);
       }
       for (const target of metadata) { read.add(target); if (!readOnly) write.add(target); else readOnlyRoots.add(target); }
     }

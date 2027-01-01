@@ -85,6 +85,8 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "review gate: streams every archive for the newest posted verdict, with no cold check" },
   { file: "src/lib/review.ts", site: "priorHeadReviewRows", cold: "full-history",
     reason: "review claim gate: reads every archive for an earlier head's review rows, with no cold check" },
+  { file: "src/lib/review.ts", site: "terminalReviewPostedRowExists", cold: "full-history",
+    reason: "review outbox drain: streams every archive for a posted row of one input, so a drain writes its row once; no cold check" },
   { file: "src/lib/serve-policy-convergence.ts", site: "serveLastRestartMsFromLedger", cold: "full-history",
     reason: "serve policy gate: a rotation window with no floor under it, and no cold check" },
   { file: "src/lib/serve-policy-convergence.ts", site: "readFileSync", cold: "full-history",
