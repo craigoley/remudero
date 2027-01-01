@@ -98,3 +98,23 @@ test("W1-T16509 trimmed steps drop only fields no reader reads (or none)", (t) =
   assert.deepEqual(Object.keys(card).filter((field) => field !== "ladder").sort(),
     ["causes", "next", "priced", "total_pr_hours", ...("results" in card ? ["results"] : [])].sort());
 });
+
+test("W1-T16509 the scorecard reader inventory covers every ladder line field read", () => {
+  const lineReads = new Set<string>();
+  const sourceLine = { cause: CAUSE, key: CAUSE, state: "escalated", minutes: 4, hours: 2,
+    reason: "filing refused", rung: 1, origin: `fix-lane:${CAUSE}`, effect: EFFECT };
+  const line = new Proxy(sourceLine, { get(target, field, receiver) {
+    lineReads.add(String(field));
+    return Reflect.get(target, field, receiver) as unknown;
+  } });
+  const row = { step: "fix-lane.scorecard", ts: iso(0), causes: 1, total_pr_hours: 2,
+    ladder: [line], priced: [{ key: CAUSE, hours: 2 }], pr_url: null, filing_failed: undefined };
+
+  // The source sweep found the generic overseer and registry readers for scorecards. Receipt lookup
+  // is exercised above through the garden inventory, including its `pr_url` and `next.origin` read.
+  overseerRowCut()(row);
+  gardenRowIsFinding("fix-lane.scorecard", row);
+
+  assert.deepEqual([...lineReads].sort(), ["cause", "hours", "key", "minutes", "state"].sort(),
+    "the reader census proves rung/origin/effect are not read from scorecard ladder lines");
+});
