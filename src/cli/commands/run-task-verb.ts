@@ -1240,6 +1240,7 @@ export type CoveragePrecheckPorts = {
 export const COVERAGE_BUILD_PUSH_SITE = "fallback_push";
 
 export type CensusPushRungOutcome =
+  | { outcome: "advisory-repair-complete"; strikes: number }
   | { outcome: "cleared"; strikes: number; remedy: "code-change" | "baseline-row"; baselineFiles: string[]; catalogFiles?: string[] }
   | { outcome: "refused"; strikes: number; refusal: CensusPushRefusal; reason: string };
 
@@ -3550,6 +3551,7 @@ async function repairCensusRefusedPush(helperHost: Pick<RunTaskHelperHost, "CENS
   account: (r: WorkerResult) => WorkerResult;
   log: (step: string, extra?: Record<string, unknown>) => void;
   say: (msg: string) => void;
+  advisory?: "uncovered-narrow" | "tests-failed";
   /** W1-T4797: run diff coverage after each strike commits. A refusal becomes repair evidence before push. */
   recheck?: () => Promise<CensusPushRefusal | undefined>;
   /** Only the implement fallback offers closure catalog edits; the fix lane never does. */
@@ -3572,7 +3574,9 @@ async function repairCensusRefusedPush(helperHost: Pick<RunTaskHelperHost, "CENS
     }
     const catalogFiles = input.catalogFiles?.(refusal) ?? [];
     for (const path of catalogFiles) catalogOffered.add(path);
-    log("census_push.refused", { strike, censuses: refusal.censuses, refusal: refusal.text, worktree: cwd });
+    if (!input.advisory) {
+      log("census_push.refused", { strike, censuses: refusal.censuses, refusal: refusal.text, reason: refusal.text, worktree: cwd });
+    }
     const mount = input.stepUpMount && strike > 1 && strike === strikeCap ? input.stepUpMount : input.mount;
     const censusSnapshotPath = harnessCommits && fixCensusAppliesToRepo(task.repo, log) ? await writeFixCensusSnapshotAsync(cwd, log) : undefined;
     const prompt = [
@@ -3582,18 +3586,20 @@ async function repairCensusRefusedPush(helperHost: Pick<RunTaskHelperHost, "CENS
         branch: input.branch,
         harnessCommits,
         censusSnapshotPath,
-        evidence: { ciFailures: [{ name: input.recheck ? COVERAGE_PUSH_CHECK : CENSUS_PUSH_CHECK, logTail: refusal.text }] },
+        evidence: { ciFailures: [{ name: input.advisory || input.recheck ? COVERAGE_PUSH_CHECK : CENSUS_PUSH_CHECK, logTail: refusal.text }] },
         reachableRemedyFiles: [
           ...refusal.offeredBaselines.map((path) => ({ path, job: "census-precheck" })),
           ...catalogFiles.map((path) => ({ path, job: "baked-closure" })),
         ],
       }),
       "",
-      input.recheck
-        ? "PRE-PUSH DIFF-COVERAGE (W1-T4797): no PR exists yet — CI's coverage-ratchet would refuse this head; add the tests that cover each line named above."
-        : censusPushRefusal(refusal.text)
-          ? "PRE-PUSH CENSUS (W1-T4656): no PR exists yet — hooks/pre-push refused this branch with the census rows above."
-          : "PRE-PUSH GATE: no PR exists yet — hooks/pre-push refused this branch with the gate output above; apply the remedy it names.",
+      input.advisory
+        ? "Address the pre-push coverage finding above in this advisory repair. The caller owns the push."
+        : input.recheck
+          ? "PRE-PUSH DIFF-COVERAGE (W1-T4797): no PR exists yet — CI's coverage-ratchet would refuse this head; add the tests that cover each line named above."
+          : censusPushRefusal(refusal.text)
+            ? "PRE-PUSH CENSUS (W1-T4656): no PR exists yet — hooks/pre-push refused this branch with the census rows above."
+            : "PRE-PUSH GATE: no PR exists yet — hooks/pre-push refused this branch with the gate output above; apply the remedy it names.",
       CENSUS_PUSH_NEVER_BYPASS,
       ...(catalogFiles.length > 0 ? ["Baked-closure catalog — update these lists in this reviewed implement build:", bakedClosureCatalogDetails(refusal.text)] : []),
     ].join("\n");
@@ -3664,6 +3670,7 @@ async function repairCensusRefusedPush(helperHost: Pick<RunTaskHelperHost, "CENS
       continue;
     }
     dropTierRowsBeforePush(cwd, log);
+    if (input.advisory) return { outcome: "advisory-repair-complete", strikes: strike };
     try {
       // head-postcondition-exempt: worker-commit
       await gitPushRunBranchAsync(cwd);
@@ -7664,27 +7671,22 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // W1-T4797 sends uncovered lines to bounded repair. Covered and unavailable outcomes proceed to push.
       const precheck = await onPushedTree(() => coveragePrecheck(worktreePath, { ...opts.coveragePrecheckPorts, repo: task.repo }, COVERAGE_BUILD_PUSH_SITE));
       const coverageRefusal = coveragePushRefusal(precheck, log, COVERAGE_BUILD_PUSH_SITE);
-      // W1-T5309 offers one repair for `uncovered-narrow` before pushing. CI retains coverage authority.
-      if (precheck.outcome === "uncovered-narrow") {
+      // W1-T5309/W1-T16405 offer one advisory repair for narrow coverage and head-only suite failures.
+      // CI retains coverage authority for both findings.
+      if (precheck.outcome === "uncovered-narrow" || precheck.outcome === "tests-failed") {
+        const narrow = precheck.outcome === "uncovered-narrow";
+        const finding = narrow
+          ? "the diff's own and direct-importer suites leave these added lines uncovered"
+          : "a selected suite fails at this head and passes at its merge base";
         const advisory = await repairCensusRefusedPush({
-          refusal: { text: `${COVERAGE_PUSH_CHECK}: the diff's own and direct-importer suites leave these added lines uncovered (advisory; the push proceeds after this one attempt) —\n${precheck.text}`, censuses: ["diff-coverage"], offeredBaselines: [] },
+          advisory: precheck.outcome,
+          refusal: { text: `${COVERAGE_PUSH_CHECK}: ${finding} (advisory, with one repair attempt before the push) —\n${precheck.text}`, censuses: [narrow ? "diff-coverage" : "selected-suite"], offeredBaselines: [] },
           task, runId, worktreePath, branch, resumeSessionId: impl.sessionId, resumeSessionProvider: impl.provider, mount: fixMount,
           settingsFile, config: { ...config, fixStrikeCap: 1 }, budgetUsd, ledgerPath, spawnWallClockBoundMs: fixSpawnWallClockBoundMs(),
-          spawn: trackRepairLadder(spawn, { config, log }), account, log, say, recheck: async () => undefined,
+          spawn: trackRepairLadder(spawn, { config, log }), account, log, say,
         }).catch((error: unknown) => ({ outcome: "error", reason: String((error as Error)?.message ?? error) }));
         providerProof.assertNotRefused();
-        say(`coverage: one advisory repair for an uncovered-narrow head ended ${advisory.outcome}; pushing as before`);
-      }
-      // W1-T16405 offers the same repair for a changed suite failing without instrumentation but passing at base.
-      if (precheck.outcome === "tests-failed") {
-        const advisory = await repairCensusRefusedPush({
-          refusal: { text: `${COVERAGE_PUSH_CHECK}: a selected suite fails at this head and passes at its merge base (advisory; the push proceeds after this one attempt) —\n${precheck.text}`, censuses: ["selected-suite"], offeredBaselines: [] },
-          task, runId, worktreePath, branch, resumeSessionId: impl.sessionId, resumeSessionProvider: impl.provider, mount: fixMount,
-          settingsFile, config: { ...config, fixStrikeCap: 1 }, budgetUsd, ledgerPath, spawnWallClockBoundMs: fixSpawnWallClockBoundMs(),
-          spawn: trackRepairLadder(spawn, { config, log }), account, log, say, recheck: async () => undefined,
-        }).catch((error: unknown) => ({ outcome: "error", reason: String((error as Error)?.message ?? error) }));
-        providerProof.assertNotRefused();
-        say(`coverage: one advisory repair for a failing selected suite ended ${advisory.outcome}; pushing as before`);
+        say(`coverage: one advisory repair for ${precheck.outcome} ended ${advisory.outcome}; continuing to push`);
       }
       try {
         if (coverageRefusal) throw new FixRoundPushError("run-error", coverageRefusal, coverageRefusal.text);
@@ -7739,7 +7741,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           say(`verdict: failed — ${refusalLabel} push (${rung.refusal.censuses.join(", ")}); worktree kept: ${worktreePath}`);
           return { taskId, runId, merged: false, costUsd, verdict: "failed" };
         }
-        stagedClosureCatalogFiles = rung.catalogFiles ?? [];
+        if (rung.outcome === "cleared") stagedClosureCatalogFiles = rung.catalogFiles ?? [];
       }
     }
     // W1-T4425: normalize the body of a worker-reported PR from this run's plan record before the trailer-amend push, so
