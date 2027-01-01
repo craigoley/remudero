@@ -260,7 +260,8 @@ export const SERVE_SOURCE_HANDOFF_ACK_WAIT_MS = 15_000;
 export const SERVE_SOURCE_HANDOFF_ACK_POLL_MS = 1_000;
 /** The file in the supervisor's generations directory that carries an ask; serve-supervisor.ts's HANDOFF_ASK_FILE, pinned equal by test. */
 export const SERVE_HANDOFF_ASK_FILE = "handoff.ask";
-/** state/<this>.json holds the ask the supervisor acknowledged: { id, buildSha, sha, at }. */
+/** state/<this>.json holds the ask the supervisor acknowledged: { id, buildSha, sha, at }, and `done: true` once its handoff is seen
+ *  finished: the ledger is read back only as far as the deadline, so a later pass may no longer find the row that said so. */
 export const SERVE_SOURCE_HANDOFF_FILE = "SERVE_SOURCE_HANDOFF";
 
 /** The supervisor's rows that answer an ask and end a handoff, named once: the judge and the ledger read below both use them. */
@@ -275,6 +276,7 @@ interface SourceHandoffRecord {
   buildSha: string;
   sha: string;
   askedAtMs: number;
+  done?: true;
 }
 
 type LedgerRow = { ts: number; step: string; [field: string]: unknown };
@@ -288,6 +290,7 @@ type LedgerRow = { ts: number; step: string; [field: string]: unknown };
 export function judgeServeSourceHandoff(record: SourceHandoffRecord | undefined, buildSha: string, rows: readonly LedgerRow[] | undefined,
   nowMs: number, contains: (sha: string) => boolean): ServeSourceHandoffState {
   if (record === undefined || record.buildSha !== buildSha) return { kind: "none" };
+  if (record.done === true) return { kind: "done", sha: record.sha };
   const after = (rows ?? []).filter((r) => r.ts >= record.askedAtMs).sort((a, b) => a.ts - b.ts);
   for (const r of after) {
     if (r.step === HANDOFF_DONE_STEP && typeof r.toSha === "string" && contains(r.toSha)) return { kind: "done", sha: record.sha };
@@ -773,13 +776,16 @@ export function realServePolicyDeps(
   };
   const handoffRecord = (): SourceHandoffRecord | undefined => {
     try {
-      const r = JSON.parse(readFileSync(handoffPath, "utf8")) as { id?: unknown; buildSha?: unknown; sha?: unknown; at?: unknown };
+      const r = JSON.parse(readFileSync(handoffPath, "utf8")) as { id?: unknown; buildSha?: unknown; sha?: unknown; at?: unknown; done?: unknown };
       const askedAtMs = Date.parse(String(r.at));
       if (typeof r.id !== "string" || typeof r.buildSha !== "string" || typeof r.sha !== "string" || Number.isNaN(askedAtMs)) return undefined;
-      return { id: r.id, buildSha: r.buildSha, sha: r.sha, askedAtMs };
+      return { id: r.id, buildSha: r.buildSha, sha: r.sha, askedAtMs, ...(r.done === true ? { done: true as const } : {}) };
     } catch {
       return undefined; // no record, or an unreadable one: no ask is known, so the next pass asks again
     }
+  };
+  const writeHandoffRecord = (r: SourceHandoffRecord): void => {
+    writeAtomic(handoffPath, JSON.stringify({ id: r.id, buildSha: r.buildSha, sha: r.sha, at: fixedClock(r.askedAtMs).iso(), ...(r.done ? { done: true } : {}) }, null, 2));
   };
   const containsSha = (record: SourceHandoffRecord) => (sha: string): boolean => {
     try {
@@ -791,7 +797,16 @@ export function realServePolicyDeps(
   };
   const handoffState = (buildSha: string, nowMs: number): ServeSourceHandoffState => {
     const record = handoffRecord();
-    return judgeServeSourceHandoff(record, buildSha, record === undefined ? undefined : handoffRows(), nowMs, record === undefined ? () => false : containsSha(record));
+    if (record === undefined) return { kind: "none" };
+    const state = judgeServeSourceHandoff(record, buildSha, record.done ? undefined : handoffRows(), nowMs, containsSha(record));
+    if (state.kind === "done" && !record.done) {
+      try {
+        writeHandoffRecord({ ...record, done: true });
+      } catch {
+        /* the handoff's row still says it is done, and the next pass that reads that row writes this again */
+      }
+    }
+    return state;
   };
   return {
     servePolicyDrift: () => readResourcePolicyDrift(exec, o.installPath, "serve", SERVE_POLICY_CONTAINER, o.stateRoot),
@@ -885,7 +900,7 @@ export function realServePolicyDeps(
         const answered = handoffRows()?.find((row) => row.step === ASK_ACKED_STEP && row.ask_id === id);
         if (answered !== undefined) {
           if (answered.accepted !== true) return { acked: false, reason: `the supervisor refused it: ${String(answered.reason ?? "no reason given")}` };
-          writeAtomic(handoffPath, JSON.stringify({ id, buildSha, sha: targetSha, at: fixedClock(nowMs).iso() }, null, 2));
+          writeHandoffRecord({ id, buildSha, sha: targetSha, askedAtMs: nowMs });
           return { acked: true };
         }
         if (waited >= SERVE_SOURCE_HANDOFF_ACK_WAIT_MS) break;

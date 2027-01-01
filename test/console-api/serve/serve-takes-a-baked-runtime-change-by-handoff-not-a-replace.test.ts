@@ -4,7 +4,7 @@
  * drift in BAKED_RUNTIME_SOURCE_PATHS and nothing else is now asked of the running supervisor as a handoff.
  */
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -33,6 +33,15 @@ interface World {
   /** what the supervisor does with an ask: answer it as accepted or refused, or never (a supervisor from before the ask) */
   supervisor: "accepts" | "refuses" | "silent";
   published: boolean;
+  /** runs when the host asks git whether a finished handoff's tree holds the asked sha */
+  onContains?: () => void;
+}
+
+/** What a rotation does to rows no step list keeps: they leave the live file and are only in the archive cut at `atMs`. */
+function rotate(ledgerPath: string, atMs: number): void {
+  const stamp = new Date(atMs).toISOString().replace(/[:.]/g, "-");
+  renameSync(ledgerPath, join(ledgerPath, "..", `ledger.${stamp}.ndjson`));
+  writeFileSync(ledgerPath, row(atMs, "fix.dispatch"));
 }
 
 function host(t: TestContext, world: World) {
@@ -58,7 +67,10 @@ function host(t: TestContext, world: World) {
       return `${args.includes("src/lib/serve-supervisor.ts") ? world.source : world.other}\n`;
     }
     if (cmd === "git" && args.includes("rev-parse")) return `${HEAD}\n`;
-    if (cmd === "git" && args.includes("merge-base")) return "";
+    if (cmd === "git" && args.includes("merge-base")) {
+      world.onContains?.();
+      return "";
+    }
     if (cmd === "git" && args.includes("show")) return "{}";
     if (cmd === "docker" && args.includes("ask-handoff")) {
       const ask = JSON.parse(args[args.indexOf("ask-handoff") + 1]!) as { id: string };
@@ -120,6 +132,33 @@ test("W1-T11143 criterion 1: baked source drift alone is asked of the supervisor
   assert.deepEqual(done.rows, []);
   assert.equal(h.replaced(), 0);
   assert.equal(h.asked.length, 1);
+});
+
+test("W1-T11143 criterion 1: a handoff that finished is read from the archive, and stays finished once its row is older than the read", (t) => {
+  const h = host(t, { source: 3, other: 0, supervisor: "accepts", published: true });
+  h.tick(NOW);
+  appendFileSync(h.ledgerPath, row(NOW + 5 * MIN, "serve.handoff_done", { fromSha: BUILD, toSha: HEAD }));
+  rotate(h.ledgerPath, NOW + 6 * MIN);
+  assert.doesNotMatch(readFileSync(h.ledgerPath, "utf8"), /serve\.handoff/, "control: the live file holds no handoff row");
+  assert.deepEqual(h.tick(NOW + 7 * MIN).rows, [], "the archived row says the handoff is done");
+  assert.equal((JSON.parse(readFileSync(h.record(), "utf8")) as { done?: boolean }).done, true, "and the record keeps it");
+  // a day on, the newest rotation is further from that archive than the deadline, so the row is no longer read
+  rotate(h.ledgerPath, NOW + 24 * 60 * MIN);
+  assert.deepEqual(h.tick(NOW + 24 * 60 * MIN + MIN).rows, []);
+  assert.equal(h.replaced(), 0, "a finished handoff is never followed by a replace for the same drift");
+  assert.equal(h.asked.length, 1);
+});
+
+test("W1-T11143 criterion 1: a finished handoff whose record cannot be written is still finished", (t) => {
+  const world: World = { source: 3, other: 0, supervisor: "accepts", published: true };
+  const h = host(t, world);
+  h.tick(NOW);
+  appendFileSync(h.ledgerPath, row(NOW + 5 * MIN, "serve.handoff_done", { fromSha: BUILD, toSha: HEAD }));
+  // a directory in the record's place refuses the rename that would write it
+  world.onContains = () => { rmSync(h.record(), { recursive: true, force: true }); mkdirSync(h.record()); };
+  assert.deepEqual(h.tick(NOW + 6 * MIN).rows, []);
+  assert.equal(h.replaced(), 0);
+  assert.throws(() => readFileSync(h.record(), "utf8"), /EISDIR/, "control: the record was not written");
 });
 
 test("W1-T11143 criterion 1: the first tick takes the handoff before any image is published, which a replace would wait for", (t) => {
@@ -239,6 +278,16 @@ test("W1-T11143 criterion 2: a handoff that aborts keeps the container replace",
   assert.equal(h.replaced(), 1, out.out.reason);
   assert.equal(out.out.deliveredBy, "replace");
   assert.match(out.out.reason, /the earlier handoff failed \(the handoff ended in serve\.handoff_aborted \(ready_bound\)\)/);
+});
+
+test("W1-T11143 criterion 2: a handoff whose abort was rotated out of the live ledger keeps the container replace", (t) => {
+  const h = host(t, { source: 3, other: 0, supervisor: "accepts", published: true });
+  h.tick(NOW);
+  appendFileSync(h.ledgerPath, row(NOW + 3 * MIN, "serve.handoff_aborted", { criterion: "ready_bound", fromSha: BUILD }));
+  rotate(h.ledgerPath, NOW + 4 * MIN);
+  const out = h.tick(NOW + 5 * MIN);
+  assert.equal(h.replaced(), 1, out.out.reason);
+  assert.match(out.out.reason, /the handoff ended in serve\.handoff_aborted \(ready_bound\)/);
 });
 
 test("W1-T11143 criterion 2: a handoff still deferred past the supervisor's own longest spacing keeps the container replace", (t) => {
