@@ -200,6 +200,90 @@ test("the same refusal step and reason three times in both windows fires repeate
   );
 });
 
+const mergeCheckStep = "automerge.direct_merge_preflight_refused";
+const mergeCheckReason = "merged_head_check_running";
+const pendingCheck = {
+  step: mergeCheckStep,
+  reason: mergeCheckReason,
+  remedy: "retry-later",
+  merged_head_check: { verdict: "running", reason: "the merge with main is being checked" },
+};
+
+function pendingCheckRows(): IncidentInvariantRow[] {
+  return Array.from({ length: 8 }, (_, i) => row(NOW_MS - i * 10_000, {
+    ...pendingCheck,
+    merged_head_check: i % 2 === 0 ? pendingCheck.merged_head_check
+      : { verdict: "running", reason: "another pull request's merge is being checked" },
+  }));
+}
+
+function repeatedRefusal(rows: readonly IncidentInvariantRow[]) {
+  return evaluateIncidentInvariants(rows, NOW_MS).find((f) => f.ruleId === REPEATED_REFUSAL_RULE_ID);
+}
+
+test("W1-T20566 suppresses the alarm for eight evidenced pending checks including lock waits", () => {
+  assert.equal(repeatedRefusal(pendingCheckRows()), undefined);
+});
+
+test("W1-T20566 reports exactly three qualifying refusals amid pending checks", () => {
+  const { step, reason, remedy } = pendingCheck;
+  const refusals = [5_000, 15_000, 25_000].map((ago) => row(NOW_MS - ago, { step, reason, remedy }));
+  assert.equal(repeatedRefusal([...pendingCheckRows(), ...refusals])?.message, `${step} reason=${reason} x3`);
+});
+
+test("W1-T20566 counts outruns, retry errors, and inconclusive evidence as refusals", () => {
+  const cases = {
+    outrun: { merged_head_check: { verdict: "running", reason: "main moved from abc to def, changing src/shared.ts" } },
+    "retry error": { remedy_error: "read failed" },
+    "empty error field": { remedy_error: "" },
+    "missing judgement": { merged_head_check: undefined },
+    "malformed judgement": { merged_head_check: "running" },
+    "null judgement": { merged_head_check: null },
+    "array judgement": { merged_head_check: [] },
+    "missing inner reason": { merged_head_check: { verdict: "running" } },
+    "non-exact inner reason": { merged_head_check: { verdict: "running", reason: "the merge with main is being checked again" } },
+    "different verdict": { merged_head_check: { ...pendingCheck.merged_head_check, verdict: "pass" } },
+    "missing remedy": { remedy: undefined },
+    "different remedy": { remedy: "human" },
+    "different reason": { reason: "direct_merge_in_flight" },
+    "different step": { step: "merge_refused" },
+  };
+  for (const [label, fields] of Object.entries(cases)) {
+    const refusal = { ...pendingCheck, ...fields };
+    const rows = [5_000, 15_000, 25_000].map((ago) => row(NOW_MS - ago, refusal));
+    assert.equal(
+      repeatedRefusal([...rows, ...pendingCheckRows()])?.message,
+      `${refusal.step} reason=${refusal.reason} x3`,
+      label,
+    );
+  }
+});
+
+test("W1-T20566 preserves refusal grouping, both windows, the threshold of three, and the message", () => {
+  const step = "worktree.node_modules_refused";
+  const reason = "symlink";
+  const shortMs = 150_000;
+  const longMs = 30 * 60_000;
+  const two = [row(NOW_MS, { step, reason }), row(NOW_MS - 1, { step, reason })];
+  const otherGroups = [
+    row(NOW_MS, { step, reason: "disk-full" }),
+    row(NOW_MS, { step: "merge_refused", reason }),
+  ];
+  const pending = pendingCheckRows();
+  assert.equal(repeatedRefusal([...two, ...otherGroups, ...pending]), undefined);
+  assert.equal(repeatedRefusal([...two, row(NOW_MS - shortMs, { step, reason }), ...pending]), undefined);
+
+  const three = [...two, row(NOW_MS - shortMs + 1, { step, reason })];
+  assert.deepEqual(repeatedRefusal([...three, row(NOW_MS - longMs, { step, reason }), ...pending]), {
+    ruleId: REPEATED_REFUSAL_RULE_ID,
+    message: `${step} reason=${reason} x3`,
+    longMs,
+    shortMs,
+  });
+  assert.equal(repeatedRefusal([...three, row(NOW_MS - longMs + 1, { step, reason }), ...pending])?.message,
+    `${step} reason=${reason} x4`);
+});
+
 /** Arms the REAL monitor over fakes and hands back its captured tick, writes and log events. */
 function armMonitor(overrides: {
   readLedger: () => ReadonlyArray<IncidentInvariantRow>;

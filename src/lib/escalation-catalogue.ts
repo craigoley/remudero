@@ -2089,19 +2089,19 @@ export function createHostHeadroomPage(
   };
 
   const recover = (rows: readonly HeadroomRow[]): Promise<void> | undefined => {
-    if (closing) return closing;
+    if (closing && pending !== undefined) return closing; // one close at a time; an unpaged hold needs none
     const opened = pending;
     const since = opened?.at ?? episode?.since;
-    if (since === undefined) return undefined;
+    if (since === undefined) return closing;
     const start = firstHeadroomStart(rows, repo, since);
-    if (start === undefined) return undefined;
+    if (start === undefined) return closing;
     const at = headroomAt(start);
     // A hold that began after this start is not the one it ended.
     if (episode !== undefined && episode.since < at) episode = undefined;
     if (opened === undefined) {
       if (history === undefined) ended.push({ since, start });
       else recordRecovery(since, start);
-      return undefined;
+      return closing;
     }
     const taskId = String(start.task_id);
     history?.push({ ended: at, duration: at - opened.since });
@@ -2297,11 +2297,20 @@ export function createHostHeadroomPage(
     recover,
     /** Judges the hold at `at`. Waits for the history when it is unread; the daemon calls {@link hold} and `load` then.
      *  W1-T18130: a page it owes is returned as `delivering`, never awaited here: before it is filed a judge worker runs,
-     *  and that worker waits for the very memory whose shortage the page reports. */
-    async observe(at: number, observation: HostHeadroomObservation): Promise<{ delivering?: Promise<void> }> {
+     *  and that worker waits for the very memory whose shortage the page reports. An open page's close is `closing`, likewise. */
+    async observe(at: number, observation: HostHeadroomObservation): Promise<{ delivering?: Promise<void>; closing?: Promise<void> }> {
       if (observation.dispatchable <= 0 || observation.freeLanes <= 0) {
-        episode = undefined;
-        return {};
+        const ending = episode;
+        if (ending === undefined) return {};
+        // W1-T17047: the build that left nothing waiting may have started since the last scan. Its start is read before the hold goes.
+        try {
+          const rows = await runStartsSince(Math.min(ending.since, pending?.at ?? Infinity));
+          let close = recover(rows);
+          if (episode === ending) close = recover(rows); // the page closed on an earlier start than this hold's own
+          return close === undefined ? {} : { closing: close };
+        } finally {
+          if (episode === ending) episode = undefined;
+        }
       }
       const active = episode ??= { since: at };
       if (history === undefined) await (await read(at)).closing;

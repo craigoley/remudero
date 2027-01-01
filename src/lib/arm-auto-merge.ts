@@ -30,8 +30,7 @@ import { RmdError } from "./errors.js";
 import { securityMergeHead, securityMergeHeadAsync, securityMetadataGhArgs } from "./security-merge-admission.js";
 import { observeSelectedMode, runningInstanceMode, type SelectedModeQualification } from "./instance-mode.js";
 import { createHash } from "node:crypto";
-import { execFile, execFileSync } from "node:child_process";
-import { promisify } from "node:util";
+import { execFileSync } from "node:child_process";
 import { setTimeout as delay } from "node:timers/promises";
 import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
@@ -217,6 +216,15 @@ export function stackPrerequisiteFromRest(
   listedBody?: string,
 ): StackPrerequisiteCheck {
   return runStepsSync(stackPrerequisiteSteps(prUrl, fetch, listedBody));
+}
+
+/** {@link stackPrerequisiteFromRest} through an awaited reader, for the sweep (W1-T7747). */
+export function stackPrerequisiteFromRestAsync(
+  prUrl: string,
+  fetch: (args: string[]) => Promise<unknown> = (args) => ghJsonAsync(args),
+  listedBody?: string,
+): Promise<StackPrerequisiteCheck> {
+  return runStepsAsync(stackPrerequisiteSteps(prUrl, fetch, listedBody));
 }
 
 function* stackPrerequisiteSteps(prUrl: string, fetch: RestReader, listedBody?: string): Steps<StackPrerequisiteCheck> {
@@ -585,8 +593,6 @@ export function mergeDirectViaRest(
   else write();
 }
 
-const execFilePromise = promisify(execFile);
-
 /** W1-T19223: how a direct merge reads and records its squash text. Left out under the test runner, where a suite that
  *  fakes the write alone would otherwise read a real pull request; the reader's own suite injects it. */
 export interface SquashTextPort {
@@ -603,7 +609,8 @@ export const squashTextPort = (env: NodeJS.ProcessEnv = process.env, load: typeo
  *  because no production lane reaches it (W1-T14902). */
 export async function mergeDirectViaRestAsync(
   prUrl: string,
-  exec: (file: string, args: string[], opts: { encoding: "utf8" }) => Promise<unknown> = execFilePromise,
+  // The transport, never a raw spawn: it refuses a sentinel token and bounds the call, as `ghExecFile` does for the twin.
+  exec: (file: string, args: string[], opts: { encoding: "utf8" }) => Promise<unknown> = (_file, args) => ghTextAsync(args),
   securityRead?: (path: string) => Promise<unknown>,
   expectedHead?: string,
   qualification?: SelectedModeQualification,
@@ -973,7 +980,7 @@ export function realArmDepsAsync(loadConfigImpl: typeof loadConfig = loadConfig,
       return runStepsAsync(updateBranchSteps(target.owner, target.repo, target.prNumber, ghTextAsync));
     },
     readPlanTouch: (prUrl, headSha) => runStepsAsync(cachedPlanTouchSteps(prUrl, headSha, ghJsonAsync)),
-    stackPrerequisite: (prUrl) => runStepsAsync(stackPrerequisiteSteps(prUrl, ghJsonAsync)),
+    stackPrerequisite: (prUrl) => stackPrerequisiteFromRestAsync(prUrl),
     // W1-T14902: as the sweep's Actions status reader (W1-T5939), the live read is left out under the test runner, where
     // a suite spreading these deps with some fakes would otherwise read a real PR body; its own suite injects it.
     ...(isTestRunner() ? {} : { taskHold: (prUrl: string) => readPullRequestTaskHold(prUrl, loadConfigImpl) }),

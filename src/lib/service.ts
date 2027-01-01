@@ -1051,7 +1051,8 @@ function respondToRequestFailure(
 function openSse(req: IncomingMessage, res: ServerResponse, route: SseRoute, path: string, log: NonNullable<ServiceOptions["log"]>): void {
   res.writeHead(200, {
     "content-type": "text/event-stream",
-    "cache-control": "no-cache",
+    "cache-control": "no-cache, no-transform",
+    "x-accel-buffering": "no",
     connection: "keep-alive",
   });
   // Prime the stream immediately so the client sees an open 200 before subscribe()'s first event.

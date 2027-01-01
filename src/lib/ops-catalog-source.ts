@@ -350,8 +350,8 @@ interface ShadowTreeCache { current?: { repositoryId: number; trees: ObjectCache
  */
 interface Pass {
   repositoryId: number;
-  /** W1-T14240: when this read began, on the clock file times follow; its prune leaves files written since. */
-  beganAt: number;
+  /** W1-T20553: only unchanged files observed before this read are eligible for pruning. */
+  prunableFiles: ReadonlyMap<string, fs.BigIntStats>;
   /** W1-T13970: this read's blob file cache, when it has a state dir. */
   blobFiles: BlobFiles | undefined;
   packed: PackedBlobs;
@@ -504,28 +504,39 @@ function writeBlobFile(files: BlobFiles, blobSha: string, bytes: Uint8Array): vo
   }
 }
 
-/** A file's time is the kernel's coarse clock, which trails the process clock by up to one tick (10 ms at 100 Hz). */
-const FILE_TIME_LAG_MS = 20;
+/** Observe all repository cache files, including temporary writes, before the first GET supplies the repository id. */
+function blobFilesBeforeRead(stateDir: string | undefined): ReadonlyMap<string, fs.BigIntStats> {
+  const found = new Map<string, fs.BigIntStats>();
+  if (stateDir === undefined) return found;
+  let entries: fs.Dirent[];
+  try { entries = fs.readdirSync(join(stateDir, "cache", "ops-blobs"), { recursive: true, withFileTypes: true }); }
+  catch (error) {
+    void error; // A missing or unreadable cache supplies no candidates; its contents stay safe.
+    return found;
+  }
+  for (const entry of entries) {
+    if (!entry.isFile()) continue;
+    const path = join(entry.parentPath, entry.name);
+    try { found.set(path, fs.lstatSync(path, { bigint: true })); }
+    catch (error) {
+      void error; // A renamed or unreadable file has no known identity and cannot be pruned by this read.
+    }
+  }
+  return found;
+}
 
 /**
- * After an ok read, keep the files of the shas its binding names, the point the in-memory blobs are pruned, and every
- * file written since that read began (W1-T14240): readers share the directory, so one may be a newer read's blob or a
- * writer's temporary file before its rename. A later read prunes what is still unbound.
+ * After an ok read, prune only unbound files whose identity has not changed since the read began (W1-T20553).
+ * Atomic writes replace the inode; no comparison with the system clock judges a concurrent writer's files.
  */
-function pruneBlobFiles(files: BlobFiles, keep: ReadonlySet<string>, beganAt: number): void {
-  let names: string[];
-  try { names = fs.readdirSync(files.dir); }
-  catch (error) {
-    void error; // No directory (nothing was ever written) or an unreadable one: nothing to prune.
-    return;
-  }
-  for (const name of names) {
-    if (keep.has(name)) continue;
-    const path = join(files.dir, name);
+function pruneBlobFiles(files: BlobFiles, keep: ReadonlySet<string>, before: ReadonlyMap<string, fs.BigIntStats>): void {
+  for (const [path, previous] of before) {
+    if (!path.startsWith(files.dir + sep) || keep.has(path.slice(files.dir.length + 1))) continue;
     try {
-      if (fs.lstatSync(path).mtimeMs >= beganAt - FILE_TIME_LAG_MS) continue;
+      const current = fs.lstatSync(path, { bigint: true });
+      if (current.dev !== previous.dev || current.ino !== previous.ino || current.ctimeNs !== previous.ctimeNs) continue;
     } catch (error) {
-      void error; // Gone (renamed or pruned by another reader) or unreadable: its age is unknown, so it is left.
+      void error; // Gone (renamed or pruned by another reader) or unreadable: its identity is unknown, so it is left.
       continue;
     }
     removeBlobFile(path);
@@ -832,8 +843,7 @@ async function read(
   atStage: (stage: OpsCatalogRefusalStage) => void, treeCache?: ShadowTreeCache, stateDir?: string, io: OpsCatalogBoundsIo = {},
   blobsOnly = false, onFinalRefStart?: () => void,
 ): Promise<OpsCatalogSnapshot> {
-  // Not `io.clock`: this is compared with file modification times, which only the system's own time matches.
-  const beganAt = systemClock.now();
+  const prunableFiles = blobFilesBeforeRead(blobsOnly ? undefined : stateDir);
   atStage("repository_identity");
   if (!/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(target.repository)) throw new Refusal("unreadable");
   const repo = `repos/${target.repository}`;
@@ -866,7 +876,7 @@ async function read(
   // predecessor, the read refuses ref_moved.
   for (;;) {
     const pass: Pass = {
-      repositoryId, beganAt, blobFiles, packed, kept, used: emptyCache(), counts, fetched: 0, hits: 0, reusedPreviousPass: false, bound: false, ahead, limits,
+      repositoryId, prunableFiles, blobFiles, packed, kept, used: emptyCache(), counts, fetched: 0, hits: 0, reusedPreviousPass: false, bound: false, ahead, limits,
     };
     counts.passes++;
     counts.treeEntries = 0;
@@ -930,7 +940,7 @@ function adopt(
     boundBlobs.set(blobSha, pass.used.blobs.get(blobSha)!);
   }
   blobsByRepository(api).set(repositoryId, boundBlobs);
-  if (pass.blobFiles && !pass.blobFiles.blobsOnly) pruneBlobFiles(pass.blobFiles, new Set(boundBlobs.keys()), pass.beganAt);
+  if (pass.blobFiles && !pass.blobFiles.blobsOnly) pruneBlobFiles(pass.blobFiles, new Set(boundBlobs.keys()), pass.prunableFiles);
   newestOkBinding.set(api, { repositoryId, blobShas: [...boundBlobs.keys()], taskIds: new Set(plan.byId.keys()) });
   Object.freeze(counts.fetchedObjects);
   return privateHandles({ outcome: "ok" as const, identityDigest, counts: Object.freeze(counts) }, { plan, binding });
