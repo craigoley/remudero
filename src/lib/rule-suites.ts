@@ -272,6 +272,13 @@ export const CENSUS_POPULATION: readonly CensusPopulationMember[] = [
 
 export const RULE_SUITE_NAME_RE = /(?:census|ratchet|baseline)/i;
 
+const PLAIN_TEST_WORD: Readonly<Record<string, string>> = { census: "count", ratchet: "limit", baseline: "reference" };
+
+/** `slug` with each word that would enrol its test as a CI rule suite by NAME alone replaced by a plain one. */
+export function plainTestSlug(slug: string): string {
+  return slug.replace(new RegExp(RULE_SUITE_NAME_RE.source, "gi"), word => PLAIN_TEST_WORD[word.toLowerCase()]!);
+}
+
 const RULE_SUITE_DIR = "test/rules/";
 
 function basename(path: string): string {

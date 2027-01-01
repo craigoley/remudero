@@ -1,4 +1,5 @@
 /** @not-a-rule-suite: drives protected-path briefing and observes the fix rung's outcome and ledger. */
+// The simulated worker below (args.prompt.includes) checks wiring, not model compliance.
 import assert from "node:assert/strict";
 import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -83,7 +84,7 @@ async function repair(t: TestContext, obeys: boolean) {
   return { result, rows, prompts, resumes, commits, pushes };
 }
 
-test("W1-T20214: fix.commit_refused no longer recurs", async t => {
+test("W1-T20419 criterion 1: the briefing test is a simulated-worker wiring check, not a model-compliance check (checks wiring, not model compliance)", async t => {
   const run = await repair(t, true);
   assert.equal(run.result.outcome, "needs_design");
   assert.equal(run.result.reason, DESIGN);
@@ -96,7 +97,7 @@ test("W1-T20214: fix.commit_refused no longer recurs", async t => {
   assert.ok(run.rows.some(row => row.step === "fix.needs_design" && row.reason === DESIGN));
 });
 
-test("W1-T20214: the symptom is still recorded when its failure occurs", async t => {
+test("W1-T20419 criterion 2: a worker that ignores its briefing is still refused by the harness gate as gate-loosening", async t => {
   const run = await repair(t, false);
   assert.deepEqual(run.pushes, []);
   const refused = run.rows.filter(row => row.step === "fix.commit_refused");

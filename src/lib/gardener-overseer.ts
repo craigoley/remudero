@@ -10,6 +10,7 @@ import { compareWithUntouched, type UntouchedComparison } from "./remedy-effect.
 import { relative } from "node:path";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { execFileSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { ghIssueGateway, type Escalation } from "./escalate.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -90,17 +91,39 @@ function passErrorLine(stderr: unknown): string | undefined {
   return line?.slice(0, 500);
 }
 
-/** W1-T18785: cuts a row to those fields. A cause's name can be a whole refusal text and returns in every pass's rows, so
- *  each name is held once for all the rows of one read. */
-export function overseerRowCut(): (row: Row) => Row {
-  const names = new Map<string, string>();
-  const once = (value: unknown): unknown => {
+/** Bump this when what {@link overseerRowCut} takes from a row changes: the rows kept beside each archive were cut by it. */
+const OVERSEER_CUT_VERSION = "1";
+const OVERSEER_KEPT_ROWS = {
+  holder: OVERSEER_NAME, rawPattern: OVERSEER_LINE_PATTERN,
+  reducerVersion: `${OVERSEER_CUT_VERSION}-${createHash("sha256").update(JSON.stringify(
+    [OVERSEER_LINE_PATTERN.source, OVERSEER_ROW_FIELDS, PRICE_LINE_FIELDS, CAUSE_FIELDS])).digest("hex").slice(0, 16)}`,
+};
+
+/** Answers one held copy for equal texts, and any other value as it is. */
+function oneCopyOfEach(): (value: unknown) => unknown {
+  const held = new Map<string, string>();
+  return (value) => {
     if (typeof value !== "string") return value;
-    const held = names.get(value);
-    if (held !== undefined) return held;
-    names.set(value, value);
+    const known = held.get(value);
+    if (known !== undefined) return known;
+    held.set(value, value);
     return value;
   };
+}
+
+/** A row read back from its archive's kept rows has its own copy of every name: hold each once, as the cut does. */
+function shareNames(kept: Row, once: (value: unknown) => unknown): void {
+  for (const [field, value] of Object.entries(kept)) {
+    if (NAMING_FIELDS.has(field) && typeof value === "string") kept[field] = once(value);
+    else if (field === "quiet" && isRecord(value)) kept.quiet = { same: once(value.same), shown: once(value.shown) };
+    else if (Array.isArray(value)) for (const line of value) { if (isRecord(line)) shareNames(line, once); }
+    else if (isRecord(value)) shareNames(value, once);
+  }
+}
+
+/** W1-T18785: cuts a row to those fields. A cause's name can be a whole refusal text and returns in every pass's rows, so
+ *  each name is held once for all the rows of one read. */
+export function overseerRowCut(once = oneCopyOfEach()): (row: Row) => Row {
   const cut = (row: Row, fields: readonly string[]): Row => {
     const kept: Row = {};
     for (const field of fields) {
@@ -1445,8 +1468,10 @@ export function productionGardenerOverseerPorts(opts: {
     }),
     readRows: () => {
       const since = fixedClock(clock.now() - OVERSEER_LEDGER_WINDOW_MS).iso();
-      const held = cutLedgerRows(overseerRowCut());
+      const once = oneCopyOfEach();
+      const held = cutLedgerRows(overseerRowCut(once));
       const read = readLedgerUnionRecordsSync(opts.stateDir, { ...held.options, since, pattern: OVERSEER_LINE_PATTERN,
+        rotationRecords: held.keptArchives(opts.stateDir, OVERSEER_KEPT_ROWS, kept => shareNames(kept, once)),
         rotationWindowMs: OVERSEER_LEDGER_WINDOW_MS, minRotations: 2, refuseIncomplete: true });
       if (!read.ok) throw new Error(`overseer ledger union incomplete: ${read.unread.length} file(s) unread`);
       return held.rows;

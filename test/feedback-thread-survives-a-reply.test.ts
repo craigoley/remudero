@@ -331,7 +331,7 @@ function readSrc(relPath: string): string {
 
 test("setFeedbackStatus(..., \"answered\", ...) is written from exactly ONE call site in the whole tree", () => {
   const files = ["lib/panel-graph.ts", "lib/ops.ts", "lib/panel-skill-run.ts", "run-task.ts", "lib/triage.ts", "lib/sweep.ts"];
-  const callSitePattern = /setFeedbackStatus\([^)]*?"answered"/gs;
+  const callSitePattern = /(?:set|stage)FeedbackStatus(?:Async)?\([^)]*?"answered"/gs;
   let totalCalls = 0;
   let panelGraphCalls = 0;
   for (const rel of files) {
@@ -361,6 +361,6 @@ test("the reply-handling branch of buildSubmitFeedbackRoute names no merge, no P
   assert.doesNotMatch(body, /gh\s+pr\s+(merge|close)/i);
   assert.doesNotMatch(body, /["']merged["']|["']rejected_by_fleet["']/);
   // The only status this route ever writes explicitly is the reply-close state itself.
-  const statusWrites = [...body.matchAll(/setFeedbackStatus\([^,]+,\s*[^,]+,\s*"([a-z]+)"/g)].map((m) => m[1]);
+  const statusWrites = [...body.matchAll(/(?:set|stage)FeedbackStatus(?:Async)?\([^,]+,\s*[^,]+,\s*"([a-z]+)"/g)].map((m) => m[1]);
   assert.deepEqual(new Set(statusWrites), new Set(["answered"]));
 });

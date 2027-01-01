@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { open, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
+import { setImmediate as turn } from "node:timers/promises";
 import { instanceBoardSnapshotSeed, OPEN_SNAPSHOT_RESAVE_MS } from "./board-snapshot-cache.js";
 import { appendLedger } from "./ledger.js";
 import { createGithubKeepWarm } from "./github-refresh-pacer.js";
@@ -127,12 +128,11 @@ function keepFigureSteps(scan: WindowScan): (line: string) => boolean {
   };
 }
 
-/** A later pass: the lines naming one of `tokens`, `names` (when given) or the window's newest-`ts` line. */
-function keepNamed(scan: WindowScan, tokens: string[], names?: (line: string) => boolean): (line: string) => boolean {
-  const named = holdsAnyOf(tokens);
+/** A later pass: the lines `named` accepts, or the window's newest-`ts` line. */
+function keepNamed(scan: WindowScan, named: (line: string) => boolean): (line: string) => boolean {
   return line => {
     scan.scanned++;
-    return line === scan.newestLine || named(line) || names?.(line) === true;
+    return line === scan.newestLine || named(line);
   };
 }
 
@@ -310,7 +310,7 @@ async function boardFigures(options: ReaderAgreementOptions, stats: ReaderStats)
   heldBy("independent", options.ledgerPath).expect(halted.map(token));
   let dispatchStreaks: Record<string, number> = {};
   if (halted.length > 0) {
-    const rows = await read(halted.map(token), keepNamed(scan, halted.map(token)));
+    const rows = await read(halted.map(token), keepNamed(scan, holdsAnyOf(halted.map(token))));
     stats.kept += rows.length;
     if (!rows.present || rows.torn) throw new Error("board ledger is missing or contains malformed rows");
     const index = buildLedgerIndex(rows);
@@ -397,7 +397,31 @@ export function independentQueueGateway(owner: string, repo: string): GitHub {
 
 /** What decides whether the projection calls a task merged: the steps it reads by step, and a correction, which can
  *  refuse a credit. A merged task's status is final, so none of its other rows is read. */
-const CREDIT_STEP_TOKENS = [...PROJECTION_STEP_READS, "correction.provenance"].map(token);
+const CREDIT_STEPS: ReadonlySet<unknown> = new Set([...PROJECTION_STEP_READS, "correction.provenance"]);
+
+/** W1-T20441: the lines the projection can look up: a row's own step is one of {@link CREDIT_STEPS}, or its `task_id` or
+ *  `task` is one of `tasks`. A line that only mentions one, such as a gardener's report that lists causes and tasks, answers
+ *  no lookup. OBSERVED 2026-12-31: such lines were 449 of the 566 MiB the count held at once, 300 of them in 520 reports.
+ *  A line that names nothing is never parsed, and one that is no row is kept, so the read still refuses it. */
+export function projectionLines(tasks: Plan["tasks"]): (line: string) => boolean {
+  const mentions = holdsAnyOf([...CREDIT_STEPS].map(step => token(String(step))));
+  const names = namesPlanTask({ tasks });
+  const ids: ReadonlySet<unknown> = new Set(tasks.map(task => task.id));
+  const looksUp = (row: Row): boolean => CREDIT_STEPS.has(row.step) || ids.has(row.task_id) || ids.has(row.task);
+  return line => {
+    if (!mentions(line) && !names(line)) return false;
+    // The row's own fields come first in nearly every line, so a line that is kept is parsed once, by the read.
+    const leading = /[{,]"(\w+)":"([^"\\]*)"/y;
+    for (let field = leading.exec(line); field; field = leading.exec(line)) if (looksUp({ [field[1]!]: field[2] })) return true;
+    try {
+      const row = JSON.parse(line) as Row | null;
+      return !row || typeof row !== "object" || Array.isArray(row) || looksUp(row);
+    } catch {
+      // deliberate: a kept line that does not parse makes the read throw, as it did before this filter.
+      return true;
+    }
+  };
+}
 
 /** By ledger, the tasks that the saved credit names and a projection still left unmerged (an override, a revert). */
 const refusedCredits = new Map<string, Set<string>>();
@@ -406,7 +430,7 @@ const refusedCredits = new Map<string, Set<string>>();
  *  window. One whose credit the projection refuses has its rows read too, now and by every later check. */
 async function projectedQueueCount(
   plan: Plan, ledgerPath: string, github: GitHub,
-  readNaming: (names: (line: string) => boolean) => Promise<Row[]>,
+  readKept: (keep: (line: string) => boolean) => Promise<Row[]>,
 ): Promise<number> {
   const refused = refusedCredits.get(ledgerPath) ?? new Set<string>();
   refusedCredits.set(ledgerPath, refused);
@@ -414,7 +438,7 @@ async function projectedQueueCount(
   const credited = new Set(plan.tasks.map(task => task.id)
     .filter(id => !refused.has(id) && (saved[id]?.trailer ?? saved[id]?.["head-branch"]) !== undefined));
   for (;;) {
-    const rows = await readNaming(namesPlanTask({ tasks: plan.tasks.filter(task => !credited.has(task.id)) }));
+    const rows = await readKept(projectionLines(plan.tasks.filter(task => !credited.has(task.id))));
     const projections = projectPlan(plan, { ledgerPath, readLedger: () => rows, github, writeCreditStore: () => {} });
     if (github.readFailed?.()) throw new Error("independent queue projection is unavailable");
     const unmerged = [...credited].filter(id => projections.get(id)?.merged !== true);
@@ -446,15 +470,11 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
     if (!union.ok || !union.liveFileRead || union.unclassified.length) throw new Error("independent ledger corpus is incomplete");
     if (scan.malformed !== undefined) throw scan.malformed;
     stats.kept += union.rawLines.length;
-    return union.rawLines.map(raw => {
-      const row: unknown = JSON.parse(raw);
-      if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("independent ledger row is not an object");
-      return row as Row;
-    });
+    return parseInTurns(union.rawLines);
   };
   const steps = await readRows(keepFigureSteps(scan), FIGURE_STEP_TOKENS);
   const halted = haltedTasks(steps);
-  const rows = halted.length > 0 ? await readRows(keepNamed(scan, halted.map(token)), halted.map(token)) : [];
+  const rows = halted.length > 0 ? await readRows(keepNamed(scan, holdsAnyOf(halted.map(token))), halted.map(token)) : [];
   const dispatchStreaks = Object.fromEntries(halted.map(id => [id, independentStreak(rows, id)]));
   const healthyDeploys: Record<string, string> = {};
   const deploys = steps.filter(row => row.step === "deploy.ok" && typeof row.ts === "string")
@@ -478,9 +498,26 @@ async function independentFigures(options: ReaderAgreementOptions, stats: Reader
     // W1-T6246: a cross-check never waits on GitHub. Until the off-loop walk has fresh facts the figure is absent.
     if (github.factsStale?.() !== false) return { dispatchStreaks, healthyDeploys, openPrCount, queuedTaskCount };
     queuedTaskCount = await projectedQueueCount(options.plan, options.ledgerPath, github,
-      names => readRows(keepNamed(scan, CREDIT_STEP_TOKENS, names)));
+      keep => readRows(keepNamed(scan, keep)));
   }
   return { dispatchStreaks, healthyDeploys, openPrCount, queuedTaskCount };
+}
+
+/** Characters parsed between two turns of the loop, a few milliseconds of work. */
+const CHARS_PER_TURN = 1 << 18;
+
+/** The rows of `lines` in order. A week of a plan's rows took seconds to parse in one go, and the daemon did nothing else then. */
+async function parseInTurns(lines: readonly string[]): Promise<Row[]> {
+  const rows: Row[] = [];
+  let read = 0;
+  for (const raw of lines) {
+    const row: unknown = JSON.parse(raw);
+    if (!row || typeof row !== "object" || Array.isArray(row)) throw new Error("independent ledger row is not an object");
+    rows.push(row as Row);
+    read += raw.length;
+    if (read >= CHARS_PER_TURN) { read = 0; await turn(); }
+  }
+  return rows;
 }
 
 export async function checkReaderAgreement(options: ReaderAgreementOptions): Promise<ReaderDisagreement[]> {

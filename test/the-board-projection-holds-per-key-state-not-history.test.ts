@@ -914,6 +914,105 @@ test("W1-T19899 criterion 3: a check that repairs a fact during a cold fold prev
   assert.equal(fresh.said.find(({ step }) => step === "read_model.board_not_resumed")?.extra.reason, "none");
 });
 
+function refusedBoard(t: TestContext, afterChunk?: (w: World) => void) {
+  const w = world(t);
+  const first = resuming(w, { ingestChunkRows: 2, onIngest: () => afterChunk?.(w) });
+  assert.equal(first.board.update({ force: true }).caughtUp, false);
+  w.db.exec(`UPDATE fact SET body = json_set(body, '$.run_id', 'repaired-run'), run_id = 'repaired-run'
+    WHERE seq = (SELECT min(seq) FROM fact WHERE step = 'run.start')`);
+  drain(first.board);
+  assert.deepEqual(first.steps(), ["read_model.board_not_resumed", "read_model.board_save_failed"]);
+  return { w, ...first };
+}
+
+test("W1-T20445 criterion 1: a refused board saves again after its rebuilt fold is caught up", (t) => {
+  const { w, board, steps } = refusedBoard(t);
+  const firstChunk = board.update({ force: true });
+  assert.equal(firstChunk.caughtUp, false);
+  assert.equal(firstChunk.newRows, 2);
+  drain(board);
+  assert.equal(steps().at(-1), "read_model.board_saved");
+  assert.equal(w.db.prepare("SELECT through FROM board_resume").get()?.through,
+    w.db.prepare("SELECT max(seq) AS seq FROM fact").get()?.seq);
+  const restarted = resuming(w);
+  drain(restarted.board);
+  assert.deepEqual(restarted.steps(), ["read_model.board_resumed"]);
+  assert.deepEqual(board.rows(), restarted.board.rows());
+});
+
+test("W1-T20445 criterion 2: a fold a fact mutation overlapped is never written", (t) => {
+  const { w, board } = refusedBoard(t);
+  board.save();
+  assert.equal(w.db.prepare("SELECT name FROM sqlite_master WHERE name = 'board_resume'").get(), undefined);
+  assert.equal(board.update({ force: true }).caughtUp, false);
+  board.save();
+  assert.equal(w.db.prepare("SELECT name FROM sqlite_master WHERE name = 'board_resume'").get(), undefined);
+});
+
+test("W1-T20445 criterion 3: a fact mutation during the rebuild refuses the rebuilt fold's save", (t) => {
+  let mutate = false;
+  const { w, board, steps } = refusedBoard(t, (world) => {
+    if (!mutate) return;
+    mutate = false;
+    world.db.exec("UPDATE fact SET body = body || ' ' WHERE seq = (SELECT min(seq) FROM fact)");
+  });
+  mutate = true;
+  assert.equal(board.update({ force: true }).caughtUp, false);
+  assert.equal(mutate, false, "the mutation ran in the first rebuild chunk");
+  drain(board);
+  assert.deepEqual(steps(), ["read_model.board_not_resumed", "read_model.board_save_failed", "read_model.board_save_failed"]);
+  assert.equal(w.db.prepare("SELECT name FROM sqlite_master WHERE name = 'board_resume'").get(), undefined);
+  drain(board);
+  assert.equal(steps().at(-1), "read_model.board_saved");
+});
+
+test("W1-T20445 criterion 4: a clean fold saves and resumes as before", (t) => {
+  const w = world(t);
+  const first = resuming(w);
+  drain(first.board);
+  assert.equal(first.steps().at(-1), "read_model.board_saved");
+  const cursors = factScanCursors(t, w);
+  const restarted = resuming(w);
+  drain(restarted.board);
+  assert.deepEqual(restarted.steps(), ["read_model.board_resumed"]);
+  assert.deepEqual(cursors, [w.db.prepare("SELECT through FROM board_resume").get()?.through]);
+  assert.deepEqual(restarted.board.rows(), first.board.rows());
+});
+
+test("W1-T20445 criterion 5: a refused board still reports the rows it derived", (t) => {
+  const { board } = refusedBoard(t);
+  const refusedRows = structuredClone(board.rows());
+  assert.ok(refusedRows.some((row) => row.run_id === "r1a"));
+  for (let i = 0; i < 2; i++) {
+    assert.equal(board.update({ force: true }).caughtUp, false);
+    assert.deepEqual(board.rows(), refusedRows);
+  }
+  drain(board);
+  assert.ok(board.rows().some((row) => row.run_id === "repaired-run"));
+});
+
+test("a Now view rebuilds the recent feed it saves with a refused board", (t) => {
+  const w = world(t, history().filter(({ step }) => step === "run.start"));
+  const said: Said[] = [];
+  const view = w.view({ boardIngestChunkRows: 2, log: (step, extra) => void said.push({ step, extra }) });
+  const ctx = w.ctx();
+  for (let n = 0; n < 3; n++) {
+    let stages = 1;
+    assert.equal(view.prepare(ctx, () => stages-- > 0), false);
+  }
+  w.db.exec(`UPDATE fact SET body = json_set(body, '$.run_id', 'repaired-run'), run_id = 'repaired-run'
+    WHERE seq = (SELECT min(seq) FROM fact)`);
+  view.save();
+  assert.ok(said.some(({ step }) => step === "read_model.board_save_failed"));
+  const rebuilt = built(w, view);
+  assert.ok(said.some(({ step }) => step === "read_model.board_saved"));
+  const restarted = built(w, w.view());
+  w.db.exec("DROP TABLE board_resume");
+  const cold = built(w, w.view());
+  assert.deepEqual(rebuilt.recent, cold.recent);
+  assert.deepEqual(restarted.recent, cold.recent);
+});
+
 test("W1-T19899 criterion 3: taskless removed facts are classified by the saved board's readers", (t) => {
   const w = world(t);
   const unretained = duplicateFact(w, "automerge.hold_released");

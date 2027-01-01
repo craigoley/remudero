@@ -1483,14 +1483,26 @@ export function configureEscalationTriage(factory: typeof productionTriage): voi
   productionTriage = factory;
 }
 
-/** Pull a PR reference out of free text — a full `/pull/<n>` URL, or a bare `PR #<n>`/`PR <n>` — and
- *  return the number. Every current `escalate()` caller embeds one in `summary` or `detail`, so
- *  dedup needs no new field: the CONTENT already carries it. `undefined` means no PR is named, and
- *  those never participate in dedup. */
-function extractPrRef(text: string): string | undefined {
-  return (
-    /\/pull\/(\d+)\b/.exec(text)?.[1] ?? /\bPR\s*#(\d+)\b/i.exec(text)?.[1] ?? /\bPR\s+(\d+)\b/i.exec(text)?.[1]
-  );
+/** The producer's summary owns the referent; quoted detail is evidence about other work. */
+function extractPrRef(summary: string, detail = ""): string | undefined {
+  const scan = (text: string): string | undefined =>
+    /\/pull\/(\d+)\b/.exec(text)?.[1] ?? /\bPR\s*#(\d+)\b/i.exec(text)?.[1] ?? /\bPR\s+(\d+)\b/i.exec(text)?.[1];
+  const own = scan(summary);
+  if (own) return own;
+  let fence: string | undefined;
+  const unquoted: string[] = [];
+  for (const line of detail.split(/\r?\n/)) {
+    if (/^[ \t]*>/.test(line)) continue;
+    const marker = /^[ \t]*(`{3,}|~{3,})(.*)$/.exec(line);
+    if (fence) {
+      if (marker && marker[1]![0] === fence[0] && marker[1]!.length >= fence.length && marker[2]!.trim() === "") fence = undefined;
+    } else if (marker) {
+      fence = marker[1]!;
+    } else {
+      unquoted.push(line.replace(/(?<!`)(`+)(?!`).*?(?<!`)\1(?!`)/g, " "));
+    }
+  }
+  return scan(unquoted.join("\n"));
 }
 
 /** W1-T1103 (iii): can the written taskId name a retirable referent? Reject empty/whitespace
@@ -1505,10 +1517,11 @@ function isKnownBrokenTaskId(taskId: string): boolean {
  *  render, or `undefined` when nothing resolvable is available — the caller then refuses to open
  *  rather than mint a permanent operator obligation. `e.taskId` passes through byte-identical unless
  *  {@link isKnownBrokenTaskId} names it; only then does the PR-referent fallback apply, using the
- *  SAME `extractPrRef` scan dedup runs and the `PR-<n>` shape run-task.ts already resolves. */
+ *  same summary-first scan as dedup. Only this task repair may fall back to quoted detail,
+ *  preserving delivery when a caller supplied a broken task id and no unquoted referent. */
 function resolvedTaskId(e: Escalation): string | undefined {
   if (!isKnownBrokenTaskId(e.taskId)) return e.taskId;
-  const prRef = extractPrRef(`${e.summary}\n${e.detail}`);
+  const prRef = extractPrRef(e.summary, e.detail) ?? extractPrRef(e.detail);
   return prRef ? `PR-${prRef}` : undefined;
 }
 
@@ -1646,12 +1659,12 @@ function candidatePrRef(title: string | undefined, body: string): string | undef
     if (typeof summary === "string" && taskId && issueClass) {
       const key = { summary, taskId, class: issueClass as EscalationClass };
       if (title !== unboundedEscalationTitle(key) && title === escalationIssueTitle(key)
-          && line === fullEscalationSummaryLine(key)) return extractPrRef(`${summary}\n${body}`);
+          && line === fullEscalationSummaryLine(key)) return extractPrRef(summary, body);
     }
   }
   // A clipped numeric token is not an identity when its full producer metadata is unavailable.
   if (/(?:\/pull\/|\bPR\s*#?\s*)\d+…$/i.test(title ?? "")) return undefined;
-  return extractPrRef(`${title ?? ""}\n${body}`);
+  return extractPrRef(title ?? "", body);
 }
 
 function matchesHeadDimension(e: EscalationDedupKey, candidate: string | undefined, title: string | undefined, body: string): boolean {
@@ -1770,7 +1783,7 @@ function normalizeCandidateBody(body: string): string {
  *  {@link findDuplicateEscalation} and {@link lookupDuplicateEscalation} both apply to whatever
  *  `listOpen` returned, so a change to the matching rule can never drift between the two callers. */
 export function matchDuplicateEscalation(e: EscalationDedupKey, open: OpenIssue[]): OpenIssue | undefined {
-  const prRef = extractPrRef(`${e.summary}\n${e.detail}`);
+  const prRef = extractPrRef(e.summary, e.detail);
   return open.find((issue) => {
     const body = normalizeCandidateBody(escalationBodyInLegacyOrder(issue.body ?? ""));
     const taskId = TASK_LINE_RE.exec(body)?.[1];
@@ -1863,7 +1876,7 @@ function* recordDuplicateEscalation(e: Escalation, dup: OpenIssue, deps: Escalat
     deps.onRecoveryIssue(dup.url);
     return dup.url;
   }
-  const prRef = extractPrRef(`${e.summary}\n${e.detail}`);
+  const prRef = extractPrRef(e.summary, e.detail);
   const observedHead = e.headDedup === "independent" && e.headSha ? `, observed head ${e.headSha}` : "";
   const observedKey = prRef
     ? `task ${e.taskId}, PR #${prRef}${observedHead}`
@@ -2100,7 +2113,7 @@ function recordThreadMessage(e: Escalation, deps: Pick<EscalateDeps, "threadStor
   if (!deps.threadStorePath) return;
   try {
     appendThreadMessage(
-      { taskId: e.taskId, class: e.class, cause: e.cause, prRef: extractPrRef(`${e.summary}\n${e.detail}`) },
+      { taskId: e.taskId, class: e.class, cause: e.cause, prRef: extractPrRef(e.summary, e.detail) },
       "escalation",
       `${e.summary}\n\n${e.detail}`,
       { threadStorePath: deps.threadStorePath },
@@ -2297,7 +2310,7 @@ const escalationsInFlight = new Map<string, Promise<string>>();
 function escalationInFlightKey(e: Escalation,
   deps: Pick<EscalateDeps<AsyncIssueGateway>, "ledgerPath" | "heldNotice" | "onRecoveryIssue">): string {
   return JSON.stringify([
-    deps.ledgerPath, e.taskId, e.class, extractPrRef(`${e.summary}\n${e.detail}`) ?? null, e.headSha ?? null,
+    deps.ledgerPath, e.taskId, e.class, extractPrRef(e.summary, e.detail) ?? null, e.headSha ?? null,
     e.headDedup ?? null, e.cause ?? null, e.contractRevision ?? null, e.summary, deps.heldNotice !== undefined, deps.onRecoveryIssue !== undefined,
   ]);
 }
@@ -2381,7 +2394,7 @@ function* raiseEscalation(resolved: Escalation, deps: EscalateDeps<AsyncIssueGat
     messageCheck,
   });
   // W1-T4659: a new issue for a NEW head retires whichever older-head issue(s) it just superseded.
-  const prRef = extractPrRef(`${resolved.summary}\n${resolved.detail}`);
+  const prRef = extractPrRef(resolved.summary, resolved.detail);
   if (prRef && !deps.onRecoveryIssue) yield* closeSupersededEscalations(resolved, prRef, dedup.open, url, deps);
   if (route.pending?.cfg.observe && deps.issues.closeWithComment) {
     try {
