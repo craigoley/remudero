@@ -154,14 +154,34 @@ resource_policy_memory_high() {
     RP_HIGH="${floor}"
     RP_HIGH_NOTE="memory.high ${floor} MiB = the working-set floor; the weight ${weight}/${sum} share of the ${budget} MiB budget (host ${total} - reserve ${RMD_HOST_RESERVE_MIB}) is only ${share} MiB"
   fi
+  # Satellites use their own learned peak as the starting point once one exists. Until then, keep
+  # their configured floor; core and serve retain the existing floor policy.
+  if [ "${container}" = "remudero-console-daemon" ] || [ "${container}" = "remudero-site-daemon" ]; then
+    resource_policy_learned_peak "${container}"
+    local recorded_peak=""
+    recorded_peak="$(resource_policy_largest_record resource_policy_recorded_peak "${container}")" || recorded_peak=""
+    if [ -n "${recorded_peak}" ]; then
+      RP_HIGH_POLICY="${share}"
+      RP_HIGH="${share}"
+      RP_HIGH_NOTE="memory.high ${share} MiB = satellite policy, weight ${weight}/${sum} of a ${budget} MiB budget"
+      if [ "${RP_PEAK}" -gt "${RP_HIGH}" ]; then
+        RP_HIGH="${RP_PEAK}"
+        RP_HIGH_NOTE="memory.high ${RP_HIGH} MiB = satellite learned ${RP_PEAK_FROM}"
+      fi
+    fi
+  fi
   if [ -n "${max}" ] && [ "${RP_HIGH}" -ge $((max * RMD_MEMORY_HIGH_MAX_PCT / 100)) ]; then
     RP_HIGH=$((max * RMD_MEMORY_HIGH_MAX_PCT / 100))
+    if [ -n "${RP_HIGH_POLICY}" ] && [ "${RP_HIGH_POLICY}" -gt "${RP_HIGH}" ]; then
+      RP_HIGH_POLICY="${RP_HIGH}"
+    fi
     RP_HIGH_NOTE="${RP_HIGH_NOTE}, held at ${RMD_MEMORY_HIGH_MAX_PCT}% of memory.max = ${RP_HIGH} MiB"
   fi
   if [ "${RP_HIGH}" -le 0 ]; then RP_HIGH="" RP_HIGH_NOTE="NO memory.high — ${RP_HIGH_NOTE}"; fi
   # The policy's own value, before any learned one: the tuner never goes below it, and the drift check
   # treats anything between it and the learned value as current.
-  RP_HIGH_POLICY="${RP_HIGH}" RP_HIGH_LEARNED=""
+  [ -n "${RP_HIGH_POLICY}" ] || RP_HIGH_POLICY="${RP_HIGH}"
+  RP_HIGH_LEARNED=""
   local tuned
   [ -n "${RP_HIGH}" ] && tuned="$(resource_policy_tuned_high "${container}")" && RP_HIGH_LEARNED="${tuned}"
   if [ -n "${RP_HIGH_LEARNED}" ] && [ "${tuned}" -gt "${RP_HIGH}" ]; then
