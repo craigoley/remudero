@@ -1017,7 +1017,7 @@ export interface RunLedgerReading extends RunLedgerState {
   readonly assignmentFields?: Record<string, unknown>;
 }
 
-/** W1-T10896: reads the full run history, including starts before mint and verdicts in later rotations. */
+/** W1-T10896: reads the full run history, including starts before the claim was minted and verdicts in later rotations. */
 export function readRunLedgerState(
   stateDir: string,
   runId: string,
@@ -1043,7 +1043,10 @@ function readRunLedger(
   const runRows: Array<{ row: Record<string, unknown>; fileOrder: number }> = [];
   let fileOrder = 0;
   const names = fs.existsSync(stateDir) ? fs.readdirSync(stateDir) : [];
+  // A run id ends with the time it was minted, so an archive cut before then cannot name the run. An id without one reads every archive.
+  const mintedMs = Number(/-(\d{12,})$/.exec(runId)?.[1] ?? 0);
   const files = ledgerRotationEntries(names, stateDir)
+    .filter((entry) => !(Date.parse(rotationStampIso(entry.path.slice(stateDir.length + 1)) ?? "") < mintedMs))
     .map((entry) => ({ path: entry.path, gzip: entry.form === "gzip" }));
   if (fs.existsSync(ledgerLivePath(stateDir))) files.push({ path: ledgerLivePath(stateDir), gzip: false });
   for (const file of files) {
