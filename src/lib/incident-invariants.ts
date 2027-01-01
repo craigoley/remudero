@@ -294,6 +294,18 @@ function swapProbeVerdict(window: readonly IncidentInvariantRow[], nowMs: number
   return { bad: true, message: `${stringField(row, "trigger") ?? "unknown"} ${stringField(row, "sha") ?? "unknown"} ${reasons.join("; ")}` };
 }
 
+function isPendingMergedHeadCheck(row: IncidentInvariantRow): boolean {
+  if (row.step !== "automerge.direct_merge_preflight_refused" || row.reason !== "merged_head_check_running"
+    || row.remedy !== "retry-later" || row.remedy_error !== undefined) return false;
+
+  const check = row.merged_head_check;
+  if (!check || typeof check !== "object" || Array.isArray(check)) return false;
+  const { verdict, reason } = check as IncidentInvariantRow;
+  // judgeMergedHead and takeLock give pending checks these reasons. An outrun can also return "running".
+  return verdict === "running" && (reason === "the merge with main is being checked"
+    || reason === "another pull request's merge is being checked");
+}
+
 const RULES: readonly InvariantRule[] = [
   {
     id: DISPATCH_STALL_RULE_ID,
@@ -332,6 +344,7 @@ const RULES: readonly InvariantRule[] = [
         const step = stringField(row, "step");
         const reason = stringField(row, "reason");
         if (!step || !step.endsWith("_refused") || !reason) continue;
+        if (isPendingMergedHeadCheck(row)) continue;
         const key = `${step}\u0000${reason}`;
         const entry = counts.get(key) ?? { step, reason, count: 0 };
         entry.count += 1;
