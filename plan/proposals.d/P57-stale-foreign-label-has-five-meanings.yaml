@@ -21,6 +21,8 @@
 # merged #25978, yet the earlier run is refused as stale/foreign against it.
 # R172: one more continued build. W1-T20490's run of 23:51Z on 2026-12-31 ended in a checkpoint commit, and its next run (01:47Z on 2027-01-01) holds
 # that commit and merged #25977, yet the earlier run is refused as stale/foreign against it.
+# R173: one more continued build. W1-T20524's run of 06:06Z on 2027-01-01 committed its work, and its next run (08:15Z) holds that commit and merged #26024,
+# yet the earlier run is refused as stale/foreign against it.
 id: P57
 title: 'The stale/foreign rejection label covers sibling runs and genuinely foreign branches alike'
 status: open

@@ -4,9 +4,6 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # TASK A (the LEARNINGS write path) and TASK B (recon carryover) hang off this entry. LEARNINGS still reads 80
 # entries with 0 added since the marker.
-# R172: one more organ with no caller. W1-T20525 (#26013) gave `createSlotPreparer` (src/lib/serve-slots.ts) a target sha, so a console handoff can
-# prepare the exact build it was asked for. The one production call, `opts.prepare(from.slot.dir)` in src/lib/serve-supervisor.ts, passes only the active
-# directory, so a handoff still prepares origin's newest main. The build's own report says so and asks for the wiring. Read at b748c59cc2.
 id: P38
 title: 'Organs merge and pass their gate but cannot be shown to run (the dead-consumer class)'
 status: open
