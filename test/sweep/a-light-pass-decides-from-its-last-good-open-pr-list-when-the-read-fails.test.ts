@@ -31,6 +31,7 @@ import { reviewInputDigest } from "#src/lib/review.js";
 import type { BuildSweepEffectsDeps, LiveStateResult, OpenPrView, SweepDeps } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim, type GhShim } from "#test/helpers/gh-shim.js";
+import { drainGhShim } from "#test/setup/gh-shim-drain.js";
 import { buildSweepLightHook } from "#test/helpers/run-task-test.js";
 
 const NO_PLAN: Plan = { tasks: [], byId: new Map() };
@@ -132,15 +133,8 @@ function fixture() {
     advance: (ms: number) => { nowMs += ms; },
     cleanup: async () => {
       // A posted review frees a lane, and the refill reads the open pull requests after the hook returns.
-      // A no-scope refill now owns its view read. Let the production pacer's 1.5 s slot and
-      // the resulting shim process finish before removing the PATH shim.
-      for (let quiet = 0, rounds = 0; quiet < 40 && rounds < 600; rounds++) {
-        const before = shims.flatMap((gh) => gh.events());
-        await sleep(50);
-        const after = shims.flatMap((gh) => gh.events());
-        const open = after.filter((e) => e.phase === "start").length - after.filter((e) => e.phase === "end").length;
-        quiet = open === 0 && after.length === before.length ? quiet + 1 : 0;
-      }
+      // A no-scope refill now owns its view read, so drain it before removing the PATH shim.
+      await drainGhShim(shims);
       for (const [key, value] of oldEnv) {
         if (value === undefined) delete process.env[key]; else process.env[key] = value;
       }

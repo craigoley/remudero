@@ -12,7 +12,6 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { servedOpenPrViews } from "#src/cli/commands/daemon.js";
 import type { LightPassScope } from "#src/lib/daemon.js";
@@ -25,6 +24,7 @@ import type { BuildSweepEffectsDeps, LiveStateResult, OpenPrView, SweepDeps } fr
 import type { TickReadFacts } from "#src/lib/tick-read-worker.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim, type GhShim } from "#test/helpers/gh-shim.js";
+import { drainGhShim } from "#test/setup/gh-shim-drain.js";
 import { buildSweepLightHook } from "#test/helpers/run-task-test.js";
 
 const BOOT: LightPassScope = { reviewOnly: true, scope: "boot" };
@@ -117,13 +117,7 @@ function fixture(prNumber: number, liveHead: string, nowMs = TICK_STARTED_AT + 3
     undefined, undefined, io);
   const count = (calls: string[], part: string) => calls.filter((call) => call.includes(part)).length;
   const settle = async () => {
-    for (let quiet = 0, rounds = 0; quiet < 40 && rounds < 600; rounds++) {
-      const before = gh.events();
-      await sleep(50);
-      const after = gh.events();
-      const open = after.filter((event) => event.phase === "start").length - after.filter((event) => event.phase === "end").length;
-      quiet = open === 0 && after.length === before.length ? quiet + 1 : 0;
-    }
+    await drainGhShim(gh);
   };
   return { atPost, builds, effects, gh, hook, live, logs, port, posted, repo, rows, settle,
     publish(next: ReadGeneration<TickReadFacts> | undefined) { published = next; },

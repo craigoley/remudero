@@ -2,7 +2,6 @@ import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { appendLedger } from "#src/lib/ledger.js";
 import { servedOpenPrViews } from "#src/cli/commands/daemon.js";
@@ -13,6 +12,7 @@ import { reviewInputDigest } from "#src/lib/review.js";
 import type { BuildSweepEffectsDeps, LiveStateResult, SweepDeps } from "#src/lib/sweep.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ghShim, type GhShim } from "#test/helpers/gh-shim.js";
+import { drainGhShim } from "#test/setup/gh-shim-drain.js";
 import { buildSweepLightHook } from "#test/helpers/run-task-test.js";
 import { TICK_READ_MAX_AGE_MS, freshReadGeneration, type ReadGeneration } from "#src/lib/read-plane.js";
 import type { LightPassScope } from "#src/lib/daemon.js";
@@ -109,13 +109,7 @@ function hookFixture(ownPr: OpenPrView) {
       served = Object.assign(Promise.resolve(structuredClone(views)), { servedReadStartedAtMs: readStartedAtMs });
     },
     async cleanup() {
-      for (let quiet = 0, rounds = 0; quiet < 40 && rounds < 600; rounds++) {
-        const before = gh.events();
-        await sleep(50);
-        const after = gh.events();
-        const open = after.filter((event) => event.phase === "start").length - after.filter((event) => event.phase === "end").length;
-        quiet = open === 0 && after.length === before.length ? quiet + 1 : 0;
-      }
+      await drainGhShim(gh);
       for (const [key, value] of oldEnv) {
         if (value === undefined) delete process.env[key]; else process.env[key] = value;
       }

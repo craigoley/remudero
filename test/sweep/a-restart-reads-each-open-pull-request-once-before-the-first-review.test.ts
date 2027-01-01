@@ -14,7 +14,6 @@ import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { setTimeout as sleep } from "node:timers/promises";
 import { test } from "node:test";
 import { servedOpenPrViews } from "#src/cli/commands/daemon.js";
 import type { LightPassScope } from "#src/lib/daemon.js";
@@ -26,6 +25,7 @@ import type { OpenPrView, SweepDeps } from "#src/lib/sweep.js";
 import { createTickReadProducer, type TickReadFacts } from "#src/lib/tick-read-worker.js";
 import { loadPlan, type Plan } from "#src/lib/plan.js";
 import { ghShim, type GhShim } from "#test/helpers/gh-shim.js";
+import { drainGhShim } from "#test/setup/gh-shim-drain.js";
 import { removeGithubReadGap } from "#test/helpers/no-github-read-gap.js";
 import { buildSweepLightHook } from "#test/helpers/run-task-test.js";
 
@@ -96,16 +96,10 @@ function fixture() {
   let gens = 0;
   /** Each hook gets its own `gh` and its own `gh` cache, so only the kept store can save a read. */
   // A posted review frees a lane, and the refill reads the open pull requests after the hook returns.
-  // Wait until every shim call has ended and none starts for 1 s, so no read reaches the real `gh`.
+  // Drain before `PATH` is restored, so no read reaches the real `gh`.
   // W1-T12530: a paced read waits with no call open, so `fixture` takes the pacer's gap away.
   const settle = async () => {
-    for (let quiet = 0, rounds = 0; quiet < 20 && rounds < 600; rounds++) {
-      const before = shims.flatMap((gh) => gh.events());
-      await sleep(50);
-      const after = shims.flatMap((gh) => gh.events());
-      const open = after.filter((e) => e.phase === "start").length - after.filter((e) => e.phase === "end").length;
-      quiet = open === 0 && after.length === before.length ? quiet + 1 : 0;
-    }
+    await drainGhShim(shims);
   };
   const useShim = (headSha: string): GhShim => {
     const gh = shimFor(headSha, repo);
