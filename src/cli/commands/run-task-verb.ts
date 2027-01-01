@@ -1,5 +1,4 @@
-// W1-T9332: shared entrypoint collaborators arrive through the host; libraries import directly.
-// Top-level helpers take narrow host ports; the factory snapshots ports once and binds public facades.
+// W1-T9332: the factory snapshots shared host ports once, and libraries import directly.
 import type { PlanLintOutcome } from "../../lib/review.js";
 import type { QuarantinedTask } from "../../lib/plan.js";
 import { type FixProgressJudge, type FixProgressVerdict } from "../../lib/fix-progress-judge.js";
@@ -719,8 +718,7 @@ export interface WorkerStateSensor {
   observer: WorkerStreamObserver;
   /** Start an unref'd quiet-floor poll per spawn. Call the returned stop function when that spawn settles. */
   startPolling: () => () => void;
-  /** W1-T2557: set the class's derived turn bound after task classification.
-   * An unset or unavailable bound leaves the mid-flight signal disabled. */
+  /** W1-T2557: only a derived class bound enables the mid-flight signal. */
   setRunawayBound: (bound: number | undefined) => void;
 }
 
@@ -886,8 +884,7 @@ export interface FixRungOutcome {
 }
 
 export type CiEvidenceDisagreementObservation = {
-  /** W1-T2804: the head sha BOTH readers resolved for in this decision, as the gate read judged it (never hand-authored).
-   *  Absent only when no reader reported one, so the row claims a disagreement without a shared subject. */
+  /** W1-T2804: the shared head SHA judged by both readers, absent if neither reports one. */
   sha?: string;
   rollup: {
     checks_state: OpenPrView["checksState"];
@@ -1863,7 +1860,7 @@ async function ghPrCreateFillCommandAsync(
     checkedBody = await openPullRequestCheckedAsync(draft.body, branch, worktreePath, "origin/main", runProofAsync ?? ((proof, base, root, target) => defaultProofRunnerAsync(proof, base, root, target, { store: childStore })), { owner, repo }, canonicalOps);
   } catch (err) {
     if (!openOnFailingProof || !(err instanceof PrOpenRefusedError)) throw err;
-    // W1-T10355: a known-red proof is never published — opening it only bought a hosted proof-discrimination round.
+    // W1-T10355: keep known-red proofs out of hosted proof-discrimination.
     if (err.failingProof !== undefined) throw err;
     // W1-T10742: a proof that reached no verdict (even re-run) is not evidence the work is wrong, so it still opens.
     if (err.inconclusiveProof === undefined) throw err;
@@ -1913,9 +1910,8 @@ function branchPrTitle(helperHost: Pick<RunTaskHelperHost, "lastCommitSubject">,
   }
 }
 
-/** W1-T10752: why a checkpoint adds nothing main lacks, or `undefined` when it is live work. Judged by evidence, never age or
- *  commit count: the merge is main's own tree; every changed path already holds main's blob; or a main commit dated after the
- *  checkpoint's head carries this task's `Remudero-Task:` merge credit. */
+/** W1-T10752: a checkpoint is superseded by main's tree, matching changed blobs,
+ *  or a newer commit with this task's `Remudero-Task:` credit. Otherwise return undefined. */
 async function checkpointSupersededBy(
   checkpoint: { headSha: string },
   taskId: string,
@@ -2405,9 +2401,7 @@ function workerErrorVerdict(
   costUsd: number,
   stage: string,
 ): WorkerErrorVerdict | null {
-  // A "success" subtype is a CLEAN terminal state, NEVER a worker error, even with isError set: collectWorkerResult sets
-  // isError when the SDK iterator throws after a success envelope, which once produced "worker error at implement: success"
-  // (run W1-T12a-1784117152056). noPrVerdict handles a success without a PR.
+  // A success stays terminal even if the SDK throws afterward and sets isError (W1-T12a-1784117152056).
   if (!r.isError || r.subtype === "success") return null;
   const budgetBreach = r.subtype === "error_max_budget_usd";
   const verdict: WorkerErrorVerdict["verdict"] = budgetBreach ? "blocked_budget" : "failed";
@@ -2487,8 +2481,7 @@ const VERDICT_WORK_STATE: Record<RunResult["verdict"] | typeof EXTERNAL_DATA_VER
   [EXTERNAL_DATA_VERDICT]: "open_work",
 };
 
-/** INVARIANT open-work-is-not-terminal. `prOpen` is true once this run holds a PR; the row's `pr_state` is set only
- *  when the producer read that PR as no longer open. An unknown verdict is left unclassified, never guessed. */
+/** INVARIANT open-work-is-not-terminal. Set `pr_state` only after observing closure and leave unknown verdicts unclassified. */
 export function runWorkState(row: Record<string, unknown>, prOpen: boolean): RunWorkState | undefined {
   if (!Object.hasOwn(VERDICT_WORK_STATE, String(row.verdict))) return undefined;
   const verdict = row.verdict as keyof typeof VERDICT_WORK_STATE;
@@ -2532,8 +2525,7 @@ function resolveAlreadySatisfied(
   const match = candidates.find((pr) => pr.number === claimedNumber);
   if (match) return { outcome: "verified", number: match.number, url: match.url };
 
-  // Not among them: still refused, naming the PR the gateway would credit. `preferImplementingPr` picks the rival; with one
-  // candidate the message is unchanged.
+  // Name the rival selected by `preferImplementingPr`.
   const rival = preferImplementingPr(candidates, (url) => github.changedFiles?.(url)) ?? candidates[0];
   return { outcome: "refuted", reason: "different_pr", creditedNumber: rival.number };
 }
@@ -2958,17 +2950,11 @@ function resolveRunMounts(
   mount: Mount;
   reviewerMount: Mount;
   fixMount: Mount;
-  /** W1-T7B: the DIAGNOSE stage's mount (`routes.diagnose`, task_type "diagnose" × risk), where the model STEPS UP (§9).
-   *  Resolved with plain `resolveMount` like `reviewerMount`/`fixMount`; test/mounts-wiring.test.ts proves every risk resolves,
-   *  so it is never optional or try-caught. */
+  /** W1-T7B: the DIAGNOSE mount steps up (§9). test/mounts-wiring.test.ts pins coverage of every risk. */
   diagnoseMount: Mount;
   /** The last-attempt mount (`step_up:` in mounts.yaml); absent keeps every attempt on its own mount. */
   stepUpMount?: Mount;
-  /** impl-BP: the RECON stage's mount (`routes.recon`, task_type "recon" × risk × class).
-   *
-   *  OPTIONAL, AND THAT IS THE SAFETY PROPERTY. Recon runs on EVERY dispatch and `resolveMountForClass` throws `MountsError`
-   *  on a missing or unroutable row, so it is try-caught to `undefined`. The spawn then omits `model`/`effort`, so a table
-   *  without a `recon:` row is INERT, not fatal. */
+  /** impl-BP: an absent or unroutable `routes.recon` row leaves recon on the SDK default. */
   reconMount: Mount | undefined;
   taskClass: string;
   mountClass: string;
@@ -2977,8 +2963,7 @@ function resolveRunMounts(
   const taskClass = deriveTaskClass(task);
   const mountResolution = resolveMountForClass(mountsTable, task.type, task.risk, implementRouteClass(task, taskClass));
   if (mountResolution.fellBackToDefault) {
-    // W1-T167 acceptance: a class with no row falls back to the default LOUDLY —
-    // a ledger line NAMING the missing class, never a silent number swap.
+    // W1-T167 acceptance: ledger the missing class before falling back.
     log("mount.class_fallback", {
       task_type: task.type,
       risk: task.risk,
@@ -2986,12 +2971,8 @@ function resolveRunMounts(
       resolved_class: mountResolution.resolvedClass,
     });
   }
-  // The advisory reviewer is its own mount-governed phase (task_type="reviewer", W1-T63/P10) and the blocked_review fix rung
-  // rides the "fix" row (W1-T76); both resolve here with the task's mount.
-  // impl-BP: RESOLVE THE RECON ROW. `mounts.yaml` carried a `recon:` block that nothing read, so every recon ran on the SDK
-  // default (all 413 `recon.done` rows said `"default"`): a row that looks configured but has no reader.
-  // FAIL-SOFT, because recon runs on EVERY dispatch: `resolveMountForClass` throws on an absent or unroutable row, and the
-  // catch yields `undefined`, leaving the SDK default in place.
+  // Reviewer and fix use their own mount rows (W1-T63/P10, W1-T76).
+  // impl-BP: recon reads its mount and falls back to the SDK default if resolution throws.
   let reconMount: Mount | undefined;
   try {
     reconMount = resolveMountForClass(mountsTable, "recon", task.risk, taskClass).mount;
@@ -3124,12 +3105,8 @@ function refreshManagedCheckout(
 /** BACKSTOP for one git call of {@link catchUpDegradedBase}, the same bound as the repair's own fetch. */
 const DEGRADED_CATCH_UP_GIT_MS = 120_000;
 
-/**
- * W1-T20407: brings refs/remotes/origin/main up to the remote's main while other refs of the store are damaged. Returns why it could not, else
- * undefined. The usual `fetch origin` may prune or delete a damaged ref, so this one receives objects and moves no ref. Git ends such a fetch with an
- * error whenever ANY ref is broken, although main's objects arrived: what the store holds decides, never the exit code. The tracking ref moves last,
- * and only to a commit whose new objects can all be read.
- */
+/** W1-T20407: fetch only main's objects to preserve damaged refs. Verify the objects even on fetch
+ *  error before advancing the tracking ref. Return the failure reason or undefined. */
 async function catchUpDegradedBase(
   git: (...args: string[]) => Promise<string>, log: (step: string, extra?: Record<string, unknown>) => void,
 ): Promise<string | undefined> {
@@ -3238,8 +3215,7 @@ async function refreshHeldManagedCheckout(
     }
     const beforeSha = await git("rev-parse", "HEAD");
     if (beforeSha === (await git("rev-parse", "origin/main"))) {
-      // W1-T4933: code that is already current can still sit on a tree that predates its lockfile. A failed refresh keeps
-      // the old tree (stagedInstall ledgered and escalated it); the dispatch goes on and W1-T4193 names any mismatch it causes.
+      // W1-T4933: a current checkout can still have stale dependencies. On refresh failure keep them for W1-T4193 to check.
       try {
         await runInstall(repoDir);
       } catch (error) {
@@ -3352,8 +3328,7 @@ async function reportWorkerSourceSizeFollowupWithGatePosture(
     const raw = (args.readFile ?? ((path) => readFileSync(path, "utf8")))(preflightSummaryPath(args.worktreeRoot));
     classified = classifySourceSizeSummary(JSON.parse(raw), args.expectedHead);
   } catch {
-    // The existing consumer owns the exact no-op/error narration for an unreadable summary. An
-    // unreadable sensor is not a deterministic finding and therefore must not spawn a judge.
+    // Let the existing consumer report unreadable summaries. Only a finding may spawn a judge.
     return {
       decision: {
         outcome: "LAND",
@@ -3787,8 +3762,7 @@ async function normalizeOpsRunPrPublication(
       throw new Error("ops publication has no matching public PR identity");
     }
     const fetchBody = async (): Promise<string> => {
-      // Read over REST, like the write below. `gh pr view` spends the GraphQL limit, which ran out on 2026-12-27 and failed
-      // four finished builds here. REST answers null for an empty body.
+      // REST avoids GraphQL exhaustion (2026-12-27) and returns null for an empty body.
       const value = await ghJsonAsync(["api", `repos/${target.owner}/${target.repo}/pulls/${target.number}`], undefined, undefined, { fresh: true });
       if (typeof value !== "object" || value === null || !("body" in value) || (typeof value.body !== "string" && value.body !== null)) {
         throw new Error("ops publication body is unreadable");
@@ -3884,8 +3858,7 @@ function logWorktreeReapBootSurvey(
         reaped_locks: summary.reapedLocks.length,
       });
     }
-    // W1-T378: an `activity-unknown` keep is the reaper declining to decide, and it bounds disk growth now that ambiguity keeps,
-    // so it earns its own row as in runWorktreeReapRung.
+    // W1-T378: ledger `activity-unknown` separately because ambiguous keeps can grow disk use.
     const undecidable = (summary.keptReasons ?? []).filter((k) => k.reason === "activity-unknown");
     if (undecidable.length) {
       log("worktree.reap_boot.undecidable", { kept: undecidable.map((k) => k.name) });
@@ -4594,8 +4567,7 @@ export async function runTask(
     reviewsWaiting?: number;
     /** Test ports for the model trials' paired builds; production uses the committed trials and live readings. */
     trialBuilds?: Partial<TrialBuildInput>;
-    /** W1-T5115: the daemon's git credential socket, handed to every spawn below. Only the daemon passes it — a direct
-     *  `rmd run-task` keeps the ambient helper byte-for-byte. */
+    /** W1-T5115: only daemon runs pass the Git credential socket. Direct runs keep the ambient helper. */
     gitCredentialSocketPath?: string;
     /** W1-T9085: a run child's cancel, chained into every worker spawn's `signal` (W1-T5659). Omitted, no spawn gets one. */
     abortSignal?: AbortSignal;
@@ -4607,8 +4579,7 @@ export async function runTask(
   opts = { ...opts };
   if (selectedInstanceRegistryEnvPath() !== undefined && !instanceRegistryRuntimePresent()) {
     return withInstanceRegistryRuntime(() => runTask(taskId, opts, host)).catch((err: unknown) => {
-      // W1-T18038: a registry read that ran out of time ends this run before it starts. Any other refusal of the registry
-      // holds for every run, so it stays the daemon's failure.
+      // W1-T18038: a timeout ends this run. Other registry refusals remain daemon failures.
       if (err instanceof InstanceRegistryRuntimeError && err.details?.reason === "timeout") markRunEnded(err);
       throw err;
     });
@@ -4669,9 +4640,8 @@ export async function runTask(
     log("run.phase", { waiting_on: phase });
   };
 
-  /** W1-T442/W1-T942: wrap the spawn once so every caller records async errors and stream activity, polling the quiet floor
-   *  only while it is in flight. `worker.spawn_error` is diagnostic until a consumer reads it (#1629, #1648);
-   *  test/ledger-rotation.test.ts checks which steps need retention. */
+  /** W1-T442/W1-T942: record spawn errors and activity, polling only in flight.
+   *  `worker.spawn_error` is diagnostic (#1629, #1648). test/ledger-rotation.test.ts checks retention. */
   const cashContainmentState = { contained: false };
   const providerProof = createProviderProofGate();
   const cashContainmentBoundary = opts.cashContainmentBoundary ?? assertOpenWeightToolBoundary;
@@ -4784,23 +4754,20 @@ export async function runTask(
     // W1-T13749: the tick holds a task with an invalid edge, or one depending on it; its run refuses before any worker.
     const hold = composition.held.get(taskId);
     if (hold !== undefined) throw new Error(`task catalog unreadable (ops-held-${hold.reason})`);
-    // Credit and assertRunnable need the prerequisite records, not just the chosen task.
-    // Their catalog provenance stays private; public source/claim roots are unchanged.
+    // Credit and assertRunnable read prerequisite records. Keep their catalog provenance private.
     const tasks = composition.plan.tasks.map(record => composition.secondaryIds.has(record.id)
       ? { ...record, catalog: "ops" as const } : record);
     plan = { ...plan, tasks, byId: new Map(tasks.map(record => [record.id, record])) };
   }
 
-  // ── Merge state is DERIVED FROM GITHUB, never the yaml `status:` field (MASTER-PLAN v2.1). Project the plan against
-  // GitHub, cache it in status.json and gate on the merged predicate. The runner NEVER writes tasks.yaml.
+  // MASTER-PLAN v2.1: gate on GitHub's merged state and cache it in status.json.
   const statusPath = join(config.root, "state", "status.json");
   // Share the gateway with the no-op guard's ALREADY_SATISFIED check (W1-T272).
   // Batch PR reads to avoid a GraphQL search per task, which exhausted dispatch's quota.
   const github = opts.github ?? opts.githubFor?.(owner, task.repo) ?? createDaemonGatewayFactory(config.root, log)(owner, task.repo);
   const projection = opts.repositoryState?.project(plan) ?? projectPlan(plan, { ledgerPath: ledgerPathFor(config), github }, statusPath);
   const isMerged = (t: Task): boolean => projection.get(t.id)?.merged ?? false;
-  // W1-T322/W1-T367: review and fix share this marker-eligibility set from the GitHub projection.
-  // Stored YAML statuses can make merged tasks appear open.
+  // W1-T322/W1-T367: review and fix share marker eligibility from GitHub's merge projection.
   const openTaskIds = openTaskIdsFromPlan(plan, projection);
 
   // ── ALREADY-MERGED BY-ID REFUSAL (W1-T319, fb-1784773321502-86793d). Checked before assertRunnable: the old path pushed
@@ -4830,8 +4797,7 @@ export async function runTask(
     }
   }
 
-  // W1-T3216: the released set is passed so an operator-ratified verify:human task runs here too.
-  // Read once, at this single-task entry point — there is no pass to amortise it over.
+  // W1-T3216: read the released set once so this entry point admits ratified verify:human tasks.
   assertRunnable(plan, task, isMerged, resolveReleasedIds(releaseReadersFor(ledgerPath), plan), taskInputAnswerWithLedger(repoRoot, ledgerPath));
 
   // ── §5C LAYER A: deterministic task linter, FAIL-CLOSED pre-dispatch guard
@@ -5028,8 +4994,7 @@ export function handleDispatchRefusal(
 ): ReturnType<typeof repairRefusedTask> | undefined {
   const revision = preDispatchContractRevision(task);
   if (violations.length > 0 && violations.every(({ check }) => check === "proof-grep-already-true")) {
-    // A stale filed proof cannot be repaired by a build, but it still gets one repair lane
-    // before the matching repeat escalates through the shared refusal state machine.
+    // Send a stale proof to the repair lane once, then escalate a matching repeat.
   }
   return repairRefusedTask(
     task.id, violations,
@@ -5041,8 +5006,7 @@ export function handleDispatchRefusal(
   );
 }
 
-/** W1-T8759: refuse a task whose filed `grep:` proof already passes on main, before a worker is paid to build it. Whatever
- *  cannot be read is recorded and dispatches as before: only a certain match refuses. */
+/** W1-T8759: refuse a proven grep match on main before dispatch. Record unreadable checks and continue. */
 async function assertProofsMissAtBase(task: Task, repoDir: string,
   log: (step: string, extra?: Record<string, unknown>) => void): Promise<void> {
   const criteria = task.acceptance ?? [];
@@ -5124,8 +5088,7 @@ export function selectImplementSkills(stateRoot: string, repoRoot: string, task:
   );
 }
 
-/** W1-T4241: log selected and dropped ids and propensities from the same seeded budget draw. W1-T11115:
- *  recordingSelectLearnings gives each id's lc1 digest or ambiguous marker, never content; cross-layer copies keep their share. */
+/** W1-T4241: log both sides of the seeded draw. W1-T11115: record identities and preserve cross-layer shares. */
 export function learningsInjectedRow(
   result: MatchedLearningsResult,
   draw: LearningDrawRecord,
@@ -5377,8 +5340,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   // W1-T14731: bind the registry before review or worker edits can hide a revision the run must refuse.
   await selectedModeQualification?.bound();
 
-  // Budget is a RUNAWAY TRIPWIRE, not an allowance (§9). The HARD cap defaults to DEFAULT_BUDGET_USD ($100, far above any
-  // observed task); the SOFT threshold ($25, tunable) only warns and never kills.
+  // The per-spawn hard cap stops runaway spend. The soft threshold only warns (§9).
   const budgetUsd = task.budget_usd ?? DEFAULT_BUDGET_USD;
   const softThresholdUsd = softBudgetThreshold(config);
 
@@ -5472,8 +5434,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   const implementConfig = explored.config;
   say(`run ${runId} — target ${owner}/${task.repo} · mount ${implementMount.model}/${implementMount.effort} · ${implementMount.maxTurns} turns (${task.type}×${task.risk}×${taskClass})`);
 
-  // W1-T3573: "review"/"manual" tasks use this implement spawn, so unlike `implement`/`diagnose`/`recon` they get an
-  // EXPLICIT tool bound. `resolveGenericRouteToolBound` is fail-closed (an unnamed lane throws), so call it only for those two.
+  // W1-T3573: resolveGenericRouteToolBound fails closed, so call it only for review and manual.
   const genericRouteTools =
     task.type === "review" || task.type === "manual" ? [...resolveGenericRouteToolBound(task.type)] : undefined;
   // W1-T3696 step (2): implement's surface follows WHAT IS RUNNING IT. A cash-billed mount gets the bounded, shell-less
@@ -5533,8 +5494,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     return undefined;
   };
 
-  // W1-T2557: derive the bound once from this class's observed turns, after resolveRunMounts.
-  // An unreadable ledger or policy leaves the runaway signal quiet without blocking dispatch.
+  // W1-T2557: derive this class's bound once after mount resolution. Unreadable inputs leave the signal quiet.
   try {
     // W1-T18811: read inside its own call. A local of this function keeps the whole ledger text through every agent wait.
     const classTurnHistory = ((): number[] => gatherRuns(parseLedger(existsSync(ledgerPath) ? readFileSync(ledgerPath, "utf8") : ""))
@@ -5549,8 +5509,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   let budgetWarned = false;
   const account = (r: WorkerResult) => {
     costUsd += r.costUsd; // NOTIONAL on subscription — tripwire/meter only (FF10d)
-    // SOFT threshold: ledger a WARNING once and CONTINUE — anomalies must be VISIBLE
-    // without being FATAL. The hard cap (maxBudgetUsd, per spawn) remains the kill.
+    // Ledger one soft warning. Only the per-spawn hard cap stops the worker.
     if (softBudgetWarning(costUsd, softThresholdUsd, budgetWarned)) {
       budgetWarned = true;
       log("budget.warning", {
@@ -5575,8 +5534,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   let modePrompt = "\nMode: STARTING FRESH. No checkpoint of earlier work was restored into your worktree.\n";
   /** W1-T10752: the install-input hash `node_modules` was last provisioned for. Set once the worktree exists. */
   let provisionedInstallHash: string | undefined;
-  /** Relink `node_modules` to the tree this checkout's own lockfile keys, when `package.json`/`package-lock.json` moved since
-   *  the last provisioning (a checkpoint restore, or a worker edit). A failure is ledgered by the call itself. */
+  /** Relink dependencies after a checkpoint or worker changes install inputs. The callee ledgers a failure. */
   const reprovisionInstallIfDrifted = (reason: string): void => {
     const current = hashInstallInputs(worktreePath);
     if (provisionedInstallHash === undefined || current === provisionedInstallHash) return;
@@ -5604,9 +5562,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (kept) log("implement.checkpoint_kept", { task_id: taskId, source_branch: kept.branch, head_sha: kept.headSha,
       failed_stage: stage, ...failure, ...(kept.resumePhase ? { resume_phase: kept.resumePhase } : {}) });
   };
-  /** W1-T10752: the head a RETURNED failed verdict of a restored run keeps, read while the worktree stands: this run's pushed
-   *  tip when origin holds it and it differs from the restored head, else the restored checkpoint (nothing if none was
-   *  restored). Written after the verdict consumed the receipt, so the next run resumes it. */
+  /** W1-T10752: after the verdict consumes the receipt, save the failed run's proven remote tip
+   *  or the restored checkpoint so the next run can resume it. Read while the worktree still stands. */
   const keptHeadOfFailedRun = (): WorkerBoundaryCheckpoint | undefined => {
     if (restoredCheckpoint === undefined) return undefined;
     const remote = hostWorktreeGitResult(worktreePath, ["rev-parse", "--verify", "--quiet", `refs/remotes/origin/${branch}`]);
@@ -5627,8 +5584,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (kept) log("implement.checkpoint_kept", { task_id: taskId, source_branch: kept.branch, head_sha: kept.headSha, failed_stage: stage,
       ...(kept.resumePhase ? { resume_phase: kept.resumePhase } : {}) });
   };
-  /** Ledger worker errors with spend and turns, remove the worktree and return a terminal verdict.
-   * A budget breach blocks retry. A non-error returns null so the caller can proceed. */
+  /** Ledger worker errors and clean up. Budget breaches block retry. Return null on success. */
   const failOnWorkerError = (r: WorkerResult, stage: string, reason?: string): RunResult | null => {
     const v = workerErrorVerdict(r, costUsd, stage);
     if (!v) return null;
@@ -5783,8 +5739,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       log("verdict", {
         verdict: "blocked_containment",
         reason: e.message,
-        // W1-T91/P23 (i): a structured guard cause, so retro reads a guard block as INFRASTRUCTURE without parsing prose
-        // (plan/mast-mapping.yaml).
+        // W1-T91/P23 (i): retro reads a structured INFRASTRUCTURE cause (plan/mast-mapping.yaml).
         guard: e.guard,
         check: e.check,
         observed: e.observed,
@@ -5853,8 +5808,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       log("verdict", {
         verdict: "blocked_isolation",
         reason: e.message,
-        // W1-T91/P23 (i): structured guard-cause alongside the prose reason — see
-        // the identical comment on the ContainmentError branch above.
+        // W1-T91/P23 (i): use the same structured guard cause as containment.
         guard: e.guard,
         check: e.check,
         observed: e.observed,
@@ -5944,15 +5898,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   let claimAnchor = await claimReserver.mintAnchor();
   const claimOutcome = await claimReserver.attempt(task.id, claimAnchor);
   const claimHolder = claimOutcome === "taken" ? await claimReserver.holder(task.id) : undefined;
-  // W1-T2552: the failing attempt's own git stderr, so an unreachable refusal names its cause. Optional on the interface;
-  // a fake without it yields the same wording as before.
+  // W1-T2552: name the failed Git attempt's stderr when the reader supplies it.
   const claimDecision = decideDispatchClaim(claimOutcome, {
     taskId: task.id,
     holder: claimHolder,
     stderr: claimOutcome === "unreachable" ? claimReserver.lastAttemptStderr?.() : undefined,
   });
-  // W1-T17752: somebody else's fresh run branch holds the task. Judged before the `created` row below, so a held run
-  // never reads as a started build.
+  // W1-T17752: check the peer's fresh branch before logging this run as created.
   const yieldToHandBuild = (anchor: string) => yieldToFreshHandBuild(task.id, claimReserver, anchor, {
     run: gitClaimRunnerAsync(repoDir), stateDir: dirname(ledgerPath), log,
     end: (reason): RunResult => {
@@ -6007,8 +5959,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     }
     if (reclaimedAnchor === undefined) {
       say(`REFUSED: ${claimDecision.reason}`);
-      // `unreachable` mirrors `blocked_git_fetch` (a git connectivity failure) and `taken` mirrors `blocked_inflight` (another
-      // holder, cross-host), so neither needs a new verdict. W1-T4708: ledgered too, or the refused run reads as in flight.
+      // Map unreachable and taken to existing verdicts, with terminal rows to clear in-flight state (W1-T4708).
       const refused: RunResult = {
         taskId,
         runId,
@@ -6024,8 +5975,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
   }
 
   const prepareHealthyStore = async (): Promise<void> => {
-    // ── Reclaim debris from crashed prior runs (WS-1: a max-turns death left its worktree and branch) BEFORE adding ours, so
-    // leftovers cannot block them. Best-effort and ledgered.
+    // ── Reclaim debris from crashed prior runs (WS-1) before adding our worktree. Failures are ledgered.
     const pruned = pruneStaleRuns(repoDir, worktreesDir(config), { graceMs: DEFAULT_PRUNE_GRACE_MS });
     if (pruned.worktrees.length || pruned.branches.length || pruned.skipped.length) {
       log("worktree.prune", { worktrees: pruned.worktrees, branches: pruned.branches, skipped: pruned.skipped });
@@ -6034,8 +5984,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           (pruned.skipped.length ? `; SKIPPED ${pruned.skipped.length} live worktree(s)` : ""),
       );
     }
-    // W1-T406: pruneStaleRuns covers only git's worktree registry; invisible dirs, detached `sweep-*` orphans and widowed
-    // `.lock` files need reapStaleWorktrees, which this one-shot dispatch otherwise never reaches. Best-effort, ships dry.
+    // W1-T406: the one-shot reaper surveys invisible directories, detached sweep worktrees and orphan locks.
     logWorktreeReapBootSurvey(config, log);
     // W1-T2847: sweep the ad-hoc root too. Those siblings escaped runWorktreeReapRung (2026-09-04).
     // Default to survey. Only policy can arm reaping, still bounded by live pid, upstream, probe and age checks.
@@ -6091,8 +6040,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     await releaseHeldDispatchClaim(task.id, claimReserver, claimAnchor, log);
     throw e;
   }
-  // W1-T405: worktreeAdd throws WorktreeBaseStaleError on a stale base before anything is spent, refusing here instead of
-  // surfacing later as a "forged merge-base" scope error. Verdict stays "failed", so drain.ts needs no new case.
+  // W1-T405: reject a stale base before spend or scope comparison. Keep the existing failed verdict for drain.ts.
   try {
     // Write a sibling liveness token before a concurrent prune can remove the worktree mid-add (W1-T5280, 2026-10-01). Create
     // the directory first or the widowed-lock sweep removes it; write before releasing the checkout lock so refresh sees the
@@ -6135,8 +6083,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       return refused;
     }
     if (e instanceof WorktreeNodeModulesRefusedError) {
-      // W1-T4193: a DEFERRAL, not a strike. Rethrown so daemon.ts's `isSpawnInfraBlocked` backs off on its
-      // `blocked_toolchain` tag; the claim is dropped first, or every later dispatch would meet it as taken.
+      // W1-T4193: release the claim before throwing blocked_toolchain, which the daemon treats as a deferral.
       log("worktree.node_modules_refused", {
         package: e.packageName,
         worktreePath: e.worktreePath,
@@ -6162,15 +6109,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     } catch {
       // not empty, or already gone — either way nothing of this run's is left to free
     }
-    // W1-T5280: drop the claim AFTER the terminal row (W1-T4708), or the next dispatches read
-    // `blocked_inflight` until the breaker trips; a throwing release never replaces the add's error.
+    // W1-T5280: release after the terminal row (W1-T4708). Preserve the original add error if release throws.
     await releaseHeldDispatchClaim(task.id, claimReserver, claimAnchor, log);
     throw e;
   } finally {
     checkoutRefresh.release();
   }
-  // W1-T9374: this fresh main worktree has a usable install even when repos/<repo> is unborrowed.
-  // Fill the shared store off-loop and unawaited; the builder writes its own --out, never this tree.
+  // W1-T9374: fill the shared install off-loop even with no managed checkout borrower. The builder owns --out.
   log("child_entry.store_build_requested", { source: "run-worktree", tree: worktreePath, checkout_kind: checkoutRefresh.kind });
   void buildIntoStore(worktreePath, {
     storeRoot: childEntryStoreRoot(config.root),
@@ -6272,8 +6217,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T37 / MASTER-PLAN §8A Tier 2: recon gets the cached plan index and retrieves the plan body on demand.
     const planIndex = loadPlanIndex(resolveRepoLayout(join(dirname(planPath), "..")).masterPlan);
     const planIndexBlock = planIndex ? renderPlanIndex(planIndex) : "";
-    // W1-T164: operator guidance for THIS task id only, from the console-editable store under `repoRoot` (as worker.ts's
-    // question store), rendered once for both the recon and implement prompts.
+    // W1-T164: render this task's console-editable notes under repoRoot once for both workers, as in worker.ts.
     const operatorNotes = readNativeOperatorNotes(config, `${owner}/${task.repo}`, repoRoot, task.id);
     // W1-T12715: a held task's answer rides with the operator notes into both prompts.
     const operatorNotesBlock = [renderOperatorNotes(operatorNotes), renderTaskInputAnswer(task, task.needs_input ? taskInputAnswerWithLedger(repoRoot, ledgerPath)(task.id) : undefined)]
@@ -6293,9 +6237,8 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const reconRecordContext = workerContract?.pointerUnopenable
       ? renderTaskRecordContext({ taskId, recordPath, contract: workerContract })
       : "";
-    // W1-T11396: the bounded prerequisite-outcome block for DECLARED depends_on only, built once from this run's projection and
-    // plan snapshot, bound to the frozen child base. No merge SHA is projected, so applicability renders unknown.
-    // Shared by recon and implement; awaited so the daemon loop never blocks on a sync git call.
+    // W1-T11396: share one prerequisite block for declared depends_on at the frozen child base.
+    // Await Git off-loop. Applicability is unknown without a projected merge SHA.
     const childBaseSha = await (async (): Promise<string | undefined> => {
       try {
         return (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim() || undefined;
@@ -6337,8 +6280,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       spawn({
         cwd: worktreePath,
         permissionMode: "bypassPermissions",
-        // W1-T3616: recon's prompt names `git remote -v`, `git log --oneline -5` and `ls`, so its
-        // honest bound includes Bash. Read-only, so no Write/Edit.
+        // W1-T3616: recon needs Bash for its named Git and ls reads. It gets no Write/Edit.
         tools: [...resolveDispatchLaneToolBound("recon", reconMount?.provider ?? "claude")],
         // W1-T3726: plus the surface to use if the auction BLOCKS — see cashDivertSpawnFields.
         ...cashDivertSpawnFields("recon"),
@@ -6346,8 +6288,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         model: reconMount?.model,
         mountProvider: reconMount?.provider,
         effort: reconMount?.effort,
-        // maxTurns is DELIBERATELY NOT from the mount, and the row agrees: the operator moved the row (not this bound) to keep recon
-        // cheap (impl-BP, impl-BS). test/recon-mount-routing.test.ts pins both halves.
+        // impl-BP/impl-BS: keep recon cheap with a fixed turn cap. test/recon-mount-routing.test.ts pins both inputs.
         maxTurns: RECON_MAX_TURNS,
         maxBudgetUsd: budgetUsd, // dollars are the real backstop (WS-0 knob a).
         config,
@@ -6366,8 +6307,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       reconMasked = true;
       log("implement.preopen_resumed", { source_branch: restoredCheckpoint?.branch, source_head_sha: restoredCheckpoint?.headSha });
     } else if (opts.maskRecon) {
-      // W1-T2512 (RECON factor, arm B): the spawn is SKIPPED ENTIRELY and the recon artifact store is NEITHER READ NOR WRITTEN
-      // (both calls sit in the branch below). MASKED, NOT DELETED: a later normal dispatch still sees the prior artifact.
+      // W1-T2512: arm B skips recon and leaves its cached artifact available for a later dispatch.
       reconMasked = true;
       say("recon masked (wipe-test RECON factor, arm B) — implement proceeds with NO recon context");
       log("recon.masked", {
@@ -6392,8 +6332,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           source_run_id: priorReconArtifact!.run_id,
         });
       } else {
-        // MISS: run a full recon (MASTER-PLAN Q3) and ledger the miss, telling a first dispatch (`recon.absent`) from an artifact
-        // outdated by `plan_sha` or `files:` (`recon.invalidated`). P48(ii): no silent empty.
+        // MASTER-PLAN Q3/P48(ii): run recon and ledger whether the artifact was absent or invalidated.
         if (priorReconArtifact) {
           const reason = reconDecision.invalidationReason!;
           say(`recon artifact invalidated (${reason} changed) — running a full recon`);
@@ -6421,8 +6360,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           ...workerLedgerFields(recon),
         });
 
-        // W1-T299: recon errors (often the turn cap, 2026-08-03) used to abort before implement and still count.
-        // Retry once, then proceed with reconDegradedContextNote and ledger the subtype in recon.degraded.
+        // W1-T299: retry recon once, then give implement degraded context and ledger the subtype.
         const reconVerdict1 = workerErrorVerdict(recon, costUsd, "recon");
         if (reconVerdict1) {
           if (reconVerdict1.budgetBreach) {
@@ -6459,8 +6397,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           }
         }
 
-        // W1-T2241: persist the artifact for the next dispatch of this task only on success with a parseable RECON REPORT (a
-        // degraded run's text is an error envelope; same `parseReconReport` guard as `reconObservedToContext`).
+        // W1-T2241: persist for another dispatch only after success with a parseable RECON REPORT.
         if (!reconDegradedSubtype) {
           const parsedForArtifact = parseReconReport(workerTranscript(recon));
           if (parsedForArtifact) {
@@ -6479,8 +6416,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       }
     }
 
-    // Recon's optional '## Follow-ups' (renderReconPrompt), without `pr_url`; retro cites the run/task. Skipped when degraded,
-    // and on a reused artifact, whose origin run already harvested them.
+    // Harvest fresh, successful recon's follow-ups by run/task. The origin run already harvested reused artifacts.
     if (recon && !reconDegradedSubtype) {
       harvestFollowupsFromReport(workerTranscript(recon), { label: "recon", runId, log, say });
     }
@@ -6508,11 +6444,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       ...(implementTask.acceptance ?? []).flatMap((criterion) => [criterion.claim, criterion.proof]),
       reconContext,
     ];
-    // W1-T86 (P12 wipe-test): arm B MASKS injection; computeMatchedLearningsForArm("B", ...) returns "" without touching the
-    // store. Source-change notes use the worktree the implement worker reads.
+    // W1-T86 (P12 wipe-test): arm B skips learning reads. Source-change notes follow the implement worktree.
     const learningUsage = opts.maskLearnings ? {} : readLearningUsage(learningUsagePath(join(config.root, "state")));
-    // W1-T11115: the real selector, recording the content identities and the contest of the draw it
-    // makes, so the row below names the exact revision of each entry it lists from THIS snapshot.
+    // W1-T11115: record content identities from the exact snapshot used for the draw.
     const learningsDraw = recordingSelectLearnings();
     const learningsResult = computeMatchedLearningsForArm(opts.maskLearnings ? "B" : "A", {
       homes: {
@@ -6543,15 +6477,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           },
         }
       : undefined;
-    // VOLATILE (Tier 1): kept apart from the stable doctrine preamble; renderImplementPrompt places it LAST in CONTEXT
-    // (cache-aware ordering, W1-T35) so a growing corpus cannot bust the cache for earlier bytes.
+    // Tier 1 comes last in CONTEXT so volatile corpus changes preserve preamble cache hits (W1-T35).
     const { matchedLearnings, sourceChangeSummary } = preparedLearnings;
     // W1-T419: matched and dropped IDs measure injection. Decision use would require retention (lib/ledger.ts, #977).
     log("learnings.injected", learningsInjectedRow(preparedLearnings, learningsDraw.lastDraw(), !!opts.maskLearnings, learningUsage));
 
     // ── Render and provenance-lint the prompt.
-    // W1-T2761: `rule_headlines` is "" unless `workerRuleHeadlines.enabled` is on and this is not a RULES-factor arm B. It is
-    // read from this dispatch's worktree (W1-T501), so a worker only gets an index of the CLAUDE.md it can see.
+    // W1-T2761: supply rule_headlines only when enabled outside RULES arm B, from this worktree (W1-T501).
     const ruleHeadlinesEnabled = opts.maskRules
       ? false
       : opts.workerRuleHeadlinesEnabled ?? loadDefaultPolicy().values.workerRuleHeadlines.enabled;
@@ -6563,13 +6495,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const ruleHeadlinesPart = ruleListArm.part;
     rulesByPointer = ruleListArm.byPointer;
     routedRuleHeadlines = ruleHeadlinesPart; // W1-T13768: `spawn` now drops it from a Codex-routed prompt.
-    // W1-T3101: approved, opted-in skills for this task class, spending the same knowledge budget as matchedLearnings. Each is
-    // withheld on a seeded share of tasks (taskArmWithheld, W1-T14137), giving a randomized control cohort.
+    // W1-T3101: approved skills share the learning budget. W1-T14137 seeds a task-level control cohort.
     const skillSelection = selectImplementSkills(config.root, repoRoot, task);
     const injectableSkills = skillSelection.selected;
     const skillsPart = renderSkillsPart(injectableSkills);
-    // W1-T3379: unlike skills.injected this is emitted even at zero selection, preserving the
-    // denominator and budget omission needed for the read-only implement-path effectiveness report.
+    // W1-T3379: emit even at zero selection to retain the effectiveness report's denominator and budget omissions.
     log("skills.selection", skillSelection.observation);
     // Same shape as learnings.injected above, and same status: analytics, never a decision input.
     const skillsEvent = skillsInjectedEvent(injectableSkills, task.type, DEFAULT_KNOWLEDGE_BUDGET_CHARS);
@@ -6605,14 +6535,12 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // W1-T12152: the assignment's prompt revision hashes this template, never the filled prompt above.
     const implementTemplate = implementPromptTemplate(harnessOwnsGit, implementContractTail);
     assertProvenance(prompt); // throws ProvenanceError on any uncited CONTEXT claim
-    // W1-T71: the prompt's sha256, so `rmd receipt <pr>` (buildReceipt, src/lib/receipt.ts) has a ground-truth field. It rides
-    // the same `prompt.linted` line, never a second ledger step.
+    // W1-T71: keep the prompt SHA on prompt.linted for rmd receipt (buildReceipt in src/lib/receipt.ts).
     log("prompt.linted", { provenance: "clean", prompt_template_hash: createHash("sha256").update(prompt).digest("hex"), record_delivery: recordDelivery,
       ...taskRecordMarker(recordPath, workerContract),
       record_label: isOpsCatalogSourceLabel(task.sourcePath) ? "ops-blob" : task.sourcePath ? "path" : "none" });
     say("prompt provenance-linted: clean");
-    // W1-T2297: ledger the exact parts the render returned, including skills (a second calculation once marked a supplied
-    // skill absent). buildPromptManifest records hashes, bytes and `present: false`; prompt text stays out of the ledger.
+    // W1-T2297: buildPromptManifest records exact delivered parts, including absent ones, as hashes and counts.
     log("prompt.manifest", { parts: buildPromptManifest(implementParts), learning_source_changes: sourceChangeSummary, ...ruleListArm.fields });
 
     // ── COMPACTION ANCHOR (MASTER-PLAN §8B / W1-T36): ledger the exact goal, criteria and constraints.
@@ -6637,8 +6565,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const workerHeadReflogBefore = readWorktreeHeadReflog(worktreePath);
     // W1-T9030: the head every round starts from — after a checkpoint restore it is the harness's own merge commit.
     let roundHeadBefore = worktreeHeadOrUndefined(worktreePath);
-    // No worker ran for a pre-open resume. Keep an empty report/continuation context for the existing
-    // opener and gate-repair path; never account it or emit an implement.done worker receipt.
+    // A pre-open resume uses an empty report and continuation context without an implement.done receipt or spend.
     let impl: WorkerResult = {
       sessionId: "", costUsd: 0, numTurns: 0, text: "", blocks: [], stderr: "", subtype: "checkpoint_restored",
       isError: false, apiError: false, permissionDenials: [], childEnvKeys: [], model: "", effort: "",
@@ -6726,8 +6653,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       return { taskId, runId, merged: false, costUsd, verdict: "handed_off" };
     };
     const attemptImplement = async (findings?: string): Promise<AttemptOutcome> => {
-      // The diagnose-informed attempt is the LAST before a human, after two implement-mount failures, so it steps up
-      // (operator ruling 2026-09-22: Opus and Sol are for work the Sonnet/Luna tier could not do).
+      // Step up only for the final diagnose-informed attempt after two failures (operator ruling 2026-09-22).
       const attemptMount = findings && stepUpMount ? stepUpMount : implementMount;
       if (attemptMount !== implementMount) log("implement.step_up", { from: implementMount.model, to: attemptMount.model });
       // W1-T14549: only the Luna arm's FIRST attempt asks the economy tier; every later attempt routes as on main.
@@ -6739,13 +6665,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           `trying again; do NOT repeat the same failing approach blind)\n${findings}`
         : text;
       impl = await accountImplement(
-        // `spawn` (opts.spawn ?? spawnWorker), as for recon, not the raw import: identical in production, and it lets tests drive
-        // the implement dispatch (W1-T105's post-PR-open harvest is otherwise unreachable).
+        // Use the same injected spawn as recon so tests reach W1-T105's post-open harvest.
         await spawn({
           cwd: worktreePath,
           permissionMode: "bypassPermissions",
-          // model, effort and max_turns come from the MOUNT (task_type × risk, §9). max_turns guards runaway LOOPS; dollars
-          // (maxBudgetUsd) are the real backstop. mounts.yaml is calibrated from observed runs (docs/archive/DIAGNOSIS.md).
+          // Mounts set model, effort and turn caps (§9, docs/archive/DIAGNOSIS.md). Dollars are the hard backstop.
           model: attemptMount.model,
           mountProvider: attemptMount.provider,
           effort: attemptMount.effort,
@@ -6753,8 +6677,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           maxBudgetUsd: budgetUsd,
           settingsFile,
           config: implementConfig,
-          // W1-T3573: `undefined` for `implement`/`diagnose`/`recon` — byte-identical
-          // unrestricted behavior. Only `review`/`manual` carry a declared bound (above).
+          // W1-T3573: only review and manual have a declared tool bound.
           tools: implementTools === undefined ? undefined : [...implementTools],
           declaredFiles: task.files,
           promptTemplate: implementTemplate,
@@ -6765,8 +6688,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           ...(lunaFirst
             ? { economyFirst: { codexCapability: "economy" as const, reason: "build-economy-first" as const,
               onDecision: (reason: string) => { lunaStart = reason; } } } : {}),
-          // W1-T7B: a diagnose-informed attempt gets the same prompt plus the DIAGNOSE report verbatim, never an identical blind
-          // retry (acceptance #1).
+          // W1-T7B acceptance #1: append the DIAGNOSE report verbatim to the retry prompt.
           prompt: withFindings(prompt),
           ...(draft ? { promptFor: (route: { provider: WorkerProviderId }) => withFindings(promptForRoute(route)) } : {}),
         }),
@@ -6814,8 +6736,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         log("implement.luna_canary_escalated", { failed_assignment_id: impl.selectionAssignmentId ?? null,
           from_model: impl.servedModel ?? impl.model ?? null, to_mount: implementMount.model });
       }
-      // implementAttemptOutcome reproduces isTransientResult's/workerErrorVerdict's invariants and THROWS ImplementBudgetBreach on
-      // error_max_budget_usd: dollars are the hard backstop, never retried, so it is handled outside the driver.
+      // implementAttemptOutcome throws on a budget breach so the retry driver cannot retry it.
       return attemptOutcome;
     };
     const dispatchDiagnose = async (): Promise<{ text: string }> => {
@@ -6824,8 +6745,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         await withPredecessorTranscriptCopies({
           cwd: worktreePath,
           permissionMode: "bypassPermissions",
-          // W1-T3616: diagnose inspects `git diff`/`git status` and re-runs whatever failed, so it
-          // declares Bash. "Do NOT modify, commit, or push ANYTHING" — hence no Write/Edit.
+          // W1-T3616: diagnose declares Bash to inspect Git and rerun failures. It gets no Write/Edit.
           tools: [...resolveDispatchLaneToolBound("diagnose", diagnoseMount.provider ?? "claude")],
           // W1-T3726: plus the surface to use if the auction BLOCKS — see cashDivertSpawnFields.
           ...cashDivertSpawnFields("diagnose"),
@@ -6896,8 +6816,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       say(preflightNotice);
     }
 
-    // W1-T2862/W1-T3801: consume the source-size signal while this worktree and its preflight summary exist, before any verdict
-    // branch may remove it. The pilot is advisory and never blocks the feature verdict.
+    // W1-T2862/W1-T3801: read the advisory source-size signal before any verdict branch removes its workspace.
     try {
       const expectedHead = hostWorktreeGit(worktreePath, ["rev-parse", "HEAD"]).trim();
       const gatePostureDeps = buildSourceSizeGatePostureRuntime(repoRoot, worktreePath, settingsFile, spawn, log, say);
@@ -6932,8 +6851,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const decision = parseDecisionRequest(fullText(impl));
     if (decision && !parseReport(fullText(impl))?.prUrl && !parseExternalDataUnreachable(fullText(impl))) {
       const chosen = decision.recommended ?? decision.options[0] ?? "(first option)";
-      // W1-T32: decision-record hygiene. Every DECISION_REQUEST is auto-chosen and ledgered, but only those worth a human's
-      // attention (risk >= medium or a reversibility caveat) are promoted to a durable record.
+      // W1-T32: ledger every choice. Record decisions durably for medium or higher risk or a reversibility caveat.
       const recordVerdict = shouldRecordDecision(decision);
       let landed = false;
       // W1-T12201: read the host switch on each decision. The public repository is this run's checkout.
@@ -6941,8 +6859,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         ? resolvePlanDestination("decision", join(config.root, "state"), { owner, repo: task.repo, checkoutDir: repoRoot })
         : undefined;
       if (recordVerdict.record) {
-        // W1-T191: the harness writes a run-specific decision shard to avoid concurrent DECISIONS.md appends.
-        // Land best-effort through the W1-T243 bridge so repoRoot does not sit dirty.
+        // W1-T191: use per-run decision shards and land via W1-T243 to avoid concurrent appends and a dirty repoRoot.
         landed = (await recordDecisionFn(repoRoot, {
           taskId,
           runId,
@@ -6972,8 +6889,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       const boundaryYield = await yieldAtWorkerBoundary("decision");
       if (boundaryYield) return boundaryYield;
       impl = await accountImplement(
-        // W1-T191: the resumed spawn uses the injectable `spawn` like every other call site, so the DECISION_REQUEST resume is
-        // testable without a real Claude subprocess. Production behaviour is unchanged.
+        // W1-T191: the decision resume uses the injected spawn so tests exercise it without a subprocess.
         await spawn({
           cwd: worktreePath,
           permissionMode: "bypassPermissions",
@@ -6986,15 +6902,13 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           maxTurns: implementMount.maxTurns,
           maxBudgetUsd: budgetUsd,
           config: implementConfig,
-          // W1-T3573: same declared bound as the initial spawn above — a resumed session is
-          // still the SAME lane, so it must not regain unrestricted tools on resume.
+          // W1-T3573: the resumed session keeps the initial spawn's tool bound.
           tools: implementTools === undefined ? undefined : [...implementTools],
           declaredFiles: task.files,
           ...(ruleLookup === undefined ? {} : { ruleLookup }),
           ...(implementCashTools === undefined ? {} : { cashTools: implementCashTools }),
           ...cashTrialSpawn,
-          // W1-T3696: the resumed turn restates the initial spawn's contract; a shell-less worker told to `git push` here could never
-          // recover.
+          // W1-T3696: resume with the same output contract, including harness-owned Git for shell-less workers.
           prompt: harnessOwnsGit
             ? `Decision made: ${chosen}. Now execute the change and the OUTPUT CONTRACT from before: ` +
               `save your edits to the files, run NO git or gh commands, and end with a REPORT carrying ` +
@@ -8079,8 +7993,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       return { taskId, runId, prUrl, merged: false, costUsd, verdict: "blocked" };
     }
 
-    // ── THE blocked_review FIX RUNG (W1-T76, absorbs P21; §3's fixing state). Give one bounded worker ALL unmet criteria on the
-    // same branch and PR; passing only the latest made #111/#113 alternate. Manual dispatch and drain share this call.
+    // ── blocked_review FIX RUNG (W1-T76/P21, §3). Repair all unmet criteria on the same branch and PR (#111/#113).
     if (review.state !== "success") {
       const claimKey = host.fixBranchClaimKey(owner, task.repo, branch);
       let branchClaim: FixRoundBranchClaim;
@@ -8139,13 +8052,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
             };
             return v.statusCheckRollup ?? [];
           },
-          // W1-T3557: always wired in production. `worktreePath` is the checkout `headCheckoutDir` above names, so no extra fetch is
-          // needed to resolve the plan at the head just pushed.
+          // W1-T3557: the production headCheckoutDir already holds the pushed head for plan resolution.
           resolveTaskContractAtHead: (prUrlArg, taskIdArg) => resolveFixRungTaskContractAtHeadAsync(prUrlArg, taskIdArg, worktreePath),
           runReview,
           fetchPrBody: fetchPrBodyViaGh,
-          // W1-T3506: the worktree this round pushes to, run through `judgeCriterion`'s own proof executor (review.ts
-          // parseWhitelistedProof/execWhitelistedProof), not a second grep.
+          // W1-T3506: use judgeCriterion's proof executor on this checkout (review.ts: parseWhitelistedProof/execWhitelistedProof).
           execAcceptanceGateRepairProof: execGrepProofInWorktree(worktreePath),
           // W1-T2610 + W1-T4693: `expectedHeadSha` still raises `LanePushForeignHeadError` on a rewound ref;
           // a refusal or failure now throws `FixRoundPushError`, which `runFixRung` turns into a named round.
@@ -8162,8 +8073,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           readLiveState: ghLiveStateFresh,
           // W1-T296: read live head for branch authorship, with the same freshness as readLiveState.
           readLiveHead: ghLiveHead,
-          // W1-T1227: wired EXPLICITLY (not left to the `?? fetchPrDiffFilesViaGh` default of `body-coverage`, W1-T307) so the
-          // pre-strike SCOPE gate ({@link fixRungScopeStandDownReason}) is live, with a fresh read every round.
+          // W1-T1227/W1-T307: wire a fresh diff read explicitly for fixRungScopeStandDownReason each round.
           fetchPrDiffFiles: fetchPrDiffFilesViaGh,
           // W1-T1095: the same `ghLiveState` reader, aimed at the prerequisite PR a "blocked on #N" review names; see runFixRung's
           // `readPrerequisiteState` for the not-merged default on a failed read.
@@ -8182,11 +8092,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
           spawnWallClockBoundMs: fixSpawnWallClockBoundMs(),
           // W1-T2261: bind the rung logger so reclaim outcomes appear beside fix.spawn_abandoned.
           reclaimWorker: (info) => reclaimAbandonedWorker(info, { log: (s, extra) => log(s, extra) }),
-          // W1-T1284: the pre-strike UNCHANGED-TREE check's live worktree reader — three LOCAL
-          // git reads against this rung's own checkout, never the PR's remote head.
+          // W1-T1284: the pre-strike unchanged-tree check takes three local Git reads from this rung's checkout.
           captureWorktreeSnapshot: captureWorktreeSnapshotViaGit,
-          // W1-T2403: the SAME local-worktree discipline as `captureWorktreeSnapshot` above — a
-          // real `git` read against this rung's own checkout, never a remote call.
+          // W1-T2403: captureWorktreeSnapshot reads this rung's local checkout.
           readRoundCommits: readFixRoundCommitsViaGit,
           // W1-T2551: the generator-fix short-circuit's local wirings (`npm run`, `git add -A && git commit`, package.json scripts),
           // each best-effort and fail-closed. W1-T15825: the generator round snapshots dirty paths (W1-T15824) before its first script and
@@ -8200,8 +8108,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       providerProof.assertNotRefused();
       review = rung.review;
       if (rung.outcome === "spawn_abandoned") {
-        // W1-T1044: the worker never demonstrably returned, so no strike (spawnFixWorkerBounded). Already ledgered
-        // (`fix.spawn_abandoned`) and reclaimed; blocked like the outcomes below, keeping stop-on-block.
+        // W1-T1044: spawnFixWorkerBounded ledgers and reclaims abandonment. Stand down without spending a strike.
         log("verdict", {
           verdict: "blocked",
           pr_url: prUrl,
@@ -8564,8 +8471,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     say(`verdict: ${terminalVerdict} (${outcome.reason}) — PR ${outcome.prState ?? "left OPEN"}: ${prUrl}`);
     return { taskId, runId, prUrl, merged: false, costUsd, verdict: terminalVerdict };
   } catch (err) {
-    // W1-T7807: the quiet-worker watchdog's `end_round` verdict (or a pending recycle) stopped this round AFTER pushing a
-    // checkpoint. That is a handoff, never a failure, and the worktree is kept exactly as the freshness yield keeps it.
+    // W1-T7807: a quiet-worker end_round or recycle after a checkpoint push hands off and keeps the worktree.
     if (err instanceof QuietRoundEndedError) {
       for (const row of roundEndedHandoffRows(err.detail, branch)) {
         log(row.step, row.step === "verdict" ? { ...row.fields, cost_usd: costUsd, ...terminalVerdictFields(null) } : row.fields);
@@ -8573,12 +8479,10 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       say(`verdict: handed_off — ${err.detail.trigger === "recycle" ? "a pending recycle" : err.detail.trigger === "restart" ? "a latched daemon restart" : "the quiet-worker watchdog"} ended the round (${err.detail.reason})`);
       return { taskId, runId, merged: false, costUsd, verdict: "handed_off" };
     }
-    // W1-T1045: the clock-bound watchdog aborted a silent spawn. NAME it and return a terminal verdict; re-throwing would leave
-    // the run rejected, "vanished rather than ended" (criterion 5).
+    // W1-T1045 criterion 5: ledger a silent spawn's clock-bound terminal verdict before returning.
     if (err instanceof WorkerAbandonedError) {
       const { evidence } = err;
-      // THE EVIDENCE LANDS FIRST, before the worktree is removed or any lock released. `num_turns` is absent, never fabricated: a
-      // stalled stream has no completion envelope.
+      // Write the evidence before cleanup or lock release. A stalled stream has no num_turns.
       log("verdict", {
         verdict: "failed",
         reason: err.message,
@@ -8650,8 +8554,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     if (failedThroughThrow && runErrorCause(err) === "push-auth-refused" && !prOpened) keepUnpushedRunHead("run.error");
     else if (failedThroughThrow && !prOpened && pushRefusedForSecret(err)) keepUnpushedRunHead("run.error", { cause: "secret-refused", built: true });
     else if (failedThroughThrow) keepCheckpointOnFailedExit("run.error", { failed_cause: runErrorCause(err) });
-    // Reclaim the worktree even on an unexpected throw, so debris cannot block the next run (start-of-run prune backstops this;
-    // it also sweeps the stale branch). Best-effort; the error is already ledgered.
+    // Reclaim on throws too. Start-of-run prune backstops cleanup and sweeps stale branches.
     try {
       retireQualifiedWorktree();
       log("worktree.remove", { on: "run.error" });
