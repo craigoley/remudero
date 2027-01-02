@@ -1051,6 +1051,11 @@ export function benchmarkNonDispatchSpawn(
     }
     const assignmentId = result.selectionAssignmentId ?? observedAssignmentId;
     const observedEnvelope = typeof result.subtype === "string" && result.subtype.length > 0;
+    // spawnWorker normalizes terminal status independently of the provider's subtype.
+    const returnedOutcome = lane === "paired-trial" ? result.executionEvidence?.execution.terminal : undefined;
+    const success = result.isError || result.apiError || result.usageRefusal ? false
+      : returnedOutcome === undefined ? observedEnvelope ? true : undefined
+      : returnedOutcome.state === "observed" ? returnedOutcome.value === "success" : undefined;
     const terminal = nonDispatchTerminalEvidence(result);
     let resources: Record<string, unknown>;
     try { resources = benchmarkWorkerAttemptResources(result, lane); }
@@ -1061,8 +1066,7 @@ export function benchmarkNonDispatchSpawn(
         error_class: error instanceof TypeError ? "TypeError" : error instanceof Error ? "Error" : "non-error" }));
     }
     recordAttempt({ ...attemptAssignmentJoin(assignmentId, false),
-      ...(result.isError || result.apiError || result.usageRefusal ? { success: false }
-        : observedEnvelope ? { success: true } : {}), terminal_evidence: terminal, ...resources }, result);
+      ...(success === undefined ? {} : { success }), terminal_evidence: terminal, ...resources }, result);
     return result;
   };
 }
