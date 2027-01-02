@@ -915,7 +915,7 @@ export function isSinglePathCredited(store: CreditStore, taskId: string): boolea
   return !!paths && Number(!!paths.trailer) + Number(!!paths["head-branch"]) === 1;
 }
 
-/** W1-T206: read-only shared rows; non-enumerable metadata preserves plain-array `assert.deepEqual` compatibility. */
+/** W1-T206: read-only rows with non-enumerable metadata preserve array compatibility. */
 export type LedgerLines<Row extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>> = Row[] & {
   /** Count of unparseable/torn lines dropped THIS read (0 when every line parsed clean). */
   readonly torn: number;
@@ -935,8 +935,7 @@ function withReadMeta<Row extends Readonly<Record<string, unknown>>>(out: Row[],
   return out as LedgerLines<Row>;
 }
 
-/** Read a week of rotations ({@link readLedgerUnionBounded}); file counts cannot bound time coverage.
- * Trap: the 24-file cap relied on repeated rows (2026-09-23); unique rows reduced coverage to an hour. */
+/** Read a week of rotations ({@link readLedgerUnionBounded}); file counts cannot bound time coverage. */
 export const STATUS_BOARD_WINDOW_MS = 7 * 24 * 60 * 60 * 1000;
 
 /** BACKSTOP floor: always read at least 24 rotations, even before {@link STATUS_BOARD_WINDOW_MS}.
@@ -1174,13 +1173,7 @@ export async function readLedgerUnionMemoized(path: string, memo: LedgerRotation
   return read;
 }
 
-/**
- * THE LIVE FILE ALONE — one path, opened, parsed, returned; it never resolves rotations. THAT MAKES A BARE CALL
- * AMBIGUOUS AT THE CALL SITE (W1-T1262), since a live read and "the first step of a union read" are the SAME
- * call, so every call — checked by {@link ledgerReadIntentViolations} — must declare `ledger-read-intent: live`
- * or `ledger-read-intent: union` on the same line or the one above. A torn line is LOUD in TWO ways (W1-T206):
- * stderr for a human, and `.torn` for a consumer with no stderr, where the old fabricated-`{}` told neither.
- */
+/** Read only the live ledger. Callers declare `ledger-read-intent: live` or `union` (W1-T1262); torn rows reach stderr and `.torn` (W1-T206). */
 export function readLedgerLines(
   path: string, ledgerFs: LedgerFsDeps = realLedgerFs, onTorn?: (raw: string) => void, keep?: (line: string) => boolean,
 ): LedgerLines {
@@ -1622,12 +1615,7 @@ function fromPrState(state: string): { status: TaskStatus; merged: boolean } {
   }
 }
 
-/**
- * ONE PASS OVER THE LEDGER, SHARED BY EVERY PER-TASK HELPER (R-23). The ledger is already read once (W1-T187), but each of the ten helpers
- * then walks that whole array once per task. BUCKETED ON THE TWO ID FIELDS, NOT ONE: nine helpers filter on `task_id` but one filters on
- * `task`. Each helper re-filters its own bucket, so the bucket need only be a SUPERSET in ledger order — which makes the substitution an
- * identity, and a drifted index falls back to a full scan. Why: 776 ms per projection at 1,393 tasks x 29,567 rows
- */
+/** Index ledger rows by both task id fields and step (R-23); consumers fall back to a full scan if the index is stale. */
 export interface LedgerIndex {
   /** The exact array this index was built over — identity-compared, never re-read. */
   readonly rows: ReadonlyArray<Record<string, unknown>>;
@@ -1819,12 +1807,7 @@ export function latestManualCompletion(
  *  makes P29(i)'s fix safe to get wrong. Why: the W1-T1 storm ran ~130 dispatches / ~$130 / ~10h */
 export const DEFAULT_MAX_TASK_DISPATCHES = 5;
 
-/**
- * Does this ledger line record a MERGE CREDIT for its task? ONE DEFINITION, TWO CONSUMERS: the defect it was
- * extracted for is two mechanisms holding the same fact and never comparing notes. CORRECTED 2026-08-13 — this
- * comment used to conclude "so rotation cannot drop either out from under a reader", AND THAT WAS FALSE; it is
- * the belief that hid a live defect for months. "Was this EVER credited" needs {@link readMergeCreditedTaskIds}.
- */
+/** Does this row record merge credit? Use {@link readMergeCreditedTaskIds} to include rotated rows. */
 export function isMergeCreditLine(line: Record<string, unknown>): boolean {
   return line.step === "verdict.merged" || (line.step === "verdict" && line.verdict === "merged");
 }

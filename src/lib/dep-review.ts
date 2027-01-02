@@ -2329,7 +2329,8 @@ export function renderDepReviewOwnRedFeedback(args: {
   escalationUrl?: string;
 }): string {
   const refusing = versionRefusingVerdicts(args.evidence ?? []);
-  const changed = [...new Set([...(args.changedFiles ?? []), ...args.siblings.flatMap((s) => s.changedFiles ?? [])])].sort();
+  const advisoryIds = [...new Set(args.body.match(/GHSA(?:-[23456789cfghjmpqrvwx]{4}){3}/g) ?? [])];
+  const changed =[...new Set([...(args.changedFiles ?? []), ...args.siblings.flatMap((s) => s.changedFiles ?? [])])].sort();
   return [
     `Land the dependency bump(s) of Dependabot PR #${args.prNumber}, whose red is its own: ${args.title}`,
     "",
@@ -2342,6 +2343,12 @@ export function renderDepReviewOwnRedFeedback(args: {
       "The lane excludes these paths on purpose: its manifest predicate is shared with head-identity-gate",
       "(W1-T3707) and is not widened for a bump (W1-T9797), so this head cannot merge as Dependabot opened it.",
     ] : []),
+    // W1-T9817: an owned build may decline a move a pinned consumer forbids (#12191: Semgrep pins mcp==1.29.0).
+    ...(advisoryIds.length > 0 ? [`Advisory the bump was for: ${advisoryIds.join(", ")}.`] : []),
+    "Before any version move, prove the target version installs beside every consumer the repo already pins",
+    "(for example a co-installed tool whose own release metadata pins the package, as Semgrep pins mcp==1.29.0).",
+    "If any consumer forbids the target, DECLINE: make no version move, do not loosen or move that consumer's pin,",
+    "and report REFUSED: with class premise-rotted, naming the consumer, its pin and where it was read.",
     ...(refusing.length > 0 ? [
       "This PR's own checks refuse the version move itself, so do NOT land the same version moves:",
       ...refusing.map(redEvidenceLine),
@@ -2351,7 +2358,7 @@ export function renderDepReviewOwnRedFeedback(args: {
       `${args.escalationUrl ?? "(operator escalation not recorded)"}.`,
     ] : [
       "A companion edit cannot ride the Dependabot branch (dep-review refuses any file outside the manifest",
-      "allowlist), so rmd must land the SAME version moves plus the companion edits on an owned task branch:",
+      "allowlist), so once that check passes rmd must land the SAME version moves plus the companion edits on an owned task branch:",
       "tests that pin the old version or action SHA literal, derived pins (the image CLI must equal the locked",
       "SDK's claudeCodeVersion), and the bumps of every sibling Dependabot PR named below that the fix needs.",
     ]),
