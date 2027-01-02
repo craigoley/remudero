@@ -3380,6 +3380,7 @@ export function startIncidentInvariantsMonitor(
       const stalled = lag !== undefined && lag.maxMs > LOOP_LAG_MAX_STALL_BOUND_MS;
       if (lag) {
         // Include the long stall in this evaluation even if appending advances the clock.
+        // eventLoopLagLedgerLine writes "runtime.loop_stall_profile" for the incident census.
         writeLedger(ledgerPath, eventLoopLagLedgerLine(lag, nowMs), stalled ? { clock: fixedClock(nowMs) } : undefined);
         // Never throws: the profiler turns its own start, heartbeat and watchdog failures into its failure row.
         stallProfiler.observe({ lagMs: lag.p99Ms, intervalMs: SERVE_LOOP_LAG_RESOLUTION_MS }, stallLog);
