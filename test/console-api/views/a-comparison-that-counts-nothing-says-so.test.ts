@@ -39,7 +39,7 @@ function fixture(t: TestContext, enabled = true) {
       escalation: { issues, ledgerPath: ledger.path, runId: "read-model", clock },
       views: [{ name: VIEW, version: 1, materialize: () => [{ key: "", data: 1, sources: [] }] }],
       post: (message) => {
-        if (message.type === "log") appendLedger(ledger.path, { run_id: "read-model", step: message.step, ...message.extra }, { clock });
+        if (message.type === "log") appendLedger(ledger.path, { run_id: "read-model", task_id: "W1-T18975", step: message.step, ...message.extra }, { clock });
       },
     });
     ticker.start();
@@ -50,7 +50,8 @@ function fixture(t: TestContext, enabled = true) {
   closeReadModelFixture(t, () => ticker?.release());
   start();
   return {
-    start, enable, opened,
+    start, enable,
+    get opened(): OpenIssue[] { return opened; },
     advance(ms: number) { now += ms; ticker!.tick(); },
     sample: (unready?: string) => ticker!.shadow({ view: VIEW, key: "", requests: 0, legacy: { data: 1, asOfMs: now, unready } }),
     state: () => readShadowCounters(viewShadowPath(stateDir), false)?.states[VIEW],
