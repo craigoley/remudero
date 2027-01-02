@@ -329,6 +329,8 @@ export function inFlightPass(rows: ReadonlyArray<Record<string, unknown>>, nowMs
  * tick after a block clears. Ten seconds later the verdict read the 46.8-min-old progress row and asked for a recycle,
  * which replaced a daemon that was posting reviews again.
  *
+ * daemon.loop_lag consumers: progress-watchdog.ts=current-generation liveness; liveness-pulse.ts=loop pulse and lag observation; incident-invariants.ts=incident evaluation
+ *
  * A RESUME is a `daemon.loop_lag` row newer than the newest progress row, written by the current generation (the
  * `actor_pid`, and `host` when stamped, of the newest `daemon.boot`), carrying a positive lag_ms at least interval_ms
  * when supplied. A learned-bound sub-interval lag proves liveness, but not a resume. The block's start
