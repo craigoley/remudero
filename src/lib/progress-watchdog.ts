@@ -323,6 +323,8 @@ export function inFlightPass(rows: ReadonlyArray<Record<string, unknown>>, nowMs
   return pulsed ? { startedMs: started.ms, boundMs: started.boundMs } : undefined;
 }
 
+export type LoopLagConsumerInventory = "daemon.loop_lag consumers: progress-watchdog.ts=current-generation liveness; liveness-pulse.ts=loop pulse and lag observation; incident-invariants.ts=incident evaluation";
+
 /**
  * W1-T9516 — 2026-10-14 05:35:56Z, A DAEMON WHOSE LOOP HAD RESUMED WAS RECYCLED AS STALLED. pid 3182622's loop was
  * blocked for 45.7 min; at 05:35:46Z it wrote `daemon.loop_lag` lag_ms 2,742,587, the row its loop writes on the first
