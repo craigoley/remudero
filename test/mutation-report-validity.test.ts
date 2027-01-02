@@ -1,6 +1,6 @@
-// @census-reads: package.json package-lock.json test/fixtures/mutation-ratchet/ — dependency identity and real mutation reports.
+// @census-reads: package.json package-lock.json stryker.conf.json test/fixtures/mutation-ratchet/ — dependency identity, runner settings and real mutation reports.
 import assert from "node:assert/strict";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { spawnSync } from "node:child_process";
 import { readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createRequire } from "node:module";
@@ -298,5 +298,64 @@ test("W1-T12789 criterion 3: v10 validity accepts reached and refuses invalid ru
     const refused = runV10Ratchet(invalidPath, "nightly");
     assert.equal(refused.status, 1, out(refused));
     assert.match(refused.stderr, reason);
+  }
+});
+
+const REPO_STRYKER_CONFIG_EXERCISED = join(REPO_ROOT, "stryker.conf.json");
+
+function runConfiguredStryker(t: TestContext) {
+  qualifiedInstallation();
+  const config = JSON.parse(readFileSync(REPO_STRYKER_CONFIG_EXERCISED, "utf8"));
+  const dir = makeTempDir("stryker-repo-config");
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  writeFileSync(join(dir, "positive.cjs"), "module.exports = (value) => value > 0;\n");
+  writeFileSync(join(dir, "check.cjs"), [
+    'const assert = require("node:assert/strict");',
+    'const positive = require("./positive.cjs");',
+    'assert.deepEqual([1, 0, -1].map(positive), [true, false, false]);',
+  ].join("\n"));
+  const configPath = join(dir, "stryker.conf.json");
+  writeFileSync(configPath, JSON.stringify({
+    ...config,
+    commandRunner: { ...config.commandRunner, command: `"${process.execPath}" check.cjs` },
+    mutate: ["positive.cjs"],
+  }));
+  const run = spawnSync(process.execPath, [STRYKER_CLI, "run", configPath], {
+    cwd: dir, encoding: "utf8", timeout: 60_000, maxBuffer: 2 * 1024 * 1024,
+    env: { ...process.env, NODE_TEST_CONTEXT: undefined },
+  });
+  assert.ifError(run.error);
+  assert.equal(run.status, 0, out(run));
+  assert.match(run.stdout, /Initial test run succeeded/);
+  return { config, dir, reportPath: join(dir, config.jsonReporter.fileName) };
+}
+
+test("W1-T20772 criterion 1: real Stryker run uses the repository incremental configuration", (t) => {
+  const { config, dir, reportPath } = runConfiguredStryker(t);
+  const schemaPath = join(dirname(STRYKER_PACKAGE), "schema", "stryker-schema.json");
+  const schema = JSON.parse(readFileSync(schemaPath, "utf8"));
+  const coverageAnalysis = config.coverageAnalysis ?? schema.properties.coverageAnalysis.default;
+  const report = JSON.parse(readFileSync(reportPath, "utf8"));
+  assert.equal(config.incremental, true);
+  assert.deepEqual(
+    { incremental: report.config.incremental, coverageAnalysis: report.config.coverageAnalysis },
+    { incremental: config.incremental, coverageAnalysis },
+  );
+  const incrementalReport = JSON.parse(readFileSync(join(dir, config.incrementalFile), "utf8")) as MutationReport;
+  assert.deepEqual(Object.keys(incrementalReport.files), ["positive.cjs"]);
+});
+
+test("W1-T20772 criterion 3: real Stryker run still reaches the ratchet and checks its report", (t) => {
+  const { reportPath } = runConfiguredStryker(t);
+  const report = JSON.parse(readFileSync(reportPath, "utf8")) as MutationReport;
+  assert.equal(report.framework.version, QUALIFIED_VERSION);
+  assert.deepEqual(Object.keys(report.files), ["positive.cjs"]);
+  assert.ok(report.files["positive.cjs"].mutants.some(
+    (mutant) => mutant.status === "Killed" && /AssertionError/.test(mutant.statusReason),
+  ), "a failing assertion must detect a mutant");
+  for (const mode of ["pr", "nightly"] as const) {
+    const ratchet = runV10Ratchet(reportPath, mode);
+    assert.equal(ratchet.status, 0, out(ratchet));
+    assert.match(ratchet.stdout, mode === "nightly" ? /NIGHTLY OK/ : /OK -- at or above baseline/);
   }
 });

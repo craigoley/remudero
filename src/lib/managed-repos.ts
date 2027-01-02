@@ -47,6 +47,11 @@ function isObject(v: unknown): v is Record<string, unknown> {
  * rather than silently skipping bad entries.
  */
 export function loadManagedRepos(root: string): ManagedRepo[] {
+  return loadManagedReposWithSource(root).repos;
+}
+
+/** Return the source of the same validated list that the ordinary loader returns. */
+export function loadManagedReposWithSource(root: string): { repos: ManagedRepo[]; source: "overlay" | "core" | "none" } {
   let path = managedReposPath(root);
   let overlay = false;
   let overlayText: string | undefined;
@@ -75,10 +80,10 @@ export function loadManagedRepos(root: string): ManagedRepo[] {
       }
     }
   } catch (error) {
-    if (!overlay && (error as NodeJS.ErrnoException).code === "ENOTDIR") return [];
+    if (!overlay && (error as NodeJS.ErrnoException).code === "ENOTDIR") return { repos: [], source: "none" };
     throw new ManagedReposError(`${overlay ? "overlay_managed_repos_unreadable" : "overlay_pointer_unreadable"}: ${String(error)}`);
   }
-  if (!overlay && !existsSync(path)) return [];
+  if (!overlay && !existsSync(path)) return { repos: [], source: "none" };
 
   let parsed: unknown;
   try {
@@ -104,5 +109,5 @@ export function loadManagedRepos(root: string): ManagedRepo[] {
     const [owner, repo] = entry.split("/");
     out.push({ owner, repo });
   }
-  return out;
+  return { repos: out, source: overlay ? "overlay" : "core" };
 }

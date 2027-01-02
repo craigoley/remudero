@@ -18,7 +18,7 @@ import { canonicalToolInput } from "./tool-step-signature.js";
 import { errorSignatureLoopPredicate, hashToolCall, repeatedToolCallPredicate, type TurnSnapshot } from "./flight-signals.js";
 import { noteAgentStart } from "./agent-wait-heap.js";
 import { appendLedger, appendLedgerWhole, type LedgerLine } from "./ledger.js";
-import { median } from "./fix-round-economics.js";
+import { theilSen } from "./robust-fit.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { refusedReviewerModels } from "./reviewer-model-incidents.js";
 import { unavailableWorkerInitSummary, workerInitSummaryFromMessage, type WorkerInitSummary } from "./worker-init-summary.js";
@@ -2326,12 +2326,7 @@ export function capacityReadingMaxAge(
         (resetHours === null && window.usedPercent > points[0]!.y) || at - latest.at >= points[0]!.x) break;
     points.unshift({ x: at - latest.at, y: window.usedPercent });
   }
-  // Theil–Sen slope, as in the host resource gardener. Capacity needs no fitted intercept.
-  const slopes: number[] = [];
-  for (const [i, from] of points.entries()) {
-    for (const to of points.slice(i + 1)) slopes.push((to.y - from.y) / (to.x - from.x));
-  }
-  const slope = median(slopes);
+  const slope = theilSen(points)?.slope;
   if (slope === undefined || slope <= 0) return fallback;
   const projectedMs = distancePercent / slope;
   const resetMs = resetHours === null ? Infinity : resetHours * 3_600_000;

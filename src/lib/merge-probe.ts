@@ -264,8 +264,8 @@ export type HeadFailureOrigin = { round: true; startSha: string } | { round: fal
  * `head_fails` means HEAD itself does not compile; {@link fixPushTypecheckVerdict} says which answers refuse.
  */
 export type MergedTypecheckResult =
-  /** `mainAgeMs` is set when the check ran early, beside the round's suites: how old its reading of main was. */
-  | { outcome: "passes"; mainSha: string; mainAgeMs?: number }
+  /** Early passes report `mainAgeMs` from read issue, an upper bound; `mainReadLatencyMs` bounds its overstatement. */
+  | { outcome: "passes"; mainSha: string; mainAgeMs?: number; mainReadLatencyMs?: number }
   | { outcome: "merged_fails"; mainSha: string; text: string }
   | { outcome: "head_fails"; mainSha: string; text: string; origin?: HeadFailureOrigin }
   /** `errors` is set when a fix round's head did fail and nothing could say whose failure it is. */
@@ -275,7 +275,7 @@ export const FIX_PUSH_TYPECHECK_STEP = "fix.push_typecheck";
 
 /** W1-T13421: what a fix round's push does with the answer: refuse it under a named check, or push and leave a row. */
 export function fixPushTypecheckVerdict(result: MergedTypecheckResult): { refuse: { check: string; text: string } } | { row: Record<string, unknown> } | undefined {
-  if (result.outcome === "passes") return result.mainAgeMs === undefined ? undefined : { row: { outcome: "passes", main_age_ms: result.mainAgeMs } };
+  if (result.outcome === "passes") return result.mainAgeMs === undefined ? undefined : { row: { outcome: "passes", main_age_ms: result.mainAgeMs, main_read_ms: result.mainReadLatencyMs } };
   if (result.outcome === "skipped") return result.errors === undefined ? undefined : { row: result };
   if (result.outcome === "merged_fails") {
     const check = "merged-tree-typecheck";
@@ -574,11 +574,11 @@ export async function typecheckPartialRepair(
   }
 }
 
-/** BACKSTOP (W1-T20609) on how old the reading of main may be when a check that ran early lets a push go. */
+/** BACKSTOP (W1-T20609): age is an upper bound counted from read issue when an early check lets a push go. */
 export const EARLY_MERGED_TYPECHECK_MAX_AGE_MS = 45 * 60_000;
 
-/** The early checks by worktree and commit. A commit names its content, so an answer never covers other code. */
-const earlyMergedTypechecks = new Map<string, { mainReadMs: number; passed: Promise<string | undefined> }>();
+/** Early checks by worktree and commit, with age counted from read issue so it is an upper bound. */
+const earlyMergedTypechecks = new Map<string, { issuedMs: number; passed: Promise<{ mainSha: string; readMs: number } | undefined> }>();
 
 /**
  * W1-T20609: compile `headSha` merged with main now, in the memory place the head's own typecheck just left, while the round
@@ -587,21 +587,23 @@ const earlyMergedTypechecks = new Map<string, { mainReadMs: number; passed: Prom
  */
 export function startEarlyMergedTypecheck(wt: string, headSha: string, ports: MergedTypecheckPorts & { place: StaticPlace }): void {
   const key = passedTreeKey(wt, headSha);
+  const issuedMs = (ports.clock ?? systemClock).now();
   const passed = mergedTreePasses(wt, headSha, ports).catch((error: unknown) => {
     // Collapses every failure into "no pass": the push then runs the full check, which names the reason itself.
     console.error(`early merged typecheck of ${headSha.slice(0, 9)} gave no answer: ${String((error as Error)?.message ?? error).slice(0, 300)}`);
     return undefined;
   }).finally(() => ports.place.release());
-  earlyMergedTypechecks.set(key, { mainReadMs: (ports.clock ?? systemClock).now(), passed });
+  earlyMergedTypechecks.set(key, { issuedMs, passed });
   if (earlyMergedTypechecks.size > PASSED_TREES_MAX) earlyMergedTypechecks.delete(earlyMergedTypechecks.keys().next().value as string);
 }
 
 /** The main sha `headSha` typechecks merged with; undefined when it does not, or when nothing could say so. */
-async function mergedTreePasses(wt: string, headSha: string, ports: MergedTypecheckPorts): Promise<string | undefined> {
+async function mergedTreePasses(wt: string, headSha: string, ports: MergedTypecheckPorts): Promise<{ mainSha: string; readMs: number } | undefined> {
   const git = ports.git ?? defaultMergeProbeGit(wt);
   const main = await git(["rev-parse", ports.mainRef ?? "origin/main"]);
   const mainSha = main.stdout.trim();
   if (main.status !== 0 || mainSha === "") return undefined;
+  const readMs = (ports.clock ?? systemClock).now();
   // A head that holds main needs no merge, and the push already accepts the pass its own typecheck left.
   if ((await git(["merge-base", "--is-ancestor", mainSha, headSha])).status === 0) return undefined;
   const probe = await probeMerge({ headSha, mainSha, git });
@@ -612,21 +614,22 @@ async function mergedTreePasses(wt: string, headSha: string, ports: MergedTypech
     const { materialise, typecheck } = materializedTypecheck(wt, inputs, git, root, ports, true);
     const dir = await materialise(probe.tree, "tree");
     const run = dir === undefined ? undefined : await typecheck(dir, join(dir, "node_modules"));
-    return run?.status === 0 && !run.timedOut ? mainSha : undefined;
+    return run?.status === 0 && !run.timedOut ? { mainSha, readMs } : undefined;
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
 }
 
 /** The early pass for this exact commit, once, while its reading of main is fresh enough. */
-async function earlyMergedPass(wt: string, headSha: string, clock: Clock): Promise<{ mainSha: string; mainAgeMs: number } | undefined> {
+async function earlyMergedPass(wt: string, headSha: string, clock: Clock): Promise<{ mainSha: string; mainAgeMs: number; mainReadLatencyMs: number } | undefined> {
   const key = passedTreeKey(wt, headSha);
   const early = earlyMergedTypechecks.get(key);
   earlyMergedTypechecks.delete(key);
-  const mainSha = await early?.passed;
-  if (early === undefined || mainSha === undefined) return undefined;
-  const mainAgeMs = clock.now() - early.mainReadMs;
-  return mainAgeMs <= EARLY_MERGED_TYPECHECK_MAX_AGE_MS ? { mainSha, mainAgeMs } : undefined;
+  const passed = await early?.passed;
+  if (early === undefined || passed === undefined) return undefined;
+  const mainAgeMs = clock.now() - early.issuedMs;
+  return mainAgeMs <= EARLY_MERGED_TYPECHECK_MAX_AGE_MS
+    ? { mainSha: passed.mainSha, mainAgeMs, mainReadLatencyMs: passed.readMs - early.issuedMs } : undefined;
 }
 
 /**
