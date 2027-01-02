@@ -5,10 +5,11 @@
 // commit that CONTAINS the baked change counts as published, and when no image does and no build is
 // queued or running, the tick dispatches the build itself, once.
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
+import { INSTANCE_REGISTRY_FIXTURE } from "#test/helpers/registry-fixtures.js";
 import {
   githubSlugOf,
   realDeployDeps,
@@ -36,7 +37,7 @@ test("W1-T4809: a published image built after the baked change satisfies the rec
     mkdirSync(join(state, "state"), { recursive: true });
     writeFileSync(
       join(install, ".remudero", "daemon-instances.yaml"),
-      readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8")
+      INSTANCE_REGISTRY_FIXTURE
         .replace("state_dir: /home/craigoleyagent/rmd-state2", `state_dir: ${state}`),
     );
     const inspected: string[] = [];
@@ -85,7 +86,7 @@ function realDepsWith(root: string, execFile: (cmd: string, args: string[]) => s
   mkdirSync(join(state, "state"), { recursive: true });
   writeFileSync(
     join(install, ".remudero", "daemon-instances.yaml"),
-    readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8")
+    INSTANCE_REGISTRY_FIXTURE
       .replace("state_dir: /home/craigoleyagent/rmd-state2", `state_dir: ${state}`),
   );
   return realDeployDeps({

@@ -26,7 +26,7 @@ import {
 import { buildRegistryRoute, buildServeRoutes, type RegistryRouteInput, type ServeDeps } from "#src/lib/serve.js";
 import { withInstanceRegistryRuntime } from "#src/lib/instance-registry-selection.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { INSTANCE_REGISTRY_FIXTURE } from "#test/helpers/registry-fixtures.js";
 import { readSelectedInstanceRegistry, registryFileIO, type RegistryFileIO } from "../src/lib/instance-registry-selection.js";
 import type { Route } from "../src/lib/service.js";
 
@@ -279,7 +279,7 @@ test("an unreadable or invalid repo registry is a named 503 that carries no path
 
 test("the committed registry parses and puts core, site and console in the remudero project", () => {
   // Positive control on the real file (DATA, not source): the project layer is actually present.
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   const parsed = parseInstanceRegistry(text);
   assert.deepEqual(
     parsed.instances.map((i) => [i.name, i.project, i.repo, i.live]),
@@ -300,7 +300,7 @@ test("the committed registry parses and puts core, site and console in the remud
 });
 
 test("W1-T13700: the committed registry runs remudero-ops live, and every other row stays live", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   const parsed = parseInstanceRegistry(text);
   assert.deepEqual(
     parsed.instances.map((i) => [i.name, i.mode ?? "live"]),
@@ -321,14 +321,14 @@ test("W1-T13700: the committed registry runs remudero-ops live, and every other 
 });
 
 test("W1-T14794 the committed registry runs wreckterra live", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   assert.equal(parseInstanceRegistry(text).instances.find((i) => i.name === "wreckterra")?.mode, "live");
   // Written out, as the ops row is: an absent mode also reads live, so only the row's own key tells a promotion.
   assert.match(text.slice(text.indexOf("\n  wreckterra:")), /^ {4}mode: live$/m);
 });
 
 test("W1-T14794 every other registry row keeps its mode", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   assert.deepEqual(
     parseInstanceRegistry(text).instances.filter((i) => i.name !== "wreckterra").map((i) => [i.name, i.mode ?? "live"]),
     // W1-T15682: oleyarcade has since been promoted to live by operator ruling.
@@ -338,7 +338,7 @@ test("W1-T14794 every other registry row keeps its mode", () => {
 });
 
 test("W1-T15682 the committed registry runs oleyarcade live", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   assert.equal(parseInstanceRegistry(text).instances.find((i) => i.name === "oleyarcade")?.mode, "live");
   // Written out, as the ops and wreckterra rows are: an absent mode also reads live, so only the row's own key tells a promotion.
   const row = text.slice(text.indexOf("\n  oleyarcade:"), text.indexOf("\n  wreckterra:"));
@@ -346,7 +346,7 @@ test("W1-T15682 the committed registry runs oleyarcade live", () => {
 });
 
 test("W1-T15682 every other registry row keeps its mode", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   assert.deepEqual(
     parseInstanceRegistry(text).instances.filter((i) => i.name !== "oleyarcade").map((i) => [i.name, i.mode ?? "live"]),
     [["core", "live"], ["site", "live"], ["console", "live"], ["ops", "live"], ["wreckterra", "live"], ["askthebot", "live"], ["wordisles", "live"], ["wildtrails", "live"], ["neondrift", "live"], ["roguedescent", "live"]],
@@ -361,7 +361,7 @@ test("W1-T15682 every other registry row keeps its mode", () => {
 });
 
 test("W1-T14594: wreckterra joins in shadow mode and the five rows before it stay byte-identical", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   const wreckterra = parseInstanceRegistry(text).instances.find((i) => i.name === "wreckterra");
   // W1-T14794: the row joined in shadow and has since been promoted to live by operator ruling.
   assert.deepEqual([wreckterra?.mode, wreckterra?.project, wreckterra?.repo, wreckterra?.live], ["live", "remudero", "craigoley/wreckterra", true]);
@@ -372,7 +372,7 @@ test("W1-T14594: wreckterra joins in shadow mode and the five rows before it sta
 });
 
 test("W1-T17648: askthebot joins in shadow mode and every row before it stays byte-identical", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   const askthebot = parseInstanceRegistry(text).instances.find((i) => i.name === "askthebot");
   // W1-T17920: the row joined in shadow and has since been promoted to live by operator ruling.
   assert.deepEqual([askthebot?.mode, askthebot?.project, askthebot?.repo, askthebot?.live], ["live", "remudero", "craigoley/askthebot", true]);
@@ -382,7 +382,7 @@ test("W1-T17648: askthebot joins in shadow mode and every row before it stays by
 });
 
 test("W1-T17920 the committed registry runs askthebot live", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   assert.equal(parseInstanceRegistry(text).instances.find((i) => i.name === "askthebot")?.mode, "live");
   // Written out, as the other promoted rows are: an absent mode also reads live, so only the row's own key tells a promotion.
   const row = text.slice(text.indexOf("\n  askthebot:") + 1).split(/\n(?= {2}\S)/)[0] ?? "";
@@ -390,7 +390,7 @@ test("W1-T17920 the committed registry runs askthebot live", () => {
 });
 
 test("W1-T17920 every other registry row keeps its mode and its bytes", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   const start = text.indexOf("\n  askthebot:") + 1;
   const before = parseInstanceRegistry(text).instances.slice(0, 6);
   assert.deepEqual(
@@ -401,7 +401,7 @@ test("W1-T17920 every other registry row keeps its mode and its bytes", () => {
 });
 
 test("W1-T17908: wordisles joins in shadow mode and every row before it stays byte-identical", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   const wordisles = parseInstanceRegistry(text).instances.find((i) => i.name === "wordisles");
   // W1-T18035: the row joined in shadow and has since been promoted to live by operator ruling.
   assert.deepEqual([wordisles?.mode, wordisles?.project, wordisles?.repo, wordisles?.live], ["live", "remudero", "craigoley/v0-word-archipelago", true]);
@@ -411,7 +411,7 @@ test("W1-T17908: wordisles joins in shadow mode and every row before it stays by
 });
 
 test("W1-T19004 the committed registry runs wildtrails live", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   assert.equal(parseInstanceRegistry(text).instances.find((i) => i.name === "wildtrails")?.mode, "live");
   // Written out, as the other promoted rows are: an absent mode also reads live, so only the row's own key tells a promotion.
   const row = text.slice(text.indexOf("\n  wildtrails:") + 1).split(/\n(?= {2}\S)/)[0] ?? "";
@@ -419,7 +419,7 @@ test("W1-T19004 the committed registry runs wildtrails live", () => {
 });
 
 test("W1-T19004 every other registry row keeps its mode and its bytes", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   const start = text.indexOf("\n  wildtrails:") + 1;
   assert.ok(start > 0);
   const next = text.slice(start).search(/\n {2}\S/);
@@ -428,7 +428,7 @@ test("W1-T19004 every other registry row keeps its mode and its bytes", () => {
 });
 
 test("neondrift live criterion 1: the committed registry runs neondrift live", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   assert.equal(parseInstanceRegistry(text).instances.find((i) => i.name === "neondrift")?.mode, "live");
   // Written out, as the other promoted rows are: an absent mode also reads live, so only the row's own key tells a promotion.
   const row = text.slice(text.indexOf("\n  neondrift:") + 1).split(/\n(?= {2}\S)/)[0] ?? "";
@@ -436,7 +436,7 @@ test("neondrift live criterion 1: the committed registry runs neondrift live", (
 });
 
 test("neondrift live criterion 2: every other registry row keeps its mode and its bytes", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   const start = text.indexOf("\n  neondrift:") + 1;
   assert.ok(start > 0);
   const next = text.slice(start).search(/\n {2}\S/);
@@ -445,7 +445,7 @@ test("neondrift live criterion 2: every other registry row keeps its mode and it
 });
 
 test("W1-T18662: wildtrails and neondrift join in shadow mode and every row before them stays byte-identical", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   const start = text.indexOf("\n  wildtrails:") + 1;
   assert.ok(start > 0);
   const joined = parseInstanceRegistry(text).instances.filter((i) => i.name === "wildtrails" || i.name === "neondrift");
@@ -462,7 +462,7 @@ test("W1-T18662: wildtrails and neondrift join in shadow mode and every row befo
 });
 
 test("W1-T20063: roguedescent joins in shadow mode and every row before it stays byte-identical", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   const start = text.indexOf("\n  roguedescent:") + 1;
   assert.ok(start > 0);
   const row = parseInstanceRegistry(text).instances.find((i) => i.name === "roguedescent");
@@ -473,7 +473,7 @@ test("W1-T20063: roguedescent joins in shadow mode and every row before it stays
 });
 
 test("rogue descent live criterion 1: the committed registry runs roguedescent live", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   assert.equal(parseInstanceRegistry(text).instances.find((i) => i.name === "roguedescent")?.mode, "live");
   // Written out, as the other promoted rows are: an absent mode also reads live, so only the row's own key tells a promotion.
   const row = text.slice(text.indexOf("\n  roguedescent:") + 1).split(/\n(?= {2}\S)/)[0] ?? "";
@@ -481,7 +481,7 @@ test("rogue descent live criterion 1: the committed registry runs roguedescent l
 });
 
 test("rogue descent live criterion 2: every other registry row keeps its mode and its bytes", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   const start = text.indexOf("\n  roguedescent:") + 1;
   assert.ok(start > 0);
   const next = text.slice(start).search(/\n {2}\S/);
@@ -490,7 +490,7 @@ test("rogue descent live criterion 2: every other registry row keeps its mode an
 });
 
 test("W1-T18035 the committed registry runs wordisles live", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   assert.equal(parseInstanceRegistry(text).instances.find((i) => i.name === "wordisles")?.mode, "live");
   // Written out, as the other promoted rows are: an absent mode also reads live, so only the row's own key tells a promotion.
   const row = text.slice(text.indexOf("\n  wordisles:") + 1).split(/\n(?= {2}\S)/)[0] ?? "";
@@ -498,7 +498,7 @@ test("W1-T18035 the committed registry runs wordisles live", () => {
 });
 
 test("W1-T18035 every other registry row keeps its mode and its bytes", () => {
-  const text = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   const start = text.indexOf("\n  wordisles:") + 1;
   assert.deepEqual(
     parseInstanceRegistry(text).instances.slice(0, 7).map((i) => [i.name, i.mode ?? "live"]),

@@ -10,13 +10,14 @@
  */
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { parse } from "yaml";
 
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { INSTANCE_REGISTRY_FIXTURE } from "#test/helpers/registry-fixtures.js";
 import {
   MEMORY_HIGH_ANNOTATION,
   decideDeployTrigger,
@@ -82,7 +83,7 @@ function policyOf(root: string, env: NodeJS.ProcessEnv, role: "serve" | "build",
 }
 
 function registryHighs(root: string, env: NodeJS.ProcessEnv): number[] {
-  const { instances } = parse(readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8")) as {
+  const { instances } = parse(INSTANCE_REGISTRY_FIXTURE) as {
     instances: Record<string, { container_name: string; retired?: boolean }>;
   };
   return Object.values(instances)

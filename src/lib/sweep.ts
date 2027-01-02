@@ -25135,6 +25135,7 @@ export function fixRoundTally(
   taskId: string | undefined,
   currentHeadSha?: string,
   regime?: "executed" | "keyword_only",
+  staleAssertionRefusalsThrough = -1,
 ): { strikes: number; refusals: { reason: string; round_id: string }[]; repeatedRefusal?: string; noCommitRounds: string[] } {
   const tally: ReturnType<typeof fixRoundTally> = { strikes: 0, refusals: [], noCommitRounds: [] };
   if (!taskId) return tally;
@@ -25168,6 +25169,7 @@ export function fixRoundTally(
   }
   const reasons = new Map<string, number>();
   const noCommitCounts = new Map<string, number>();
+  const staleAssertionRows = staleAssertionRefusalsThrough < 0 ? undefined : new Set(lines.slice(0, staleAssertionRefusalsThrough + 1));
   for (const round of rounds) {
     if (!selected.has(round.dispatch)) continue;
     // W1-T5864: a shell-less attempt that cannot begin the required current-main merge spends a fix strike, even though it uses the shared refusal receipt for compatibility.
@@ -25180,6 +25182,7 @@ export function fixRoundTally(
       const reason = typeof round.refusal?.reason === "string" ? round.refusal.reason : "fix commit refused";
       tally.refusals.push({ reason, round_id: round.id });
       if (round.dispatch.mode === "ci-log" && reason === "the worker changed nothing") tally.noCommitRounds.push(round.id);
+      if (reason === "assertion-removed" && round.refusal !== undefined && staleAssertionRows?.has(round.refusal)) continue;
       const count = (reasons.get(reason) ?? 0) + 1;
       reasons.set(reason, count);
       if (count === 2 && tally.repeatedRefusal === undefined) tally.repeatedRefusal = reason;
@@ -29819,9 +29822,32 @@ async function runSweepPinned(
       return undefined;
     }
   };
+  const assertionRefusalStandDownAt = (pr: OpenPrView, rows: readonly Record<string, unknown>[]): number => {
+    const taskId = fixLedgerTaskIdFor(pr);
+    const index = rows.findLastIndex(row => row.step === "fix.stood_down" && row.task_id === taskId &&
+      (row.head_sha ?? row.read_head_sha) === pr.headSha && (row.pr_number === undefined || row.pr_number === pr.prNumber));
+    const standDown = rows[index];
+    if (standDown?.site !== "rung.refused_twice" || standDown.pr_number !== pr.prNumber ||
+        standDown.reason !== repeatedFixRefusalReason("assertion-removed") ||
+        standDown.outcome === "handed_off" || standDown.read_head_sha !== pr.headSha) return -1;
+    return index;
+  };
+  const catalogAssertionRevisions = new Map<string, string>();
+  const readAssertionContractRevision = (taskId: string): string | undefined =>
+    readWitnessContractRevision(taskId) ?? catalogAssertionRevisions.get(taskId);
+  const staleAssertionRefusalsThrough = (pr: OpenPrView, rows: readonly Record<string, unknown>[], index: number): number => {
+    if (index < 0) return -1;
+    const current: FixRungInputs = { headSha: pr.headSha,
+      ...(carriesTaskTrailer(pr) ? { contractRevision: readAssertionContractRevision(fixLedgerTaskIdFor(pr)) }
+        : { bodySha256: prBodyDigest(pr.body) }) };
+    // This refusal was of a candidate edit under the old proof contract. A fresh round still checks its own edit.
+    return fixRungInputsUnchanged(rows[index], current) ? -1 : index;
+  };
+  const releasedAssertionRefusals = new Map<string, Record<string, unknown>>();
   const progressWitness = (pr: OpenPrView): FixProgressWitness => ({ reviewInputDigest: pr.reviewInputDigest,
     contractRevision: pr.taskId === undefined || pr.taskId === "unfiled" || pr.taskId === `PR-${pr.prNumber}`
-      ? null : readWitnessContractRevision(pr.taskId),
+      ? null : readWitnessContractRevision(pr.taskId) ??
+        (releasedAssertionRefusals.has(lightPassHeadKey(pr)) ? catalogAssertionRevisions.get(pr.taskId) : undefined),
     // The stand-in for an unwired judge asks no one, so it needs no read.
     ...(deps.fixProgressJudge ? judgeLiveHead(deps, pr) : {}) });
   // W1-T14872: the pending claims' heartbeats, read once per pass off the loop (an injected ledger is read as given).
@@ -29861,6 +29887,7 @@ async function runSweepPinned(
   const stageKey = (row: Record<string, unknown>) => JSON.stringify([row.pr_number, row.blocker, row.blocker_since]);
   const stuckStages = new Map<string, Record<string, unknown>>();
   const resolvedStages = new Set<string>();
+  const openFixEscalationHolds = new Map<number, { reason: string; issueUrl: string }>();
   for (const row of ledgerLines) {
     if (row.step === "pr.stuck" || (row.step === "sweep.disposed" && row.stage_stuck === true)) {
       stuckStages.set(stageKey(row), row);
@@ -29871,6 +29898,9 @@ async function runSweepPinned(
     standDownReason: string | undefined, escalationHandled: boolean, blockerReason?: string): Promise<void> => {
     if (deps.dryRun) return;
     const key = stageKey({ pr_number: pr.prNumber, ...fields });
+    const openHold = openFixEscalationHolds.get(pr.prNumber);
+    const coveredHold = fields.blocker === "own-red" && openHold?.reason === standDownReason ? openHold : undefined;
+    const deduplicates = (row: Record<string, unknown>) => row.stall_log_only !== true || coveredHold !== undefined;
     const record = (step: string, extra: Record<string, unknown>) => appendLine(deps.ledgerPath, {
       run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", ts: clockFromMillisFn(() => now).iso(),
       pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, step, ...extra,
@@ -29883,7 +29913,8 @@ async function runSweepPinned(
     }
     const ownerless = fields.blocker_owner === "NONE";
     const bound = policy.stageBackstops[fields.blocker];
-    if ((!ownerless && (!bound || fields.blocker_age_ms <= bound.minutes * 60_000)) || stuckStages.has(key) ||
+    const priorStuck = stuckStages.get(key);
+    if ((!ownerless && (!bound || fields.blocker_age_ms <= bound.minutes * 60_000)) || (priorStuck !== undefined && deduplicates(priorStuck)) ||
         /(?:MERGED|CLOSED)/.test(standDownReason ?? "")) return;
     const belongs = (row: Record<string, unknown>) => row.pr_number === pr.prNumber || row.pr_url === pr.prUrl ||
       (row.pr_number === undefined && row.pr_url === undefined && pr.taskId !== undefined && row.task_id === pr.taskId);
@@ -29923,13 +29954,13 @@ async function runSweepPinned(
       stageHistoryError = String(error);
       log("sweep.stuck_history_unavailable", { pr_number: pr.prNumber, reason: stageHistoryError });
     }
-    const reportedStage = currentRows.find(row => row.step === "pr.stuck" && stageKey(row) === key);
+    const reportedStage = currentRows.find(row => row.step === "pr.stuck" && stageKey(row) === key && deduplicates(row));
     if (reportedStage) { stuckStages.set(key, reportedStage); return; }
     // A blocker that flaps between passes at one head restarts blocker_since, so the stage key above is new on
     // every flip: #14763 filed #14777, #14779 and #14783 in ten minutes at head 50628d6. One report per PR, head
     // and blocker; a new head or a different blocker is a new stage, and an unacted stall re-reports after STAGE_STALL_RENOTIFY_MS.
     const reportedAtHead = currentRows.findLast(row => row.step === "pr.stuck" && row.pr_number === pr.prNumber &&
-      row.head_sha === pr.headSha && row.blocker === fields.blocker);
+      row.head_sha === pr.headSha && row.blocker === fields.blocker && deduplicates(row));
     if (reportedAtHead && now - Date.parse(String(reportedAtHead.ts)) < STAGE_STALL_RENOTIFY_MS) {
       stuckStages.set(key, reportedAtHead);
       return;
@@ -29976,6 +30007,13 @@ async function runSweepPinned(
     const boundFields = { ...(ownerless ? { owner: "none" } : { bound_minutes: bound?.minutes, bound_kind: bound?.kind }),
       ...(stageHistoryError ? { stage_history_error: stageHistoryError } : {}),
       ...(lastRoundEnd === undefined ? {} : { last_fix_round_ended_at: lastRoundEnd }) };
+    if (coveredHold !== undefined) {
+      const row = { pr_number: pr.prNumber, ...fields, ...boundFields, diagnosis: coveredHold.reason, held_ms: heldMs, excluded_ms: excludedMs,
+        original_escalation_issue: coveredHold.issueUrl, stall_log_only: true };
+      record("pr.stuck", row);
+      stuckStages.set(key, row);
+      return;
+    }
     const recordStuck = (row: Record<string, unknown> & { diagnosis: string }): void => {
       record("pr.stuck", row);
       stuckStages.set(key, row);
@@ -30279,7 +30317,22 @@ async function runSweepPinned(
   {
     const judged = deps.fixProgressJudge !== undefined;
     const next: OpenPrView[] = [];
-    for (const pr of openPrs) {
+    for (let pr of openPrs) {
+      if (pr.repeatedFixRefusal === "assertion-removed") {
+        const index = assertionRefusalStandDownAt(pr, ledgerLines);
+        const taskId = fixLedgerTaskIdFor(pr);
+        if (!deps.dryRun && index >= 0 && typeof ledgerLines[index].read_contract_revision === "string" && carriesTaskTrailer(pr) &&
+            deps.readFreshTaskContractRevision && readAssertionContractRevision(taskId) === undefined) {
+          const catalog = await readFreshContract(taskId);
+          if (catalog.outcome === "revision") catalogAssertionRevisions.set(taskId, catalog.revision);
+        }
+        const through = staleAssertionRefusalsThrough(pr, ledgerLines, index);
+        if (through >= 0) {
+          const { repeatedRefusal } = fixRoundTally(ledgerLines, taskId, pr.headSha, undefined, through);
+          if (repeatedRefusal === undefined) releasedAssertionRefusals.set(lightPassHeadKey(pr), ledgerLines[through]);
+          pr = { ...pr, repeatedFixRefusal: repeatedRefusal };
+        }
+      }
       const scopeHold = isFixCandidate(pr) ? scopeEscalationStandDown(ledgerLines, pr)?.reason : undefined;
       if (scopeHold) {
         judgedUnavailable.set(pr.prNumber, scopeHold);
@@ -32101,7 +32154,12 @@ async function runSweepPinned(
       return { ok: false, holder, reason: holder?.reason ??
         `duplicate fix-dispatch key (${heldKey}) already claimed this pass — a concurrent sweep is already dispatching this PR's fix rung` };
     }
-    const freshTally = fixRoundTally(freshLines, fixTaskId, pr.headSha);
+    const recheckAssertionRelease = releasedAssertionRefusals.has(lightPassHeadKey(pr)) && !planFlagRung && !resumeCi;
+    const freshTally = fixRoundTally(freshLines, fixTaskId, pr.headSha, undefined,
+      recheckAssertionRelease ? staleAssertionRefusalsThrough(pr, freshLines, assertionRefusalStandDownAt(pr, freshLines)) : -1);
+    if (recheckAssertionRelease && freshTally.repeatedRefusal === "assertion-removed") {
+      return { ok: false, reason: repeatedFixRefusalReason(freshTally.repeatedRefusal) };
+    }
     // W1-T5542 + W1-T7096: a stale view reaching the claim at (or past) the former ceiling, or on a
     // repeated refusal, was never ruled by the progress judge — refuse it here exactly as before; a PR
     // the judge ruled "continue" this pass (`progressContinue`) is allowed its next round.
@@ -32577,6 +32635,7 @@ async function runSweepPinned(
       const rerunMemory = rerunReceipt === undefined ? {} : Object.fromEntries(
         Object.entries(rerunReceipt).filter(([key]) => key.startsWith("no_commit_") ||
           (rerunReceipt.no_commit_refresh_attempted === true && (key === "run_base_sha" || key === "main_sha"))));
+      const stuckStage = stuckStages.get(stageKey({ pr_number: pr.prNumber, ...blockerRow }));
       const disposedLine = {
         run_id: deps.runId,
         task_id: pr.taskId ?? "SWEEP",
@@ -32591,7 +32650,8 @@ async function runSweepPinned(
         head_sha: pr.headSha,
         ...(disposition === "post-review" && pr.reviewPendingOwnerGone !== undefined
           ? { owner_gone_cause: pr.reviewPendingOwnerGone } : {}),
-        ...(stuckStages.has(stageKey({ pr_number: pr.prNumber, ...blockerRow })) ? { stage_stuck: true } : {}),
+        ...(stuckStage === undefined ? {} : { stage_stuck: true,
+          ...(stuckStage.stall_log_only === true ? { stall_log_only: true } : {}) }),
         // W1-T4633 — the branch a reversible plan-resequence close must keep; the reaper reads it.
         ...(disposition === "stale" && acted && pr.headRefName && reason.includes(PLAN_RESEQUENCE_CLOSE_MARKER)
           ? { keep_head_branch: pr.headRefName }
@@ -34179,8 +34239,13 @@ async function runSweepPinned(
       catch (error) {
         deps.log?.("sweep.stand_down_hold.unreadable", { pr_number: pr.prNumber, head_sha: pr.headSha, reason: String(error) });
       }
-      const held = fixSeedRead(ledgerLines, pr, deps.runId,
-        { headSha: pr.headSha, contractRevision, bodySha256: standDownBodySha, checksState: pr.checksState, redChecks: pr.redRequiredChecks ?? [] });
+      const inputs = { headSha: pr.headSha, contractRevision, bodySha256: standDownBodySha, checksState: pr.checksState, redChecks: pr.redRequiredChecks ?? [] };
+      let held = fixSeedRead(ledgerLines, pr, deps.runId, inputs);
+      const catalogRevision = catalogAssertionRevisions.get(fixLedgerTaskIdFor(pr));
+      if (contractRevision === undefined && catalogRevision !== undefined && held?.hold?.site === "rung.refused_twice" &&
+          held.hold.reason === repeatedFixRefusalReason("assertion-removed") && releasedAssertionRefusals.has(lightPassHeadKey(pr))) {
+        held = fixSeedRead(ledgerLines, pr, deps.runId, { ...inputs, contractRevision: catalogRevision });
+      }
       const conflictHold = held?.hold?.site === "rung.strike" && held.hold.reason === CONFLICT_REPAIR_HANDOFF_REASON;
       const conflictHandoff = disposition === "conflicted" && hasCapturedMergeConflictEvidence(pr.mergeConflict) && conflictHold;
       const heldUnderMain = conflictHold && held?.hold?.at !== undefined ? ledgerLines.find(row => row.step === "sweep.disposed" &&
@@ -35356,10 +35421,13 @@ async function runSweepPinned(
                   pr.mergeConflict !== undefined, isBlockedCi(pr), deps.readTaskContractRevision?.(escalationTaskIdFor(pr)));
                 const holdKey = holdHead === pr.headSha ? escalationKey : { ...escalationKey, cause: undefined };
                 const openHold = issues.filter(issue => matchDuplicateEscalation(holdKey, [issue]) !== undefined)
-                  .map(issue => openEscalationStandDownReason(holdHead, issue, escalationKey.contractRevision,
-                    { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha },
-                    isBlockedCi(pr) ? redCheckNames(pr) : undefined,
-                    openEscalationRelease(pr.pendingAnswer, ledgerLines, pr.prNumber, holdHead))).find(hold => hold !== undefined);
+                  .map(issue => {
+                    const hold = openEscalationStandDownReason(holdHead, issue, escalationKey.contractRevision,
+                      { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha },
+                      isBlockedCi(pr) ? redCheckNames(pr) : undefined,
+                      openEscalationRelease(pr.pendingAnswer, ledgerLines, pr.prNumber, holdHead));
+                    return hold === undefined ? undefined : { ...hold, issueUrl: issue.url };
+                  }).find(hold => hold !== undefined);
                 // W1-T12709: the fix lane would stand down on this open needs-human escalation. A pull request whose
                 // criteria or red checks a fix round can act on takes the remedy instead: one `parked_pr.remedy` row, then
                 // the dispatch below runs, and the fix lane's own stand-down is released for this pull request and head.
@@ -35378,6 +35446,7 @@ async function runSweepPinned(
                   acted = false;
                   spent = false;
                   standDownReason = openHold.reason;
+                  if (holdHead === pr.headSha) openFixEscalationHolds.set(pr.prNumber, openHold);
                   extraDisposedFields = { ...extraDisposedFields,
                     open_escalation_hold_since: (await openEscalationSince(pr)) ?? clockFromMillisFn(() => now).iso() };
                   break;
@@ -36720,6 +36789,24 @@ async function runSweepPinned(
               // There is no amendment to wait for after path-not-changed. The next worker must leave the missing edits.
               const canRetryScope = retryPaths !== undefined && roundHold?.hold === "NEEDS_SCOPE" && !proofRepairActive;
               if (!planOnlyRoute && !canRetryScope && standDownForPriorRound(roundHold)) break;
+              const releasedAssertion = releasedAssertionRefusals.get(lightPassHeadKey(pr));
+              if (!planOnlyRoute && releasedAssertion && carriesTaskTrailer(pr) && deps.readTaskContractAtHead) {
+                const current = readAssertionContractRevision(fixLedgerTaskIdFor(pr));
+                const atHead = await deps.readTaskContractAtHead(pr);
+                if (current !== undefined && "revision" in atHead && atHead.revision === releasedAssertion.read_contract_revision &&
+                    atHead.revision !== current) {
+                  // The public-plan rung reads the contract at the PR head. Adopt the amendment before it retries.
+                  const refresh = deps.updateBranch ?? deps.headContractRefreshFor?.(pr);
+                  acted = false;
+                  spent = false;
+                  standDownReason = refresh === undefined ? "assertion refusal contract amended — waiting for branch refresh"
+                    : await selectedContractRefresh(current, () =>
+                      refreshAmendedContract([{ progress_contract_revision: releasedAssertion.read_contract_revision }],
+                        undefined, current, undefined, refresh));
+                  standDownReason ??= "assertion refusal contract changed during refresh preparation";
+                  break;
+                }
+              }
               if (!planShardRepairDue && !proofRepairFlagRung && !await askProgress()) break;
               const stall = planShardRepairDue || proofRepairFlagRung || pushThrough ? undefined
                 : await takeStallRemedy(pr, ledgerLines, policy, deps, readOpenEscalations);

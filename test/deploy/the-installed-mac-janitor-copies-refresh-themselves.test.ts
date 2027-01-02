@@ -99,7 +99,6 @@ test("W1-T13760 criterion 1: a commit without the legacy retirer refreshes both 
   const shared = join(w.fx.root, "Shared");
   const install = sh(w, [join(w.repo.dir, "deploy/mac/install-janitor.sh"), "--shared-root", shared]);
   assert.equal(install.status, 0, install.out);
-  w.repo.git("rm", "--quiet", "deploy/mac/retire-legacy-sweeper.py");
   const main = mergeToMain(w, ["deploy/mac/tmp-reclaim.sh", "deploy/mac/cache-reclaim.py"]);
   for (const dest of [homeBin, join(shared, "remudero-mac")]) {
     const r = sh(w, [join(dest, "tmp-reclaim.sh"), "--refresh-install", "--apply"]);
@@ -116,12 +115,9 @@ test("W1-T13760 criterion 2: the installer neither copies nor accepts a flag for
   const w = world(t);
   const dest = join(w.fx.root, "bin-layout");
   installHomeBin(w, dest);
-  assert.equal(existsSync(join(dest, "retire-legacy-sweeper.py")), false);
-  rmSync(join(w.repo.dir, "deploy/mac/retire-legacy-sweeper.py"));
   for (const args of [[], ["--code-only"]]) {
     const r = sh(w, [join(w.repo.dir, "deploy/mac/install-janitor.sh"), ...args], { REMUDERO_JANITOR_INSTALL_DIR: dest });
     assert.equal(r.status, 0, r.out);
-    assert.equal(existsSync(join(dest, "retire-legacy-sweeper.py")), false);
   }
   const r = sh(w, [join(w.repo.dir, "deploy/mac/install-janitor.sh"), "--retire-legacy-sweeper"], { REMUDERO_JANITOR_INSTALL_DIR: dest });
   assert.equal(r.status, 2, r.out);

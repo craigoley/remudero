@@ -14,12 +14,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
+import { legacyHostScript } from "#test/helpers/gh-shim.js";
+import { INSTANCE_REGISTRY_FIXTURE, writeRegistryFixtures } from "#test/helpers/registry-fixtures.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
-const REPO_ROOT = join(import.meta.dirname, "..");
-const REGISTRY = join(REPO_ROOT, ".remudero", "daemon-instances.yaml");
+const RECYCLE_SCRIPT = "deploy/recycle-container.sh";
 
 // W1-T2776 (test/host-parity-azure-pole.test.ts's census): this script uses bash-4-only
 // `declare -A`, so spawning it through the PATH `bash` resolves to 3.2 on darwin and fails there.
@@ -39,25 +41,32 @@ const REQUIRED_FIELDS = [
   "container_config_dir",
 ] as const;
 
-function run(args: string[], env: Record<string, string> = {}, checkout: string = REPO_ROOT) {
+function run(args: string[], env: Record<string, string> = {}, checkout?: string) {
   const root = mkdtempSync(join(tmpdir(), "rmd-unscoped-recycle-fixture-"));
-  const bin = join(root, "bin");
-  mkdirSync(bin);
-  writeFileSync(join(bin, "docker"), "#!/bin/sh\necho 'fixture Docker refuses live access' >&2\nexit 97\n");
-  chmodSync(join(bin, "docker"), 0o755);
-  return spawnSync(BASH_BIN, [join(checkout, "deploy", "recycle-container.sh"), ...args], {
-    encoding: "utf8",
-    cwd: checkout,
-    env: {
-      ...process.env,
-      PATH: `${bin}:${process.env.PATH ?? ""}`,
-      HOME: root,
-      RMD_STATE_DIR: "",
-      // Never let a sandboxed runner trip the in-container guard for an unrelated reason.
-      RMD_RECYCLE_DOCKERENV_PATH: join(tmpdir(), "w1t3596-no-such-dockerenv"),
-      ...env,
-    },
-  });
+  try {
+    const bin = join(root, "bin");
+    mkdirSync(bin);
+    writeFileSync(join(bin, "docker"), "#!/bin/sh\necho 'fixture Docker refuses live access' >&2\nexit 97\n");
+    chmodSync(join(bin, "docker"), 0o755);
+    const script = checkout === undefined
+      ? legacyHostScript(root, join(REPO_ROOT, RECYCLE_SCRIPT), writeRegistryFixtures(root))
+      : join(checkout, RECYCLE_SCRIPT);
+    return spawnSync(BASH_BIN, [script, ...args], {
+      encoding: "utf8",
+      cwd: checkout ?? join(root, "legacy-host"),
+      env: {
+        ...process.env,
+        PATH: `${bin}:${process.env.PATH ?? ""}`,
+        HOME: root,
+        RMD_STATE_DIR: "",
+        // Never let a sandboxed runner trip the in-container guard for an unrelated reason.
+        RMD_RECYCLE_DOCKERENV_PATH: join(tmpdir(), "w1t3596-no-such-dockerenv"),
+        ...env,
+      },
+    });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 }
 
 test("W1-T3596: an unscoped recycle refuses once instances are declared", () => {
@@ -95,14 +104,15 @@ test("W1-T3596: an absent registry leaves the legacy unscoped path intact", () =
   assert.match(declared, /REFUSING -- no --instance given/, "the same invocation must refuse once the registry declares instances");
 });
 
-test("W1-T3596: a declared instance resolves its own container and state dir", () => {
+test("W1-T3596: a declared instance resolves its own container and state dir", (t) => {
   // The capability that did not exist before this task: site and console are addressable at all.
   // W1-T16420: a recycle needs its claude_dir to exist, and the declared ones exist only on the fleet's host. The
   // checkout copied here declares the same instances with a claude_dir that is present.
   const checkout = mkdtempSync(join(tmpdir(), "rmd-declared-instances-"));
+  t.after(() => rmSync(checkout, { recursive: true, force: true }));
   cpSync(join(REPO_ROOT, "deploy"), join(checkout, "deploy"), { recursive: true });
   mkdirSync(join(checkout, ".remudero"));
-  const present = readFileSync(REGISTRY, "utf8").replace(/^( {4}claude_dir:).*$/gm, `$1 ${checkout}`);
+  const present = INSTANCE_REGISTRY_FIXTURE.replace(/^( {4}claude_dir:).*$/gm, `$1 ${checkout}`);
   writeFileSync(join(checkout, ".remudero", "daemon-instances.yaml"), present);
   const output = (name: string): string => {
     const r = run(["--instance", name], {}, checkout);
@@ -127,7 +137,7 @@ test("W1-T3596: an undeclared instance is refused by name", () => {
 test("W1-T3596: every declared instance carries all seven required fields", () => {
   // A census, not a spot check: a registry that drops a field fails at recycle time on the host,
   // which is the worst place to discover it.
-  const text = readFileSync(REGISTRY, "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   const names = [...text.matchAll(/^ {2}([A-Za-z0-9_-]+):\s*$/gm)].map((m) => m[1]);
   // ops runs live (W1-T13700), with the same seven fields as every other row; oleyarcade joins as a
   // shadow maintenance instance (W1-T14552), wreckterra as a shadow product instance (W1-T14594), askthebot as a
@@ -155,7 +165,7 @@ test("W1-T3596: every declared instance carries all seven required fields", () =
 
 test("W1-T3596: no two instances share a container or a state dir", () => {
   // The failure this whole task exists to prevent is two names pointing at one container.
-  const text = readFileSync(REGISTRY, "utf8");
+  const text = INSTANCE_REGISTRY_FIXTURE;
   for (const field of ["container_name", "state_dir"]) {
     const values = [...text.matchAll(new RegExp(`^ {4}${field}:\\s*(\\S+)`, "gm"))].map((m) => m[1]);
     assert.equal(new Set(values).size, values.length, `${field} must be unique across instances: ${values.join(", ")}`);

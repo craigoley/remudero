@@ -2289,6 +2289,10 @@ export const PRECHECK_PATH_TRIGGERED_SUITES = [
       "scripts/list-rule-suites.mjs", "src/lib/ci-parity.ts", "src/lib/rule-suites.ts",
     ].includes(p) || isRuleSuitePath(p, readHead?.(p) ?? readBase?.(p) ?? "")),
     remedy: "register each new CI census in an actual pre-push execution path; the CI-only baseline may only shrink" },
+  { testFile: "test/rules/no-file-names-the-retired-legacy-sweeper-tool.test.ts", gitFree: true,
+    trigger: ({ changed, readHead }) => changed.some((p) => p.startsWith("deploy/") || p.startsWith("test/"))
+      && readHead?.("test/rules/no-file-names-the-retired-legacy-sweeper-tool.test.ts")?.includes("W1-T13761") === true,
+    remedy: "remove references to the retired legacy sweeper tool from deploy/ and test/" },
   { testFile: "test/rules/the-janitor-preserves-tracked-artifacts.test.ts",
     trigger: ({ changed }) => changed.some((p) => [
       "deploy/mac/remudero-janitor.sh", "deploy/workspace-retirement-guard.sh", "scripts/census-precheck.mjs",

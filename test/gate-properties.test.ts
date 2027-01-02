@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { bodyContradictsDiff, changesetClaimsDisagreeing } from "../src/lib/review.js";
 import { breMetacharsIn } from "../src/lib/task-linter.js";
 
@@ -96,11 +96,11 @@ const sevenFiles = ["a.ts", "b.ts", "c.ts", "d.ts", "e.md", "f.md", "g.md"];
 
 // ── 1. bodyContradictsDiff — the central property ────────────────────────────
 
-test("PROPERTY bodyContradictsDiff: a count claim whose subject is NOT the changeset yields silence", () => {
+test("PROPERTY bodyContradictsDiff: a count claim whose subject is NOT the changeset yields silence", async () => {
   // THE #1077 CLASS. Five real false positives had exactly this shape. A sentence counting files
   // for some other reason is not a claim about the diff, and the function's own doc requires
   // silence for anything it cannot decide.
-  fc.assert(
+  await fc.assert(
     fc.property(nonChangesetClaim, (body) => {
       assert.deepEqual(bodyContradictsDiff(body, sevenFiles), [], `fired on non-changeset prose: ${JSON.stringify(body)}`);
     }),
@@ -108,10 +108,10 @@ test("PROPERTY bodyContradictsDiff: a count claim whose subject is NOT the chang
   );
 });
 
-test("PROPERTY bodyContradictsDiff: a changeset word in an EARLIER sentence does not license a later claim", () => {
+test("PROPERTY bodyContradictsDiff: a changeset word in an EARLIER sentence does not license a later claim", async () => {
   // Anchoring looks backward only to the start of the CURRENT sentence. Scanning the whole body
   // would re-create the unanchored match, because every PR body says "changes" somewhere.
-  fc.assert(
+  await fc.assert(
     fc.property(nonChangesetClaim, fc.constantFrom(...CHANGESET_SUBJECTS), (claim, lead) => {
       const body = `${lead} seven files. ${claim}`;
       assert.deepEqual(bodyContradictsDiff(body, sevenFiles), [], `leaked across a sentence: ${JSON.stringify(body)}`);
@@ -122,10 +122,10 @@ test("PROPERTY bodyContradictsDiff: a changeset word in an EARLIER sentence does
 
 // ── 2. bodyContradictsDiff — the preservation properties ─────────────────────
 
-test("PROPERTY bodyContradictsDiff: a FALSE count claim about the changeset is still caught", () => {
+test("PROPERTY bodyContradictsDiff: a FALSE count claim about the changeset is still caught", async () => {
   // THE LOCK THAT STOPS THIS SUITE BEING WEAKENED TO NOTHING. A property suite pinning only "does
   // not fire" would pass against a function gutted to `return []`.
-  fc.assert(
+  await fc.assert(
     fc.property(changesetClaim, (body) => {
       const claimed = /\b(?:exactly|just|only|precisely)\s+(\w+)\s+files?\b/i.exec(body);
       // Only "exactly" is a recognised count form; the others are deliberately NOT claims.
@@ -147,8 +147,8 @@ test("PROPERTY bodyContradictsDiff: a FALSE count claim about the changeset is s
   );
 });
 
-test("PROPERTY bodyContradictsDiff: a TRUE count claim about the changeset stays silent", () => {
-  fc.assert(
+test("PROPERTY bodyContradictsDiff: a TRUE count claim about the changeset stays silent", async () => {
+  await fc.assert(
     fc.property(fc.constantFrom(...CHANGESET_SUBJECTS), fc.constantFrom(...TAILS), (subj, tail) => {
       const body = `${subj} exactly seven files${tail}`;
       assert.deepEqual(bodyContradictsDiff(body, sevenFiles), [], `fired on a TRUE claim: ${JSON.stringify(body)}`);
@@ -160,12 +160,12 @@ test("PROPERTY bodyContradictsDiff: a TRUE count claim about the changeset stays
 // NOTE the title deliberately avoids the two shorthand tokens themselves: a PR body citing this
 // test as a proof would otherwise carry them, and the check would evaluate them against that
 // PR's own diff — blocking it. That is not hypothetical; it is why this test is named this way.
-test("PROPERTY bodyContradictsDiff: the scope shorthands still catch an out-of-scope diff", () => {
+test("PROPERTY bodyContradictsDiff: the scope shorthands still catch an out-of-scope diff", async () => {
   // #1025's REAL SHAPE. It claimed "Data-only: no code" over a -515-line source revert that
   // silently reverted three merged PRs. Without this the suite would pin only "does not fire", and
   // someone could disable a shorthand entirely and still go green.
   const srcFile = fc.constantFrom("src/lib/x.ts", "src/run-task.ts", "test/a.test.ts");
-  fc.assert(
+  await fc.assert(
     fc.property(fc.constantFrom("Data-only: no code changes.", "This is plan-only."), srcFile, (body, f) => {
       const hits = bodyContradictsDiff(body, [f, "docs/y.md"]);
       assert.notEqual(hits.length, 0, `missed an out-of-scope claim: ${JSON.stringify(body)} over ${f}`);
@@ -194,8 +194,8 @@ const hazardText = fc
   )
   .map((p) => p.join(""));
 
-test("PROPERTY bodyContradictsDiff: never throws on arbitrary text", () => {
-  fc.assert(
+test("PROPERTY bodyContradictsDiff: never throws on arbitrary text", async () => {
+  await fc.assert(
     fc.property(hazardText, fc.array(fc.string({ maxLength: 10 }), { maxLength: 5 }), (body, files) => {
       bodyContradictsDiff(body, files);
     }),
@@ -203,7 +203,7 @@ test("PROPERTY bodyContradictsDiff: never throws on arbitrary text", () => {
   );
 });
 
-test("PROPERTY bodyContradictsDiff: every reported claim appears verbatim in the body", () => {
+test("PROPERTY bodyContradictsDiff: every reported claim appears verbatim in the body", async () => {
   // The posted status QUOTES the claim back. A fabricated or mangled claim string sends the author
   // hunting for words they never wrote — the "unexplained red" shape the message exists to avoid.
   // `plan-only`/`data-only` are the two synthesised labels and are matched case-insensitively.
@@ -222,7 +222,7 @@ test("PROPERTY bodyContradictsDiff: every reported claim appears verbatim in the
     ),
     hazardText,
   );
-  fc.assert(
+  await fc.assert(
     fc.property(claimBearing, (body) => {
       for (const c of bodyContradictsDiff(body, ["src/lib/x.ts", "docs/y.md"])) {
         assert.ok(
@@ -256,10 +256,10 @@ const CHANGESET_WORDS = ["changes", "touched", "modifications", "edits", "added"
 /** What can END a claim, leaving the token as the thing claimed absent. */
 const TERMINATORS = [",", ".", '"', ")", "", " ", "\n"] as const;
 
-test("PROPERTY bodyContradictsDiff: a no-CLAIM whose token MODIFIES a following noun stays silent", () => {
+test("PROPERTY bodyContradictsDiff: a no-CLAIM whose token MODIFIES a following noun stays silent", async () => {
   // THE FIX'S CENTRAL INVARIANT. "no code duplication" / "no src/ directory" are about duplication
   // and directories, not about the diff, and must not produce a verdict against a source-touching PR.
-  fc.assert(
+  await fc.assert(
     fc.property(fc.constantFrom(...CLAIM_TOKENS), fc.constantFrom(...HEAD_NOUNS), (tok, noun) => {
       const body = `This change introduces no ${tok} ${noun} anywhere.`;
       assert.deepEqual(
@@ -272,11 +272,11 @@ test("PROPERTY bodyContradictsDiff: a no-CLAIM whose token MODIFIES a following 
   );
 });
 
-test("PROPERTY bodyContradictsDiff: a no-CLAIM the token ENDS still fires", () => {
+test("PROPERTY bodyContradictsDiff: a no-CLAIM the token ENDS still fires", async () => {
   // PRESERVATION HALF ONE — #1025's real shape, `the body's own "data-only: no code" claim`, and
   // #974's `no code, no plan/tasks.yaml`. Punctuation or end-of-line after the token means the
   // token IS the thing claimed absent.
-  fc.assert(
+  await fc.assert(
     fc.property(fc.constantFrom("code", "src/", "src/lib"), fc.constantFrom(...TERMINATORS), (tok, term) => {
       // "Data-only:" is deliberately NOT the lead here. An earlier draft used it and the property
       // passed with the anchor MUTATED OUT, because the `data-only` shorthand fired independently
@@ -294,10 +294,10 @@ test("PROPERTY bodyContradictsDiff: a no-CLAIM the token ENDS still fires", () =
   );
 });
 
-test("PROPERTY bodyContradictsDiff: a no-CLAIM followed by a changeset word still fires", () => {
+test("PROPERTY bodyContradictsDiff: a no-CLAIM followed by a changeset word still fires", async () => {
   // PRESERVATION HALF TWO — #974's real shape, "Plan-only, no code touched". The changeset word
   // comes AFTER the token, which is exactly why #1077's backward-looking helper does not fit here.
-  fc.assert(
+  await fc.assert(
     fc.property(fc.constantFrom("code", "src/", "src/lib"), fc.constantFrom(...CHANGESET_WORDS), (tok, word) => {
       // Same discipline as above: no shorthand lead, and the assertion names the `no ` claim, so a
       // reverted anchor cannot be masked by a different predicate firing.
@@ -312,13 +312,13 @@ test("PROPERTY bodyContradictsDiff: a no-CLAIM followed by a changeset word stil
   );
 });
 
-test("PROPERTY bodyContradictsDiff: a no-CLAIM about a non-path word stays silent", () => {
+test("PROPERTY bodyContradictsDiff: a no-CLAIM about a non-path word stays silent", async () => {
   // The documented boundary: "no bugs"/"no issues" are not changeset claims. Only "code" or a
   // path-shaped token may fire, which is what keeps ordinary review prose out of the verdict.
   const plainWord = fc
     .string({ maxLength: 12 })
     .filter((w) => /^[A-Za-z]+$/.test(w) && w.toLowerCase() !== "code" && w.length > 0);
-  fc.assert(
+  await fc.assert(
     fc.property(plainWord, (w) => {
       assert.deepEqual(
         bodyContradictsDiff(`I found no ${w} worth reporting.`, ["src/lib/x.ts"]),
@@ -360,8 +360,8 @@ const patternText = fc.oneof(
     .map((a) => a.join("")),
 );
 
-test("PROPERTY breMetacharsIn: never throws on arbitrary input", () => {
-  fc.assert(
+test("PROPERTY breMetacharsIn: never throws on arbitrary input", async () => {
+  await fc.assert(
     fc.property(patternText, (p) => {
       breMetacharsIn(p);
     }),
@@ -369,11 +369,11 @@ test("PROPERTY breMetacharsIn: never throws on arbitrary input", () => {
   );
 });
 
-test("PROPERTY breMetacharsIn: escaping every metacharacter clears the block — the prescribed remedy works", () => {
+test("PROPERTY breMetacharsIn: escaping every metacharacter clears the block — the prescribed remedy works", async () => {
   // THE PAYOFF PROPERTY. The lint failure tells the author to "Escape it (\\X)". If escaping did
   // not actually clear the check, the remedy the error message prescribes would be a lie and the
   // author would be stuck with no way to satisfy a blocking gate.
-  fc.assert(
+  await fc.assert(
     fc.property(patternText, (p) => {
       const r = breMetacharsIn(applyPrescribedRemedy(p));
       assert.deepEqual(r.blocking, [], `escaping did not clear ${JSON.stringify(p)}`);
@@ -383,7 +383,7 @@ test("PROPERTY breMetacharsIn: escaping every metacharacter clears the block —
   );
 });
 
-test("PROPERTY breMetacharsIn: a pattern containing no BRE metacharacter is never blocked", () => {
+test("PROPERTY breMetacharsIn: a pattern containing no BRE metacharacter is never blocked", async () => {
   // The false-positive lock. `( ) ] { } + ? |` are ERE metacharacters, NOT BRE ones — blocking them
   // would break the call-site rule's own proofs, which are shaped `someSymbol(`.
   //
@@ -397,7 +397,7 @@ test("PROPERTY breMetacharsIn: a pattern containing no BRE metacharacter is neve
       maxLength: 20,
     })
     .map((a) => a.join(""));
-  fc.assert(
+  await fc.assert(
     fc.property(safeChars, (p) => {
       const r = breMetacharsIn(p);
       assert.deepEqual(r.blocking, [], `false block on safe pattern ${JSON.stringify(p)}`);
@@ -407,7 +407,7 @@ test("PROPERTY breMetacharsIn: a pattern containing no BRE metacharacter is neve
   );
 });
 
-test("PROPERTY breMetacharsIn: a ? is ALWAYS warn-tier and NEVER blocking, wherever it sits", () => {
+test("PROPERTY breMetacharsIn: a ? is ALWAYS warn-tier and NEVER blocking, wherever it sits", async () => {
   // The half of the false-positive lock `?` took with it when it left `safeChars`: a warning is a
   // legibility signal, and blocking it would refuse patterns that genuinely match under the
   // executor's own `grep -arn`. Nothing about position may change that.
@@ -415,7 +415,7 @@ test("PROPERTY breMetacharsIn: a ? is ALWAYS warn-tier and NEVER blocking, where
     .array(fc.constantFrom("a", "Z", "0", "_", "-", "/", ":", "(", ")", "]", "{", "}", "+", "|", " ", "?"), { maxLength: 20 })
     .map((a) => a.join(""))
     .filter((s) => s.includes("?"));
-  fc.assert(
+  await fc.assert(
     fc.property(withQ, (p) => {
       const r = breMetacharsIn(p);
       assert.deepEqual(r.blocking, [], `? must never block, but did on ${JSON.stringify(p)}`);
@@ -425,8 +425,8 @@ test("PROPERTY breMetacharsIn: a ? is ALWAYS warn-tier and NEVER blocking, where
   );
 });
 
-test("PROPERTY breMetacharsIn: results are deduplicated and the two severities never overlap", () => {
-  fc.assert(
+test("PROPERTY breMetacharsIn: results are deduplicated and the two severities never overlap", async () => {
+  await fc.assert(
     fc.property(patternText, (p) => {
       const r = breMetacharsIn(p);
       assert.equal(new Set(r.blocking).size, r.blocking.length, `blocking not deduped for ${JSON.stringify(p)}`);

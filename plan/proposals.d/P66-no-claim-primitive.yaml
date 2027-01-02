@@ -14,6 +14,8 @@
 # minutes later, and the branch merged: W1-T20416 #25869 (dispatched twice), W1-T20431 #25891, W1-T20449 #25900, W1-T20450 #25895 and W1-T20453 #25903.
 # R169: two more on 2026-12-31, in the same order. W1-T20423's branch dates from 18:20Z by its epoch, a run was dispatched at 18:54Z, and the branch
 # merged #25904. W1-T20444's dates from 19:33Z, runs were dispatched at 19:52Z and 21:22Z, and the branch merged #25916.
+# R176: two more. W1-T20655's branch dates from 20:42Z on 1 January by its epoch, a run was dispatched at 21:06Z, and the branch merged #26143. W1-T20718's dates
+# from 03:13Z on 2 January, a run was dispatched at 03:37Z, and the branch merged #26209.
 id: P66
 title: 'Two authoring lanes draw from one board with no claim primitive, so one task id is worked twice'
 status: open

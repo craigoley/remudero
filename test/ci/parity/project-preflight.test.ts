@@ -356,8 +356,9 @@ test("W1-T15863: the declared-empty row is reviewed data and registers no suite"
 });
 
 /** The argv that the gate, or another run, gives the product's own test script. */
-function testScriptArgs(dir: string, script: string, options: Parameters<typeof resolveProjectPreflight>[1]): string[] {
-  const project = resolveProjectPreflight(dir, options);
+function testScriptArgs(dir: string, script: string, options: Parameters<typeof resolveProjectPreflight>[1],
+  rows?: Parameters<typeof resolveProjectPreflight>[2]): string[] {
+  const project = resolveProjectPreflight(dir, options, rows);
   assert.equal(project.kind, "consumer", project.kind === "unavailable" ? project.reason : undefined);
   const command = project.kind === "consumer" ? project.commands.find((one) => one.name === script) : undefined;
   assert.ok(command, `${script} is among the commands`);
@@ -418,4 +419,36 @@ test("W1-T20693 criterion 3: every other run keeps the whole suite", (t) => {
 test("W1-T20693 criterion 4: a product without the field is unchanged", (t) => {
   const f = branched(t, "wreckterra");
   assert.deepEqual(resolveProjectPreflight(f.dir, { light: true }), resolveProjectPreflight(f.dir));
+});
+
+const LIGHT = ["--", "--changed=origin/main"];
+
+/** The reviewed rows, with the wreckterra row narrowing both its test and its coverage script. Memory only. */
+function rowsNarrowingCoverage() {
+  const file = JSON.parse(readFileSync(join(REPO_ROOT, "contracts/target-profiles.json"), "utf8"));
+  const row = file.targets.find((one: { owner: string; repo: string }) => one.owner === "craigoley" && one.repo === "wreckterra");
+  row.preflight.lightArgs = { test: LIGHT, "test:coverage": LIGHT };
+  return parseTargetProfiles(JSON.stringify(file));
+}
+
+test("W1-T20741 criterion 1: a supplied profile row list decides the light arguments of that call", (t) => {
+  const f = branched(t, "wreckterra");
+  assert.deepEqual(testScriptArgs(f.dir, "test", { light: true }, rowsNarrowingCoverage()), ["run", "test", ...LIGHT]);
+  assert.deepEqual(testScriptArgs(f.dir, "test", { light: true }), ["run", "test"], "the next call reads the reviewed contract");
+});
+
+test("W1-T20741 criterion 2: a coverage run under the light flag keeps the whole suite when its profile narrows the coverage script", (t) => {
+  const f = branched(t, "wreckterra");
+  const rows = rowsNarrowingCoverage();
+  assert.deepEqual(testScriptArgs(f.dir, "test", { light: true }, rows), ["run", "test", ...LIGHT], "the control reads the supplied rows");
+  for (const options of [{ coverage: true, light: true }, { ciParity: true, light: true }]) {
+    assert.deepEqual(testScriptArgs(f.dir, "test:coverage", options, rows), ["run", "test:coverage"], JSON.stringify(options));
+  }
+});
+
+test("W1-T20741 criterion 3: a call with no profile rows still reads the reviewed contract", (t) => {
+  const f = branched(t, "wreckterra");
+  assert.deepEqual(testScriptArgs(f.dir, "test", { light: true }), ["run", "test"]);
+  assert.deepEqual(testScriptArgs(f.dir, "test:coverage", { coverage: true, light: true }), ["run", "test:coverage"]);
+  assert.deepEqual(resolveProjectPreflight(f.dir, { light: true }), resolveProjectPreflight(f.dir, { light: true }, undefined));
 });

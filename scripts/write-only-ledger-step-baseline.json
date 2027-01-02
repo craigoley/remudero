@@ -1413,6 +1413,7 @@
     "implement.docs_index_regeneration_failed": "W1-T16629: the harness could not regenerate docs/docs-index.json for a worker commit, so the commit lands without it and docs-index-check decides on the PR; this row names the generator failure for the operator and nothing reads it.",
     "implement.harness_commit_rewound": "W1-T9741: an external-data stop rewinds pre-gate harness commits while leaving edits in the worktree; the stop uses the kept branch state, and nothing reads this audit row.",
     "implement.self_check": "W1-T15527: one evidence row per pre-open reviewer self-check on an implement build (state, uncleared criteria, duration); W1-T15529 will read the durations for the self-check bound.",
+    "implement.unpublished_commits_joined": "W1-T20718: says that a refused history was joined into one commit, with both heads; the scan of the push decides, not this row.",
     "inbox.draft_outbox_flush_deferred": "2026-11-29: the draft rung met a busy registry lock while flushing an earlier pass's receipts; they stay in the outbox for the next pass, so nothing re-reads the row.",
     "inbox.drafts_prune_deferred": "2026-11-28: the receipt that the draft rung's orphan prune met a busy proposal registry lock and left the prune to the next pass; the rung goes on drafting, so nothing decides on the row.",
     "inbox.gardener_record_listed": "W1-T13480: one row per ask on the first list of asks to close by their tasks' records. A person compares the list with the open asks during the day before any closes; no code acts on it.",

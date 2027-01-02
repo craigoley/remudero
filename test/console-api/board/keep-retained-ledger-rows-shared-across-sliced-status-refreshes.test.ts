@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { appendFileSync, mkdirSync, renameSync, rmSync, statSync, utimesSync, writeFileSync } from "node:fs";
+import { createRequire } from "node:module";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+import { readLiveLedgerRows } from "#src/lib/live-ledger-tail.js";
 import { createLedgerLinesReader, readLedgerLines, type LedgerLines } from "#src/lib/status.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
@@ -46,7 +51,29 @@ test("W1-T20695 criterion 1: an append refresh shares the retained prefix and re
   assert.deepEqual(second, readLedgerLines(ledger.path));
 });
 
-test("W1-T20695 criterion 2: snapshot contents and caller isolation are preserved", (t) => {
+// The compiler checks this function. The test never executes the attempted writes.
+type Row = ReturnType<ReturnType<typeof createLedgerLinesReader>>[number];
+type Detail = Extract<Row["detail"], Record<string, unknown>>;
+function rejectedMutations(detail: Detail, items: Extract<Detail["items"], readonly unknown[]>) {
+  const original = detail.items;
+  const [first] = items;
+  // @ts-expect-error A nested row object has a readonly index signature.
+  detail.items = original;
+  // @ts-expect-error A nested row array has a readonly index signature.
+  items[0] = first;
+}
+
+test("W1-T20740 criterion 1: nested ledger row values are typed readonly", () => {
+  const compiler = join(dirname(createRequire(import.meta.url).resolve("typescript/package.json")), "bin", "tsc");
+  const checked = spawnSync(process.execPath, [
+    compiler, "--ignoreConfig", "--noEmit", "--strict", "--skipLibCheck", "--esModuleInterop", "--resolveJsonModule",
+    "--module", "nodenext", "--target", "ES2022", "--lib", "ES2023,DOM", fileURLToPath(import.meta.url),
+  ], { encoding: "utf8", timeout: 60_000 });
+  assert.ifError(checked.error);
+  assert.equal(checked.status, 0, checked.stdout + checked.stderr);
+});
+
+test("W1-T20740 criterion 2: ledger snapshots remain deeply immutable and isolated", (t) => {
   t.mock.method(console, "error", () => {});
   const ledger = writeLedger([{ n: 1, detail: { values: ["original"] } }], { scope: t });
   const read = createLedgerLinesReader(ledger.path);
@@ -115,4 +142,78 @@ test("W1-T20695 criterion 2: snapshot contents and caller isolation are preserve
   utimesSync(ledger.path, stamp.atime, new Date(stamp.mtimeMs - 1000));
   same(0);
   assert.deepEqual(pending.map(row => row.n), [1, 2]);
+});
+
+function assertTornCount(path: string, read: ReturnType<typeof createLedgerLinesReader>, torn: number) {
+  const incremental = read();
+  // ledger-read-intent: live
+  const shared = readLedgerLines(path);
+  // ledger-read-intent: live
+  const whole = readLedgerLines(path, undefined, () => {});
+  assert.deepEqual([incremental.torn, shared.torn, whole.torn], [torn, torn, torn]);
+  return { incremental, shared };
+}
+
+test("W1-T20747 criterion 1: a warm shared read counts an in-flight partial line as torn like a whole-file read", (t) => {
+  t.mock.method(console, "error", () => {});
+  const ledger = writeLedger([{ n: 1 }], { scope: t });
+  readLiveLedgerRows(ledger.path);
+  // ledger-read-intent: live
+  const read = createLedgerLinesReader(ledger.path);
+
+  appendFileSync(ledger.path, '{"n":');
+  assertTornCount(ledger.path, read, 1);
+  assertTornCount(ledger.path, read, 1);
+});
+
+test("W1-T20747 criterion 2: a complete torn line is counted once across warm and whole-file reads", (t) => {
+  t.mock.method(console, "error", () => {});
+  const ledger = writeLedger([{ n: 1 }], { scope: t });
+  readLiveLedgerRows(ledger.path);
+  // ledger-read-intent: live
+  const read = createLedgerLinesReader(ledger.path);
+
+  appendFileSync(ledger.path, '{"n":');
+  const pending = assertTornCount(ledger.path, read, 1);
+  appendFileSync(ledger.path, "\n");
+  assertTornCount(ledger.path, read, 1);
+  assertTornCount(ledger.path, read, 1);
+  ledger.append([{ n: 2 }]);
+  assertTornCount(ledger.path, read, 1);
+  assert.equal(pending.incremental.torn, 1);
+});
+
+test("W1-T20747 criterion 3: completing an in-flight line leaves torn at the complete torn lines alone", (t) => {
+  t.mock.method(console, "error", () => {});
+  const ledger = writeLedger([{ n: 1 }], { scope: t });
+  readLiveLedgerRows(ledger.path);
+  // ledger-read-intent: live
+  const read = createLedgerLinesReader(ledger.path);
+
+  appendFileSync(ledger.path, 'broken\n{"n":');
+  const pending = assertTornCount(ledger.path, read, 2);
+  appendFileSync(ledger.path, "2}\n");
+  const { incremental, shared } = assertTornCount(ledger.path, read, 1);
+  assert.deepEqual([...incremental], [{ n: 1 }, { n: 2 }]);
+  assert.deepEqual(shared, [{ n: 1 }, { n: 2 }]);
+  assertTornCount(ledger.path, read, 1);
+  assert.equal(pending.incremental.torn, 2);
+});
+
+test("W1-T20747 criterion 4: a warm read over no new bytes returns the shared row objects", (t) => {
+  t.mock.method(console, "error", () => {});
+  const ledger = writeLedger([{ n: 1 }, { n: 2 }], { scope: t });
+  readLiveLedgerRows(ledger.path);
+  // ledger-read-intent: live
+  const read = createLedgerLinesReader(ledger.path);
+
+  appendFileSync(ledger.path, '{"n":');
+  const kept = readLiveLedgerRows(ledger.path);
+  const { incremental, shared } = assertTornCount(ledger.path, read, 1);
+  assert.equal(incremental.length, kept.length);
+  assert.equal(shared.length, kept.length);
+  for (const [i, row] of kept.entries()) {
+    assert.equal(incremental[i], row);
+    assert.equal(shared[i], row);
+  }
 });

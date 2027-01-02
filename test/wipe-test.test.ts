@@ -664,7 +664,31 @@ test("W1-T20542 criterion 1: resolveWipeTestArmOrder is not exported", async () 
   assert.equal(Object.hasOwn(wipeTest, "resolveWipeTestArmOrder"), false);
 });
 
-test("W1-T20542 criterion 2: wipe-test dispatch alternates arm order by pair index; W1-T18180 criterion 6: the dispatch order is unchanged for every pair index", async (t) => {
+test("W1-T20725 criterion 1: the restored dispatch order with an injected pair index is unchanged for indexes 0 through 7", async (t) => {
+  const root = tmpLedgerDir();
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  for (let pairIndex = 0; pairIndex < 8; pairIndex++) {
+    const dispatched: string[] = [];
+    const deps = armStatusDeps(root, root, async (taskId, opts) => {
+      dispatched.push(opts.maskLearnings ? "B" : "A");
+      opts.onArmWorktreeProvisioned!(root);
+      return realRunResult({ taskId });
+    });
+    deps.pairIndex = pairIndex;
+    deps.runId = `WIPETEST-injected-order-${pairIndex}`;
+    deps.gitStatusFn = () => ({ headSha: "abc", entries: [] });
+    assert.equal((await runWipeTestPair({ id: "wt-status" }, "learnings", deps)).status, "measured");
+    const expected = pairIndex % 2 === 0 ? ["A", "B"] : ["B", "A"];
+    assert.deepEqual(dispatched, expected);
+    const rows = readLedgerLines(deps.ledgerPath!).filter(
+      (row) => row.run_id === deps.runId && row.step === "wipetest.arm_git_status",
+    );
+    assert.equal(rows.length, 6);
+    assert.deepEqual(rows.map((row) => row.arm), expected.flatMap((arm) => [arm, arm, arm]));
+  }
+});
+
+test("W1-T20725 criterion 2: the production path derives the pair index from the ledger and alternates arm order", async (t) => {
   const root = tmpLedgerDir();
   t.after(() => rmSync(root, { recursive: true, force: true }));
   for (let pairIndex = 0; pairIndex < 8; pairIndex++) {

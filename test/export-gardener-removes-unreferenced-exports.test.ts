@@ -95,3 +95,8 @@ test("DRAFT_ACCOUNT_STEPS is not exported from draft-account", async () => {
   const module = await import("#src/lib/draft-account.js");
   assert.equal(Object.hasOwn(module, "DRAFT_ACCOUNT_STEPS"), false);
 });
+
+test("worktreeIsStillClean is not exported from worker", async () => {
+  const module = await import("#src/lib/worker.js");
+  assert.equal(Object.hasOwn(module, "worktreeIsStillClean"), false);
+});

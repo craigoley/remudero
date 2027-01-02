@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { after, before, test } from "node:test";
@@ -23,6 +23,7 @@ import { ghShim, type GhShimRoute } from "#test/helpers/gh-shim.js";
 import { gitRepo, GIT_REPO_FIXTURE_IDENTITY, type GitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { INSTANCE_REGISTRY_FIXTURE } from "#test/helpers/registry-fixtures.js";
 
 // W1-T4706. W1-T4700 routed the SINGLE approve through `fileRatificationDraft` (the stamp and repo
 // re-check, and a PR body naming only the paths written). The BATCH lane still wrote through the
@@ -178,7 +179,7 @@ async function drive(opts: {
   // W1-T9039: the push floor's call-site check reads the worktree, so the modules the drafts edit exist.
   for (const module of ["ledger.ts", "relint.ts"]) writeFileSync(join(seed.dir, "src", "lib", module), "");
   // The repo rule's names come from the checkout's own fleet registry, as they do in production.
-  copyFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), join(seed.dir, ".remudero", "daemon-instances.yaml"));
+  writeFileSync(join(seed.dir, ".remudero", "daemon-instances.yaml"), INSTANCE_REGISTRY_FIXTURE);
   seed.git("add", "-A");
   seed.git("commit", "--quiet", "-m", "chore: seed plan");
   seed.addRemote("origin", origin.dir);

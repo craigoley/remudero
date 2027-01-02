@@ -135,13 +135,15 @@
   },
   "devDependencies": {
     "@axe-core/playwright": "^4.14.1",
+    "@babel/parser": "^7.29.8",
+    "@babel/types": "^7.29.8",
     "@commitlint/cli": "^21.3.0",
     "@commitlint/config-conventional": "^21.2.0",
-    "@stryker-mutator/core": "^9.6.1",
+    "@stryker-mutator/core": "^10.1.1",
     "@types/node": "^24.19.1",
     "commit-and-tag-version": "^13.6.3",
     "dependency-cruiser": "18.9.1",
-    "fast-check": "^4.11.0",
+    "fast-check": "^5.0.1",
     "jscpd": "^5.5.0"
   },
   "_dependencyRationale": {

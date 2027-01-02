@@ -315,8 +315,7 @@ export interface StatusProjection {
   workerState?: WorkerState;
   /** `ts` of the row that moved the run INTO its current `workerState`. Present ONLY while that state is quiet. */
   workerStateSince?: string;
-  /** Structured worker telemetry from the bounded `worker.activity` ledger rows. Present only
-   *  while the current run is in flight, just like `phase` and `workerState`. */
+  /** Bounded `worker.activity` telemetry for the current in-flight run only. */
   workerTelemetry?: WorkerTelemetry;
   /** W1-T1240: open-PR-only liveness, without heartbeat/lock, means "NOT EVIDENCED", never "dead".
    *  Trap: W1-T314 showed `running, 10h25m, $27.75` ten hours after refusal. */
@@ -331,8 +330,7 @@ export interface StatusProjection {
   independentFailureBlocked?: true;
   /** When the clock alone may lift that block; absent once only new evidence can. */
   independentFailureRetryAtMs?: number;
-  /** W1-T17685: why no merge lifts that block: two PR opens in a row were refused on the same proof, so only a change to
-   *  the task's record can. */
+  /** W1-T17685: two consecutive refusals on the same proof require a task-record change to lift the block. */
   independentFailureHold?: "identical-refusal";
   categorizedRefusalRejoin?: CategorizedRefusalRejoin;
   /** W1-T7533: a `failed`/`no_pr` latch released because its evidence changed and its back-off elapsed. */
@@ -918,7 +916,7 @@ export function isSinglePathCredited(store: CreditStore, taskId: string): boolea
 }
 
 /** W1-T206: read-only shared rows; non-enumerable metadata preserves plain-array `assert.deepEqual` compatibility. */
-export type LedgerLines = Array<Readonly<Record<string, unknown>>> & {
+export type LedgerLines<Row extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>> = Row[] & {
   /** Count of unparseable/torn lines dropped THIS read (0 when every line parsed clean). */
   readonly torn: number;
   /**
@@ -931,10 +929,10 @@ export type LedgerLines = Array<Readonly<Record<string, unknown>>> & {
 };
 
 /** Attach per-read metadata to {@link LedgerLines} without changing consumers' array shape. */
-function withReadMeta(out: Array<Record<string, unknown>>, torn: number, present: boolean): LedgerLines {
+function withReadMeta<Row extends Readonly<Record<string, unknown>>>(out: Row[], torn: number, present: boolean): LedgerLines<Row> {
   Object.defineProperty(out, "torn", { value: torn, enumerable: false, configurable: true });
   Object.defineProperty(out, "present", { value: present, enumerable: false, configurable: true });
-  return out as LedgerLines;
+  return out as LedgerLines<Row>;
 }
 
 /** Read a week of rotations ({@link readLedgerUnionBounded}); file counts cannot bound time coverage.
@@ -988,9 +986,8 @@ export function readMergeCreditedTaskIds(
   // ledger-read-intent: live — this function's own seed, extended with rotations below.
   const live = opts.readLive ? opts.readLive(path) : readLedgerLines(path, ledgerFs);
   const fsDeps = statusLedgerUnionFsDeps(ledgerFs, opts);
-  // A rotation is written once, so its credit rows are parsed once and answered from a memo; an unmemoized or changed rotation is parsed
-  // inline, exactly as before. Each open PR's resequence check (buildOpenPrViews) used to re-parse the whole corpus per PR. Its own memo,
-  // not the async scan's: a memo this warmed would let that scan skip the load that gives the event loop its turn.
+  // Use a separate memo for synchronous resequence checks so the async scan still yields while loading rotations.
+  // Parse uncached or changed rotations inline.
   const pass = syncCreditScanMemo.pass({ parseMissing: true });
   const read = readLedgerUnionRecordsSync(
     dirname(path),
@@ -1008,13 +1005,11 @@ export function readMergeCreditedTaskIds(
     },
     fsDeps,
   );
-  // Pruning keeps only the rotations this pass touched, so prune only after a walk that touched every
-  // listed rotation: never after an early stop or a cap, and never over an injected directory listing.
+  // Prune only after a complete walk of the real directory, without an early stop or a binding cap.
   if (opts.rotationRecords === undefined && fsDeps === undefined && !done() && (cap === undefined || read.archiveCount <= cap)) pass.complete();
   // `complete: false` means candidates are unresolved: new merges nothing has credited yet, or ids a cap hid.
   const complete = wanted.size === 0 ? true : outstanding <= 0;
-  // W1-T3019: `budgetExhausted` separates "a CAP hid files we never opened" (absence UNPROVEN) from "the
-  // CORPUS ran out" (every file opened, absence PROVEN). With no cap nothing is hidden, so it is false.
+  // W1-T3019: only rotations hidden by the cap leave absence unproven.
   const hidden = cap !== undefined && read.archiveCount > cap;
   return { credited, filesRead: read.filesRead, complete, budgetExhausted: !complete && hidden };
 }
@@ -1083,10 +1078,8 @@ export async function readMergeCreditedTaskIdsAsync(
   };
 }
 
-/** The ledger union a RENDERING surface needs: the live file plus dated rotations, NEWEST FIRST, stopping at
- *  `satisfied` or the end of {@link STATUS_BOARD_WINDOW_MS}. IT RETURNS EVERY LINE UNFILTERED, since the board matches
- *  some steps BY PREFIX. Why: `daemon.summary` had 0 live rows against 524 in rotations, so `rmd status`
- *  reported "no cycle recorded" on a host with 524 cycles */
+/** Read live rows and dated rotations newest first, bounded by `satisfied` and {@link STATUS_BOARD_WINDOW_MS}.
+ *  The default keeps all steps because the board matches some by prefix. */
 export function readLedgerUnionBounded(
   path: string,
   opts: {
@@ -1203,17 +1196,21 @@ export function readLedgerLines(
 }
 
 type LedgerRow = Record<string, unknown>;
+type FrozenLedgerValue = string | number | boolean | null | FrozenLedgerRow | readonly FrozenLedgerValue[];
+interface FrozenLedgerRow {
+  readonly [key: string]: FrozenLedgerValue | undefined;
+}
 const arrayIterator = Array.prototype[Symbol.iterator];
 const arrayFilter = Array.prototype.filter;
 const arrayFlatMap = Array.prototype.flatMap;
 
 /** Pin an append-only prefix and a tentative last row. Materialize the array only if the caller edits it. */
-function retainedLedgerSnapshot(rows: LedgerRow[], pending: LedgerRow | undefined, torn: number, present: boolean): LedgerLines {
-  let retained: LedgerRow[] | undefined = rows;
+function retainedLedgerSnapshot(rows: readonly LedgerRow[], pending: LedgerRow | undefined, torn: number, present: boolean): LedgerLines<FrozenLedgerRow> {
+  let retained: readonly LedgerRow[] | undefined = rows;
   const prefixLength = rows.length;
   const length = prefixLength + Number(pending !== undefined);
-  const out = withReadMeta([], torn, present);
-  const rowAt = (index: number) => index === prefixLength ? pending! : retained![index]!;
+  const out = withReadMeta<FrozenLedgerRow>([], torn, present);
+  const rowAt = (index: number) => freezeLedgerRow(index === prefixLength ? pending! : retained![index]!);
   const indexOf = (key: string | symbol): number => {
     if (typeof key !== "string") return -1;
     const i = Number(key);
@@ -1225,7 +1222,7 @@ function retainedLedgerSnapshot(rows: LedgerRow[], pending: LedgerRow | undefine
     retained = undefined;
   }
   // Inbox scans and filters the whole snapshot. Use the backing rows directly for those traversals.
-  function* iterate(this: LedgerLines) {
+  function* iterate(this: LedgerLines<FrozenLedgerRow>) {
     if (this !== snapshot) {
       yield* arrayIterator.call(this);
       return;
@@ -1234,21 +1231,21 @@ function retainedLedgerSnapshot(rows: LedgerRow[], pending: LedgerRow | undefine
       yield retained === undefined ? out[i] : rowAt(i);
     }
   }
-  function visit(callback: (row: LedgerRow, index: number, lines: LedgerLines) => void): void {
+  function visit(callback: (row: FrozenLedgerRow, index: number, lines: LedgerLines<FrozenLedgerRow>) => void): void {
     for (let i = 0; i < length; i++) {
       if (retained !== undefined) callback(rowAt(i), i, snapshot);
       else if (i in out) callback(out[i]!, i, snapshot);
     }
   }
-  function filter(this: LedgerLines, accept: (row: LedgerRow, index: number, lines: LedgerLines) => unknown, receiver?: unknown): LedgerRow[] {
+  function filter(this: LedgerLines<FrozenLedgerRow>, accept: (row: FrozenLedgerRow, index: number, lines: LedgerLines<FrozenLedgerRow>) => unknown, receiver?: unknown): FrozenLedgerRow[] {
     if (this !== snapshot || retained === undefined || typeof accept !== "function") {
       return Reflect.apply(arrayFilter, this, [accept, receiver]);
     }
-    const result: LedgerRow[] = [];
+    const result: FrozenLedgerRow[] = [];
     visit((row, index, lines) => { if (Reflect.apply(accept, receiver, [row, index, lines])) result.push(row); });
     return result;
   }
-  function flatMap<T>(this: LedgerLines, map: (row: LedgerRow, index: number, lines: LedgerLines) => T | readonly T[], receiver?: unknown): T[] {
+  function flatMap<T>(this: LedgerLines<FrozenLedgerRow>, map: (row: FrozenLedgerRow, index: number, lines: LedgerLines<FrozenLedgerRow>) => T | readonly T[], receiver?: unknown): T[] {
     if (this !== snapshot || retained === undefined || typeof map !== "function") {
       return Reflect.apply(arrayFlatMap, this, [map, receiver]);
     }
@@ -1317,7 +1314,8 @@ function retainedLedgerSnapshot(rows: LedgerRow[], pending: LedgerRow | undefine
 }
 
 // Parsed JSON is shared across snapshots. Freeze nested values as well as the row itself.
-function freezeLedgerRow(row: LedgerRow): LedgerRow {
+function freezeLedgerRow(row: LedgerRow): FrozenLedgerRow {
+  if (Object.isFrozen(row)) return row as FrozenLedgerRow;
   const objects: object[] = row !== null && typeof row === "object" ? [row] : [];
   while (objects.length > 0) {
     const object = objects.pop()!;
@@ -1326,7 +1324,7 @@ function freezeLedgerRow(row: LedgerRow): LedgerRow {
       if (value !== null && typeof value === "object") objects.push(value);
     }
   }
-  return row;
+  return row as FrozenLedgerRow;
 }
 
 interface StatusLedgerTail {
@@ -1400,10 +1398,15 @@ function advanceStatusLedger(path: string, fd: number, stat: fs.Stats, held: Sta
     anchor: Buffer.from(bytes.subarray(next - start - guard, next - start)) };
 }
 
-/** Stable live-file snapshots share their retained prefix until the file is replaced or rewritten. */
-export function createLedgerLinesReader(path: string): () => LedgerLines {
+/** Reuse the shared live rows where available; otherwise retain a private prefix across reads. */
+export function createLedgerLinesReader(path: string): () => LedgerLines<FrozenLedgerRow> {
   let held: StatusLedgerTail | undefined;
   return () => {
+    const kept = keptLiveLedgerRows(path);
+    if (kept !== undefined) {
+      held = undefined;
+      return retainedLedgerSnapshot(kept.rows, undefined, kept.torn, fs.existsSync(path));
+    }
     let fd: number | undefined;
     try {
       fd = fs.openSync(path, "r");
@@ -3350,21 +3353,17 @@ interface RunState {
   /** W1-T944: the newest worker-state row's state for THIS run, reset to `undefined` on every fresh {@link
    *  LANE_START_STEPS} entry exactly like `phase` resets — an earlier run's state must never leak forward. */
   workerState?: WorkerState;
-  /** `ts` of the ledger row that set {@link workerState}. Such a row is only ever appended ON a transition
-   *  (run-task.ts's `buildWorkerStateSensor`), so the row's own `ts` IS the transition time. */
+  /** Transition time for {@link workerState}: `buildWorkerStateSensor` only appends on transitions. */
   workerStateSince?: string;
   workerTelemetry?: WorkerTelemetry;
 }
 
-/** The ledger step a `worker.state` transition rides — run-task.ts's own constant, mirrored here as a literal
- *  rather than imported, because run-task.ts imports FROM this module and the reverse would be circular, the
- *  same way {@link LANE_START_STEPS} mirrors its other step literals. */
+/** Mirror the step literal here, as in {@link LANE_START_STEPS}, to avoid a cycle with run-task.ts. */
 const WORKER_STATE_STEP = "worker.state";
 /** A read model's one row per run standing for its `worker.activity` rows (`run_worker`): derived exactly as one of them. */
 export const WORKER_ACTIVITY_STAND_IN_STEP = "read_model.run_worker";
 
-/** Type guard for a `worker.state` ledger row's `state` field — a malformed value is simply ignored, so this
- *  run's `workerState` stays whatever it was rather than becoming a garbage fourth value. */
+/** Ignore malformed states and keep the run's last valid worker state. */
 function isWorkerState(value: unknown): value is WorkerState {
   return value === "working" || value === "tool-executing" || value === "quiet";
 }
@@ -3425,9 +3424,7 @@ const LANE_TERMINAL_STEPS: ReadonlySet<string> = new Set([
   "triage.error",
 ]);
 
-/** The cold fix rung runs under its caller's run_id, not the task run's. Its task_id is deliberately
- *  preserved, so allow only that fix invocation's own rows to extend liveness after fix.dispatch;
- *  a later sweep/automerge/review row naming the same task is not evidence that the worker lived. */
+/** After fix.dispatch, only rows for that cold fix invocation's run ID extend liveness. A shared task ID is insufficient. */
 export const FIX_LANE_TERMINAL_STEPS: ReadonlySet<string> = new Set([
   "fix.done",
   "fix.resolved",
@@ -3458,10 +3455,7 @@ function deriveRunState(
   let workerTelemetry: WorkerTelemetry | undefined;
   for (const line of indexedTaskRows(lines, taskId, index)) {
     if (line.task_id !== taskId) continue;
-    // Read into a bare local BEFORE the typeof guard, never inline off the property access: the rotation test's
-    // consumer scan greps every consumer file's raw TEXT, comments included, for a property-access equality
-    // check quoting a literal, and is not fussy about WHICH literal follows. Same reason the lane tables are
-    // Set-membership checks rather than case labels: this function's reads are display-only.
+    // Guard a local and use Set membership so the rotation test's raw-text scan skips these display-only reads.
     const rawStep = line.step;
     const step = typeof rawStep === "string" ? rawStep : undefined;
     if (step !== undefined && LANE_START_STEPS.has(step)) {
@@ -3471,8 +3465,7 @@ function deriveRunState(
       phase = "recon";
       startedAt = typeof line.ts === "string" ? line.ts : undefined;
       if (typeof line.ts === "string") lastActivityTs = line.ts;
-      // W1-T944: a fresh run.start resets worker.state exactly like phase resets to "recon" — an earlier run's
-      // last-observed liveness must never leak into a later run's row.
+      // W1-T944: reset worker state at each run start so old liveness evidence cannot carry over.
       workerState = undefined;
       workerStateSince = undefined;
       const mount = line.mount;
@@ -3502,8 +3495,7 @@ function deriveRunState(
       activeFixRunId = undefined;
       continue;
     }
-    // W1-T944: a worker-state row is only appended ON A TRANSITION, so its own `ts` doubles as the transition
-    // time. The comparison reads the bare local, for the harvesting reason above.
+    // W1-T944: worker-state rows timestamp transitions. Compare the local for the consumer scan above.
     if (step === WORKER_STATE_STEP) {
       if (!isOwnRunActivity) continue;
       const rawState = line.state;
@@ -3612,8 +3604,7 @@ export function latestEscalationLine(
 ): { issueUrl?: string; escalationClass?: string; openedAt?: string } | undefined {
   let latest: Record<string, unknown> | undefined;
   let latestSeq = 0;
-  // W1-T13840: only these steps decide the answer, so an index that can hand over just them is asked for just them
-  // (core's DAEMON id names 706,926 fact rows, 358 MB, read in full on every build before this).
+  // W1-T13840: ask the index for escalation steps only. A full DAEMON scan read 358 MB on every build.
   const signals = index !== undefined && index.rows === lines && index.byTaskSteps !== undefined
     ? index.byTaskSteps.get(taskId, ESCALATION_SIGNAL_STEPS) : indexedTaskRows(lines, taskId, index);
   const appendSequenceOf = index?.rows === lines ? index.appendSequenceOf : undefined;
@@ -4100,7 +4091,10 @@ export function independentFailureLatch(
         receiptRecorded: releasedRuns.has(failureLatch.runId), evidence: "provider_recovered", provider,
         recoveredAt: recovered.ts, recoveredTaskId: recovered.taskId, recoveredStep: recovered.step } };
     }
-    const seenRevision = revisionByRun.get(failureLatch.runId);
+    // W1-T20722: the live log keeps the newest 200 verdicts, about one day of them, so a hold can outlive its run's own. The refusal row
+    // carries the same revision and is kept for a week or more.
+    const seenRevision = revisionByRun.get(failureLatch.runId) ??
+      (refusedOpen?.run_id === failureLatch.runId ? refusedOpen.pre_dispatch_contract_revision : undefined);
     const revision = (): string | undefined =>
       typeof currentContractRevision === "function" ? currentContractRevision() : currentContractRevision;
     if (scopeGranted(scopeAskedByRun.get(failureLatch.runId), declaredFiles ?? []) &&
@@ -5443,9 +5437,7 @@ const issueSeedRows = (seed: ReadonlyMap<string, BoardIssueRest> | undefined): B
 
 const BOARD_PREWARM_WORKER_KIND = "remudero-board-prewarm-walk" as const;
 
-/** What the main thread hands the worker — plain data only, per `workerData`'s structured-clone contract. The
- *  `known` values are what the delta walks stop against; they clone structurally, so the worker's copy is a
- *  snapshot, never a live handle into this process's memory. */
+/** Structured-cloneable worker input. The delta walk stops against a snapshot of `known`. */
 interface PrewarmWorkerRequest {
   kind: typeof BOARD_PREWARM_WORKER_KIND;
   owner: string;
@@ -5467,8 +5459,7 @@ function isPrewarmWorkerRequest(v: unknown): v is PrewarmWorkerRequest {
   return !!v && typeof v === "object" && (v as { kind?: unknown }).kind === BOARD_PREWARM_WORKER_KIND;
 }
 
-/** One channel's outcome, classified exactly like `attemptFetch`'s own catch (same {@link classifyGhFailure}),
- *  so a worker-side failure reads identically to a synchronous one. */
+/** One channel's outcome, classified by {@link classifyGhFailure} on either thread. */
 type PrewarmChannelOutcome<T> =
   | { ok: true; rows: T[]; truncated: boolean; bytes: number; calls: number; mode: "full" | "delta" }
   | { ok: false; reason: GhFailureReason; message: string };
@@ -5484,8 +5475,7 @@ interface PrewarmWorkerResponse {
   calls?: number;
 }
 
-/** Runs one channel's fetch inside the worker and NEVER throws out of this function — a failure becomes data in
- *  the response, mirroring W1-T181's "the catch classifies and marks, it never propagates". */
+/** W1-T181: report channel failures in the worker response so they cannot escape the fetch. */
 function prewarmRunChannel<T, R extends { rows: T[]; truncated: boolean; calls: number; mode: "full" | "delta" }>(
   fetch: () => R,
   bytes: () => number,
@@ -5503,8 +5493,7 @@ function prewarmRunChannel<T, R extends { rows: T[]; truncated: boolean; calls: 
   }
 }
 
-/** W1-T18482: the closed walk against the held rows' stamps. A delta answers ONLY the rows it read, never the held ones:
- *  a reply with every closed PR was a second copy of the board in the main heap after each refresh. */
+/** W1-T18482: return only changed closed rows so the reply does not duplicate the held board in memory. */
 function closedRowsRead(req: PrewarmWorkerRequest, fetchJson: (args: string[]) => unknown): BoardFetchResult {
   const known = new Map([...(req.knownClosed ?? [])].map(([number, updatedAt]) => [number, { number, updatedAt } as BoardPrRest]));
   const fetched = fetchBoardPrsRest(req.owner, req.repo, fetchJson, known, "closed");
@@ -5519,13 +5508,10 @@ function withHeldClosed(outcome: PrewarmChannelOutcome<BoardPrRest>, held: Reado
   return { ...outcome, rows: [...rows.values()] };
 }
 
-/** THE WALK ITSELF — one channel set, run synchronously wherever it is CALLED FROM. Factored out of the worker
- *  branch so it has exactly ONE body: the worker calls it in the spawned thread, and the spawn-failure fallback
- *  calls it on the main thread, which keeps that fallback binary-aware and gives every line real coverage. */
+/** Share the binary-aware walk between the worker thread and the synchronous spawn-failure fallback. */
 function runPrewarmChannelsSync(req: PrewarmWorkerRequest): PrewarmWorkerResponse {
   if (!isMainThread && req.budget !== undefined) configureGithubInstallationBudget(installationBudgetForThread(req.budget, systemClock));
-  // Its OWN pacer, not the main thread's module-scoped default — a `Worker` has its own heap, so the two cannot share one gap-tracking
-  // object. Priced, not hidden: a narrower rate-limit exposure, worth a follow-up, never a reason to keep the walk on the serving thread.
+  // The worker's separate heap requires its own pacer, so pacing cannot span the two threads.
   const walkPacer = createGhCallPacer(isTestRunner() ? { sleepSync: () => {} } : {});
   const runSync = (args: string[]): string =>
     ghExecFile(req.ghBin, args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 26, timeout: GH_CALL_TIMEOUT_MS });
@@ -5620,31 +5606,24 @@ export function buildBatchedGithub(
     ttlMs?: number;
     now?: () => number;
     fetchAll?: () => BatchedPr[];
-    /** INJECTABLE stand-in for the raw PR-list invocation (W1-T181, mirroring {@link ghGateway}'s seam). Tests
-     *  inject a fake returning a large seeded JSON string, or one throwing a classified-failure-shaped error —
-     *  without shelling out, and without bypassing the default's parse and byte-size-log wrapper. */
+    /** W1-T181: replace the raw PR-list call while retaining parsing and byte-size logging. */
     exec?: (args: string[]) => string;
     /** W1-T2387: injectable stand-in for the real `git log` read; mirrors {@link ghGateway}'s own seam. */
     commitTrailerIndex?: CommitTrailerIndexReader;
     /** Observability hook: changes and failures keep full rows; every successful read is counted in a five-minute rollup (W1-T4480). */
     log?: (event: string, extra?: Record<string, unknown>) => void;
-    /** INJECTABLE stand-in for the batched escalation-issue fetch (W1-T182), mirroring `fetchAll`'s role for
-     *  PRs — a fixture array or a throwing fake proves the join is O(1) and fails closed, without shelling. */
+    /** W1-T182: replace the batched issue fetch to test the constant-time join and fail-closed path. */
     fetchAllIssues?: () => BatchedIssue[];
-    /** PACES this gateway's two REST reads against the daemon's OTHER burst call site (W1-T468) — see
-     *  lib/open-prs-rest.ts for why one shared instance prevents the collision. An explicit value always wins;
-     *  OMITTED ⇒ W1-T1005's {@link defaultGhCallPacer}, never a fresh pacer per construction. */
+    /** W1-T468: pace these REST reads against sweep calls (lib/open-prs-rest.ts).
+     *  W1-T1005: defaults to the shared {@link defaultGhCallPacer}. */
     pacer?: GhCallPacer;
     /** W1-T2323 OPTION C — THE MERGED HALF'S OWN CLOCK, `ttlMs` now governing the OPEN half alone. DEFAULTS TO
      *  `ttlMs`, AND THE DEFAULT IS THE ARGUMENT: MEASURED, full walks come from COLD gateways with no cache to
      *  expire, not from TTL expiry on warm ones. THE WIN IS LAZINESS, NOT LENGTH. */
     mergedTtlMs?: number;
-    /** W1-T2440: which binary the WORKER-based warm walk shells — `opts.exec`'s role for the synchronous path,
-     *  but a path rather than a function, because `workerData` cannot carry a closure. */
+    /** W1-T2440: the worker gets a binary path because `workerData` cannot carry `opts.exec`. */
     ghBin?: string;
-    /** W1-T2440 TEST-ONLY SEAM: overrides the URL handed to `new Worker(...)`. Every REAL caller omits it. It
-     *  exists solely so a test can point a REAL `Worker` at a deliberately throwing script and observe the
-     *  genuine error handling against an ACTUAL crashed thread — a real, fake seam over a mock. */
+    /** W1-T2440: tests override the worker URL to exercise a real thread crash. */
     workerUrl?: string | URL;
     snapshotCache?: BoardSnapshotCache;
     /** The BOARD's non-blocking, durable `changedFiles` (lib/changed-files-cache.ts). Omitted ⇒ the synchronous memo below. */
@@ -5666,8 +5645,7 @@ export function buildBatchedGithub(
   let mergedFetchDurationMs = 0;
   const effectiveOpenTtlMs = (): number => (ttlMs === 0 ? 0 : Math.max(ttlMs, openFetchDurationMs));
   const effectiveMergedTtlMs = (): number => (mergedTtlMs === 0 ? 0 : Math.max(mergedTtlMs, mergedFetchDurationMs));
-  // W1-T1005: an explicit `opts.pacer` always wins (design iii); omitted, every gateway built in this process
-  // falls back to the SAME module-scoped instance, rather than each discovering the secondary limit alone.
+  // W1-T1005: gateways without an explicit pacer share secondary-rate-limit state.
   const pacer = opts.pacer ?? (defaultGhCallPacer ??= createGhCallPacer(isTestRunner() ? { sleepSync: () => {} } : {}));
   const now = opts.now ?? (() => Date.now());
   const log = opts.log ?? (() => {});
@@ -5757,8 +5735,7 @@ export function buildBatchedGithub(
     knownBoardPrs ??= cache.closedSeed();
     knownIssues ??= issueSeedRows(cache.issueSeed());
   };
-  /** W1-T413: per-URL changed-file memo. `null` records a read that FAILED, so one unreachable PR is read once
-   *  per gateway rather than once per task. */
+  /** W1-T413: cache failed changed-file reads as `null` to avoid one retry per task. */
   const changedFilesByUrl = new Map<string, string[] | null>();
   /** W1-T914/W1-T2217/W1-T2235: cache {@link GitHub.reviewState} for open rows on the index TTL.
    * Terminal rows bypass it: the old cache-miss path queried deleted branches and repeated uncached 404s. */
@@ -5867,8 +5844,7 @@ export function buildBatchedGithub(
     }
     return issueCache;
   };
-  // Flexible ref resolution — accepts a full issue URL OR a bare number, mirroring the PR lookup below.
-  // escalate.ts always writes a full URL, but a caller resolving by number should not silently miss.
+  // Accept bare issue numbers as well as the full URLs written by escalate.ts.
   const lookupIssue = (ref: string): BatchedIssue | undefined => {
     const idx = issueIndex();
     const exact = idx.byUrl.get(ref);
@@ -5895,8 +5871,7 @@ export function buildBatchedGithub(
   let openHalf: Half | undefined;
   let mergedHalf: Half | undefined;
   let cache: Index | undefined;
-  /** The two half-stamps `cache` was last composed from — a union rebuild is needed only when one moves, so a
-   *  warm `index()` still costs no map construction at all. */
+  /** The two epochs of the last cached union. Rebuild only when either changes. */
   let composedFrom: { open: number; merged: number } | undefined;
   /** Monotonic per-half memo keys prevent same-millisecond collisions. A failed empty refresh
    * followed by success once reused an empty union with a healthy verdict (W1-T181). */
@@ -5914,12 +5889,10 @@ export function buildBatchedGithub(
       };
       // W1-T181: catch around fetchAll itself so injected throws also become classified failures.
       let all: BatchedPr[];
-      // W1-T2219: flips BEFORE the attempt so a REENTRANT `readState()` from inside an injected `fetchAll`
-      // observes "in_flight" rather than whatever the PREVIOUS attempt left behind.
+      // W1-T2219: set the flag first so reentrant `readState()` sees "in_flight".
       fetchInFlight = true;
       try {
-        // W1-T468: same shared-pacer guard as the issue fetch above — one pacer instance across BOTH of this
-        // gateway's reads, and run-task.ts's sweep enumeration, keeps three polite callers off second zero.
+        // W1-T468: PR reads, issue reads, and sweep enumeration share a pacer to avoid bursts.
         all = paceGhEntry(activePacer(opts.fetchAll !== undefined), isGhRateLimitError, fetch);
         record({ failed: false, reason: undefined });
         recordFetchOk(all.length, channel);
@@ -6068,24 +6041,18 @@ export function buildBatchedGithub(
   });
   const mergedBatches = new WeakMap<readonly PrRef[], Index>();
   const proseByIndex = new WeakMap<Index, Map<string, UncreditedBuildWarning[]>>();
-  // W1-T2387 — the COMMIT surface, memoized and lazy; mirrors {@link ghGateway}'s own fallback exactly, same
-  // doc and same precedence. Built at most ONCE per gateway and only after a task has missed on the body index,
-  // so a board whose PRs all carry the body trailer never shells out. Deliberately NOT TTL'd.
+  // W1-T2387: like {@link ghGateway}, build the commit index only after a body miss and retain it across TTLs.
   const trailerSource = opts.commitTrailerIndex ?? buildCommitTrailerIndex({ slug: `${owner}/${repo}` });
   const commitSurface = commitTrailerSurface(trailerSource,
     opts.log ?? ((event, extra) => console.warn(event, extra)));
   const commitTrailerFallback = (taskId: string): PrRef[] => commitSurface.lookup(taskId);
-  // W1-T14302: the standing reverts, read again after each resetFailureFlags() so a gateway that lives across
-  // ticks sees a new revert; the source re-walks main only when its sha moved.
+  // W1-T14302: reread reverts after each resetFailureFlags(). The source walks main only on SHA changes.
   let revertIndex: ReadonlyMap<number, RevertedMerge> | null | undefined;
   const revertSource = trailerSource.reverts;
   // W1-T2387: the re-verify half, over the SAME memoised index — never a second `git` call.
   const commitCreditsFor = (taskId: string, prUrl: string): boolean =>
     commitTrailerFallback(taskId).some((r) => r.url === prUrl);
-  /** W1-T3763: materialize every exact body trailer ONCE against the current merged snapshot. The direct
-   *  `findMergedByTrailer` path only needs one task at a time and is deliberately left as-is for callers that
-   *  do not already hold a board snapshot. `projectPlan`, however, derives every task: rescanning thousands of
-   *  bodies for every absent id lets its gateway TTL expire mid-pass and restarts the same GitHub walk. */
+  /** W1-T3763: index exact body trailers once per merged snapshot. Per-task rescans let the TTL expire mid-projection. */
   /** The trailer map of the index it was built from: a pass over an unrefreshed index reuses it, not rescans every body. */
   let trailersOf: { idx: Index; byTask: Map<string, PrRef> } | undefined;
   const mergedTrailerLookup = (): ((taskId: string) => PrRef | null) | null => {
@@ -6103,8 +6070,7 @@ export function buildBatchedGithub(
       }
       trailersOf = { idx, byTask };
     }
-    // The old lookup falls back to the memoized commit index only after a body miss. Keep that laziness and
-    // precedence; the difference is that the body miss is now O(1), not a fresh O(merged PRs) scan per task.
+    // An indexed body miss still falls back lazily to the memoized commit index.
     return (taskId: string): PrRef | null => byTask.get(taskId) ?? commitTrailerFallback(taskId)[0] ?? null;
   };
   // W1-T12954: one body pass for each index() result; an id an index key cannot be keeps the old scan.
@@ -6144,8 +6110,7 @@ export function buildBatchedGithub(
     if (!outcome.truncated) snapshotCache?.commitOpen?.(outcome.rows, now());
     recordFetchOk(outcome.rows.length, "open");
     recordFetchBytes(outcome.bytes, outcome.calls, outcome.mode, outcome.truncated, "open");
-    // W1-T2323's own cross-half invalidation, replayed here verbatim for the async path — see `openRows`'s doc
-    // for why a PR leaving the open set is the merge or close itself, observed.
+    // W1-T2323: mirror `openRows`'s invalidation after a successful open query drops a PR.
     if (previouslyOpen) {
       const stillOpen = new Set(outcome.rows.map((p) => p.number));
       for (const number of previouslyOpen) {

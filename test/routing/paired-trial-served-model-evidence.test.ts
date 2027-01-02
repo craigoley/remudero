@@ -123,3 +123,35 @@ test("paired-trial served-model diagnostics preserve advisory coverage accountin
   assert.deepEqual(mcnemarExact([{ paid: "pass", control: "fail" }, { paid: "pass", control: "pass" }]),
     { pairs: 2, bothPass: 1, paidOnly: 1, controlOnly: 0, bothFail: 0, discordant: 1, pValue: 1 });
 });
+
+const SUFFIXED_MIXED = `${CASH_SERVED_MODEL_REASONS.mixed}: model-a, model-b`;
+
+function absencesOf(reasons: readonly string[]) {
+  const rows = reasons.flatMap((reason, i) => [assignment(String(i)), attempt(String(i), { served_model_reason: reason })]);
+  return benchmarkEvidenceByLane(rows, NOW).get(LANE)!.servedModelAbsences;
+}
+
+test("W1-T20736 criterion 1: a suffixed mixed reason counts as a verified absence under the bare reason", () => {
+  assert.deepEqual(absencesOf([SUFFIXED_MIXED]), { unresolved: 0, verifiedReasons: { [CASH_SERVED_MODEL_REASONS.mixed]: 1 } });
+});
+
+test("W1-T20736 criterion 2: two different suffixed mixed reasons land in one verified key", () => {
+  assert.deepEqual(absencesOf([SUFFIXED_MIXED, `${CASH_SERVED_MODEL_REASONS.mixed}: model-c, model-d`]),
+    { unresolved: 0, verifiedReasons: { [CASH_SERVED_MODEL_REASONS.mixed]: 2 } });
+});
+
+test("W1-T20736 criterion 3: an exact listed reason keeps its own verified key", () => {
+  const listed = [CODEX_SERVED_MODEL_REASON, CODEX_SESSION_SERVED_MODEL_REASONS.unnamed,
+    CASH_SERVED_MODEL_REASONS.noResponse, CASH_SERVED_MODEL_REASONS.unnamed, CASH_SERVED_MODEL_REASONS.mixed,
+    "no assistant message in the stream reported a real model before the call ended"];
+  // The suffixed row joins the exact mixed row; every other key stays its own.
+  assert.deepEqual(absencesOf([...listed, SUFFIXED_MIXED]), { unresolved: 0,
+    verifiedReasons: { ...Object.fromEntries(listed.map((reason) => [reason, 1])), [CASH_SERVED_MODEL_REASONS.mixed]: 2 } });
+});
+
+test("W1-T20736 criterion 4: an unlisted served-model reason stays unresolved", () => {
+  const unlisted = [GENERIC_REASON, `${CASH_SERVED_MODEL_REASONS.mixed} without the separator`,
+    `${CASH_SERVED_MODEL_REASONS.unnamed}: model-a`];
+  assert.deepEqual(absencesOf([...unlisted, SUFFIXED_MIXED]),
+    { unresolved: 3, verifiedReasons: { [CASH_SERVED_MODEL_REASONS.mixed]: 1 } });
+});

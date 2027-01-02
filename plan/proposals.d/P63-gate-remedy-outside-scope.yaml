@@ -20,6 +20,11 @@
 # W1-T12118 (#26116) one sweep test, and W1-T18624 (#26053) three paths, where a merged amendment then had no effect (P116).
 # R175: two more. W1-T19642 (#26124) had to change a gate test that pinned the record it removed, and W1-T20628 (#26120) needed src/lib/panel-graph.ts to
 # share one batch of open PRs. Both have merged with those files.
+# R176: ten more, the most in one cycle. Merged: W1-T12155 (#26145) needed src/lib/ledger-carry.ts, W1-T11755 (#26178) two test files, W1-T17671 (#26166) seven,
+# W1-T20697 (#26184) and W1-T20698 (#26189) one each, and W1-T20648 (#26136) merged without the source file it asked for (P117). W1-T12789 (#26192) needed one
+# security assertion. Not merged at this base: W1-T20672 needs src/lib/risk-judge.ts, W1-T11753 (#26168) a test helper, W1-T13761 four tests. Six of the ten are tests that
+# pin the old value, which R166's search at filing would find. W1-T20699 (#26193) now lets a repair ask for every refused source file at once, which saves rounds but
+# not the first refusal.
 id: P63
 title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open

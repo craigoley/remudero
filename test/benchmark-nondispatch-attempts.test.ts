@@ -15,9 +15,12 @@ import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { spendRoleOf } from "#src/lib/spend-rows.js";
 import { captureGardenerSpendSource, foldGardenerSpend } from "#src/lib/gardener-spend.js";
 import { workerExecutionEvidence } from "#src/lib/worker-execution-evidence.js";
-import { benchmarkEvidenceByLane } from "#src/lib/evidence-coverage-gardener.js";
+import { benchmarkEvidenceByLane, laneFieldCoverage, runEvidenceCoverageGardener } from "#src/lib/evidence-coverage-gardener.js";
+import { fixedClock } from "#src/lib/clock.js";
 import { collectWorkerResult } from "#src/lib/worker.js";
+import { CASH_SERVED_MODEL_REASONS, CODEX_SERVED_MODEL_REASON, cashServedModel, codexServedModel, withObservedServedModel } from "#src/lib/worker-provider.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 /** The Foundry deployment a sonnet spawn from this checkout starts on: the committed table picks it, so it moves with the lead. */
 const SONNET = foundryClaudeLadder("sonnet", "balanced", loadMounts(mountsPath(REPO_ROOT)).capabilities)[0]!;
@@ -78,6 +81,85 @@ test("W1-T10956: non-dispatch attempt receipts retain actual execution evidence 
     assert.doesNotMatch(JSON.stringify(attempts[0]!.benchmark_run), /native-worker-spawn-1|review-assignment/,
       "private identity stays on the enclosing ledger row, outside its public-safe benchmark envelope");
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("W1-T17520 criterion 1", async (t) => {
+  const { dir: root } = ownedFixtureDir(t, "main-repair-fix-served-model");
+  const lane = "main-repair-fix";
+  const routed = "routed-model";
+  const generic = "the provider reported no served model for this call";
+  const unknown = "unrecognized provider detail";
+  const calls = [
+    { id: "returned-model", provider: "cash", evidence: cashServedModel(["cash-reported"]) },
+    { id: "returned-reason", provider: "cash", evidence: cashServedModel([undefined]) },
+    { id: "thrown-model", provider: "codex", evidence: codexServedModel(["codex-reported"]), throws: true },
+    { id: "thrown-reason", provider: "codex", evidence: codexServedModel([]), throws: true },
+    { id: "generic", provider: "cash", evidence: { servedModel: null } },
+    { id: "unknown", provider: "cash", evidence: { servedModel: null, servedModelReason: unknown } },
+    { id: "legacy", provider: "cash", evidence: { servedModel: null } },
+    ...Array.from({ length: 13 }, (_, i) => ({
+      id: `observed-${i}`, provider: "cash" as const, evidence: cashServedModel(["cash-reported"]),
+    })),
+    { id: "review", provider: "cash", evidence: cashServedModel([undefined]) },
+  ] as const;
+  for (const call of calls) {
+    const { id, provider, evidence } = call;
+    const failure = new Error(id);
+    const throws = "throws" in call;
+    const spawn = benchmarkNonDispatchSpawn(id === "review" ? "review" : lane, async (input) => {
+      input.onSelectionAssignment?.(assignment(id, provider, routed));
+      if (throws) throw withObservedServedModel(failure, evidence);
+      return { ...result(provider, routed, id), ...evidence };
+    });
+    const invocation = spawn({ ...args(root), model: "requested" });
+    if (throws) await assert.rejects(invocation, (error) => error === failure);
+    else await invocation;
+  }
+
+  const ledger = rows(root);
+  const attempts = ledger.filter((row) => row.step === "worker.attempt" && row.lane === lane);
+  assert.deepEqual(attempts.slice(0, 7).map((row) => [row.selection_assignment_id, row.served_model, row.served_model_reason]), [
+    ["returned-model", "cash-reported", undefined],
+    ["returned-reason", null, CASH_SERVED_MODEL_REASONS.unnamed],
+    ["thrown-model", "codex-reported", undefined],
+    ["thrown-reason", null, CODEX_SERVED_MODEL_REASON],
+    ["generic", null, generic],
+    ["unknown", null, unknown],
+    ["legacy", null, generic],
+  ]);
+  // Historical attempts predate the served-model fields.
+  delete attempts[6]!.served_model;
+  delete attempts[6]!.served_model_reason;
+
+  const clock = fixedClock(Date.parse("2026-12-05T00:00:00.000Z"));
+  const snapshot = benchmarkEvidenceByLane(ledger, clock.iso());
+  const repair = snapshot.get(lane)!;
+  const diagnostics = { unresolved: 3, verifiedReasons: {
+    [CASH_SERVED_MODEL_REASONS.unnamed]: 1, [CODEX_SERVED_MODEL_REASON]: 1,
+  } };
+  assert.deepEqual(repair.modelEvidence, { requestedDifferentFromSelected: 20, servedDifferentFromSelected: 15 });
+  assert.deepEqual(laneFieldCoverage(repair).assignment, { observed: 20, denominator: 20 });
+  assert.deepEqual(laneFieldCoverage(repair).servedModel, { observed: 15, denominator: 20 });
+  assert.deepEqual(repair.servedModelAbsences, diagnostics);
+  const review = snapshot.get("review")!;
+  assert.deepEqual(laneFieldCoverage(review).servedModel, { observed: 0, denominator: 1 });
+  assert.equal(review.servedModelAbsences, undefined);
+
+  const filed: string[] = [];
+  const logged: unknown[] = [];
+  const pass = runEvidenceCoverageGardener({
+    stateDir: join(root, "state"), clock, readRows: () => ({ ok: true, rows: ledger }),
+    file: (followup) => { if (followup.field === "servedModel") filed.push(followup.raw); },
+    log: (step, fields) => { if (step === "evidence_coverage.pass") logged.push(fields?.main_repair_fix_served_model_absences); },
+  });
+  assert.deepEqual(pass.gaps.find((gap) => gap.lane === lane && gap.field === "servedModel"), {
+    lane, field: "servedModel", kind: "below-floor", observed: 15, denominator: 20,
+    floor: 0.9, firstSeenAt: clock.iso(), servedModelAbsences: diagnostics,
+  });
+  assert.deepEqual(logged, [diagnostics]);
+  assert.equal(filed.length, 1);
+  assert.match(filed[0]!, /15\/20 joined worker calls \(75\.0%\).*2 verified absences.*3 unresolved/);
+  assert.match(filed[0]!, /This follow-up never gates a PR or blocks work/);
 });
 
 test("non-dispatch benchmark attempts cover cash review triage and judge lanes", async () => {
@@ -790,4 +872,56 @@ test("W1-T10668: terminal invocation and price uncertainty stay explicit", async
     assert.equal(ledger[3]!.total_cost_usd, undefined);
     assert.equal(ledger[3]!.notional_cost_usd, 0.75);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("W1-T18353 criterion 1: paired-trial attempts keep each observed cost and name every unavailable one without an amount", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-benchmark-paired-cost-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const empty = await collectWorkerResult((async function* () {})(), { childEnvKeys: [] });
+  const cases = [
+    { id: "empty", value: { ...empty, selectionAssignmentId: "empty" }, reason: "worker-result-envelope-not-reported" },
+    { id: "paid", value: result("cash", "cash", "paid"), cost: 0.25 },
+    { id: "failed", value: { ...result("cash", "cash", "failed", true), costUsd: 0.125 }, cost: 0.125 },
+    { id: "zero", value: { ...result("cash", "cash", "zero"), costUsd: 0 }, cost: 0 },
+    { id: "placeholder", value: { ...result("codex", "codex", "placeholder"), costUsd: 0 }, reason: "subscription-cost-not-reported" },
+  ];
+  for (const entry of cases) {
+    const raw = (async (input: SpawnWorkerArgs) => {
+      input.onSelectionAssignment?.(assignment(entry.id, entry.value.provider ?? "claude", entry.value.model));
+      return entry.value;
+    }) as typeof spawnWorker;
+    assert.equal(await benchmarkNonDispatchSpawn("paired-trial", raw)(args(root)), entry.value, "the worker's own result is returned");
+  }
+  const departed = { ...result("cash", "cash-a", "fallback-paid", true), costUsd: 0.375 };
+  const final = { ...result("cash", "cash-b", "fallback-final"), costUsd: 0.625 };
+  const fallback = (async (input: SpawnWorkerArgs) => {
+    input.onSelectionAssignment?.(assignment("fallback-paid", "cash", "cash-a"));
+    input.onModelFallbackAttempt?.({ selectionAssignmentId: "fallback-paid", model: "cash-a", reason: "draft-contract" as const, result: departed });
+    input.onSelectionAssignment?.(assignment("fallback-missing", "cash", "cash-missing"));
+    input.onModelFallbackAttempt?.({ selectionAssignmentId: "fallback-missing", model: "cash-missing", reason: "unsupported-response-format" });
+    input.onSelectionAssignment?.(assignment("fallback-final", "cash", "cash-b"));
+    return final;
+  }) as typeof spawnWorker;
+  assert.equal(await benchmarkNonDispatchSpawn("paired-trial", fallback)(args(root)), final);
+  const failure = Object.assign(new Error("transport failed"), { code: "EIO" });
+  const throwing = (async (input: SpawnWorkerArgs) => {
+    input.onSelectionAssignment?.(assignment("thrown", "codex", "codex"));
+    throw failure;
+  }) as typeof spawnWorker;
+  await assert.rejects(benchmarkNonDispatchSpawn("paired-trial", throwing)(args(root)), error => error === failure);
+  const attempts = rows(root).filter(row => row.step === "worker.attempt");
+  assert.equal(attempts.length, 9);
+  for (const entry of cases) {
+    const row = attempts.find(row => row.selection_assignment_id === entry.id)!;
+    assert.equal(row.total_cost_usd, entry.cost, entry.id);
+    assert.equal(row.cost_unavailable_reason, entry.reason, entry.id);
+  }
+  assert.deepEqual(attempts.slice(5).map(row => [row.selection_assignment_id, row.total_cost_usd, row.cost_unavailable_reason]), [
+    ["fallback-paid", 0.375, undefined], ["fallback-missing", undefined, "worker-result-not-reported"],
+    ["fallback-final", 0.625, undefined], ["thrown", undefined, "worker-result-not-reported"],
+  ]);
+  assert.equal(Object.hasOwn(attempts.at(-1)!, "total_cost_usd"), false, "a thrown attempt gains no synthetic amount");
+  const snapshot = benchmarkEvidenceByLane(rows(root), new Date().toISOString()).get("paired-trial")!;
+  assert.equal(snapshot.joinedTerminalOutcomes, 9);
+  assert.deepEqual(snapshot.coverage.cost, { denominator: 9, observed: 5, noTerminal: 0, notRecorded: 4 });
 });

@@ -12,10 +12,11 @@
 # their old regenerable caches can still be cleaned.
 #
 # Also removes inactive non-Git scratch directories in the account's explicit
-# Remudero/rmd-work and Mac operator-worktree roots (and Craig's /private/tmp).
+# Remudero/rmd-work and Mac operator-worktree roots (and the operator's /private/tmp).
 # Every descendant must be
 # idle for six hours, including unversioned reports and saved work (bundles,
 # archives, patches); repositories, state, keys and keep-marked data are retained.
+# Account and owner-remote settings: ~/.config/remudero/janitor.conf (see tmp-reclaim.sh).
 #
 # WHAT IT NEVER DOES: it never removes unpushed commits or uncommitted source, never
 # follows an artifact symlink, and never touches protected, dirty, or open
@@ -96,13 +97,23 @@ if [ "$AGE_HOURS" -lt "$MINIMUM_AGE_HOURS" ] || [ "$WORKTREE_AGE_HOURS" -lt "$MI
 fi
 
 # Derive all account/repository paths from the account running the script.
-# Azure runs this as craigoleyagent with HOME=/home/craigoleyagent; macOS runs
-# it as craigoley with HOME=/Users/craigoley.
 OS_NAME="$(uname -s)"
 USER_HOME="${REMUDERO_JANITOR_ACCOUNT_HOME:-${HOME:?HOME must be set}}"
 USER_HOME=$(cd "$USER_HOME" && pwd -P) || exit 2
 RUN_USER="$(id -un)"
 DEFAULT_TMP="${TMPDIR:-/tmp}"
+JANITOR_OPERATOR_ACCOUNT=craigoley
+JANITOR_OWNER_REMOTE=github.com/craigoley
+janitor_config="$USER_HOME/.config/remudero/janitor.conf"
+janitor_config_note="janitor config: missing $janitor_config; using built-in values"
+if [ -e "$janitor_config" ] || [ -L "$janitor_config" ]; then
+  if ! janitor_settings=$(bash "$SCRIPT_DIR/tmp-reclaim.sh" --read-janitor-config \
+    "$USER_HOME" "$JANITOR_OPERATOR_ACCOUNT" "$JANITOR_OWNER_REMOTE"); then
+    printf 'REFUSE: unsafe or invalid janitor config: %s\n' "$janitor_config" >&2; exit 2
+  fi
+  IFS=$'\t' read -r JANITOR_OPERATOR_ACCOUNT JANITOR_OWNER_REMOTE <<< "$janitor_settings"
+  janitor_config_note="janitor config: loaded $janitor_config"
+fi
 
 # Roots to scan, and the temp-dir name prefixes rmd owns.
 SCAN_ROOTS=("$DEFAULT_TMP" "/tmp" "/private/tmp")
@@ -263,7 +274,7 @@ if [ "$OS_NAME" = "Darwin" ]; then
   # The container is never a target; each child gets the same Git/activity guards.
   DIRECTORY_SCAN_ROOTS+=("$USER_HOME/Developer/remudero-operator-worktrees")
 fi
-if [ "$RUN_USER" = craigoley ]; then
+if [ "$RUN_USER" = "$JANITOR_OPERATOR_ACCOUNT" ]; then
   if [ -n "${REMUDERO_JANITOR_SCAN_ROOTS:-}" ]; then DIRECTORY_SCAN_ROOTS+=("${SCAN_ROOTS[@]}")
   else DIRECTORY_SCAN_ROOTS+=("/private/tmp")
   fi
@@ -499,6 +510,7 @@ if [ "$COVERAGE_AGE_HOURS" -lt "$MINIMUM_AGE_HOURS" ]; then
 fi
 
 log "=== janitor start: apply=$APPLY age>=${AGE_HOURS}h coverage-age>=${COVERAGE_AGE_HOURS}h free=${BEFORE}GiB ==="
+log "$janitor_config_note"
 # Prove the journal is durable, and pin which file it is, before any phase can remove something.
 [ "$APPLY" != 1 ] || log "DECIDED apply pass start"
 log "checkout-scan: ${CHECKOUT_SCANNED_ROOTS[*]+${CHECKOUT_SCANNED_ROOTS[*]}}; Git discovery depth<=8"
@@ -785,12 +797,11 @@ checkout_activity_mtime() {
 }
 
 is_remudero_origin() {
-  case "$1" in
-    *github.com[:/]craigoley/remudero|*github.com[:/]craigoley/remudero.git|\
-    *github.com[:/]craigoley/remudero-console|*github.com[:/]craigoley/remudero-console.git|\
-    *github.com[:/]craigoley/remudero-site|*github.com[:/]craigoley/remudero-site.git) return 0 ;;
-    *) return 1 ;;
-  esac
+  local host="${JANITOR_OWNER_REMOTE%/*}" owner="${JANITOR_OWNER_REMOTE##*/}" repo
+  for repo in remudero remudero-console remudero-site; do
+    case "$1" in *"$host"[:/]"$owner/$repo"|*"$host"[:/]"$owner/$repo.git") return 0 ;; esac
+  done
+  return 1
 }
 
 # Permit only ignored regenerable dependency/coverage entries or their symlinks,
@@ -2234,6 +2245,8 @@ def report():
         original_run = helper.run
         helper.run = lambda cmd, **kw: original_run(cmd, **dict(kw, timeout=min(kw.get('timeout', 600), max(.01, deadline-time.monotonic()))))
         cfg = dict(helper.DEFAULTS)
+        if hasattr(helper, 'janitor_remote_defaults'):
+            cfg.update(helper.janitor_remote_defaults(home))
         # A helper older than glob roots has no expand_roots; its roots are plain folders.
         expand = getattr(helper, 'expand_roots', lambda h, roots: [os.path.join(h, r) for r in roots])
         cfg['roots'] = expand(home, cfg['roots'])

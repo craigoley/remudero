@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { parse } from "yaml";
 // @ts-expect-error The offline Node entry point has no TypeScript declaration.
 import { main, observeExternalPayloads, validateObservationReport } from "#scripts/external-payload-observation.mjs";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -209,6 +210,11 @@ test("W1-T12821: offline CLI separates incomplete input and exceeded bounds from
   assert.ok(partial.census.issues.some((issue: { path: string; kind: string }) => issue.path === "test" && issue.kind === "unreadable"));
   writeFileSync(labels, "{invalid");
   assert.equal(run().census.issues[0].kind, "input");
+});
+
+test("W1-T20735 criterion 1: checked-in report validates against schema", () => {
+  const report = parse(readFileSync(join(REPO_ROOT, "plan/external-payload-observation.yaml"), "utf8"));
+  assert.doesNotThrow(() => validateObservationReport(report));
 });
 
 test("W1-T12821: report schema preserves per-site evidence and rejects unsupported completeness", (t) => {

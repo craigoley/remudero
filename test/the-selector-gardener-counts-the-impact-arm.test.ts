@@ -80,9 +80,6 @@ describe("test/the-selector-gardener-counts-the-impact-arm.test.ts", () => {
       { ...record(), impactFallback: 42 },
       { fullRun: false, floorSize: 1, impactFallback: "absent", failures: [] },
     ]) assert.throws(() => gardener.parseSelectorShadowLines(line(invalid)), /invalid/);
-    const mixed = run(3, record());
-    mixed.log = mixed.log.replace(line({ ...record(), failures: [] }), line({ fullRun: false, floorSize: 80, failures: [] }));
-    assert.throws(() => gardener.selectorShadowReport([mixed], 100), /impact/);
   });
 
   test("fallback reasons count once per run and contribute no impact evidence or savings", () => {
@@ -119,6 +116,31 @@ describe("test/the-selector-gardener-counts-the-impact-arm.test.ts", () => {
     assert.deepEqual(fallbackWithNarrowMiss.misses.map((m) => m.selection), ["narrow"]);
   });
 
+  test("W1-T20734 a run whose shards read different impact maps keeps its narrow verdicts and does not stop the pass", async (t) => {
+    const missed = { ...record([{ ...hit(), impact: "missed" }]), impactDistance: 240 };
+    const edits: [string, string][] = [['"impactDistance":240', '"impactDistance":241'], ['"impactSize":10', '"impactSize":11'],
+      ['"impactDistance":240', '"impactFallback":"absent"'], [',"impactSize":10', ""]];
+    for (const [i, [from, to]] of edits.entries()) {
+      const split = run(7, missed);
+      split.log = split.log.split("\n").map((l, shard) => shard === 1 ? (to === "" ? l.replace(',"impactDistance":240', "") : l).replace(from, to) : l).join("\n");
+      const report = gardener.selectorShadowReport([split], 100);
+      assert.equal(report.runsComplete, 1, to);
+      assert.equal(report.runsIncomplete, 0);
+      assert.deepEqual([report.narrow.failures, report.narrow.missed], [1, 0], "the narrow verdict is still counted");
+      assert.deepEqual([report.impact.runs, report.impact.failures, report.misses], [0, 0, []], "no impact arm is scored");
+
+      const h = harness(t);
+      await h.pass([split, run(8, missed)], async () => ["test/hit.test.ts"]);
+      assert.deepEqual(h.rows("selector-shadow.gardener_failed"), []);
+      assert.deepEqual(h.rows("selector-shadow.report").map((row) => row.impactSplitRuns), [[7]], `edit ${i}: the report names the run`);
+      assert.deepEqual(h.rows("selector-shadow.observation").map((row) => [row.ci_run_id, row.impact_size]), [[7, undefined], [8, 10]],
+        "both runs are stored");
+    }
+    const whole = harness(t);
+    await whole.pass([run(1, record())]);
+    assert.deepEqual(whole.rows("selector-shadow.report").map((row) => "impactSplitRuns" in row), [false]);
+  });
+
   test("the impact map's distance survives parsing, shards, storage and each impact miss", async (t) => {
     const missed = { ...record([{ ...hit(), impact: "missed" }]), impactDistance: 240 };
     assert.deepEqual(gardener.parseSelectorShadowLines(line(missed)), [missed]);
@@ -130,9 +152,6 @@ describe("test/the-selector-gardener-counts-the-impact-arm.test.ts", () => {
       { fullRun: false, floorSize: 80, failures: [], impactDistance: 3 }]) {
       assert.throws(() => gardener.parseSelectorShadowLines(line(bad)), /invalid record sizes/, JSON.stringify(bad));
     }
-    const split = run(7, missed);
-    split.log = split.log.split("\n").map((l, i) => i === 1 ? l.replace('"impactDistance":240', '"impactDistance":241') : l).join("\n");
-    assert.throws(() => gardener.selectorShadowReport([split], 100), /inconsistent impact evidence/);
     assert.deepEqual(gardener.selectorShadowReport([run(1, missed)], 100).misses.map((m) => [m.selection, m.impactDistance]),
       [["impact", 240]], "an impact miss names how far its map was behind");
     const h = harness(t);

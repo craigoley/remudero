@@ -44,6 +44,7 @@ import { hashInstallInputs } from "../../lib/install-hash.js";
 import { PREOPEN_GATE_STEP, preopenGateLedgerFields, renderPreopenGatePrompt, runPreopenGate, updatePreopenGateAlert, withFiledProofCheck, type PreopenGateResult } from "../../lib/preopen-gate.js";
 import { readPreopenGateRows } from "../../lib/preopen-gate-health.js";
 import { withAddedCredentialCheck } from "../../lib/preopen-credential-check.js";
+import { joinCommitsThatHeldASecret } from "../../lib/unpublished-history.js";
 import { findSecretInNewCommits, HOSTED_GATE_EVENT, HOSTED_GATE_REF_PREFIX, hostedGateTarget, type HostedGateRun, type HostedGateTarget } from "../../lib/preopen-gate-hosted.js";
 import { renderDiagnosePrompt, renderFixPrompt, renderImplementPrompt, renderImplementPromptWithParts, renderPrerequisiteOutcomeBlock, renderReconPrompt, scopeGuardOutOfScopeFiles, withPrerequisiteOutcomes, withProviderRuleHeadlines, type PriorPartialWork } from "../../lib/prompt-render.js";
 import { prepareGithubEvidenceBlock } from "../../lib/github-evidence.js";
@@ -7268,6 +7269,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     // A recycle waits for this run, and holds every new review while it waits. A gate still running when one is asked for
     // is stopped, and the run hands off its committed tree; the next run starts again at this gate, with no new worker.
     const gateOrYield = async (gate: NonNullable<typeof preopenGate>): Promise<{ result: Awaited<ReturnType<NonNullable<typeof preopenGate>>> } | { yielded: RunResult }> => {
+      // W1-T20718: before the gate, so that it judges and names the commit the push sends.
+      const history = await joinCommitsThatHeldASecret(worktreePath, branch);
+      if (history) log("implement.unpublished_commits_joined", { ...history });
       const settled = new AbortController();
       const recycle = recycleYieldSignal(config.root, { release: settled.signal, readDetail: recycleCallsBuildIn });
       try {

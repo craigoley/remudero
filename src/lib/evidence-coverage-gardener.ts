@@ -16,10 +16,12 @@ import {
   type ServedModelAbsences,
 } from "./benchmark-evidence.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
+import { ORPHANED_BY_PROCESS_EXIT } from "./benchmark-run.js";
 import { feedbackEntryPath, feedbackEntryRepoPath, readFeedbackEntry, stageFeedbackCapture, type FeedbackEntry } from "./feedback.js";
 import { landFeedbackStatusContent, queueFeedbackLanding, readQueuedFeedbackRecords, type LandFeedbackOpts, type LandFeedbackResult } from "./feedback-landing.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { gardenLedgerDigests, type GardenLedgerReadStats } from "./gardener-runtime.js";
+import { pairedCopyIsLive } from "./inflight-lock.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
 import { CASH_SERVED_MODEL_REASONS, CODEX_SESSION_SERVED_MODEL_REASONS, CODEX_SERVED_MODEL_REASON } from "./worker-provider.js";
 
@@ -94,6 +96,11 @@ const VERIFIED_SERVED_MODEL_ABSENCES = new Set([
   // The retained Claude stream reason emitted by collectWorkerResult.
   "no assistant message in the stream reported a real model before the call ended",
 ]);
+/** The `verifiedReasons` key for a verified absence. Legacy cash rows append a model list to `mixed`. */
+function verifiedAbsenceKey(reason: string): string | undefined {
+  if (VERIFIED_SERVED_MODEL_ABSENCES.has(reason)) return reason;
+  return reason.startsWith(`${CASH_SERVED_MODEL_REASONS.mixed}: `) ? CASH_SERVED_MODEL_REASONS.mixed : undefined;
+}
 const FIELD_SLUG: Record<EvidenceCoverageField, string> = {
   assignment: "assignment",
   outcome: "outcome",
@@ -124,8 +131,8 @@ function nonnegative(value: unknown): number | undefined {
 }
 
 interface LaneAccumulator {
-  assignments: Map<string, BenchmarkAssignmentEvidence>;
-  joined: Map<string, BenchmarkTerminalEvidence>;
+  assignments: Map<string, BenchmarkAssignmentEvidence & { runId?: string }>;
+  joined: Map<string, BenchmarkTerminalEvidence & { interrupted?: boolean }>;
   unmatched: Map<string, BenchmarkTerminalEvidence>;
   assignmentRowsSeen: number;
   terminalRowsSeen: number;
@@ -135,7 +142,7 @@ interface LaneAccumulator {
   duplicateTerminalRows: number;
 }
 
-function assignmentOf(row: Row, run: { taskClass?: string; risk?: string } | undefined): BenchmarkAssignmentEvidence | undefined {
+function assignmentOf(row: Row, run: { taskClass?: string; risk?: string } | undefined) {
   const raw = obj(row.worker_assignment);
   const selected = obj(raw?.selected);
   const id = str(raw?.id);
@@ -146,6 +153,7 @@ function assignmentOf(row: Row, run: { taskClass?: string; risk?: string } | und
   const effort = str(selected?.effort);
   return {
     id,
+    runId: str(row.run_id),
     provider,
     selectedModel: model,
     ...(requestedModel ? { requestedModel } : {}),
@@ -155,7 +163,7 @@ function assignmentOf(row: Row, run: { taskClass?: string; risk?: string } | und
   };
 }
 
-function terminalOf(row: Row): BenchmarkTerminalEvidence {
+function terminalOf(row: Row): BenchmarkTerminalEvidence & { interrupted: boolean } {
   const tokens = obj(row.tokens);
   const durationMs = nonnegative(row.worker_duration_ms);
   const billingMode = row.billing_mode === "api" || row.billing_mode === "subscription" ? row.billing_mode : undefined;
@@ -165,12 +173,16 @@ function terminalOf(row: Row): BenchmarkTerminalEvidence {
     : row.total_cost_usd);
   const costUnavailableReason = row.lane === "isolation" ? str(row.cost_unavailable_reason) : undefined;
   const servedModelReason = str(row.served_model_reason);
+  const verifiedAbsence = servedModelReason === undefined ? undefined : verifiedAbsenceKey(servedModelReason);
   return {
     ...(typeof row.success === "boolean" ? { success: row.success } : {}),
+    interrupted: row.step === "worker.attempt" && row.success === false
+      && row.worker_failure === ORPHANED_BY_PROCESS_EXIT,
     servedModel: str(row.served_model) ?? null,
-    ...(row.step === "worker.attempt" && servedModelReason !== undefined && VERIFIED_SERVED_MODEL_ABSENCES.has(servedModelReason)
-      ? { verifiedServedModelAbsence: servedModelReason } : {}),
-    tokensMeasured: nonnegative(tokens?.input) !== undefined && nonnegative(tokens?.output) !== undefined,
+    ...(row.step === "worker.attempt" && verifiedAbsence !== undefined
+      ? { verifiedServedModelAbsence: verifiedAbsence } : {}),
+    tokensMeasured: (row.token_usage_state === undefined || row.token_usage_state === "observed")
+      && nonnegative(tokens?.input) !== undefined && nonnegative(tokens?.output) !== undefined,
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(costUsd !== undefined ? { costUsd } : {}),
     ...(costUnavailableReason ? { costUnavailableReason } : {}),
@@ -185,6 +197,10 @@ function terminalOf(row: Row): BenchmarkTerminalEvidence {
  * over a verdict for the same assignment, as analytics-route.ts's terminal merge does.
  */
 export function benchmarkEvidenceByLane(rows: readonly Row[], asOf: string): Map<string, BenchmarkEvidenceSnapshot> {
+  return projectBenchmarkEvidence(rows, asOf).byLane;
+}
+
+function projectBenchmarkEvidence(rows: readonly Row[], asOf: string, stateDir?: string) {
   const runs = new Map<string, { type?: string; taskClass?: string; risk?: string }>();
   for (const row of rows) {
     const runId = str(row.run_id);
@@ -206,8 +222,8 @@ export function benchmarkEvidenceByLane(rows: readonly Row[], asOf: string): Map
     return acc;
   };
   const assignmentLane = new Map<string, string>();
-  const attempts = new Map<string, { lane: string; terminal: BenchmarkTerminalEvidence }>();
-  const verdicts = new Map<string, { lane: string; terminal: BenchmarkTerminalEvidence }>();
+  const attempts = new Map<string, { lane: string; terminal: ReturnType<typeof terminalOf> }>();
+  const verdicts = new Map<string, { lane: string; terminal: ReturnType<typeof terminalOf> }>();
 
   for (const row of rows) {
     if (row.step === "worker.assignment") {
@@ -239,8 +255,9 @@ export function benchmarkEvidenceByLane(rows: readonly Row[], asOf: string): Map
   }
 
   const out = new Map<string, BenchmarkEvidenceSnapshot>();
+  let pairedTrialOutcomes: ReturnType<typeof pairedTrialOutcomeDetails> | undefined;
   for (const [lane, acc] of lanes) {
-    out.set(lane, deriveBenchmarkEvidence({
+    const snapshot = deriveBenchmarkEvidence({
       assignments: acc.assignments,
       joinedTerminals: acc.joined,
       unmatchedTerminals: acc.unmatched,
@@ -252,10 +269,38 @@ export function benchmarkEvidenceByLane(rows: readonly Row[], asOf: string): Map
       duplicateTerminalRows: acc.duplicateTerminalRows,
       asOf,
       latestSourceAt: null,
-      trackServedModelAbsences: lane === "paired-trial",
-    }));
+      trackServedModelAbsences: lane === "paired-trial" || lane === "main-repair-fix",
+    });
+    out.set(lane, snapshot);
+    if (lane === "paired-trial" && stateDir !== undefined) {
+      pairedTrialOutcomes = pairedTrialOutcomeDetails(acc, snapshot, join(stateDir, "inflight"));
+    }
   }
-  return out;
+  return { byLane: out, pairedTrialOutcomes };
+}
+
+function pairedTrialOutcomeDetails(acc: LaneAccumulator, snapshot: BenchmarkEvidenceSnapshot, inflightDir: string) {
+  let pending = 0;
+  let interrupted = 0;
+  for (const [id, assignment] of acc.assignments) {
+    const terminal = acc.joined.get(id);
+    if (terminal?.interrupted) interrupted += 1;
+    if (!terminal && assignment.runId && pairedCopyIsLive(inflightDir, assignment.runId)) pending += 1;
+  }
+  return {
+    assignmentsWithoutTerminal: snapshot.assignmentsWithoutTerminal,
+    pending,
+    unexplained: snapshot.assignmentsWithoutTerminal - pending,
+    interrupted,
+    joinedOutcomeUnknown: snapshot.coverage.outcome.notRecorded,
+    unmatchedTerminals: snapshot.terminalsWithoutAssignment,
+  };
+}
+
+function pairedTrialOutcomeSummary(details: ReturnType<typeof pairedTrialOutcomeDetails>): string {
+  return ` ${details.assignmentsWithoutTerminal} assignments without a joined terminal (${details.pending} pending with a live copy, ${details.unexplained} unexplained), `
+    + `${details.joinedOutcomeUnknown} joined terminals with unknown outcome, ${details.unmatchedTerminals} unmatched terminals, `
+    + `and ${details.interrupted} joined failures from confirmed process exits.`;
 }
 
 export interface CoverageCount {
@@ -408,6 +453,7 @@ export interface EvidenceCoveragePass {
   failed: string[];
   deferred: number;
   servedModelAbsences?: ServedModelAbsences;
+  mainRepairFixServedModelAbsences?: ServedModelAbsences;
 }
 
 function pct(ratio: number): string {
@@ -520,6 +566,7 @@ export function runEvidenceCoverageGardener(deps: EvidenceCoverageInput): Eviden
     read = { ok: false, reason: `${reason}: ${String((e as Error)?.message ?? e)}` };
   }
 
+  let pairedTrialOutcomes: ReturnType<typeof pairedTrialOutcomeDetails> | undefined;
   if (!read.ok) {
     const source = state.source?.reason === read.reason ? state.source : { reason: read.reason, kind: "absent" as const, firstSeenAt: nowIso };
     state.source = source;
@@ -529,11 +576,16 @@ export function runEvidenceCoverageGardener(deps: EvidenceCoverageInput): Eviden
   } else {
     if (state.source) deps.log("evidence_coverage.source_recovered", { reason: state.source.reason });
     delete state.source;
-    const byLane = benchmarkEvidenceByLane(read.rows, nowIso);
+    const projection = projectBenchmarkEvidence(read.rows, nowIso, deps.stateDir);
+    const { byLane } = projection;
+    pairedTrialOutcomes = projection.pairedTrialOutcomes;
     const pairedTrialAbsences = byLane.get("paired-trial")?.servedModelAbsences;
     if (pairedTrialAbsences) result.servedModelAbsences = pairedTrialAbsences;
+    const mainRepairFixAbsences = byLane.get("main-repair-fix")?.servedModelAbsences;
+    if (mainRepairFixAbsences) result.mainRepairFixServedModelAbsences = mainRepairFixAbsences;
     for (const lane of [...byLane.keys()].sort()) {
-      const coverage = laneFieldCoverage(byLane.get(lane)!);
+      const snapshot = byLane.get(lane)!;
+      const coverage = laneFieldCoverage(snapshot);
       for (const field of EVIDENCE_COVERAGE_FIELDS) {
         const key = `${lane}/${field}`;
         const cell = state.cells[key] ?? {};
@@ -552,11 +604,12 @@ export function runEvidenceCoverageGardener(deps: EvidenceCoverageInput): Eviden
         const open: OpenGap = cell.gap?.kind === verdict.gap ? cell.gap : { kind: verdict.gap, firstSeenAt: cell.gap?.firstSeenAt ?? nowIso, ...(cell.gap?.filedDigest ? { filedDigest: cell.gap.filedDigest } : {}) };
         state.cells[key] = { ...cell, gap: open };
         const gap: EvidenceCoverageGap = { lane, field, kind: open.kind, ...count, floor, firstSeenAt: open.firstSeenAt, ...(cell.baseline !== undefined ? { baseline: cell.baseline } : {}) };
-        if (lane === "paired-trial" && field === "servedModel" && pairedTrialAbsences) gap.servedModelAbsences = pairedTrialAbsences;
+        if (field === "servedModel" && snapshot.servedModelAbsences) gap.servedModelAbsences = snapshot.servedModelAbsences;
         result.gaps.push(gap);
         // Filers without a record reader retain whole-percent dedup; the production filer checks
         // the record's measured coverage even when this digest has not moved.
-        const absenceSummary = gap.servedModelAbsences ? servedModelAbsenceSummary(gap.servedModelAbsences) : "";
+        const absenceSummary = gap.servedModelAbsences ? servedModelAbsenceSummary(gap.servedModelAbsences)
+          : lane === "paired-trial" && field === "outcome" && pairedTrialOutcomes ? pairedTrialOutcomeSummary(pairedTrialOutcomes) : "";
         const digest = `${open.kind}|${open.firstSeenAt}|${Math.round((count.observed / count.denominator) * 100)}${absenceSummary}`;
         const raw = gapFollowupRaw(gap, absenceSummary);
         fileOnce(open, digest, { id: evidenceCoverageFollowupId(lane, field), lane, field, raw,
@@ -578,6 +631,8 @@ export function runEvidenceCoverageGardener(deps: EvidenceCoverageInput): Eviden
     deferred: result.deferred,
     source_unavailable: result.sourceUnavailable ?? null,
     ...(result.servedModelAbsences ? { paired_trial_served_model_absences: result.servedModelAbsences } : {}),
+    ...(result.mainRepairFixServedModelAbsences ? { main_repair_fix_served_model_absences: result.mainRepairFixServedModelAbsences } : {}),
+    ...(pairedTrialOutcomes ? { paired_trial_outcomes: pairedTrialOutcomes } : {}),
     ...read.ledgerRead,
   });
   return result;

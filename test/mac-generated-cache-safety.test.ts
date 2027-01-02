@@ -7,7 +7,6 @@ import { join, resolve } from "node:path";
 import { test } from "node:test";
 
 const script = resolve("deploy/mac/cache-reclaim.py");
-const retire = resolve("deploy/mac/retire-legacy-sweeper.py");
 function receipt(result: ReturnType<typeof spawnSync>) {
   assert.equal(result.status, 0, String(result.stderr) + String(result.stdout));
   const line = String(result.stdout).split("\n").find(line => line.startsWith("cache-reclaim: "));
@@ -343,92 +342,6 @@ test("artifact cache probe errors retain data and never become successful deleti
     assert.equal(direct.status, 0, direct.stderr);
     const unsupported = fx.run("ns['shutil'].rmtree=lambda path: None");
     assert.equal(unsupported.status, 0, unsupported.stderr + unsupported.stdout); assert.ok(existsSync(cache)); assert.match(unsupported.stdout, /fd-safe-removal-unavailable/);
-  } finally { rmSync(fx.home, { recursive: true, force: true }); }
-});
-
-test("legacy sweeper retirement identifies the exact job and never stops a process", () => {
-  const fx = fixture();
-  try {
-    const program = String.raw`import runpy,pathlib,sys,plistlib,types
-ns=runpy.run_path(sys.argv[1]);home=pathlib.Path(sys.argv[2]);p=home/'Library/LaunchAgents/com.craigoley.disk-sweep.plist';p.parent.mkdir(parents=True)
-p.write_bytes(plistlib.dumps({'Label':ns['LABEL'],'ProgramArguments':ns['LEGACY_ARGS']}))
-(home/'bin').mkdir();script=home/'bin/covtmp-sweep.zsh';script.write_bytes(b'known legacy fixture')
-ns['retire'].__globals__['LEGACY_SCRIPT_SHA256']=ns['hashlib'].sha256(script.read_bytes()).hexdigest()
-assert ns['retire'](home)['state']=='would-disable-identified-legacy-job'
-p.write_bytes(plistlib.dumps({'Label':ns['LABEL'],'ProgramArguments':ns['LEGACY_ARGS'],'Program':ns['LEGACY_ARGS'][0]}))
-assert ns['retire'](home)['state']=='would-disable-identified-legacy-job'
-calls=[]
-def run(argv,**kw):
- calls.append(argv)
- return types.SimpleNamespace(returncode=0,stdout='"com.craigoley.disk-sweep" => true',stderr='')
-ns['subprocess'].run=run
-result=ns['retire'](home,True)
-assert result['state']=='disabled-legacy-job-plist-preserved',result
-assert result['runningProcessesStopped']==0 and not p.exists() and pathlib.Path(result['archive']).is_file()
-assert [a[1] for a in calls]==['disable','print-disabled'],calls
-assert ns['retire'](home,True)['state']=='absent'
-`;
-    const r = spawnSync("python3", ["-c", program, retire, fx.home], { encoding: "utf8" }); assert.equal(r.status, 0, r.stderr + r.stdout);
-    const real = spawnSync("python3", [retire], { encoding: "utf8", env: { ...process.env, HOME: fx.home } }); assert.equal(real.status, 0, real.stderr + real.stdout); assert.match(real.stdout, /absent/);
-  } finally { rmSync(fx.home, { recursive: true, force: true }); }
-});
-
-test("legacy sweeper retirement refuses Program overrides without launchctl or plist changes", () => {
-  const fx = fixture();
-  try {
-    const program = String.raw`import runpy,pathlib,sys,plistlib
-ns=runpy.run_path(sys.argv[1]);home=pathlib.Path(sys.argv[2]);p=home/'Library/LaunchAgents/com.craigoley.disk-sweep.plist';p.parent.mkdir(parents=True)
-(home/'bin').mkdir();script=home/'bin/covtmp-sweep.zsh';script.write_bytes(b'known legacy fixture')
-ns['retire'].__globals__['LEGACY_SCRIPT_SHA256']=ns['hashlib'].sha256(script.read_bytes()).hexdigest()
-calls=[]
-def unexpected_launchctl(argv,**kw):
- calls.append(argv)
- raise AssertionError('a different executable must never reach launchctl')
-ns['subprocess'].run=unexpected_launchctl
-for value in ['/usr/bin/sleep','/bin/zsh ','',0,False,[],{}]:
- raw=plistlib.dumps({'Label':ns['LABEL'],'ProgramArguments':ns['LEGACY_ARGS'],'Program':value})
- p.write_bytes(raw);before=p.stat()
- for apply in [False,True]:
-  result=ns['retire'](home,apply)
-  assert result=={'state':'held-different-job','changed':False},(value,result)
-  after=p.stat()
-  assert p.read_bytes()==raw and (before.st_ino,before.st_mtime_ns,before.st_ctime_ns)==(after.st_ino,after.st_mtime_ns,after.st_ctime_ns)
- assert list(p.parent.iterdir())==[p],list(p.parent.iterdir())
-assert calls==[],calls
-`;
-    const r = spawnSync("python3", ["-c", program, retire, fx.home], { encoding: "utf8" });
-    assert.equal(r.status, 0, r.stderr + r.stdout);
-  } finally { rmSync(fx.home, { recursive: true, force: true }); }
-});
-
-test("legacy sweeper retirement verifies exact macOS disabled tokens and retains ambiguous evidence", () => {
-  const fx = fixture();
-  try {
-    const program = String.raw`import runpy,pathlib,sys,plistlib,types
-ns=runpy.run_path(sys.argv[1]);home=pathlib.Path(sys.argv[2]);p=home/'Library/LaunchAgents/com.craigoley.disk-sweep.plist';p.parent.mkdir(parents=True)
-(home/'bin').mkdir();script=home/'bin/covtmp-sweep.zsh';script.write_bytes(b'known legacy fixture')
-ns['retire'].__globals__['LEGACY_SCRIPT_SHA256']=ns['hashlib'].sha256(script.read_bytes()).hexdigest()
-raw=plistlib.dumps({'Label':ns['LABEL'],'ProgramArguments':ns['LEGACY_ARGS']})
-for token in ['enabled','false','trueish','disabled-extra','unknown']:
- p.write_bytes(raw);calls=[]
- def run(argv,**kw):
-  calls.append(argv);return types.SimpleNamespace(returncode=0,stdout='"com.craigoley.disk-sweep" => '+token,stderr='')
- ns['subprocess'].run=run
- assert ns['retire'](home,True)=={'state':'disable-unverified','changed':True}
- assert p.read_bytes()==raw and [a[1] for a in calls]==['disable','print-disabled']
-for output in ['"comXcraigoleyXdisk-sweep" => disabled','"com.craigoley.disk-sweep" => disabled\n"com.craigoley.disk-sweep" => enabled','']:
- assert ns['confirmed_disabled'](output) is False
-p.write_bytes(raw);calls=[]
-def run(argv,**kw):
- calls.append(argv);return types.SimpleNamespace(returncode=0,stdout='disabled services = {\n\t"com.craigoley.disk-sweep" => disabled\n}',stderr='')
-ns['subprocess'].run=run
-result=ns['retire'](home,True)
-assert result['state']=='disabled-legacy-job-plist-preserved',result
-assert pathlib.Path(result['archive']).read_bytes()==raw and not p.exists()
-assert [a[1] for a in calls]==['disable','print-disabled']
-`;
-    const r = spawnSync("python3", ["-c", program, retire, fx.home], { encoding: "utf8" });
-    assert.equal(r.status, 0, r.stderr + r.stdout);
   } finally { rmSync(fx.home, { recursive: true, force: true }); }
 });
 

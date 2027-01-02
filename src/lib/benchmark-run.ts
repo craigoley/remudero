@@ -494,7 +494,8 @@ function callEvidence(row: Record<string, unknown>) {
   const output = observedNonnegative(rawTokens?.output, "worker-tokens-not-reported");
   const usageState = row.token_usage_state;
   const completeUsage = usageState === undefined || usageState === "observed";
-  const tokenReason = usageState === "partial" ? "worker-token-usage-partial"
+  const tokenReason = typeof row.tokens_unavailable_reason === "string" && row.tokens_unavailable_reason.length > 0
+    ? row.tokens_unavailable_reason : usageState === "partial" ? "worker-token-usage-partial"
     : usageState === "unavailable" ? "worker-token-usage-unavailable"
       : !completeUsage ? "worker-token-usage-invalid" : "worker-tokens-not-reported";
   const tokens: Evidence<{ input: number; output: number }> = completeUsage && input.state === "observed" && output.state === "observed"
@@ -590,15 +591,19 @@ export function benchmarkWorkerAttemptResources(result: WorkerResult, lane?: str
   const fields = workerLedgerFields(result);
   const observedEnvelope = typeof result.subtype === "string" && result.subtype.length > 0;
   const costEnvelopeObserved = observedEnvelope
-    && (lane !== "sweep-fix" || result.outputRetention?.originalSubtype !== "");
+    && ((lane !== "sweep-fix" && lane !== "paired-trial") || result.outputRetention?.originalSubtype !== "");
   const codexPlaceholder = result.provider === "codex";
   const costObserved = costEnvelopeObserved && !(codexPlaceholder && result.costUsd === 0);
-  const costReason = (lane !== "isolation" && lane !== "sweep-fix") || costObserved ? undefined
+  const costReason = (lane !== "isolation" && lane !== "sweep-fix" && lane !== "paired-trial") || costObserved ? undefined
     : !costEnvelopeObserved ? "worker-result-envelope-not-reported"
       : codexPlaceholder && result.outputRetention?.completion?.state === "absent" ? "codex-stdout-report-absent"
         : codexPlaceholder && fields.billing_mode === "subscription" ? "subscription-cost-not-reported"
           : "worker-cost-not-reported";
-  const tokensObserved = observedEnvelope && (fields.token_usage_state === undefined
+  const tokenEnvelopeObserved = observedEnvelope
+    && ((lane !== "review" && lane !== "paired-trial") || result.outputRetention?.originalSubtype !== "");
+  // Usage completeness is independent of subtype; the paired worker's parser supplies this state.
+  const tokensObserved = lane === "paired-trial" && fields.token_usage_state === "observed"
+    || tokenEnvelopeObserved && (fields.token_usage_state === undefined
     ? !(codexPlaceholder && result.tokens.input === 0 && result.tokens.output === 0
       && result.tokens.cacheRead === 0 && result.tokens.cacheCreation === 0)
     : fields.token_usage_state === "observed");
@@ -638,6 +643,12 @@ export function benchmarkWorkerAttemptResources(result: WorkerResult, lane?: str
     worker_duration_ms: fields.worker_duration_ms,
     ...(observedEnvelope || lane === "isolation" ? { billing_mode: fields.billing_mode } : {}),
     ...(tokensObserved ? { tokens: fields.tokens } : {}),
+    ...((lane !== "review" && lane !== "paired-trial") || tokensObserved ? {} : {
+      tokens_unavailable_reason: !tokenEnvelopeObserved && (lane !== "paired-trial" || fields.token_usage_state === undefined)
+        ? "worker-result-envelope-not-reported"
+        : fields.token_usage_state === "partial" ? "worker-token-usage-partial"
+          : fields.token_usage_state === "unavailable" ? "worker-token-usage-unavailable" : "worker-tokens-not-reported",
+    }),
     ...(fields.token_usage_state === undefined ? {} : { token_usage_state: fields.token_usage_state }),
     ...(costObserved ? { total_cost_usd: fields.total_cost_usd } : {}),
     ...(costReason === undefined ? {} : { cost_unavailable_reason: costReason }),
@@ -993,8 +1004,13 @@ export function benchmarkNonDispatchSpawn(
         const id = typeof fields.selection_assignment_id === "string" && fields.selection_assignment_id.length > 0
           ? fields.selection_assignment_id : undefined;
         if (id ? terminalAssignmentIds.has(id) : result !== undefined && terminalResults.has(result)) return;
-        if ((lane === "isolation" || lane === "sweep-fix") && fields.total_cost_usd === undefined && fields.cost_unavailable_reason === undefined) {
+        // W1-T18353: a thrown or result-less paired-trial attempt names why it has no cost; it is never given an amount.
+        if ((lane === "isolation" || lane === "sweep-fix" || lane === "paired-trial") && fields.total_cost_usd === undefined && fields.cost_unavailable_reason === undefined) {
           fields = { ...fields, cost_unavailable_reason: "worker-result-not-reported" };
+        }
+        if ((lane === "review" || lane === "paired-trial") && fields.tokens === undefined && fields.tokens_unavailable_reason === undefined) {
+          fields = { ...fields, tokens_unavailable_reason: fields.benchmark_run_unavailable_reason
+            ?? fields.worker_failure ?? "worker-result-not-reported" };
         }
         const row = { step: "worker.attempt", ...fields,
           assignment_observed: id !== undefined && observedAssignmentIds.has(id) };
@@ -1051,6 +1067,11 @@ export function benchmarkNonDispatchSpawn(
     }
     const assignmentId = result.selectionAssignmentId ?? observedAssignmentId;
     const observedEnvelope = typeof result.subtype === "string" && result.subtype.length > 0;
+    // spawnWorker normalizes terminal status independently of the provider's subtype.
+    const returnedOutcome = lane === "paired-trial" ? result.executionEvidence?.execution.terminal : undefined;
+    const success = result.isError || result.apiError || result.usageRefusal ? false
+      : returnedOutcome === undefined ? observedEnvelope ? true : undefined
+      : returnedOutcome.state === "observed" ? returnedOutcome.value === "success" : undefined;
     const terminal = nonDispatchTerminalEvidence(result);
     let resources: Record<string, unknown>;
     try { resources = benchmarkWorkerAttemptResources(result, lane); }
@@ -1061,8 +1082,7 @@ export function benchmarkNonDispatchSpawn(
         error_class: error instanceof TypeError ? "TypeError" : error instanceof Error ? "Error" : "non-error" }));
     }
     recordAttempt({ ...attemptAssignmentJoin(assignmentId, false),
-      ...(result.isError || result.apiError || result.usageRefusal ? { success: false }
-        : observedEnvelope ? { success: true } : {}), terminal_evidence: terminal, ...resources }, result);
+      ...(success === undefined ? {} : { success }), terminal_evidence: terminal, ...resources }, result);
     return result;
   };
 }

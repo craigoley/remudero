@@ -15,6 +15,7 @@ import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { withGhShim } from "#test/helpers/gh-shim.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { INSTANCE_REGISTRY_FIXTURE, writeRegistryFixtures } from "#test/helpers/registry-fixtures.js";
 
 // W1-T18118. Word Isles #181: a daemon in shadow merged its own plan pull request. The arm looked for the registry in the
 // daemon's state folder, which holds none, and a plan run's --repo-root is the product's checkout, which holds none either.
@@ -75,15 +76,24 @@ test("W1-T18118: with the registry in core's checkout and none in the state fold
   }
 });
 
-test("W1-T18118: a process started with --repo-root on a product reads core's registry, not the product's", async () => {
+test("W1-T18118: a process started with --repo-root on a product reads core's registry, not the product's", async (t) => {
   await withHostLayout((at) => {
     const checkout = gitRepo({ kind: "t18118-product" });
+    t.after(() => checkout.cleanup());
     const product = putRegistry(checkout.dir, "instances: {}\n");
-    const rows = parseInstanceRegistry(readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8")).instances;
+    const rows = parseInstanceRegistry(INSTANCE_REGISTRY_FIXTURE).instances;
     assert.ok(rows.length > 1, "positive control: core's registry has rows");
+    const fixture = writeRegistryFixtures(at.ownTree);
     const source = [
+      'import fs from "node:fs";',
+      'import { relative } from "node:path";',
+      'import { syncBuiltinESMExports } from "node:module";',
       `import { repoRoot } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "src/lib/repo-location.ts")).href)};`,
-      `import { runningInstanceMode } from ${JSON.stringify(pathToFileURL(join(REPO_ROOT, "src/lib/instance-mode.ts")).href)};`,
+      // Keep the real engine-tree decision and serve the fixture at its file read.
+      "const read = fs.readFileSync;",
+      `fs.readFileSync = (path, ...args) => read(typeof path === "string" && relative(${JSON.stringify(REPO_ROOT)}, path) === ".remudero/daemon-instances.yaml" ? ${JSON.stringify(fixture)} : path, ...args);`,
+      "syncBuiltinESMExports();",
+      `const { runningInstanceMode } = await import(${JSON.stringify(pathToFileURL(join(REPO_ROOT, "src/lib/instance-mode.ts")).href)});`,
       `const repos = ${JSON.stringify(rows.map((row) => row.repo))};`,
       "console.log(JSON.stringify({ repoRoot, modes: repos.map((repo) => runningInstanceMode(repo, [])) }));",
     ].join("\n");
@@ -95,7 +105,6 @@ test("W1-T18118: a process started with --repo-root on a product reads core's re
       { cwd: product, encoding: "utf8", env })) as { repoRoot: string; modes: string[] };
     assert.equal(read.repoRoot, product, "positive control: the process does treat the product as its repository");
     assert.deepEqual(read.modes, rows.map((row) => row.mode ?? "live"));
-    checkout.cleanup();
   });
 });
 

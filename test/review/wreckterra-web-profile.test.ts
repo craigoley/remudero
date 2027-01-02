@@ -6,7 +6,7 @@ import { pathToFileURL } from "node:url";
 import { execWhitelistedProof, parseWhitelistedProof, pinnedVitestCli } from "#src/lib/review.js";
 import { targetProfileFor } from "#src/lib/target-profiles.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
-import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { MANAGED_REPOS_FIXTURE } from "#test/helpers/registry-fixtures.js";
 
 const TARGET = { owner: "craigoley", repo: "wreckterra" };
 const TITLE = "fixture invariant";
@@ -68,7 +68,7 @@ test("W1-T10614: a failing Wreckterra test cannot produce a passing proof", (t) 
 });
 
 test("managed discovery includes only the exact owned Wreckterra addition", () => {
-  const registry = JSON.parse(readFileSync(join(REPO_ROOT, ".remudero/managed-repos.json"), "utf8"));
+  const registry = JSON.parse(MANAGED_REPOS_FIXTURE);
   // W1-T14552 adds oley-arcade for maintenance intake only; it registers no proof runner. W1-T17648 adds askthebot, W1-T17908 Word Isles,
   // W1-T18662 Wild Trails and Neon Drift, W1-T20063 Rogue Descent.
   assert.deepEqual(registry.repos, ["craigoley/remudero-site", "craigoley/remudero-console", "craigoley/wreckterra", "craigoley/oley-arcade", "craigoley/askthebot", "craigoley/v0-word-archipelago", "craigoley/wild-trails", "craigoley/neon-drift", "craigoley/rogue-descent"]);

@@ -3,7 +3,7 @@ import { afterEach, test, type TestContext } from "node:test";
 import fs, { appendFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, relative } from "node:path";
 import { setImmediate as flush } from "node:timers/promises";
 
 import { daemonInstallationRegistry, startDaemonInstallationBudget } from "#src/cli/commands/daemon.js";
@@ -12,12 +12,13 @@ import { DEFAULT_HOST_INSTANCE_REGISTRY_PATH, installationConsumers, registryIns
 import { ledgerExceedsRotationCeiling, rotateLedger } from "#src/lib/ledger.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
+import { registryFixture } from "#test/helpers/registry-fixtures.js";
 import { daemonCommand } from "#test/helpers/run-task-daemon.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const INSTALLATION = "155256285";
 const TARGET = "craigoley/remudero";
-const CHECKOUT_REGISTRY = join(REPO_ROOT, ".remudero", "daemon-instances.yaml");
+const CHECKOUT_REGISTRY = ".remudero/daemon-instances.yaml";
 
 /** The checkout copy's shape: three live instances that name no installation, one on another, one retired. */
 const OMITTED_IDS = [
@@ -42,14 +43,17 @@ function configuredRow(
   return rows.find((row) => row.step === "github.budget.configured")?.extra;
 }
 
-/** fs.readFileSync fails for the host registry path only; every other path reads as normal. */
-function hostRegistryFails(t: TestContext, code: string): unknown[] {
+/** Refuse the host read and optionally serve fixture bytes to the daemon's own checkout fallback. */
+function hostRegistryFails(t: TestContext, code: string, checkoutFixture?: string): unknown[] {
   const originalRead = fs.readFileSync;
   const attempted: unknown[] = [];
   t.mock.method(fs, "readFileSync", ((...args: Parameters<typeof fs.readFileSync>) => {
     attempted.push(args[0]);
     if (args[0] === DEFAULT_HOST_INSTANCE_REGISTRY_PATH) {
       throw Object.assign(new Error(`${code}: open '${DEFAULT_HOST_INSTANCE_REGISTRY_PATH}'`), { code });
+    }
+    if (checkoutFixture !== undefined && typeof args[0] === "string" && relative(REPO_ROOT, args[0]) === CHECKOUT_REGISTRY) {
+      return originalRead(join(checkoutFixture, CHECKOUT_REGISTRY), args[1]);
     }
     return originalRead(...args);
   }) as typeof fs.readFileSync);
@@ -64,14 +68,15 @@ function hostRegistryFails(t: TestContext, code: string): unknown[] {
 afterEach(() => configureGithubInstallationBudget(undefined));
 
 test("W1-T12670 criterion 1: with no host file the daemon reads the checkout's registry and the row names it", (t) => {
+  const { root: checkout, registryPath: registry } = registryFixture(t);
   const attempted = hostRegistryFails(t, "ENOENT");
-  const read = daemonInstallationRegistry(REPO_ROOT);
-  assert.equal(read?.source, CHECKOUT_REGISTRY);
+  const read = daemonInstallationRegistry(checkout);
+  assert.equal(read?.source, registry);
   assert.equal(read?.omitsInstallationIds, true);
-  assert.deepEqual(attempted, [DEFAULT_HOST_INSTANCE_REGISTRY_PATH, CHECKOUT_REGISTRY]);
-  const row = configuredRow(() => daemonInstallationRegistry(REPO_ROOT));
+  assert.deepEqual(attempted, [DEFAULT_HOST_INSTANCE_REGISTRY_PATH, registry]);
+  const row = configuredRow(() => daemonInstallationRegistry(checkout));
   assert.equal(row?.outcome, "configured");
-  assert.equal(row?.source, CHECKOUT_REGISTRY);
+  assert.equal(row?.source, registry);
 
   // A checkout with no registry copy either stays unconfigured, with the reason.
   const empty = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}no-checkout-registry-`));
@@ -82,8 +87,9 @@ test("W1-T12670 criterion 1: with no host file the daemon reads the checkout's r
 });
 
 test("W1-T12670 criterion 2: a host read error other than a missing file is logged, never hidden by the checkout", (t) => {
+  const { root: checkout } = registryFixture(t);
   const attempted = hostRegistryFails(t, "EACCES");
-  const row = configuredRow(() => daemonInstallationRegistry(REPO_ROOT));
+  const row = configuredRow(() => daemonInstallationRegistry(checkout));
   assert.deepEqual(row, {
     role: "daemon", outcome: "unconfigured", instance: "unknown", instance_reason: "no_registry", reason: "registry_unreadable",
     installation_id: INSTALLATION, error: `EACCES: open '${DEFAULT_HOST_INSTANCE_REGISTRY_PATH}'`,
@@ -144,7 +150,8 @@ test("W1-T12670 criterion 4: omitted installation ids count only on the checkout
 });
 
 test("W1-T12670 criterion 5: the real daemon start in a core-like container logs a configured share", async (t) => {
-  hostRegistryFails(t, "ENOENT");
+  const { root: checkout } = registryFixture(t);
+  hostRegistryFails(t, "ENOENT", checkout);
   const saved: Record<string, string | undefined> = {};
   for (const name of ["GH_APP_INSTALLATION_ID", "RMD_INSTANCE_NAME", "RMD_SELECTED_INSTANCE_REGISTRY", "RMD_INSTANCE_REGISTRY"]) {
     saved[name] = process.env[name];
@@ -189,7 +196,7 @@ test("W1-T12670 criterion 5: the real daemon start in a core-like container logs
   // Every unretired registry row takes a share, the oleyarcade (W1-T14552), wreckterra (W1-T14594), askthebot (W1-T17648) and
   // wordisles (W1-T17908), wildtrails and neondrift (W1-T18662) and roguedescent (W1-T20063) rows included.
   assert.equal(row.consumers, 14, "W1-T20063: core, site, console, ops, oleyarcade, wreckterra, askthebot, wordisles, wildtrails, neondrift and roguedescent plus the hand-run, run-child and serve shares");
-  assert.equal(row.source, CHECKOUT_REGISTRY);
+  assert.equal(relative(REPO_ROOT, row.source), CHECKOUT_REGISTRY);
 });
 
 test("W1-T12670 criterion 6: rotation keeps the github.budget.configured row of each surviving boot", () => {

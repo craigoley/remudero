@@ -13,6 +13,7 @@ import { test, type TestContext } from "node:test";
 import { parse } from "yaml";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { INSTANCE_REGISTRY_FIXTURE } from "#test/helpers/registry-fixtures.js";
 
 const POLICY = join(REPO_ROOT, "deploy", "resource-policy.sh");
 const HOST_MIB = 32000;
@@ -23,7 +24,7 @@ const OLEYARCADE = "remudero-oleyarcade-daemon";
 const FLOORS: Record<string, number> = { [CORE]: 8192, [SERVE]: 5632, [CONSOLE]: 2048, [SITE]: 2304 };
 
 function registryContainers(): string[] {
-  const { instances } = parse(readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8")) as {
+  const { instances } = parse(INSTANCE_REGISTRY_FIXTURE) as {
     instances: Record<string, { container_name: string; retired?: boolean }>;
   };
   return Object.values(instances).filter((row) => row.retired !== true).map((row) => row.container_name);

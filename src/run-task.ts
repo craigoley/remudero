@@ -2027,13 +2027,8 @@ function prepareWorktreeToolchain(
   return linked !== "no-source" && linked !== "failed";
 }
 
-/** W1-T3723 — RUN THE REVIEW FROM A TREE AT origin/main, WITHOUT RESTARTING ANYTHING. The reviewer refuses to judge while its loaded code is behind
- * origin/main (W1-T228); its checkout is detached, so self-sync refuses to fast-forward it (W1-T445); and the restart that would close the gap is refused
- * on a host whose instance registry names none (W1-T3596). Merging a change to src/lib/review.ts therefore STOPPED the reviewer with no way to start it
- * again. Stale reviewer code is a property of the LOADED MODULE, and a review needs fresh modules, not THIS process's. So the work moves instead: a
- * subprocess out of a worktree at origin/main. NOTHING MOVES AN EXISTING REF — a new detached tree is cut through the review path's own worktree helper, so
- * W1-T445 concern cannot arise. One tree per code sha, reused. FAILURE IS `undefined`, NEVER A VERDICT. Every failure falls back to the ordinary skip, so
- * this reviews with FRESH code or not at all — never with stale code — and W1-T3691's ladder still sees that skip and still escalates. */
+/** W1-T3723: review from a reusable, isolated child tree at origin/main so loaded code is fresh without restarting the detached reviewer.
+ * Failure is `undefined`, never a verdict; the ordinary skip still reaches W1-T3691's escalation ladder. */
 export function buildFreshTreeReviewRunner(
   repoDir: string,
   deps: FreshTreeReviewSeams,
@@ -12466,23 +12461,13 @@ export function describeMintWithHistory(mint: MintedTaskIdWithHistory): string {
   return `${mint.id} (max ${mint.maxSeen} across ${src})${warn}`;
 }
 
-/** `rmd next-task-id [--plan <path>] [--offline]` — the OPERATOR-facing half of the mint (lib/task-id.ts, layered with the git-history scan above). An id
- * picked by eye collided twice in one session (W1-T256->257 in #770, W1-T260->261 in #775: one already owned by a merged PR, one by a `plan/tasks.d/`
- * shard), each costing a mechanical renumber + re-push after `rmd lint-plan` refused the duplicate. A THIRD class — an id filed and later folded away,
- * invisible to every current-tree source — is what the history layer closes (W1-T278). This prints the derived id AND its provenance, so a mint is
- * checkable rather than trusted. Exits 0 on a clean mint, 1 when a source DEGRADED (an unreadable shard, a failed open-PR read, or a failed history scan):
- * the id is then a FLOOR that may still collide upward, and a non-zero exit is what stops a script from consuming it as authoritative. `--offline` skips
- * the open-PR read deliberately — that is a stated scope reduction, still reported, still exit 0 (the history scan still runs offline — it is a local git
- * read, not a network one). */
+/** `rmd next-task-id [--plan <path>] [--offline]` prints the derived id and provenance. Degraded sources make the id a non-authoritative floor and
+ * return 1; `--offline` omits only the open-PR read and reports that scope reduction. W1-T278's history scan catches ids no longer visible in current files. */
 /** Default window for `rmd emissions`. 30 days covers this host's entire rotation history, so
  *  "zero in the window" is a claim about the corpus rather than about retention. */
 const EMISSIONS_DEFAULT_DAYS = 30;
 
-/** Every ledger corpus file — BOTH rotation forms plus the live file — tagged with how to read it. W1-T444: this used to filter `n.endsWith(".ndjson")` and
- * so matched the live file and the plain rotations while missing every `.gz`. Its old doc claimed "undercounts by roughly 4x on this host (664 files)", a
- * figure that was true before the archives were compressed out of band and matched FOUR files by 2026-08-12 — it reached 38,744 of 418,898 distinct lines,
- * one in eleven. The classification now comes from {@link ledgerRotationEntries}, shared with `resolveLedgerUnion`, because two hand-maintained filters
- * that disagree IS the defect and a third would relocate it. */
+/** Every live and rotated ledger form, classified by {@link ledgerRotationEntries} so readers do not diverge (W1-T444). */
 export function ledgerCorpusFiles(stateDir: string): LedgerCorpusEntry[] {
   let names: string[];
   try {
@@ -13862,16 +13847,7 @@ function* reapBranchesSteps(
   if (plan.undetermined.length > 0) {
     print(`  undetermined: ${plan.undetermined.join(", ")}`);
   }
-  /*
-   * DRIFT DOES NOT BLOCK THE PRUNE, and that is a decision rather than an oversight. Every drift
-   * class this verb reports concerns the DECLARED GUARD LIST, and each one can only make the
-   * guarded set larger or name a branch that is already gone: `undeclaredGuards` is guarded by the
-   * name grep whether or not it is declared (planBranchReap ORs the two), `danglingCitations` and
-   * `deadDeclaredGuards` name branches absent from origin, and `orphanDeclarations` stays declared
-   * and therefore guarded. None can move a branch INTO `deletable`. Refusing to prune on drift
-   * would be a bound firing on a healthy condition — this repo's named recurring defect, and the
-   * live repo carries three such signals today, so the refusal would fire on its first real run.
-   */
+  // Drift only expands the guarded set or names absent branches; it cannot add a branch to deletable.
   if (!prune) {
     print(archiveStale
       ? "DRY RUN — no deletable branch was deleted. Re-run with --prune to delete the branches above."

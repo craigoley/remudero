@@ -13,6 +13,7 @@ import {
   requirePrimaryInstance,
 } from "../src/lib/instance-registry.js";
 import { daemonInstanceRows, isPrimaryDeployment } from "../src/lib/deployer.js";
+import { INSTANCE_REGISTRY_FIXTURE } from "#test/helpers/registry-fixtures.js";
 
 function row(name: string, extra: string[] = [], stateDir = `/state/${name}`): string {
   return [
@@ -88,7 +89,7 @@ test("W1-T4527: a deployment knows whether it is the primary", () => {
 });
 
 test("W1-T4527: the tracked registry names core as the primary, and both shell readers know the field", () => {
-  const tracked = readFileSync(new URL("../.remudero/daemon-instances.yaml", import.meta.url), "utf8");
+  const tracked = INSTANCE_REGISTRY_FIXTURE;
   assert.equal(requirePrimaryInstance(parseInstanceRegistry(tracked)).name, "core");
   for (const script of ["install-host-units.sh", "recycle-container.sh"]) {
     const src = readFileSync(new URL(`../deploy/${script}`, import.meta.url), "utf8");
