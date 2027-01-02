@@ -1404,15 +1404,14 @@ function advanceStatusLedger(path: string, fd: number, stat: fs.Stats, held: Sta
 export function createLedgerLinesReader(path: string): () => LedgerLines {
   let held: StatusLedgerTail | undefined;
   return () => {
-    const present = fs.existsSync(path);
     let fd: number | undefined;
     try {
       fd = fs.openSync(path, "r");
       held = advanceStatusLedger(path, fd, fs.fstatSync(fd), held);
-      return retainedLedgerSnapshot(held.rows, held.pending, held.torn + Number(held.unfinished), present);
+      return retainedLedgerSnapshot(held.rows, held.pending, held.torn + Number(held.unfinished), true);
     } catch (error) {
       held = undefined;
-      if (fd === undefined && (error as NodeJS.ErrnoException).code === "ENOENT") return withReadMeta([], 0, present);
+      if (fd === undefined && (error as NodeJS.ErrnoException).code === "ENOENT") return withReadMeta([], 0, false);
       throw error;
     } finally {
       if (fd !== undefined) fs.closeSync(fd);
