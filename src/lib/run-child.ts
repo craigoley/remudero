@@ -46,6 +46,7 @@ import { PROBE_VERDICTS_FD, PROCESS_PROBE_VERDICTS, serveProbeVerdicts, type Pro
 import type { RunResult } from "./run-result.js";
 import { isWorkerProviderId, type WorkerProviderId } from "./config.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { isNetworkRemoteUrl } from "./live-write-guard.js";
 import { INSTALLATION_SHARE_DIVISOR_ENV, runChildInstallationEnv } from "./installation-budget-start.js";
 import { killProcessGroup } from "./worker-containment.js";
 import { execFileRouted } from "./spawn-helper.js";
@@ -289,8 +290,10 @@ const OWN_TREE = fileURLToPath(new URL("../../", import.meta.url));
 async function engineRepoDir(repoDir: string): Promise<string> {
   try {
     const [target, core] = await Promise.all([resolveOwnerRepoAtAsync(repoDir), resolveOwnerRepoAtAsync(OWN_TREE)]);
-    return target.owner.toLowerCase() === core.owner.toLowerCase() && target.repo.toLowerCase() === core.repo.toLowerCase()
-      ? repoDir : OWN_TREE;
+    if (target.owner.toLowerCase() === core.owner.toLowerCase() && target.repo.toLowerCase() === core.repo.toLowerCase()) return repoDir;
+    // An origin on local disk names no hosted repository: its last two folders are not an owner and a repository.
+    const origins = await Promise.all([repoDir, OWN_TREE].map((dir) => hostWorktreeGitAsync(dir, ["config", "--get", "remote.origin.url"])));
+    return origins.every(isNetworkRemoteUrl) ? OWN_TREE : repoDir;
   } catch (error) {
     // An unreadable origin cannot establish another repository. Retain the old judgement directory;
     // mainTipSha and newestCurrentEngine still enforce eligibility and report their read failures.

@@ -545,7 +545,7 @@ writeStatus(dir, { schema: RUN_CHILD_SCHEMA, runId: spec.value.runId, identity: 
   result: { taskId: spec.value.taskId, runId: spec.value.runId, merged: false, verdict: "no_pr", costUsd: 0 } });
 `);
     const built = await buildChildEntries({ root: engine, entries: [{ name: "run-child", source: "src/run-child-main.ts" }], workers: [] });
-    writeFileSync(join(engine, "engine.json"), JSON.stringify({ sha: execFileSync("git", ["rev-parse", "origin/main"], { encoding: "utf8" }).trim(), sourceHash: built.sourceHash, builtAt: Date.now() }));
+    writeFileSync(join(engine, "engine.json"), JSON.stringify({ sha: repo.git("rev-parse", "HEAD"), sourceHash: built.sourceHash, builtAt: Date.now() }));
     mkdirSync(join(f.stateRoot, "engines"), { recursive: true });
     renameSync(engine, join(f.stateRoot, "engines", built.sourceHash));
     const code = await daemonCommand(["--allow-self-target", "--max", "0"], {

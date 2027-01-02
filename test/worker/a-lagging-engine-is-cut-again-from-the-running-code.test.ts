@@ -402,6 +402,20 @@ test("W1-T20697 criterion 3: core judges its engine where it did before", TIMEOU
   assert.equal(spec.value.engine.sha, fx.main);
 });
 
+test("W1-T20697: an origin on local disk names no other repository, so its engine is judged in the daemon's checkout", TIMEOUT, async (t) => {
+  const origin = gitRepo({ scope: t, bare: true, kind: "engine-local-origin" });
+  for (const url of [origin.dir, `file://${origin.dir}`]) {
+    const repo = gitRepo({ scope: t, kind: "engine-local-product" });
+    repo.addRemote("origin", url);
+    const judged: string[] = [];
+    const ports = { mainSha: async (dir: string) => { judged.push(dir); return MAIN; }, refreshEngine: () => undefined };
+    const input = { ...spawnInput(tmp("local-origin")), repoDir: repo.dir };
+    await startRunChildProbe({ ...input, plan: Promise.resolve(undefined) }, { ...ports, readMode: () => "shadow" });
+    await spawnRunChild(input, ports);
+    assert.deepEqual(judged, [repo.dir, repo.dir], url);
+  }
+});
+
 test("W1-T20697 criterion 4: an engine that is not on core's main is refused", TIMEOUT, async (t) => {
   const fx = judgingFixture(t);
   publish(fx.state, fx.main);
