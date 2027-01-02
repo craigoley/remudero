@@ -8497,6 +8497,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   };
 
   let activeRetroCrossingKey: string | undefined;
+  let heldRetroLaneKey: string | undefined;
 
   // W1-T17943: the host's shortage hold first, then the room the waiting reviews want. `startingBuilds` are builds this tick let in.
   // `lanes` are the builds a refill finds started or offered: each takes a place, also while it sets up and has no worker yet.
@@ -9235,6 +9236,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       // W1-T2981: decide refusal before writing `retro_triggered`, else a detached retro's still-firing trigger counts once per tick.
       if (decision === undefined || decision.fire === false) {
         activeRetroCrossingKey = undefined;
+        heldRetroLaneKey = undefined;
       } else if (decision.fire && deps.runRetroTrigger && detachedActionInFlight("retro")) {
         log("daemon.retro_trigger.already_detached", { reason: decision.reason });
       } else if (decision?.fire) {
@@ -9246,9 +9248,14 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
         // The command still takes this lock atomically. Defer before consuming the crossing or recording an attempt.
         const holder = deps.runRetroTrigger && retroLockPath ? readDrainLock(retroLockPath) : null;
         if (holder && !isHolderStale(holder, { isPidAlive: defaultIsPidAlive })) {
-          log("daemon.retro_trigger.held", { reason: "another retro holds the lane", holder_pid: holder.pid, holder_host: holder.host });
+          const heldKey = JSON.stringify([holder.pid, holder.host]);
+          if (heldRetroLaneKey !== heldKey) {
+            heldRetroLaneKey = heldKey;
+            log("daemon.retro_trigger.held", { reason: "another retro holds the lane", holder_pid: holder.pid, holder_host: holder.host });
+          }
           return false;
         }
+        heldRetroLaneKey = undefined;
         const crossingKey = retroTriggerCrossingKey(decision);
         if (activeRetroCrossingKey === crossingKey) {
           log("daemon.retro_trigger.crossing_already_fired", { reason: decision.reason });
