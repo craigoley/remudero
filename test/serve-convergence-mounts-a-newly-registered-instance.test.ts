@@ -215,7 +215,7 @@ function stubbedSeams(t: { after: (fn: () => void) => void }) {
   const f = { plan: [] as string[], mounted: [] as string[], calls: [] as string[][], replaced: 0, throwPlan: false };
   const exec = (cmd: string, args: string[]): string => {
     f.calls.push([cmd, ...args]);
-    if (cmd === "bash" && args.includes("--instance-mount-plan")) {
+    if (cmd === "env" && args.includes("--instance-mount-plan")) {
       if (f.throwPlan) throw new Error("launcher refused the plan");
       return f.plan.map((n) => `instance\t${n}\t${BASE}/${n}\n`).join("");
     }

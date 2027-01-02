@@ -156,7 +156,7 @@ function shippedReader(f: Fixture, execFile: (cmd: string, args: string[]) => st
 /** Real bash for the plan under `env`; `inspect` answers docker. */
 function execWith(f: Fixture, inspect: (args: string[]) => string, env: NodeJS.ProcessEnv = {}) {
   return (cmd: string, args: string[]): string => {
-    if (cmd === "bash") return execFileSync(cmd, args, { encoding: "utf8", env: { ...f.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
+    if (cmd === "bash" || (cmd === "env" && args.includes("bash"))) return execFileSync(cmd, args, { encoding: "utf8", env: { ...f.env, ...env }, stdio: ["ignore", "pipe", "pipe"] });
     if (cmd === "docker") return inspect(args);
     throw new Error(`unexpected ${cmd}`);
   };
