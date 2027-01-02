@@ -197,7 +197,7 @@ test("W1-T12204 criterion 4: claim evidence reads the origin status in the repos
 
 test("W1-T12204 criterion 6: the legacy public proposal still uses its feedback status proof", () => {
   const message = triageCommitMessage({ decision: { action: "propose", status: "proposed", detail: "file task", files: [TASK_PATH] }, feedbackId: ID, taskId: "W1-T5" });
-  assert.ok(message.includes(`grep: status: proposed in ${REL}`));
+  assert.ok(message.includes(`grep: ^status: proposed$ in ${REL}`));
 });
 
 
@@ -272,7 +272,7 @@ test("W1-T12204 criterion 6 and criterion 7: real legacy PROPOSE commits its fee
   const branch = f.publicOrigin.git("for-each-ref", "--format=%(refname)", "refs/heads/run-TRIAGE-*").trim();
   const first = f.publicOrigin.git("rev-list", "--reverse", `main..${branch}`).trim().split("\n")[0];
   assert.deepEqual(f.publicOrigin.git("diff-tree", "--no-commit-id", "--name-only", "-r", first).trim().split("\n").sort(), [REL, TASK_PATH].sort());
-  assert.ok(f.publicOrigin.git("log", "-1", "--format=%B", first).includes(`grep: status: proposed in ${REL}`));
+  assert.ok(f.publicOrigin.git("log", "-1", "--format=%B", first).includes(`grep: ^status: proposed$ in ${REL}`));
   assert.equal(f.privateOrigin.git("for-each-ref", "--format=%(refname)", "refs/heads/feedback-landing*").trim(), "");
 });
 
