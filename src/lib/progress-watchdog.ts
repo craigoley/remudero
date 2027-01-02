@@ -323,13 +323,13 @@ export function inFlightPass(rows: ReadonlyArray<Record<string, unknown>>, nowMs
   return pulsed ? { startedMs: started.ms, boundMs: started.boundMs } : undefined;
 }
 
+export type LoopLagConsumerInventory = "daemon.loop_lag consumers: progress-watchdog.ts=current-generation liveness; liveness-pulse.ts=loop pulse and lag observation; incident-invariants.ts=incident evaluation";
+
 /**
  * W1-T9516 — 2026-10-14 05:35:56Z, A DAEMON WHOSE LOOP HAD RESUMED WAS RECYCLED AS STALLED. pid 3182622's loop was
  * blocked for 45.7 min; at 05:35:46Z it wrote `daemon.loop_lag` lag_ms 2,742,587, the row its loop writes on the first
  * tick after a block clears. Ten seconds later the verdict read the 46.8-min-old progress row and asked for a recycle,
  * which replaced a daemon that was posting reviews again.
- *
- * daemon.loop_lag consumers: progress-watchdog.ts=current-generation liveness; liveness-pulse.ts=loop pulse and lag observation; incident-invariants.ts=incident evaluation
  *
  * A RESUME is a `daemon.loop_lag` row newer than the newest progress row, written by the current generation (the
  * `actor_pid`, and `host` when stamped, of the newest `daemon.boot`), carrying a positive lag_ms at least interval_ms
