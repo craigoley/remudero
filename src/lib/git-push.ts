@@ -1021,6 +1021,17 @@ export type PushGateOutcome =
 const refusalDetail = (err: unknown): string =>
   `${gateFailureDetail(err)}: ${String((err as { stderr?: unknown } | null)?.stderr ?? "").trim().split("\n").slice(-20).join("\n")}`.slice(0, 4000);
 
+/** W1-T20718: what the host's own push scan finds in the commits of `sha` that origin does not have: "<kind> in <file>" rows,
+ *  never a value. A scan that could not be made whole throws, so that no caller takes it for a clean one. */
+export async function scanUnpublishedCommits(worktreePath: string, sha: string): Promise<string[]> {
+  const scan = await runHookAsync(worktreePath, { hook: join(HOST_HOOKS_DIR, "pre-push"), args: [], env: prePushGateEnv(),
+    input: `refs/heads/scan ${sha} refs/heads/scan ${ZERO_SHA}\n` });
+  if (!scan.refused) return [];
+  const rows = String((scan.err as { stderr?: unknown }).stderr ?? "").split("\n").filter((row) => /^ {2}\S.* in /.test(row)).map((row) => row.trim());
+  if (rows.length === 0) throw new Error(`the scan of the unpublished commits failed: ${refusalDetail(scan.err)}`);
+  return rows;
+}
+
 /** `onScanned` releases the head for hosted checks after its secret scan and command inventory check. */
 export async function runPushGate(
   worktreePath: string, { verdicts = defaultPushGateVerdicts(), onScanned }: { verdicts?: PushGateVerdicts; onScanned?: (key: PushGateKeyFields) => void } = {},

@@ -1,0 +1,128 @@
+{
+  "_provenance": {
+    "package": "@stryker-mutator/core@10.1.1",
+    "node": "v24.24.0",
+    "command": "node node_modules/@stryker-mutator/core/bin/stryker.js run stryker.conf.json",
+    "reproduction": "test/mutation-report-validity.test.ts: isolated positive.cjs command-runner test",
+    "retained": "Real files, source, mutant outcomes, durations and framework version; temporary projectRoot, default config, failure stacks and branding omitted."
+  },
+  "files": {
+    "positive.cjs": {
+      "language": "javascript",
+      "mutants": [
+        {
+          "id": "0",
+          "mutatorName": "ArrowFunction",
+          "replacement": "() => undefined",
+          "status": "Killed",
+          "testsCompleted": 1,
+          "duration": 510,
+          "killedBy": [
+            "0"
+          ],
+          "location": {
+            "end": {
+              "column": 38,
+              "line": 1
+            },
+            "start": {
+              "column": 18,
+              "line": 1
+            }
+          }
+        },
+        {
+          "id": "1",
+          "mutatorName": "ConditionalExpression",
+          "replacement": "true",
+          "status": "Killed",
+          "testsCompleted": 1,
+          "duration": 547,
+          "killedBy": [
+            "0"
+          ],
+          "location": {
+            "end": {
+              "column": 38,
+              "line": 1
+            },
+            "start": {
+              "column": 29,
+              "line": 1
+            }
+          }
+        },
+        {
+          "id": "2",
+          "mutatorName": "ConditionalExpression",
+          "replacement": "false",
+          "status": "Killed",
+          "testsCompleted": 1,
+          "duration": 512,
+          "killedBy": [
+            "0"
+          ],
+          "location": {
+            "end": {
+              "column": 38,
+              "line": 1
+            },
+            "start": {
+              "column": 29,
+              "line": 1
+            }
+          }
+        },
+        {
+          "id": "3",
+          "mutatorName": "EqualityOperator",
+          "replacement": "value >= 0",
+          "status": "Killed",
+          "testsCompleted": 1,
+          "duration": 439,
+          "killedBy": [
+            "0"
+          ],
+          "location": {
+            "end": {
+              "column": 38,
+              "line": 1
+            },
+            "start": {
+              "column": 29,
+              "line": 1
+            }
+          }
+        },
+        {
+          "id": "4",
+          "mutatorName": "EqualityOperator",
+          "replacement": "value <= 0",
+          "status": "Killed",
+          "testsCompleted": 1,
+          "duration": 482,
+          "killedBy": [
+            "0"
+          ],
+          "location": {
+            "end": {
+              "column": 38,
+              "line": 1
+            },
+            "start": {
+              "column": 29,
+              "line": 1
+            }
+          }
+        }
+      ],
+      "source": "module.exports = (value) => value > 0;\n"
+    }
+  },
+  "schemaVersion": "1.0",
+  "framework": {
+    "name": "StrykerJS",
+    "version": "10.1.1",
+    "dependencies": {}
+  }
+}

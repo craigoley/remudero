@@ -536,7 +536,7 @@ export function settledSweepDurations(rawLines: readonly string[]): number[] {
 /** Default minimum gap between two full passes started by the in-flight ticker's retrigger; it never throttles the once-per-iteration call. Without a
  * retrigger a 38.5-minute phase got one full pass (W1-T1272). Trap: this interval is itself a route into a concurrent pass that the wall-clock bound does
  * not cover, so {@link SweepLiveness} excludes the duplicate (W1-T2582). Forensics: docs/forensics/daemon.md. */
-export const DEFAULT_SWEEP_RETRIGGER_INTERVAL_MS = 20 * 60_000;
+const DEFAULT_SWEEP_RETRIGGER_INTERVAL_MS = 20 * 60_000;
 
 /** BACKSTOP: no-history fallback (W1-T5761); measured run lengths govern later phases (W1-T7697). */
 export const DISPATCH_PHASE_REFILL_BOUND_MS = 20 * 60_000;
