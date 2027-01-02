@@ -77,6 +77,18 @@ test("W1-T17685 a second identical PR-open refusal holds the task until its cont
   assert.equal(revised.independentBlockRelease?.blockingRunId, "r2");
 });
 
+test("W1-T20722 a corrected record frees the task after its run's verdict has left the live log", () => {
+  const rows = [...refusedRun(0, "r1"), ...refusedRun(5, "r2")].filter((row) => row.step !== "verdict");
+  const unchanged = project(rows, 500);
+  assert.equal(unchanged.independentFailureBlocked, true, "the same record still meets the same refusal");
+  assert.equal(unchanged.independentFailureHold, "identical-refusal");
+
+  const revised = project(rows, 500, task("a fixture task, with its proof corrected"));
+  assert.equal(revised.independentFailureBlocked, undefined);
+  assert.equal(revised.independentBlockRelease?.evidence, "contract_revised");
+  assert.equal(revised.independentBlockRelease?.blockingRunId, "r2");
+});
+
 test("W1-T17685 a handed-off run does not reset the failure streak", () => {
   const second = refusedRun(9, "r3", { proof: "grep: another in docs/audits/count.md" });
   const cut = project([...refusedRun(0, "r1"), ...handedOffRun(5, "r2"), ...second, mergedElsewhere(10)], 500);
