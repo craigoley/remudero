@@ -215,9 +215,11 @@ test("W1-T12789 criterion 1: Stryker 10 manifest lock and CLI agree", () => {
   const installed = qualifiedInstallation();
   assert.equal(installed.engines.node, ">=22.0.0");
   assert.ok(Number(process.versions.node.split(".")[0]) >= 24, "run on the supported repository runtime");
+  // CLI bootstrap exceeded 10 seconds on the shared host; use the fixture run's bounded budget.
   const cli = spawnSync(process.execPath, [STRYKER_CLI, "--version"], {
-    cwd: REPO_ROOT, encoding: "utf8", timeout: 10_000,
+    cwd: REPO_ROOT, encoding: "utf8", timeout: 60_000,
   });
+  assert.ifError(cli.error);
   assert.equal(cli.status, 0, out(cli));
   assert.equal(cli.stdout.trim(), QUALIFIED_VERSION);
 });
