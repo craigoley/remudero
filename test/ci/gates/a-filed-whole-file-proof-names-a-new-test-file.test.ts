@@ -43,14 +43,13 @@ test("W1-T20698 criterion 1: a whole-file proof on a file main has is refused at
   assert.equal(findings(task(encoded)).length, 1);
 });
 
-// Guard: criterion 3 is expected to pass at the merge base because the allowance predates the change.
 test("W1-T20781 criterion 2: criterion 3 whole-file proof remains allowed (guard: W1-T20698 criterion 3: a whole-file proof for a new file passes)", () => {
   assert.equal(facts.pathExistsAtBase!(NEW), false);
   for (const opts of [BASE, {}, { moduleExists: facts.moduleExists }, { pathExistsAtBase: () => false, moduleExists: () => true }]) {
     const value = task(`unit test: ${NEW}`);
     value.files = ["src/lib/proof-grammar.ts", NEW];
     const filed = promoteIntroducedPlanOnlyDiagnostics(lintTask(value, opts).violations, undefined, true);
-    assert.deepEqual(filed.filter((v) => v.severity === "block"), []);
+    assert.deepEqual(filed.filter((v) => v.severity === "block"), [], "criterion 3 is expected to pass at the merge base because the allowance predates the change");
   }
   assert.deepEqual(findings(task(), {}), [], "an unavailable repository reader has no opinion");
   assert.deepEqual(findings({ ...task(), acceptance: undefined }), []);
