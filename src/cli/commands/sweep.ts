@@ -1984,6 +1984,8 @@ export function buildSweepLightHook(
           snapshotOpenPrs: openPrs,
           readCiGateRollup: undefined,
           reaggregateCiGate: undefined,
+          // Without the runs each check is sent alone, and GitHub refuses every one after the first.
+          readRunsToRequeue: effects.readCiGateRollup,
         }, policy));
         await Promise.all(passes);
       };

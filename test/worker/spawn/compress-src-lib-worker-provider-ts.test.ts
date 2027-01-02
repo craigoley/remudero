@@ -4,7 +4,7 @@ import { assertSameTokens, compressionPinBase } from "#test/helpers/compression-
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
 import { execFileSync, spawnSync } from "node:child_process";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -221,3 +221,19 @@ test("W1-T20705: the compressed file keeps its executable tokens", () => {
   assert.equal(actual.astDigest, previous.astDigest, "syntax and automatic semicolon insertion survive");
   assert.ok(actual.commentLines < previous.commentLines, "the token comparison accompanies a real compression");
 });
+
+function assertWorkerProviderCompression(t: TestContext) {
+  const sourcePath = "src/lib/worker-provider.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const actual = snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8"));
+  const previous = snapshot(before);
+  assertSameTokens(actual.tokens, previous.tokens, "executable tokens and literals match the PR base");
+  assert.equal(actual.astDigest, previous.astDigest, "syntax and automatic semicolon insertion match");
+  assert.ok(actual.commentLines < previous.commentLines, "comment lines decrease from the PR base");
+  assert.ok(actual.commentBytes < previous.commentBytes, "comment bytes decrease from the PR base");
+  t.diagnostic(`comment lines: ${previous.commentLines} -> ${actual.commentLines}; bytes: ${previous.commentBytes} -> ${actual.commentBytes}`);
+}
+
+test("W1-T20803: the compressed file keeps its executable tokens", assertWorkerProviderCompression);
+test("W1-T20803: comment compression preserves executable code", assertWorkerProviderCompression);
