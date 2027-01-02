@@ -2687,7 +2687,8 @@ function privateOnlyGateway(gateway: AsyncIssueGateway, repository: string, run:
   return gated as AsyncIssueGateway;
 }
 
-function escalationIssueRoute(opts: { destination?: EscalationDestinationRead; registryText?: EscalationRegistryRead }, code: string): ReturnType<EscalationDestinationRead> {
+function escalationIssueRoute(opts: { destination?: EscalationDestinationRead; registryText?: EscalationRegistryRead },
+  code: string, mode: "read" | "write" = "write"): ReturnType<EscalationDestinationRead> {
   // Production producers inject an exec too (SRE lane, liveness, host-alert), so only a destination names a route.
   const route = (opts.destination ?? hostEscalationDestination)();
   if (route.outcome === "named" || route.unrouted !== true) return route;
@@ -2697,7 +2698,8 @@ function escalationIssueRoute(opts: { destination?: EscalationDestinationRead; r
   try {
     if (engineRepository().toLowerCase() !== code.toLowerCase()) return route;
   } catch (error) {
-    if (!(error instanceof OwnerRepoUnresolvableError)) throw error;
+    // Readers can still look for existing issues in the code repository when engine identity is unavailable.
+    if (mode === "write" && !(error instanceof OwnerRepoUnresolvableError)) throw error;
     return { outcome: "unfiled", reason: "engine-repository-unreadable" };
   }
   return daemonInstanceEscalationRoute(registryText) ?? { outcome: "unfiled", reason: route.reason };
@@ -2720,7 +2722,7 @@ function daemonInstanceEscalationRoute(text: string | undefined): ReturnType<Esc
 /** W1-T14998 — the repository the host's escalation issues live in, for their readers: the route's, else the code's. */
 export function escalationIssueRepository(owner: string, repo: string,
   destination: EscalationDestinationRead = hostEscalationDestination, registryText?: EscalationRegistryRead): [string, string] {
-  const route = escalationIssueRoute({ destination, registryText }, `${owner}/${repo}`);
+  const route = escalationIssueRoute({ destination, registryText }, `${owner}/${repo}`, "read");
   if (route.outcome !== "named") return [owner, repo];
   const [routeOwner, routeRepo] = route.repository.split("/") as [string, string];
   return [routeOwner, routeRepo];
@@ -2731,7 +2733,7 @@ export function escalationIssueRepository(owner: string, repo: string,
 export function escalationIssueRepositories(owner: string, repo: string,
   destination: EscalationDestinationRead = hostEscalationDestination, registryText?: EscalationRegistryRead): string[] {
   const code = `${owner}/${repo}`;
-  const route = escalationIssueRoute({ destination, registryText }, code);
+  const route = escalationIssueRoute({ destination, registryText }, code, "read");
   return route.outcome === "named" && route.repository.toLowerCase() !== code.toLowerCase() ? [route.repository, code] : [code];
 }
 

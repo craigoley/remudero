@@ -2009,6 +2009,8 @@ function proofRepairPromptLines(input: {
   proofs: ProofDiscriminationEvidence["proofs"];
   stageable: readonly string[];
 }): string[] {
+  // A kept invariant passes at the merge base by design: it owes a declared guard, not a new-state assertion.
+  const kept = input.proofs.filter((p) => p.claim.startsWith("invariant:"));
   return [
     "",
     "PROOF-REPAIR ROUND (W1-T5544) — this round's MODE is proof-repair. Where this block differs from the",
@@ -2021,6 +2023,15 @@ function proofRepairPromptLines(input: {
     "GOAL: every proof above must EXIST and DISCRIMINATE — pass at head, fail at the merge base. Two repairs have worked by hand:",
     "  - a `unit test:` proof names a test TITLE that does not exist: rename the test so its title carries the claim's distinctive words;",
     "  - a proof that already passes at the merge base: make a test assert the state THIS PR newly records, so it fails without the PR.",
+    ...(kept.length > 0
+      ? [
+          "  - a claim starting with `invariant:`: a PROOF_AMENDMENT entry may carry a `kind: guard` line, declaring a regression guard.",
+          `THIS OVERRIDES the goal and repair lines above for: ${kept.map((p) => JSON.stringify(p.claim)).join(", ")}.`,
+          "Each such proof is a regression guard that passes at the merge base by design. Make NO test edit that asserts new state for it.",
+          "Instead, end your report with a PROOF_AMENDMENT: entry for it (claim and old_proof byte-for-byte; new_proof may repeat old_proof)",
+          "and put a `kind: guard` line directly under its new_proof line.",
+        ]
+      : []),
     "Before pushing, the parent runs `rmd check-proof <proof> --base <merge-base>` for EVERY proof above in your worktree and pushes only",
     "if each now passes at head and fails at base. Otherwise the round is REFUSED (a refusal, not a strike) and nothing is pushed.",
     "If the PLAN's proof is itself wrong (it names behaviour this PR does not change), make no edit and end your report with the",
@@ -8648,7 +8659,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         };
         amendment = await ask({});
         // W1-T12543: a refusal a fresh read can clear is asked once more before this round refuses its commit.
-        if (amendment.kind === "refused" && (SCOPE_AMENDMENT_RETRYABLE_REFUSALS.has(amendment.reason) || amendment.reason === "ops-landing-refused")) amendment = await ask({ retry: 1 });
+        if (amendment.kind === "refused" && (SCOPE_AMENDMENT_RETRYABLE_REFUSALS.has(amendment.reason) || amendment.reason === "ops-landing-refused" || (amendment.reason === "ops-landing-failed" && /during the plan preflight|task-files-landing-pending/.test(amendment.detail)))) amendment = await ask({ retry: 1 });
       }
       if (amendment.kind !== "refused") {
         logFixDone(undefined, "scope_amendment_pending");
