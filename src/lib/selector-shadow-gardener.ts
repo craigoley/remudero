@@ -698,18 +698,19 @@ function ranNarrowedSelection(log: string): boolean {
   });
 }
 
-type SelectorShadowReading = { kind: "skipped" | "incomplete" } | { kind: "complete"; observation: SelectorShadowObservation };
+type SelectorShadowReading = { kind: "skipped" | "incomplete" } |
+  { kind: "complete"; observation: SelectorShadowObservation; impactSplit?: true };
 
 /** Only runs complete at their own matrix width are observations. An absent narrow decision cannot inflate its evidence. */
 function selectorShadowReading(run: SelectorShadowRun, source: SelectorShadowObservation["source"] = "live"): SelectorShadowReading {
   if (explicitlySkippedRun(run.log)) return { kind: "skipped" };
   const records = parseSelectorShadowLines(run.log);
   if (records.length !== selectorShadowShardCount(run.log)) return { kind: "incomplete" };
-  const impact = records[0]!;
-  if (records.some((record) => record.impactSize !== impact.impactSize || record.impactFallback !== impact.impactFallback ||
-      record.impactDistance !== impact.impactDistance)) {
-    throw new Error("selector shadow: inconsistent impact evidence across shards");
-  }
+  // Each shard downloads the newest impact map by itself, so a failed download or a map published mid-run splits one run. The
+  // split run then has no single impact arm to score; its floor and narrow verdicts are still whole, and the pass goes on.
+  const impactSplit = records.some((record) => record.impactSize !== records[0]!.impactSize ||
+    record.impactFallback !== records[0]!.impactFallback || record.impactDistance !== records[0]!.impactDistance);
+  const impact: Partial<SelectorShadowRecord> = impactSplit ? {} : records[0]!;
   const jobs = shardEvidence(run.log);
   const shards = run.log.split(/\r?\n/).filter((line) => line.includes("AFFECTED-SUITES-SHADOW: "))
     .map((line) => Number(/^coverage-shard \((\d+)\/\d+\)/.exec(line)?.[1]));
@@ -720,7 +721,7 @@ function selectorShadowReading(run: SelectorShadowRun, source: SelectorShadowObs
     // failure inside a job that concluded `success` was a flake no selection could have hidden.
     // 25 of the first 35 filed "misses" were exactly this (2026-09-29 audit).
     if (jobs.get(shards[index]!)?.conclusion === "success") recovered += record.failures.length;
-    else failures.push(...record.failures);
+    else failures.push(...record.failures.map((failure) => impactSplit ? { ...failure, impact: undefined } : failure));
   }
   // Every shard computes the same selection from the same diff (35 of 35 cached live runs, 2026-10-06).
   const narrowSize = median(records.flatMap((record) => record.narrowSize === undefined ? [] : [record.narrowSize]));
@@ -734,7 +735,7 @@ function selectorShadowReading(run: SelectorShadowRun, source: SelectorShadowObs
     ...(impact.impactFallback === undefined ? {} : { impactFallback: impact.impactFallback }),
     ...(impact.impactDistance === undefined ? {} : { impactDistance: impact.impactDistance }), failures, recovered,
     ...(ranNarrowedSelection(run.log) ? { narrowed: true as const } : {}),
-  } };
+  }, ...(impactSplit ? { impactSplit } : {}) };
 }
 
 type SelectorShadowFold = Pick<SelectorShadowReport, "runsComplete" | "recovered" | "floor" | "narrow" | "narrowRuns" | "narrowed" | "impact" | "flakes" | "misses" | "unattributed">;
@@ -1884,8 +1885,10 @@ export async function runSelectorShadowGardener(
   };
   const attribute = (observation: SelectorShadowObservation) => attributeSelectorShadowObservation(observation, evidence);
   const readings: SelectorShadowReading[] = [];
+  const impactSplitRuns: number[] = [];
   for (const run of runs) {
     const reading = selectorShadowReading(run);
+    if (reading.kind === "complete" && reading.impactSplit) impactSplitRuns.push(run.id);
     readings.push(reading.kind === "complete" ? { kind: "complete", observation: await attribute(reading.observation) } : reading);
   }
   const report = selectorShadowWindowReport(readings,
@@ -1898,6 +1901,7 @@ export async function runSelectorShadowGardener(
   deps.log("selector-shadow.report", {
     ...accumulated, misses: accumulated.misses.slice(0, 20),
     unattributed: { ...accumulated.unattributed, misses: accumulated.unattributed.misses.slice(0, 20) },
+    ...(impactSplitRuns.length > 0 ? { impactSplitRuns } : {}),
   });
   // The W1-T5350 guard still sees every unseen miss, so a mass or base run is skipped whole as before;
   // an unattributed miss it keeps is ledgered with its reason and never files a repair shard.
