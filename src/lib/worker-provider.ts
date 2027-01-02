@@ -324,10 +324,7 @@ export interface ProviderCapacity {
   provider: WorkerProviderId;
   readable: boolean;
   windows: ProviderCapacityWindow[];
-  /**
-   * Optional provider-level pressure used only for cross-subscription allocation. Concrete model
-   * eligibility and before/after attribution remain scoped to `windows`.
-   */
+  /** Provider pressure for cross-subscription allocation only. Model eligibility and attribution use `windows`. */
   allocationWindows?: ProviderCapacityWindow[];
   detail?: string;
   accountLabel?: string;
@@ -525,9 +522,8 @@ export function finishProviderWindowMeasurement(
   return providerWindowConsumption(measurement.before, after);
 }
 
-/** Largest percentage-point burn across reset-stable windows. Changed/absent resets are incomparable;
- * regressed counters are refused, never negative credits. Callers must separately exclude overlapping
- * same-provider work before attributing these captured readings to one worker. */
+/** Largest percentage-point burn across unchanged, known resets with nonregressing counters.
+ * Callers must exclude overlapping same-provider work before attributing burn to one worker. */
 export function providerWindowConsumption(
   before: ProviderCapacity,
   after: ProviderCapacity,
@@ -637,11 +633,8 @@ function tightestRemaining(capacity: ProviderCapacity): number {
   return Math.min(...windows.map((window) => 100 - window.usedPercent));
 }
 
-/**
- * W1-T14868: the headroom a provider can still spend, judged against each window's OWN ceiling. A window's final
- * rung raises it above the flat reserve, so held reserve weighs in the draw instead of expiring unused.
- * Without a clock, or with no reset on a window, the ceiling is the flat reserve.
- */
+/** W1-T14868: spendable headroom uses each window's own ceiling so the final rung can spend expiring reserve.
+ * A missing clock or reset leaves the ceiling at the flat reserve. */
 export function usableHeadroomPercent(capacity: ProviderCapacity, tightestRemainingPercent: number, reservePercent: number,
   timing?: ProviderHeadroomTiming): number {
   const windows = providerAllocationWindows(capacity).filter(validCapacityWindow);
@@ -744,10 +737,7 @@ export interface RoutingDraw {
   };
 }
 
-/**
- * W1-T5535: a learned per-provider multiplier on the headroom weights, mixed with the pure-headroom
- * probabilities as `(1 - epsilon) * p_learned + epsilon * p_headroom`. Absent, the selector is unchanged.
- */
+/** W1-T5535: mixes learned and pure headroom probabilities as `(1 - epsilon) * p_learned + epsilon * p_headroom`. */
 export interface ProviderMixing {
   epsilon: number;
   multipliers: Partial<Record<WorkerProviderId, number>>;
@@ -764,10 +754,7 @@ function resolveRoutingDraw(source: number | RoutingDrawSeed): { value: number; 
   return { ...routingDrawValue(key), key, ...(order ? { order } : {}) };
 }
 
-/**
- * Draw once across eligible subscriptions, weighted by squared usable tight-window headroom and,
- * when measured headroom would expire, by time left to spend it. See {@link ROUTING_DRAW_METHOD}.
- */
+/** Draw once across eligible subscriptions using squared usable headroom, accounting for time to reset when headroom would expire. See {@link ROUTING_DRAW_METHOD}. */
 export function selectWorkerProvider(
   capacities: ProviderCapacity[],
   reservePercent = 5,
@@ -896,10 +883,8 @@ export interface PipelineValueShadow extends PipelineValueAdvantage {
   differs: boolean;
 }
 
-/**
- * Use the newest concluded `routing.experiment.result` row. For reviews, use the complement of the
- * failure rate. If several experiments share the newest day, prefer the spawn's capability and effort.
- */
+/** Use the newest concluded `routing.experiment.result` row, breaking same-day ties by capability and effort.
+ * For reviews, use the complement of the failure rate. */
 export function pipelineValueAdvantage(rows: readonly Record<string, unknown>[], pipeline: RoutingPipeline,
   cell: { capability?: string; effort?: string } = {}): PipelineValueAdvantage {
   const usable = rows.flatMap((row) => {
@@ -960,10 +945,7 @@ export async function readPipelineValueAdvantage(stateDir: string, pipeline: Rou
   return { multipliers: {}, result: null, reason: "ledger-unread" };
 }
 
-/**
- * W1-T12148: the selection {@link selectWorkerProvider} would make with each weight multiplied by the provider's
- * measured advantage. `mixing` is the auction's own, when the fix learner shaped it. With no result it is the same call.
- */
+/** W1-T12148: replay {@link selectWorkerProvider} with measured advantages and the original auction's mixing. */
 export function pipelineValueShadowSelection(
   capacities: ProviderCapacity[],
   reservePercent: number,
@@ -976,11 +958,7 @@ export function pipelineValueShadowSelection(
   return selectWorkerProvider(capacities, reservePercent, draw, valued, timing);
 }
 
-/**
- * W1-T4617: the selection probability a `worker.assignment` row carries. `unavailable` is a named
- * state with a reason -- never 0, never omitted -- because a propensity-weighted estimate that read
- * a missing probability as zero would divide by it.
- */
+/** W1-T4617: selection probability on a `worker.assignment` row. Keep a named `unavailable` reason to avoid dividing by zero in propensity weighting. */
 export interface RoutingPropensity {
   method: typeof ROUTING_DRAW_METHOD | "single-candidate" | "unavailable";
   selectedProbability: number | "unavailable";
@@ -989,11 +967,8 @@ export interface RoutingPropensity {
   draw?: { value: number; seed: string; key?: RoutingDrawKey };
 }
 
-/**
- * Derive the propensity of one assignment. An auction selection reads its own draw (an ineligible
- * or policy-excluded candidate is a KNOWN 0); no auction means one candidate at probability 1; a
- * rule that settled the provider outside any weighing, or a selection with no draw, is unavailable.
- */
+/** An auction uses its recorded draw, with zero for excluded candidates. A lone candidate without an
+ * auction has probability one. An override or auction with no recorded draw has unavailable propensity. */
 export function selectionPropensity(input: {
   selected: WorkerProviderId;
   considered: readonly WorkerProviderId[];
@@ -1113,9 +1088,8 @@ interface CodexResetCreditsBlock {
   credits?: Array<{ id?: unknown; status?: unknown; expiresAt?: unknown }> | null;
 }
 
-/** Non-sensitive reset count and earliest readable expiry. Absent block/unreadable count yields
- * `undefined` (unmeasured); a readable count without expiry stays count-only. Never invent a date
- * or synthesize 0: that would falsely claim no reset is available. */
+/** Return the reset count and earliest readable expiry. A missing or unreadable count is unmeasured.
+ * A readable count can stand alone without an expiry. */
 export function parseResetCredits(block: unknown): { availableCount: number; earliestExpiresAt?: number } | undefined {
   if (!block || typeof block !== "object") return undefined;
   const raw = block as CodexResetCreditsBlock;
@@ -1210,9 +1184,8 @@ export interface CodexCapabilityResolution {
   fallbackReason?: CodexCapabilityFallbackReason;
 }
 
-/** W1-T3097: wrap `codexCapabilityForRequestedModel` with a reason ONLY for an unreadable table.
- * Unmapped models also default to "balanced" but carry no reason. Both remain usable: never throw
- * or block dispatch (design point ii); tier-only callers retain the original lookup. */
+/** W1-T3097: an unreadable table or unmapped model defaults to balanced without blocking dispatch.
+ * Only the unreadable table carries a fallback reason. */
 export function resolveCodexCapability(
   capabilities: CapabilityLadder | undefined,
   requestedModel: string | undefined,
@@ -1323,12 +1296,8 @@ export function openWeightEstimatedTokens(requestBodyBytes: number): number {
   return Math.ceil(requestBodyBytes / OPENWEIGHT_BYTES_PER_TOKEN);
 }
 
-/**
- * W1-T10856: Azure applies per-minute token limits to each request (measured 2026-10-27).
- * Learn the limit from `x-ratelimit-limit-tokens` and `x-ratelimit-renewalperiod-tokens`.
- * Key it by endpoint and deployment id so a moved deployment does not inherit its old quota.
- * An unmeasured deployment is gated by its context window alone.
- */
+/** W1-T10856: Azure applies per-minute limits per request (measured 2026-10-27). Key header readings by
+ * endpoint and deployment so a moved deployment cannot inherit stale quota. Unmeasured deployments use context alone. */
 export interface LearnedCashCapacity {
   readonly limitTokens: number;
   /** The `x-ratelimit-renewalperiod-tokens` header, or null when the response carried none. */
@@ -1396,10 +1365,7 @@ export function hydrateCashCapacity(config: Pick<Config, "root">): void {
   for (const [key, row] of Object.entries(rows)) LEARNED_CASH_CAPACITY.set(key, row);
 }
 
-/**
- * Read the two integers a response carries and keep them. A changed limit replaces the old one and
- * writes ONE ledger row; an unchanged limit writes nothing. Raw header text never reaches storage.
- */
+/** Persist parsed integers only. Write one ledger row per limit change and none for a repeat. */
 export function recordCashCapacity(
   config: Pick<Config, "root" | "workerProviders">,
   deployment: string,
@@ -1451,11 +1417,8 @@ export type CashCapacityReadiness =
   | { state: "covered"; limitTokens: number }
   | { state: "shortfall"; limitTokens: number; shortfallTokens: number };
 
-/**
- * THE LANE READINESS SEAM (W1-T10857, W1-T10859): does a learned per-minute limit cover `needTokens`?
- * Callers pass a lane's OBSERVED prompt size plus its completion allowance. `learnedLimitTokens` is
- * the value from {@link learnedCashLimit}; an undefined one is "unlearned", never "covered".
- */
+/** W1-T10857, W1-T10859: compare observed prompt tokens plus completion allowance against
+ * {@link learnedCashLimit}. An undefined limit is "unlearned". */
 export function cashCapacityReadiness(learnedLimitTokens: number | undefined, needTokens: number): CashCapacityReadiness {
   if (learnedLimitTokens === undefined) return { state: "unlearned" };
   if (needTokens <= learnedLimitTokens) return { state: "covered", limitTokens: learnedLimitTokens };
@@ -1469,10 +1432,8 @@ export function openWeightEffectiveWindow(deployment: string, learnedLimitTokens
   return learnedLimitTokens === undefined ? window.totalTokens : Math.min(window.totalTokens, learnedLimitTokens);
 }
 
-/** Raised INSTEAD of selecting a deployment that cannot hold the request, before any reservation exists,
- *  so it costs nothing against the daily cap. The message NAMES BOTH FIGURES (W1-T3613): the request's
- *  estimated size and every considered deployment's context window, plus the learned per-minute
- *  limit (W1-T10856). */
+/** Refuse before reserving cash. Name the estimated request size and each candidate's context window
+ * (W1-T3613), plus its learned per-minute limit (W1-T10856). */
 export class OpenWeightRequestTooLargeError extends RmdError {
   readonly estimatedTokens: number;
   constructor(detail: { estimatedTokens: number; capability: string; considered: readonly string[];
@@ -1495,10 +1456,8 @@ export class OpenWeightRequestTooLargeError extends RmdError {
   }
 }
 
-/** Does this deployment hold a prompt of `estimatedTokens`, leaving room for the completion the
- *  adapter itself puts on the wire? An UNLISTED deployment holds nothing -- it is refused, never
- *  assumed, for the same reason an unpriced one is. The ceiling is the smaller of the context window
- *  and the learned per-minute limit; with no learned limit it is the context window alone. */
+/** Fit the prompt plus completion against the smaller of context and any learned limit.
+ * Refuse deployments without a context entry, just as unpriced deployments are refused. */
 export function openWeightDeploymentHolds(
   deployment: string,
   estimatedTokens: number,
@@ -1586,10 +1545,8 @@ export function selectOpenWeightModel(
   }
   const configured = trial !== undefined ? [trial]
     : options.only ? rowCandidates.filter((candidate) => options.only!.includes(candidate)) : rowCandidates;
-  // Cash and subscription are separate billing lanes. A normal cash request keeps the measured
-  // OSS/nano order, but a cash request reached only after a blocked subscription auction may use
-  // Luna first. The context gate still wins: a squeeze never routes an oversized prompt to Luna.
-  // Every Luna generation is promoted, in row order, so a ready gpt-6-luna leads the squeeze (W1-T4079).
+  // After a blocked subscription auction, promote all Luna generations in row order, subject to fit.
+  // This lets a ready gpt-6-luna lead the cash squeeze (W1-T4079).
   const luna = configured.filter((candidate) => /^gpt-[0-9.]+-luna$/.test(candidate));
   const candidates = options.cashSqueezed && luna.length > 0
     ? [...luna, ...configured.filter((candidate) => !luna.includes(candidate))]
@@ -1772,10 +1729,7 @@ function solModelTrialFor(config: Config, input: {
     seed: routingDrawValue(experimentDrawSeed(experiment, taskId!)).seed } };
 }
 
-/**
- * W1-T2573: pick an account-visible model by quota bucket, capability and effort.
- * The operator's per-tier `workerProviders.codexModels` override takes precedence over effort.
- */
+/** W1-T2573: pick an account-visible model by quota bucket, capability and effort. A per-tier `workerProviders.codexModels` override wins over effort. */
 export function selectCodexModel(
   models: CodexModelInfo[],
   rateLimits: unknown,
@@ -1975,10 +1929,7 @@ export function selectCodexModel(
   };
 }
 
-/**
- * Re-read the selected model's bucket for attribution even if its reserve or supported effort
- * changed during the run. Keep the original routing decision.
- */
+/** For attribution, re-read the selected bucket even if its reserve or supported effort changed. Keep the original route. */
 function selectCodexAttributionModel(
   models: CodexModelInfo[],
   rateLimits: unknown,
@@ -2036,17 +1987,12 @@ export interface CodexCapacityDeps {
   switchback?: { window: VersionSwitchbackWindow; taskId: string; at: string };
   /** Injected capability ladder (W1-T2573); omitted, `.remudero/mounts.yaml` is loaded. */
   capabilities?: CapabilityLadder;
-  /**
-   * W1-T3958: a routing-pool-v1 snapshot and request. Its Codex route becomes the preference unless the policy set
-   * one; the receipt is attached as `modelDecision.routingPool`.
-   */
+  /** W1-T3958: use the pool's Codex preference unless policy supplies one. Attach the receipt as `modelDecision.routingPool`. */
   routingPool?: { snapshot: RoutingPoolSnapshot; request: RoutingPoolRequest };
 }
 
-/**
- * The capability ladder (W1-T2573): injected `deps.capabilities`, else mounts.yaml's, `config.root` before the core
- * install (W1-T17864). A malformed table degrades to `undefined`, the documented fallback.
- */
+/** W1-T2573: prefer injected capabilities, then mounts under `config.root` before the core install (W1-T17864).
+ * A malformed table takes the documented `undefined` fallback. */
 function resolveCapabilityLadder(config: Config, deps: CodexCapacityDeps): CapabilityLadder | undefined {
   if (deps.capabilities) return deps.capabilities;
   try {
@@ -2272,11 +2218,8 @@ function codexCapacityHedgeDelay(timeoutMs: number): number {
   return Math.min(CODEX_CAPACITY_HEDGE_DELAY_MS, Math.max(1, Math.floor(timeoutMs * 0.6)));
 }
 
-/**
- * Recover the observed clean app-server stall without waiting through two serial timeout bounds.
- * The hedge is inside the raw exchange, so ordinary single-flight callers still share one attempt
- * pair and a successful result is always freshly read from the winning child.
- */
+/** Hedge a clean app-server stall within the raw exchange so single-flight callers share one pair of
+ * attempts. Read success fresh from the winning child. */
 export async function readCodexRuntimeWithTimeoutHedge(
   config: Config,
   bin: string,
@@ -2374,11 +2317,8 @@ export async function readCodexRuntimeWithTimeoutHedge(
 /** Upper bound on waiting for a SIGKILLed app-server to exit before a probe thread reports. */
 export const CODEX_PROBE_REAP_GRACE_MS = 2_000;
 
-/**
- * The off-thread probe's read. A child spawned on a worker thread is reaped by that thread's event
- * loop, so the probe must not report (and be terminated) while a killed app-server is still
- * unreaped: otherwise the dead child stays a zombie of the daemon process.
- */
+/** A killed app-server must be reaped by the probe thread's event loop before the caller terminates
+ * the thread. Otherwise the child stays a zombie of the daemon. */
 export async function readCodexRuntimeAwaitingReap(
   config: Config,
   bin: string,
@@ -2864,25 +2804,20 @@ export function codexAttemptServedModel(stream: ObservedServedModel | undefined,
 
 type ObservedServedModel = { servedModel: string | null; servedModelReason?: string };
 const observedServedModels = new WeakMap<object, ObservedServedModel>();
-/** W1-T13868: one call's own observations. A caller's abort reason can be ONE error shared by many calls (one signal,
- * many calls), so an error-keyed table shared by every call lets one call overwrite another's evidence. */
+/** W1-T13868: scope observations to each call because a shared abort error could overwrite another call's record. */
 const callServedModels = new AsyncLocalStorage<readonly WeakMap<object, ObservedServedModel>[]>();
 
-/** W1-T13868: run one worker call with its own observation table, which {@link withObservedServedModel} writes to and
- * the caller reads back with {@link observedServedModelOf}. Calls that share an error never share its evidence.
- * A call opened inside another call's scope (a wrapper that stands aside for its caller's receipt) keeps the enclosing
- * tables too: the record goes to each, so the receipt-owning caller reads what its inner call saw. */
+/** W1-T13868: give each call its own table for {@link withObservedServedModel} and {@link observedServedModelOf}.
+ * Keep enclosing tables so the caller that owns the receipt can read its inner call's record. */
 export function observeServedModelsPerCall<T>(observations: WeakMap<object, ObservedServedModel>, run: () => T): T {
   return callServedModels.run([...(callServedModels.getStore() ?? []), observations], run);
 }
 
-/** W1-T13868: the key under which a call's table holds the served model of the result its worker RETURNED. A wrapper can
- * still replace that result with its own error (the quiet-worker watchdog's QuietRoundEndedError ends a round after the
- * worker came back), and that error names no model; the call's reader falls back to this record. */
+/** W1-T13868: key for the returned result's served model, used if a wrapper replaces it with an error
+ * that names no model, such as the watchdog's QuietRoundEndedError. */
 const RETURNED_RESULT_KEY: object = Object.freeze({ key: "returned-result-served-model" });
 
-/** W1-T13868: record, in every enclosing call's table, the served model of the result a worker returned. Outside any
- * call's scope it records nothing. */
+/** W1-T13868: record the returned result's served model in every enclosing call's table. */
 export function observeReturnedServedModel(result: { servedModel?: string | null; servedModelReason?: string }): void {
   const scoped = callServedModels.getStore();
   if (scoped === undefined) return;
@@ -2891,15 +2826,13 @@ export function observeReturnedServedModel(result: { servedModel?: string | null
   for (const table of scoped) table.set(RETURNED_RESULT_KEY, record);
 }
 
-/** W1-T13868: forget a returned result's record in every enclosing call's table, as a new worker call starts, so a
- * later call's replaced result is never read as an earlier call's. */
+/** W1-T13868: clear enclosing result records at call start to prevent attribution to an earlier call. */
 export function forgetReturnedServedModel(): void {
   for (const table of callServedModels.getStore() ?? []) { table.delete(RETURNED_RESULT_KEY); table.delete(THROWN_IN_CALL_KEY); }
 }
 
-/** W1-T13868: the key under which a call's table holds the latest record {@link withObservedServedModel} made for an
- * error thrown inside the call. A wrapper can throw its own error in that error's place (the quiet-worker guard throws
- * QuietRoundEndedError instead of the abort error the adapter threw), and its own error names no model. */
+/** W1-T13868: key for the last observed error's model, retained if a wrapper replaces the thrown value.
+ * The quiet-worker guard can replace the adapter's abort error with QuietRoundEndedError. */
 const THROWN_IN_CALL_KEY: object = Object.freeze({ key: "thrown-in-call-served-model" });
 
 /** W1-T13868: the served model the latest error thrown inside this call carried, if any, whatever error replaced it. */
@@ -2940,10 +2873,8 @@ export function observedServedModelOf(error: unknown,
   return (observations ?? observedServedModels).get(error);
 }
 
-/** W1-T13868: the record {@link withObservedServedModel} made OUTSIDE any call's scope, for this thrown value. A call's
- * reader falls back to it: an observation made where no call's scope reached (a stream or a wrapper whose async context
- * opened before the call's) would otherwise be lost. An in-scope record never lands here, so calls sharing an error
- * inside their scopes still never read each other's evidence. */
+/** W1-T13868: fallback for {@link withObservedServedModel} records made outside any call, such as in
+ * a stream whose async context opened earlier. Keep in-scope records separate to isolate shared errors. */
 export function unscopedObservedServedModelOf(error: unknown): ObservedServedModel | undefined {
   return error !== null && typeof error === "object" ? observedServedModels.get(error) : undefined;
 }
