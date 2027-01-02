@@ -11,13 +11,15 @@ import assert from "node:assert/strict";
 import { assertWallClockBound } from "#test/helpers/wall-clock-bound.js";
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
+import { IncomingMessage, ServerResponse } from "node:http";
 import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { classifyAskRecordItem } from "#src/lib/ask-classification.js";
 import { fileURLToPath } from "node:url";
-import { createServer, type AddressInfo } from "node:net";
+import { createServer, Socket, type AddressInfo } from "node:net";
+import { buildPeekRoute, buildReplayRoute } from "#src/lib/serve.js";
 import { buildServeRoutes, resolveConsoleSha, CONSOLE_SHA_UNKNOWN, buildServeServer, DEFAULT_BOARD_PREWARM_MS, DEFAULT_SERVE_PORT, prewarmBoardGithub, resolveServePort, resolveServeHost, resolveServeHosts, DEFAULT_SERVE_HOST, resolveServiceTokens, serviceTokensPath, defaultIsListening, type ServeDeps } from "#src/lib/serve.js";
 import type { Route } from "#src/lib/service.js";
 import { isPaused, pauseDetail } from "#src/lib/fleet-control.js";
@@ -1300,4 +1302,55 @@ test("W1-T4563: the moved port probe recognizes a listener and a released port",
     });
   }
   assert.equal(await defaultIsListening("127.0.0.1", port), false);
+});
+
+test("coverage cases: serve read handlers distinguish invalid requests and missing evidence", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-serve-coverage-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const request = async (route: Route, query: string) => {
+    const req = new IncomingMessage(new Socket());
+    req.method = route.method;
+    req.url = route.path + query;
+    const res = new ServerResponse(req);
+    const end = t.mock.method(res, "end", () => res);
+    await route.handler(req, res, { params: {} });
+    assert.equal(end.mock.callCount(), 1);
+    return { status: res.statusCode, body: String(end.mock.calls[0]?.arguments[0]) };
+  };
+  const peek = buildPeekRoute({ root, isLive: (runId) => runId === "RUN-1" });
+  for (const query of ["", "?runId=%20", "?runId=missing%20id"]) {
+    const invalid = await request(peek, query);
+    assert.equal(invalid.status, 400);
+    assert.equal(JSON.parse(invalid.body).error, "invalid_request");
+  }
+
+  const missing = await request(peek, "?runId=RUN-1&lines=5");
+  assert.equal(missing.status, 200);
+  assert.deepEqual(JSON.parse(missing.body), {
+    runId: "RUN-1", live: true, found: false, lines: [], reason: "no tail recorded for RUN-1",
+  });
+  const runs = join(root, "state", "runs");
+  mkdirSync(runs, { recursive: true });
+  writeFileSync(join(runs, "RUN-1.tail"), "first\nsecond\nthird\n");
+  const found = await request(peek, "?runId=RUN-1&lines=2");
+  assert.equal(found.status, 200);
+  assert.deepEqual(JSON.parse(found.body), {
+    runId: "RUN-1", live: true, found: true, lines: ["second", "third"],
+  });
+
+  let ledgerReads = 0;
+  const replay = buildReplayRoute({
+    stateDir: join(root, "state"),
+    resolveReplayLedgerLines: () => {
+      ledgerReads++;
+      return { ok: false, reason: "unreadable archive <previous>" };
+    },
+  });
+  const invalid = await request(replay, "?since=2026-12-20T00:00:00Z");
+  assert.equal(invalid.status, 400);
+  assert.equal(ledgerReads, 0);
+  const refused = await request(replay, "?since=2026-12-20T00:00:00Z&until=2026-12-21T00:00:00Z");
+  assert.equal(refused.status, 200);
+  assert.equal(ledgerReads, 1);
+  assert.match(refused.body, /unreadable archive &lt;previous&gt;/);
 });

@@ -21,6 +21,7 @@ import {
   buildGitLogSupersessionSearch,
   readLedgerLines,
   readLedgerTail,
+  readRequiredStatusCheckContextsAsync,
   resetDefaultGhCallPacerForTest,
   DEFAULT_MAX_TASK_DISPATCHES,
   type BatchedIssue,
@@ -586,6 +587,40 @@ test("classifyGhFailure: a transport/network stderr classifies as transport", ()
 
 test("classifyGhFailure: an unrecognized stderr still classifies as unknown, never as absent — the fail-closed direction", () => {
   assert.equal(classifyGhFailure(1, "gh: something unexpected happened"), "unknown");
+});
+
+test("coverage cases: required context status distinguishes a complete ruleset, an incomplete ruleset, and no required contexts", async () => {
+  const branch = "trunk";
+  const classicPath = "repos/o/r/branches/trunk/protection/required_status_checks";
+  const rulesPath = "repos/o/r/rules/branches/trunk?per_page=100";
+  const noClassic = "gh: Branch not protected (HTTP 404)";
+  const read = async (classic: string | Error, rules?: unknown) => {
+    const calls: string[] = [];
+    const result = await readRequiredStatusCheckContextsAsync("o", "r", branch, async (args) => {
+      calls.push(args[1]!);
+      if (args[1] === classicPath) {
+        if (classic instanceof Error) throw classic;
+        return classic;
+      }
+      assert.equal(args[1], rulesPath);
+      return JSON.stringify(rules);
+    });
+    return { result, calls };
+  };
+  const rule = (contexts: object[]) => ({ type: "required_status_checks", parameters: { required_status_checks: contexts } });
+
+  assert.deepEqual(await read('{"checks":[],"contexts":[]}'), {
+    result: { kind: "none" }, calls: [classicPath],
+  });
+  assert.deepEqual(await read(new Error(noClassic), [
+    { type: "deletion" }, rule([{ context: "ci" }]), rule([{ context: "ci" }, { context: "lint" }]),
+  ]), {
+    result: { kind: "contexts", contexts: ["ci", "lint"] }, calls: [classicPath, rulesPath],
+  });
+  assert.deepEqual(await read(new Error(noClassic), [rule([{ context: "ci" }, { context: "" }])]), {
+    result: { kind: "unreadable", branch, reason: `${noClassic}; the ruleset read names a required check with no context` },
+    calls: [classicPath, rulesPath],
+  });
 });
 
 // ── W1-T1004: a plan-only FILING PR must never credit the task it just filed ──────────────────
