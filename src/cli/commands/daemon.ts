@@ -77,7 +77,7 @@ import { startReviewerTreeReap } from "../../lib/reviewer-tree-reaper.js";
 import { sweepReclaimableArtifacts } from "../../lib/disk-artifact-reclaim.js";
 import { readGhRateLimitBuckets } from "../../lib/daemon-health.js";
 import { defaultListCandidates, defaultReadMarkers, killProcessGroup, sweepOrphanWorkers, workerInstallationScope } from "../../lib/worker-containment.js";
-import { sweepStaleTempDirs } from "../../lib/tmp.js";
+import { sweepStaleStateTempFiles, sweepStaleTempDirs } from "../../lib/tmp.js";
 import { sweepStaleWorkerScratch } from "../../lib/worker-scratch.js";
 import { changesSummaryWriter, parseSummarySettings, startChangesSummary, summarySettingsPath, type SummaryJob, type SummaryWriter } from "../../lib/changes-summary.js";
 import { resolveInstallRoot } from "../../lib/install-root.js";
@@ -2892,7 +2892,9 @@ export async function daemonCommand(
         log("daemon.worker_home_sweep", { removed: homes.removed.length, sample: homes.removed.slice(0, 5) });
       }
       // W1-T320: the age ceiling is policy data (sweep.tmpMaxAgeMs) from the same `policy` read above.
-      return sweepStaleTempDirs({ maxAgeMs: policy.values.sweep.tmpMaxAgeMs });
+      const dirs = sweepStaleTempDirs({ maxAgeMs: policy.values.sweep.tmpMaxAgeMs });
+      const files = sweepStaleStateTempFiles(join(config.root, "state"));
+      return { ...dirs, removed: [...dirs.removed, ...files.removed], kept: [...dirs.kept, ...files.kept] };
     },
     () => sweepInflightLocksWithReceipts(join(config.root, "state", "inflight"), ledgerPath),
     // W1-T235: ledgered boot keychain unlock (`daemon.worker_keychain`), macOS only.
