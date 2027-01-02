@@ -2,7 +2,6 @@
   "_provenance": {
     "package": "@stryker-mutator/core@10.1.1",
     "node": "v24.24.0",
-    "capturedAt": "2027-01-02T00:49:36.766Z",
     "command": "node node_modules/@stryker-mutator/core/bin/stryker.js run stryker.conf.json",
     "reproduction": "test/mutation-report-validity.test.ts: isolated positive.cjs command-runner test",
     "retained": "Real files, source, mutant outcomes, durations and framework version; temporary projectRoot, default config, failure stacks and branding omitted."
