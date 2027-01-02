@@ -98,8 +98,8 @@ interface RunOpts {
 
 function runRecycle(opts: RunOpts): Run {
   if (opts.scriptPath) cpSync(join(REPO_ROOT, "deploy", "acr-login.sh"), join(dirname(opts.scriptPath), "acr-login.sh"));
-  const dir = mkdtempSync(join(tmpdir(), "a-recycle-checkout-stub-"));
-  const rec = mkdtempSync(join(tmpdir(), "a-recycle-checkout-rec-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-a-recycle-checkout-stub-"));
+  const rec = mkdtempSync(join(tmpdir(), "rmd-a-recycle-checkout-rec-"));
   writeStubs(dir);
 
   const env: NodeJS.ProcessEnv = {
@@ -154,7 +154,7 @@ const isRun = (c: Call) => c.bin === "docker" && c.argv[0] === "run";
 
 /** A genuine checkout: STATE_DIR/state/ and STATE_DIR/remudero/.git both present. */
 function makeRealCheckout(): string {
-  const state = mkdtempSync(join(tmpdir(), "a-recycle-checkout-real-"));
+  const state = mkdtempSync(join(tmpdir(), "rmd-a-recycle-checkout-real-"));
   mkdirSync(join(state, "state"), { recursive: true });
   mkdirSync(join(state, "remudero", ".git"), { recursive: true });
   return state;
@@ -163,7 +163,7 @@ function makeRealCheckout(): string {
 // ── ACCEPTANCE 1: a STATE_DIR that does not exist is refused before anything is touched ─────────
 
 test("W1-T2555: a STATE_DIR that does not exist is refused before anything is stopped, removed or mounted", () => {
-  const parent = mkdtempSync(join(tmpdir(), "a-recycle-checkout-parent-"));
+  const parent = mkdtempSync(join(tmpdir(), "rmd-a-recycle-checkout-parent-"));
   const missing = join(parent, "does-not-exist");
   const run = runRecycle({ stateDir: missing });
 
@@ -177,7 +177,7 @@ test("W1-T2555: a STATE_DIR that does not exist is refused before anything is st
 // ── ACCEPTANCE 2: a STATE_DIR that exists but holds no state/ is refused the same way ───────────
 
 test("W1-T2555: a STATE_DIR that exists but holds no state/ directory is refused the same way", () => {
-  const empty = mkdtempSync(join(tmpdir(), "a-recycle-checkout-empty-"));
+  const empty = mkdtempSync(join(tmpdir(), "rmd-a-recycle-checkout-empty-"));
   const run = runRecycle({ stateDir: empty });
 
   assert.notEqual(run.status, 0, "an empty directory is not a checkout and must refuse");
@@ -188,7 +188,7 @@ test("W1-T2555: a STATE_DIR that exists but holds no state/ directory is refused
 });
 
 test("W1-T2555: a state/ directory with no checkout beside it is refused too — both markers are required", () => {
-  const partial = mkdtempSync(join(tmpdir(), "a-recycle-checkout-partial-"));
+  const partial = mkdtempSync(join(tmpdir(), "rmd-a-recycle-checkout-partial-"));
   mkdirSync(join(partial, "state"), { recursive: true });
   const run = runRecycle({ stateDir: partial });
 
@@ -201,13 +201,13 @@ test("W1-T2555: a state/ directory with no checkout beside it is refused too —
 // ── ACCEPTANCE 3: the refusal names the RESOLVED path and how it was resolved ───────────────────
 
 test("W1-T2555: the refusal names the resolved path and that it came from RMD_STATE_DIR", () => {
-  const missing = join(mkdtempSync(join(tmpdir(), "a-recycle-checkout-src-")), "typo-d-path");
+  const missing = join(mkdtempSync(join(tmpdir(), "rmd-a-recycle-checkout-src-")), "typo-d-path");
   const run = runRecycle({ stateDir: missing });
   assert.match(run.stderr, new RegExp(`STATE_DIR resolved to ${escapeRegex(missing)} \\(RMD_STATE_DIR=${escapeRegex(missing)}\\)`));
 });
 
 test("W1-T2555: the refusal names the resolved path and that it came from the bare default when RMD_STATE_DIR is unset", () => {
-  const home = mkdtempSync(join(tmpdir(), "a-recycle-checkout-home-"));
+  const home = mkdtempSync(join(tmpdir(), "rmd-a-recycle-checkout-home-"));
   const run = runRecycle({ home });
   const expected = join(home, "rmd-state");
   assert.match(run.stderr, new RegExp(`STATE_DIR resolved to ${escapeRegex(expected)}`));
@@ -256,7 +256,7 @@ test("W1-T2555: a real state directory still proceeds exactly as it does today",
 // ── ACCEPTANCE 6: a deliberate first-boot is possible, and only by explicit operator opt-in ─────
 
 test("W1-T2555: a deliberate first-boot on a nonexistent path proceeds with the RMD_RECYCLE_FIRST_BOOT=1 opt-in", () => {
-  const parent = mkdtempSync(join(tmpdir(), "a-recycle-checkout-firstboot-env-"));
+  const parent = mkdtempSync(join(tmpdir(), "rmd-a-recycle-checkout-firstboot-env-"));
   const missing = join(parent, "brand-new-host");
   const run = runRecycle({ stateDir: missing, extraEnv: { RMD_RECYCLE_FIRST_BOOT: "1", GH_TOKEN: "fixture-token" } });
   assert.equal(run.status, 0, `the explicit opt-in must let a fresh host recycle: ${run.stderr}`);
@@ -264,7 +264,7 @@ test("W1-T2555: a deliberate first-boot on a nonexistent path proceeds with the 
 });
 
 test("W1-T2555: a deliberate first-boot on a nonexistent path proceeds with the --first-boot flag", () => {
-  const parent = mkdtempSync(join(tmpdir(), "a-recycle-checkout-firstboot-flag-"));
+  const parent = mkdtempSync(join(tmpdir(), "rmd-a-recycle-checkout-firstboot-flag-"));
   const missing = join(parent, "brand-new-host");
   const run = runRecycle({ stateDir: missing, extraEnv: { GH_TOKEN: "fixture-token" }, extraArgs: ["--first-boot"] });
   assert.equal(run.status, 0, `--first-boot must let a fresh host recycle: ${run.stderr}`);
@@ -272,7 +272,7 @@ test("W1-T2555: a deliberate first-boot on a nonexistent path proceeds with the 
 });
 
 test("W1-T2555: the first-boot opt-in also covers an EXISTING but empty path — still only via the explicit flag", () => {
-  const empty = mkdtempSync(join(tmpdir(), "a-recycle-checkout-firstboot-empty-"));
+  const empty = mkdtempSync(join(tmpdir(), "rmd-a-recycle-checkout-firstboot-empty-"));
   const refused = runRecycle({ stateDir: empty, extraEnv: { GH_TOKEN: "fixture-token" } });
   assert.notEqual(refused.status, 0, "without the opt-in, empty-but-existing must still refuse");
 
@@ -299,12 +299,12 @@ test("W1-T2555: MUTANT: removing the checkout-existence guard lets a nonexistent
   const mutated = src.slice(0, startIdx) + src.slice(cutEnd);
   assert.notEqual(mutated, src, "the mutation must actually remove something");
 
-  const dir = mkdtempSync(join(tmpdir(), "a-recycle-checkout-mutant-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-a-recycle-checkout-mutant-"));
   const mutant = join(dir, "recycle-container.sh");
   writeFileSync(mutant, mutated, { mode: 0o755 });
   chmodSync(mutant, 0o755);
 
-  const missing = join(mkdtempSync(join(tmpdir(), "a-recycle-checkout-mutant-target-")), "still-does-not-exist");
+  const missing = join(mkdtempSync(join(tmpdir(), "rmd-a-recycle-checkout-mutant-target-")), "still-does-not-exist");
 
   const mutantRun = runRecycle({ stateDir: missing, scriptPath: mutant, extraEnv: { GH_TOKEN: "fixture-token" } });
   assert.ok(

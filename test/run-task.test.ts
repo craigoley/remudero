@@ -231,9 +231,9 @@ const followupCleanIsolationExec = (): Promise<IsolationProbeExecResult> =>
  *  `git fetch origin`/`git worktree add ... origin/main` and the run's later
  *  `git push origin HEAD` all run for real, entirely offline. */
 function followupGitFixture(root: string): { repoDir: string } {
-  const originGit = mkdtempSync(join(tmpdir(), "runtask-followup-origin-"));
+  const originGit = mkdtempSync(join(tmpdir(), "rmd-runtask-followup-origin-"));
   execFileSync("git", ["init", "-q", "--bare", "--initial-branch=main", originGit]);
-  const seed = mkdtempSync(join(tmpdir(), "runtask-followup-seed-"));
+  const seed = mkdtempSync(join(tmpdir(), "rmd-runtask-followup-seed-"));
   execFileSync("git", ["clone", "-q", originGit, seed]);
   execFileSync("git", ["-C", seed, "config", "user.email", "followup-test@example.invalid"]);
   execFileSync("git", ["-C", seed, "config", "user.name", "followup-test"]);
@@ -256,7 +256,7 @@ function followupGitFixture(root: string): { repoDir: string } {
  *  (waitForCiGreen) — answered RED on the very first poll so the run reaches its
  *  terminal blocked_ci verdict immediately, with no sleep and no review spawn. */
 function followupFakeGh(branch: string): string {
-  const fakeBinDir = mkdtempSync(join(tmpdir(), "runtask-followup-bin-"));
+  const fakeBinDir = mkdtempSync(join(tmpdir(), "rmd-runtask-followup-bin-"));
   const fakeGhPath = join(fakeBinDir, "gh");
   writeFileSync(
     fakeGhPath,
@@ -291,7 +291,7 @@ test(
     "report's optional '## Follow-ups' sections into distinct report.followups ledger lines — " +
     "recon's carrying no pr_url, the implement one carrying the real PR url",
   async (t) => {
-    const root = mkdtempSync(join(tmpdir(), "runtask-followup-root-"));
+    const root = mkdtempSync(join(tmpdir(), "rmd-runtask-followup-root-"));
     const planPath = join(root, "tasks.yaml");
     writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN);
     const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
@@ -420,7 +420,7 @@ function mergedGithubFixture(): { github: GitHub; findMergedByTrailerCalls: stri
 }
 
 function mergedFixtureRoot(planYaml: string = MERGED_FIXTURE_PLAN): { root: string; planPath: string; config: Config } {
-  const root = mkdtempSync(join(tmpdir(), "runtask-already-merged-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-runtask-already-merged-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, planYaml);
   return { root, planPath, config: { claudeBin: "/bin/true", root } };
@@ -560,7 +560,7 @@ test("W1-T319 ACCEPTANCE: --rerun is accepted by the run-task arg validator, pro
 // while feedback-landing.test.ts proves the real git/gh mechanics recordDecision performs. ──
 
 test("W1-T191: runTask's DECISION_REQUEST branch calls the injectable recordDecision with the right fields for a medium-risk decision, and its landed status reaches the decision.autochoose ledger line", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "runtask-decision-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-runtask-decision-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
@@ -644,7 +644,7 @@ test("W1-T191: runTask's DECISION_REQUEST branch calls the injectable recordDeci
 });
 
 test("W1-T191: runTask's DECISION_REQUEST branch never calls recordDecision for a trivial, low-risk decision — ledger-only stays ledger-only, no wasted git/gh work", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "runtask-decision-lowrisk-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-runtask-decision-lowrisk-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
@@ -1108,8 +1108,8 @@ function statefulFakeGh(opts: {
   pollSeq?: Array<{ state: string; statusCheckRollup?: { name: string; conclusion: string }[] }>;
   issueUrl?: string;
 }): string {
-  const fakeBinDir = mkdtempSync(join(tmpdir(), "runtask-stateful-gh-bin-"));
-  const counterDir = mkdtempSync(join(tmpdir(), "runtask-stateful-gh-counters-"));
+  const fakeBinDir = mkdtempSync(join(tmpdir(), "rmd-runtask-stateful-gh-bin-"));
+  const counterDir = mkdtempSync(join(tmpdir(), "rmd-runtask-stateful-gh-counters-"));
   const script = [
     "#!/usr/bin/env node",
     'const fs = require("fs");',
@@ -1189,7 +1189,7 @@ function statefulFakeGh(opts: {
 }
 
 test("BEHAVIORAL (W1-T268): a real runTask run that transients across every retry reaches blocked_transient carrying billing_mode + account_label off the LAST attempt, never guessed", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "runtask-transient-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-runtask-transient-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
@@ -1332,7 +1332,7 @@ test("run-task's spawn wrapper appends the wrapped spawnWorker's pre-execution w
 // is diagnose-INFORMED, never blind. ──────────────────────────────────────────────────────────
 
 test("BEHAVIORAL (W1-T7B): two real implement strikes dispatch a DIAGNOSE worker (evidence-only, model steps up) BEFORE any third patch attempt — never a third blind patch", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "runtask-diagnose-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-runtask-diagnose-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
@@ -1440,7 +1440,7 @@ test("BEHAVIORAL (W1-T7B): two real implement strikes dispatch a DIAGNOSE worker
 });
 
 test("BEHAVIORAL (W1-T7B): a run that never strikes twice (a clean first attempt) never dispatches DIAGNOSE at all — exactly one implement spawn", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "runtask-diagnose-clean-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-runtask-diagnose-clean-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
@@ -1494,7 +1494,7 @@ test("BEHAVIORAL (W1-T7B): error_max_budget_usd is NEVER retried — dollars are
   // breach; wiring runDiagnoseThenRetry as the live driver must not change that — a breach
   // exits the loop immediately via ImplementBudgetBreach, never reaching planRetry's strike
   // counter at all.
-  const root = mkdtempSync(join(tmpdir(), "runtask-diagnose-budget-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-runtask-diagnose-budget-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
@@ -1554,7 +1554,7 @@ test("BEHAVIORAL (W1-T7B): error_max_budget_usd is NEVER retried — dollars are
 });
 
 test("BEHAVIORAL (W1-T268): a real runTask run whose implement worker commits IN-SCOPE but the REST create's own response never parses to a url reaches the 'no PR opened' failed verdict carrying billing_mode + account_label", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "runtask-noprurl-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-runtask-noprurl-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN); // declares files: [src/lib/daemon.ts]
   const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
@@ -1567,7 +1567,7 @@ test("BEHAVIORAL (W1-T268): a real runTask run whose implement worker commits IN
   // W1-T1202: the REST create (`gh api --method POST repos/.../pulls`) succeeds (exit 0)
   // but its JSON response carries no `html_url` — the orchestrator's parsed-response read
   // finds nothing usable, so `prUrl` stays undefined even though the push itself succeeded.
-  const fakeBinDir = mkdtempSync(join(tmpdir(), "runtask-noprurl-bin-"));
+  const fakeBinDir = mkdtempSync(join(tmpdir(), "rmd-runtask-noprurl-bin-"));
   writeFileSync(
     join(fakeBinDir, "gh"),
     [
@@ -1637,7 +1637,7 @@ test("BEHAVIORAL (W1-T268): a real runTask run whose implement worker commits IN
 });
 
 test("BEHAVIORAL (W1-T268): a real runTask run whose fix rung burns every strike against a `ci` that never goes green reaches 'fix rung exhausted', ledgered with billing_mode + account_label", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "runtask-fixrung-exhausted-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-runtask-fixrung-exhausted-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
@@ -1715,7 +1715,7 @@ test("BEHAVIORAL (W1-T268): a real runTask run whose fix rung burns every strike
 });
 
 test("BEHAVIORAL (W1-T268): a real runTask run whose PR goes MERGED before the fix rung's FIRST strike stands down, ledgered with billing_mode + account_label", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "runtask-fixrung-stooddown-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-runtask-fixrung-stooddown-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
@@ -1783,7 +1783,7 @@ test("BEHAVIORAL (W1-T268): a real runTask run whose PR goes MERGED before the f
 });
 
 test("BEHAVIORAL (W1-T268): a real runTask run all the way to a real MERGED verdict — risk judge PROCEEDS, pollToGate reads MERGED — ledgered with billing_mode + account_label", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "runtask-merged-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-runtask-merged-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
@@ -1871,7 +1871,7 @@ test("BEHAVIORAL (W1-T268): a real runTask run all the way to a real MERGED verd
 });
 
 test("BEHAVIORAL (W1-T382): a real runTask run whose merge poll never moves reaches blocked_ci via pollToGate's OWN stall branch, naming the still-pending check", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "runtask-pollgate-stall-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-runtask-pollgate-stall-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
@@ -2100,7 +2100,7 @@ test("nonterminal work remains classified as open work", async (t) => {
 });
 
 test("BEHAVIORAL (recon-GK): a real runTask run whose fetchPrBody THROWS falls back to the worker's REPORT text for the implementation review, ledgers review.body_fetch_error, and still reaches a MERGED verdict", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "runtask-bodyfetcherr-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-runtask-bodyfetcherr-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
@@ -2183,7 +2183,7 @@ test("BEHAVIORAL (recon-GK): a real runTask run whose fetchPrBody THROWS falls b
 });
 
 test("BEHAVIORAL (W1-T268): a real runTask run past the risk judge whose FINAL poll reads a red required check reaches the terminal (post-poll) blocked_ci verdict, ledgered with billing_mode + account_label", async (t) => {
-  const root = mkdtempSync(join(tmpdir(), "runtask-blockedci-final-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-runtask-blockedci-final-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, FOLLOWUP_FIXTURE_PLAN);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: FIXTURE_INSTALL_ROOT };
@@ -5782,7 +5782,7 @@ test("buildSweepEffects.dispatchFix: a conflicted cold PR runs the REAL git-work
   // argv, composing MERGED/OPEN via the SAME `state`+`merged` fold
   // `prStateFromRest` uses (a merged PR reads `{state:"closed",merged:true}`
   // on REST, never a bare "MERGED" token).
-  const bin = mkdtempSync(join(tmpdir(), "gh-dispatchfix-"));
+  const bin = mkdtempSync(join(tmpdir(), "rmd-gh-dispatchfix-"));
   const counterFile = join(bin, "state-calls");
   writeFileSync(counterFile, "0");
   writeFileSync(
@@ -6321,7 +6321,7 @@ test("armAutoMerge: the W1-T230 guards are untouched — no task id and a ledger
 test("realArmDeps: the real gh/config wiring executes against a PATH-stubbed gh — every dep body runs, none is guessed", () => {
   const STUB_HEAD = "5".repeat(40);
   const STUB_BASE = "6".repeat(40);
-  const bin = mkdtempSync(join(tmpdir(), "gh-stub-"));
+  const bin = mkdtempSync(join(tmpdir(), "rmd-gh-stub-"));
   writeFileSync(
     join(bin, "gh"),
     // `headSha` reads over REST now (`gh api repos/{o}/{r}/pulls/{n}`), so the stub answers on
@@ -6376,7 +6376,7 @@ test("realArmDeps: the real gh/config wiring executes against a PATH-stubbed gh 
 });
 
 test("buildSweepEffects.arm: the sweep's real arm wrapper reaches armAutoMerge (safe no-task-id path, no gh spawned)", async () => {
-  const root = mkdtempSync(join(tmpdir(), "sweep-arm-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-sweep-arm-"));
   const effects = buildSweepEffects({
     owner: "craigoley",
     repo: "remudero",
@@ -6411,7 +6411,7 @@ test("buildSweepEffects.arm: the sweep's real arm wrapper reaches armAutoMerge (
 // ── ledger line, so a sweep-armed merge and a hand-armed merge are told apart. ──────────
 
 test("buildSweepEffects.arm: a SUCCESSFUL sweep arm writes automerge.armed with pr_number, pr_url and a sweep lane — not only the sweep.disposed row (W1-T449)", async () => {
-  const root = mkdtempSync(join(tmpdir(), "sweep-arm-attrib-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-sweep-arm-attrib-"));
   const logs: Array<{ step: string; extra?: Record<string, unknown> }> = [];
   const armImplFake = (): ArmOutcome => "armed";
   // Driven THROUGH the returned adapter (effects.arm), never armAndLogOutcome directly —
@@ -6552,7 +6552,7 @@ test("pushDrainRundown builds the classified rundown, prints it, and pushes ONE 
   const sent: string[] = [];
   const printed: string[] = [];
   const channel = { send: (msg: string) => { sent.push(msg); return true; } };
-  const root = mkdtempSync(join(tmpdir(), "push-rundown-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-push-rundown-"));
   const ledgerPath = join(root, "ledger.ndjson");
   // A ledger line the classifier reads to mark W1-B escalated (BLOCKED) with its issue URL.
   writeFileSync(
@@ -6593,7 +6593,7 @@ test("pushDrainRundown builds the classified rundown, prints it, and pushes ONE 
 // plan reaches drainCommand's post-drain push WITHOUT spawning any worker.
 
 function withStubbedNotify<T>(fn: () => T): T {
-  const bin = mkdtempSync(join(tmpdir(), "osa-stub-"));
+  const bin = mkdtempSync(join(tmpdir(), "rmd-osa-stub-"));
   writeFileSync(join(bin, "osascript"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   const oldPath = process.env.PATH;
   process.env.PATH = `${bin}:${oldPath}`;
@@ -6719,7 +6719,7 @@ test("escalateCommand (W1-T144): a MANUAL escalation's real-time ping threads th
 // ── materializeOriginShards: the two defensive git-failure paths (W1-T245, injected runner) ──
 
 test("materializeOriginShards: a failing ls-tree (no tasks.d/ at origin/main) is the plain no-shards case — returns [], writes nothing", () => {
-  const tmpDir = mkdtempSync(join(tmpdir(), "shard-nolist-"));
+  const tmpDir = mkdtempSync(join(tmpdir(), "rmd-shard-nolist-"));
   const runGit: GitRunner = (args) => {
     if (args[0] === "ls-tree") throw new Error("fatal: not a tree object");
     return "";
@@ -6738,7 +6738,7 @@ const SHARD_BODY = "- id: W1-T9\n  title: shard task\n";
 const batchOne = (body: string): string => `${"0".repeat(40)} blob ${Buffer.byteLength(body, "utf8")}\n${body}\n`;
 
 test("materializeOriginShards: a shard that LISTS but cannot be read throws GitFetchError loudly — a torn read never silently drops a task", () => {
-  const tmpDir = mkdtempSync(join(tmpdir(), "shard-torn-"));
+  const tmpDir = mkdtempSync(join(tmpdir(), "rmd-shard-torn-"));
   const runGit: GitRunner = (args) => {
     if (args[0] === "ls-tree") return "plan/tasks.d/W1-T9.yaml\n";
     throw new Error("fatal: bad object origin/main:plan/tasks.d/W1-T9.yaml");
@@ -6767,7 +6767,7 @@ test("materializeOriginShards: a shard git reports `missing` in the batch stream
 });
 
 test("materializeOriginShards: a listed shard is copied into <tmpDir>/tasks.d verbatim from the origin blob", () => {
-  const tmpDir = mkdtempSync(join(tmpdir(), "shard-ok-"));
+  const tmpDir = mkdtempSync(join(tmpdir(), "rmd-shard-ok-"));
   const runGit: GitRunner = (args) =>
     args[0] === "ls-tree" ? "plan/tasks.d/W1-T9.yaml\n" : batchOne(SHARD_BODY);
   const got = materializeOriginShards("/repo", "plan", tmpDir, runGit);
@@ -6777,7 +6777,7 @@ test("materializeOriginShards: a listed shard is copied into <tmpDir>/tasks.d ve
 });
 
 test("materializeOriginShards: an explicit `ref` is used INSTEAD of origin/main in both the ls-tree and the batch read (W1-T246)", () => {
-  const tmpDir = mkdtempSync(join(tmpdir(), "shard-ref-"));
+  const tmpDir = mkdtempSync(join(tmpdir(), "rmd-shard-ref-"));
   const seenArgs: string[][] = [];
   const seenStdin: string[] = [];
   const runGit: GitRunner = (args, stdin) => {
@@ -6800,7 +6800,7 @@ test("materializeOriginShards: an explicit `ref` is used INSTEAD of origin/main 
 });
 
 test("materializeOriginShards: ref defaults to origin/main when omitted (back-compat, unchanged from W1-T245)", () => {
-  const tmpDir = mkdtempSync(join(tmpdir(), "shard-default-ref-"));
+  const tmpDir = mkdtempSync(join(tmpdir(), "rmd-shard-default-ref-"));
   const seenArgs: string[][] = [];
   const runGit: GitRunner = (args) => {
     seenArgs.push(args);
@@ -6833,7 +6833,7 @@ test("rmd lint-plan --base scoping: a shard present at BOTH base and head is NOT
   // Reconstruct the BASE plan exactly the way lintPlanCommand's --base branch does: the
   // monolith blob via `git show`, plus shards via materializeOriginShards(ref=baseSha).
   const oldRaw = git(["show", `${baseSha}:plan/tasks.yaml`]);
-  const tmpDir = mkdtempSync(join(tmpdir(), "lint-plan-base-test-"));
+  const tmpDir = mkdtempSync(join(tmpdir(), "rmd-lint-plan-base-test-"));
   const tmpFile = join(tmpDir, "tasks.yaml");
   writeFileSync(tmpFile, oldRaw, "utf8");
   materializeOriginShards(root, "plan", tmpDir, undefined, baseSha);
@@ -7761,7 +7761,7 @@ function fakeAlertFixDispatchDeps(overrides: Partial<AlertFixDispatchDeps> = {})
 }
 
 test("dispatchAlertFixRun: a successful worker with a PR_URL logs dispatching/dispatched_worker/pr_opened and ensures the task trailer", async () => {
-  const root = mkdtempSync(join(tmpdir(), "alert-fix-dispatch-ok-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-alert-fix-dispatch-ok-"));
   const ledgerPath = join(root, "ledger.ndjson");
   const { deps, calls } = fakeAlertFixDispatchDeps();
   const config = { root } as Config;
@@ -7781,7 +7781,7 @@ test("dispatchAlertFixRun: a successful worker with a PR_URL logs dispatching/di
 });
 
 test("dispatchAlertFixRun: a worker that opens no PR logs alert-fix.no_pr and never calls ensureTaskTrailer", async () => {
-  const root = mkdtempSync(join(tmpdir(), "alert-fix-dispatch-nopr-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-alert-fix-dispatch-nopr-"));
   const ledgerPath = join(root, "ledger.ndjson");
   const { deps, calls } = fakeAlertFixDispatchDeps({
     spawn: async () => fakeAlertFixWorkerResult("no report here, just prose"),
@@ -7797,7 +7797,7 @@ test("dispatchAlertFixRun: a worker that opens no PR logs alert-fix.no_pr and ne
 });
 
 test("dispatchAlertFixRun: a worktreeAdd failure is caught, logs alert-fix.error, and STILL tears down the worktree (best-effort finally)", async () => {
-  const root = mkdtempSync(join(tmpdir(), "alert-fix-dispatch-err-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-alert-fix-dispatch-err-"));
   const ledgerPath = join(root, "ledger.ndjson");
   const { deps, calls } = fakeAlertFixDispatchDeps({
     worktreeAdd: () => {
@@ -7838,7 +7838,7 @@ function fakeAlertGateway(alerts: AlertLaneAlert[]): AlertGateway {
 test("alertFixCommand --dry-run: previews every open alert's disposition and dispatches/escalates nothing", async (t) => {
   const logSpy = t.mock.method(console, "log", () => {});
   const code = await alertFixCommand(["--dry-run"], {
-    config: { root: mkdtempSync(join(tmpdir(), "alert-fix-cmd-cfg-")) } as Config,
+    config: { root: mkdtempSync(join(tmpdir(), "rmd-alert-fix-cmd-cfg-")) } as Config,
     resolveOwnerRepo: () => ({ owner: "craigoley", repo: "remudero" }),
     gateway: fakeAlertGateway([ALERT_FIX_MEDIUM_ALERT, ALERT_FIX_CRITICAL_ALERT]),
     dispatch: async () => {
@@ -7857,7 +7857,7 @@ test("alertFixCommand --dry-run: previews every open alert's disposition and dis
 test("alertFixCommand --dry-run: zero open alerts prints 'no open alerts'", async (t) => {
   const logSpy = t.mock.method(console, "log", () => {});
   const code = await alertFixCommand(["--dry-run"], {
-    config: { root: mkdtempSync(join(tmpdir(), "alert-fix-cmd-cfg-")) } as Config,
+    config: { root: mkdtempSync(join(tmpdir(), "rmd-alert-fix-cmd-cfg-")) } as Config,
     resolveOwnerRepo: () => ({ owner: "craigoley", repo: "remudero" }),
     gateway: fakeAlertGateway([]),
   });
@@ -7869,7 +7869,7 @@ test("alertFixCommand: a real (non-dry-run) pass dispatches the 'act' alert, esc
   const logSpy = t.mock.method(console, "log", () => {});
   const dispatched: AlertLaneAlert[] = [];
   const escalated: AlertLaneAlert[] = [];
-  const root = mkdtempSync(join(tmpdir(), "alert-fix-cmd-real-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-alert-fix-cmd-real-"));
   const ledgerPath = join(root, "ledger.ndjson");
 
   const code = await alertFixCommand([], {
@@ -8002,7 +8002,7 @@ test("buildSweepEffects.postReview: a THROWING review runner ledgers post_review
 // rendered issue, not merely that the closure was constructed.
 test("buildSweepEffects.escalate: the real clarification-rung closure carries pr.headSha and escalationCause(...) onto the created issue's body", async () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-sweep-escalate-"));
-  const bin = mkdtempSync(join(tmpdir(), "gh-sweep-escalate-"));
+  const bin = mkdtempSync(join(tmpdir(), "rmd-gh-sweep-escalate-"));
   const callsFile = join(bin, "calls.ndjson");
   writeFileSync(callsFile, "");
   writeFileSync(
@@ -8118,7 +8118,7 @@ test("buildSweepEffects.captureRepairFeedback: the DEFAULT wiring stages and ded
 
 test("buildSweepLightHook: runs the restricted light sweep over an empty PR set (offline gh) without touching a dangerous lane, best-effort on error", async () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-lighthook-"));
-  const bin = mkdtempSync(join(tmpdir(), "gh-empty-"));
+  const bin = mkdtempSync(join(tmpdir(), "rmd-gh-empty-"));
   writeFileSync(join(bin, "gh"), '#!/bin/sh\necho "[]"\n', { mode: 0o755 });
   const oldPath = process.env.PATH;
   process.env.PATH = `${bin}:${oldPath}`;
@@ -8274,7 +8274,7 @@ process.stdout.write("{}");
 
 test("buildSweepLightHook (W1-T463): the concurrency fix does not widen what fires — a mergeable PR and a checks-red PR both still stand down 'deferred to full sweep (light pass)', processed together, never armed/fixed/escalated", async () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-lighthook-mixed-"));
-  const bin = mkdtempSync(join(tmpdir(), "gh-mixed-"));
+  const bin = mkdtempSync(join(tmpdir(), "rmd-gh-mixed-"));
   writeFileSync(join(bin, "gh"), ghStubForTwoMixedDispositionPrs(), { mode: 0o755 });
   const oldPath = process.env.PATH;
   process.env.PATH = `${bin}:${oldPath}`;
@@ -8507,7 +8507,7 @@ test("daemon-plist, deploy-plist, digest-plist and serve-plist ALL bake the SAME
 
 test("buildSweepLightHook: an internal failure (malformed gh output) is caught + ledgered sweep_light.error, never propagated — the ticker never kills daemon liveness", async () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-lighthook-err-"));
-  const bin = mkdtempSync(join(tmpdir(), "gh-bad-"));
+  const bin = mkdtempSync(join(tmpdir(), "rmd-gh-bad-"));
   writeFileSync(join(bin, "gh"), '#!/bin/sh\necho "not json {["\n', { mode: 0o755 });
   const oldPath = process.env.PATH;
   process.env.PATH = `${bin}:${oldPath}`;
@@ -8860,7 +8860,7 @@ test("sweepEscalationReconcile: end-to-end over injected gateways — a resolved
 test("buildSweepHook: the daemon sweep closure runs EVERY rung — incl. the escalation reconciler — end-to-end over offline gh, and never lets a throw escape", async () => {
   // PATH-stub gh to echo [] for every subcommand → every rung (runSweep, escalation reconcile,
   // credit backfill, draft) runs cleanly; the reconciler's own read degrades to [] internally.
-  const bin = mkdtempSync(join(tmpdir(), "gh-sweephook-"));
+  const bin = mkdtempSync(join(tmpdir(), "rmd-gh-sweephook-"));
   writeFileSync(join(bin, "gh"), '#!/bin/sh\necho "[]"\n', { mode: 0o755 });
   const oldPath = process.env.PATH;
   process.env.PATH = `${bin}:${oldPath}`;
@@ -8939,7 +8939,7 @@ if (args.includes("pulls?state=open")) {
 });
 
 test("sweepCommand: `rmd sweep --repo <other>` runs the full pipeline incl. the escalation reconciler over offline gh and reports the reconcile count, exit 0", async () => {
-  const bin = mkdtempSync(join(tmpdir(), "gh-sweepcmd-"));
+  const bin = mkdtempSync(join(tmpdir(), "rmd-gh-sweepcmd-"));
   writeFileSync(join(bin, "gh"), '#!/bin/sh\necho "[]"\n', { mode: 0o755 });
   const home = mkdtempSync(join(tmpdir(), "rmd-sweepcmd-home-"));
   const oldPath = process.env.PATH;
@@ -9002,7 +9002,7 @@ process.stdout.write("{}");
 }
 
 function withGhStub<T>(script: string, fn: () => T): T {
-  const bin = mkdtempSync(join(tmpdir(), "gh-openprviews-"));
+  const bin = mkdtempSync(join(tmpdir(), "rmd-gh-openprviews-"));
   writeFileSync(join(bin, "gh"), script, { mode: 0o755 });
   const oldPath = process.env.PATH;
   process.env.PATH = `${bin}:${oldPath}`;

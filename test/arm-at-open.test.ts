@@ -234,7 +234,7 @@ test(
 );
 
 test("realArmDeps: disableAuto (W1-T125) reaches gh pr merge <url> --disable-auto — a PATH-stubbed gh, no throw", () => {
-  const bin = mkdtempSync(join(tmpdir(), "gh-disarm-stub-"));
+  const bin = mkdtempSync(join(tmpdir(), "rmd-gh-disarm-stub-"));
   writeFileSync(join(bin, "gh"), "#!/bin/sh\nexit 0\n", { mode: 0o755 });
   const oldPath = process.env.PATH;
   process.env.PATH = `${bin}:${oldPath}`;
@@ -402,9 +402,9 @@ const armOpenCleanIsolationExec = (): Promise<IsolationProbeExecResult> =>
   });
 
 function armOpenGitFixture(root: string): { repoDir: string } {
-  const originGit = mkdtempSync(join(tmpdir(), "arm-open-origin-"));
+  const originGit = mkdtempSync(join(tmpdir(), "rmd-arm-open-origin-"));
   execFileSync("git", ["init", "-q", "--bare", "--initial-branch=main", originGit]);
-  const seed = mkdtempSync(join(tmpdir(), "arm-open-seed-"));
+  const seed = mkdtempSync(join(tmpdir(), "rmd-arm-open-seed-"));
   execFileSync("git", ["clone", "-q", originGit, seed]);
   execFileSync("git", ["-C", seed, "config", "user.email", "arm-open-test@example.invalid"]);
   execFileSync("git", ["-C", seed, "config", "user.name", "arm-open-test"]);
@@ -427,7 +427,7 @@ function armOpenGitFixture(root: string): { repoDir: string } {
  *  arm happened relative to the CI poll (criterion 1/4: "at creation", not
  *  "eventually"). */
 function armOpenFakeGh(branch: string, callLogPath: string): string {
-  const fakeBinDir = mkdtempSync(join(tmpdir(), "arm-open-bin-"));
+  const fakeBinDir = mkdtempSync(join(tmpdir(), "rmd-arm-open-bin-"));
   const fakeGhPath = join(fakeBinDir, "gh");
   writeFileSync(
     fakeGhPath,
@@ -504,7 +504,7 @@ test(
     // runs. Under W1-T125 that PR still got armed at open; under W1-T975 it must not, because
     // this is exactly the shape the rationale names: a local orchestrator decision to stop, with
     // no GitHub-visible signal, that used to leave a standing arm nothing ever re-examined.
-    const root = mkdtempSync(join(tmpdir(), "arm-nogreen-root-"));
+    const root = mkdtempSync(join(tmpdir(), "rmd-arm-nogreen-root-"));
     const planPath = join(root, "tasks.yaml");
     writeFileSync(planPath, ARM_OPEN_FIXTURE_PLAN);
     const config: Config = { claudeBin: "/bin/true", root, installRoot: process.cwd() };
@@ -662,7 +662,7 @@ test(
  *  which the CI-red fixture above ever needs, because a red PR returns before
  *  reaching review at all. */
 function armOpenCappedFakeGh(branch: string, callLogPath: string, headSha: string): string {
-  const fakeBinDir = mkdtempSync(join(tmpdir(), "arm-open-capped-bin-"));
+  const fakeBinDir = mkdtempSync(join(tmpdir(), "rmd-arm-open-capped-bin-"));
   const fakeGhPath = join(fakeBinDir, "gh");
   writeFileSync(
     fakeGhPath,
@@ -721,7 +721,7 @@ test(
     // used to own under W1-T125: `disarmAutoMerge(prUrl)` really reaches `gh` from this branch —
     // now as a defensive no-op (see this file's header comment), since the run's OWN arm never
     // happened by this point under W1-T975's deferred call site.
-    const root = mkdtempSync(join(tmpdir(), "arm-open-capped-root-"));
+    const root = mkdtempSync(join(tmpdir(), "rmd-arm-open-capped-root-"));
     const planPath = join(root, "tasks.yaml");
     // W1-T948: the tdd:strict variant, so this SAME run also exercises run-task.ts's
     // specialist-panel call site. Inert for everything this test already asserts.
@@ -862,7 +862,7 @@ test(
     "risk_judge.escalated VERBATIM, still logs the defensive automerge.disarmed no-op, and returns a " +
     "blocked verdict naming the judge's own escalation issue — all BEFORE pollToGate is ever reached",
   async (t) => {
-    const root = mkdtempSync(join(tmpdir(), "arm-open-riskjudge-root-"));
+    const root = mkdtempSync(join(tmpdir(), "rmd-arm-open-riskjudge-root-"));
     const planPath = join(root, "tasks.yaml");
     writeFileSync(planPath, ARM_OPEN_FIXTURE_PLAN);
     const config: Config = { claudeBin: "/bin/true", root, installRoot: process.cwd() };
@@ -1125,7 +1125,7 @@ test(
  *  with zero sleeps. `pr merge --auto`/`--disable-auto` are logged exactly like the sibling
  *  fixtures above, which is what lets this test prove the deferred arm actually reached `gh`. */
 function armOpenMergedFakeGh(branch: string, callLogPath: string, headSha: string, closedUnmerged = false): string {
-  const fakeBinDir = mkdtempSync(join(tmpdir(), "arm-open-merged-bin-"));
+  const fakeBinDir = mkdtempSync(join(tmpdir(), "rmd-arm-open-merged-bin-"));
   const fakeGhPath = join(fakeBinDir, "gh");
   writeFileSync(
     fakeGhPath,
@@ -1182,7 +1182,7 @@ const armVerdictCases = [
 for (const { mode, title } of armVerdictCases) test(title, async (t) => runArmVerdictFixture(t, mode));
 
 async function runArmVerdictFixture(t: TestContext, mode: "live" | "shadow") {
-  const root = mkdtempSync(join(tmpdir(), "arm-verdict-merged-root-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-arm-verdict-merged-root-"));
   const planPath = join(root, "tasks.yaml");
   writeFileSync(planPath, ARM_OPEN_FIXTURE_PLAN);
   const config: Config = { claudeBin: "/bin/true", root, installRoot: process.cwd() };
@@ -1325,7 +1325,7 @@ test(
   "EXECUTION: a real runTask() run whose (injected) review is NON-SUCCESS enters the fix rung and " +
     "reaches its best-effort push — the last guarded call site with no coverage",
   async (t) => {
-    const root = mkdtempSync(join(tmpdir(), "arm-open-fixrung-root-"));
+    const root = mkdtempSync(join(tmpdir(), "rmd-arm-open-fixrung-root-"));
     const planPath = join(root, "tasks.yaml");
     writeFileSync(planPath, ARM_OPEN_FIXTURE_PLAN);
     const config: Config = { claudeBin: "/bin/true", root, installRoot: process.cwd() };

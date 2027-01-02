@@ -58,7 +58,7 @@ function extractBlock(masterPlanText: string) {
 }
 
 test("generate-capability-snapshot: two independent regenerations are byte-identical (content-only, no timestamp)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "capability-snapshot-roundtrip-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-capability-snapshot-roundtrip-"));
   try {
     const mpA = join(dir, "a.md");
     const mpB = join(dir, "b.md");
@@ -76,7 +76,7 @@ test("generate-capability-snapshot: two independent regenerations are byte-ident
 });
 
 test("generate-capability-snapshot: the generated block carries exactly the four registered claims, each resolved (no UNDETERMINED against the real repo's own sources)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "capability-snapshot-claims-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-capability-snapshot-claims-"));
   try {
     const mp = join(dir, "MASTER-PLAN.md");
     writeFileSync(mp, FIXTURE_MASTER_PLAN);
@@ -117,7 +117,7 @@ test("generate-capability-snapshot: block regeneration shifts derived reader lin
 });
 
 test("generate-capability-snapshot: an unresolvable claim renders UNDETERMINED(<reason>) rather than being silently dropped (LAW-1/P48, design note vi falsifier)", () => {
-  const dir = mkdtempSync(join(tmpdir(), "capability-snapshot-undetermined-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-capability-snapshot-undetermined-"));
   try {
     // A --root with a real plan/policy.yaml but NO .github/workflows/ci-gate.yml: the
     // dispatch-lanes, daily-cost-ceiling and recon-turn-cap claims resolve normally; ONLY the
@@ -144,7 +144,7 @@ test("generate-capability-snapshot: an unresolvable claim renders UNDETERMINED(<
 });
 
 test("generate-capability-snapshot: a MASTER-PLAN.md with no BEGIN/END markers -> non-zero exit, names the missing markers", () => {
-  const dir = mkdtempSync(join(tmpdir(), "capability-snapshot-no-markers-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-capability-snapshot-no-markers-"));
   try {
     const mp = join(dir, "MASTER-PLAN.md");
     writeFileSync(mp, "# Title\n\n## NET STATE\n\nNo markers here at all.\n");
@@ -160,7 +160,7 @@ test("generate-capability-snapshot: a MASTER-PLAN.md with no BEGIN/END markers -
 });
 
 test("generate-capability-snapshot --check: a hand edit INSIDE the markers -> non-zero exit, names the fix", () => {
-  const dir = mkdtempSync(join(tmpdir(), "capability-snapshot-stale-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-capability-snapshot-stale-"));
   try {
     const mp = join(dir, "MASTER-PLAN.md");
     writeFileSync(mp, FIXTURE_MASTER_PLAN);
@@ -183,7 +183,7 @@ test("generate-capability-snapshot --check: a hand edit INSIDE the markers -> no
 });
 
 test("generate-capability-snapshot --check: a MISSING MASTER-PLAN.md -> non-zero exit, tells the operator how to generate it", () => {
-  const dir = mkdtempSync(join(tmpdir(), "capability-snapshot-missing-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-capability-snapshot-missing-"));
   try {
     const result = run([
       "--check",
@@ -243,7 +243,7 @@ function generateInto(dir: string, rootArgs: string[]) {
 }
 
 test("ci-gate claim: a ci-gate.yml with no jobs.ci-gate.env.REQUIRED string renders UNDETERMINED naming that key, never a silent omission", () => {
-  const dir = mkdtempSync(join(tmpdir(), "capability-snapshot-noreq-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-capability-snapshot-noreq-"));
   try {
     rootWithCiGate(dir, "name: CI gate\njobs:\n  ci-gate:\n    env: {}\n");
     const { mp, res } = generateInto(dir, ["--root", dir]);
@@ -256,7 +256,7 @@ test("ci-gate claim: a ci-gate.yml with no jobs.ci-gate.env.REQUIRED string rend
 });
 
 test("ci-gate claim: a REQUIRED that is not JSON renders UNDETERMINED naming the parse failure", () => {
-  const dir = mkdtempSync(join(tmpdir(), "capability-snapshot-badjson-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-capability-snapshot-badjson-"));
   try {
     rootWithCiGate(dir, "name: CI gate\njobs:\n  ci-gate:\n    env:\n      REQUIRED: 'not json at all'\n");
     const { mp, res } = generateInto(dir, ["--root", dir]);
@@ -268,7 +268,7 @@ test("ci-gate claim: a REQUIRED that is not JSON renders UNDETERMINED naming the
 });
 
 test("ci-gate claim: a REQUIRED that parses to JSON but not to a string array renders UNDETERMINED naming that", () => {
-  const dir = mkdtempSync(join(tmpdir(), "capability-snapshot-notstrings-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-capability-snapshot-notstrings-"));
   try {
     rootWithCiGate(dir, "name: CI gate\njobs:\n  ci-gate:\n    env:\n      REQUIRED: '[1, 2, 3]'\n");
     const { mp, res } = generateInto(dir, ["--root", dir]);
@@ -283,7 +283,7 @@ test("FALSIFIER: a resolved value spanning two lines trips the claim-count parit
   // The parity guard's whole purpose: one rendered line per registered claim. A REQUIRED entry
   // carrying an embedded newline makes one claim render TWO lines, which is the only way the
   // block's line count can disagree with CLAIMS.length from outside the module.
-  const dir = mkdtempSync(join(tmpdir(), "capability-snapshot-parity-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-capability-snapshot-parity-"));
   try {
     rootWithCiGate(dir, 'name: CI gate\njobs:\n  ci-gate:\n    env:\n      REQUIRED: \'["first\\nsecond"]\'\n');
     const { res } = generateInto(dir, ["--root", dir]);
@@ -296,7 +296,7 @@ test("FALSIFIER: a resolved value spanning two lines trips the claim-count parit
 });
 
 test("FALSIFIER: a master plan carrying TWO marker pairs is refused, naming the counts rather than splicing the wrong one", () => {
-  const dir = mkdtempSync(join(tmpdir(), "capability-snapshot-dupemarkers-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-capability-snapshot-dupemarkers-"));
   try {
     const mp = join(dir, "MASTER-PLAN.md");
     writeFileSync(mp, `${FIXTURE_MASTER_PLAN}\n${FIXTURE_MASTER_PLAN}`);
@@ -309,7 +309,7 @@ test("FALSIFIER: a master plan carrying TWO marker pairs is refused, naming the 
 });
 
 test("FALSIFIER: an END marker preceding its BEGIN is refused rather than slicing a negative range", () => {
-  const dir = mkdtempSync(join(tmpdir(), "capability-snapshot-reversed-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-capability-snapshot-reversed-"));
   try {
     const mp = join(dir, "MASTER-PLAN.md");
     writeFileSync(mp, "# Title\n\n<!-- CAPABILITY SNAPSHOT:END -->\n\n<!-- CAPABILITY SNAPSHOT:BEGIN -->\n");
