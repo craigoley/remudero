@@ -1811,7 +1811,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
       }
     }
   }
-  const trusted = state.pending !== undefined || state.waiting !== undefined || state.lastPass?.landed !== undefined || !spec.unfinished?.(inventory);
+  const trusted = state.pending !== undefined || state.waiting !== undefined || state.lastPass?.landed !== undefined ||
+    (state.lastDropped?.length ?? 0) > 0 || !spec.unfinished?.(inventory);
   if (state.lastPass?.fingerprint === fingerprint && trusted && trial === undefined) {
     writeAtomic(statePath, JSON.stringify({ ...state, lastCheap: cheap }, null, 2) + "\n");
     return { ran: false };
@@ -1865,13 +1866,10 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   const draft = gardenDraft(plan, state, deps.repoRoot, clock.now());
   const drafted = draft.plan;
   const dropped = [...skippedRefusals, ...draft.dropped];
-  // W1-T20797: the drop is a change of state to record, not a heartbeat. A pass that drafts nothing because the very set the last pass
-  // logged is still held refused has nothing new to say (its shard's bytes, which end a refusal, are judged in gardenOffered), so it
-  // goes on as before (scorecard, idle clock, cheap fingerprint) without writing the same row again. A first or changed set is logged.
+  // W1-T20797: record every real drop. When refusals leave no draft to act on, remember this inventory fingerprint so
+  // the same refused set is not re-dropped on every poll; changed inventory takes the normal draft path again.
   const lastDropped = state.lastDropped;
-  const sameDrop = drafted.actions.length === 0 && lastDropped !== undefined &&
-    JSON.stringify([...lastDropped].sort()) === JSON.stringify([...dropped].sort());
-  if (dropped.length > 0 && !sameDrop) deps.log(`${spec.name}.garden_refused_actions_dropped`, { actions: dropped });
+  if (dropped.length > 0) deps.log(`${spec.name}.garden_refused_actions_dropped`, { actions: dropped });
   if (JSON.stringify(lastDropped ?? []) !== JSON.stringify(dropped)) {
     state = { ...state, lastDropped: dropped.length > 0 ? dropped : undefined };
     writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");
@@ -2029,7 +2027,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   const pending = prUrl && acting !== undefined ? { prUrl, actionClass: acting, baseline: baseline(acting), ...(targets.length ? { targets } : {}) } : state.pending;
   const pendingRecordedAt = prUrl && acting !== undefined ? (judgedByDecision(spec, acting) ? clock.iso() : undefined) : state.pendingRecordedAt;
   // W1-T14640: a pass that left a refused action out has not done its work: a change to that shard is read again.
-  const lastPass = prUrl ? { fingerprint, landed: prUrl } : dropped.length > 0 || preflightRefused.length > 0 ? undefined : { fingerprint };
+  const lastPass = prUrl ? { fingerprint, landed: prUrl } :
+    (dropped.length > 0 && drafted.actions.length > 0) || preflightRefused.length > 0 ? undefined : { fingerprint };
   const idleSince = seen === undefined ? state.idleSince : idleAfter(state, seen, prUrl || waiting ? acting : undefined, trial, clock.iso());
   writeAtomic(statePath, JSON.stringify({ ...state, idleSince, pending, pendingRecordedAt, waiting: waitingNow, lastCheap: cheap, lastPass, filingFailures: undefined }, null, 2) + "\n");
   return { ran: true, plan: drafted, prUrl, scorecard };

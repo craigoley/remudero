@@ -53,8 +53,8 @@ test("W1-T20797: fix-lane.garden_refused_actions_dropped no longer recurs", (t) 
   const first = f.pass();
   assert.equal(first.ran, true);
   const repeats = [f.pass(), f.pass(), f.pass()];
-  assert.deepEqual(repeats.map((r) => r.prUrl), [undefined, undefined, undefined], "a repeat pass drafts and opens nothing");
-  assert.equal(f.dropped.length, 1, "the unchanged held refusal was recorded once, by the pass that first dropped it");
+  assert.deepEqual(repeats.map((r) => r.ran), [false, false, false], "unchanged held refusals short-circuit before drafting");
+  assert.equal(f.dropped.length, 1, "the real drop was recorded before repeat passes stopped");
 });
 
 test("W1-T20797: the symptom is still recorded when its failure occurs", (t) => {
@@ -66,6 +66,6 @@ test("W1-T20797: the symptom is still recorded when its failure occurs", (t) => 
   f.add("W1-T14021");
   f.pass(true);
   f.pass();
-  assert.ok(f.dropped.length >= 2, "a drop whose set changed is recorded again");
+  assert.ok(f.dropped.length >= 2, "a real drop after inventory changes is recorded again");
   assert.ok(Array.isArray(f.dropped[0]) && (f.dropped[0] as string[]).length > 0);
 });
