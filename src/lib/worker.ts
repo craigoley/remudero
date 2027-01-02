@@ -2615,8 +2615,8 @@ async function finishSelectedCapacityMeasurement(
 
 /**
  * Agent SDK isolation: `env` replaces the child environment, so the ANTHROPIC-stripped env is the billing boundary.
- * Resolve the binary afresh, use `settingSources: []`, validate `sandbox` and reap `env.home` (W1-T113, W1-T170,
- * W1-T2463).
+ * Resolve the binary afresh. Use `settings` for the worker settings file, and isolation mode (`settingSources: []`).
+ * Validate `sandbox` and reap `env.home` (W1-T113, W1-T170, W1-T2463).
  */
 
 /** Keep one `settingSources: [],` declaration: `test/what-a-worker-loads.test.ts` and plan/claims.yaml's
