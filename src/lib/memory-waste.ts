@@ -589,7 +589,7 @@ async function pass(ports: MemoryWastePorts): Promise<void> {
   ports.log("memory_waste.found", { day: through, would_file: first.map(({ finding }) => `${finding.reason} ${show(finding)}`), held, recounted, refused: Object.entries(refused).map(([part, day]) => `${part} on ${day}`), steady: steady.slice(0, 12).map(show) });
   if (!(ports.filesTasks ?? MEMORY_FILES_TASKS)) return save();
   for (const { finding: found, tries } of [...findings, ...standby]) {
-    if (existsSync(join(ports.stateDir, MEMORY_WASTE_OFF))) return ports.log("memory_waste.declined", { reason: MEMORY_WASTE_OFF });
+    if (existsSync(join(ports.stateDir, MEMORY_WASTE_OFF))) return save(), ports.log("memory_waste.declined", { reason: MEMORY_WASTE_OFF });
     const { kind, part, origin } = found;
     const past = seriesOf(state.days, kind, part).slice(-WEEK);
     const finding: MemoryFinding = { ...found, measured: past.map(({ day, bytes }) => ({ day: day.day, bytes, readings: day.kinds[kind]!.readings })) };
