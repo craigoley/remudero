@@ -2,70 +2,9 @@
 # Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
-# R123: 16 tasks' recon follow-ups (W1-T15591, W1-T16242, W1-T16243, W1-T16295, W1-T16312, W1-T16313, W1-T16237,
-# W1-T16276, W1-T16238, W1-T15500, W1-T15495, W1-T16311, W1-T11225, W1-T15776, W1-T16299, W1-T16293) report the
-# brief's `tasks.d/` path absent.
-# R125: W1-T15909, W1-T13375, W1-T16050, W1-T13382, W1-T13558 and wt-sbx-24 report the brief's `tasks.d/` path absent.
-# src/lib/ops-catalog-source.ts labels ops-catalog blobs `tasks.d/<path>` (root-relative), the path the workers cannot find,
-# so the brief names an ops-catalog record the worktree never mounts.
-# R126: W1-T16764 reports its task record's path absent from its worktree.
-# R127: W1-T15575, W1-T15293, W1-T16076 (two runs), W1-T13722 and W1-T16778 (for W1-T14908) cannot locate their records.
-# R128: run W1-T17076-1797858824067 at head 2b9974e8bd5df69028e2009545cdd1c48add1112 was a read-only recon and could not write the catalog deliverables it was asked for; this is a write-authority gap, not the record-absence mechanism the falsifier names. See plan/research/W1-T17076-recon-read-only-deliverables.md.
-# R133: eighteen harvest items across fourteen task ids ask for the task's record from the ops catalog, because
-# the worktree does not hold it (W1-T15239, W1-T18501 and W1-T18631 twice each).
-# R137: sixteen tasks ask for the record their worktree lacks (W1-T15686, W1-T15688, W1-T15711, W1-T15801, W1-T15802,
-# W1-T15803, W1-T15805, W1-T15807, W1-T16190, W1-T17397, W1-T17401, W1-T17849, W1-T18054, W1-T18720, W1-T18841, W1-T18906).
-# R138: W1-T15730, W1-T15732, W1-T15769, W1-T15772 and W1-T15794 each ask for their record from the ops catalog, and
-# W1-T18371 needs PR numbers that only the private catalog holds.
-# R139: #24054 (W1-T15349, merged 17:47Z) makes the brief name a record path only where the worker holds it. Five recons
-# on base aa95c193db, which contains #24054, still ask for their record ~32 minutes later (W1-T15457, W1-T15678, W1-T15679,
-# W1-T15825, W1-T15859), as do W1-T15757, W1-T15806, W1-T15852, W1-T18212, W1-T18694, W1-T18896 and W1-T18971. The brief's
-# wording changed; the record's absence did not. No discharge is claimed (DR-18(i)); the falsifier does not match.
-# R140: seventeen harvest items ask for the task record from the ops catalog (W1-T18867, W1-T18997, W1-T18950, W1-T15828,
-# W1-T18733, W1-T15925 and W1-T15944 among them, all seven of which shipped). No discharge is claimed; the falsifier does not match.
-# R142: seven research items across six tasks (W1-T18736 x2, W1-T18740, W1-T18309, W1-T18311, W1-T16009, W1-T18202) ask for the
-# ledger rows, TAP output or fixture path their filing cited, which only an authorized ops session or the private catalog holds.
-# R143: five recons (W1-T18291, W1-T16528, W1-T19106, W1-T16535, W1-T16637) each ask a later rung to read their own task
-# record from the private ops catalog, saying the scope and acceptance criteria were not in the worktree.
-# R144: six recons (W1-T16644, W1-T15885, W1-T15624, W1-T16683, W1-T16476, W1-T16358) ask a later rung to fetch their own
-# record from the private ops catalog; none could scope its task from the worktree.
-# R145: seven recons (W1-T16477, W1-T19145, W1-T16741, W1-T16743, W1-T16768, W1-T15721, W1-T19165) ask a later rung to
-# fetch their own record from the private ops catalog; W1-T16743's recon says the code is the only way to scope the fix.
-# R146: the gather names 12 recons without a spec; W1-T19180, W1-T15842, W1-T16420 and W1-T19188 each ask a later rung
-# for their own record from the ops catalog, and W1-T15859 asks to grep the plan for its own prerequisites.
-# R147: the gather names 14 recons without a spec (R146: 12); W1-T15825, W1-T15954, W1-T15972 and W1-T18855 each ask a
-# later rung for their own record from the ops catalog.
-# R148: the gather names 2 recons without a spec (W1-T16439, W1-T18309; R147: 14), yet fourteen harvest items from this window's
-# recons (W1-T14835, W1-T16422, W1-T16438, W1-T16439, W1-T16440, W1-T16453, W1-T16836, W1-T17172, W1-T19192, W1-T19249, W1-T19252,
-# W1-T19273, W1-T19274, W1-T19285) ask a later rung for their own ops-catalog record, so the counter reads a narrower population.
-# R149: the gather names 9 recons without a spec (R148: 2): W1-T15876, W1-T18212, W1-T18323, W1-T19085, W1-T19106, W1-T19175,
-# W1-T19188, W1-T19315 and W1-T19317; the tasks of five (W1-T15876, W1-T18323, W1-T19188, W1-T19315, W1-T19317) shipped anyway.
-# R150: the gather names 13 recons without a spec (R149: 9); the tasks of six (W1-T17080, W1-T17133, W1-T17145, W1-T17266, W1-T19185,
-# W1-T19198) shipped anyway, and six harvest items (W1-T15876, W1-T16018, W1-T18212, W1-T18323, W1-T18740, W1-T19188) ask for their own record.
-# R151: the gather names 8 recons without a spec (R150: 13); the tasks of six (W1-T19101, W1-T19323, W1-T19341,
-# W1-T19383, W1-T19384, W1-T19389) shipped anyway, and W1-T19190 and W1-T19378 did not.
-# R152: the gather names 28 recons without a spec (R151: 8), two of them W1-T16459 runs; the tasks of thirteen shipped
-# (W1-T13686, W1-T16266, W1-T16267, W1-T16380, W1-T17337, W1-T17365, W1-T17396, W1-T17840, W1-T19048, W1-T19077,
-# W1-T19404, W1-T19406, W1-T19414), so a recon without a spec is still no evidence that its task failed.
-# R154: four writer changes merged this window: #24801 (W1-T16392, 17:58Z) inlines a record the worker cannot open,
-# #24821 (W1-T17210, 19:33Z) ledgers task_record.absent, #24857 (W1-T16338, 20:14Z) delivers a missing public record and
-# #24849 (W1-T16262, 21:52Z) stamps task_record present or absent. Recon-without-spec still reads 19 runs (17 tasks; R153: 20),
-# every run started 19:46Z-21:51Z, most after #24857. Five of those tasks shipped (W1-T18214, W1-T18215, W1-T18233,
-# W1-T19455, W1-T19459). No discharge is claimed (DR-18(i)): the daemon's deployed base is unread and the falsifier does not match.
-# R155: recon-without-spec reads 16 runs over 16 tasks (R154: 19), every run started 22:23Z-00:18Z, after #24849
-# (W1-T16262, task_record stamp) merged at 21:52Z. Six of those tasks shipped (W1-T16204, W1-T16734, W1-T18451, W1-T18610,
-# W1-T19458, W1-T19488). No discharge is claimed (DR-18(i)): the daemon's deployed base is unread and the falsifier does not match.
-# R156: recon-without-spec reads 27 runs over 26 tasks (R155: 16; W1-T18649 twice), and ten of those tasks shipped.
-# #24923 (W1-T17447, 00:59Z) ledgers an unlocatable record as task_record.absent, which names the absence but delivers no record.
-# W1-T18650, W1-T18877, W1-T18511 and W1-T19512 each ask a later rung to retrieve the private record. No discharge (DR-18(i)).
-# R157: recon-without-spec reads 2 runs (W1-T18905, W1-T19578; R156: 27), and W1-T18905 shipped #25005. Scout-task
-# harvest items (W1-T19554, W1-T19557, W1-T19560, W1-T19561) still ask for an authorized ledger export or private catalog
-# citation. No discharge is claimed (DR-18(i)); the falsifier does not match.
-# R161: recon-without-spec reads 19 of 40 runs over 19 tasks, every one started 12:53Z or later on 2026-12-29; four of
-# those tasks shipped (W1-T19884, W1-T19892, W1-T19912, W1-T19916). No discharge is claimed (DR-18(i)).
-# R162: recon-without-spec prints 'unmeasured': none of the 40 scoped runs carries a dispatch.task_record row, although 37 are
-# implement runs, the type that writes it. Why is not known. #25445 (W1-T19845) also stopped counting inline records, so later
-# readings are not comparable with R161's 19. No discharge is claimed (DR-18(i)).
+# R123 to R162: in nearly every cycle, recons asked for their own record because the worktree does not hold it. The recon-without-spec counter read between 2 and 28
+# runs, and many of those tasks shipped anyway. Git holds the readings: `git show ba0dc522c7:plan/proposals.d/P68-recon-dispatched-without-record.yaml`.
+# R177: the paragraph below is true for a public task and for every builder. It is not true for the recon of a private task, which is now P119.
 # P68 is superseded by the inline absent-record contract.
 # taskRecordContractForWorker in src/lib/task-record-context.ts marks a record the worktree lacks as
 # pointerUnopenable and renders the whole contract inline; dispatchTaskRecord in
