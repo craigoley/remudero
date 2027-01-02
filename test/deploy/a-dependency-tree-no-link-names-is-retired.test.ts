@@ -228,3 +228,31 @@ test("W1-T16223 criterion 2: reuse-time retirement runs at most once per idle wi
   assert.equal(existsSync(unwritable.old), true);
   assert.deepEqual(unwritable.logs.map((l) => [l.step, l.reason]), [["deps.retire_deferred", "its scan marker could not be written (EROFS)"]]);
 });
+
+test("a removal that stopped after its rename is finished by the next pass, even when no other tree is due", (t) => {
+  const f = oneOld(t);
+  const stop = (): void => { throw new Error("the process was stopped"); };
+  assert.deepEqual(retireUnlinkedDependencyTrees(f.pkgDir, "pkg", hex("f"), { remove: stop }), []);
+  const staged = readdirSync(f.pkgDir).filter((name) => name.startsWith(".retired-"));
+  assert.equal(staged.length, 1, "the tree is staged and its delete never ran");
+
+  // a tree that still cannot be removed is ledgered and stays
+  assert.deepEqual(retireUnlinkedDependencyTrees(f.pkgDir, "pkg", hex("f"), { log: f.log, remove: stop }), []);
+  assert.deepEqual(f.logs.map((l) => [l.step, l.hash, l.resumed]), [["deps.retire_failed", hex("a"), true]]);
+  assert.equal(existsSync(join(f.pkgDir, staged[0]!)), true);
+
+  f.logs.length = 0;
+  assert.deepEqual(retireUnlinkedDependencyTrees(f.pkgDir, "pkg", hex("f"), { log: f.log, bytes: () => 7 }), []);
+  assert.equal(existsSync(join(f.pkgDir, staged[0]!)), false, "the staged tree is gone");
+  assert.deepEqual(f.logs, [{ step: "deps.retired", package: "pkg", hash: hex("a"), size_bytes: 7, kept: hex("f"), resumed: true }]);
+});
+
+test("finishing interrupted removals leaves the tree in use and every folder that is no staged tree", (t) => {
+  const f = oneOld(t);
+  const staged = join(f.pkgDir, `.retired-${hex("b")}-1-x`);
+  const kept = [".retired-notes", `.retired-${"b".repeat(63)}-1-x`, `.tmp-${hex("b")}-1-x`, hex("f")].map((name) => join(f.pkgDir, name));
+  for (const dir of [staged, ...kept]) mkdirSync(dir, { recursive: true });
+  retireUnlinkedDependencyTrees(f.pkgDir, "pkg", hex("f"), { log: f.log });
+  assert.equal(existsSync(staged), false, "the staged tree is finished");
+  for (const dir of kept) assert.equal(existsSync(dir), true, `${dir} stays`);
+});

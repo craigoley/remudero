@@ -121,3 +121,28 @@ test("W1-T18452: comment compression preserves executable code", (t) => {
   assert.ok(actual.commentLines > 0 && actual.commentLines < previous.commentLines, "comment lines decrease");
   assert.ok(actual.commentBytes < previous.commentBytes, "comment bytes decrease");
 });
+
+function compareServeCompression() {
+  const sourcePath = "src/lib/serve.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const previous = snapshot(before);
+  const actual = snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8"));
+  assertSameTokens(actual.tokens, previous.tokens, "all executable tokens survive compression");
+  assert.equal(actual.astDigest, previous.astDigest, "syntax and automatic semicolon insertion survive");
+  return { previous, actual };
+}
+
+test("W1-T20812: the compressed file keeps its executable tokens", () => {
+  compareServeCompression();
+});
+
+test("W1-T20812: comment compression preserves executable code", (t) => {
+  const comparison = compareServeCompression();
+  if (comparison === undefined) return;
+  const { previous, actual } = comparison;
+  t.diagnostic(`comments: ${previous.commentLines} -> ${actual.commentLines} lines; ` +
+    `${previous.commentBytes} -> ${actual.commentBytes} bytes`);
+  assert.ok(actual.commentLines > 0 && actual.commentLines < previous.commentLines, "comment lines decrease");
+  assert.ok(actual.commentBytes < previous.commentBytes, "comment bytes decrease");
+});

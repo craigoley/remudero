@@ -22,6 +22,6 @@
 # name alone, and a `unit test:` title that names no test still grades as a missing test. The title and the falsifier now name what remains.
 id: P78
 title: 'The acceptance dialect lacks an in-scope grep target and a resolvable unit-test title'
-status: open
+status: adopted
 falsifier: 'grep: grepTargetDeclaredByTask in src/lib/review.ts'
 source: 'R55 mint; DEBT (8)'
