@@ -19,8 +19,9 @@
 # R177: the first loss seen, and this pass caused it. It wrote $TMPDIR/edit.py at about 12:33Z on 2 January and ran it. By 12:40Z another worker, which was shortening
 # comments in src/lib/daemon.ts, had put its own edit.py there. This pass then deleted that file in its cleanup, as its prompt asks. That worker's remap.py reads the
 # file. Whether the loss changed its result is not known. So both halves of this record have now happened: one file overwritten and one deleted.
+# Adopted by W1-T20808: `ownSpawnTmpdir` gives every spawn its own directory on Linux as on macOS, and the spawn removes it when its worker ends.
 id: P109
 title: 'Every Claude worker on a Linux host shares one scratch directory, so one worker can overwrite or delete another''s files'
-status: open
+status: adopted
 falsifier: 'grep: ownSpawnTmpdir in src/lib/worker.ts'
 source: 'R169 mint'
