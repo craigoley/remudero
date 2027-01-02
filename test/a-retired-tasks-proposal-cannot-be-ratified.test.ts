@@ -30,7 +30,7 @@ const fragmentYaml = `- id: NEW-1
     NO-INVARIANTS: the fixture drafts one repair task only; no prior behavior changes.
   acceptance:
     - claim: "explicit retirement prevents ratification"
-      proof: "unit test: ${proof}"
+      proof: "unit test: NEW-1 criterion 1"
 `;
 
 function taskYaml(fields: string): string {
