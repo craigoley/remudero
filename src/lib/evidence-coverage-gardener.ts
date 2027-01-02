@@ -96,6 +96,11 @@ const VERIFIED_SERVED_MODEL_ABSENCES = new Set([
   // The retained Claude stream reason emitted by collectWorkerResult.
   "no assistant message in the stream reported a real model before the call ended",
 ]);
+/** The `verifiedReasons` key for a verified absence. Legacy cash rows append a model list to `mixed`. */
+function verifiedAbsenceKey(reason: string): string | undefined {
+  if (VERIFIED_SERVED_MODEL_ABSENCES.has(reason)) return reason;
+  return reason.startsWith(`${CASH_SERVED_MODEL_REASONS.mixed}: `) ? CASH_SERVED_MODEL_REASONS.mixed : undefined;
+}
 const FIELD_SLUG: Record<EvidenceCoverageField, string> = {
   assignment: "assignment",
   outcome: "outcome",
@@ -168,13 +173,14 @@ function terminalOf(row: Row): BenchmarkTerminalEvidence & { interrupted: boolea
     : row.total_cost_usd);
   const costUnavailableReason = row.lane === "isolation" ? str(row.cost_unavailable_reason) : undefined;
   const servedModelReason = str(row.served_model_reason);
+  const verifiedAbsence = servedModelReason === undefined ? undefined : verifiedAbsenceKey(servedModelReason);
   return {
     ...(typeof row.success === "boolean" ? { success: row.success } : {}),
     interrupted: row.step === "worker.attempt" && row.success === false
       && row.worker_failure === ORPHANED_BY_PROCESS_EXIT,
     servedModel: str(row.served_model) ?? null,
-    ...(row.step === "worker.attempt" && servedModelReason !== undefined && VERIFIED_SERVED_MODEL_ABSENCES.has(servedModelReason)
-      ? { verifiedServedModelAbsence: servedModelReason } : {}),
+    ...(row.step === "worker.attempt" && verifiedAbsence !== undefined
+      ? { verifiedServedModelAbsence: verifiedAbsence } : {}),
     tokensMeasured: nonnegative(tokens?.input) !== undefined && nonnegative(tokens?.output) !== undefined,
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(costUsd !== undefined ? { costUsd } : {}),
