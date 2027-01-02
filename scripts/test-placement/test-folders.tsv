@@ -1479,6 +1479,7 @@ test/ci-remedy-execution.test.ts	fix-lane	unit	high
 test/ci-shard-admission.test.ts	rules	rule	medium
 test/ci-sharding.test.ts	rules	rule	medium
 test/ci-title-lint.test.ts	rules	rule	medium
+test/ci/no-codex-worker-sees-an-operator-macro.test.ts	rules	rule	high
 test/citation-anchor-census.test.ts	ci/gates	integration	high
 test/citation-stamp-baseline.test.ts	learning	integration	high
 test/citation-stamp-wiring.test.ts	learning	integration	high

@@ -858,6 +858,7 @@
     "test/ci-shard-admission.test.ts": 2166,
     "test/ci-sharding.test.ts": 1159,
     "test/ci-title-lint.test.ts": 2456,
+    "test/ci/no-codex-worker-sees-an-operator-macro.test.ts": 23954,
     "test/citation-anchor-census.test.ts": 11525,
     "test/citation-stamp-baseline.test.ts": 2543,
     "test/citation-stamp-wiring.test.ts": 4754,
