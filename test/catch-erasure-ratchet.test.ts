@@ -44,6 +44,8 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { gitRepo } from "#test/helpers/git-repo.js";
+
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 const GIT_ENV = {
@@ -54,14 +56,12 @@ const GIT_ENV = {
   GIT_COMMITTER_EMAIL: "t@t",
 };
 
-const SRC_TS_RE = /^src\/.*\.ts$/;
-
-function trackedSrcFiles(root: string): string[] {
-  const listing = execFileSync("git", ["-C", root, "ls-files"], { encoding: "utf8", maxBuffer: 1 << 28 });
-  return listing
-    .split("\n")
-    .filter(Boolean)
-    .filter((p) => SRC_TS_RE.test(p));
+function srcFiles(root: string, scope: "working-tree" | "index" = "working-tree"): Set<string> {
+  const options = scope === "working-tree" ? ["--cached", "--others", "--exclude-standard"] : ["--cached"];
+  const listing = execFileSync("git", ["-C", root, "ls-files", "-z", ...options, "--", "src"], {
+    encoding: "utf8", maxBuffer: 1 << 28,
+  });
+  return new Set(listing.split("\0").filter((file) => file.endsWith(".ts")));
 }
 
 // ─────────────────────────────── detector (a): bare erasing catches ───────────────────────────
@@ -183,7 +183,7 @@ interface BareCatchViolation {
  *  and, since lookup is purely by current path, for a renamed one too. */
 function bareCatchViolations(root: string, baseline: Record<string, number>): BareCatchViolation[] {
   const violations: BareCatchViolation[] = [];
-  for (const file of trackedSrcFiles(root)) {
+  for (const file of srcFiles(root)) {
     const actual = bareCatchCountForSource(readFileSync(join(root, file), "utf8"));
     const allowed = baseline[file] ?? 0;
     if (actual > allowed) violations.push({ file, actual, baseline: allowed });
@@ -203,7 +203,7 @@ const CATCH_COUNT_SLACK = 0;
  *  fails here, naming the allowance to lower -- so the census tracks the code DOWN, not just up. */
 function slackViolations(root: string, baseline: Record<string, number>): BareCatchViolation[] {
   const violations: BareCatchViolation[] = [];
-  for (const file of trackedSrcFiles(root)) {
+  for (const file of srcFiles(root)) {
     const actual = bareCatchCountForSource(readFileSync(join(root, file), "utf8"));
     const allowed = baseline[file] ?? 0;
     if (actual < allowed - CATCH_COUNT_SLACK) violations.push({ file, actual, baseline: allowed });
@@ -350,7 +350,7 @@ function conflatorViolations(root: string, baseline: ConflatorSite[]): Conflator
     remaining.set(key, (remaining.get(key) ?? 0) + 1);
   }
   const violations: ConflatorSite[] = [];
-  for (const file of trackedSrcFiles(root)) {
+  for (const file of srcFiles(root)) {
     for (const text of findConflatorSites(readFileSync(join(root, file), "utf8"))) {
       const key = `${file}\u0000${text}`;
       const left = remaining.get(key) ?? 0;
@@ -646,6 +646,20 @@ test("catch-erasure-ratchet: a brand-new file with any bare catch enters at zero
   }
 });
 
+test("W1-T20474 criterion 2: the catch-erasure census reports violations in an untracked source file", (t) => {
+  const { dir } = gitRepo({ scope: t, seedCommit: false, fresh: true });
+  const file = "src/brand-new.ts";
+  mkdirSync(join(dir, "src"));
+  writeFileSync(join(dir, file), [
+    "export function load() { try { return f(); } catch { return null; } }",
+    "export const missing = !ctx.thing?.present;",
+    "",
+  ].join("\n"));
+
+  assert.deepEqual(bareCatchViolations(dir, {}), [{ file, actual: 1, baseline: 0 }]);
+  assert.deepEqual(conflatorViolations(dir, []), [{ file, text: "!ctx.thing?.present" }]);
+});
+
 test("catch-erasure-ratchet: a file dropping below its baseline passes with no edit to the gate (acceptance criterion 5)", () => {
   const dir = initFixtureRepo();
   try {
@@ -737,7 +751,7 @@ test("catch-erasure-ratchet: a conflator site already in the reviewed baseline d
   }
 });
 
-// ── the real gate, as it runs against this repo's own tracked src/**/*.ts
+// ── the real gate, as it runs against this repo's own src/**/*.ts
 
 test("PROPERTY no tracked src/**/*.ts file's bare-catch count exceeds its baseline", () => {
   const violations = bareCatchViolations(REPO_ROOT, BASELINE_BARE_CATCH_COUNTS);
@@ -771,7 +785,7 @@ test("PROPERTY no negated optional-chain conflator exists beyond the reviewed ba
 });
 
 test("catch-erasure-ratchet: every row in both baseline tables names a currently-tracked src/**/*.ts file (no stale allowance left behind by a rename)", () => {
-  const tracked = new Set(trackedSrcFiles(REPO_ROOT));
+  const tracked = srcFiles(REPO_ROOT, "index");
   for (const file of Object.keys(BASELINE_BARE_CATCH_COUNTS)) {
     assert.equal(tracked.has(file), true, `${file} in the bare-catch baseline is no longer tracked`);
   }
@@ -838,7 +852,7 @@ test("W1-T2670: the recognition moves exactly the catches that record by a house
     return true;
   };
   let moved = 0;
-  for (const file of trackedSrcFiles(REPO_ROOT)) {
+  for (const file of srcFiles(REPO_ROOT)) {
     const bodies = extractCatchBlocks(readFileSync(join(REPO_ROOT, file), "utf8"));
     const before = bodies.filter(withoutHouseForms).length;
     const after = bodies.filter(isBareErasingCatch).length;

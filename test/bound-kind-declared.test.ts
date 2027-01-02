@@ -39,6 +39,8 @@ import { join } from "node:path";
 import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
+import { gitRepo } from "#test/helpers/git-repo.js";
+
 // @ts-ignore the executable .mjs module has no declaration file.
 import { boundDeclarations, BOUND_KIND_BASELINE } from "#scripts/bound-kind.mjs";
 
@@ -54,11 +56,12 @@ const GIT_ENV = {
 
 type BoundDeclaration = { path: string; name: string; line: number; declaresKind: boolean };
 
-/** Every bound-shaped exported constant declared under `src/` in the tracked tree at `root`,
- *  in `git ls-files` order, each paired with whether its declaration site names its kind. */
+/** Bound-shaped exported constants under `src/`, including those in nonignored untracked files. */
 function findBoundDeclarations(root: string): BoundDeclaration[] {
-  const listing = execFileSync("git", ["-C", root, "ls-files", "-z", "--", "src"], { encoding: "utf8", maxBuffer: 1 << 28 });
-  const files = listing.split("\0").filter((f) => f.endsWith(".ts"));
+  const listing = execFileSync("git", ["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "src"], {
+    encoding: "utf8", maxBuffer: 1 << 28,
+  });
+  const files = new Set(listing.split("\0").filter((f) => f.endsWith(".ts")));
   const found: BoundDeclaration[] = [];
   for (const path of files) {
     found.push(...boundDeclarations(path, readFileSync(join(root, path), "utf8")));
@@ -134,6 +137,28 @@ test("PROPERTY a newly added bound-shaped constant with no declared kind fails a
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
+});
+
+test("W1-T20474 criterion 1: the bound-kind census reports an untracked source file", (t) => {
+  const { dir } = gitRepo({ scope: t, seedCommit: false, fresh: true });
+  const path = "src/lib/newbound.ts";
+  plantFixture(dir, path, "export const NEW_FEATURE_CAP = 5;");
+
+  assert.deepEqual(boundKindViolations(dir, new Set()), [
+    { path, name: "NEW_FEATURE_CAP", line: 1, declaresKind: false },
+  ]);
+});
+
+test("W1-T20474 criterion 4: the census skips a Git-ignored source file", (t) => {
+  const { dir } = gitRepo({ scope: t, seedCommit: false, fresh: true });
+  const path = "src/lib/visible.ts";
+  plantFixture(dir, ".gitignore", "/src/lib/ignored.ts");
+  plantFixture(dir, "src/lib/ignored.ts", "export const IGNORED_CAP = 5;");
+  plantFixture(dir, path, "export const VISIBLE_CAP = 5;");
+
+  assert.deepEqual(boundKindViolations(dir, new Set()), [
+    { path, name: "VISIBLE_CAP", line: 1, declaresKind: false },
+  ]);
 });
 
 test("PROPERTY a newly added bound that declares BACKSTOP or PRIMARY CONTROL passes unchanged", () => {
