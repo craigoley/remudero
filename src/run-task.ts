@@ -38125,7 +38125,7 @@ export async function approveCommand(
     // ordering `rmd triage`/`rmd plan` already use (:11831,:12159), calling the ONE shared
     // derivation rather than re-deriving ids locally here. A degraded mint source or a
     // reservation failure REFUSES (throws) before any write, so no partial union ever reaches the worktree.
-    const approveRun = filing.destination ? (args: string[]) => publicCloneRun(approvePublicClone(config, owner, repo))(args) : (args: string[]) => {
+    const approveRun = filing.destination ? publicCloneRun(approvePublicClone(config, owner, repo)) : (args: string[]) => {
       const r = spawnSync("git", ["-C", worktreePath, ...args], { encoding: "utf8" });
       return { status: r.status ?? 1, stdout: r.stdout ?? "", stderr: r.stderr ?? "" };
     };
@@ -38630,9 +38630,28 @@ function ratificationFs(destination: boolean): ShardWriteFs & { readFileSync: (p
 }
 
 /** A git runner over the public clone, through the hardened leaf, for the id reservations of a destination approval. */
-function publicCloneRun(dir: string): (args: string[]) => { status: number; stdout: string; stderr: string } {
+export function publicCloneRun(dir: string): (args: string[]) => { status: number; stdout: string; stderr: string } {
+  let fetchedAnchor: string | undefined;
   return (args) => {
-    const r = hostWorktreeGitResult(dir, args);
+    // The public clone serves concurrent lanes. FETCH_HEAD belongs to the clone, not this reservation.
+    if (args[0] === "fetch" && args[1] === "origin" && args[2]?.startsWith("refs/rmd-id/") && args.length === 3) {
+      fetchedAnchor = undefined;
+      const ref = `refs/rmd-approve-fetch/${randomUUID()}`;
+      try {
+        const fetched = hostWorktreeGitResult(dir, ["fetch", "--no-write-fetch-head", "origin", `${args[2]}:${ref}`]);
+        if (fetched.status !== 0) return { ...fetched, status: fetched.status ?? 1 };
+        const resolved = hostWorktreeGitResult(dir, ["rev-parse", "--verify", ref]);
+        if (resolved.status !== 0) return { ...resolved, status: resolved.status ?? 1 };
+        fetchedAnchor = resolved.stdout.trim();
+        return { status: 0, stdout: fetched.stdout, stderr: fetched.stderr };
+      } finally {
+        hostWorktreeGit(dir, ["update-ref", "-d", ref]);
+      }
+    }
+    if (args.includes("FETCH_HEAD") && fetchedAnchor === undefined) {
+      return { status: 1, stdout: "", stderr: "reservation anchor has not been fetched by this approval" };
+    }
+    const r = hostWorktreeGitResult(dir, args.map(arg => arg === "FETCH_HEAD" ? fetchedAnchor! : arg));
     return { status: r.status ?? 1, stdout: r.stdout, stderr: r.stderr };
   };
 }
