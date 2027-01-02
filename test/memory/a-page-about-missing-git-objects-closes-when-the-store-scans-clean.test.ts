@@ -57,7 +57,7 @@ test("W1-T20820 a clean scan closes the open page of its store", async (t) => {
     w.breakStore();
     await w.scan();
     assert.equal(w.pages.length, 1, JSON.stringify(w.rows));
-    assert.deepEqual(w.closed, []);
+    assert.equal(w.closed.length, 0);
     if (recovery === "restored") w.restore();
     else w.clone.git("remote", "set-url", "origin", w.origin.dir);
     const before = Date.now();
