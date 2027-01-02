@@ -18,6 +18,9 @@
 # is why such a task looks finished.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
 # identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R176: W1-T20648 (#26136) merged at 21:53Z on 1 January with only its test. Its own fix round had asked for src/lib/worker-home.ts, saying that the heal decision
+# there causes the refusals. So the task had a named cause in the code, could not edit it (P63), and is finished. W1-T20649 (#26146) did change code, but its review
+# says the task never named the failure behind its two rows, so the change may not cover it.
 id: P117
 title: 'A scout fix is proved by the title of a test, so a task that fixes nothing merges and is credited'
 status: open
