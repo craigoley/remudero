@@ -17,7 +17,7 @@ import { DECISION_RELEVANT_LEDGER_STEPS, EXTERNAL_EFFECT_RECONCILED_STEP, MODEL_
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { ledgerRotationEntries, type LedgerCorpusEntry } from "./ledger-union.js";
 import { openReadModel, withWriteTransaction, type ReadModelDb, type ReadModelLease, type ReadModelStatement } from "./read-model-db.js";
-import { REPO_ROW_PROJECTION } from "./repo-ledger-index.js";
+import { REPO_ROW_PROJECTION } from "./repo-row-projection.js";
 import { RECENT_ROW_PROJECTION } from "./recent-projection.js";
 
 export const LEDGER_PROJECTOR_SCHEMA_VERSION = 1;

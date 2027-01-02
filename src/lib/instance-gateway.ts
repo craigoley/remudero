@@ -65,10 +65,10 @@ import { buildEscalationConversationRoute, createEscalationConversationReader } 
 import { buildEscalationConversationIndexRoute, createEscalationConversationIndexReader, type EscalationIndexBoard } from "./escalation-conversation-index.js";
 import { taskTargetsRepo } from "./drain.js";
 import { loadPlan, loadPlanKeepingUnseenDependencies, type Plan } from "./plan.js";
-import { readBoardCatalogs, planSourceFailed, planSourceLoaded, type PlanSourceOutcome } from "./serve-plan-reload.js";
+import { planSourceFailed, planSourceLoaded, type PlanSourceOutcome } from "./serve-plan-reload.js";
 import { buildProductNoteRoutes } from "./product-notes.js";
-import type { OpsCatalogApi } from "./ops-catalog-source.js";
-import { buildRepoDashboardRoutes } from "./repo-dashboard-route.js";
+import { buildRepositoriesViewRoutes } from "./repositories-view.js";
+import type { ViewBodySource } from "./views.js";
 import { buildGardenersRoute } from "./gardeners-route.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import type { Route } from "./service.js";
@@ -106,7 +106,6 @@ export interface InstanceGatewayOptions {
   assistantBootSha?: string;
   readText?: (path: string) => string;
   loadPlan?: (planPath: string) => Plan;
-  opsCatalogApi?: OpsCatalogApi;
   /** The GitHub gateway for one instance's `owner/name`; serve.ts defaults it to a batched gateway. */
   github?: (repo: string) => GitHub;
   probe?: (root: InstanceStateRoot) => Promise<InstanceAvailability>;
@@ -117,6 +116,8 @@ export interface InstanceGatewayOptions {
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** Applied to each instance's raw read routes — serve.ts's per-route read cache and projection. */
   bound?: (routes: Route[], board: BoardDeps, instance?: string) => Route[];
+  /** W1-T5063: the read model's bodies; `/v1/i/<instance>/repos` answers from the `repositories` view held there. */
+  viewSource?: Pick<ViewBodySource, "body">;
   /** W1-T4418 liveness seams: the row reader, the `gh` runner behind its escalation, the clock, the timer. */
   readLastRows?: ReadLastRows;
   gh?: (args: string[]) => string;
@@ -233,16 +234,12 @@ export function instanceRouteSet(
   currentAnalyticsSnapshot: () => AnalyticsSnapshot = coldAnalyticsSnapshot,
 ): Route[] {
   const panel = { root: root.root, ledgerPath: root.ledgerPath, issues: opts.issues ?? { close() {} } };
-  const [owner, name] = repository.split("/");
+  const [, name] = repository.split("/");
   const reads = [
     buildStatusRoute(board), buildRecentRoute(board), buildTaskCardRoute(board),
     buildGardenersRoute({ stateDir: join(root.root, "state"), repository }),
-    ...buildRepoDashboardRoutes({
-      root: root.root, ledgerPath: root.ledgerPath, planPath: root.planPath, instanceRepository: { owner, repo: name },
-      controlRoot: root.root, incidentsDir: join(root.root, "state"), clock: opts.clock,
-      readPlanSnapshot: () => board.plan,
-      readCatalog: () => readBoardCatalogs(() => board.plan, dirname(root.ledgerPath), opts.opsCatalogApi, opts.clock),
-    }),
+    // W1-T5063: this instance's repository summary is the repositories view's, as the core route serves it.
+    ...buildRepositoriesViewRoutes({ source: opts.viewSource, instanceId: root.instance, portfolio: false }),
   ];
   const assistantControl = opts.assistantClaimRoot
     ? { ...panel, claimRoot: opts.assistantClaimRoot, instance: root.instance, repository, bootSha: opts.assistantBootSha }

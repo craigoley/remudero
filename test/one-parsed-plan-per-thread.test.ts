@@ -9,7 +9,7 @@ import { parse as parseYaml } from "yaml";
 import { computeFeedbackProjectionSync } from "#src/lib/console-projection-worker.js";
 import { loadPlan, loadPlanQuarantiningDuplicates, parseTasksFromYaml, type Plan } from "#src/lib/plan.js";
 import { openScratchReadModel } from "#src/lib/read-model-db.js";
-import { REPO_ROW_PROJECTION } from "#src/lib/repo-ledger-index.js";
+import { REPO_ROW_PROJECTION } from "#src/lib/repo-row-projection.js";
 import { computeRepoTelemetrySync } from "#src/lib/repo-dashboard-route.js";
 import { readRepoRows } from "#src/lib/repositories-view.js";
 import { planFilesIdentity, swapThreadPlanParser, threadPlan, threadStrictPlan } from "#src/lib/thread-plan.js";

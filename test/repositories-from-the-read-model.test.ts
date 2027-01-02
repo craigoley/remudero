@@ -1,16 +1,16 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readFileSync, rmSync, statSync, unlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import type { Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { after, test } from "node:test";
 import { serialize } from "node:v8";
 import { gunzipSync, gzipSync } from "node:zlib";
 import { fixedClock, systemClock } from "#src/lib/clock.js";
 import { daemonInstanceRegistryPath } from "#src/lib/deployer.js";
 import { pauseFilePath } from "#src/lib/fleet-control.js";
-import { createLedgerProjector, LEDGER_PROJECTOR_SCHEMA_VERSION, ledgerLineIdentity, openProjectorReadModel } from "#src/lib/ledger-projector.js";
+import { createLedgerProjector, LEDGER_PROJECTOR_SCHEMA_VERSION, openProjectorReadModel } from "#src/lib/ledger-projector.js";
 import { acquireLease, flushReadModelTransactions, openReadModel, READ_MODEL_DB_DIR_ENV } from "#src/lib/read-model-db.js";
 import {
   createReadModelTicker,
@@ -26,8 +26,7 @@ import { planDestinationRepository } from "#src/lib/plan-destination.js";
 import { createWorkerBoardCatalogClient, type BoardCatalogReply } from "#src/lib/serve-plan-reload.js";
 import { threadStrictPlan } from "#src/lib/thread-plan.js";
 import { createDemandBook } from "#src/lib/view-demand.js";
-import { buildRepoDashboardRoutes, type RepoDashboardResult } from "#src/lib/repo-dashboard-route.js";
-import { createRepoLedgerIndex } from "#src/lib/repo-ledger-index.js";
+import { projectRepoTelemetry, repoSummarySync } from "#src/lib/repo-dashboard-route.js";
 import {
   createRepositoriesReadModelView,
   createRepositoriesSourcePublisher,
@@ -42,7 +41,7 @@ import {
 } from "#src/lib/repositories-view.js";
 import { buildServeServer, repositoriesSources, type ServeDeps } from "#src/lib/serve.js";
 import { makeTempDir } from "#src/lib/tmp.js";
-import { createViewShadow, readShadowEvidence, type ShadowComparison, type ShadowRequest } from "#src/lib/view-shadow.js";
+import { createViewShadow, readShadowEvidence } from "#src/lib/view-shadow.js";
 import type { ViewBody, ViewSource } from "#src/lib/views.js";
 import { switchViewsOn } from "#test/helpers/read-model-switches.js";
 
@@ -200,11 +199,8 @@ function fixture(t: TestCtx): Fixture {
   return { root, stateDir, consoleRoot, sources };
 }
 
-type Sampled = ShadowComparison & { inputs?: Readonly<Record<string, unknown>> };
-
-function ticker(f: Fixture, opts: { now?: number; holder?: string; view?: ReturnType<typeof createRepositoriesReadModelView<ReadModelInstanceState>> } = {}): { tick: () => ReadModelBodyEntry | undefined; release: () => void; shadow: (request: ShadowRequest) => boolean; sample: () => Sampled; logs: Array<{ step: string; extra: Record<string, unknown> }>; at: (ms: number) => void } {
+function ticker(f: Fixture, opts: { now?: number; holder?: string; view?: ReturnType<typeof createRepositoriesReadModelView<ReadModelInstanceState>> } = {}): { tick: () => ReadModelBodyEntry | undefined; release: () => void; logs: Array<{ step: string; extra: Record<string, unknown> }>; at: (ms: number) => void } {
   let last: ReadModelBodyEntry | undefined;
-  let built: ReadModelBodyEntry | undefined;
   const logs: Array<{ step: string; extra: Record<string, unknown> }> = [];
   let now = opts.now ?? NOW;
   const view = opts.view ?? createRepositoriesReadModelView(ledgerSource);
@@ -214,7 +210,7 @@ function ticker(f: Fixture, opts: { now?: number; holder?: string; view?: Return
     stateDir: f.stateDir,
     instances: [{ name: "core", ledgerDir: f.stateDir }, { name: "console", ledgerDir: join(f.consoleRoot, "state") }],
     views: [view], clock, holder: opts.holder ?? "serve-a",
-    post: (m) => void (m.type === "body" ? (last = built = m.entry) : m.type === "log" && logs.push({ step: m.step, extra: m.extra })),
+    post: (m) => void (m.type === "body" ? (last = m.entry) : m.type === "log" && logs.push({ step: m.step, extra: m.extra })),
   });
   return {
     tick: () => {
@@ -224,22 +220,6 @@ function ticker(f: Fixture, opts: { now?: number; holder?: string; view?: Return
       return last;
     },
     release: () => void inner.release(),
-    shadow: (request) => inner.shadow(request),
-    /**
-     * One sample through the worker, then the same comparison taken here: a sample with no real diff writes no
-     * `view.shadow_diff` row (W1-T5362), so its classifications are read from what `compare` returns.
-     */
-    sample: () => {
-      assert.equal(inner.shadow({ view: "repositories", key: "", requests: 1 }), true, "the worker computed the legacy side and compared");
-      const dbs = ["core", "console"].map((instance) => openReadModel({ stateDir: f.stateDir, instance, schemaVersion: LEDGER_PROJECTOR_SCHEMA_VERSION, readOnly: true }));
-      try {
-        const legacy = view.legacy("", now, built!.body.data)!;
-        const shadow = createViewShadow({ clock, log: () => {}, evidence: (input) => readShadowEvidence(dbs, input) });
-        return { ...shadow.compare({ view: "repositories", key: "", requests: 1, legacy, body: built!.body }), ...(legacy.inputs ? { inputs: legacy.inputs } : {}) };
-      } finally {
-        for (const db of dbs) db.close();
-      }
-    },
     logs,
     at: (ms) => void (now = ms),
   };
@@ -250,16 +230,21 @@ function repositories(entry: ReadModelBodyEntry | undefined): RepositoriesData {
   return entry.body.data as RepositoriesData;
 }
 
-/** The legacy route's JSON through its default path (the off-thread repo ledger index over the rotations), less the
- *  `generated_at` stamp that view version 2 moves to the instance's source. */
-async function legacySummary(options: RepositoriesSources["instances"][number]["options"]): Promise<RepositoriesSummary> {
-  const summary = buildRepoDashboardRoutes({ ...options, clock: fixedClock(NOW) }).find((route) => route.path === "/v1/repos/summary")!;
-  let sent = "";
-  await summary.handler({ url: "/v1/repos/summary", headers: {} } as never, { writeHead: () => undefined, end: (text: string) => void (sent = text) } as never, {} as never);
-  return unstampedSummary(JSON.parse(sent) as RepoDashboardResult);
+/** W1-T5063: the summary the retired route gave, computed from the ledger files themselves: every rotation and the live file,
+ *  read in full with no index, through the same `repoSummarySync` the view calls. Less the `generated_at` stamp that view
+ *  version 2 moves to the instance's source. */
+function directSummary(options: RepositoriesSources["instances"][number]["options"]): RepositoriesSummary {
+  const dir = dirname(options.ledgerPath ?? join(options.root, "state", "ledger.ndjson"));
+  const rows = readdirSync(dir).filter((name) => /^ledger(\..+)?\.ndjson(\.gz)?$/.test(name)).sort().flatMap((name) => {
+    const raw = readFileSync(join(dir, name));
+    return (name.endsWith(".gz") ? gunzipSync(raw) : raw).toString("utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+  });
+  const outcome = repoSummarySync({ ...options, clock: fixedClock(NOW), readLedger: () => rows }, NOW);
+  assert.ok(outcome.ok, outcome.ok ? "" : outcome.reason);
+  return unstampedSummary(outcome.summary);
 }
 
-test("repositories from the read model equal the repos summary of each instance", async (t) => {
+test("repositories from the read model equal the repos summary of each instance", (t) => {
   const f = fixture(t);
   createRepositoriesSourcePublisher({ stateDir: f.stateDir, instances: () => f.sources })();
   const run = ticker(f);
@@ -268,7 +253,7 @@ test("repositories from the read model equal the repos summary of each instance"
 
   assert.deepEqual(data.instances.map((i) => i.instanceId), ["core", "console"]);
   for (const { instanceId, options } of f.sources) {
-    const legacy = await legacySummary(options);
+    const legacy = directSummary(options);
     assert.equal(legacy.repos.length, 1, `${instanceId}'s route measures its own repository`);
     assert.deepEqual(data.instances.find((i) => i.instanceId === instanceId)?.summary, legacy, `${instanceId}'s summary`);
   }
@@ -291,87 +276,6 @@ test("with its DB on the scratch disk the read-model repositories view still rea
   const data = repositories(run.tick());
   run.release();
   assert.deepEqual(data.instances.map((i) => i.instanceId), ["core", "console"]);
-});
-
-test("a repositories count diff is judged by the rows each id it counted", (t) => {
-  const f = fixture(t);
-  createRepositoriesSourcePublisher({ stateDir: f.stateDir, instances: () => f.sources })();
-  const run = ticker(f);
-  repositories(run.tick());
-  t.after(() => run.release());
-  const live = join(f.stateDir, "ledger.ndjson");
-  const failedRow = readFileSync(live, "utf8").split("\n").find((line) => line.includes('"blocked_ci"'))!;
-  const base = "instances[instanceId=core].summary.repos[id=craigoley/remudero].health";
-  const sample = (): Array<{ path: string; classification: string; reason: string }> => run.sample().diffs;
-  // Legacy's live file re-emits c-T2's failure under a retried run id; the view counted that failure once.
-  writeFileSync(live, `${readFileSync(live, "utf8")}${failedRow.replace('"run_id":"c2"', '"run_id":"c2b"')}\n`);
-  const dup = sample();
-  assert.deepEqual(dup.map((d) => [d.path, d.classification]), [[`${base}.errorrate`, "dedupe"], [`${base}.runs7d.failed`, "dedupe"]], JSON.stringify(dup));
-  // A failure no read-model row names: its count is real, though c-T2's duplicate is still explained.
-  // A millisecond older than the newest row the projector read, so it sits inside its watermark whatever its hash.
-  const unnamed = JSON.stringify({ ts: iso(3_600_001), step: "verdict", run_id: "c9", task_id: "c-T9", verdict: "no_pr", repo: "craigoley/remudero" });
-  writeFileSync(live, `${readFileSync(live, "utf8")}${unnamed}\n`);
-  const failed = sample().find((d) => d.path === `${base}.runs7d.failed`)!;
-  assert.equal(failed.classification, "real");
-  assert.match(failed.reason, /no measured row explains c-T9#.*1 dedupe, 1 real/);
-});
-
-test("a console task filed after the repositories build is no diff when legacy reads the plan that build read", (t) => {
-  // Captured 2026-10-01T23:30:01Z: instances[instanceId=console]...health.queued legacy 26 vs view 23, "no measured row explains
-  // CONSOLE-T111 CONSOLE-T112 CONSOLE-T113": #1906 wrote their shards at 23:29:37 after the console summary was computed,
-  // and legacy loaded the console plan afresh at the sample while the view's summary had read the plan before them.
-  const f = fixture(t);
-  createRepositoriesSourcePublisher({ stateDir: f.stateDir, instances: () => f.sources })();
-  const run = ticker(f);
-  t.after(() => run.release());
-  const body = repositories(run.tick());
-  const consolePlan = f.sources.find((s) => s.instanceId === "console")!.options.planPath!;
-  const built = `${statSync(consolePlan).mtimeMs}|`;
-  const health = (): { queued: number } => body.instances.find((i) => i.instanceId === "console")!.summary!.repos[0]!.health as unknown as { queued: number };
-  assert.equal(health().queued, 1);
-  const filed = ["CONSOLE-T111", "CONSOLE-T112", "CONSOLE-T113"].map((id) => planYaml("craigoley/remudero-console", [id])).join("");
-  writeFileSync(consolePlan, `${readFileSync(consolePlan, "utf8")}${filed}`);
-  utimesSync(consolePlan, new Date(NOW + 60_000), new Date(NOW + 60_000));
-  const sample = (): { diffs: Array<{ path: string; classification: string }>; inputs?: { plan?: Record<string, string> } } => run.sample() as never;
-  const paired = sample();
-  assert.deepEqual(paired.diffs.filter((d) => d.path.includes("queued")), [], JSON.stringify(paired.diffs));
-  // Negative control: a queued count the paired plan does not give stays real, and its row names the plan each instance read.
-  health().queued = 7;
-  const wrong = sample();
-  const base = "instances[instanceId=console].summary.repos[id=craigoley/remudero-console].health";
-  assert.equal(wrong.diffs.find((d) => d.path === `${base}.queued`)?.classification, "real", JSON.stringify(wrong.diffs));
-  assert.ok(wrong.inputs?.plan?.console?.startsWith(built), `the diff row names the console plan the body read: ${JSON.stringify(wrong.inputs)}`);
-});
-
-test("a repositories sum and the condition it drives are judged by the rows each side added", (t) => {
-  const f = fixture(t);
-  createRepositoriesSourcePublisher({ stateDir: f.stateDir, instances: () => f.sources })();
-  const run = ticker(f);
-  repositories(run.tick());
-  t.after(() => run.release());
-  const live = join(f.stateDir, "ledger.ndjson");
-  const lines = readFileSync(live, "utf8").split("\n");
-  const apiCall = lines.find((line) => line.includes('"billing_mode":"api"'))!;
-  const failure = lines.find((line) => line.includes('"blocked_ci"'))!;
-  // Legacy's live file re-emits one api call and one failure twice under retried run ids; the view added each once.
-  const again = [
-    apiCall.replace('"run_id":"c1"', '"run_id":"c1b","task_id":"c-T1"'),
-    failure.replace('"run_id":"c2"', '"run_id":"c2b"'),
-    failure.replace('"run_id":"c2"', '"run_id":"c2c"'),
-  ];
-  writeFileSync(live, `${readFileSync(live, "utf8")}${again.join("\n")}\n`);
-  const { diffs } = run.sample();
-  const base = "instances[instanceId=core].summary.repos[id=craigoley/remudero].";
-  assert.deepEqual(diffs.map((d) => [d.path.replace(base, ""), d.classification]), [
-    ["health.condition", "dedupe"],
-    ["health.errorrate", "dedupe"],
-    ["health.reasons", "dedupe"],
-    ["health.runs7d.failed", "dedupe"],
-    ["telemetry.cache_read_tokens7d", "dedupe"],
-    ["telemetry.cash_usd_7d", "dedupe"],
-    ["telemetry.cost_7d", "dedupe"],
-    ["telemetry.tokens7d", "dedupe"],
-  ], JSON.stringify(diffs));
 });
 
 test("condition is derived from the run counts only when legacy's signals reproduce the view's", () => {
@@ -554,7 +458,7 @@ test("an unreadable registry or a half-written sources file is named and never g
   const core = repositories(run.tick()).instances[0].summary!;
   run.release();
   assert.deepEqual(core.registry, { state: "unavailable", reason: "unreadable" });
-  assert.deepEqual(core, await legacySummary(missing.options), "the route names the same reason");
+  assert.deepEqual(core, directSummary(missing.options), "the route names the same reason");
 
   writeFileSync(join(f.stateDir, "read-model", "repositories-sources.json"), "{\"instances\": [");
   const torn = ticker(f, { holder: "serve-b" });
@@ -663,49 +567,18 @@ function costRow(ts: number, taskId: string, step: string, input: number): strin
   return JSON.stringify({ ts: new Date(ts).toISOString(), step, task_id: taskId, run_id: `${taskId}-run`, billing_mode: "subscription", total_cost_usd: 0.1, tokens: { input, output: 0, cacheRead: input } });
 }
 
-/** One sampled comparison taken `laterMs` after the body was built, as the shadow driver takes it on the host. */
-function sampleLater(t: TestCtx, f: Fixture, before: string[], after: string[], laterMs: number): Array<{ path: string; classification: string; reason: string }> {
-  const live = join(f.stateDir, "ledger.ndjson");
-  writeFileSync(live, `${readFileSync(live, "utf8")}${before.map((line) => `${line}\n`).join("")}`);
-  createRepositoriesSourcePublisher({ stateDir: f.stateDir, instances: () => f.sources })();
-  const run = ticker(f);
-  t.after(() => run.release());
-  repositories(run.tick());
-  writeFileSync(live, `${readFileSync(live, "utf8")}${after.map((line) => `${line}\n`).join("")}`);
-  run.at(NOW + laterMs);
-  return run.sample().diffs;
-}
-
 const WEEK_MS = 7 * 24 * 3_600_000;
 
-test("a cost row leaving the seven-day window between the build and the sample is no repositories diff", (t) => {
-  // Captured 2026-10-01T07:57:45Z: telemetry.tokens7d read real, its residual 458255 exactly RETRO#retro.synthesized@2026-09-24T07:57:24,
-  // the row then crossing the window edge: the view's summary was evaluated before it aged out and legacy's after.
-  const f = fixture(t);
-  const edge = costRow(NOW - WEEK_MS + 10_000, "RETRO", "retro.synthesized", 458_255);
-  const diffs = sampleLater(t, f, [edge], [], 20_000);
-  assert.deepEqual(diffs.filter((d) => d.path.includes("tokens7d") || d.path.includes("calls7d")), [], JSON.stringify(diffs));
-  assert.deepEqual(diffs.filter((d) => d.classification === "real"), [], JSON.stringify(diffs));
-});
-
-test("a cost row written seconds after the repositories build is no diff when legacy reads at the build instant", (t) => {
-  // Captured 2026-10-01T14:02:14Z: residual 814006 exactly TRIAGE-fb-1789303258903-a19164#triage.synthesized@14:01:55, 19 s
-  // before the sample: legacy's window closed at the sample instant and took in a row the view's earlier summary could not.
-  const f = fixture(t);
-  const fresh = costRow(NOW + 10_000, "TRIAGE-fb-1789303258903-a19164", "triage.synthesized", 814_006);
-  const diffs = sampleLater(t, f, [], [fresh], 20_000);
-  assert.deepEqual(diffs.filter((d) => d.classification === "real"), [], JSON.stringify(diffs));
-  assert.deepEqual(diffs.map((d) => d.path), [], "both sides evaluated the same window over the same rows");
-});
-
-test("a cost row inside both windows that the view lacks is still a real repositories diff", (t) => {
-  // The negative control: a row older than the view's own summary instant, missing from the view, is a wrong value.
-  const f = fixture(t);
-  const missed = costRow(NOW - 3_600_001, "c-T7", "implement.done", 1_234);
-  const diffs = sampleLater(t, f, [], [missed], 20_000);
-  const tokens = diffs.find((d) => d.path === "instances[instanceId=core].summary.repos[id=craigoley/remudero].telemetry.tokens7d");
-  assert.equal(tokens?.classification, "real", JSON.stringify(diffs));
-  assert.match(tokens!.reason, /a residual of 1234 no measured row explains \(c-T7#implement\.done@/);
+test("a cost row at the window edge or written after the summary instant does not move the seven-day figures", () => {
+  // 2026-10-01T07:57:45Z, 14:02:14Z: the view's summary is evaluated at its own instant, so a row that had aged out of the
+  // week, or was written after it, is counted by neither a later nor an earlier read of the same rows.
+  const edge = JSON.parse(costRow(NOW - WEEK_MS - 10_000, "RETRO", "retro.synthesized", 458_255)) as Record<string, unknown>;
+  const fresh = JSON.parse(costRow(NOW + 10_000, "TRIAGE-fb-1789303258903-a19164", "triage.synthesized", 814_006)) as Record<string, unknown>;
+  const inside = JSON.parse(costRow(NOW - 3_600_000, "c-T7", "implement.done", 1_234)) as Record<string, unknown>;
+  const got = projectRepoTelemetry({ owner: "o", repo: "r" }, { ledger: [{ ...edge, repo: "o/r" }, { ...fresh, repo: "o/r" }, { ...inside, repo: "o/r" }], nowMs: NOW, own: true });
+  assert.equal(got.tokens7d, 1_234, "only the row inside the window counts");
+  assert.equal(got.cache_read_tokens7d, 1_234);
+  assert.equal(got.subscription?.calls7d, 1);
 });
 
 test("a summary computed while the projector catches up says so until it is recomputed", (t) => {
@@ -724,9 +597,9 @@ test("a summary computed while the projector catches up says so until it is reco
   assert.deepEqual([source(NOW + 61_000, caughtUp).state, source(NOW + 61_000, caughtUp).phase], ["fresh", undefined], "recomputed once caught up");
 });
 
-test("a configured instance whose store is not open yet is warming and its sample is skipped", (t) => {
+test("a configured instance whose store is not open yet is warming and its summary says why", (t) => {
   // 2026-10-02T23:14:01Z, minutes after a serve handoff: core's ledger source read fresh but the new views thread had not
-  // attached core's store, so core read "does not project this instance", unavailable, and was compared as real.
+  // attached core's store, so core read "does not project this instance" and was unavailable.
   const f = fixture(t);
   createRepositoriesSourcePublisher({ stateDir: f.stateDir, instances: () => f.sources })();
   const built = ticker(f);
@@ -735,27 +608,20 @@ test("a configured instance whose store is not open yet is warming and its sampl
   const consoleDb = openProjectorReadModel(f.stateDir, "console");
   t.after(() => consoleDb.close());
   const held = (instance: string): ReadModelInstanceState => ({ instance, generation: 1, lease: "held", failures: 0, newestTs: null, tickedAt: NOW });
-  const sample = (instances: Array<{ state: ReadModelInstanceState; db?: never }>) => {
-    const view = createRepositoriesReadModelView<ReadModelInstanceState>(ledgerSource);
-    const body = view.materialize({ now: NOW, instances })[0]!;
-    const legacy = view.legacy("", NOW, body.data)!;
-    const shadow = createViewShadow({ clock: fixedClock(NOW), log: () => {}, evidence: (input) => readShadowEvidence([], input) });
-    return { body, got: shadow.compare({ view: "repositories", key: "", requests: 1, legacy, body: { data: body.data, asOf: null, sources: body.sources } }) };
-  };
-  const unopened = sample([{ state: held("core") }, { state: held("console"), db: consoleDb as never }]);
-  assert.deepEqual(unopened.body.data.instances[0], { instanceId: "core", reason: "the read model has not opened this instance's store yet" });
-  assert.equal(unopened.body.sources.find((s) => s.name === "ledger:core")?.phase, undefined, "core's ledger reads fresh: only its summary says why it is absent");
-  assert.equal(unopened.got.skipped, "view repositories:core warming", JSON.stringify(unopened.got.diffs));
-  // The negative control: an instance the worker is not configured to project is structural, so the sample is compared and real.
-  const unconfigured = sample([{ state: held("console"), db: consoleDb as never }]);
-  assert.equal(unconfigured.got.skipped, undefined);
-  assert.equal(unconfigured.got.diffs.find((d) => d.path === "instances[instanceId=core].reason")?.classification, "real", JSON.stringify(unconfigured.got.diffs));
-  // Once core's store is open the sample is compared again, so a difference there stays real.
+  const body = (instances: Array<{ state: ReadModelInstanceState; db?: never }>) => createRepositoriesReadModelView<ReadModelInstanceState>(ledgerSource).materialize({ now: NOW, instances })[0]!;
+  const unopened = body([{ state: held("core") }, { state: held("console"), db: consoleDb as never }]);
+  assert.deepEqual(unopened.data.instances[0], { instanceId: "core", reason: "the read model has not opened this instance's store yet" });
+  assert.equal(unopened.sources.find((s) => s.name === "ledger:core")?.phase, undefined, "core's ledger reads fresh: only its summary says why it is absent");
+  assert.equal(unopened.sources.find((s) => s.name === "repositories:core")?.phase, "warming");
+  // The negative control: an instance the worker is not configured to project is structural, not warming.
+  const unconfigured = body([{ state: held("console"), db: consoleDb as never }]);
+  assert.equal(unconfigured.data.instances[0]?.reason, "the read model does not project this instance");
+  assert.equal(unconfigured.sources.find((s) => s.name === "repositories:core")?.phase, undefined);
+  // Once core's store is open its summary is built from it.
   const coreDb = openProjectorReadModel(f.stateDir, "core");
   t.after(() => coreDb.close());
-  const opened = sample([{ state: held("core"), db: coreDb as never }, { state: held("console"), db: consoleDb as never }]);
-  assert.equal(opened.got.skipped, undefined);
-  assert.ok(opened.body.data.instances[0].summary, "core is summarized from its open store");
+  const opened = body([{ state: held("core"), db: coreDb as never }, { state: held("console"), db: consoleDb as never }]);
+  assert.ok(opened.data.instances[0].summary, "core is summarized from its open store");
   // A store closed for a reopen keeps its last summary, stale and still warming until it is attached again.
   const view = createRepositoriesReadModelView<ReadModelInstanceState>(ledgerSource);
   view.materialize({ now: NOW, instances: [{ state: held("core"), db: coreDb as never }, { state: held("console"), db: consoleDb as never }] });
@@ -763,97 +629,18 @@ test("a configured instance whose store is not open yet is warming and its sampl
   assert.deepEqual(reopening.sources.filter((s) => s.name === "repositories:core").map((s) => [s.state, s.phase]), [["stale", "warming"]]);
 });
 
-test("a later worker attempt read only by legacy does not drop the recon row inside both windows", (t) => {
-  // Captured 2026-10-01T18:27:18Z: cache_read_tokens7d view 2780545074 > legacy 2780430258 by exactly
-  // W1-T5017#recon.done@18:18:34.607 (114816). Legacy read the ledger at the sample, after the run's costed
-  // worker.attempt at 18:27:11 landed, and the unwindowed run pass let that later row drop the earlier recon.done.
-  const f = fixture(t);
+test("a later worker attempt does not drop the recon row inside the window", () => {
+  // Captured 2026-10-01T18:27:18Z: cache_read_tokens7d off by exactly W1-T5017#recon.done@18:18:34.607 (114816). A costed
+  // worker.attempt written after the summary instant made the unwindowed run pass drop the earlier recon.done.
   const run = "W1-T5017-1790877166949";
   const at = NOW - 600_000;
-  const attempt = JSON.stringify({ ts: new Date(at).toISOString(), step: "worker.attempt", task_id: "W1-T5017", run_id: run, billing_mode: "subscription", tokens: { input: 143_259, output: 1_757, cacheRead: 114_816 } });
-  const recon = JSON.stringify({ ts: new Date(at).toISOString(), step: "recon.done", task_id: "W1-T5017", run_id: run, billing_mode: "subscription", total_cost_usd: 0, tokens: { input: 143_259, output: 1_757, cacheRead: 114_816 } });
-  const later = JSON.stringify({ ts: new Date(NOW + 10_000).toISOString(), step: "worker.attempt", task_id: "W1-T5017", run_id: run, billing_mode: "subscription", total_cost_usd: 1.63, tokens: { input: 1, output: 1, cacheRead: 4_232_695 } });
-  const diffs = sampleLater(t, f, [attempt, recon], [later], 20_000);
-  assert.deepEqual(diffs.filter((d) => d.classification === "real"), [], JSON.stringify(diffs));
-  assert.deepEqual(diffs.map((d) => d.path), [], "both sides evaluated the same rows at the build instant");
-});
-
-test("a PAUSE lifted after the repositories build is no diff when legacy replays the markers that build read", (t) => {
-  // Captured 2026-10-02T14:32:13Z: core's toggleonoff path legacy "control/pause" vs view "control/resume", with active,
-  // condition and reasons. A container recycle held state/PAUSE until the new daemon came up (daemon.boot 14:32:23 on a
-  // new host): the view's summary read the marker during the recycle and legacy read the file again after it was lifted.
-  const f = fixture(t);
-  createRepositoriesSourcePublisher({ stateDir: f.stateDir, instances: () => f.sources })();
-  writeFileSync(pauseFilePath(f.root), "container recycle (deploy/recycle-container.sh)");
-  const run = ticker(f);
-  t.after(() => run.release());
-  const body = repositories(run.tick());
-  const core = body.instances.find((i) => i.instanceId === "core")!.summary!.repos[0]!;
-  assert.equal(core.health.condition, "paused");
-  rmSync(pauseFilePath(f.root));
-  const sample = (): { diffs: Array<{ path: string; classification: string }>; inputs?: { control?: Record<string, string> } } => run.sample() as never;
-  const base = "instances[instanceId=core].summary.repos[id=craigoley/remudero]";
-  const paired = sample();
-  assert.deepEqual(paired.diffs.filter((d) => d.path.startsWith(base)), [], JSON.stringify(paired.diffs));
-  // Negative control: a toggle the replayed markers do not give stays real, and the row names the marker each instance read.
-  core.actions.find((a) => a.id === "toggleonoff")!.path = "control/pause";
-  const wrong = sample();
-  assert.equal(wrong.diffs.find((d) => d.path === `${base}.actions[id=toggleonoff].path`)?.classification, "real", JSON.stringify(wrong.diffs));
-  assert.deepEqual(wrong.inputs?.control, { core: "paused", console: "paused" }, JSON.stringify(wrong.inputs));
-});
-
-/** The core instance's projector watermark as a sample's `inputs.through` names it: the newest `repo_row` the fixture holds. */
-function fixtureWatermark(): RegExp {
-  return new RegExp(`^${iso(3_600_000).replace(/[.]/g, "[.]")}#-?\\d+$`);
-}
-
-test("a cost row stamped before the build but not yet read by the projector is no repositories diff", (t) => {
-  // Captured 2026-10-03T04:53:46Z: cache_read_tokens7d legacy 1889795718 vs view 1889581702, the residual 214016 exactly
-  // W1-T5350#review.reviewer@04:53:24.598, 22 s before the sample. The row was stamped before the summary's generated_at
-  // but the projector had not read it when the summary read its rows, so legacy at generated_at counted it alone.
-  const f = fixture(t);
-  createRepositoriesSourcePublisher({ stateDir: f.stateDir, instances: () => f.sources })();
-  const run = ticker(f);
-  t.after(() => run.release());
-  repositories(run.tick());
-  const live = join(f.stateDir, "ledger.ndjson");
-  writeFileSync(live, `${readFileSync(live, "utf8")}${costRow(NOW - 2_000, "W1-T5350", "review.reviewer", 214_016)}\n`);
-  run.at(NOW + 22_000);
-  const sampled = run.sample() as Sampled & { inputs?: { through?: Record<string, string> } };
-  assert.deepEqual(sampled.diffs.map((d) => [d.path, d.classification]), [], JSON.stringify(sampled.diffs));
-  assert.match(sampled.inputs?.through?.core ?? "", fixtureWatermark(), JSON.stringify(sampled.inputs));
-});
-
-test("a cost row inside the projector watermark that the view lacks is still a real repositories diff", (t) => {
-  // The negative control: stamped before the newest row the projector had read, so the projector had passed it; missing from the view is wrong.
-  const f = fixture(t);
-  createRepositoriesSourcePublisher({ stateDir: f.stateDir, instances: () => f.sources })();
-  const run = ticker(f);
-  t.after(() => run.release());
-  repositories(run.tick());
-  const live = join(f.stateDir, "ledger.ndjson");
-  writeFileSync(live, `${readFileSync(live, "utf8")}${costRow(NOW - 7_200_000, "c-T8", "review.reviewer", 214_016)}\n`);
-  run.at(NOW + 22_000);
-  const sampled = run.sample() as Sampled & { inputs?: { through?: Record<string, string> } };
-  const cache = sampled.diffs.find((d) => d.path === "instances[instanceId=core].summary.repos[id=craigoley/remudero].telemetry.cache_read_tokens7d");
-  assert.equal(cache?.classification, "real", JSON.stringify(sampled.diffs));
-  assert.match(cache!.reason, /a residual of 214016 no measured row explains \(c-T8#review\.reviewer@/);
-  assert.match(sampled.inputs?.through?.core ?? "", fixtureWatermark(), "the diff row names the watermark the row sat inside");
-});
-
-test("the repo ledger index reads only the rows through a projector watermark in its identity order", (t) => {
-  const dir = scratch(t, "repo-ledger-through");
-  const live = join(dir, "ledger.ndjson");
-  const at = NOW - 60_000;
-  const [older, a, b, newer] = [at - 1, at, at, at + 1].map((ms, i) => costRow(ms, `T-${i}`, "implement.done", 10 + i));
-  writeFileSync(live, [older, a, b, newer].map((line) => `${line}\n`).join(""));
-  const [low, high] = [a, b].sort((x, y) => (ledgerLineIdentity(x).h < ledgerLineIdentity(y).h ? -1 : 1));
-  const through = ledgerLineIdentity(low!);
-  const pass = createRepoLedgerIndex(WEEK_MS).refresh(live, NOW, { tsMs: through.tsMs, h: String(through.h) });
-  const names = (lines: string[]): unknown[] => lines.map((line) => (JSON.parse(line) as { task_id: string }).task_id).sort();
-  assert.deepEqual(pass.rows.map((row) => row.task_id).sort(), names([older, low!]), "a row sharing the watermark's millisecond is read only when its hash sorts at or before it");
-  assert.notEqual(high, low);
-  assert.equal(createRepoLedgerIndex(WEEK_MS).refresh(live, NOW).rows.length, 4, "no watermark reads every row");
+  const base = { task_id: "W1-T5017", run_id: run, repo: "o/r", billing_mode: "subscription" };
+  const attempt = { ...base, ts: new Date(at).toISOString(), step: "worker.attempt", tokens: { input: 143_259, output: 1_757, cacheRead: 114_816 } };
+  const recon = { ...base, ts: new Date(at).toISOString(), step: "recon.done", total_cost_usd: 0, tokens: { input: 143_259, output: 1_757, cacheRead: 114_816 } };
+  const later = { ...base, ts: new Date(NOW + 10_000).toISOString(), step: "worker.attempt", total_cost_usd: 1.63, tokens: { input: 1, output: 1, cacheRead: 4_232_695 } };
+  const got = projectRepoTelemetry({ owner: "o", repo: "r" }, { ledger: [attempt, recon, later], nowMs: NOW, own: true });
+  assert.equal(got.cache_read_tokens7d, 114_816);
+  assert.equal(got.tokens7d, 143_259 + 1_757);
 });
 
 test("W1-T19331 criterion 1: repositories view counts catalog tasks per instance", (t) => {
@@ -897,13 +684,11 @@ test("W1-T19331 criterion 1: repositories view counts catalog tasks per instance
   const first = repositories(run.tick());
   assert.deepEqual(first.instances.map(i => i.summary!.repos[0]!.health.queuedtasks), [4, 4]);
   assert.deepEqual(first.instances.map(i => i.summary!.repos[0]!.health.queued), [2, 2]);
-  assert.deepEqual(run.sample().diffs, [], "legacy replays each instance's composed plan");
 
   accept(f.stateDir, mergePlanBlobs([{ label: "empty.yaml", text: "[]" }]), 2);
   run.at(NOW + 4_000);
   const changed = repositories(run.tick());
   assert.deepEqual(changed.instances.map(i => i.summary!.repos[0]!.health.queuedtasks), [2, 4], "catalog-only changes rebuild the right instance");
-  assert.deepEqual(run.sample().diffs, []);
 
   accept(f.stateDir, undefined, 3);
   run.at(NOW + 6_000);

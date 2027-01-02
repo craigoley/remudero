@@ -13,7 +13,7 @@
  * `read-model/repositories-sources.json`, since the worker cannot resolve them from the registry itself.
  */
 import { readFileSync, statSync } from "node:fs";
-import { observeSelectedRegistrySync, type SelectedRegistryObserver } from "./selected-registry-consumers.js";
+import { observeSelectedRegistry, observeSelectedRegistrySync, type SelectedRegistryObserver } from "./selected-registry-consumers.js";
 import { dirname, join } from "node:path";
 import { fixedClock } from "./clock.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
@@ -35,9 +35,11 @@ import {
   type RepoShadowFacts,
   type RepoSummaryFileReads,
 } from "./repo-dashboard-route.js";
-import type { RepoLedgerWatermark } from "./repo-ledger-index.js";
+import type { RepoLedgerWatermark } from "./repo-row-projection.js";
 import type { ShadowLegacy } from "./view-shadow.js";
-import type { ViewSource } from "./views.js";
+import type { ViewBodySource, ViewSource } from "./views.js";
+import type { Route } from "./service.js";
+import { sendJson } from "./panel-actions.js";
 import { createViewHoldBook, type ThreadHolds } from "./worker-heaps.js";
 import { buildRepositoryEvidenceInventory, validateRepositoryEvidenceInventory, type RepositoryEvidenceInventory } from "./daily-progress-contract.js";
 
@@ -273,47 +275,6 @@ export function repositoriesShadowPairing(legacyFacts: ShadowFactsByInstance, vi
 }
 
 /**
- * `repositories`' legacy side: each instance's #7926 summary over its own ledger read, with its shadow facts.
- * `at` names the instant each instance's seven-day window is evaluated at: the view's own summary instant,
- * so a row entering or leaving the window between the two reads is in both windows or in neither.
- */
-export function legacyRepositories(
-  sourcesPath: string,
-  nowMs: number,
-  at: (instanceId: string) => number = () => nowMs,
-  planOf: (instanceId: string) => Plan | undefined = () => undefined,
-  /** The sources file, each instance's file reads and the portfolio's registry read the view's body was built from. */
-  paired: {
-    sources?: RepositoriesSources; readsOf?: (instanceId: string) => RepoSummaryFileReads | undefined; registry?: { read: ReturnType<typeof readRegistry> | undefined };
-    /** How far each instance's projector had read when its summary read the rows: a row it had not read is in neither side. */
-    throughOf?: (instanceId: string) => RepoLedgerWatermark | undefined;
-  } = {},
-): ShadowLegacy & { facts: ShadowFactsByInstance } | undefined {
-  let published: RepositoriesSources;
-  try {
-    published = paired.sources ?? JSON.parse(readFileSync(sourcesPath, "utf8")) as RepositoriesSources;
-  } catch {
-    // deliberate: no published sources means no legacy side to compare; the sample is skipped, not a diff.
-    return undefined;
-  }
-  const facts: ShadowFactsByInstance = {};
-  const instants: number[] = [];
-  const instances: RepositoriesData["instances"] = published.instances.map(({ instanceId, options }) => {
-    instants.push(at(instanceId));
-    const plan = planOf(instanceId);
-    const fileReads = paired.readsOf?.(instanceId);
-    const through = paired.throughOf?.(instanceId);
-    const outcome = repoSummarySync({ ...options, shadowMembers: true, ...(plan ? { readPlan: () => plan } : {}), ...(fileReads ? { fileReads } : {}), ...(through ? { ledgerThrough: through } : {}) }, instants.at(-1)!);
-    if (!outcome.ok) return { instanceId, reason: outcome.reason };
-    facts[instanceId] = outcome.shadow ?? {};
-    return { instanceId, summary: unstampedSummary(outcome.summary) };
-  });
-  const registry = paired.registry;
-  const data: RepositoriesData = { instances, ...repositoriesPortfolio(published, { instances }, registry ? () => registry.read : undefined) };
-  return { data, asOfMs: instants.length > 0 ? Math.max(...instants) : nowMs, facts };
-}
-
-/**
  * Each instance's strict plan read, held for the plan's stamp. W1-T15657: a read that THROWS is held for its stamp
  * too and thrown again from the memo. Holding only a parsed plan left a failing one never fresh, so every stepped
  * prepare pass read it again and ended before summarizing it (Azure host 2026-12-02: 0.73 cores, no body for an hour).
@@ -429,13 +390,6 @@ export function createRepositoriesReadModelView<S extends { instance: string; ti
   const carriedFrom = (committed: CommittedReader | undefined): Map<string, RepoDashboardResult> | undefined =>
     carried ?? (committed ? (carried = committedRepositorySummaries(committed)) : undefined);
   const plans = planReader();
-  /** Each published body's per-instance summary instant, shadow facts and plan, keyed by the very `data` it published. */
-  type Pair = {
-    at: Record<string, number>; facts: ShadowFactsByInstance; plans: Record<string, PlanRead>;
-    sources: RepositoriesSources; reads: Record<string, RepoSummaryFileReads>; registry?: { read: ReturnType<typeof readRegistry> | undefined };
-    through: Record<string, RepoLedgerWatermark>;
-  };
-  const shown = new WeakMap<RepositoriesData, Pair>();
   let sourcesPath: string | undefined;
   type Slot = { state: S; db?: ReadModelDb } | undefined;
   const catalogRevision = (options: RepositoriesInstanceOptions): string => {
@@ -499,23 +453,11 @@ export function createRepositoriesReadModelView<S extends { instance: string; ti
         holds.unsized("repositories:registry-reader", 1, "mtime reader closure may retain the shared registry", "container");
         holds.unsized("repositories:plan-reader", 1, "reader closure retains shared parsed plans", "container");
         holds.unsized("repositories:parsed-repo-rows", 1, "module WeakMap of DB-keyed parsed row caches; live keys and exclusive bytes unavailable", "container");
-        holds.unsized("repositories:shown", 1, "one WeakMap of paired bodies; live key count and retained bytes unavailable", "container");
       }
       return holds.read();
     },
-    /** The shadow comparator's legacy side, its facts paired with this view's own summaries' facts. */
-    legacy(_key, now, data) {
-      const pair = shown.get(data as RepositoriesData);
-      const legacy = sourcesPath === undefined || pair === undefined
-        ? undefined
-        : legacyRepositories(sourcesPath, now, (instanceId) => pair.at[instanceId] ?? now, (instanceId) => pair.plans[instanceId]?.plan,
-          { sources: pair.sources, readsOf: (instanceId) => pair.reads[instanceId], throughOf: (instanceId) => pair.through[instanceId], ...(pair.registry ? { registry: pair.registry } : {}) });
-      if (!legacy) return undefined;
-      const control = Object.entries(pair!.reads).flatMap(([instanceId, read]) => (read.control ? [[instanceId, read.control.stopped ? "stopped" : read.control.paused ? "paused" : "running"]] : []));
-      const through = Object.fromEntries(Object.entries(pair!.through).map(([instanceId, w]) => [instanceId, `${fixedClock(w.tsMs).iso()}#${w.h}`]));
-      const inputs = { plan: Object.fromEntries(Object.entries(pair!.plans).map(([instanceId, read]) => [instanceId, read.key])), control: Object.fromEntries(control), through };
-      return { data: legacy.data, asOfMs: legacy.asOfMs, inputs, ...repositoriesShadowPairing(legacy.facts, pair!.facts, data as RepositoriesData) };
-    },
+    /** W1-T5063: the old route's computation is retired, so there is no legacy side to compare and a shadow sample is skipped. */
+    legacy: () => undefined,
     /** Each due instance's plan read and summary, one step each, so a cold build is never one unit. */
     prepare: (ctx, more) => {
       const { now, instances } = ctx;
@@ -574,24 +516,15 @@ export function createRepositoriesReadModelView<S extends { instance: string; ti
       const sourcesMtimeMs = statSync(at.path).mtimeMs;
       const sources: ViewSource[] = [];
       const data: RepositoriesData = { instances: [], projects: [] };
-      const pair: Pair = { at: {}, facts: {}, plans: {}, sources: at.sources, reads: {}, through: {} };
       for (const { instanceId, options } of at.sources.instances) {
         const slot = instances.find((candidate) => candidate.state.instance === instanceId);
         if (slot) sources.push(ledgerSource(slot.state, now));
         if (!refreshedSince(instanceId, preparedFrom) && due(instanceId, slot, options, sourcesMtimeMs, now)) refresh(instanceId, slot, options, sourcesMtimeMs, now, committed);
         const current = computed.get(instanceId)!;
-        if (current.summary) pair.at[instanceId] = Date.parse(current.summary.generated_at);
-        pair.facts[instanceId] = current.shadow ?? {};
-        if (current.plan) pair.plans[instanceId] = current.plan;
-        if (current.fileReads) pair.reads[instanceId] = current.fileReads;
-        if (current.through) pair.through[instanceId] = current.through;
         sources.push(summarySource(instanceId, current));
         data.instances.push({ instanceId, ...(current.summary ? { summary: unstampedSummary(current.summary) } : {}), ...(current.reason ? { reason: current.reason } : {}) });
       }
-      Object.assign(data, repositoriesPortfolio(at.sources, data, (path, digest) => (pair.registry = { read: digest === undefined ? registryFile(path) : readRegistry(path, digest) }).read));
-      // A carried summary has no shadow facts or reads of this run's to pair: its body is not sampled.
-      const carrying = at.sources.instances.some(({ instanceId }) => computed.get(instanceId)?.carried === true);
-      if (!carrying) shown.set(data, pair);
+      Object.assign(data, repositoriesPortfolio(at.sources, data, (path, digest) => (digest === undefined ? registryFile(path) : readRegistry(path, digest))));
       return [{ key: "", data, sources }];
     }),
   };
@@ -655,7 +588,7 @@ function summarize(
   } catch (error) {
     return { reason: `repository rows unreadable: ${(error as Error).message}` };
   }
-  const outcome = repoSummarySync({ ...options, readLedger: () => rows, readPlan, shadowMembers: true }, now);
+  const outcome = repoSummarySync({ ...options, readLedger: () => rows, readPlan }, now);
   return outcome.ok ? { summary: outcome.summary, ...(outcome.shadow ? { shadow: outcome.shadow } : {}), fileReads: outcome.fileReads, ...(read.through ? { through: read.through } : {}) } : { reason: outcome.reason };
 }
 
@@ -668,4 +601,50 @@ function summarySource(instanceId: string, current: InstanceSummary): ViewSource
   if (current.carried) return { name, asOf, state: "stale", phase: "warming", reason: `showing the summary committed before serve restarted${current.reason ? `; ${current.reason}` : ""}` };
   if (current.reason) return { name, asOf, state: "stale", reason: current.reason, ...(current.warming ? { phase: "warming" as const } : {}) };
   return { name, asOf, state: "fresh" };
+}
+
+/** The view's name, as the read model's bodies are keyed. */
+export const REPOSITORIES_VIEW_NAME = "repositories";
+
+export interface RepositoriesViewRoutesOptions {
+  /** The read model's bodies; absent or bodiless, the routes answer 404 `view_not_ready`. */
+  source: Pick<ViewBodySource, "body"> | undefined;
+  /** The instance the routes answer for. */
+  instanceId: string;
+  /** `/v1/repos` lists every instance's repositories; otherwise it is this instance's summary. */
+  portfolio: boolean;
+  selectedRegistryObserver?: SelectedRegistryObserver;
+}
+
+/**
+ * W1-T5063: `GET /v1/repos` and `/v1/repos/summary` (and their `/v1/i/<instance>/` copies), answered from the last
+ * `repositories` view body rather than from a ledger read of their own. `instanceId` is the instance the route
+ * answers for. Its summary IS the route's old body. With `portfolio`, `/v1/repos` also lists the repositories of
+ * every other instance the view holds a summary for. A route whose view has no body, or holds no summary for its
+ * instance yet, answers 404 `view_not_ready` with the reason, never a body with empty figures.
+ */
+export function buildRepositoriesViewRoutes(deps: RepositoriesViewRoutesOptions): Route[] {
+  const answer = (portfolio: boolean): Route["handler"] => (_req, res) => observeSelectedRegistry(deps.selectedRegistryObserver, "repo-dashboard", { instanceName: deps.instanceId }, () => answerFromView(res, portfolio));
+  const answerFromView = (res: Parameters<Route["handler"]>[1], portfolio: boolean): void => {
+    const entry = deps.source?.body(REPOSITORIES_VIEW_NAME, "");
+    const summaries = committedRepositorySummaries(entry && ((view, key) => (view === REPOSITORIES_VIEW_NAME && key === "" ? { ...entry.body, version: entry.version } : undefined)));
+    const own = summaries.get(deps.instanceId);
+    if (own === undefined) {
+      const data = entry?.body.data as Partial<RepositoriesData> | undefined;
+      const reason = entry === undefined ? "the repositories view has no body yet"
+        : entry.version !== REPOSITORIES_VIEW_VERSION ? `the repositories view body is version ${entry.version}, not ${REPOSITORIES_VIEW_VERSION}`
+        : data?.instances?.find((i) => i.instanceId === deps.instanceId)?.reason ?? data?.reason ?? `the repositories view holds no summary for ${deps.instanceId}`;
+      return sendJson(res, 404, { error: "view_not_ready", view: REPOSITORIES_VIEW_NAME, instance: deps.instanceId, reason });
+    }
+    if (!portfolio) return sendJson(res, 200, own);
+    const seen = new Set<string>();
+    const repos = [own, ...[...summaries].filter(([instanceId]) => instanceId !== deps.instanceId).map(([, summary]) => summary)]
+      .flatMap((summary) => summary.repos)
+      .filter((repo) => !seen.has(repo.id.toLowerCase()) && seen.add(repo.id.toLowerCase()));
+    sendJson(res, 200, { ...own, repos });
+  };
+  return [
+    { method: "GET", path: "/v1/repos", scope: "read", handler: answer(deps.portfolio) },
+    { method: "GET", path: "/v1/repos/summary", scope: "read", handler: answer(false) },
+  ];
 }

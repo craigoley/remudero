@@ -286,7 +286,6 @@ const SYNC_LEDGER_SCAN_LOOP_BASELINE: Readonly<Record<string, number>> = {
   createIncrementalLedgerUnion: 2,
   createLedgerProjector: 1,
   createLiveLedgerTail: 3,
-  createRepoLedgerIndex: 1,
   createTickReadProducer: 1,
   daemonBreakerRunbookHost: 1,
   daemonCommand: 3,

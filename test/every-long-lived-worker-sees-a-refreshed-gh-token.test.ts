@@ -197,7 +197,6 @@ type Exemption = { file: string; kind: string; why: "one-shot" | "no-github" | "
 /** Every Worker spawn in src/ that is not `env: SHARE_ENV`, with why it does not need to be. */
 const EXEMPTIONS: Exemption[] = [
   { file: "src/lib/secret-boundary.ts", kind: "SOCKET_THREAD_KIND", why: "explicit-env", reason: "passes env: { ...process.env } and mints from the App key, not GH_TOKEN" },
-  { file: "src/lib/repo-dashboard-route.ts", kind: "REPO_TELEMETRY_WORKER_KIND", why: "no-github", reason: "reads the ledger only; no GitHub call" },
   { file: "src/lib/status.ts", kind: "req", why: "one-shot", reason: "board prewarm walk: a fresh thread per walk copies the current env at each spawn" },
   { file: "src/lib/read-model-slow-lane.ts", kind: "data", why: "no-github", reason: "its header forbids a GitHub call (SlowLaneGithubRefused)" },
   { file: "src/lib/console-projection-worker.ts", kind: "CONSOLE_PROJECTION_WORKER_KIND", why: "no-github", reason: "pure feedback projection; no GitHub call" },

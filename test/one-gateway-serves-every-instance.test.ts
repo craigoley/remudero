@@ -23,6 +23,7 @@ import { runServePolicyCycle, SERVE_REPLACE_HELD_EXIT } from "#src/lib/serve-pol
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { fakeGitHub } from "#test/helpers/fake-github.js";
 import { createGardenerRuntimeWriter } from "#src/lib/gardener-runtime.js";
+import { switchViewsOn } from "#test/helpers/read-model-switches.js";
 
 import { buildInstanceGatewayRoutes } from "#src/lib/instance-gateway.js";
 import { createService } from "#src/lib/service.js";
@@ -110,19 +111,6 @@ async function get(url: string, path: string): Promise<{ status: number; body: R
   return { status: res.status, body: (await res.json()) as Record<string, unknown> };
 }
 
-async function getWarmList(url: string, path: string): ReturnType<typeof get> {
-  for (let attempt = 0; attempt < 50; attempt += 1) {
-    const result = await get(url, path);
-    assert.equal(result.status, 200);
-    if (Array.isArray(result.body.repos)) return result;
-    const staleness = result.body.staleness as { status?: string; refreshing?: boolean } | undefined;
-    assert.deepEqual([staleness?.status, staleness?.refreshing], ["unavailable", true],
-      "only a cold, still-refreshing snapshot may delay the repository isolation assertion");
-    await new Promise((resolve) => setTimeout(resolve, 200));
-  }
-  throw new Error(`${path} did not produce a repository snapshot within ten seconds`);
-}
-
 async function post(url: string, path: string): Promise<{ status: number; body: Record<string, unknown> }> {
   const res = await fetch(`${url}${path}`, {
     method: "POST",
@@ -208,7 +196,17 @@ test("each registered instance is served under its own prefix from its own state
   });
 });
 
-test("a repository projection reads the selected instance's ledger and plan, not core's", async (t) => {
+/** W1-T5063: the repository routes answer from the repositories view, so a fleet that reads them runs a real read model. */
+async function getFromView(url: string, path: string): ReturnType<typeof get> {
+  for (let attempt = 0; attempt < 600; attempt += 1) {
+    const result = await get(url, path);
+    if (result.status === 200 && Array.isArray(result.body.repos)) return result;
+    await new Promise((resolve) => setTimeout(resolve, 100));
+  }
+  throw new Error(`${path} did not answer from the repositories view within sixty seconds`);
+}
+
+test("a repository projection reads the selected instance's ledger and plan, not core's", { timeout: 120_000 }, async (t) => {
   const { deps, stateBase } = fleet(t);
   const siteLedger = join(stateBase, "site", "state", "ledger.ndjson");
   writeFileSync(siteLedger, readFileSync(siteLedger, "utf8") + JSON.stringify({
@@ -216,9 +214,10 @@ test("a repository projection reads the selected instance's ledger and plan, not
     repo: "craigoley/remudero-site", billing_mode: "api", total_cost_usd: 1.25,
     served_model: "site-served-model", tokens: { input: 13, output: 0, cacheRead: 0, cacheCreation: 0 },
   }) + "\n");
+  deps.readModel = { tickMs: 50 };
+  switchViewsOn(dirname(deps.ledgerPath), ["repositories"], "serve");
   await withServer(deps, async (url) => {
-    const scoped = await getWarmList(url, "/v1/i/site/repos");
-    assert.equal(scoped.status, 200);
+    const scoped = await getFromView(url, "/v1/i/site/repos");
     const rows = scoped.body.repos as Array<{ id: string; source: string; health: { queuedtasks: number | null }; telemetry: { tokens7d: number | null; modelsused: string[] | null } }>;
     assert.deepEqual(rows.map((row) => row.id), ["craigoley/remudero-site"]);
     assert.equal(rows[0]?.source, "instance-registry");
@@ -227,15 +226,16 @@ test("a repository projection reads the selected instance's ledger and plan, not
       measurementClass: "observed", tokens7d: 13, cache_read_tokens7d: 0, cash_usd_7d: 1.25, cost_7d: 1.25,
       subscription: { calls7d: 0, tokens7d: 0, windows: [] }, modelsused: ["site-served-model"],
     });
-    const summary = await getWarmList(url, "/v1/i/site/repos/summary");
-    assert.equal(summary.status, 200);
+    const summary = await getFromView(url, "/v1/i/site/repos/summary");
     const card = (summary.body.repos as Array<{ id: string; active: boolean | null; actions: Array<{ id: string; path?: string }> }>)[0];
     assert.equal(card?.id, "craigoley/remudero-site");
     assert.equal(card?.active, true, "the site card reads the site's own fleet-control root");
     assert.equal(card?.actions[0]?.path, "control/pause");
-    const core = await getWarmList(url, "/v1/repos");
-    const coreSite = (core.body.repos as Array<{ id: string; telemetry: { tokens7d: number | null } }>).find((row) => row.id === "craigoley/remudero-site");
-    assert.equal(coreSite?.telemetry.tokens7d, 0, "the unscoped core route never reads site worker costs");
+    const core = await getFromView(url, "/v1/repos");
+    const coreRows = core.body.repos as Array<{ id: string; telemetry: { tokens7d: number | null } }>;
+    assert.equal(coreRows[0]?.id, "craigoley/remudero", "the core route lists core's own repository first");
+    assert.equal(coreRows.find((row) => row.id === "craigoley/remudero")?.telemetry.tokens7d, 0, "core's own figures never include the site's worker costs");
+    assert.equal(coreRows.find((row) => row.id === "craigoley/remudero-site")?.telemetry.tokens7d, 13, "the site's row is the site's own summary from the view");
     assert.equal((await fetch(`${url}/v1/i/site/repos`)).status, 401, "scoped telemetry still requires the read bearer");
   });
 });

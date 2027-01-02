@@ -1,19 +1,16 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { AddressInfo } from "node:net";
-import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createService } from "#src/lib/service.js";
 import {
   buildRepoDashboardRoute,
-  computeRepoTelemetryOffThread,
-  serveRepoTelemetry,
   projectRepoTelemetry,
   REPO_TELEMETRY_CACHE_TTL_MS,
   REPO_TELEMETRY_MIN_AGE_MS,
   type RepoDashboardEntry,
-  type RepoTelemetryRequest,
 } from "#src/lib/repo-dashboard-route.js";
 import { boundConsoleReadRoute, type ServeDeps } from "#src/lib/serve.js";
 import type { Route } from "#src/lib/service.js";
@@ -162,6 +159,12 @@ function fixtureRoot(): string {
   return root;
 }
 
+/** W1-T5063: the ledger file's rows, read by the test itself: the route has no ledger index to read them with. */
+function rowsOfFile(path: string): Array<Record<string, unknown>> & { present?: boolean } {
+  if (!existsSync(path)) return Object.assign([], { present: false });
+  return readFileSync(path, "utf8").split("\n").filter(Boolean).map((line) => JSON.parse(line) as Record<string, unknown>);
+}
+
 async function readDashboard(route: ReturnType<typeof buildRepoDashboardRoute>): Promise<{ repos: RepoDashboardEntry[] }> {
   const server = createService({ tokens: { read: READ_TOKEN, write: "unused-write-token" }, routes: [route] });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
@@ -187,9 +190,9 @@ test("GET /v1/repos fills telemetry from the real ledger and plan files and keep
     worker("r1", "2026-09-21T00:00:00.000Z", 2, { input: 7 }),
     verdict("r1", "merged", "2026-09-21T01:00:00.000Z"),
   ].map((l) => JSON.stringify(l)).join("\n") + "\n");
-  const route = buildRepoDashboardRoute({ root, ledgerPath, clock: fixedClock(NOW_MS) });
+  const route = buildRepoDashboardRoute({ root, ledgerPath, clock: fixedClock(NOW_MS), readLedger: rowsOfFile });
   const [body, concurrent] = await Promise.all([readDashboard(route), readDashboard(route)]);
-  assert.deepEqual(concurrent, body, "a concurrent read shares the one off-thread pass");
+  assert.deepEqual(concurrent, body, "a concurrent read shares the one pass");
   const [alpha] = body.repos;
   assert.deepEqual(alpha.health, {
     status: "verified", condition: "healthy", reasons: [], queuedtasks: 1, queued: 1, errorrate: 0,
@@ -218,7 +221,7 @@ test("a registry-only core repository receives its own ledger telemetry", async 
     worker("core-run", "2026-09-21T00:00:00.000Z", 3, { input: 11 }),
     verdict("core-run", "merged", "2026-09-21T01:00:00.000Z"),
   ].map((row) => JSON.stringify(row)).join("\n") + "\n");
-  const body = await readDashboard(buildRepoDashboardRoute({ root, repoRegistryPath, ledgerPath, clock: fixedClock(NOW_MS) }));
+  const body = await readDashboard(buildRepoDashboardRoute({ root, repoRegistryPath, ledgerPath, clock: fixedClock(NOW_MS), readLedger: rowsOfFile }));
   const core = body.repos.find((repo) => repo.id === "craigoley/remudero");
   assert.ok(core);
   assert.equal(core.source, "instance-registry");
@@ -230,7 +233,7 @@ test("a registry-only core repository receives its own ledger telemetry", async 
 
 test("GET /v1/repos leaves ledger fields null for an absent ledger", async () => {
   const root = fixtureRoot();
-  const missing = await readDashboard(buildRepoDashboardRoute({ root, ledgerPath: join(root, "state", "ledger.ndjson"), clock: fixedClock(NOW_MS) }));
+  const missing = await readDashboard(buildRepoDashboardRoute({ root, ledgerPath: join(root, "state", "ledger.ndjson"), clock: fixedClock(NOW_MS), readLedger: rowsOfFile }));
   assert.equal(missing.repos[0].telemetry.tokens7d, null);
   assert.equal(missing.repos[0].telemetry.modelsused, null);
   assert.equal(missing.repos[0].telemetry.cost_7d, null);
@@ -347,43 +350,6 @@ test("a failed ledger read after a good one serves the last result stale with it
   } finally {
     server.close();
   }
-});
-
-const REQ = (ledgerPath: string, planPath: string): RepoTelemetryRequest => ({
-  kind: "remudero-repo-telemetry",
-  repos: [ALPHA],
-  ledgerPath,
-  planPath,
-  nowMs: NOW_MS,
-});
-
-test("the repo telemetry worker body posts its computed outcome", () => {
-  const ledgerPath = join(fixtureRoot(), "ledger.ndjson");
-  writeFileSync(ledgerPath, JSON.stringify(start("r1", "alpha")) + "\n");
-  const posted: unknown[] = [];
-  let onMessage: ((msg: { id: number; req: RepoTelemetryRequest }) => void) | undefined;
-  serveRepoTelemetry({ on: (_event, run) => (onMessage = run), postMessage: (v: unknown) => posted.push(v) });
-  onMessage?.({ id: 7, req: REQ(ledgerPath, "/nonexistent/tasks.yaml") });
-  assert.equal(posted.length, 1);
-  const { id, outcome } = posted[0] as { id: number; outcome: { ok: boolean; reason?: string } };
-  assert.equal(id, 7);
-  assert.equal(outcome.ok, false);
-  assert.match(outcome.reason ?? "", /^plan read failed: cannot read plan file/);
-  const throwing = { ...REQ("/nonexistent/ledger.ndjson", "/nonexistent/tasks.yaml"), get repos(): never { throw new Error("fixture repos"); } };
-  onMessage?.({ id: 8, req: throwing });
-  assert.match((posted[1] as { outcome: { reason: string } }).outcome.reason, /^repo telemetry failed: /);
-  serveRepoTelemetry(null);
-});
-
-test("an off-thread repo telemetry pass reports a dead worker as unavailable", async () => {
-  const req = REQ("/nonexistent/ledger.ndjson", "/nonexistent/tasks.yaml");
-  const crashed = await computeRepoTelemetryOffThread(req, new URL(`data:text/javascript,${encodeURIComponent("throw new Error('fixture crash');")}`));
-  assert.deepEqual(crashed, { ok: false, reason: "repo telemetry worker failed: fixture crash" });
-  const exited = await computeRepoTelemetryOffThread(req, new URL(`data:text/javascript,${encodeURIComponent("process.exit(3);")}`));
-  assert.deepEqual(exited, { ok: false, reason: "repo telemetry worker exited with code 3 before reporting" });
-  const unspawnable = await computeRepoTelemetryOffThread(req, new URL("http://127.0.0.1/not-a-worker.js"));
-  assert.equal(unspawnable.ok, false);
-  assert.match((unspawnable as { reason: string }).reason, /^repo telemetry worker could not start: /);
 });
 
 test("a repos read inside the minimum age reuses its result even when the ledger moved", async () => {
