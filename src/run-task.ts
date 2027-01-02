@@ -1442,7 +1442,7 @@ import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
 import { movePlanTask } from "./lib/plan-task-move.js";
 import { PR_TERMINAL_STEP, RISK_STOP_DROP_STEP, terminalBlockerHistory } from "./lib/ledger-carry.js";
 import { blockerClearedRow, blockerEpisodes } from "./lib/pr-blocker.js";
-import { auditLedgerUnion, ledgerLineDigests, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
+import { auditLedgerUnion, ledgerLineDigests, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
 // W1-T2888: report-commands.ts imports meaningOfStep for ledgerGrepCommand.
 import { escalateRepeatingRules, ruleEfficacyReport, type RuleSignature } from "./lib/rule-efficacy.js";
 import {
@@ -28118,9 +28118,9 @@ function withPriorExitRow(deps: NonNullable<Parameters<typeof daemonCommandFromM
   const boot = deps.daemonBoot ?? daemonBoot;
   return {
     ...deps,
-    daemonBoot: (...args) => {
+    daemonBoot: async (...args) => {
       const priorBoots = args[5]?.priorBoots() ?? [];
-      ledgerUnrecordedPriorExit({ stateDir: join((deps.config ?? loadConfig()).root, "state"), priorBoots, drainLock, log: args[0] });
+      await ledgerUnrecordedPriorExit({ stateDir: join((deps.config ?? loadConfig()).root, "state"), priorBoots, drainLock, log: args[0] });
       return boot(...args);
     },
   };
@@ -28129,21 +28129,24 @@ function withPriorExitRow(deps: NonNullable<Parameters<typeof daemonCommandFromM
 /** W1-T8176: one `daemon.prior_exit_unrecorded` row when the newest earlier daemon ran on this host and wrote no
  * `daemon.summary`. It reads only the rows since that boot, whose time the crash-loop check already holds, and it runs
  * before this boot's own `daemon.boot` row, so each such generation is reported once. Never throws: a boot goes on. */
-export function ledgerUnrecordedPriorExit(i: {
+export async function ledgerUnrecordedPriorExit(i: {
   stateDir: string;
   priorBoots: readonly string[];
   drainLock: { reclaimed: boolean | null; holder?: DrainLockInfo };
   log: (step: string, extra?: Record<string, unknown>) => void;
   localHost?: string;
-}): void {
+}): Promise<void> {
   const bootTimes = i.priorBoots.map((ts) => Date.parse(ts)).filter(Number.isFinite);
   if (bootTimes.length === 0) return;
   const writerOf = (row: Record<string, unknown>): string => `${String(row.run_id)} ${String(row.actor_pid)}`;
   const lastRowTs = new Map<string, string>();
   const summarised = new Set<unknown>();
+  const unread: string[] = [];
+  const onUnread = (path: string): void => { unread.push(path); };
   try {
-    const read = readLedgerUnionRecordsSync(i.stateDir, {
-      sinceTs: fixedClock(bootTimes.reduce((a, b) => Math.max(a, b))).iso(), refuseIncomplete: true,
+    const boots = await readLedgerUnionRecords(i.stateDir, {
+      sinceTs: fixedClock(bootTimes.reduce((a, b) => Math.max(a, b))).iso(),
+      onUnreadArchive: onUnread, onUnreadLive: onUnread, onUnreadDirectory: onUnread,
       // Keep only the boot row: a generation's other rows are needed for their time alone.
       where: (row) => {
         if (row.step === "daemon.summary") summarised.add(row.run_id);
@@ -28152,8 +28155,8 @@ export function ledgerUnrecordedPriorExit(i: {
         return row.step === "daemon.boot";
       },
     });
-    if (!read.ok) throw new Error("the ledger rows since the earlier boot could not all be read");
-    const prior = read.rows.filter((row) => sameHost(row.host, i.localHost ?? hostname())).at(-1);
+    if (unread.length > 0) throw new Error(`the ledger rows since the earlier boot could not all be read: ${unread.join(", ")}`);
+    const prior = boots.filter((row) => sameHost(row.host, i.localHost ?? hostname())).at(-1);
     if (!prior || summarised.has(prior.run_id)) return;
     i.log("daemon.prior_exit_unrecorded", {
       prior_run_id: prior.run_id, prior_pid: prior.actor_pid ?? null, prior_boot_ts: prior.ts, last_row_ts: lastRowTs.get(writerOf(prior)),
