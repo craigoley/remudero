@@ -544,7 +544,7 @@ test("implementPromptParts / renderImplementPromptWithParts / renderImplementPro
   assert.equal(withParts.prompt, renderImplementPrompt(TASK, "ctx", "run-1", "", "", "", "", false, "", block));
 });
 
-test("W1-T9785 criterion 1: the implement prompt checks HEAD against origin/main before editing and merges without rebasing", () => {
+test("the implement prompt carries a base check against origin/main before editing", () => {
   const prompt = renderImplementPrompt(TASK, "ctx", "run-1");
   const baseCheck = prompt.indexOf("# BASE CHECK");
   const outputContract = prompt.indexOf("# OUTPUT CONTRACT");
