@@ -208,8 +208,17 @@ export interface RetroPrepublishProvenance {
   sessionId: string;
 }
 
-export interface RetroPrepublishResult {
-  ok: boolean;
+interface CapacityReadings {
+  waitedMs: number;
+  note: string;
+  cpuObservation: TestSlotLease["cpuObservation"];
+}
+
+type PreflightOutcome =
+  | { ok: boolean; overCapacity?: never; readings?: never }
+  | { ok: false; overCapacity: true; readings: CapacityReadings };
+
+export type RetroPrepublishResult = PreflightOutcome & {
   attempts: number;
   suiteCount: number;
   repaired: boolean;
@@ -219,7 +228,7 @@ export interface RetroPrepublishResult {
   detail?: string;
   /** W1-T18382: the suites a passed check left to hosted CI. */
   leftToCi?: string[];
-}
+};
 
 interface AttemptFailure {
   exitClass: string;
@@ -272,6 +281,7 @@ interface SuiteSelection {
 
 interface AttemptResult {
   ok: boolean;
+  capacity?: CapacityReadings;
   suiteCount: number;
   /** W1-T17944: absent when no suite run started. On a failure `lastBatch` is the batch that failed. */
   batches?: { count: number; ran: number; leftToCi: string[]; lastBatch: string[] };
@@ -807,7 +817,7 @@ async function runAttempt(
   const picked = leftOut.size < enumeration.suites.length ? enumeration.suites.filter((suite) => !leftOut.has(suite)) : enumeration.suites;
   const traceDir = reads ? mkdtempSync(join(deps?.tmpRoot ?? tmpdir(), "rmd-retro-reads-")) : undefined;
   let heartbeat: { stop(coveredWorkEnded: boolean): void } | undefined;
-  const takeSlot = async (): Promise<void> => {
+  const takeSlot = async (): Promise<AttemptResult | undefined> => {
     // W1-T18486: this wait can take most of an hour. Its start and end are ledgered, and a recycle's PAUSE ends it.
     const toStderr = (line: string): void => void process.stderr.write(`${line}\n`);
     let waited = false;
@@ -829,6 +839,12 @@ async function runAttempt(
     }
     slotWaitedMs += slot.waitedMs;
     if (waited) onSlotWait?.({ state: "ended", outcome: slot.outcome, waited_ms: slot.waitedMs });
+    // The slot producer keeps this outcome outside the legacy lease union.
+    if (String(slot.outcome) === "over_capacity") {
+      return { ok: false, suiteCount: enumeration.suites.length, selection, batches,
+        elapsedMs: Math.max(0, now() - startedAt),
+        capacity: { waitedMs: slotWaitedMs, note: slot.note, cpuObservation: slot.cpuObservation } };
+    }
     if (!testSlotExecutionAllowed(slot)) throw new Error(`retro preflight NOT_RUN (${slot.note})`);
     if (slot.heartbeat) {
       try {
@@ -840,13 +856,15 @@ async function runAttempt(
         onHeartbeatEvent?.({ step: "test_slot.heartbeat_start_failed", path: slot.heartbeat.path, error: String(error) });
       }
     }
+    return undefined;
   };
   /** Stop the cadence before releasing its owner. A second call does nothing: a released lease ignores it. */
   const giveSlotBack = (): void => {
     try { heartbeat?.stop(true); } finally { heartbeat = undefined; slot?.release(); }
   };
   try {
-    await takeSlot();
+    const capacity = await takeSlot();
+    if (capacity) return capacity;
     const runBatch = async (suites: readonly string[], totalBackstopMs: number): Promise<RetroPrepublishCommandResult> => {
       const argv = testRunArgv(
         [
@@ -910,7 +928,8 @@ async function runAttempt(
           const gaveBackAt = now();
           slotYields += 1;
           giveSlotBack();
-          await takeSlot();
+          const capacity = await takeSlot();
+          if (capacity) return capacity;
           // The total backstop bounds the suites' own time, as it did when the only wait came before the first of them.
           suitesStartedAt += now() - gaveBackAt;
           // The new grant may allow fewer files at a time, so the batch is sized again for it.
@@ -1014,7 +1033,7 @@ function logAttempt(
 ): void {
   const common = {
     attempt,
-    outcome: result.ok ? "passed" : "failed",
+    outcome: result.capacity ? "over_capacity" : result.ok ? "passed" : "failed",
     elapsed_ms: result.elapsedMs,
     suite_count: result.suiteCount,
     suite_batches: result.batches?.count ?? null,
@@ -1036,6 +1055,16 @@ function logAttempt(
     broad_suite_count: result.selection?.broadSuiteCount ?? null,
     ...provenanceFields(opts.provenance),
   };
+  if (result.capacity) {
+    opts.log("retro.preflight_over_capacity", {
+      ...common,
+      test_slot_outcome: "over_capacity",
+      test_slot_waited_ms: result.capacity.waitedMs,
+      test_slot_note: result.capacity.note,
+      cpu_observation: result.capacity.cpuObservation,
+    });
+    return;
+  }
   if (result.ok) {
     opts.log("retro.preflight_passed", common);
     return;
@@ -1126,6 +1155,7 @@ export async function runRetroPrepublishPreflight(
   const firstYield = first.ok ? undefined : yielded(1, first.suiteCount, false);
   if (firstYield) return firstYield;
   logAttempt(opts, 1, first);
+  if (first.capacity) return { ok: false, overCapacity: true, readings: first.capacity, attempts: 0, suiteCount: first.suiteCount, repaired: false };
   if (first.ok) return { ok: true, attempts: 1, suiteCount: first.suiteCount, repaired: false, ...(first.reads ? { leftToCi: first.batches?.leftToCi ?? [] } : {}) };
 
   // W1-T2803: a bound failure stands down, even if it retained assertion names. Those names are
@@ -1196,5 +1226,6 @@ export async function runRetroPrepublishPreflight(
   const secondYield = second.ok ? undefined : yielded(2, second.suiteCount, true);
   if (secondYield) return secondYield;
   logAttempt(opts, 2, second);
+  if (second.capacity) return { ok: false, overCapacity: true, readings: second.capacity, attempts: 1, suiteCount: second.suiteCount, repaired: true };
   return { ok: second.ok, attempts: 2, suiteCount: second.suiteCount, repaired: true, ...(second.ok && second.reads ? { leftToCi: second.batches?.leftToCi ?? [] } : {}) };
 }
