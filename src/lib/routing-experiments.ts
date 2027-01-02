@@ -390,10 +390,11 @@ export function intentionToTreatRow(
 export interface EffortExperiment {
   id: string;
   kind: "effort";
-  provider: "codex";
+  provider: "codex" | "claude";
   model: string;
-  capability: "balanced";
-  work: "build";
+  capability: "balanced" | "frontier";
+  /** The types of work that join. */
+  works: readonly string[];
   /** The effort a mount gives the work that joins; the other arm is the effort it is compared with. */
   mountEffort: "high";
   /** arm label -> the effort the arm runs at. */
@@ -410,10 +411,30 @@ export function solEffortExperiment(currentSol: string | undefined): EffortExper
   if (currentSol === undefined || !currentSol.endsWith("-sol")) return undefined;
   return {
     id: `${SOL_EFFORT_EXPERIMENT}:${currentSol}`, kind: "effort", provider: "codex", model: currentSol,
-    capability: "balanced", work: "build", mountEffort: "high", arms: { medium: "medium", high: "high" },
+    capability: "balanced", works: ["build"], mountEffort: "high", arms: { medium: "medium", high: "high" },
     startedOn: "2026-12-30", minTasksPerArm: 20,
     // W1-T12142's decision rule, read against the same standard as every other live experiment.
     decision: { minimumDifference: 0.1, power: 0.8, confidence: 0.95, stopOn: "2027-03-30" },
+  };
+}
+
+export const OPUS_EFFORT_EXPERIMENT = "opus-effort-medium-vs-high";
+/** The Opus seats of W1-T5450. The caller names the seat a spawn fills as its `work`. */
+export const OPUS_EFFORT_SEATS = ["retro", "design-implement", "judge", "step_up"] as const;
+/** Mirrors `DEFAULT_MIN_SAMPLE_N` of mount-recommender.ts, which imports this module. */
+const OPUS_EFFORT_MIN_TASKS_PER_ARM = 30;
+
+/**
+ * W1-T5450: the Opus seats at medium against high effort, on `currentOpus`, the Opus the loaded mounts table serves them.
+ * No spawn draws this arm yet: the Claude path of `spawnWorker` does not call {@link effortExperimentArmForTask}.
+ */
+export function opusEffortExperiment(currentOpus: string | undefined): EffortExperiment | undefined {
+  if (currentOpus === undefined || !currentOpus.startsWith("claude-opus-")) return undefined;
+  return {
+    id: `${OPUS_EFFORT_EXPERIMENT}:${currentOpus}`, kind: "effort", provider: "claude", model: currentOpus,
+    capability: "frontier", works: OPUS_EFFORT_SEATS, mountEffort: "high", arms: { medium: "medium", high: "high" },
+    startedOn: "2027-01-02", minTasksPerArm: OPUS_EFFORT_MIN_TASKS_PER_ARM,
+    decision: { minimumDifference: 0.1, power: 0.8, confidence: 0.95, stopOn: "2027-04-02" },
   };
 }
 
@@ -423,6 +444,8 @@ export interface EffortExperimentAssignment {
   unit: "task";
   model: string;
   mountEffort: string;
+  /** The Opus seat that joined, so pooled arms can be audited seat by seat. */
+  seat?: string;
   assignedArm: keyof EffortExperiment["arms"];
   assignedEffort: string;
   assignedProbability: number;
@@ -431,7 +454,7 @@ export interface EffortExperimentAssignment {
 
 /**
  * The effort arm of one assignment, or undefined when it is outside the experiment: a provider other than the experiment's
- * (Claude among them), another model, capability, mount effort or type of work, or a generic unit. The draw has its own
+ * another model, capability, mount effort or type of work, or a generic unit. The draw has its own
  * point, keyed on the task and the experiment alone, so it neither depends on the provider draw nor changes on a retry.
  */
 export function effortExperimentArmForTask(experiment: EffortExperiment | undefined, input: {
@@ -439,11 +462,12 @@ export function effortExperimentArmForTask(experiment: EffortExperiment | undefi
 }): EffortExperimentAssignment | undefined {
   const taskId = experimentTaskIdentity(input.taskId);
   if (!experiment || taskId === undefined || input.provider !== experiment.provider || input.model !== experiment.model
-    || input.capability !== experiment.capability || input.effort !== experiment.mountEffort || input.work !== experiment.work) return undefined;
+    || input.capability !== experiment.capability || input.effort !== experiment.mountEffort || !experiment.works.includes(input.work)) return undefined;
   const { arm, probability } = experimentArmForTask(experiment, taskId);
   return { id: experiment.id, unit: "task", model: experiment.model, mountEffort: experiment.mountEffort, assignedArm: arm,
     assignedEffort: experiment.arms[arm], assignedProbability: probability,
-    seed: routingDrawValue(experimentDrawSeed(experiment, taskId)).seed };
+    seed: routingDrawValue(experimentDrawSeed(experiment, taskId)).seed,
+    ...(experiment.provider === "claude" && { seat: input.work }) };
 }
 
 /** A generic lane label cannot be the randomization unit for independent work. */
@@ -487,7 +511,7 @@ export function experimentDrawSeed(
     taskId,
     attempt: "every-attempt",
     point: `experiment:${experiment.id}`,
-    order: "kind" in experiment ? ["codex"] : Object.keys(experiment.arms) as WorkerProviderId[],
+    order: "kind" in experiment ? ["provider" in experiment ? experiment.provider : "codex"] : Object.keys(experiment.arms) as WorkerProviderId[],
   };
 }
 
@@ -805,7 +829,11 @@ export function effortExperimentReports(rows: readonly Row[]) {
       const tasks = [...first.entries()].filter(([, entry]) => entry.arm === arm);
       return { arm, tasks: tasks.length, merged: tasks.filter(([task]) => merged.has(task)).length };
     });
-    return { id, model: [...first.values()][0]?.model ?? null, assignments, arms };
+    // W1-T5450: an Opus epoch states its sample floor, so a thin cell never reads as a measurement.
+    const floor = id.startsWith(`${OPUS_EFFORT_EXPERIMENT}:`)
+      ? { minTasksPerArm: OPUS_EFFORT_MIN_TASKS_PER_ARM, sufficient: arms.every(arm => arm.tasks >= OPUS_EFFORT_MIN_TASKS_PER_ARM) }
+      : undefined;
+    return { id, model: [...first.values()][0]?.model ?? null, assignments, arms, ...floor };
   });
 }
 
@@ -1082,6 +1110,9 @@ export async function routingAbCommand(rest: string[], opts: RoutingAbCommandOpt
   }
   for (const report of effortReports) {
     print(`${report.id}: ${report.assignments} assignments on ${report.model ?? "an unrecorded model"}`);
+    if (report.minTasksPerArm !== undefined) {
+      print(`  ${report.sufficient ? "measured" : "insufficient sample"}: ${report.minTasksPerArm} tasks needed per arm`);
+    }
     for (const arm of report.arms) print(`  ${arm.arm} effort: ${arm.tasks} tasks, ${arm.merged} merged`);
   }
   if (solReport) {
