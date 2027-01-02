@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import { parse, stringify } from "yaml";
 
 import {
+  benchmarkEvidenceByLane,
   EVIDENCE_COVERAGE_PASS_INTERVAL_MS,
   evidenceCoverageStatePath,
   feedbackEvidenceCoverageFiler,
@@ -443,4 +444,30 @@ test("W1-T17996 invariant: a revision lands only over the exact record it was me
   writeFileSync(f.queued, asVersionOne(current, before));
   f.land();
   assert.match(readFileSync(f.path, "utf8"), /Coverage: 51\/100 /, "a copy queued in the old form still lands");
+});
+
+test("W1-T18353 invariant: the coverage reader counts each joined paired-trial cost once, an evidenced zero included", () => {
+  const assignment = (id: string) => ({ step: "worker.assignment", lane: "paired-trial", run_id: `run-${id}`,
+    worker_assignment: { id, selected: { provider: "cash", model: "m" }, requested: { model: "m" } } });
+  const attempt = (id: string, fields: Record<string, unknown>) => ({ step: "worker.attempt", lane: "paired-trial",
+    run_id: `run-${id}`, selection_assignment_id: id, success: true, billing_mode: "api", ...fields });
+  const ids = ["paid", "zero", "absent", "negative", "text", "placeholder", "unjoined"];
+  const rows = [
+    ...ids.filter((id) => id !== "unjoined").map(assignment),
+    attempt("paid", { total_cost_usd: 0.25 }),
+    attempt("paid", { total_cost_usd: 9 }),
+    attempt("zero", { total_cost_usd: 0 }),
+    attempt("absent", { cost_unavailable_reason: "worker-result-not-reported" }),
+    attempt("negative", { total_cost_usd: -1 }),
+    attempt("text", { total_cost_usd: "0.5" }),
+    attempt("placeholder", { provider: "codex", billing_mode: "subscription", total_cost_usd: 0 }),
+    attempt("unjoined", { total_cost_usd: 3 }),
+  ];
+  const snapshot = benchmarkEvidenceByLane(rows, "2027-01-02T00:00:00.000Z").get("paired-trial")!;
+  assert.equal(snapshot.joinedTerminalOutcomes, 6);
+  assert.equal(snapshot.terminalsWithoutAssignment, 1);
+  assert.deepEqual(snapshot.duplicates, { assignmentRows: 0, terminalRows: 1 });
+  assert.deepEqual(snapshot.coverage.cost, { denominator: 6, observed: 2, noTerminal: 0, notRecorded: 4 });
+  assert.equal(snapshot.accounting.apiRequestsWithCost, 2);
+  assert.equal(snapshot.accounting.apiRequestCostUsd, 0.25);
 });
