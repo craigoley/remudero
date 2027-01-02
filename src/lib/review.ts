@@ -1459,8 +1459,7 @@ export function explainUnitTestProofRefusal(proof: string, target?: SuiteRegistr
     );
   }
   const roots = suiteRootsFor(target);
-  // W1-T3525: an undeclared target repo is refused before the root check; never fall through to another repo's
-  // runner.
+  // Refuse undeclared repos before checking roots so they cannot inherit another runner (W1-T3525).
   if (target && !roots) {
     return (
       `\`${target.owner}/${target.repo}\` carries no registered suite for the \`unit test:\` dialect — ` +
@@ -1469,8 +1468,7 @@ export function explainUnitTestProofRefusal(proof: string, target?: SuiteRegistr
     );
   }
   const resolvedRoots = roots ?? SUITE_ROOTS;
-  // W1-T3178: a root this dialect does not declare. Path-shaped, so never a title; falling through would silently
-  // match zero tests.
+  // An undeclared root still looks like a path. Treating it as a title would silently match zero tests (W1-T3178).
   if (TEST_PATH_SHAPED_RE.test(trimmed) && !suiteRootFor(trimmed, resolvedRoots)) {
     const rootsDesc = resolvedRoots.map((r) => `\`${r.root}\` (${r.runner})`).join(" and ");
     const forTarget = target ? ` for \`${target.owner}/${target.repo}\`` : "";
@@ -4149,8 +4147,7 @@ export function execWhitelistedProof(
       (deps.preflightBrowsers ?? ensureBrowsersOnce)(cwd, proofFileStartsBrowser(cwd, titleFiles ?? preflightFiles));
     }
   }
-  // R-18: BEFORE the spawn, and outside the try on purpose — a target outside the checkout is not an execution
-  // outcome to be classified below, it is a refusal to run the proof at all.
+  // Refuse targets outside the checkout before the spawn's try block so they never become execution outcomes (R-18).
   if (whitelisted.kind === "grep") {
     assertGrepTargetsInsideCheckout(args, cwd);
     assertGrepTargetIsFile(args, cwd); // R-12: same placement, same reason — a refusal, not an outcome
@@ -4206,12 +4203,10 @@ export function execWhitelistedProof(
       return cacheAwareProofResult(whitelisted, outcome);
     }
     if (unfinished !== undefined) return recordFailure(0, `${stdout}\n${unfinished}`, "", false);
-    // W1-T3208: the compiled pattern/path name the self-declaration line to exclude; a returned path confirms the
-    // dialect shape and that `args[2]` is the pattern.
+    // A parsed path confirms the dialect and identifies the declaration to exclude using `args[2]` (W1-T3208).
     const dialectPath = dialectGrepTargetPath(whitelisted);
     if (whitelisted.kind === "grep" && whitelisted.absent === true && dialectPath !== undefined) {
-      // W1-T15604: `grep-absent:` — exit 0 means the pattern IS in the file. A plan shard's own declaration line is
-      // excluded exactly as for `grep:`, or such a proof could never pass.
+      // Exclude the shard's declaration from both grep dialects so `grep-absent:` can pass (W1-T15604).
       whitelisted.matchedLines = dialectGrepSelfLineFilteringApplies(dialectPath)
         ? dialectGrepMatchedLinesExcludingSelfLine(whitelisted.args[2]!, dialectPath, stdout)
         : dialectGrepOutputLines(stdout);
@@ -4239,8 +4234,7 @@ export function execWhitelistedProof(
     }
     if (err.code === "ETIMEDOUT") throw err; // ⇒ exec_error: ran out of time, concluded nothing
     if (typeof err.status !== "number") throw err; // killed by signal (timeout) / spawn error (ENOENT, …) ⇒ exec_error
-    // grep exit 2 means it could not even LOOK — a renamed or missing target, a read error — distinct from exit 1's
-    // "looked, found nothing" (W1-T219, recon R-13(iv)). Only the latter is evidence of absence.
+    // Only grep exit 1 proves absence. Exit 2 means it could not read the target (W1-T219, recon R-13(iv)).
     if (whitelisted.kind === "grep" && err.status === 2) throw err;
     // W1-T15604: exit 1 is "looked, found nothing" — the one outcome that PASSES a `grep-absent:` proof.
     if (whitelisted.kind === "grep" && whitelisted.absent === true) {
@@ -4248,8 +4242,7 @@ export function execWhitelistedProof(
       whitelisted.matchedLines = [];
       return cacheAwareProofResult(whitelisted, "pass");
     }
-    // A clean nonzero exit. For a name-filtered proof this does NOT necessarily mean OUR named test failed — read the
-    // TAP stream node still attaches to the error rather than trusting the code.
+    // For name filters, inspect the error's TAP because a nonzero exit cannot identify which test failed.
     const { stdout } = splitProofOutput(args, outputText(err.stdout));
     const stderr = outputText(err.stderr);
     checkPerTestTimeout(stdout);
@@ -4267,8 +4260,7 @@ export function execWhitelistedProof(
       if (outcome === "no-match") recordZeroMatch(whitelisted, titleHeld, stdout, stderr);
       return outcome === "fail" ? recordFailure(err.status, stdout, stderr) : cacheAwareProofResult(whitelisted, outcome);
     }
-    // A pure-path proof whose every `not ok` names the file itself never executed (W1-T1077); an absent file falls
-    // through to `"fail"`.
+    // File wrappers alone mean a path proof never executed. Missing files still fall through to failure (W1-T1077).
     if (whitelisted.kind === "test" && !whitelisted.nameFiltered) {
       // Check for a missing summary before wrapper names. #3719 misread unfinished test/retro-marker-atomic.test.ts
       // as `executed_fail` (W1-T2740). Raising `proofTimeoutMs` only delays the misclassification.
@@ -4768,8 +4760,7 @@ export function vitestNameFilteredOutcome(stdout: string, stderr = ""): ProofRes
       );
     }
     if (wrappersCouldNotLoad(failedWrappers, topLevelSeen, stdout, stderr)) return "cannot-load";
-    // Every selected leaf reported `# SKIP` (Vitest's all-skipped zero-exit trap) or none ran at all,
-    // on a run that COMPLETED. Neither is a passing observation — no-match, not a silent pass.
+    // A completed run with no active leaf is a no-match even when Vitest exits zero for an all-skipped selection.
     return "no-match";
   }
   return anyRealFailure ? "fail" : "pass";
@@ -4865,8 +4856,7 @@ export function materialiseBaseProofBlobs(
     try {
       contents = showBlob(baseRev, repoRelPath);
     } catch (e) {
-      // ABSENT AT BASE (forward reference) — the healthy case: leave it out, grep then finds nothing, and the proof
-      // correctly reads as discriminating.
+      // Omit absent forward references so base grep finds nothing and the proof discriminates.
       if (baseBlobErrorIsAbsence(e)) continue;
       // THE READ ITSELF BROKE. Nothing can be concluded about the base for this path.
       unreadable.push(repoRelPath);
@@ -4876,8 +4866,7 @@ export function materialiseBaseProofBlobs(
       writeBlob(repoRelPath, contents);
       written++;
     } catch {
-      // The blob read fine but never reached the base tree, so the base grep would be just as
-      // uninformative as a failed read — same fact, same honest outcome.
+      // A blob that never reached the base tree leaves base grep as inconclusive as a failed read.
       unreadable.push(repoRelPath);
     }
   }
@@ -4926,15 +4915,12 @@ function classifyBaseProofOutcome(
   if (whitelisted.fileState && baseIsCheckout !== true) return "base_unknown";
   const target = grepProofTargetPath(whitelisted);
   if (target !== undefined && baseUnreadablePaths?.has(target)) return "base_unreadable";
-  // (W1-T3190) A grep on a file this diff adds discriminates by construction; grepping W1-T3098's copy would grade
-  // it weakest. Unit tests still run the copy.
+  // Added files make grep discriminate by construction (W1-T3190). Only unit tests use the W1-T3098 copy.
   if (!whitelisted.fileState && whitelisted.kind === "grep" && target !== undefined && addedTestFiles?.has(target)) return "discriminates";
-  // (R-11) Without a real base checkout `node --test` exits 1 with no output and would read as discriminating.
-  // Fails closed.
+  // Require a real base checkout because Node's silent exit 1 would falsely imply discrimination (R-11).
   if (whitelisted.kind === "test" && baseIsCheckout !== true) return "base_unknown";
   try {
-    // Only a completed non-pass discriminates; spawn errors, timeouts and `PureProof…Error` throw and become
-    // `base_unknown`.
+    // Only a completed non-pass discriminates. Spawn errors, timeouts and `PureProof…Error` become `base_unknown`.
     const outcome = exec(whitelisted, baseCwd);
     return outcome === "pass" ? "stale" : "discriminates";
   } catch (e) {
@@ -4959,8 +4945,7 @@ export function preexistingProofHits(
   addedTestFiles?: ReadonlySet<string>,
 ): boolean {
   if (baseCwd === undefined) return false;
-  // Only `"stale"` is a hit, so an unreadable base blob answers `false` here exactly like every other non-stale
-  // outcome — this guard never manufactures a false positive (W1-T460 changed WHICH outcome is reported, not that).
+  // Only `"stale"` is a hit. Unreadable blobs retain their own outcome without triggering the guard (W1-T460).
   return classifyBaseProofOutcome(whitelisted, exec, baseCwd, baseUnreadablePaths, baseIsCheckout, addedTestFiles) === "stale";
 }
 
@@ -5111,8 +5096,7 @@ export function judgeCriterion(
     });
   }
 
-  // R-15: `floorTokens` is ALWAYS `reportTokens`. No arm lets the floor read the criterion it is judging — that is
-  // what made coverage 1.0 by construction. Only the KEYWORD side varies, and both alternatives are the criterion's.
+  // Both keyword arms score report tokens. Scoring the criterion against itself made coverage 1.0 by construction (R-15).
   const kws = floorKeywords === "claim" ? proofKeywords(criterion.claim) : proofKeywords(criterion.proof);
   const floorTokens = reportTokens;
 
@@ -5120,8 +5104,7 @@ export function judgeCriterion(
   let met: boolean;
   let reason: string;
   if (kws.length === 0) {
-    // A proof of only short, stopword or numeric tokens has no anchor, so it is UNMET, not met (W1-T219, R-13(ii);
-    // W1-T119 precedent). Only real whitelisted execution can rescue it.
+    // Short words, stopwords and numbers leave no anchor. Only execution can rescue the unmet floor (W1-T219, R-13(ii), W1-T119).
     met = false;
     reason =
       `proof unmet: INDETERMINATE — no mechanical anchors in ${floorKeywords} text to check the report ` +
@@ -5129,11 +5112,9 @@ export function judgeCriterion(
   } else {
     const covered = kws.filter((k) => floorTokens.has(k));
     const coverage = covered.length / kws.length;
-    // R-15: this rule is no longer gated on the arm. Both arms score against the report, so a report that is NOT the
-    // body cannot substantiate either — the W1-T1100 refusal below applies to a claim-keyword floor for the same reason.
+    // Both keyword arms require the actual PR body for evidence (R-15, W1-T1100).
     if (reportSubstituted) {
-      // A substitute report never substantiates, in either coverage direction (W1-T1100; #2395 fail-open). Rest on
-      // executed proofs.
+      // With a substitute report, rely on executed proofs in either coverage arm (W1-T1100, #2395).
       met = false;
       // `met` is false in every branch; only the wording differs and must not imply a fetch failed.
       const withheld = `so keyword coverage (${covered.length}/${kws.length} ${floorKeywords} keywords) is withheld as substantiation`;
@@ -5167,8 +5148,7 @@ export function judgeCriterion(
   let loadError: string | undefined;
   let proofFailureOutput: string | undefined;
   let failureTail: string | undefined;
-  // W1-DH: WHY a criterion did not execute. `proof_exec: "not_executable"` alone conflates a proof that never PARSED
-  // with one that parsed and named nothing, and a CAPPED 0/N looked identical either way.
+  // Distinguish parse failures from missing targets even when both show a capped 0/N (W1-DH).
   let proofSkip: ProofSkipReason | undefined;
   // W1-T11132: the host load around a proof that did not pass, so a re-review can tell "failed under load" apart.
   let proofLoad: ProofLoadRecord | undefined;
@@ -5189,8 +5169,7 @@ export function judgeCriterion(
           /^tests\//.test(file) && /\.(?:test|spec)\.[cm]?[jt]sx?$/.test(file));
       }
       proofSkip = undefined;
-      // An exact head-absent path declared by this filing is a forward reference only on plan-only diffs (W1-T3232).
-      // On a build head it is unbuilt work (W1-T2737 iv).
+      // A declared head-absent path is a forward reference for filings (W1-T3232) and unbuilt work for builds (W1-T2737 iv).
       const filingScopeHead = execCtx.planOnlyDiff === true;
       const declaredProofTarget = execCtx.forwardReferenceFiles?.has(whitelisted.label) === true;
       const foreignBuildTest = whitelisted.kind === "test" && execCtx.filingBuildRepositoryDiffers === true;
@@ -5249,8 +5228,7 @@ export function judgeCriterion(
                 `but every executor-returned matching line is a comment; non-discriminating, ` +
                 `positive override withdrawn, keyword floor applied`;
             } else {
-              // W1-T273 (grep) / W1-T362 (extended to `unit test:`): re-run the SAME whitelisted check against the PR's
-              // merge-base — one execution answers both "is this stale" and, if not, why not.
+              // Rerun the same proof at the merge base to classify staleness and its reason (grep W1-T273, tests W1-T362).
               let missingExportNote: string | undefined;
               const baseOutcome =
                 execCtx.baseCwd !== undefined
@@ -5263,8 +5241,7 @@ export function judgeCriterion(
                 proofExec = "base_unreadable";
                 reason += " — NOTE: the tracked-file check could not compare the merge-base tree";
               } else if (baseOutcome === "base_unreadable") {
-                // Base blob never arrived, so the head pass proves no discrimination (W1-T460). Fall back to the
-                // floor; not a failure.
+                // A missing base blob leaves discrimination unknown. Fall back to the floor (W1-T460).
                 proofExec = "base_unreadable";
                 reason =
                   `${reason} — NOTE: proof PASSED on the PR head ` +
@@ -5272,8 +5249,7 @@ export function judgeCriterion(
                   `merge-base staleness check never ran for THIS proof (the base tree itself exists and ` +
                   `other proofs were checked against it); positive override withdrawn, keyword floor applied`;
               } else if (baseOutcome === "stale" && staleProofIsSelfPath(whitelisted, execCtx.forwardReferenceFiles)) {
-                // (W1-T1071) A stale self-path grep on a plan shard, with a real declared path besides: it could
-                // not discriminate once the filing merged.
+                // A shard's self-path grep cannot discriminate once its filing lands (W1-T1071).
                 proofExec = "stale_self_path";
                 met = false;
                 reason =
@@ -5283,8 +5259,7 @@ export function judgeCriterion(
                   `that BUILDS it; rewrite this proof to name the behaviour this diff builds, not the plan ` +
                   `text that filed it`;
               } else if (baseOutcome === "stale") {
-                // Also passes at merge-base ({@link classifyBaseProofOutcome}): withdraw the override;
-                // `met`/`reason` untouched.
+                // A base pass withdraws the override while preserving the floor's `met` and `reason` ({@link classifyBaseProofOutcome}).
                 proofExec = "executed_stale";
                 reason =
                   `${reason} — NOTE: proof also matches the PR's merge-base ` +
@@ -5315,9 +5290,8 @@ export function judgeCriterion(
             }
           } else if (outcome === "no-match") {
             failureTail = whitelisted.failureTail;
-            // Zero tests matched: a prose paraphrase ({@link readsAsScenarioNarrative}) or test theater
-            // (W1-T161/#349), told apart by shape. W1-T4003: plan-only grep forward reference, bound to
-            // `grepForwardReferenceTarget` so implementation heads fail closed.
+            // Use title shape to distinguish prose from fabricated tests ({@link readsAsScenarioNarrative}, W1-T161/#349).
+            // Require `grepForwardReferenceTarget` for the filing exception so builds fail closed (W1-T4003).
             if (grepForwardReferenceTarget !== undefined) {
               proofExec = "not_yet_built";
               proofSkip = "forward-reference";
@@ -5342,8 +5316,7 @@ export function judgeCriterion(
               proofSkip = "prose-no-match";
               reason = `${reason} — NOTE: proof names no matching test (0 tests matched '${whitelisted.label}'); not executed, keyword floor applied`;
             } else {
-              // W1-T72's test-theater guard, PRESERVED: the body reads as a bare, concrete test NAME rather than
-              // prose, and matches nothing on the head. A fabricated test name is theater and must FAIL.
+              // A concrete test title that matches nothing at head fails the test-theater guard (W1-T72).
               proofExec = "executed_fail";
               met = false;
               reason = `proof names a specific test that does not exist on the PR head (0 tests matched '${whitelisted.label}') — test theater, not executed`;
@@ -5365,8 +5338,7 @@ export function judgeCriterion(
             hostedCiPassedProofFiles(whitelisted, execCtx) &&
             whitelisted.cancellationOnly === true && loadRoseDuring(proofLoad)
           ) {
-            // W1-T15302: a run that only TIMED OUT while load and CPU pressure both rose concluded nothing, however low it
-            // started; an assertion failure still falls to the arm below.
+            // Rising load and CPU pressure leave a timeout inconclusive at any start load. Assertion failures still count (W1-T15302).
             inconclusiveUnderLoad(risingLoadTimeoutReason);
           } else if (
             hostedCiPassedProofFiles(whitelisted, execCtx) &&
@@ -5400,8 +5372,7 @@ export function judgeCriterion(
             proofSkip = "cwd-missing";
             reason = `${reason} — NOTE: ${e.message}; not executed, keyword floor applied`;
           } else if (e instanceof ProofSandboxUnavailableError && e.startFailure !== undefined) {
-            // W1-T15100: the start check failed again on its re-run; the proof's code never ran, whatever its kind. Not a
-            // load verdict, and never the keyword floor: a `grep:` proof is held and re-run exactly like a `unit test:`.
+            // A repeated start-check failure bypasses load and keyword grading. Hold and retry either proof dialect (W1-T15100).
             proofExec = "sandbox_start_failed";
             proofSkip = "runner-absent";
             startFailure = e.startFailure;
@@ -5447,8 +5418,7 @@ export function judgeCriterion(
             reason = `${reason} — NOTE: proof (${whitelisted.kind}: ${whitelisted.label}) could not start: ${e.message}; ` +
               "not executed, keyword floor applied";
           } else if (e instanceof PureProofIncompleteRunError) {
-            // W1-T2740, the same rule as the sibling arm: record the DISCRIMINATOR, never the stream. The bounded
-            // fact is that node's completion signal is absent after N real results.
+            // Record the missing completion signal and observed result count without retaining the TAP stream (W1-T2740).
             proofSkip = "incomplete-run";
             inconclusiveUnderLoad(
               `reported ${e.run.completedResults} passing subtest(s) and then stopped before node's trailing summary ` +
@@ -5462,8 +5432,7 @@ export function judgeCriterion(
             const priorStart = execCtx.priorInconclusiveStartLoad1;
             const cause = proofRunEndCause(e, whitelisted, defaultProofTimeoutMs());
             if (priorStart !== undefined && typeof ranAt === "number" && ranAt <= priorStart) {
-              // W1-T13945 rung 3: a second attempt that started at or below the prior attempt's load and still could not
-              // complete is not load-attributed again — the proof itself is slow or broken, so the review fails.
+              // A second incomplete attempt at the same or lower start load fails review (W1-T13945 rung 3).
               proofExec = "exec_error";
               proofSkip = "exec-error";
               met = false;
@@ -5482,8 +5451,7 @@ export function judgeCriterion(
         }
       }
     } else if (isMalformedDialectProof(criterion.proof)) {
-      // W1-T305: a proof declaring a dialect label (`grep:`/`unit test:`) that still failed to parse is an AUTHORING
-      // ERROR, never silently the same bucket as a proof that read as ordinary prose from the start.
+      // An unparseable labeled proof is an authoring error distinct from ordinary prose (W1-T305).
       const grepRefusal = explainGrepProofRefusal(criterion.proof, readGrepTargetKind);
       if (grepRefusal && parseWhitelistedProof(criterion.proof, execCtx.target)?.kind === "grep") {
         // Dotted non-files previously reached the executor and produced this outcome.
@@ -5510,8 +5478,7 @@ export function judgeCriterion(
 
   if (resolutionNote !== undefined) reason = `${reason} — NOTE: ${resolutionNote}`;
 
-  // W1-T178 (verdict stability): capture the DETERMINISTIC floor's own verdict — keyword coverage, overridden by
-  // whitelisted execution where applicable — BEFORE the semantic layer below can downgrade it.
+  // Capture the floor after proof execution and before semantic downgrades for verdict stability (W1-T178).
   const floorMet = met;
 
   // Semantic only downgrades. W1-T2263: append to the floor's `reason`, never replace it.
@@ -12654,8 +12621,7 @@ export function detectInstrumentEntanglement(
   ]);
   const effectiveInstrumentPaths = subtracted.size === 0 ? instrumentPaths : instrumentPaths.filter((f) => !subtracted.has(f));
   const subtractedSrc = new Set(registration.srcs);
-  // W1-T3272: keep CENSUS_REGISTRATION_PATH on the src side. Stripping it let weakened instruments through.
-  // Instrument-side carve-outs handle legitimate cases (same results across 23 suites).
+  // Keep CENSUS_REGISTRATION_PATH on the source side so weakened instruments still trip the gate (W1-T3272).
   const pathOnlyRegistrySrcs =
     diff === undefined &&
     instrumentPaths.length > 0 &&
@@ -12698,8 +12664,7 @@ const STATED_REASON_RE = /\bno\s+docs?\s+(?:change|update)\b[^.\n]{0,6}(?:becaus
 export function checkDocsAwareness(diff: string, report?: string): RubricItemResult {
   const files = changedFiles(walkDiff(diff));
   const rawSurfaceTouched = files.filter((f) => USER_VISIBLE_SURFACE_RE.test(f));
-  // A generated ledger on the instrument surface has nothing user-visible to document (W1-T2547,
-  // GENERATED_LEDGER_CLASSES). Subtracted here only.
+  // Excuse generated ledgers here only because they have no user-visible changes to document (W1-T2547, GENERATED_LEDGER_CLASSES).
   const ledgerTouched = rawSurfaceTouched.filter((f) => isCompanionPath(f, GENERATED_LEDGER_CLASSES));
   const surfaceTouched = rawSurfaceTouched.filter((f) => !isCompanionPath(f, GENERATED_LEDGER_CLASSES));
   if (surfaceTouched.length === 0) {
@@ -12901,8 +12866,7 @@ function planTasksCriterionFieldLines(lines: DiffLine[], kind: "add" | "del"): D
     const rawIndent = /^(\s*)(-\s+)?/.exec(l.text);
     const indent = (rawIndent?.[1]?.length ?? 0) + (rawIndent?.[2]?.length ?? 0);
 
-    // Still inside a previously-opened block scalar's continuation — classify by its OWNER and never reinterpret this
-    // line as a fresh field header, however "key:"-shaped its content looks (a `grep:` proof line is this shape).
+    // Classify a block scalar's continuation by its owning field even when it resembles a header, as `grep:` does.
     if (openScalar !== null && indent > openScalar.indent) {
       if (l.kind === kind && l.text.trim() !== "" && criterionFieldNames.has(openScalar.name)) {
         out.push(l);
@@ -12923,8 +12887,7 @@ function planTasksCriterionFieldLines(lines: DiffLine[], kind: "add" | "del"): D
       continue;
     }
 
-    // Neither a field header nor a tracked scalar's continuation — the owning field header must
-    // sit outside this diff's hunk context. Fail closed under a KNOWN acceptance: block only.
+    // Under a known acceptance block, refuse edits whose owning field header falls outside the hunk.
     if (acceptanceIndent !== null && indent > acceptanceIndent && l.text.trim() !== "" && l.kind === kind) {
       out.push(l);
     }
@@ -12961,8 +12924,7 @@ export function checkSatisfiedByGuard(diff: string, meta: RubricPrMeta = {}): Ru
     "plan/tasks.yaml's (or a plan/tasks.d/ shard's) acceptance criteria were added/edited (an added " +
     "claim/proof/satisfied_by/kind field — including a whole new criterion appended after the existing ones — " +
     "or an edited/removed one)";
-  // Full remedy (failSummary is cut at 140): split the filing AND name each criterion's proof; splitting alone was
-  // refused (#3626, #3631, #3636, #3669).
+  // The full remedy exceeds failSummary's 140 characters. Split the filing and name each proof (#3626, #3631, #3636, #3669).
   const remedy =
     "REMEDY: file the shard in its own plan-only PR (no src/ or test/ file in that diff), then build " +
     "it in a second PR. In the filing PR's body, substantiate each criterion by NAMING the proof that " +
@@ -13091,8 +13053,7 @@ export function reviewerOutcome(opts: {
   /** W1-T14156: the caller chose a deterministic-only review (spawnReviewer false). */
   deterministicMode?: boolean;
 }): string {
-  // Checked BEFORE `attempted` so the plan-only skip is never reported as the generic
-  // "never dispatched" case it would otherwise be indistinguishable from.
+  // Check the filing skip before `attempted` so it gets its own outcome instead of "never dispatched".
   if (opts.planOnlySkip) return "not_attempted_plan_only";
   if (opts.recordNotesSkip) return RECORD_NOTES_REVIEWER_OUTCOME;
   if (opts.deterministicMode) return "not_attempted_deterministic_mode";
@@ -13534,8 +13495,7 @@ export function holdReviewHead(pr: { prUrl: string; headSha: string }, scope?: R
   let released = false;
   return () => {
     if (released) return;
-    // End the record in place before removing it, so a denied unlink still reads as ended. Release throws only if
-    // neither lands.
+    // Mark the record ended before unlinking. Either operation is enough to end the hold.
     const sharedRemaining = path === undefined ? undefined : sharedReviewHeadHolds.get(path)! - 1;
     if (path !== undefined && sharedRemaining === 0) endReviewHeadHoldRecord(path, io);
     released = true;
@@ -14281,8 +14241,7 @@ export async function postReviewStatusGuarded(
         }
       };
       let history = await readHistoryOnce();
-      // The default history reader converts GitHub errors into `unreadable`; inspect that result as well as injected
-      // readers that throw, so a 401 cannot bypass the one renewal and retry.
+      // A 401 gets one renewal and retry whether the default reader returns `unreadable` or an injected reader throws.
       if (history.kind === "unreadable" && history.unauthorized) {
         const renewed = await (opts.renewToken ?? (() => renewReviewPublisherToken({ force: true })))();
         if (renewed === "not_held" || renewed === "token_unrenewable") {
@@ -14907,8 +14866,7 @@ async function publishReviewStatusLocked(opts: PostReviewStatusGuardedOpts, held
         !/^remudero-review: cannot-evaluate — promise harvest (?:unavailable:|corpus is unreadable)/.test(opts.description) && opts.prUrl &&
         (!ownSocketRefusal || repeatedSocketRefusal) && (!promiseSourceUnavailable || priorPromiseSourceRetry) &&
         !lines.some((line) => line.step === "review.cannot_evaluate_escalated" && line.task_id === opts.taskId && line.head_sha === opts.sha)) {
-      // escalate.ts's functions are injected (a computed import() isn't bundled); unwired, escalation is skipped
-      // and pending stands.
+      // Inject the escalate.ts functions because computed imports escape bundling. Without them, pending stands.
       const escalate = opts.cannotEvaluateEscalation;
       // W1-T15030: awaited, so an escalation that renews a refused token lands before this post returns.
       const issueUrl = escalate && await escalate({
@@ -15860,8 +15818,7 @@ export async function postReviewPending(opts: PostReviewPendingOpts): Promise<Po
       head_sha: opts.sha,
       owner_pid: ownerIdentity.pid,
       owner_started_at: ownerIdentity.startedAt,
-      // W1-T15111: marked only when this process holds the head and its record now sits beside this ledger. A marked
-      // claim is live exactly while a live record exists; an unmarked one keeps W1-T15005's owner-pid rule.
+      // Mark local holds recorded beside this ledger. Their liveness follows that record (W1-T15111). Other holds use the owner PID (W1-T15005).
       ...(headHoldAnchored ? { head_hold: true } : opts.requeueOnly ? { head_hold: false } : {}),
       ...(opts.prUrl !== undefined ? { pr_url: opts.prUrl } : {}),
       ...(opts.reviewInputDigest !== undefined ? { review_input_digest: opts.reviewInputDigest } : {}),
