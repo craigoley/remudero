@@ -1352,6 +1352,8 @@
     "ci_judge.verdicts_unreadable": "PR-unfiled ci-judge reuse: a diagnostic that the verdicts file could not be read, so the pass judged afresh; it is rewritten on the same pass, and nothing re-reads the row.",
     "claude.sign_in_raised": "W1-T19822: an audit row that a Claude sign-in's warning or loss was raised, with its stage, end date and issue; the note beside the store decides whether to raise it again, so no code re-reads the row.",
     "claude.sign_in_watch_failed": "W1-T19822: a diagnostic that the sign-in watch could not read the store, or could not deliver or close an issue; the next look tries again, so nothing re-reads the row.",
+    "clone_integrity.page_close_failed": "W1-T20820: an audit row naming why a missing-object page could not be closed; the issue stays open and the saved scan governs whether another scan is due, so nothing decides from this row.",
+    "clone_integrity.page_closed": "W1-T20820: an audit receipt naming the store and missing-object page closed after a clean scan; the issue carries its closure and the scan file governs future scans, so nothing decides from this row.",
     "clone_integrity.scanned": "W1-T20453: how long the scan of a Git object store took and what it read; builds decide from the scan file, not this row.",
     "compiled_sources.fill_failed": "W1-T18484: names the engine tree whose compiled sources could not be stored, and why. The store keeps what it held and proofs compile the rest themselves, so nothing decides on the row.",
     "compiled_sources.filled": "W1-T18484: how many sources one pass compiled, kept and dropped. Operators read it to see that the store follows main; proofs read the store itself.",
