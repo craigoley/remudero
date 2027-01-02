@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -33,13 +33,26 @@ function repo(root: string, origin: string) {
   return dir;
 }
 
+// The guard falls back to a gh at a fixed host path, and a host may have one, so
+// the missing-gh tests source a copy whose fallback paths name nothing.
+function guardWithoutFallbacks(root: string) {
+  let text = readFileSync(guard, "utf8");
+  for (const p of fallbacks) {
+    assert.ok(text.includes(p), `the guard no longer names ${p}`);
+    text = text.split(p).join(join(root, "no-such-gh"));
+  }
+  const copy = join(root, "guard.sh");
+  writeFileSync(copy, text);
+  return copy;
+}
+
 // Sources the guard with a PATH holding only git and date, then runs `body`.
-function run(t: TestContext, origin: string, body: (dir: string) => string) {
+function run(t: TestContext, origin: string, body: (dir: string) => string, noGh = false) {
   const { root, bin } = tools("git", "date");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const dir = repo(root, origin);
   const bash = ["/usr/bin/bash", "/bin/bash"].find((p) => existsSync(p)) ?? "bash";
-  const r = spawnSync(bash, ["-c", `source "${guard}"; ${body(dir)}`], {
+  const r = spawnSync(bash, ["-c", `source "${noGh ? guardWithoutFallbacks(root) : guard}"; ${body(dir)}`], {
     encoding: "utf8", timeout: 30_000,
     env: { PATH: bin, HOME: root, ...quiet },
   });
@@ -47,20 +60,18 @@ function run(t: TestContext, origin: string, body: (dir: string) => string) {
   return r;
 }
 
-const ghHost = fallbacks.find((p) => existsSync(p));
-const skip = ghHost ? `${ghHost} exists on this host, and the guard falls back to it` : false;
 const github = "https://github.com/craigoley/remudero.git";
 
-test("W1-T20801 criterion 1: a missing gh is named on stderr and prints nothing to stdout", { skip }, (t) => {
-  const r = run(t, github, (d) => `rmd_gh_commit_pulls "${d}" ${commit} length`);
+test("W1-T20801 criterion 1: a missing gh is named on stderr and prints nothing to stdout", (t) => {
+  const r = run(t, github, (d) => `rmd_gh_commit_pulls "${d}" ${commit} length`, true);
   assert.equal(r.status, 1);
   assert.equal(r.stdout, "");
   assert.equal(r.stderr, "rmd: gh not found; GitHub cannot say which pull requests hold this commit\n");
 });
 
-test("W1-T20801 criterion 2: with gh absent both publication answers are nonzero", { skip }, (t) => {
+test("W1-T20801 criterion 2: with gh absent both publication answers are nonzero", (t) => {
   const r = run(t, github, (d) =>
-    `rmd_commit_pulls_finished "${d}" ${commit}; echo "finished=$?"; rmd_commit_on_github "${d}" ${commit}; echo "on-github=$?"`);
+    `rmd_commit_pulls_finished "${d}" ${commit}; echo "finished=$?"; rmd_commit_on_github "${d}" ${commit}; echo "on-github=$?"`, true);
   assert.equal(r.status, 0, r.stderr);
   assert.match(r.stdout, /^finished=[1-9][0-9]*$/m);
   assert.match(r.stdout, /^on-github=[1-9][0-9]*$/m);
