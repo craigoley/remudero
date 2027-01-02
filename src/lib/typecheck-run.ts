@@ -246,7 +246,7 @@ export function typecheckAdmissionPeak(root: string, warm: boolean): number {
 function staticLease(admission: StaticAdmission): TestSlotLease {
   return {
     outcome: admission.outcome === "wait_bound_exceeded" ? "wait_bound_exceeded" : "acquired", executionAllowed: admission.executionAllowed,
-    concurrency: 1, waitedMs: admission.waitedMs, note: admission.note, refresh: () => {}, release: () => admission.release(),
+    concurrency: 1, waitedMs: admission.waitedMs, waitedOn: admission.waitedOn, note: admission.note, refresh: () => {}, release: () => admission.release(),
   };
 }
 
@@ -423,7 +423,7 @@ function runHeldTypecheck(
       return status;
     } finally {
       recordTypecheckPeak(typecheckPeakWriter(root), "npm", !cold, inParts ? combinedObservation(observations) : observations[0], "",
-        slot.waitedMs, prepared.passes.length);
+        slot.waitedMs, prepared.passes.length, slot.waitedOn);
     }
   } finally {
     slot?.release();

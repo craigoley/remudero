@@ -80,7 +80,7 @@ import {
   recordTypecheckPeak, seedFromCanonical, takeTypecheckObservation, TYPECHECK_BUILDINFO_NAME,
   typecheckEnv, typecheckPeakBytes, watchTypecheckReuse, type TypecheckObservation, type TypecheckPeakRow,
 } from "./typecheck-buildinfo.js";
-import { acquireTestSlotAsync, admitStaticWorkAsync, defaultTestSlots, readHostLoad, readMemoryHeadroom, testRunConcurrency, TEST_SLOT_DIR_ENV, TEST_SLOTS_ENV } from "./test-slot.js";
+import { acquireTestSlotAsync, admitStaticWorkAsync, defaultTestSlots, readHostLoad, readMemoryHeadroom, testRunConcurrency, TEST_SLOT_DIR_ENV, TEST_SLOTS_ENV, type StaticWaitCauses } from "./test-slot.js";
 import { selectFromRoutingPool, type RoutingPoolDecision, type RoutingPoolRequest, type RoutingPoolSnapshot } from "./model-pool.js";
 import {
   spawnDetachedGroup,
@@ -6971,7 +6971,7 @@ export async function executeOpenWeightTool(
           recordTypecheckPeak(row => {
             appendLedger(ledgerPathFor(ledger.config), { run_id: ledger.runId ?? "unattributed", task_id: ledger.taskId ?? "HARNESS", ...row });
             keepTypecheckWarmPeak(ledgerPathFor(ledger.config), row);
-          }, "bwrap", warm, observation, `${compilerOutput}\n${compilerStderr}`, slot?.waitedMs);
+          }, "bwrap", warm, observation, `${compilerOutput}\n${compilerStderr}`, slot?.waitedMs, 1, slot?.waitedOn);
         }
         slot?.release();
       }
@@ -7955,10 +7955,20 @@ function codexWorkerExit(code: number | null, signal: NodeJS.Signals | null | un
   return { kind: "unobserved" };
 }
 
+/** The known causes that hold a plain count of milliseconds; anything else in the relayed object is dropped. */
+function relayedWaitCauses(raw: unknown): { waited_on?: StaticWaitCauses } {
+  const given = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+  const known = (["memory", "suites", "checks", "cpu"] as const).flatMap((cause) => {
+    const ms = given[cause];
+    return typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0 ? [[cause, ms] as const] : [];
+  });
+  return known.length === 0 ? {} : { waited_on: Object.fromEntries(known) };
+}
+
 /** Only the typed observation crosses from completed command output into the host ledger. */
 export function readRelayedTypecheckPeaks(output: string): TypecheckPeakRow[] {
   const rows: TypecheckPeakRow[] = [];
-  for (const match of output.matchAll(/^rmd-typecheck-peak:(\{[^\r\n]{1,280}\})\r?$/gm)) {
+  for (const match of output.matchAll(/^rmd-typecheck-peak:(\{[^\r\n]{1,400}\})\r?$/gm)) {
     let row: Partial<TypecheckPeakRow> | null;
     try {
       row = JSON.parse(match[1]!);
@@ -7975,6 +7985,7 @@ export function readRelayedTypecheckPeaks(output: string): TypecheckPeakRow[] {
       ...(typeof row.rechecked_files === "number" && row.rechecked_files >= 0 && Number.isSafeInteger(row.rechecked_files)
         ? { rechecked_files: row.rechecked_files } : {}),
       ...(typeof row.waited_ms === "number" && row.waited_ms >= 0 && Number.isSafeInteger(row.waited_ms) ? { waited_ms: row.waited_ms } : {}),
+      ...relayedWaitCauses(row.waited_on),
       ...(typeof row.changed_files === "number" && row.changed_files >= 0 && Number.isSafeInteger(row.changed_files)
         ? { changed_files: row.changed_files } : {}),
       ...(typeof row.reuse_lost === "string" && /^(?:settings|globals|packages):[\w@./-]{1,40}$/.test(row.reuse_lost)
@@ -8010,7 +8021,7 @@ async function spawnCodexWorkerInPrivateTemp(
         peak: typeof row.peak_rss_bytes === "number" ? row.peak_rss_bytes : undefined,
         rechecked: row.rechecked_files,
         ...(row.changed_files === undefined ? {} : { reuse: { changed: row.changed_files, lost: row.reuse_lost } }),
-      }, "", row.waited_ms);
+      }, "", row.waited_ms, 1, row.waited_on);
     }
   },
     (text, tsMs) => args.streamObserver?.({ kind: "message", tsMs, text }),
