@@ -895,6 +895,9 @@ case "$CONSUMER_EVERY" in ''|*[!0-9]*|0) CONSUMER_EVERY=6 ;; esac
 CONSUMER_WALK_BUDGET_S="${RMD_CONSUMER_WALK_BUDGET_S:-120}"
 case "$CONSUMER_WALK_BUDGET_S" in ''|*[!0-9]*|0) CONSUMER_WALK_BUDGET_S=120 ;; esac
 CONSUMER_WALK_CUT=""
+CONSUMER_RESUME=""
+CONSUMER_WALK_STARTED=""
+CONSUMER_RETRY=""
 BEAT_N_FILE="${RMD_ROOT}/state/heartbeat-count.txt"
 BEAT_N=0
 if [ -r "$BEAT_N_FILE" ]; then BEAT_N="$(head -n 1 "$BEAT_N_FILE" 2>/dev/null)"; fi
@@ -915,6 +918,21 @@ du_idle() {
   [ "$left" -gt 0 ] || return 124
   command -v timeout >/dev/null 2>&1 || left=""
   if command -v ionice >/dev/null 2>&1; then ${left:+timeout "$left"} ionice -c3 -t nice -n 19 du -sk "$@"; else ${left:+timeout "$left"} nice -n 19 du -sk "$@"; fi
+}
+# A walk that ran out of time goes on at the next measuring beat with the names it had cut, and keeps the sizes it has.
+# Before, every walk began again at the first name and ran out at the same place, so on 2027-01-02 the folders at the
+# end were never measured. The first name of a beat has the whole budget: if even that cuts it, it waits for the next walk.
+consumer_due() {
+  case ",${CONSUMER_RESUME}," in ,,|*",$1,"*) return 0 ;; esac
+  local kept
+  kept="$(last_consumer_sizes | grep -E "^consumer_${2:-$1}_(kb|device|unread)=")" || return 1
+  CONSUMER_LINES="${CONSUMER_LINES}
+${kept}"
+  return 1
+}
+consumer_cut() {
+  CONSUMER_WALK_CUT="${CONSUMER_WALK_CUT:+${CONSUMER_WALK_CUT},}$1"
+  [ -z "$CONSUMER_WALK_STARTED" ] || CONSUMER_RETRY="${CONSUMER_RETRY:+${CONSUMER_RETRY},}$1"
 }
 # One total over "$@" in DU_KB. A file that vanished during the walk is no error: a folder in use always has some, and
 # du exits 1 for them, so the live state folder read unknown on 2026-12-31 while it held most of a filling disk.
@@ -940,6 +958,7 @@ du_total() {
 }
 consumer_kb() {
   local name="$1" total=0 seen=0 why="" p kb device devices="" paths=""
+  consumer_due "$name" || return 0
   shift
   for p in "$@"; do
     case "$p" in *'*'*) continue ;; esac
@@ -963,7 +982,8 @@ ${p}"
 ${device}"
   done
   if [ "$seen" = 0 ] || [ -n "$why" ]; then total="unknown"; fi
-  if [ "$why" = cut ]; then CONSUMER_WALK_CUT="${CONSUMER_WALK_CUT:+${CONSUMER_WALK_CUT},}${name}"; fi
+  if [ "$why" = cut ]; then consumer_cut "$name"; fi
+  CONSUMER_WALK_STARTED=1
   if [ -z "$devices" ] || [[ "$devices" = *unknown* ]]; then
     devices="unknown"
   else
@@ -982,6 +1002,7 @@ consumer_${name}_unread=${why}}"
 UNLISTED_FLOOR_KB=1048576
 consumer_kb_unlisted() {
   local disk="$1" top p device out status paths=()
+  consumer_due disk_unlisted 'disk_.*' || return 0
   mount_root_used_kb "$disk" >/dev/null || return 0
   for top in "$disk"/*; do
     case "$top" in "$disk"/agent-codex*|"$disk"/tmp|"$disk"/lost+found) continue ;; esac
@@ -995,7 +1016,7 @@ consumer_kb_unlisted() {
   [ "${#paths[@]}" -gt 0 ] || return 0
   device="$(df_field "$disk" 1)"
   out="$(LC_ALL=C du_idle "${paths[@]}" 2>&1)"; status=$?
-  [ "$status" != 124 ] || CONSUMER_WALK_CUT="${CONSUMER_WALK_CUT:+${CONSUMER_WALK_CUT},}disk_unlisted"
+  [ "$status" != 124 ] || consumer_cut disk_unlisted
   CONSUMER_LINES="${CONSUMER_LINES}$(printf '%s\n' "$out" | awk -v disk="$disk/" -v floor="$UNLISTED_FLOOR_KB" -v device="${device:-unknown}" '
     function named(path) { path = tolower(substr(path, length(disk) + 1)); gsub(/[^a-z0-9]/, "_", path); return "consumer_disk_" path }
     /^du: .*Permission denied$/ {
@@ -1013,6 +1034,7 @@ consumer_kb_unlisted() {
 # nonnumeric result makes the whole total unknown (du_total). Each direct child uses the root's device.
 consumer_kb_by_root() {
   local name="$1" total=0 seen=0 why="" p root device devices="" paths="" roots="" group=()
+  consumer_due "$name" || return 0
   shift
   for p in "$@"; do
     case "$p" in *'*'*) continue ;; esac
@@ -1048,7 +1070,8 @@ ${p%/*}" ;; esac
 ${device}"
   done <<<"$roots"
   if [ "$seen" = 0 ] || [ -n "$why" ]; then total="unknown"; fi
-  if [ "$why" = cut ]; then CONSUMER_WALK_CUT="${CONSUMER_WALK_CUT:+${CONSUMER_WALK_CUT},}${name}"; fi
+  if [ "$why" = cut ]; then consumer_cut "$name"; fi
+  CONSUMER_WALK_STARTED=1
   if [ -z "$devices" ] || [[ "$devices" = *unknown* ]]; then
     devices="unknown"
   else
@@ -1107,6 +1130,8 @@ if [ $((BEAT_N % CONSUMER_EVERY)) -eq 0 ]; then
     if [ "$drift" -le $((2 * NOISE_KB)) ] && [ $((CONSUMER_NOW_S - WALK_EPOCH)) -lt "$CONSUMER_BACKSTOP_S" ]; then
       CONSUMER_PROBE="unchanged"
     fi
+    CONSUMER_RESUME="$(consumer_state resume)"
+    if [ -n "$CONSUMER_RESUME" ]; then CONSUMER_PROBE="walked"; last_consumer_sizes >/dev/null || CONSUMER_RESUME=""; fi
   else
     NOISE_KB=0
   fi
@@ -2967,9 +2992,15 @@ if [ "$CONSUMER_PROBE" = "walked" ]; then
   consumer_kb hand_worktrees "${HOME}/rmd-work"
   # Last, so a walk that runs out of time still has every size above.
   if [ -n "${DATA_DISK:-}" ]; then consumer_kb_unlisted "$DATA_DISK"; fi
-  WALK_USED_KB="$CONSUMER_USED_KB"; WALK_EPOCH="$CONSUMER_NOW_S"
+  # A walk in parts is as old as its first part.
+  CONSUMER_MEASURED_TS="$NOW_ISO"
+  if [ -n "$CONSUMER_RESUME" ]; then
+    CONSUMER_MEASURED_TS="$(last_consumer_sizes | sed -n 's/^consumer_measured_ts=//p')"
+  else
+    WALK_USED_KB="$CONSUMER_USED_KB"; WALK_EPOCH="$CONSUMER_NOW_S"
+  fi
   CONSUMER_LINES="${CONSUMER_LINES}
-consumer_measured_ts=${NOW_ISO}"
+consumer_measured_ts=${CONSUMER_MEASURED_TS}"
   if [ "${RMD_HEARTBEAT_DRY_RUN:-}" != "1" ]; then
     mkdir -p "$(dirname "$CONSUMER_SIZES_FILE")" 2>/dev/null && printf '%s\n' "$CONSUMER_LINES" > "$CONSUMER_SIZES_FILE" 2>/dev/null
   fi
@@ -2986,8 +3017,8 @@ consumer_walk_signature=${CONSUMER_USED_KB:-unknown}"
   [ -z "$CONSUMER_WALK_CUT" ] || CONSUMER_LINES="${CONSUMER_LINES}
 consumer_walk_budget_exhausted=${CONSUMER_WALK_CUT}"
   if [ "${RMD_HEARTBEAT_DRY_RUN:-}" != "1" ] || [ "${RMD_CONSUMER_STATE_WRITE:-}" = "1" ]; then
-    mkdir -p "$(dirname "$CONSUMER_STATE_FILE")" 2>/dev/null && printf 'walk_used_kb=%s\nwalk_epoch=%s\nprev_used_kb=%s\nnoise_kb=%s\n' \
-      "${WALK_USED_KB:-}" "${WALK_EPOCH:-}" "${CONSUMER_USED_KB:-}" "${NOISE_KB:-0}" > "$CONSUMER_STATE_FILE" 2>/dev/null
+    mkdir -p "$(dirname "$CONSUMER_STATE_FILE")" 2>/dev/null && printf 'walk_used_kb=%s\nwalk_epoch=%s\nprev_used_kb=%s\nnoise_kb=%s\nresume=%s\n' \
+      "${WALK_USED_KB:-}" "${WALK_EPOCH:-}" "${CONSUMER_USED_KB:-}" "${NOISE_KB:-0}" "$CONSUMER_RETRY" > "$CONSUMER_STATE_FILE" 2>/dev/null
   fi
 fi
 if [ -n "$CONSUMER_LINES" ]; then
