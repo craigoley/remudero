@@ -1,6 +1,7 @@
 import { readFile, readdir, realpath, stat, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
+import { systemClock } from "./clock.js";
 import { acquireDrainLock, DrainLockError, type DrainLockHandle } from "./drain-lock.js";
 import { escalateAsync, NEEDS_HUMAN_LABEL, type AsyncIssueGateway } from "./escalate.js";
 import { parseInflightLockInfo } from "./inflight-lock.js";
@@ -229,6 +230,7 @@ export async function scanStoreWhenDue(dir: string, scanPath: string, deps: Inte
     const reason = reading.kind === "clean" ? undefined : deps.scrub?.(reading.reason) ?? reading.reason;
     deps.log("clone_integrity.scanned", { kind: reading.kind, ms: Math.round(performance.now() - startedAt), reason });
     await writeFile(scanPath, JSON.stringify({ host: hostname(), kind: reading.kind, reason } satisfies StoreScan));
+    if (reading.kind === "clean" && deps.escalation) await closeStorePages(dir, deps, deps.escalation);
   } finally {
     claim.release();
   }
@@ -369,12 +371,46 @@ async function mountingInstances(store: string): Promise<Inventory<string>> {
   }
 }
 
+function storePageLine(store: string): string {
+  return `**Git object store:** ${JSON.stringify(store)}`;
+}
+
+async function closeStorePages(dir: string, deps: IntegrityRepairOptions, gateway: NonNullable<IntegrityRepairOptions["escalation"]>): Promise<void> {
+  let store: string | undefined;
+  const failed = (error: unknown, issue_url?: string) => {
+    const reason = error instanceof Error ? error.message : String(error);
+    deps.log("clone_integrity.page_close_failed", { store, issue_url, reason: deps.scrub?.(reason) ?? reason });
+  };
+  try {
+    const issues = gateway.issues();
+    if (!issues.listOpen || !issues.closeWithComment) return;
+    const common = await (deps.runGit ?? runGit)(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 10_000);
+    if (common.code !== 0) throw new Error(gitWords(common));
+    store = await realpath(common.stdout.trim());
+    const line = storePageLine(store);
+    const pages = (await issues.listOpen(NEEDS_HUMAN_LABEL)).filter(({ body }) => body?.split(/\r?\n/).includes(line));
+    const comment = `${line}\n\nThis store scanned clean at ${systemClock.iso()}. Closing the missing Git objects page.`;
+    for (const page of pages) {
+      try {
+        await issues.closeWithComment(page.url, comment);
+        deps.log("clone_integrity.page_closed", { store, issue_url: page.url });
+      } catch (error) {
+        // Keep closing the other pages; the clean scan was already saved.
+        failed(error, page.url);
+      }
+    }
+  } catch (error) {
+    // Gateway and store identity failures cannot invalidate a completed clean scan.
+    failed(error);
+  }
+}
+
 async function escalateMissing(result: MissingStore, deps: IntegrityRepairOptions, gateway: NonNullable<IntegrityRepairOptions["escalation"]>): Promise<void> {
   const existing = escalations.get(result.store);
   if (existing) return existing;
   const escalate = async () => {
     const operatorIssues = gateway.issues();
-    const storeKey = `**Git object store:** ${JSON.stringify(result.store)}`;
+    const storeKey = storePageLine(result.store);
     const listForStore = operatorIssues.listOpen && (async (label: string) =>
       (await operatorIssues.listOpen!(label)).filter(({ body }) => body?.split(/\r?\n/).includes(storeKey)));
     // The gateway's usual dedup can key on a PR link quoted in Git's diagnostics. Use the store identity across runs.
