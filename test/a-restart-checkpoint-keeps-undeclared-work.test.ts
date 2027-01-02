@@ -158,6 +158,28 @@ test("W1-T19841: another task's entry, a tracked, a declared or a nested file is
   assert.ok(files(work, "HEAD").includes(`.${TASK}-mixed/untracked`));
 });
 
+test("W1-T20790 criterion 1: a restart save leaves out hidden root entries that carry the task's number", async () => {
+  const { origin, work, branch } = rig();
+  const own = TASK.split("-")[1]!; // T8008
+  const scratch = [`.${own.toLowerCase()}-vitest-data/vitest/.vitest-secret-token`, `.vitest-${own.toLowerCase()}/vitest/.vitest-secret-token`, `.cache_${own}.log`, `.${own}`];
+  for (const path of scratch) write(work.dir, path, "omit\n");
+  write(work.dir, "docs/kept.md", "keep\n");
+  const result = await withLiveWritesAllowed(() => runTask.commitAndPushRestartCheckpoint(work.dir, { files: [] }, TASK, "worker"));
+  assert.deepEqual(files(origin, branch), ["docs/kept.md"]);
+  assert.deepEqual([...result.omittedScratch!.entries].sort(), scratch.map((path) => path.split("/")[0]!).sort());
+  assert.equal(result.omittedScratch!.files, scratch.length);
+});
+
+test("W1-T20790 criterion 2: another number and a visible entry are still saved", async () => {
+  const { origin, work, branch } = rig();
+  const own = TASK.split("-")[1]!.toLowerCase();
+  const kept = [`.${own}9-data/out`, `.${own.slice(0, -1)}-data/out`, `.x${own}-data/out`, `.${own}a/out`, `${own}-data/out`, `.github/${own}-data/out`];
+  for (const path of kept) write(work.dir, path, "keep\n");
+  const result = await withLiveWritesAllowed(() => runTask.commitAndPushRestartCheckpoint(work.dir, { files: [] }, TASK, "worker"));
+  assert.deepEqual(files(origin, branch), kept.sort());
+  assert.equal(result.omittedScratch, undefined);
+});
+
 test("W1-T19841: the handoff names the scratch entries left out and their total size", async () => {
   for (const onlyScratch of [false, true]) {
     for (const trigger of ["boundary", "quiet", "recycle", "restart"] as const) {
