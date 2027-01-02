@@ -87,7 +87,7 @@ test("the post-compaction ANCHOR carries the role too, so a long run cannot lose
   const anchor = renderAnchorBlock(task(), "RUN-1");
   assert.ok(anchor.startsWith(ROLE), "a worker re-anchored at turn 80 is told who it is again");
   // W1-T36's existing invariant, re-asserted here because this change edits the same function.
-  const contract = outputContractLines("W1-T999").join("\n");
+  const contract = outputContractLines("W1-T999", false, "pointer", undefined, task().repo).join("\n");
   assert.equal(anchor.slice(anchor.length - contract.length), contract, "the hard-constraints tail is still byte-identical");
 });
 

@@ -33,6 +33,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "node --import tsx scripts/typecheck.mjs",
     "check": "node scripts/check.mjs",
+    "check-edits": "node scripts/check-edits.mjs",
     "test": "node --import tsx scripts/test-run.mjs --test --import tsx --import ./test/setup/tmp-hygiene.ts \"test/**/*.test.ts\"",
     "test:ci": "node scripts/test-with-retry.mjs node --test --test-reporter=tap --import tsx --import ./test/setup/tmp-hygiene.ts \"test/**/*.test.ts\"",
     "test:fix-owner-recovery": "node --test --import tsx --import ./test/setup/tmp-hygiene.ts test/a-stale-dirty-fix-owner-is-preserved-and-reclaimed.test.ts",
