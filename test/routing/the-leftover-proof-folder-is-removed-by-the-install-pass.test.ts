@@ -30,7 +30,19 @@ function fixture(t: TestContext) {
   return { root, scratchRoot, now, old, folder, stale, install };
 }
 
-test("W1-T20573 criterion 1: a scratch cleanup error does not prevent pending login requests from installing", async (t) => {
+test("W1-T20696 criterion 1: the cleanup failure line names no test path and says stale folders wait for the next pass", async (t) => {
+  const f = fixture(t);
+  const lines: string[] = [];
+  await installCodexLogins({
+    realHome: join(f.root, "home"), codexHome: join(f.root, "fleet"),
+    scratchRoot: join(f.stale, "auth.json"), clock: fixedClock(f.now),
+    report: (line) => { lines.push(line); },
+  });
+  assert.deepEqual(lines, ["codex-login: scratch cleanup failed; stale proof folders stay until the next install pass"]);
+});
+
+test("W1-T20696 criterion 3: a cleanup failure is reported once and the installs still complete" +
+  " (W1-T20573 criterion 1: a scratch cleanup error does not prevent pending login requests from installing)", async (t) => {
   for (const operation of ["readdirSync", "lstatSync", "rmSync"] as const) {
     await t.test(operation, async (t) => {
       const f = fixture(t);
@@ -85,7 +97,7 @@ test("W1-T20573 criterion 1: a scratch cleanup error does not prevent pending lo
       }
       assert.equal(readFileSync(join(codexHome, "auth.json"), "utf8"), staged);
       assert.deepEqual(lines, [
-        "codex-login: scratch cleanup failed; see installCodexLogins test/routing/the-leftover-proof-folder-is-removed-by-the-install-pass.test.ts",
+        "codex-login: scratch cleanup failed; stale proof folders stay until the next install pass",
         "codex-login: installed", "codex-login: installed",
       ]);
       assert.equal(existsSync(f.stale), true);
