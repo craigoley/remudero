@@ -1065,7 +1065,7 @@ export function triageCommitMessage(opts: {
     "Acceptance:",
     ...acceptanceCriterionLines(
       `feedback#${feedbackId} proposal filed — in-diff provenance back to the entry`,
-      opts.proposalTaskPath === undefined ? `grep: status: ${decision.status} in ${feedbackEntryRepoPath(feedbackId)}`
+      opts.proposalTaskPath === undefined ? triageAcceptanceProof(feedbackId, decision.status)
         : `grep: ^- id: ${opts.proposalTaskId ?? taskId} in ${opts.proposalTaskPath}`,
     ),
     "",

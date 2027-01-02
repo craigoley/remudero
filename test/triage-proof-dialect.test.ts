@@ -100,7 +100,7 @@ test("the proof asserts the SAME status the decision writes — it cannot drift 
     const proof = parseAcceptanceBlock(messageFor(c, GENERATED_ID))[0]!.proof;
     assert.equal(
       proof,
-      `grep: status: ${c.status} in plan/feedback/${GENERATED_ID}.yaml`,
+      `grep: ^status: ${c.status}$ in plan/feedback/${GENERATED_ID}.yaml`,
       `${c.label}: the proof must name the status the harness actually writes`,
     );
     assert.equal(triageAcceptanceProof(GENERATED_ID, c.status), proof, "the shared renderer and the emitter must agree");
@@ -112,11 +112,11 @@ test("the proof pattern DISCRIMINATES — it matches the flipped entry and misse
   // verdict capped exactly as before, so "it parses" is not sufficient.
   const parsed = parseWhitelistedProof(triageAcceptanceProof(GENERATED_ID, "rejected"))!;
   const pattern = parsed.args[parsed.args.indexOf("--") + 1]!;
-  assert.equal(pattern, "status: rejected");
+  assert.equal(pattern, "^status: rejected$");
   const base = "id: x\nstatus: new\nproposal_pr: null\n";
   const head = "id: x\nstatus: rejected\nproposal_pr: null\n";
-  assert.ok(new RegExp(pattern).test(head), "must match the head");
-  assert.ok(!new RegExp(pattern).test(base), "must MISS the base — otherwise executed_stale, still capped");
+  assert.ok(new RegExp(pattern, "m").test(head), "must match the head");
+  assert.ok(!new RegExp(pattern, "m").test(base), "must MISS the base — otherwise executed_stale, still capped");
 });
 
 test("no ACCEPTANCE line exceeds commitlint's body-max-line-length, for the longest real feedback id", () => {
@@ -145,13 +145,13 @@ test("the CLAIM is elided when long, the PROOF never is", () => {
 });
 
 test("the id-length budget is pinned, so a longer future id fails HERE and not in CI", () => {
-  // proof line = " proof: " (8) + "grep: status: " (14) + status (8) + " in plan/feedback/" (18)
-  //            + id + ".yaml" (5)  =  53 + id.length
+  // proof line = " proof: " (8) + "grep: ^status: " (15) + status (8) + "$ in plan/feedback/" (19)
+  //            + id + ".yaml" (5)  =  55 + id.length
   const lineFor = (n: number) => acceptanceCriterionLines("c", triageAcceptanceProof("x".repeat(n), "rejected"))[1]!.length;
-  assert.equal(lineFor(LONGEST_REAL_ID.length), 53 + LONGEST_REAL_ID.length);
+  assert.equal(lineFor(LONGEST_REAL_ID.length), 55 + LONGEST_REAL_ID.length);
   assert.ok(lineFor(LONGEST_REAL_ID.length) <= COMMIT_BODY_MAX_LINE, "today's longest real id fits");
-  assert.equal(lineFor(47), COMMIT_BODY_MAX_LINE, "47 chars is the exact ceiling");
-  assert.ok(lineFor(48) > COMMIT_BODY_MAX_LINE, "48 would not fit — this assertion is the early warning");
+  assert.equal(lineFor(45), COMMIT_BODY_MAX_LINE, "45 chars is the exact ceiling");
+  assert.ok(lineFor(46) > COMMIT_BODY_MAX_LINE, "46 would not fit — this assertion is the early warning");
 });
 
 test("the three unparseable prose phrases are gone from every emitted message", () => {
