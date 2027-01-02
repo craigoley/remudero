@@ -1418,8 +1418,9 @@ import { activateBenchmarkPaidPilot, benchmarkPaidPilotCommand } from "./lib/ben
 import { PAIRED_ATTEMPT_MAX_BUDGET_USD, pairedPilotReportView, sealedPairedAttemptDispatcher } from "./lib/paired-trial.js";
 import { prospectiveAaCommand, runProspectiveAa } from "./lib/benchmark-aa-prospective.js";
 import { codexBalancedTrialCommand, registerCodexBalancedTrial } from "./lib/codex-balanced-trial.js";
-import { evaluateStagedSkillDraft, skillEvalCommand, skillEvalProductionInput, skillEvalStack } from "./lib/skill-eval-command.js";
+import { evaluateStagedSkillDraft, readCorpusRows, skillEvalCommand, skillEvalProductionInput, skillEvalStack } from "./lib/skill-eval-command.js";
 import { autoEvaluateSkillDrafts, reportSkillEvalAuto } from "./lib/skill-eval-auto.js";
+import { reportModelHoldout } from "./lib/model-holdout.js";
 import { proceduresCommand, proceduresProductionInput } from "./lib/procedures-command.js";
 import { dispatchReadOnlyInspection, isTaskRecordInspection } from "./lib/read-only-inspection.js";
 import { GhReadBroker, ghBrokerCommand, ghBrokerLoginStatus, ghCommand, serveGhReadBroker } from "./lib/gh-read-broker.js";
@@ -22907,6 +22908,9 @@ async function retroCommand(
   // that time cost the whole retro before a word was written.
   afterRetro.push(() => reportSkillEvalAuto(() => autoEvaluateSkillDrafts(skillEvalInput,
     (proposalId, approval, runId) => evaluateStagedSkillDraft(proposalId, approval, skillEvalInput, runId)), say));
+  // W1-T12156: one pair of a trial's candidate on the frozen list of past tasks. It records, and nothing decides on it.
+  const holdoutRestart = opts.recycleYield;
+  if (holdoutRestart) afterRetro.push(() => reportModelHoldout({ config, repoRoot: checkoutRoot, log, restart: holdoutRestart, readRows: readCorpusRows, workerAbandonMs: sealedAttemptClockBound(), loadPlanTasks: () => readGatherPlan()?.tasks ?? [] }, say));
   const draftPath = join(config.root, "state", "retro-draft.json");
   const keptDraft = opts.automated ? readRetroDraft(draftPath, { markerTs: marker?.ts, nowMs: retroReadStartedMs }, log) : undefined;
   // W1-T2601: THE RETIREMENT ARM'S ONE CALL SITE. `retireSettledFollowups` (lib/retro.ts) shipped
