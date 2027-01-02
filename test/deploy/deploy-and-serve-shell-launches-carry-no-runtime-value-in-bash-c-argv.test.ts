@@ -11,6 +11,7 @@ import { realServePolicyDeps } from "#src/lib/serve-policy-convergence.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { hostIndependentPolicyEnv } from "#test/helpers/host-independent-policy-env.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { deadHostSwitchEnv } from "#test/setup/no-live-remote.js";
 
 const NOW = Date.UTC(2026, 0, 1);
 const BARE_LIMITS = { Memory: 0, MemorySwap: 0, CpuShares: 0, MemoryReservation: 0 };
@@ -233,7 +234,7 @@ test("W1-T17671 criterion 4: the drift readers pass hostile values through env a
   const scratch = join(f.root, "scratch");
   mkdirSync(scratch);
   writeFileSync(join(f.root, "mounts"), `/dev/nvme1n1 ${scratch} ext4 rw 0 0\n`);
-  const env = { PATH: process.env.PATH, ...hostIndependentPolicyEnv(f.root),
+  const env = { ...deadHostSwitchEnv(), PATH: process.env.PATH, ...hostIndependentPolicyEnv(f.root),
     RMD_MEMINFO_PATH: join(f.root, "absent-meminfo"), RMD_SCRATCH: "on", RMD_SCRATCH_CHECKOUTS: "off",
     RMD_SCRATCH_ROOT: scratch, RMD_SCRATCH_MOUNTS_FILE: join(f.root, "mounts"),
   };
