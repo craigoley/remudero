@@ -494,7 +494,8 @@ function callEvidence(row: Record<string, unknown>) {
   const output = observedNonnegative(rawTokens?.output, "worker-tokens-not-reported");
   const usageState = row.token_usage_state;
   const completeUsage = usageState === undefined || usageState === "observed";
-  const tokenReason = usageState === "partial" ? "worker-token-usage-partial"
+  const tokenReason = typeof row.tokens_unavailable_reason === "string" && row.tokens_unavailable_reason.length > 0
+    ? row.tokens_unavailable_reason : usageState === "partial" ? "worker-token-usage-partial"
     : usageState === "unavailable" ? "worker-token-usage-unavailable"
       : !completeUsage ? "worker-token-usage-invalid" : "worker-tokens-not-reported";
   const tokens: Evidence<{ input: number; output: number }> = completeUsage && input.state === "observed" && output.state === "observed"
@@ -598,7 +599,9 @@ export function benchmarkWorkerAttemptResources(result: WorkerResult, lane?: str
       : codexPlaceholder && result.outputRetention?.completion?.state === "absent" ? "codex-stdout-report-absent"
         : codexPlaceholder && fields.billing_mode === "subscription" ? "subscription-cost-not-reported"
           : "worker-cost-not-reported";
-  const tokensObserved = observedEnvelope && (fields.token_usage_state === undefined
+  const tokenEnvelopeObserved = observedEnvelope
+    && (lane !== "review" || result.outputRetention?.originalSubtype !== "");
+  const tokensObserved = tokenEnvelopeObserved && (fields.token_usage_state === undefined
     ? !(codexPlaceholder && result.tokens.input === 0 && result.tokens.output === 0
       && result.tokens.cacheRead === 0 && result.tokens.cacheCreation === 0)
     : fields.token_usage_state === "observed");
@@ -638,6 +641,11 @@ export function benchmarkWorkerAttemptResources(result: WorkerResult, lane?: str
     worker_duration_ms: fields.worker_duration_ms,
     ...(observedEnvelope || lane === "isolation" ? { billing_mode: fields.billing_mode } : {}),
     ...(tokensObserved ? { tokens: fields.tokens } : {}),
+    ...(lane !== "review" || tokensObserved ? {} : {
+      tokens_unavailable_reason: !tokenEnvelopeObserved ? "worker-result-envelope-not-reported"
+        : fields.token_usage_state === "partial" ? "worker-token-usage-partial"
+          : fields.token_usage_state === "unavailable" ? "worker-token-usage-unavailable" : "worker-tokens-not-reported",
+    }),
     ...(fields.token_usage_state === undefined ? {} : { token_usage_state: fields.token_usage_state }),
     ...(costObserved ? { total_cost_usd: fields.total_cost_usd } : {}),
     ...(costReason === undefined ? {} : { cost_unavailable_reason: costReason }),
@@ -995,6 +1003,10 @@ export function benchmarkNonDispatchSpawn(
         if (id ? terminalAssignmentIds.has(id) : result !== undefined && terminalResults.has(result)) return;
         if ((lane === "isolation" || lane === "sweep-fix") && fields.total_cost_usd === undefined && fields.cost_unavailable_reason === undefined) {
           fields = { ...fields, cost_unavailable_reason: "worker-result-not-reported" };
+        }
+        if (lane === "review" && fields.tokens === undefined && fields.tokens_unavailable_reason === undefined) {
+          fields = { ...fields, tokens_unavailable_reason: fields.benchmark_run_unavailable_reason
+            ?? fields.worker_failure ?? "worker-result-not-reported" };
         }
         const row = { step: "worker.attempt", ...fields,
           assignment_observed: id !== undefined && observedAssignmentIds.has(id) };
