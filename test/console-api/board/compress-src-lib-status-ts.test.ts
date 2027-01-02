@@ -236,4 +236,29 @@ test("W1-T20796: the compressed file keeps its executable tokens", () => {
   if (before === undefined) return;
   const source = readFileSync(join(REPO_ROOT, statusPath), "utf8");
   assertSameTokens(executableTokens(source), executableTokens(before), "executable tokens are unchanged");
+  const mutatedT20796 = source.replace(/^ {2}return ([^;\n]+);$/m, "  return [$1];");
+  assert.notEqual(mutatedT20796, source, "the control must change one statement");
+  assert.throws(() => assertSameTokens(executableTokens(mutatedT20796), executableTokens(before), "executable tokens are unchanged"),
+    /executable tokens are unchanged\nfirst difference at index \d+/);
+});
+
+function t20796TokenBlock(): string {
+  const text = readFileSync(join(REPO_ROOT, "test/console-api/board/compress-src-lib-status-ts.test.ts"), "utf8");
+  const start = text.indexOf('test("W1-T20796: the compressed file keeps its executable tokens"');
+  const end = text.indexOf('\ntest("W1-T20836', start);
+  return text.slice(start, end === -1 ? undefined : end);
+}
+
+test("W1-T20836 criterion 2: the W1-T20796 token block carries the one-statement mutation control and its first-difference assertion", () => {
+  const block = t20796TokenBlock();
+  assert.match(block, /mutatedT20796 = source\.replace\(/);
+  assert.match(block, /assert\.notEqual\(mutatedT20796, source/);
+  assert.match(block, /assert\.throws\(\(\) => assertSameTokens\(executableTokens\(mutatedT20796\)/);
+  assert.match(block, /first difference at index/);
+});
+
+test("W1-T20836 criterion 3: the W1-T20796 token block keeps its base comparison and its early return", () => {
+  const block = t20796TokenBlock();
+  assert.match(block, /if \(before === undefined\) return;/);
+  assert.match(block, /assertSameTokens\(executableTokens\(source\), executableTokens\(before\), "executable tokens are unchanged"\);/);
 });
