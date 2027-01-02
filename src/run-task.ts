@@ -20016,6 +20016,34 @@ export function recordRetroAttempt(root: string, at: Date, mergesSinceMarker = 0
   saveRetroAttemptRecord(path, stampRetroAttempt(nextRetroAttemptRecord(prior, at, markerTs, mergesSinceMarker), prior));
 }
 
+/** The preflight terminal row hands a capacity deferral back to the daemon through its attempt record. */
+function retroPreflightLog(
+  log: RunRetroPrepublishPreflightOptions["log"],
+  claim: RetroAttemptClaim | undefined,
+): RunRetroPrepublishPreflightOptions["log"] {
+  return (step, fields) => {
+    log(step, fields);
+    if (step !== "retro.preflight_over_capacity" || !claim) return;
+    const current = loadRetroAttemptRecord(claim.path);
+    if (current?.retroAttemptAt !== claim.retroAttemptAt) return;
+    const deferred = { ...current, prior: claim.prior, capacityDeferred: true };
+    saveRetroAttemptRecord(claim.path, deferred);
+  };
+}
+
+function consumeRetroCapacityDeferral(root: string): boolean {
+  const path = retroAttemptPath(root);
+  let record: { retroAttemptAt?: string; prior?: RetroAttemptRecord | null; capacityDeferred?: boolean } | null;
+  try {
+    record = JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    // Match the attempt reader's soft fence for absent or unreadable state.
+    return false;
+  }
+  if (record?.capacityDeferred !== true || typeof record.retroAttemptAt !== "string") return false;
+  return undoRetroAttempt({ path, retroAttemptAt: record.retroAttemptAt, prior: record.prior ?? null }, saveRetroAttemptRecord) !== "superseded";
+}
+
 /** W1-T4664: TIME-ONLY view of {@link evaluateRetroBackoff} — passes the record's OWN
  *  `mergesSinceMarker` back in as "current", so the merges-based leg can never independently
  *  open early here (comparing a value to itself plus a positive threshold is always false); this
@@ -20971,7 +20999,13 @@ export function buildRetroDaemonHooks(deps: {
   const check = deps.check ?? (() => retroTriggerCheckAsync());
   return {
     // W1-T9119: the gate's two reads ride on the check itself, so the daemon's existing `checkRetroTrigger` wiring carries them.
-    checkRetroTrigger: Object.assign(() => check(), {
+    checkRetroTrigger: Object.assign(() => {
+      // One declined check clears the daemon's crossing key. The next check can fire
+      // for the same reason with the previous backoff record restored.
+      const config = deps.config ?? (deps.check ? undefined : loadConfig());
+      if (config && consumeRetroCapacityDeferral(config.root)) return undefined;
+      return check();
+    }, {
       projectRetroReadCost: () => projectRetroReadCost(join((deps.config ?? loadConfig()).root, "state")),
       readRetroHistory: () => readRetroCadenceHistory(deps.config ?? loadConfig()),
     }),
@@ -23150,7 +23184,7 @@ async function retroCommand(
       suiteReadsPath,
       provenance,
       remotePrExisted,
-      log,
+      log: retroPreflightLog(log, opts.retroAttempt),
       repair: async (repairPrompt) => {
         // A resume token belongs to one backend. Narrowing the copied config to the producing
         // provider makes provider routing capacity-aware within that backend without ever handing
@@ -23223,6 +23257,12 @@ async function retroCommand(
       ? await opts.prepublishPreflight(preflightOptions)
       : await runRetroPrepublishPreflight(preflightOptions);
     if (preflight.yielded && retroYielded("prepublish-preflight", runId)) { worktreeRemove(repoDir, worktreePath); return RETRO_YIELD_EXIT_CODE; }
+    if (preflight.overCapacity) {
+      say(`${preflight.readings.note} — marker unchanged`);
+      if (preflight.repaired) dropRetroDraft(draftPath, "repair-not-validated", log);
+      worktreeRemove(repoDir, worktreePath);
+      return 0;
+    }
     const violations = preflight.ok ? retroProposalParityRefusal(worktreePath, "origin/main") : undefined;
     // A draft that failed its check, or that is about to be published, is never taken up again.
     dropRetroDraft(draftPath, preflight.ok && !violations ? "publishing" : "check-failed", log);
