@@ -8120,18 +8120,6 @@ export function worktreeSnapshotIsClean(snapshot: WorktreeSnapshotLike | undefin
   return !!snapshot && snapshot.status === "" && snapshot.diff === "" && snapshot.untrackedHash === EMPTY_UNTRACKED_HASH;
 }
 
-/** Recheck all three facts in a clean birth snapshot without refreshing the on-disk index. */
-export async function worktreeIsStillClean(worktreePath: string): Promise<boolean> {
-  for (const args of [
-    ["status", "--porcelain=v1", "-z", "--no-renames"],
-    ["diff", "--no-ext-diff", "--binary", "HEAD"],
-    ["ls-files", "--others", "--exclude-standard", "-z"],
-  ]) {
-    if (await hostWorktreeGitAsync(worktreePath, args, { env: { GIT_OPTIONAL_LOCKS: "0" } }) !== "") return false;
-  }
-  return true;
-}
-
 export function worktreeStatusFacts(status: string): WorktreeStatusFact[] {
   return status.split("\0").filter(Boolean).map((entry) => {
     const code = entry.slice(0, 2);
