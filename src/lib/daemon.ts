@@ -73,7 +73,7 @@ import { assertCleanBoot, type BootAssertion } from "./env.js";
 import { classifyFailure } from "./classify.js";
 import { overdueRestartHold } from "./overdue-restart-hold.js";
 import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, DEFAULT_RESTART_BOUND_CAPS, freshnessAdvanceWorth, freshnessHandover, HANDOVER_DRAINED_BUSY_REASONS, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBoundCaps, type RestartBounds } from "./deploy-judge.js";
-import { EXTERNAL_DATA_VERDICT, INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
+import { INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
 import {
   runnableCandidates,
   runnableCandidateIds,
@@ -10601,18 +10601,23 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
 
     // W1-T4077: console PR actions are read by `startPrActionPump` on its own detached timer, so a long iteration neither delays nor holds a nudge.
 
-    // W1-T8676: every release the latch projects leaves its row, once per blocking run.
-    const independentBlockReleasesThisPass = tickTiming.probe("independentBlockReleases", () => deps.independentBlockReleases?.()) ?? new Map<string, IndependentBlockRelease>();
-    for (const [taskId, release] of independentBlockReleasesThisPass) {
-      if (release.receiptRecorded || ledgeredIndependentBlockReleases.has(release.blockingRunId)) continue;
-      ledgeredIndependentBlockReleases.add(release.blockingRunId);
-      log(INDEPENDENT_BLOCK_RELEASED_STEP, {
-        task_id: taskId, blocking_run_id: release.blockingRunId, blocked_at: release.blockedAt, evidence: release.evidence,
-        evidence_at: release.recoveredAt ?? release.mergedAt ?? null, latch_count: release.latchCount, backoff_ms: release.backoffMs,
-        ...(release.mergedTaskId ? { merged_task_id: release.mergedTaskId } : {}),
-        ...(release.provider ? { provider: release.provider, recovered_task_id: release.recoveredTaskId, recovered_step: release.recoveredStep } : {}),
-      });
-    }
+    // W1-T8676: every release the latch projects leaves its row, once per blocking run. W1-T20721: read again at each selection, because the
+    // first one after a start can run before the ops catalog loads, and a lane refill outlives the tick by hours.
+    const readIndependentBlockReleases = (timing: typeof tickTiming, record = true): ReadonlyMap<string, IndependentBlockRelease> => {
+      const releases = timing.probe("independentBlockReleases", () => deps.independentBlockReleases?.()) ?? new Map<string, IndependentBlockRelease>();
+      for (const [taskId, release] of record ? releases : []) {
+        if (release.receiptRecorded || ledgeredIndependentBlockReleases.has(release.blockingRunId)) continue;
+        ledgeredIndependentBlockReleases.add(release.blockingRunId);
+        log(INDEPENDENT_BLOCK_RELEASED_STEP, {
+          task_id: taskId, blocking_run_id: release.blockingRunId, blocked_at: release.blockedAt, evidence: release.evidence,
+          evidence_at: release.recoveredAt ?? release.mergedAt ?? null, latch_count: release.latchCount, backoff_ms: release.backoffMs,
+          ...(release.mergedTaskId ? { merged_task_id: release.mergedTaskId } : {}),
+          ...(release.provider ? { provider: release.provider, recovered_task_id: release.recoveredTaskId, recovered_step: release.recoveredStep } : {}),
+        });
+      }
+      return releases;
+    };
+    let independentBlockReleasesThisPass = readIndependentBlockReleases(tickTiming);
     // W1-T19216: a finished build whose files were granted, or whose refused proof was corrected, already won its lane once. It
     // goes on ahead of fresh starts, as a yielded build does; at its ordinary place six such builds had waited 5 to 24 hours.
     const resumeFirst = (): Set<string> => new Set([...resumableHandoffs.keys(), ...[...independentBlockReleasesThisPass]
@@ -10677,6 +10682,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       planForBatch = catalogPlan;
       isMerged = mergedForCatalog;
       opsDispatchObservation = observation;
+      independentBlockReleasesThisPass = readIndependentBlockReleases(tickTiming);
       if (noStart?.tick) {
         noStart.tick.plan = planForBatch;
         noStart.tick.isMerged = isMerged;
@@ -10816,14 +10822,11 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       onLifetimePressure: (t) => lifetimePressureTasks.set(t.id, t),
       isIndependentFailureBlocked: (taskId) => {
         if (deps.categorizedRefusalRejoinFor?.(taskId)) independentFailureBlocksThisRun.delete(taskId);
-        // W1-T8676: a worker-error hold defers to the ledger's provider release, so this process cannot outlast it.
+        // The ledger decides when a hold ends, whatever the evidence; this process keeps none past a release that names the same run
+        // (W1-T8676, W1-T18393, W1-T18537, W1-T18774, W1-T18880, W1-T20721). A provider's recovery also frees a hold whose run is unknown.
         const release = independentBlockReleasesThisPass.get(taskId);
-        if (release?.evidence === "provider_recovered") independentFailureBlocksThisRun.delete(taskId);
-        // Clear the matching run's hold when the ledger records release for data, scope, proof or quiet time (W1-T18393, W1-T18537, W1-T18774, W1-T18880).
         const hold = independentFailureBlocksThisRun.get(taskId);
-        if ((hold?.verdict === EXTERNAL_DATA_VERDICT || release?.evidence === "scope_granted" || release?.evidence === "proof_corrected" ||
-            release?.evidence === "waited_alone") &&
-          hold?.runId !== undefined && release?.blockingRunId === hold.runId) {
+        if (release?.evidence === "provider_recovered" || (hold?.runId !== undefined && release?.blockingRunId === hold.runId)) {
           independentFailureBlocksThisRun.delete(taskId);
         }
         const environmentalAt = environmentalBlocksThisRun.get(taskId);
@@ -11791,6 +11794,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
             lazyClosedUnmerged(closedRows === undefined ? undefined : () => closedRows),
           );
           const limit = budget > occupiedPoolLanes() ? laneCount : 0;
+          independentBlockReleasesThisPass = readIndependentBlockReleases(timing, !measuringPhaseBound);
           const candidateOpts = { ...refillDispatchOpts };
           // Selection callbacks can route work or escalate; a measurement only reads eligibility.
           if (measuringPhaseBound) for (const key of Object.keys(candidateOpts) as Array<keyof NextRunnableOpts>) {
