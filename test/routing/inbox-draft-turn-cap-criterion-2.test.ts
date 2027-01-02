@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
-import { measureCleanDraftTurns } from "#test/routing/inbox-draft-turn-cap-criterion-1.test.js";
+import { measureCleanDraftTurns } from "#test/helpers/inbox-draft-turns.js";
 
 test("W1-T20594 criterion 2: pins the cap to ledger-backed clean-draft receipts", () => {
   const { countsByTurns, population, rank, p99 } = measureCleanDraftTurns();

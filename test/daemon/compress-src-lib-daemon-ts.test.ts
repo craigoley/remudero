@@ -330,3 +330,38 @@ test("W1-T20399: the compressed file keeps its executable tokens", () => {
   assert.throws(() => assertSameTokens(executableTokens(changed), tokens, "changed poll interval"),
     { name: "AssertionError", message: /changed poll interval/ });
 });
+
+test("W1-T20683: comment compression preserves executable code", (t) => {
+  const sourcePath = "src/lib/daemon.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  const previous = countCommentLines(before, sourcePath).comments;
+  const comments = countCommentLines(source, sourcePath).comments;
+  const previousWords = commentWordCount(before);
+  const words = commentWordCount(source);
+  t.diagnostic(`comment lines: ${previous} -> ${comments}; comment words: ${previousWords} -> ${words}`);
+  assert.ok(comments > 0 && comments < previous, "comment lines decrease from the pre-compression source");
+  assert.ok(previousWords - words >= previous - comments, "remove at least one comment word per removed line");
+  assertSameTokens(executableTokens(source), executableTokens(before), "executable tokens survive compression");
+  assert.equal(executableDigest(source), executableDigest(before), "non-comment code lines match");
+  assert.equal(emittedDigest(source), emittedDigest(before), "emitted JavaScript and ASI match");
+});
+
+function commentWordCount(source: string): number {
+  const { comments } = parse(source, { sourceType: "module", plugins: ["typescript"], attachComment: false });
+  return comments!.reduce((sum, comment) => sum + (comment.value.match(/[\p{L}\p{Nd}_]+/gu)?.length ?? 0), 0);
+}
+
+test("W1-T20683: the compressed file keeps its executable tokens", () => {
+  const sourcePath = "src/lib/daemon.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
+  assert.ok(countCommentLines(source, sourcePath).comments < countCommentLines(before, sourcePath).comments,
+    "the token comparison covers a compressed source");
+  const tokens = executableTokens(before);
+  assertSameTokens(executableTokens(source), tokens, "executable tokens match the pre-compression source");
+  assert.throws(() => assertSameTokens(executableTokens(`${source}\nvoid 0;\n`), tokens, "planted statement"),
+    { name: "AssertionError", message: /planted statement/ });
+});

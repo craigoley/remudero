@@ -276,6 +276,7 @@ import {
   providerHeadroomTiming,
   selectWorkerProviderForPolicy,
   type RoutedCapabilityPreference,
+  type RoutedModelTrialPreference,
   type EffectiveProviderRoutingPolicy,
   type ProviderRoutingPreference,
   type ReviewerRiskPreference,
@@ -636,6 +637,7 @@ export type RoutingRule =
   | "mount-affinity"
   | "headroom-auction"
   | "capability-preference"
+  | "model-trial-preference"
   | "role-preference"
   | "fix-economy-first"
   /** W1-T14549: a canary build's first attempt started on the Codex economy tier below its mount. */
@@ -652,6 +654,7 @@ export type RoutingRule =
 
 export interface RoutingDecision {
   rule: RoutingRule;
+  modelTrialPreference?: RoutedModelTrialPreference;
   /** The tier asked for (economy, balanced, frontier), so the rule reads against what was wanted. */
   capability?: CodexModelTier;
   /** The live routing experiment this assignment belongs to (src/lib/routing-experiments.ts). */
@@ -1944,6 +1947,7 @@ export function workerSelectionAssignment(
     preferenceBypass?: { provider: WorkerProviderId; reason: string };
     capabilityPreference?: RoutedCapabilityPreference;
     rolePreference?: { role: string; provider: WorkerProviderId };
+    modelTrialPreference?: RoutedModelTrialPreference;
     /** Further models the provider's own ladder held in reserve (the cash walk's alternatives). */
     alternatives?: readonly string[];
     /** The capability tier the requested model resolves to; absent when no model was requested. */
@@ -2068,6 +2072,7 @@ function routingRule(args: SpawnWorkerArgs, input: Parameters<typeof workerSelec
   if (input.selection?.lane === "codex-credits") return "codex-credits";
   if (input.preferenceBypass) return "preference-bypassed";
   if (input.rolePreference) return "role-preference";
+  if (input.modelTrialPreference?.outcome === "preferred") return "model-trial-preference";
   if (input.capabilityPreference && !input.capabilityPreference.stoodAside) return "capability-preference";
   return input.policy.preference === "automatic" ? "headroom-auction" : "operator-preference";
 }
@@ -2114,6 +2119,7 @@ function routingDecision(args: SpawnWorkerArgs, input: Parameters<typeof workerS
     : undefined;
   return {
     rule,
+    ...(input.modelTrialPreference ? { modelTrialPreference: input.modelTrialPreference } : {}),
     ...(input.capability ? { capability: input.capability } : {}),
     ...(ab ? { ab } : {}),
     ...(learner ? { learner } : {}),
@@ -3070,6 +3076,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
   let routedClaudeCapacities: ProviderCapacity[] | undefined;
   let routedClaudePreferenceBypass: { provider: WorkerProviderId; reason: string } | undefined;
   let routedCapabilityPreference: WorkerSelectionAssignment["routing"]["capabilityPreference"];
+  let routedModelTrialPreference: RoutedModelTrialPreference | undefined;
   let routedRolePreference: { role: string; provider: WorkerProviderId } | undefined;
   let routedPipelineValueShadow: PipelineValueShadow | undefined;
   if (providers.length === 1 && providers[0] === "claude" && claudeHealthRoute && !claudeHealthRoute.eligible) {
@@ -3211,9 +3218,11 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
           // W1-T14298: use this decision's capacities, exclusions and W1-T14200's clock and curve.
           { capacities, timing: headroomTiming, ...(args.excludeProviders ? { excludeProviders: args.excludeProviders } : {}) },
           { cohorts: capabilities?.preferenceCohort, buildTaskId: workerClassOf(args) === "implement" ? args.taskId : undefined, reviewsWaiting: args.reviewsWaiting,
+            ...(trialRoute?.liveClaudeSubscription && !operatorPreference ? { liveClaudeTrial: trialRoute.assignment.id } : {}),
             ...(args.continuation?.provider === undefined ? {} : { continues: args.continuation.provider }) },
         );
       routedCapabilityPreference = auction.capabilityPreference;
+      routedModelTrialPreference = auction.modelTrialPreference;
       routedRolePreference = auction.rolePreference;
       const initialCandidates = providerExclusionCandidates(
         capacities, auction.policy.reservePercent, args.excludeProviders, auction.policy.routableProviders, headroomTiming,
@@ -3484,6 +3493,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
         selection,
         preferenceBypass,
         capabilityPreference: routedCapabilityPreference,
+        modelTrialPreference: routedModelTrialPreference,
         rolePreference: routedRolePreference,
         pipelineValueShadow: routedPipelineValueShadow,
         capability: startsOnEconomy ? economyCapability : requestedCapability,
@@ -4095,6 +4105,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
       selection: routedClaudeSelection,
       preferenceBypass: routedClaudePreferenceBypass,
       capabilityPreference: routedCapabilityPreference,
+      modelTrialPreference: routedModelTrialPreference,
       rolePreference: routedRolePreference,
       pipelineValueShadow: routedPipelineValueShadow,
       capability: requestedCapability,
@@ -7537,7 +7548,7 @@ function finishWorktreeAdd(repoDir: string, worktreePath: string, deps: Worktree
     if (seed === "mismatch" && Array.isArray(observation.donors) && observation.donors[0]?.reason === "version-mismatch") {
       try { retireSupersededWholeTypecheckSeed(worktreePath); }
       catch (error) {
-        deps.log?.("worktree.typecheck_seed_failed", { worktreePath, outcome: "unwritable", operation: "retire-superseded-whole", error: String(error) });
+        deps.log?.("worktree.typecheck_seed_failed", { worktreePath, outcome: "unwritable", operation: "retire-superseded-whole", ...observation, error: String(error) });
       }
     }
   }

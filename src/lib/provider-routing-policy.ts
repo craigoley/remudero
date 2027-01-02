@@ -481,11 +481,20 @@ export interface PreferenceCohortInput {
   reviewsWaiting: number | undefined;
   /** The provider whose work this spawn continues, for a later turn of a build. */
   continues?: string;
+  /** The opted-in live Claude draw that supplied this build's model and effort. */
+  liveClaudeTrial?: string;
 }
 
 /** `stood-aside` and `not-sampled` are the two groups of builds that could move; any other word is why a build could not. */
 export type PreferenceCohortOutcome = "stood-aside" | "not-sampled" | "continues-preferred" | "reviews-waiting" | "review-queue-unread" |
   "other-provider-excluded" | "other-provider-unread" | "other-provider-stale" | "other-provider-below-review-reserve";
+
+export interface RoutedModelTrialPreference {
+  id: string;
+  outcome: "preferred" | "continuation" | "review-reserve-unconfigured" | SubscriptionReviewHold;
+}
+
+type SubscriptionReviewHold = Exclude<PreferenceCohortOutcome, "stood-aside" | "not-sampled" | "continues-preferred">;
 
 /** A capability preference as a routing decision used it, on the assignment row: whether it governed, and what the cohort said. */
 export interface RoutedCapabilityPreference {
@@ -495,6 +504,22 @@ export interface RoutedCapabilityPreference {
   cohort?: { id: string; outcome: PreferenceCohortOutcome };
 }
 
+/** Shared by cohort samples and live Claude draws, before either draw can influence routing. */
+function subscriptionReviewHold(provider: WorkerProviderId, reserve: number, input: PreferenceCohortInput,
+  budget: ExpiringBudgetInput, routable: readonly WorkerProviderId[]): SubscriptionReviewHold | undefined {
+  if (input.reviewsWaiting === undefined) return "review-queue-unread";
+  if (input.reviewsWaiting > 0) return "reviews-waiting";
+  if (!routable.includes(provider) || budget.excludeProviders?.includes(provider)) return "other-provider-excluded";
+  const capacity = budget.capacities.find((entry) => entry.provider === provider);
+  if (capacity?.carriedForward !== undefined) return "other-provider-stale";
+  // One rung whatever the reset: the room that ordinary work may spend in a window's last day is still the reviews' here.
+  const verdict = capacity && providerEligibility(capacity, reserve,
+    { nowMs: budget.timing?.nowMs ?? systemClock.now(), policy: [{ maxHoursToReset: Infinity, limitPct: 100 - reserve }] });
+  if (verdict === undefined || verdict.reason === "unreadable") return "other-provider-unread";
+  if (!verdict.eligible || verdict.lane !== undefined) return "other-provider-below-review-reserve";
+  return undefined;
+}
+
 /** A declared cohort's answer for one build, or undefined when the cohort is off or the spawn is no build. Every doubt keeps the preference. */
 function preferenceCohortDecision(cohort: PreferenceCohort | undefined, input: PreferenceCohortInput, preferred: WorkerProviderId,
   budget: ExpiringBudgetInput, routable: readonly WorkerProviderId[]): { id: string; outcome: PreferenceCohortOutcome } | undefined {
@@ -502,18 +527,8 @@ function preferenceCohortDecision(cohort: PreferenceCohort | undefined, input: P
   const answer = (outcome: PreferenceCohortOutcome) => ({ id: cohort.id, outcome });
   // A later turn would start without the session that knows the work.
   if (input.continues === preferred) return answer("continues-preferred");
-  if (input.reviewsWaiting === undefined) return answer("review-queue-unread");
-  if (input.reviewsWaiting > 0) return answer("reviews-waiting");
-  const other = preferred === "claude" ? "codex" : "claude";
-  if (!routable.includes(other) || budget.excludeProviders?.includes(other)) return answer("other-provider-excluded");
-  const capacity = budget.capacities.find(({ provider }) => provider === other);
-  if (capacity?.carriedForward !== undefined) return answer("other-provider-stale");
-  // One rung whatever the reset: the room that ordinary work may spend in a window's last day is still the reviews' here.
-  const reserve = cohort.reviewReservePercent;
-  const verdict = capacity && providerEligibility(capacity, reserve,
-    { nowMs: budget.timing?.nowMs ?? systemClock.now(), policy: [{ maxHoursToReset: Infinity, limitPct: 100 - reserve }] });
-  if (verdict === undefined || verdict.reason === "unreadable") return answer("other-provider-unread");
-  if (!verdict.eligible || verdict.lane !== undefined) return answer("other-provider-below-review-reserve");
+  const hold = subscriptionReviewHold(preferred === "claude" ? "codex" : "claude", cohort.reviewReservePercent, input, budget, routable);
+  if (hold) return answer(hold);
   // The draw comes last, so that "not-sampled" names only builds that could have moved: the group to compare with.
   const draw = createHash("sha256").update(["preference-cohort/v1", cohort.id, input.buildTaskId].join("\0")).digest().readUInt32BE(0) / 0x1_0000_0000;
   return answer(draw < cohort.share ? "stood-aside" : "not-sampled");
@@ -589,6 +604,7 @@ export function policyForCapability(
   policy: EffectiveProviderRoutingPolicy;
   capabilityPreference?: RoutedCapabilityPreference;
   rolePreference?: { role: string; provider: WorkerProviderId };
+  modelTrialPreference?: RoutedModelTrialPreference;
 } {
   if (policy.preference !== "automatic") return { policy };
   const roleName = role?.role;
@@ -599,17 +615,26 @@ export function policyForCapability(
   if (roleName !== undefined && roleProvider !== undefined && policy.routableProviders.includes(roleProvider)) {
     return { policy: { ...policy, preference: roleProvider }, rolePreference: { role: roleName, provider: roleProvider } };
   }
+  let modelTrialPreference: RoutedModelTrialPreference | undefined;
+  if (cohort?.liveClaudeTrial && cohort.buildTaskId !== undefined && budget) {
+    const reserve = cohort.cohorts?.[capability!]?.reviewReservePercent;
+    const outcome = cohort.continues !== undefined ? "continuation" : reserve === undefined ? "review-reserve-unconfigured"
+      : subscriptionReviewHold("claude", Math.max(reserve, policy.reservePercent), cohort, budget, policy.routableProviders) ?? "preferred";
+    modelTrialPreference = { id: cohort.liveClaudeTrial, outcome };
+    if (outcome === "preferred") return { policy: { ...policy, preference: "claude" }, modelTrialPreference };
+  }
+  const trial = modelTrialPreference ? { modelTrialPreference } : {};
   const provider = capability === undefined ? undefined : preferences?.[capability];
-  if (provider === undefined || !policy.routableProviders.includes(provider)) return { policy };
+  if (provider === undefined || !policy.routableProviders.includes(provider)) return { policy, ...trial };
   const timing = budget?.timing;
   const expiring = timing !== undefined && budget!.capacities.some((other) => other.provider !== provider &&
     policy.routableProviders.includes(other.provider) && !budget!.excludeProviders?.includes(other.provider) &&
     inFinalRungWithBudget(other, policy.reservePercent, timing));
-  if (expiring) return { policy, capabilityPreference: { capability: capability!, provider, stoodAside: "expiring-budget" } };
+  if (expiring) return { policy, ...trial, capabilityPreference: { capability: capability!, provider, stoodAside: "expiring-budget" } };
   const decided = budget && cohort && preferenceCohortDecision(cohort.cohorts?.[capability!], cohort, provider, budget, policy.routableProviders);
   const recorded = { capability: capability!, provider, ...(decided ? { cohort: decided } : {}) };
-  if (decided?.outcome === "stood-aside") return { policy, capabilityPreference: { ...recorded, stoodAside: "cohort-headroom" } };
-  return { policy: { ...policy, preference: provider }, capabilityPreference: recorded };
+  if (decided?.outcome === "stood-aside") return { policy, ...trial, capabilityPreference: { ...recorded, stoodAside: "cohort-headroom" } };
+  return { policy: { ...policy, preference: provider }, ...trial, capabilityPreference: recorded };
 }
 
 /**
