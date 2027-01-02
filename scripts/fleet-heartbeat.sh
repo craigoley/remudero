@@ -976,6 +976,39 @@ consumer_${name}_unread=${why}}"
   return 0
 }
 
+# Every folder and file on the data disk that no consumer above measures, two levels down, in one du. Each one that holds
+# UNLISTED_FLOOR_KB, or cannot be read, is published under its own path. Without this, 45 GiB of a filling disk had no
+# name on 2027-01-02. A path that is no filesystem's root is not walked: it would be some other disk.
+UNLISTED_FLOOR_KB=1048576
+consumer_kb_unlisted() {
+  local disk="$1" top p device out status paths=()
+  mount_root_used_kb "$disk" >/dev/null || return 0
+  for top in "$disk"/*; do
+    case "$top" in "$disk"/agent-codex*|"$disk"/tmp|"$disk"/lost+found) continue ;; esac
+    [ -e "$top" ] && [ ! -L "$top" ] || continue
+    [ -d "$top" ] && [ -r "$top" ] && [ -x "$top" ] || { paths+=("$top"); continue; }
+    for p in "$top"/* "$top"/.[!.]*; do
+      case "$p" in "$top"/child-entries|"$top"/state-backups) continue ;; esac
+      [ -e "$p" ] && [ ! -L "$p" ] && ! [ "$p" -ef "${RMD_ROOT}/state" ] && paths+=("$p")
+    done
+  done
+  [ "${#paths[@]}" -gt 0 ] || return 0
+  device="$(df_field "$disk" 1)"
+  out="$(LC_ALL=C du_idle "${paths[@]}" 2>&1)"; status=$?
+  [ "$status" != 124 ] || CONSUMER_WALK_CUT="${CONSUMER_WALK_CUT:+${CONSUMER_WALK_CUT},}disk_unlisted"
+  CONSUMER_LINES="${CONSUMER_LINES}$(printf '%s\n' "$out" | awk -v disk="$disk/" -v floor="$UNLISTED_FLOOR_KB" -v device="${device:-unknown}" '
+    function named(path) { path = tolower(substr(path, length(disk) + 1)); gsub(/[^a-z0-9]/, "_", path); return "consumer_disk_" path }
+    /^du: .*Permission denied$/ {
+      path = $0; sub(/^[^\047]*\047/, "", path); sub(/\047: Permission denied$/, "", path)
+      n = split(substr(path, length(disk) + 1), part, "/"); denied[named(disk part[1] (n > 1 ? "/" part[2] : ""))] = 1; next
+    }
+    /^[0-9]+\t/ { kb = $1; path = $0; sub(/^[0-9]+\t/, "", path); size[named(path)] += kb }
+    END {
+      for (name in denied) { printf "\n%s_kb=unknown\n%s_device=%s\n%s_unread=denied", name, name, device, name; delete size[name] }
+      for (name in size) if (size[name] >= floor) printf "\n%s_kb=%.0f\n%s_device=%s", name, size[name], name, device
+    }')"
+}
+
 # Batch temp entries into one du and use one df per root (W1-T13190). A failed, cut, or
 # nonnumeric result makes the whole total unknown (du_total). Each direct child uses the root's device.
 consumer_kb_by_root() {
@@ -2932,6 +2965,8 @@ if [ "$CONSUMER_PROBE" = "walked" ]; then
   consumer_kb tsx_cache ${TSX_CACHE_PATHS[@]+"${TSX_CACHE_PATHS[@]}"}
   consumer_kb_by_root tmp_leftovers ${TMP_LEFTOVER_PATHS[@]+"${TMP_LEFTOVER_PATHS[@]}"}
   consumer_kb hand_worktrees "${HOME}/rmd-work"
+  # Last, so a walk that runs out of time still has every size above.
+  if [ -n "${DATA_DISK:-}" ]; then consumer_kb_unlisted "$DATA_DISK"; fi
   WALK_USED_KB="$CONSUMER_USED_KB"; WALK_EPOCH="$CONSUMER_NOW_S"
   CONSUMER_LINES="${CONSUMER_LINES}
 consumer_measured_ts=${NOW_ISO}"
