@@ -313,10 +313,10 @@ export function liveLedgerRowsNow(path: string): ReadonlyArray<Readonly<Record<s
     : createLiveLedgerTail(path, Number.POSITIVE_INFINITY, { keepUntimed: true })(0);
 }
 
-/** The shared rows and the torn lines dropped among them, where this process already keeps them; undefined where it does not. */
+/** The shared rows and torn line count, including an in-flight partial line, if this process already keeps the tail. */
 export function keptLiveLedgerRows(path: string): { rows: ReadonlyArray<Record<string, unknown>>; torn: number } | undefined {
   const tail = shared.get(path);
-  return tail && { rows: tail.read(0), torn: tail.torn() };
+  return tail && { rows: tail.read(0), torn: tail.torn() + Number(tail.unfinished()) };
 }
 
 /** A union read of named steps takes these rows instead of parsing the live file again. A damaged or unfinished line is one the
