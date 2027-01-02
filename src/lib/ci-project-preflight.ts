@@ -23,6 +23,17 @@ export interface ProjectPreflightOptions {
   ciParity?: boolean;
   coverage?: boolean;
   proofs?: boolean;
+  /** W1-T20693: the pre-open gate's run. A profile's `lightArgs` may then narrow a script to what the change reaches. */
+  light?: boolean;
+}
+
+/** Vitest's `--changed=origin/main` diffs from the merge base and fails the run without one, so ask for it first. */
+function readsMergeBase(root: string): boolean {
+  try {
+    return hostWorktreeGit(root, ["merge-base", "origin/main", "HEAD"]).trim() !== "";
+  } catch {
+    return false; // No remote main, no shared commit or no git: every one of them runs the whole suite.
+  }
 }
 
 function declaredCiCommands(ciYmlText: string): Set<string> {
@@ -73,6 +84,7 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
       if (!declared.has(command)) throw new Error(`CI declaration missing: ${command}`);
     };
     const instrumented = options.coverage || options.ciParity;
+    const lightArgs = options.light && !instrumented && quality.lightArgs && readsMergeBase(root) ? quality.lightArgs : undefined;
     const names = [...quality.run.map(name => instrumented && name === coverage?.replaces ? coverage.script : name),
       ...(options.ciParity ? parity?.run ?? [] : [])];
     // The uninstrumented replacement also relies on CI declaring the coverage script.
@@ -88,7 +100,7 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
       if (pkg.scripts?.[name] !== quality.scripts[name]) throw new Error(`missing or changed target script: ${name}`);
       const script = declaredScript(name);
       if (gaps.includes(script)) throw new Error(`CI declaration missing: ${quality.ciCommands?.[script] ?? `npm run ${script}`}`);
-      commands.push({ name, file: "npm", args: ["run", name, ...(quality.scriptArgs?.[name] ?? [])] });
+      commands.push({ name, file: "npm", args: ["run", name, ...(quality.scriptArgs?.[name] ?? []), ...(lightArgs?.[name] ?? [])] });
     }
     if (parity?.audit && options.ciParity) {
       requireDeclaration(`npm ${parity.audit.join(" ")}`);

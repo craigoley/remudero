@@ -354,3 +354,66 @@ test("W1-T15863: the declared-empty row is reviewed data and registers no suite"
   file.declaredEmpty.push({ owner: "craigoley", repo: "wreckterra" });
   assert.throws(() => parseTargetProfiles(JSON.stringify(file)), /duplicate target row: craigoley\/wreckterra/);
 });
+
+/** The argv that the gate, or another run, gives the product's own test script. */
+function testScriptArgs(dir: string, script: string, options: Parameters<typeof resolveProjectPreflight>[1]): string[] {
+  const project = resolveProjectPreflight(dir, options);
+  assert.equal(project.kind, "consumer", project.kind === "unavailable" ? project.reason : undefined);
+  const command = project.kind === "consumer" ? project.commands.find((one) => one.name === script) : undefined;
+  assert.ok(command, `${script} is among the commands`);
+  return command.args;
+}
+
+/** A checkout one commit ahead of the origin/main it was cut from. */
+function branched(t: TestContext, repo?: string) {
+  const f = fixture(repo);
+  t.after(() => f.cleanup());
+  f.git("commit", "--allow-empty", "-m", "chore: the base");
+  f.git("update-ref", "refs/remotes/origin/main", "HEAD");
+  f.git("commit", "--allow-empty", "-m", "feat: the change");
+  return f;
+}
+const WHOLE = ["run", "test:unit", "--", "--maxWorkers=1"];
+
+test("W1-T20693 criterion 1: the gate asks for the tests the change reaches", async (t) => {
+  const f = branched(t);
+  assert.deepEqual(testScriptArgs(f.dir, "test:unit", { light: true }), [...WHOLE, "--changed=origin/main"]);
+  // Through the command the gate launches: only its --light carries the request to the product's script.
+  const log = console.log;
+  console.log = () => {};
+  t.after(() => { console.log = log; });
+  for (const [flags, expected] of [[["--light"], [...WHOLE, "--changed=origin/main"]], [[], WHOLE]] as const) {
+    const calls: string[][] = [];
+    assert.equal(await preflightCommand([...flags], { projectRoot: f.dir, projectTestSlot: f.testSlot, spawn: (file, args, opts) => {
+      calls.push(unwrapLowPriority(file, args).args);
+      return passing(file, args, opts);
+    } }), 0);
+    assert.deepEqual(calls.filter((args) => args[1] === "test:unit"), [expected], `flags: ${flags.join(" ") || "none"}`);
+  }
+});
+
+test("W1-T20693 criterion 2: without a readable base the whole suite runs", (t) => {
+  const f = branched(t);
+  assert.ok(testScriptArgs(f.dir, "test:unit", { light: true }).includes("--changed=origin/main"), "the control reads its base");
+  const tree = f.git("rev-parse", "HEAD^{tree}").trim();
+  f.git("update-ref", "refs/remotes/origin/main", f.git("commit-tree", tree, "-m", "chore: an unrelated root").trim());
+  assert.deepEqual(testScriptArgs(f.dir, "test:unit", { light: true }), WHOLE, "origin/main shares no commit");
+  f.git("update-ref", "-d", "refs/remotes/origin/main");
+  assert.deepEqual(testScriptArgs(f.dir, "test:unit", { light: true }), WHOLE, "origin/main is absent");
+});
+
+test("W1-T20693 criterion 3: every other run keeps the whole suite", (t) => {
+  const f = branched(t);
+  for (const options of [{}, { ciParity: true }, { ciParity: true, light: true }]) {
+    assert.deepEqual(testScriptArgs(f.dir, "test:unit", options), WHOLE, JSON.stringify(options));
+  }
+  const covered = branched(t, "wreckterra");
+  for (const options of [{ coverage: true }, { coverage: true, light: true }]) {
+    assert.deepEqual(testScriptArgs(covered.dir, "test:coverage", options), testScriptArgs(covered.dir, "test:coverage", { coverage: true }));
+  }
+});
+
+test("W1-T20693 criterion 4: a product without the field is unchanged", (t) => {
+  const f = branched(t, "wreckterra");
+  assert.deepEqual(resolveProjectPreflight(f.dir, { light: true }), resolveProjectPreflight(f.dir));
+});

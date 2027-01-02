@@ -19543,6 +19543,7 @@ export async function preflightCommand(rest: string[], deps: PreflightCommandDep
   const root = deps.projectRoot ?? repoRoot;
   const project = resolveProjectPreflight(root, {
     ciParity: rest.includes("--ci-parity"), coverage: rest.includes("--coverage"), proofs: rest.includes("--proofs"),
+    light: rest.includes("--light"),
   });
   const core = project.kind === "core";
   if (stepLog) {
