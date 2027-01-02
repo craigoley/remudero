@@ -2051,6 +2051,42 @@ export async function restoreBoundaryCheckpoint(
   return { base: "main", headSha: merged, merged: true, mainSha, ...absence };
 }
 
+/** W1-T14463: the source branch of a restored checkpoint is deleted once origin's copy of this run's branch holds its tip. */
+export async function retireCheckpointSource(
+  source: { branch: string; headSha: string },
+  branch: string,
+  taskId: string,
+  git: (args: string[]) => Promise<string>,
+  log: (step: string, data: Record<string, unknown>) => void,
+): Promise<"retired" | "kept"> {
+  const row = { task_id: taskId, source_branch: source.branch, source_head_sha: source.headSha, branch };
+  const kept = (reason: string, error?: unknown): "kept" => {
+    log("implement.checkpoint_source_retired", { ...row, outcome: "kept", reason, ...(error === undefined ? {} : { error: String((error as Error)?.message ?? error) }) });
+    return "kept";
+  };
+  const remoteHead = async (name: string): Promise<string> => (await git(["ls-remote", "origin", `refs/heads/${name}`])).trim().split(/\s+/)[0] ?? "";
+  try {
+    if (source.branch === branch) return kept("same_branch");
+    const sourceHead = await remoteHead(source.branch);
+    if (sourceHead === "") return kept("source_absent");
+    if (sourceHead !== source.headSha) return kept("source_moved");
+    const successor = await remoteHead(branch);
+    if (!/^[0-9a-f]{40}$/.test(successor)) return kept("successor_unpushed");
+    try {
+      await git(["merge-base", "--is-ancestor", source.headSha, successor]);
+    } catch (error) {
+      // Exit 1 (not an ancestor) and an unreadable successor both keep the source; the row carries the git error.
+      return kept("successor_lacks_tip", error);
+    }
+    await git(["push", "--quiet", `--force-with-lease=refs/heads/${source.branch}:${source.headSha}`, "origin", `:refs/heads/${source.branch}`]);
+  } catch (error) {
+    // A failed read or a refused lease keeps the source for the next sweep; the row names the error.
+    return kept("retire_failed", error);
+  }
+  log("implement.checkpoint_source_retired", { ...row, outcome: "retired" });
+  return "retired";
+}
+
 function diffFileChangesFromPatch(diff: string): DiffFileChange[] {
   const byFile = new Map<string, string[]>();
   let file = "";
@@ -7905,6 +7941,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         () => log(HANDED_START_STEP, { outcome: "removed", branch: handedStart!.branch, pr_number: prNumberFromRef(prUrl) }),
         (error: unknown) => log(HANDED_START_STEP, { outcome: "kept", branch: handedStart!.branch, pr_number: prNumberFromRef(prUrl), error: String((error as Error)?.message ?? error) }));
     }
+    if (restoredCheckpoint) await retireCheckpointSource(restoredCheckpoint, branch, taskId, (args) => hostWorktreeGitAsync(worktreePath, args), log);
     await host.ledgerRunPrBaseDistance(worktreePath, { pr_url: prUrl, branch, head_sha: openedHead.head_sha }, log, say);
     say(`PR: ${prUrl}`);
 
