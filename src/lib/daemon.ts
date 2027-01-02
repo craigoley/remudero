@@ -2182,7 +2182,7 @@ export interface DaemonDeps {
   fleetLane?: FleetLaneDeps<number | Promise<number>>;
   /** W1-T9097: lane mode, memory and CPU ports (lib/lane-governor.ts). Neither these nor `fleetLane` means no governor. */
   laneGovernor?: LaneGovernorPorts;
-  /** W1-T4390: second SRE enforcer each tick ({@link stepSreGovernor}). The default ledger root is `fleetLane`'s, which has no escalation repo. */
+  /** W1-T4390: second SRE enforcer each tick ({@link stepSreGovernor}). The default ledger root is `fleetLane`'s, which has no escalation repo (W1-T4227). */
   sreGovernor?: SreGovernorEnforcer;
   /** W1-T4110/W1-T4941: registered gardens, including the backlog gardener, start off the loop through `rmd garden run <name>` on independent timers. */
   gardens?: ReadonlyArray<(intervalMs: number) => { stop: () => void }>;
