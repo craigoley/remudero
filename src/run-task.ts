@@ -869,7 +869,7 @@ import { ghTraceGateway } from "./lib/trace.js";
 import { inCheckout, runSessionDraftPass, sessionDraftGit, sessionDraftsDue, type SessionDraftPorts } from "./lib/triage-session-drafts.js";
 import { CONVENTIONAL_LIMITS, checkCommitMessage, defaultPreflightSpawn, fitConventionalTitle, runPreflight, shapeCommitMessage, wrapBodyLines, type PreflightDeps, type PreflightSpawn } from "./lib/commit-message.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "./lib/plan-filing-fix-guard.js";
-import { resolveProjectPreflight, runProjectPreflight } from "./lib/ci-project-preflight.js";
+import { readsMergeBase, resolveProjectPreflight, runProjectPreflight } from "./lib/ci-project-preflight.js";
 import { observeSynchronousPreflightPhase, reportPreflightPhase, type PreflightPhaseReporter } from "./lib/preflight-phase-progress.js";
 import { PREFLIGHT_CHECK_GARDEN, preflightCheckGardenSpec } from "./lib/preflight-check-gardener.js";
 import {
@@ -19543,7 +19543,7 @@ export async function preflightCommand(rest: string[], deps: PreflightCommandDep
   const root = deps.projectRoot ?? repoRoot;
   const project = resolveProjectPreflight(root, {
     ciParity: rest.includes("--ci-parity"), coverage: rest.includes("--coverage"), proofs: rest.includes("--proofs"),
-    light: rest.includes("--light"),
+    light: rest.includes("--light") && await readsMergeBase(root),
   });
   const core = project.kind === "core";
   if (stepLog) {

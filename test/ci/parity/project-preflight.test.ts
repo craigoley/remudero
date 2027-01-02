@@ -375,31 +375,33 @@ function branched(t: TestContext, repo?: string) {
 }
 const WHOLE = ["run", "test:unit", "--", "--maxWorkers=1"];
 
-test("W1-T20693 criterion 1: the gate asks for the tests the change reaches", async (t) => {
-  const f = branched(t);
-  assert.deepEqual(testScriptArgs(f.dir, "test:unit", { light: true }), [...WHOLE, "--changed=origin/main"]);
-  // Through the command the gate launches: only its --light carries the request to the product's script.
+/** What the command that the gate launches runs for the product's unit suite. */
+async function gateRuns(t: TestContext, f: ReturnType<typeof fixture>, flags: string[]): Promise<string[][]> {
   const log = console.log;
   console.log = () => {};
   t.after(() => { console.log = log; });
-  for (const [flags, expected] of [[["--light"], [...WHOLE, "--changed=origin/main"]], [[], WHOLE]] as const) {
-    const calls: string[][] = [];
-    assert.equal(await preflightCommand([...flags], { projectRoot: f.dir, projectTestSlot: f.testSlot, spawn: (file, args, opts) => {
-      calls.push(unwrapLowPriority(file, args).args);
-      return passing(file, args, opts);
-    } }), 0);
-    assert.deepEqual(calls.filter((args) => args[1] === "test:unit"), [expected], `flags: ${flags.join(" ") || "none"}`);
-  }
+  const calls: string[][] = [];
+  assert.equal(await preflightCommand(flags, { projectRoot: f.dir, projectTestSlot: f.testSlot, spawn: (file, args, opts) => {
+    calls.push(unwrapLowPriority(file, args).args);
+    return passing(file, args, opts);
+  } }), 0);
+  return calls.filter((args) => args[1] === "test:unit");
+}
+
+test("W1-T20693 criterion 1: the gate asks for the tests the change reaches", async (t) => {
+  const f = branched(t);
+  assert.deepEqual(await gateRuns(t, f, ["--light"]), [[...WHOLE, "--changed=origin/main"]]);
+  assert.deepEqual(await gateRuns(t, f, []), [WHOLE], "only the gate's own flag narrows the suite");
 });
 
-test("W1-T20693 criterion 2: without a readable base the whole suite runs", (t) => {
+test("W1-T20693 criterion 2: without a readable base the whole suite runs", async (t) => {
   const f = branched(t);
-  assert.ok(testScriptArgs(f.dir, "test:unit", { light: true }).includes("--changed=origin/main"), "the control reads its base");
+  assert.ok((await gateRuns(t, f, ["--light"]))[0]!.includes("--changed=origin/main"), "the control reads its base");
   const tree = f.git("rev-parse", "HEAD^{tree}").trim();
   f.git("update-ref", "refs/remotes/origin/main", f.git("commit-tree", tree, "-m", "chore: an unrelated root").trim());
-  assert.deepEqual(testScriptArgs(f.dir, "test:unit", { light: true }), WHOLE, "origin/main shares no commit");
+  assert.deepEqual(await gateRuns(t, f, ["--light"]), [WHOLE], "origin/main shares no commit");
   f.git("update-ref", "-d", "refs/remotes/origin/main");
-  assert.deepEqual(testScriptArgs(f.dir, "test:unit", { light: true }), WHOLE, "origin/main is absent");
+  assert.deepEqual(await gateRuns(t, f, ["--light"]), [WHOLE], "origin/main is absent");
 });
 
 test("W1-T20693 criterion 3: every other run keeps the whole suite", (t) => {
