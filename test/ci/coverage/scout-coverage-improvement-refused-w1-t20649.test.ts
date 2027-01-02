@@ -138,14 +138,14 @@ function readCoverageWithFailure(failing: ReadName, stderr: string, times = 1) {
   }
 }
 
-test("W1-T20649: coverage_improvement.refused no longer recurs", async () => {
+test("W1-T20649: coverage_improvement.refused no longer recurs", { concurrency: false }, async () => {
   const { result, rows, attempts } = await readCoverageWithJobsFailure("gh: Server Error (HTTP 502)", true);
   assert.deepEqual(result, { status: "read", lcovText, workflowRunId: 203, headSha: "abc", artifactId: 103, prNumber: 13 });
   assert.equal(attempts, 2);
   assert.deepEqual(rows.map((row) => row.step), ["coverage_improvement.read"]);
 });
 
-test("W1-T20649: the symptom is still recorded when its failure occurs", async () => {
+test("W1-T20649: the symptom is still recorded when its failure occurs", { concurrency: false }, async () => {
   const { result, rows, attempts } = await readCoverageWithJobsFailure("gh: Server Error (HTTP 502)");
   assert.equal(attempts, 2);
   assert.equal(result.status, "refused");
@@ -158,7 +158,7 @@ test("W1-T20649: the symptom is still recorded when its failure occurs", async (
   assert.equal(rows[0].run_id, "coverage-jobs-test");
 });
 
-test("coverage jobs lookup refuses a forbidden request on the first attempt", async () => {
+test("coverage jobs lookup refuses a forbidden request on the first attempt", { concurrency: false }, async () => {
   const { result, rows, attempts } = await readCoverageWithJobsFailure("gh: Forbidden (HTTP 403)");
   assert.equal(attempts, 1);
   assert.equal(result.status, "refused");
@@ -167,13 +167,13 @@ test("coverage jobs lookup refuses a forbidden request on the first attempt", as
   assert.equal(rows[0].step, "coverage_improvement.refused");
 });
 
-test("W1-T20739 criterion 1: a transient jobs 502 recovers through the production gh transport; default gh transport retries a transient jobs 502 and returns artifact coverage", () => {
+test("W1-T20813 criterion 1: a transient jobs 502 recovers through the production gh transport", { concurrency: false }, () => {
   const { result, jobsCalls } = readCoverageWithProductionGh();
   assert.deepEqual(result, recovered);
   assert.equal(jobsCalls, 2);
 });
 
-test("W1-T20739 criterion 2: a recovered production read records only the read row", () => {
+test("W1-T20813 criterion 2: a recovered production read records only the read row", { concurrency: false }, () => {
   const { rows } = readCoverageWithProductionGh();
   assert.deepEqual(rows.map((row) => row.step), ["coverage_improvement.read"]);
 });

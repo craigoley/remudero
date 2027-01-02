@@ -1,12 +1,16 @@
 import assert from "node:assert/strict";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { describe, test } from "node:test";
 
-import { fixCommandHelpers } from "#src/cli/commands/fix.js";
+import { fixCommandHelpers, runFixRung } from "#src/cli/commands/fix.js";
+import type { Config } from "#src/lib/config.js";
 import { taskContractRevision } from "#src/lib/escalate.js";
 import { NEW_FINDINGS_REDESIGN_REASON, type FixProgressInput, type FixProgressJudge } from "#src/lib/fix-progress-judge.js";
 import { parseTasksFromYaml } from "#src/lib/plan.js";
-import { CONTRACT_AMENDED_REFRESH_STEP, DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
-import { fixCommandHost } from "#test/helpers/run-task-test.js";
+import { buildFixProgressInputWithHostedProofs, CONTRACT_AMENDED_REFRESH_STEP, DEFAULT_SWEEP_POLICY, runSweep, type OpenPrView, type SweepDeps } from "#src/lib/sweep.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+import { buildFixRungDispatchArgs, fixCommandHost } from "#test/helpers/run-task-test.js";
 
 // #22622 (W1-T14477), 2026-12-17: its report lacked ledger rows, its record gained them at 02:56Z and the sweep released it
 // at 03:00Z. At 03:05Z the judge wrote that the next round is the first to use the amended record, answered
@@ -144,5 +148,163 @@ describe("an amended record gets one fix round before a redesign answer can hold
     assert.equal(f.dispatched.length, 0);
     assert.equal(f.escalated.length, 1);
     assert.match(f.escalated[0]!, /missing-input/);
+  });
+});
+
+// #26265 (W1-T12170), 2027-01-02: the record was corrected between the judge's last answer and the end of the round it started.
+// No hold stood then, so the sweep released nothing, and the next change-approach answer held the pull request with the corrected
+// record never tried.
+
+type Judged = { revision?: string; adopted?: boolean };
+const OLD: Judged = { revision: taskContractRevision(BEFORE) };
+const NEW: Judged = { revision: taskContractRevision(AMENDED) };
+
+/** Two rounds, each judged under the given revision before its dispatch, and a sweep that now reads `current`. */
+function judgedRounds(judgedUnder: [Judged, Judged], current: typeof BEFORE | undefined) {
+  let clock = NOW - 300 * MIN;
+  const rows: Row[] = [];
+  const add = (more: Row[]) => { for (const row of more) rows.push({ ts: new Date(clock += 1000).toISOString(), host: "h", run_id: "DAEMON-1", ...row }); };
+  add([finding(HEADS[0]!)]);
+  for (const [i, { revision, adopted }] of judgedUnder.entries()) {
+    add([{ step: "fix.progress_judged", task_id: TASK, pr_number: PR, head_sha: HEADS[i], site: "fix-strike", verdict: "continue", reason: "go on",
+      ...(revision === undefined ? {} : { contract_revision: revision }) }]);
+    if (adopted) add([{ step: "fix.scope_amendment", outcome: "amendment_merged", task_id: TASK, pr_number: PR, head_sha: HEADS[i], amendment_number: 22700 }]);
+    const [dispatched, done, found] = round(i, HEADS[i]!, HEADS[i + 1]!);
+    // The round's last row already carries the record's newest revision, as a scope-moved round's does. It is not what the round read.
+    add([dispatched!, { ...done, contract_revision: taskContractRevision(AMENDED) }, found!]);
+  }
+  const judged: FixProgressInput[] = [];
+  const dispatched: Array<{ head: string; approach: string | undefined }> = [];
+  const readTaskContractRevision = () => current && taskContractRevision(current);
+  const judge: FixProgressJudge = async input => { judged.push(input); return changeApproach(input); };
+  const deps: SweepDeps = {
+    ledgerPath: "/unused/corrected-during-a-round", runId: "DAEMON-1", now: () => NOW, readLedger: () => rows, appendLine: (_path, row) => add([row]),
+    readTaskContractRevision, fixProgressJudge: judge, updateBranch: async () => "updated" as const,
+    arm: () => {}, close: () => {}, escalate: () => assert.fail("nobody is asked"),
+    dispatchFix: (pr, evidence) => { dispatched.push({ head: pr.headSha, approach: evidence.progressApproach }); },
+  };
+  return { rows, judged, dispatched, judge, readTaskContractRevision, add,
+    passView: (pr: OpenPrView) => runSweep([pr], deps, DEFAULT_SWEEP_POLICY),
+    pass: (head: string, priorStrikes: number) => runSweep([view(head, priorStrikes)], deps, DEFAULT_SWEEP_POLICY),
+    disposition: () => rows.findLast(row => row.step === "sweep.disposed" && row.pr_number === PR)?.disposition };
+}
+
+const requested = async (f: ReturnType<typeof judgedRounds>, readTaskContractRevision: SweepDeps["readTaskContractRevision"]) => {
+  const sent: Array<string | undefined> = [];
+  const logged: string[] = [];
+  const outcome = await fixCommandHelpers(fixCommandHost()).routeFix("OPEN", view(HELD, 1), {
+    dispatchFix: async (_pr, evidence) => { sent.push(evidence.progressApproach); }, escalate: async () => assert.fail("nobody is asked"),
+    ledgerLines: () => f.rows, fixProgressJudge: f.judge, log: (step) => { logged.push(step); }, readTaskContractRevision,
+  });
+  return { sent, logged, outcome };
+};
+
+describe("a record corrected while a fix round runs gets one round before a redesign answer can hold its pull request", () => {
+  for (const strikes of [1, DEFAULT_SWEEP_POLICY.strikeCap]) {
+    test(`W1-T20804 criterion 1: a record corrected while the last round ran gets its round, ${strikes} strike(s)`, async () => {
+      const f = judgedRounds([OLD, OLD], AMENDED);
+      await f.pass(HELD, strikes);
+      assert.equal(f.judged.at(-1)?.signals.newFindingRounds, 2);
+      assert.equal(f.judged.at(-1)?.signals.recordAmendedAfterRounds, 2);
+      assert.deepEqual(f.dispatched, [{ head: HELD, approach: APPROACH }]);
+      assert.notEqual(f.disposition(), "refused-escalate");
+      // That round read the corrected record, so the same answer after it is a hold again.
+      f.add(round(2, HELD, AFTER_ROUND));
+      await f.pass(AFTER_ROUND, strikes);
+      assert.equal(f.dispatched.length, 1, "one round for one correction");
+      assert.equal(f.disposition(), "refused-escalate");
+    });
+  }
+
+  test("W1-T20804 criterion 2: an operator-requested fix after such a correction starts its round", async () => {
+    const f = judgedRounds([OLD, OLD], AMENDED);
+    const { sent, outcome } = await requested(f, f.readTaskContractRevision);
+    assert.deepEqual(sent, [APPROACH], JSON.stringify(outcome));
+  });
+
+  test("W1-T20804 criterion 3: a round on the current revision is followed by the hold", async () => {
+    for (const strikes of [1, DEFAULT_SWEEP_POLICY.strikeCap]) {
+      const f = judgedRounds([OLD, NEW], AMENDED);
+      await f.pass(HELD, strikes);
+      assert.equal(f.judged.at(-1)?.signals.recordAmendedAfterRounds, undefined);
+      assert.deepEqual(f.dispatched, []);
+      assert.equal(f.disposition(), "refused-escalate");
+    }
+  });
+
+  test("W1-T20804 criterion 4: an unknown revision leaves the hold as it is", async () => {
+    // A judgment that named no revision, a record that cannot be read now, and a round that took its amendment in after it was judged.
+    for (const [why, rounds, current] of [
+      ["the round's revision", [OLD, {}], AMENDED], ["the current revision", [OLD, OLD], undefined],
+      ["an amendment adopted before the dispatch", [OLD, { ...OLD, adopted: true }], AMENDED],
+    ] as Array<[string, [Judged, Judged], typeof BEFORE | undefined]>) {
+      const f = judgedRounds(rounds, current);
+      await f.pass(HELD, 1);
+      assert.equal(f.judged.at(-1)?.signals.recordAmendedAfterRounds, undefined, why);
+      assert.deepEqual(f.dispatched, [], why);
+      assert.equal(f.disposition(), "refused-escalate", why);
+    }
+  });
+
+  test("a requested fix whose record cannot be read says so and holds", async () => {
+    const f = judgedRounds([OLD, OLD], AMENDED);
+    const { sent, logged, outcome } = await requested(f, () => { throw new Error("plan unreadable"); });
+    assert.deepEqual(sent, [], JSON.stringify(outcome));
+    assert.ok(logged.includes("sweep.progress_contract_unreadable"), logged.join());
+  });
+
+  test("the repair loop's own judge is told of a record corrected while its last round ran", async (t) => {
+    const { dir, git } = gitRepo({ scope: t, kind: "corrected-record" });
+    const head = git("rev-parse", "HEAD");
+    for (const [task, expected] of [[AMENDED, 2], [BEFORE, undefined]] as const) {
+      const rows = judgedRounds([OLD, OLD], task).rows.map<Row>(row => ({ ...row, head_sha: row.head_sha === HELD ? head : row.head_sha,
+        ...(row.pushed_head_sha === HELD ? { pushed_head_sha: head } : {}) }));
+      const ledgerPath = join(dir, `${expected ?? "unchanged"}.ndjson`);
+      writeFileSync(ledgerPath, rows.map(row => JSON.stringify(row)).join("\n") + "\n");
+      const mount = { model: "sonnet", effort: "medium", maxTurns: 20, contextBudget: 120000 };
+      const pr = view(head, 2);
+      const args = buildFixRungDispatchArgs({
+        task, runId: "corrected-record", prUrl: PR_URL, branch: `run-${TASK}-1795967766352`, worktreePath: dir, mount,
+        settingsFile: join(dir, "settings.json"), config: { root: dir } as Config, budgetUsd: 5, strikeCap: 3,
+        evidence: { unmetCriteria: pr.unmetCriteria }, pr, reviewBase: { owner: "o", repo: "remudero", headCheckoutDir: dir, reviewerMount: mount },
+      });
+      const told: Array<number | undefined> = [];
+      await runFixRung({ ...args,
+        resumeCi: { handoff: { roundId: "round-1", headSha: head, priorHeadSha: HEADS[1]!, strikes: 2, retriggers: 0, mode: "review" }, state: "green" },
+        beginCiWaitResume: async () => undefined,
+        deps: {
+          ledgerPath, ledgerLines: () => rows, log: () => {}, account: result => result, say: () => {},
+          // Its answer ends the loop here, before a worker is asked for.
+          fixProgressJudge: async input => { told.push(input.signals.recordAmendedAfterRounds); throw new Error("no answer"); },
+          readLiveState: async () => ({ ok: true, state: "OPEN" }), runReview: async () => args.initialReview, fetchPrBody: async () => "body",
+          issues: { listOpen: () => [], create: () => assert.fail("nobody is asked"), comment: () => {}, closeWithComment: () => {} },
+          spawn: async () => assert.fail("no worker starts"), push: () => assert.fail("nothing is pushed"),
+          waitForCiGreen: async () => assert.fail("nothing waits for CI"),
+        },
+      }, fixCommandHost());
+      assert.ok(told.length > 0, "the judge was asked");
+      assert.ok(told.every(count => count === expected), `${told.join()} for ${expected}`);
+    }
+  });
+
+  test("a capped review's stale proof gets its round on the corrected record too", async () => {
+    for (const [current, rounds] of [[AMENDED, 1], [BEFORE, 0]] as const) {
+      const f = judgedRounds([OLD, OLD], current);
+      f.add([{ step: "review.posted", task_id: TASK, pr_url: PR_URL, head_sha: HELD, state: "success", capped: true,
+        decision_verdict: { state: "success", capped: true, criteria: [{ ...view(HELD, 1).unmetCriteria[0]!, met: true, proof_exec: "executed_stale" }] } }]);
+      await f.passView({ ...view(HELD, DEFAULT_SWEEP_POLICY.strikeCap + 1), reviewState: "success", unmetCriteria: [] });
+      assert.equal(f.judged.at(-1)?.signals.recordAmendedAfterRounds, rounds ? 2 : undefined);
+      assert.equal(f.dispatched.length, rounds);
+    }
+  });
+
+  test("the rounds of a corrected record are counted from the archive when the live ledger no longer holds their judgments", async () => {
+    const { rows } = judgedRounds([OLD, OLD], AMENDED);
+    const facts = { taskId: TASK, prNumber: PR, headSha: HELD, currentRed: [`review:${CLAIM}`], contractRevision: taskContractRevision(AMENDED),
+      ledger: rows.slice(-3) };
+    const read = async (archive: Row[]) => (await buildFixProgressInputWithHostedProofs(facts, undefined,
+      async () => ({ ok: true, rows: archive }) as never)).signals.recordAmendedAfterRounds;
+    assert.equal(await read(rows), 2);
+    assert.equal(await read(rows.filter(row => row.step !== "fix.progress_judged")), undefined, "without them the revision is unknown");
   });
 });

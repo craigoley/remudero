@@ -173,7 +173,8 @@ export interface FixProgressInput {
     /** Rounds whose scope amendment is still open: a wait on that PR, not a failed attempt. */
     scopeAmendmentsPending?: number;
     /** W1-T17083: how many rounds ran before the task's record was amended and its hold released, while no round has been
-     *  dispatched since: every one of them worked on the old record. Present only then, so it ends with the next round. */
+     *  dispatched since: every one of them worked on the old record. Present only then, so it ends with the next round.
+     *  W1-T20804: also set when the newest round read another revision of the record than the one it has now. */
     recordAmendedAfterRounds?: number;
     /** W1-T9618: rounds whose commit never reached the remote (`fix.done` subtype push_failed). Each is also a
      *  no-op round; a count that keeps growing is a push path that is broken, not a worker that needs another try. */
@@ -486,6 +487,8 @@ export function buildFixProgressInput(facts: {
   ciFailures?: readonly FixProgressCiFailure[];
   reviewFailures?: readonly FixProgressReviewFailure[];
   hostedProofResults?: readonly FixProgressHostedProofResult[];
+  /** W1-T20804: the task record's revision now, so a record corrected while the newest round ran counts as amended after it. */
+  contractRevision?: string | null;
 }, readDispatchRed: typeof redSet = redSet): FixProgressInput {
   const rounds: FixProgressRound[] = [];
   const byId = new Map<string, FixProgressRound>();
@@ -497,6 +500,10 @@ export function buildFixProgressInput(facts: {
   let capacity: Record<string, unknown> | undefined;
   let contractRevision: string | undefined;
   let roundsBeforeAmendment = 0;
+  // W1-T20804: the revision the newest round read. Its dispatch row names none, so it is the newest judgment's before the dispatch;
+  // `fix.done` and later judgments can name a newer one. Undefined is unknown, and then nothing is concluded.
+  let judgedRevision: string | undefined;
+  let newestRoundRevision: string | undefined;
   // A finding's lineage_key, and beside it the anchor identity (criterion, path, evidence digest) when its anchor was verified.
   const findingKeys = new Map<string, Map<string, string | undefined>>();
   const headOrder = new Map<string, number>();
@@ -518,7 +525,7 @@ export function buildFixProgressInput(facts: {
     const head = stringValue(row.head_sha);
     const reviewDigest = stringValue(row.review_decision_digest);
     const reviewKey = head !== undefined && reviewDigest !== undefined ? `${head}:${reviewDigest}` : undefined;
-    if (row.step === "fix.progress_judged") contractRevision = stringValue(row.contract_revision);
+    if (row.step === "fix.progress_judged") judgedRevision = contractRevision = stringValue(row.contract_revision);
     if (row.step === "fix.dispatch" || row.step === "fix.retrigger") {
       noteHead(head, index);
       if (id && byId.has(id)) continue;
@@ -528,10 +535,13 @@ export function buildFixProgressInput(facts: {
         redBefore, redClass: fixRedClass(redBefore), diffStat: row.diff_stat ?? row.diffstat, diffDigest: stringValue(row.diff_digest), completed: false,
         reviewerFailures: failuresOfDispatch(row) };
       rounds.push(round);
+      newestRoundRevision = judgedRevision;
       if (id) byId.set(id, round);
     } else if (row.step === "fix.scope_amendment" && row.outcome === "amendment_merged") {
       // W1-T19218: an ops amendment gets this row and no pr.terminal row, often after the next round was dispatched.
       const number = Number(row.amendmentNumber ?? row.amendment_number);
+      // The round about to be dispatched adopted this amendment after it was judged, so that judgment's revision is not the one it reads.
+      judgedRevision = undefined;
       for (const round of rounds) if (round.scopeAmendment?.number === number) round.scopeAmendment = { number, state: "merged" };
     } else if (row.step === "fix.scope_amendment") {
       const round = rounds.at(-1);
@@ -625,6 +635,9 @@ export function buildFixProgressInput(facts: {
   const pending = rounds.filter(r => r.scopeAmendment?.state === "pending").length;
   if (merged > 0) signals.scopeAmendmentsMerged = merged;
   if (pending > 0) signals.scopeAmendmentsPending = pending;
+  if (newestRoundRevision !== undefined && typeof facts.contractRevision === "string" && newestRoundRevision !== facts.contractRevision) {
+    roundsBeforeAmendment = rounds.length;
+  }
   if (roundsBeforeAmendment > 0 && roundsBeforeAmendment === rounds.length) signals.recordAmendedAfterRounds = roundsBeforeAmendment;
   const pushFailed = rounds.filter(r => r.completed && notLanded(r)).length;
   if (pushFailed > 0) signals.pushFailedRounds = pushFailed;

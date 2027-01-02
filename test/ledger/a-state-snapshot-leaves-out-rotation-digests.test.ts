@@ -59,3 +59,17 @@ test("a state restored without the digests answers the same rows and digests the
   assert.deepEqual([first.hits, first.parsed, first.writeFailed], [0, 1, 0], "the archive is read, and its digest is written");
   assert.equal(read(restored).hits, 1, "the next read uses the rebuilt digest");
 });
+
+test("a state snapshot leaves out the rotation slices and their unfinished copies", (t) => {
+  // A slice holds what a reader kept of the archives, and a missing one is loaded from them again.
+  const { root, state } = fixture(t);
+  const slices = join(state, "cache", "rotation-slices");
+  fs.mkdirSync(slices, { recursive: true });
+  fs.writeFileSync(join(slices, "sweep-stage-stall.json"), "{}\n");
+  fs.writeFileSync(join(slices, "sweep-stage-stall.json.6119c20e-16a9-47f3-b834-f98afe23204a.tmp"), "{");
+  fs.writeFileSync(join(state, "cache", "rotation-slices-notes.json"), "{}\n");
+  const { archiveDir, entries } = snapshotState(state, join(root, "backups"));
+  assert.deepEqual(entries.filter((rel) => rel.includes("rotation-slices")), ["cache/rotation-slices-notes.json"]);
+  assert.equal(fs.existsSync(join(archiveDir, "cache", "rotation-slices")), false);
+  assert.equal(fs.readdirSync(slices).length, 2, "the live slices are untouched");
+});

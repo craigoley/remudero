@@ -584,6 +584,23 @@ test("W1-T20805: a refused draft lets the next part have its turn, and the refus
   assert.deepEqual(f.steps("memory_waste.found").at(-1)!.refused, []);
 });
 
+test("W1-T20823 criterion 1: a refusal is saved when the off switch interrupts the filing loop", async (t) => {
+  const f = fleet(t);
+  const off = join(f.stateDir, MEMORY_WASTE_OFF), offered: string[] = [];
+  f.ports.file = async (found) => {
+    offered.push(found.part);
+    writeFileSync(off, "");
+    throw new DraftRefusedError("the finding cannot be verified");
+  };
+  const day = { closed: 226, waitAdded: 95, builds: 48 };
+  for (let i = 0; i < 2; i++) await f.next(day);
+  const costliest = "heap added while the agent works";
+  assert.deepEqual(offered, [costliest], "the switch stops the pass before the next part's turn");
+  assert.equal(f.steps("memory_waste.declined").at(-1)!.reason, MEMORY_WASTE_OFF);
+  const saved = JSON.parse(readFileSync(join(f.stateDir, "memory-waste-state.json"), "utf8")) as { refused?: Record<string, string> };
+  assert.deepEqual(saved.refused, { [`build:${costliest}`]: "2026-12-02" });
+});
+
 test("W1-T20805: a growth whose draft was refused waits too, and a day offers at most three drafts", async (t) => {
   const f = fleet(t, [{ task: "W1-T1", kind: "daemon", part: "board-snapshot.closed", outcome: "accepted", bytes: 20 * MIB, reason: "needed" }]);
   const offered: string[] = [];
