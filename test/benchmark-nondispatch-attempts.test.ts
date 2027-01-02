@@ -791,3 +791,55 @@ test("W1-T10668: terminal invocation and price uncertainty stay explicit", async
     assert.equal(ledger[3]!.notional_cost_usd, 0.75);
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
+
+test("W1-T18353 criterion 1: paired-trial attempts keep each observed cost and name every unavailable one without an amount", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-benchmark-paired-cost-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const empty = await collectWorkerResult((async function* () {})(), { childEnvKeys: [] });
+  const cases = [
+    { id: "empty", value: { ...empty, selectionAssignmentId: "empty" }, reason: "worker-result-envelope-not-reported" },
+    { id: "paid", value: result("cash", "cash", "paid"), cost: 0.25 },
+    { id: "failed", value: { ...result("cash", "cash", "failed", true), costUsd: 0.125 }, cost: 0.125 },
+    { id: "zero", value: { ...result("cash", "cash", "zero"), costUsd: 0 }, cost: 0 },
+    { id: "placeholder", value: { ...result("codex", "codex", "placeholder"), costUsd: 0 }, reason: "subscription-cost-not-reported" },
+  ];
+  for (const entry of cases) {
+    const raw = (async (input: SpawnWorkerArgs) => {
+      input.onSelectionAssignment?.(assignment(entry.id, entry.value.provider ?? "claude", entry.value.model));
+      return entry.value;
+    }) as typeof spawnWorker;
+    assert.equal(await benchmarkNonDispatchSpawn("paired-trial", raw)(args(root)), entry.value, "the worker's own result is returned");
+  }
+  const departed = { ...result("cash", "cash-a", "fallback-paid", true), costUsd: 0.375 };
+  const final = { ...result("cash", "cash-b", "fallback-final"), costUsd: 0.625 };
+  const fallback = (async (input: SpawnWorkerArgs) => {
+    input.onSelectionAssignment?.(assignment("fallback-paid", "cash", "cash-a"));
+    input.onModelFallbackAttempt?.({ selectionAssignmentId: "fallback-paid", model: "cash-a", reason: "draft-contract" as const, result: departed });
+    input.onSelectionAssignment?.(assignment("fallback-missing", "cash", "cash-missing"));
+    input.onModelFallbackAttempt?.({ selectionAssignmentId: "fallback-missing", model: "cash-missing", reason: "unsupported-response-format" });
+    input.onSelectionAssignment?.(assignment("fallback-final", "cash", "cash-b"));
+    return final;
+  }) as typeof spawnWorker;
+  assert.equal(await benchmarkNonDispatchSpawn("paired-trial", fallback)(args(root)), final);
+  const failure = Object.assign(new Error("transport failed"), { code: "EIO" });
+  const throwing = (async (input: SpawnWorkerArgs) => {
+    input.onSelectionAssignment?.(assignment("thrown", "codex", "codex"));
+    throw failure;
+  }) as typeof spawnWorker;
+  await assert.rejects(benchmarkNonDispatchSpawn("paired-trial", throwing)(args(root)), error => error === failure);
+  const attempts = rows(root).filter(row => row.step === "worker.attempt");
+  assert.equal(attempts.length, 9);
+  for (const entry of cases) {
+    const row = attempts.find(row => row.selection_assignment_id === entry.id)!;
+    assert.equal(row.total_cost_usd, entry.cost, entry.id);
+    assert.equal(row.cost_unavailable_reason, entry.reason, entry.id);
+  }
+  assert.deepEqual(attempts.slice(5).map(row => [row.selection_assignment_id, row.total_cost_usd, row.cost_unavailable_reason]), [
+    ["fallback-paid", 0.375, undefined], ["fallback-missing", undefined, "worker-result-not-reported"],
+    ["fallback-final", 0.625, undefined], ["thrown", undefined, "worker-result-not-reported"],
+  ]);
+  assert.equal(Object.hasOwn(attempts.at(-1)!, "total_cost_usd"), false, "a thrown attempt gains no synthetic amount");
+  const snapshot = benchmarkEvidenceByLane(rows(root), new Date().toISOString()).get("paired-trial")!;
+  assert.equal(snapshot.joinedTerminalOutcomes, 9);
+  assert.deepEqual(snapshot.coverage.cost, { denominator: 9, observed: 5, noTerminal: 0, notRecorded: 4 });
+});

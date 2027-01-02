@@ -591,10 +591,10 @@ export function benchmarkWorkerAttemptResources(result: WorkerResult, lane?: str
   const fields = workerLedgerFields(result);
   const observedEnvelope = typeof result.subtype === "string" && result.subtype.length > 0;
   const costEnvelopeObserved = observedEnvelope
-    && (lane !== "sweep-fix" || result.outputRetention?.originalSubtype !== "");
+    && ((lane !== "sweep-fix" && lane !== "paired-trial") || result.outputRetention?.originalSubtype !== "");
   const codexPlaceholder = result.provider === "codex";
   const costObserved = costEnvelopeObserved && !(codexPlaceholder && result.costUsd === 0);
-  const costReason = (lane !== "isolation" && lane !== "sweep-fix") || costObserved ? undefined
+  const costReason = (lane !== "isolation" && lane !== "sweep-fix" && lane !== "paired-trial") || costObserved ? undefined
     : !costEnvelopeObserved ? "worker-result-envelope-not-reported"
       : codexPlaceholder && result.outputRetention?.completion?.state === "absent" ? "codex-stdout-report-absent"
         : codexPlaceholder && fields.billing_mode === "subscription" ? "subscription-cost-not-reported"
@@ -1004,7 +1004,8 @@ export function benchmarkNonDispatchSpawn(
         const id = typeof fields.selection_assignment_id === "string" && fields.selection_assignment_id.length > 0
           ? fields.selection_assignment_id : undefined;
         if (id ? terminalAssignmentIds.has(id) : result !== undefined && terminalResults.has(result)) return;
-        if ((lane === "isolation" || lane === "sweep-fix") && fields.total_cost_usd === undefined && fields.cost_unavailable_reason === undefined) {
+        // W1-T18353: a thrown or result-less paired-trial attempt names why it has no cost; it is never given an amount.
+        if ((lane === "isolation" || lane === "sweep-fix" || lane === "paired-trial") && fields.total_cost_usd === undefined && fields.cost_unavailable_reason === undefined) {
           fields = { ...fields, cost_unavailable_reason: "worker-result-not-reported" };
         }
         if ((lane === "review" || lane === "paired-trial") && fields.tokens === undefined && fields.tokens_unavailable_reason === undefined) {
