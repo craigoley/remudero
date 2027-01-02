@@ -76,7 +76,7 @@ export interface GardenState<C extends string> {
   refusedActions?: Record<string, RefusedGardenAction>;
   /** W1-T14640: the actions of a refused landing of several, not yet told apart: the next drafts bisect them. */
   refusedSuspects?: { keys: string[]; at: string };
-  /** W1-T20797: the dropped actions the last pass saw, so the same held set is logged once, and a changed one again. */
+  /** W1-T20797: the last dropped set, used to fingerprint held refusals and stop unchanged passes from drafting again. */
   lastDropped?: string[];
   /** W1-T20367: since when each class has had something to do and landed nothing ({@link gardenTrialDue}). */
   idleSince?: Partial<Record<C, string>>;

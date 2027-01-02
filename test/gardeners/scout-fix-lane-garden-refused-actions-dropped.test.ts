@@ -17,9 +17,9 @@ function fixture(t: TestContext) {
   mkdirSync(stateDir);
   writeFileSync(join(repoRoot, "plan/tasks.yaml"), "[]\n");
   writeFileSync(gardenStatePath(stateDir, "plan"), JSON.stringify({ classes: { merge: { alpha: 1000, beta: 1 }, retire: { alpha: 3, beta: 1 }, repoint: { alpha: 1, beta: 1 } } }));
-  const add = (id: string) => writeFileSync(join(repoRoot, shard(id)), [
+  const add = (id: string, status = "queued") => writeFileSync(join(repoRoot, shard(id)), [
     `- id: ${id}`, "  title: record the queue size", "  repo: remudero", "  type: implement", "  files: [src/lib/example.ts]",
-    "  acceptance:", '    - claim: "the delivered change is present"', "      proof: 'grep: delivered in src/lib/example.ts'", "  status: queued", "",
+    "  acceptance:", '    - claim: "the delivered change is present"', "      proof: 'grep: delivered in src/lib/example.ts'", `  status: ${status}`, "",
   ].join("\n"));
   add("W1-T14019");
   add("W1-T14020");
@@ -69,9 +69,9 @@ test("W1-T20797: the symptom is still recorded when its failure occurs", (t) => 
   assert.deepEqual(f.dropped, []);
   f.pass();
   assert.equal(f.dropped.length, 1, "the first drop is recorded");
-  f.add("W1-T14021");
-  f.pass(true);
+  f.add("W1-T14021", "merged");
   f.pass();
-  assert.ok(f.dropped.length >= 2, "a real drop after inventory changes is recorded again");
+  assert.equal(f.dropped.length, 2, "the same action is recorded again when a changed shard is really dropped");
   assert.ok(Array.isArray(f.dropped[0]) && (f.dropped[0] as string[]).length > 0);
+  assert.deepEqual(f.dropped[1], f.dropped[0], "the repeated real drop has the same action identity");
 });
