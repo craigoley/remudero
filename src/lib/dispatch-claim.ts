@@ -1,7 +1,10 @@
 import { routedAnswer } from "./spawn-helper.js";
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { hostname, uptime } from "node:os";
+import { join } from "node:path";
 import { LEDGER_FILENAME } from "./ledger-path.js";
+import { sweepInflightLocksWithReceipts } from "./benchmark-run.js";
+import { readInflightLock, type InflightLockInfo, type InflightSweepResult } from "./inflight-lock.js";
 import { sameHost } from "./host-identity.js";
 import { ledgerLineDigests, ledgerLivePath, ledgerRotationEntries, readLedgerUnionRecords, realLedgerFs, rotationStampIso, type LedgerGrepFsDeps } from "./ledger-union.js";
 import { DISPATCH_VALUE_WINDOW_MS } from "./dispatch-value.js";
@@ -76,9 +79,9 @@ export function decideDispatchClaim(
   };
 }
 
-/** Which of the four release arms applies — see {@link decideDispatchClaimRelease}. Arm 4,
- *  `dead-claimant` (W1-T2784), fires on proof the claimant cannot exist, never on elapsed time. */
-export type DispatchClaimReleaseArm = "holder" | "evidence" | "dead-claimant" | "operator";
+/** Which of the five release arms applies — see {@link decideDispatchClaimRelease}. `dead-claimant` (W1-T2784) and
+ *  `reaped-holder` (W1-T8176) fire on proof the claimant cannot exist, never on elapsed time. */
+export type DispatchClaimReleaseArm = "holder" | "evidence" | "dead-claimant" | "reaped-holder" | "operator";
 
 /** The identity a claim anchor's commit message carries — `<pid>@<host> <iso>`, written by
  *  {@link gitDispatchClaimReserver}'s `mintAnchor`. */
@@ -207,6 +210,16 @@ export interface ReplacedClaimantProbe {
   readonly mintRow?: ClaimMintRow;
 }
 
+/** W1-T8176: the in-flight lock this boot reaped for the claim's task, because its holder is dead. */
+export interface ReapedHolderProbe {
+  readonly localHost: string;
+  readonly lock: InflightLockInfo;
+  /** The boot that reaped the lock, in words for the release row. */
+  readonly reapedBy: string;
+  /** The run the claim's mint row names; absent when this instance's ledger holds no such row. */
+  readonly claimRunId?: string;
+}
+
 export interface DispatchClaimReleaseDecision {
   readonly arm: DispatchClaimReleaseArm;
   readonly release: boolean;
@@ -214,14 +227,15 @@ export interface DispatchClaimReleaseDecision {
 }
 
 /**
- * PURE. The four-arm release, tried in order, no time-based expiry — an expiring claim under a
+ * PURE. The five-arm release, tried in order, no time-based expiry — an expiring claim under a
  * running lane would re-open the race this module closes (mirrors `decideTriageClaimRelease`).
  *
  *  1. HOLDER — the run that took the claim drops it in a `finally`, success or not.
  *  2. EVIDENCE — the caller's own proof the task is already done; any host may drop it.
  *  3. DEAD-CLAIMANT — W1-T2784: THIS host's anchor predates its PID namespace and the pid is absent; W1-T5047: this
  *     instance's daemon or run child minted it on another host and this daemon took state/drain.lock after the mint.
- *  4. OPERATOR — everything else; cross-host liveness is not decidable (W1-T396).
+ *  4. REAPED-HOLDER — W1-T8176: THIS boot reaped the task's in-flight lock on THIS host, and the claim is that run's.
+ *  5. OPERATOR — everything else; cross-host liveness is not decidable (W1-T396).
  *
  * FALSIFIER: test/a-claim-minted-before-this-namespace-booted-has-no-claimant.test.ts. Why:
  * docs/forensics/dispatch-claim.md#decidedispatchclaimrelease.
@@ -235,6 +249,8 @@ export function decideDispatchClaimRelease(i: {
   /** W1-T2784: this namespace's own identity. Absent (unreadable /proc) ⇒ arm 3 declines. */
   liveness?: ClaimantLivenessProbe;
   replaced?: ReplacedClaimantProbe;
+  /** W1-T8176: the lock this boot reaped for the task. Absent ⇒ arm 4 declines. */
+  reaped?: ReapedHolderProbe;
 }): DispatchClaimReleaseDecision {
   if (i.heldByThisRun) return { arm: "holder", release: true, reason: `this run holds ${dispatchClaimRef(i.taskId)} and is done with it` };
   if (i.evidenceObserved)
@@ -243,7 +259,7 @@ export function decideDispatchClaimRelease(i: {
       release: true,
       reason: `${i.taskId}'s work is already observed landed, so its claim is stale and any host may drop it`,
     };
-  // ARM 3 — every clause must hold. Any absent input declines to arm 4 rather than guessing.
+  // ARM 3 — every clause must hold. Any absent input declines to the next arm rather than guessing.
   const a = i.anchorIdentity;
   const l = i.liveness;
   if (a && l && sameHost(a.host, l.localHost) && a.mintedAtMs < l.namespaceBootMs && !l.pidPresent) {
@@ -273,6 +289,20 @@ export function decideDispatchClaimRelease(i: {
         `records that ${m.actor} minting it (${m.source}, ${m.ts}), and this daemon on ${r.localHost} has held the ` +
         `instance's single-instance lock (state/drain.lock) since ${r.lockHeldSinceIso}. The claimant's container ` +
         `was replaced, so the claimant cannot exist; releasing.`,
+    };
+  }
+  // ARM 4 — the reap proved one process dead, so the claim must be that process's own: the same run where the mint row
+  // names one, else the same pid. A claim another host minted is never this host's to judge (W1-T396).
+  const x = i.reaped;
+  if (a && x && sameHost(x.lock.host, x.localHost) && sameHost(a.host, x.localHost) &&
+      (x.claimRunId !== undefined ? x.claimRunId === x.lock.run_id : a.pid === x.lock.pid)) {
+    return {
+      arm: "reaped-holder",
+      release: true,
+      reason:
+        `${dispatchClaimRef(i.taskId)} is held by ${a.pid}@${a.host}, minted ${a.mintedAtIso}. Its run ${x.lock.run_id} ` +
+        `held ${i.taskId}'s in-flight lock as pid ${x.lock.pid} on ${x.lock.host}, and ${x.reapedBy} reaped that lock ` +
+        `because its holder is dead. The claimant cannot exist; releasing.`,
     };
   }
   return {
@@ -738,8 +768,8 @@ export interface DispatchClaimReleaseResult extends DispatchClaimReleaseDecision
 }
 
 /**
- * Applies the four-arm release. An `anchor` means this run is the holder (arm 1); otherwise the
- * decision falls to evidence, then dead-claimant, then operator. {@link decideDispatchClaimRelease}
+ * Applies the five-arm release. An `anchor` means this run is the holder (arm 1); otherwise the
+ * decision falls to evidence, dead-claimant, reaped-holder, then operator. {@link decideDispatchClaimRelease}
  * makes the call; this function only performs the I/O it authorizes — mirroring `releaseTriageClaim`.
  */
 export function releaseDispatchClaim(
@@ -752,19 +782,22 @@ export function releaseDispatchClaim(
      *  caller and test fake keeps today's three-arm behavior unchanged when it's omitted. */
     livenessProbe?: (anchor: ClaimAnchorIdentity) => ClaimantLivenessProbe | undefined;
     replacedProbe?: (anchor: ClaimAnchorIdentity) => ReplacedClaimantProbe | undefined;
+    reapedProbe?: (anchor: ClaimAnchorIdentity) => ReapedHolderProbe | undefined;
   } = {},
 ): DispatchClaimReleaseResult {
   // Only asked off the this-run path — releasing your own claim (arm 1) skips this I/O entirely.
   let anchorIdentity: ClaimAnchorIdentity | undefined;
   let liveness: ClaimantLivenessProbe | undefined;
   let replaced: ReplacedClaimantProbe | undefined;
+  let reaped: ReapedHolderProbe | undefined;
   let judged: string | undefined;
-  if (i.anchor === undefined && i.evidenceObserved !== true && (i.livenessProbe || i.replacedProbe)) {
+  if (i.anchor === undefined && i.evidenceObserved !== true && (i.livenessProbe || i.replacedProbe || i.reapedProbe)) {
     judged = reserver.holder(taskId);
     anchorIdentity = judged ? parseClaimAnchorMessage(reserver.anchorMessage?.(taskId, judged)) : undefined;
     // The pid is only meaningful once an anchor parsed — probe after, never before.
     if (anchorIdentity) liveness = i.livenessProbe?.(anchorIdentity);
     if (anchorIdentity) replaced = i.replacedProbe?.(anchorIdentity);
+    if (anchorIdentity) reaped = i.reapedProbe?.(anchorIdentity);
   }
   const decision = decideDispatchClaimRelease({
     heldByThisRun: i.anchor !== undefined,
@@ -773,10 +806,11 @@ export function releaseDispatchClaim(
     anchorIdentity,
     liveness,
     replaced,
+    reaped,
   });
   if (!decision.release) return { ...decision, dropped: false };
   // Pinned via `--force-with-lease` to the sha just judged, so a claim re-minted since survives.
-  if (decision.arm === "dead-claimant") {
+  if (decision.arm === "dead-claimant" || decision.arm === "reaped-holder") {
     return { ...decision, dropped: judged ? reserver.drop(taskId, { expect: judged }) : false };
   }
   return { ...decision, dropped: reserver.drop(taskId, i.anchor !== undefined ? { expect: i.anchor } : {}) };
@@ -791,18 +825,21 @@ export async function releaseDispatchClaimAsync(
     evidenceObserved?: boolean;
     livenessProbe?: (anchor: ClaimAnchorIdentity) => ClaimantLivenessProbe | undefined;
     replacedProbe?: (anchor: ClaimAnchorIdentity) => ReplacedClaimantProbe | undefined;
+    reapedProbe?: (anchor: ClaimAnchorIdentity) => ReapedHolderProbe | undefined;
     expect?: string;
   } = {},
 ): Promise<DispatchClaimReleaseResult> {
   let anchorIdentity: ClaimAnchorIdentity | undefined;
   let liveness: ClaimantLivenessProbe | undefined;
   let replaced: ReplacedClaimantProbe | undefined;
+  let reaped: ReapedHolderProbe | undefined;
   let judged: string | undefined;
-  if (i.anchor === undefined && i.evidenceObserved !== true && (i.livenessProbe || i.replacedProbe)) {
+  if (i.anchor === undefined && i.evidenceObserved !== true && (i.livenessProbe || i.replacedProbe || i.reapedProbe)) {
     judged = await reserver.holder(taskId);
     anchorIdentity = judged ? parseClaimAnchorMessage(await reserver.anchorMessage?.(taskId, judged)) : undefined;
     if (anchorIdentity) liveness = i.livenessProbe?.(anchorIdentity);
     if (anchorIdentity) replaced = i.replacedProbe?.(anchorIdentity);
+    if (anchorIdentity) reaped = i.reapedProbe?.(anchorIdentity);
   }
   const decision = decideDispatchClaimRelease({
     heldByThisRun: i.anchor !== undefined,
@@ -811,9 +848,10 @@ export async function releaseDispatchClaimAsync(
     anchorIdentity,
     liveness,
     replaced,
+    reaped,
   });
   if (!decision.release) return { ...decision, dropped: false };
-  if (decision.arm === "dead-claimant") {
+  if (decision.arm === "dead-claimant" || decision.arm === "reaped-holder") {
     return { ...decision, dropped: judged ? await reserver.drop(taskId, { expect: judged }) : false };
   }
   const expect = i.anchor ?? i.expect;
@@ -1102,20 +1140,30 @@ interface BootSweepProbeInputs {
   lockHeldSinceIso: string;
   findMintRow: (taskId: string, anchor: ClaimAnchorIdentity) => ClaimMintRow | undefined;
   livenessProbe?: (anchor: ClaimAnchorIdentity) => ClaimantLivenessProbe | undefined;
+  /** W1-T8176: the locks this boot reaped, by task id, and the boot that reaped them. */
+  reapedLocks?: ReadonlyMap<string, InflightLockInfo>;
+  reapedBy?: string;
 }
 
 /** The probes one boot-sweep release judges a claim with; the sync and the awaited sweep share them. */
 function bootSweepProbes(taskId: string, i: BootSweepProbeInputs, seen: BootSweepSeen): {
   livenessProbe?: (anchor: ClaimAnchorIdentity) => ClaimantLivenessProbe | undefined;
   replacedProbe: (anchor: ClaimAnchorIdentity) => ReplacedClaimantProbe;
+  reapedProbe: () => ReapedHolderProbe | undefined;
 } {
   const probe = i.livenessProbe;
+  const lock = i.reapedLocks?.get(taskId);
   return {
     ...(probe ? { livenessProbe: (anchor: ClaimAnchorIdentity) => (seen.liveness = probe(anchor)) } : {}),
     replacedProbe: (anchor) => {
       seen.anchor = anchor;
       seen.mintRow = i.findMintRow(taskId, anchor);
       return { localHost: i.localHost, lockHeldSinceMs: i.lockHeldSinceMs, lockHeldSinceIso: i.lockHeldSinceIso, mintRow: seen.mintRow };
+    },
+    // Asked after replacedProbe, so the mint row it found names the claim's run without a second ledger read.
+    reapedProbe: () => lock && {
+      localHost: i.localHost, lock, reapedBy: i.reapedBy ?? "this boot",
+      ...(seen.mintRow?.runId !== undefined ? { claimRunId: seen.mintRow.runId } : {}),
     },
   };
 }
@@ -1200,14 +1248,45 @@ export interface BootSweepInputs {
   lockHeldSinceIso: string;
   stateDir: string;
   log: (step: string, fields: Record<string, unknown>) => void;
+  /** W1-T8176: the stale-lock reap the sweep runs first; absent ⇒ {@link sweepInflightLocksWithReceipts}. */
+  sweepLocks?: (inflightDir: string, ledgerPath: string) => InflightSweepResult;
 }
 
-/** The boot sweep's ledger reads; an in-place restart keeps the hostname, so only the same-host arm can judge its claims. */
+/**
+ * W1-T8176: reaps this instance's dead-holder in-flight locks BEFORE any claim is judged, and hands the claim decision
+ * the holder each reaped lock named. `daemonBoot` runs the same reap later, too late for this sweep to see its proof.
+ * A failed reap is ledgered and proves nothing, so the claims are judged without it.
+ */
+function reapLocksForClaims(i: BootSweepInputs): ReadonlyMap<string, InflightLockInfo> {
+  const reapedLocks = new Map<string, InflightLockInfo>();
+  const inflightDir = join(i.stateDir, "inflight");
+  try {
+    const holders = (existsSync(inflightDir) ? readdirSync(inflightDir) : []).flatMap((entry) => {
+      const taskId = entry.endsWith(".lock") ? entry.slice(0, -".lock".length) : undefined;
+      const holder = taskId === undefined ? null : readInflightLock(inflightDir, taskId);
+      return taskId !== undefined && holder ? [[taskId, holder] as const] : [];
+    });
+    const swept = (i.sweepLocks ?? sweepInflightLocksWithReceipts)(inflightDir, ledgerLivePath(i.stateDir));
+    for (const [taskId, holder] of holders) if (swept.reaped.includes(taskId)) reapedLocks.set(taskId, holder);
+    if (swept.reaped.length > 0) {
+      i.log("daemon.inflight_sweep", { surface: "boot-sweep", reaped: swept.reaped.length, kept: swept.kept.length, live: swept.live.length,
+        unverifiable_foreign_host: swept.unverifiableForeignHost.length, reaped_ids: swept.reaped.slice(0, 10) });
+    }
+  } catch (error) {
+    i.log("daemon.inflight_sweep", { surface: "boot-sweep", error: String((error as Error)?.message ?? error) });
+  }
+  return reapedLocks;
+}
+
+/** The boot sweep's ledger reads; an in-place restart keeps the hostname, so only the same-host arms can judge its claims. */
 function bootSweepReads(i: BootSweepInputs): BootSweepProbeInputs & { runState: RestartOrphanReads["runState"] } {
   const host = i.hostProbe ?? realBootSweepHostProbe;
   const livenessProbe = sameHostLivenessProbe(host);
+  const localHost = host.hostname();
   return {
-    localHost: host.hostname(),
+    localHost,
+    reapedLocks: reapLocksForClaims(i),
+    reapedBy: `the daemon boot of pid ${process.pid} on ${localHost}, which has held state/drain.lock since ${i.lockHeldSinceIso},`,
     lockHeldSinceMs: i.lockHeldSinceMs,
     lockHeldSinceIso: i.lockHeldSinceIso,
     findMintRow: (taskId, anchor) => findClaimMintRow(i.stateDir, taskId, anchor),
