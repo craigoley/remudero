@@ -18,6 +18,55 @@
 # sweep; ownership, process/CWD/open-file, symlink, and Git checks below still fail closed. Old
 # regular log files are eligible too, except when the current crontab schedules that path or any
 # safety check is uncertain.
+
+# ~/.config/remudero/janitor.conf is an account-owned Git-format file (mode 0600):
+#   [janitor]
+#     operatorAccount = craigoley
+#     ownerRemote = github.com/craigoley
+# ownerRemote is the literal host/owner used for Remudero repository URLs.
+rmd_janitor_setting() {
+  local config="$1" key="$2" fallback="$3" value status
+  value=$(git config --no-includes --file "$config" --get "janitor.$key")
+  status=$?
+  case "$status" in 0) ;; 1) value=$fallback ;; *) return 2 ;; esac
+  case "$key:$value" in
+    operatorAccount:*) [[ "$value" =~ ^[A-Za-z0-9._-]+$ ]] || return 2 ;;
+    ownerRemote:*) [[ "$value" =~ ^[A-Za-z0-9.-]+/[A-Za-z0-9._-]+$ ]] || return 2 ;;
+  esac
+  printf '%s\n' "$value"
+}
+
+rmd_janitor_private_config() {
+  local config="$1" account="$2" path mode mask=077
+  [ -f "$config" ] || return 1
+  for path in "$config" "${config%/*}" "$account/.config" "$account"; do
+    [ -O "$path" ] && [ ! -L "$path" ] || return 1
+    mode=$(stat -f '%Lp' "$path" 2>/dev/null) || mode=$(stat -c '%a' "$path" 2>/dev/null) || return 1
+    case "$mode" in ''|*[!0-7]*) return 1 ;; esac
+    [ "$((8#$mode & mask))" -eq 0 ] || return 1
+    mask=022
+  done
+}
+
+rmd_janitor_origin_matches() {
+  local url="$1" owner_remote="$2" repo="$3"
+  case "$url" in
+    *"${owner_remote%/*}"[:/]"${owner_remote##*/}/$repo"|*"${owner_remote%/*}"[:/]"${owner_remote##*/}/$repo.git") return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+# The full janitor reads these values without running the temp sweep.
+if [ "${1:-}" = --read-janitor-config ]; then
+  [ "$#" = 4 ] || exit 2
+  config="$2/.config/remudero/janitor.conf"
+  rmd_janitor_private_config "$config" "$2" || exit 2
+  operator=$(rmd_janitor_setting "$config" operatorAccount "$3") || exit 2
+  owner_remote=$(rmd_janitor_setting "$config" ownerRemote "$4") || exit 2
+  printf '%s\t%s\n' "$operator" "$owner_remote"
+  exit 0
+fi
+
 set -u
 # Cron supplies /usr/bin:/bin, while macOS installs lsof under /usr/sbin.
 # Append system tools without changing caller precedence or trusting user package bins.
@@ -58,6 +107,15 @@ rmd_janitor_refresh() ( # $1 = 1 to install, 0 to report only
   [ -n "$dir" ] || kept 'install folder unreadable'
   [ -f "$record" ] && [ ! -L "$record" ] && [ -r "$record" ] || kept "no install-source record in $dir"
   [ -O "$dir" ] && [ -O "$record" ] || kept "install folder owned by another account: $dir"
+  local account config owner_remote=github.com/craigoley
+  account=$(cd "${REMUDERO_JANITOR_ACCOUNT_HOME:-$HOME}" && pwd -P) || kept 'account home unreadable'
+  config="$account/.config/remudero/janitor.conf"
+  if [ -e "$config" ] || [ -L "$config" ]; then
+    rmd_janitor_private_config "$config" "$account" || kept "unsafe janitor config: $config"
+    owner_remote=$(rmd_janitor_setting "$config" ownerRemote "$owner_remote") || kept "invalid janitor config: $config"
+  else
+    printf 'janitor config: missing %s; using built-in values\n' "$config"
+  fi
   checkout='' layout='' origin=''
   while IFS='=' read -r key value || [ -n "$key" ]; do
     case "$key" in checkout) checkout=$value ;; layout) layout=$value ;; origin) origin=$value ;; esac
@@ -79,8 +137,7 @@ rmd_janitor_refresh() ( # $1 = 1 to install, 0 to report only
   g() { git -C "$checkout" "$@"; }
   current=$(g remote get-url origin 2>/dev/null) || kept "checkout has no readable origin: $checkout"
   [ "$current" = "$origin" ] || kept "checkout origin $current is not the recorded origin ${origin:-none}"
-  case "$origin" in *github.com[:/]craigoley/remudero|*github.com[:/]craigoley/remudero.git) ;;
-    *) kept "origin is not the remudero repository: $origin" ;; esac
+  rmd_janitor_origin_matches "$origin" "$owner_remote" remudero || kept "origin is not the remudero repository: $origin"
   commit=$(g rev-parse --verify --quiet 'refs/remotes/origin/main^{commit}' 2>/dev/null) || kept "origin/main unreadable in $checkout"
   for pair in $files "installer:$installer"; do
     g cat-file -e "$commit:${pair#*:}" 2>/dev/null || kept "source set at origin/main is not complete: ${pair#*:} missing"

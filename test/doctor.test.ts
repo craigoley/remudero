@@ -7,7 +7,7 @@
  * test — which stopped four PRs on the day this was written.
  */
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
+import { existsSync, readFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -49,6 +49,7 @@ import {
   type WorktreeBaseRow,
 } from "../src/lib/doctor.js";
 import type { DoctorDeps } from "#src/lib/report-commands.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const MIN = 60_000;
 
@@ -774,6 +775,34 @@ test("doctor: a pause held while dispatch continued is reported, not repaired", 
 });
 
 // ── memory: /proc/meminfo, never the cgroup limit ─────────────────────────────────────────────
+
+// @source-text-subject: W1-T20745 pins the Verdict declaration's documentation and type surface.
+test("W1-T20745 criterion 1: the Verdict declaration has its rule in a doc comment directly above it", () => {
+  const source = readFileSync(join(REPO_ROOT, "src/lib/doctor.ts"), "utf8");
+  const doc = source.match(/\/\*\*((?:(?!\*\/)[\s\S])*)\*\/\r?\nexport type Verdict\b/);
+  assert.ok(doc, "Verdict must have its own JSDoc directly above the declaration");
+  assert.match(doc[1], /unreadable measurement is WARN with UNKNOWN in measured/);
+  assert.match(doc[1], /UNKNOWN is never a fourth verdict/);
+  assert.match(doc[1], /UNKNOWN_READING_DOCTRINE/);
+  assert.match(doc[1], /FALSIFIER: test\/doctor\.test\.ts/);
+});
+
+test("W1-T20745 criterion 2: an unreadable memory reading keeps the doctrine wording verbatim in its detail", () => {
+  const doctrine = "UNKNOWN is WARN with UNKNOWN in measured; it is never a fourth verdict.";
+  const report = buildDoctorReport(baseInputs({ mem: {} }));
+  const check = report.checks.find((c) => c.name === "memory")!;
+  assert.equal(check.verdict, "WARN");
+  assert.equal(check.measured, "UNKNOWN (unreadable)");
+  assert.equal(check.detail, `/proc/meminfo did not yield MemAvailable and MemTotal. ${doctrine}`);
+  assert.ok(report.text.includes(check.detail));
+});
+
+test("W1-T20745 criterion 3: the Verdict union is still exactly OK, WARN and FAIL", () => {
+  const source = readFileSync(join(REPO_ROOT, "src/lib/doctor.ts"), "utf8");
+  const declaration = source.match(/^export type Verdict = ([^;]+);$/m);
+  assert.ok(declaration, "Verdict must remain an exported union");
+  assert.equal(declaration[1], '"OK" | "WARN" | "FAIL"');
+});
 
 test("memory renders an unreadable reading as UNKNOWN under WARN", () => {
   const report = buildDoctorReport(baseInputs({ mem: {} }));
