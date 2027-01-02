@@ -647,7 +647,7 @@ export function typecheckStep(
     } finally {
       const observations = passes.map((_, i) => runs[i]?.observation);
       recordTypecheckPeak(typecheckPeakWriter(repoRoot), "preflight", warm, passes.length > 1 ? combinedObservation(observations) : observations[0],
-        passes.length > 1 ? "" : output, slot.waitedMs, passes.length);
+        passes.length > 1 ? "" : output, slot.waitedMs, passes.length, slot.waitedOn);
     }
     if (spawnFailed) return { name: "typecheck", ok: false, detail: spawnFailed };
     // One red part is a red check.

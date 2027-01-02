@@ -22,6 +22,8 @@ import {
 } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 
+import type { StaticWaitCauses } from "./test-slot.js";
+
 /** The buildinfo's file name inside a checkout's git directory. */
 export const TYPECHECK_BUILDINFO_NAME = "rmd-typecheck.tsbuildinfo";
 
@@ -634,6 +636,8 @@ export interface TypecheckPeakRow {
   changed_files?: number;
   /** W1-T14145: how long the check's memory admission waited before tsc started. */
   waited_ms?: number;
+  /** What that wait was for, in milliseconds per cause ({@link StaticWaitCauses}); absent for a check that did not wait. */
+  waited_on?: StaticWaitCauses;
   /** W1-T17963: how many parts the check ran in; absent for one whole program. */
   parts?: number;
 }
@@ -644,6 +648,7 @@ const TYPECHECK_PEAK_MARKER = "\nrmd-typecheck-observation:";
 export function recordTypecheckPeak(
   write: (row: TypecheckPeakRow) => void, entry: TypecheckEntry, warm: boolean,
   observation?: TypecheckObservation, output = "", waitedMs?: number, parts = 1,
+  waitedOn?: StaticWaitCauses,
 ): void {
   const peak = observation?.peak;
   const rechecked = observation?.rechecked ?? Number(RECHECKED_FILES.exec(output)?.[1]);
@@ -657,6 +662,7 @@ export function recordTypecheckPeak(
       changed_files: observation.reuse.changed, ...(observation.reuse.lost ? { reuse_lost: observation.reuse.lost } : {}),
     } : {}),
     ...(Number.isSafeInteger(waited) && waited >= 0 ? { waited_ms: waited } : {}),
+    ...(waitedOn === undefined ? {} : { waited_on: Object.fromEntries(Object.entries(waitedOn).map(([cause, ms]) => [cause, Math.round(ms)])) }),
     ...(parts > 1 ? { parts } : {}),
   };
   try {

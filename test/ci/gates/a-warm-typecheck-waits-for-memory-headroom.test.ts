@@ -268,6 +268,10 @@ test("W1-T14145 criterion 3: a warm admission keeps the bounded wait and then ru
   assert.deepEqual(rows.map((row) => [row.entry, row.warm]), [["npm", true], ["preflight", true], ["npm", true]]);
   assert.ok(Number(rows[0]!.waited_ms) >= 40 && Number(rows[1]!.waited_ms) >= 40, JSON.stringify(rows));
   assert.equal(typeof rows[2]!.waited_ms, "number");
+  for (const row of rows.slice(0, 2)) {
+    assert.deepEqual(Object.keys(row.waited_on as object), ["checks"], "room for its own peak, not beside the peer's");
+  }
+  assert.equal("waited_on" in rows[2]!, false, "a check that did not wait names no cause");
 
   const async = await admitStaticWorkAsync("typecheck:merge-probe", { ...tight, memoryBytes: GiB });
   async.release();
