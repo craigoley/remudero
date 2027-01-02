@@ -1,5 +1,5 @@
 import { strict as assert } from "node:assert";
-import { test } from "node:test";
+import { before, test } from "node:test";
 import * as fc from "fast-check";
 import { parseWhitelistedProof } from "../src/lib/review.js";
 import { prStateFromRest } from "../src/lib/open-prs-rest.js";
@@ -37,6 +37,10 @@ const SEED = 20260801;
  *  deleted. Measured wall-clock for the whole file is reported in the PR. */
 const RUNS = 300;
 const CFG = { seed: SEED, numRuns: RUNS } as const;
+
+before(() => {
+  assert.match(fc.__version, /^5\./, "parser properties require fast-check v5");
+});
 
 /**
  * The token alphabet, drawn from the ACTUAL defects rather than imagination. Each entry is here
@@ -260,7 +264,6 @@ test("PROPERTY parsePlanVerdict: never throws under arbitrary interleaving", asy
 });
 
 test("PROPERTY parsePlanVerdict: last marker wins under arbitrary interleaving under fast-check v5", async () => {
-  assert.match(fc.__version, /^5\./);
   // The caller acts on ONE verdict. If an earlier marker could win, an Architect that reconsidered
   // mid-output would have its FIRST answer executed — the opposite of what it decided.
   const KIND_OF: Record<string, string> = { CLEAR: "clear", GRILL: "grill", PROPOSED: "proposed" };
