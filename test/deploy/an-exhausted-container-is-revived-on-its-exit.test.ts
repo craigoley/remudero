@@ -34,6 +34,13 @@ case "$1" in is-enabled|is-active) exit 1 ;; esac`);
 . "$TEST_OBSERVED"
 case "$1" in
   events)
+    for field in $(grep -oE '[{][{][.][A-Za-z.]+' <<< "$*" | tr -d '{'); do
+      case "$field" in
+        .Type|.Action|.Scope|.Time|.TimeNano|.Actor.ID|.Actor.Attributes.*) ;;
+        *) echo "Error parsing format: template: :1:2: executing \\"\\" at <$field>: can't evaluate field \${field#.} in type *events.Message" >&2
+          exit 1 ;;
+      esac
+    done
     cat "$TEST_EVENTS"
     if [ "\${TEST_KEEP_STREAM:-0}" = 1 ]; then
       for attempt in {1..200}; do
@@ -133,7 +140,19 @@ test("test/deploy/an-exhausted-container-is-revived-on-its-exit.test.ts: W1-T111
   assert.match(fx.lines(fx.runs)[0], /--restart=on-failure:5/);
   assert.equal(fx.lines(fx.revivals).length, 1);
   assert.match(fx.lines(fx.revivals)[0], /revive boot=0 prev_status=exited prev_exit=137 prev_restarts=5 log=\//);
-  assert.ok(fx.lines(fx.calls).includes("events --filter type=container --filter event=die --filter container=remudero-daemon --format {{.ID}} {{.Actor.Attributes.name}}"));
+  assert.ok(fx.lines(fx.calls).includes("events --filter type=container --filter event=die --filter container=remudero-daemon --format {{.Actor.ID}} {{.Actor.Attributes.name}}"));
+  assert.ok(fx.lines(fx.calls).includes(`inspect ${deadId} --format {{.State.ExitCode}} {{.RestartCount}}`));
+});
+
+test("W1-T20757 criterion 1: the watcher revives from an event that has only Docker 29's fields", (t) => {
+  const fx = fixture(t);
+  const refused = spawnSync("docker", ["events", "--format", "{{.ID}}"], { env: fx.env, encoding: "utf8" });
+  assert.equal(refused.status, 1, "Docker 29 events have no top-level ID");
+  assert.match(refused.stderr, /can't evaluate field ID in type \*events\.Message/);
+  const result = fx.watch();
+  assert.equal(result.status, 0, result.stdout + result.stderr);
+  assert.doesNotMatch(result.stderr, /can't evaluate field/);
+  assert.equal(fx.lines(fx.runs).length, 1, "the exhausted container is revived from its exit event");
   assert.ok(fx.lines(fx.calls).includes(`inspect ${deadId} --format {{.State.ExitCode}} {{.RestartCount}}`));
 });
 

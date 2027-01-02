@@ -35,6 +35,9 @@ export const HOLD_RELEASE_STEP = "dispatch_hold.release";
 /** bound kind: calibrated — a hold keeps its pull request's review pending, so the owner waits up to this long for it. */
 export const HOLD_RELEASE_INTERVAL_MS = 600_000;
 
+/** bound kind: calibrated — the interval starts again at each boot, so a daemon that restarts often would end no hold without an early first look. */
+export const HOLD_RELEASE_FIRST_MS = 60_000;
+
 /** bound kind: calibrated — a held build whose branch rests this long gets a row a day. It ends no hold: that takes an edit of the record. */
 export const QUIET_BUILD_MS = 24 * 60 * 60_000;
 
@@ -388,18 +391,20 @@ export async function releaseFinishedHolds(deps: HoldReleasePorts, settled: Map<
   return pass;
 }
 
-/** The daemon's timer: one row per pass. A pass still running makes the next tick a no-op, and a failed one is ledgered, never thrown. */
+/** The daemon's timer: a first pass soon after the start, then one per interval, and one row per pass. A pass still running makes the next tick a no-op, and a failed one is ledgered, never thrown. */
 export function startHoldRelease(deps: HoldReleasePorts, intervalMs = HOLD_RELEASE_INTERVAL_MS): { close: () => void } {
   const settled = new Map<string, string>();
   let running = false;
-  const timer = setInterval(() => {
+  const look = (): void => {
     if (running) return;
     running = true;
     void releaseFinishedHolds(deps, settled)
       .then((pass) => { if (pass) deps.log(HOLD_RELEASE_STEP, { outcome: "pass", ...pass }); })
       .catch((error: unknown) => deps.log(HOLD_RELEASE_STEP, { outcome: "pass_failed", reason: String((error as Error)?.message ?? error).slice(0, 300) }))
       .finally(() => { running = false; });
-  }, intervalMs);
+  };
+  const first = setTimeout(look, Math.min(HOLD_RELEASE_FIRST_MS, intervalMs)), timer = setInterval(look, intervalMs);
+  first.unref();
   timer.unref();
-  return { close: () => clearInterval(timer) };
+  return { close: () => { clearTimeout(first); clearInterval(timer); } };
 }

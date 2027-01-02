@@ -9,7 +9,7 @@ import type { Escalation } from "#src/lib/escalate.js";
 import type { TaskFileInput, TaskFilesLandingResult } from "#src/lib/feedback-landing.js";
 import { LOG_REQUEST_WORD_FIELDS } from "#src/lib/log-request.js";
 import { mergedTaskIds } from "#src/lib/hold-readiness.js";
-import { HOLD_RELEASE_INTERVAL_MS, holdConditions, readHoldCondition, releasedRecordText, releaseFinishedHolds, startHoldRelease, type HoldPullRequest, type HoldReleasePorts } from "#src/lib/hold-release.js";
+import { HOLD_RELEASE_FIRST_MS, HOLD_RELEASE_INTERVAL_MS, holdConditions, readHoldCondition, releasedRecordText, releaseFinishedHolds, startHoldRelease, type HoldPullRequest, type HoldReleasePorts } from "#src/lib/hold-release.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
@@ -329,6 +329,49 @@ test("W1-T18356: the timer runs one pass at a time and ledgers a failed one", as
     setTimeout(() => { assert.equal(calls, 1, "a pass in flight makes the next tick a no-op"); fail(new Error("no such checkout")); }, 40);
   });
   assert.deepEqual(rows, [["dispatch_hold.release", { outcome: "pass_failed", reason: "no such checkout" }]]);
+});
+
+/** The daemon's timers on a clock the test moves. `calls` counts the looks that began, and `end` ends the one in flight. */
+function startedTimers(t: TestContext) {
+  t.mock.timers.enable({ apis: ["setTimeout", "setInterval"] });
+  let calls = 0, fail: (error: Error) => void = () => {};
+  const ended: unknown[] = [];
+  const timer = startHoldRelease({ destination: () => ({ owner: "o", repo: "ops", checkoutDir: "/absent" }), coreCheckout: "/absent", openPullRequests: () => undefined,
+    pullRequest: async () => undefined, openPullRequestsReadAtMs: () => undefined, readOpenPullRequests: async () => undefined, branchMovedAtMs: async () => undefined,
+    staged: () => new Set(), land: async () => landing(), report: async () => {}, log: (_step, fields) => { ended.push(fields?.outcome); },
+    git: () => { calls += 1; return new Promise((_ok, reject) => { fail = reject; }); } });
+  const end = async (): Promise<void> => { fail(new Error("no such checkout")); await new Promise((resolve) => setImmediate(resolve)); };
+  return { timer, ended, end, calls: () => calls, pass: (ms: number) => t.mock.timers.tick(ms) };
+}
+
+test("W1-T20759 criterion 1: the first look at the holds comes one minute after the start", (t) => {
+  const d = startedTimers(t);
+  assert.ok(HOLD_RELEASE_FIRST_MS * 10 <= HOLD_RELEASE_INTERVAL_MS, "the first look is much earlier than the interval");
+  d.pass(HOLD_RELEASE_FIRST_MS - 1);
+  assert.equal(d.calls(), 0, "the boot itself is not loaded with a look");
+  d.pass(1);
+  assert.equal(d.calls(), 1);
+  d.timer.close();
+});
+
+test("W1-T20759 criterion 2: a daemon that stops in its first minute looks at nothing", (t) => {
+  const d = startedTimers(t);
+  d.pass(HOLD_RELEASE_FIRST_MS - 1);
+  d.timer.close();
+  d.pass(HOLD_RELEASE_INTERVAL_MS * 2);
+  assert.equal(d.calls(), 0);
+});
+
+test("W1-T20759 criterion 3: a first look in flight makes the timer's look a no-op", async (t) => {
+  const d = startedTimers(t);
+  d.pass(HOLD_RELEASE_FIRST_MS);
+  d.pass(HOLD_RELEASE_INTERVAL_MS - HOLD_RELEASE_FIRST_MS);
+  assert.equal(d.calls(), 1, "the interval passed while the first look still ran");
+  await d.end();
+  assert.deepEqual(d.ended, ["pass_failed"]);
+  d.pass(HOLD_RELEASE_INTERVAL_MS);
+  assert.equal(d.calls(), 2, "the timer goes on after the first look ended");
+  d.timer.close();
 });
 
 test("W1-T18530 criterion 1: a pass whose open pull request list is older than the interval reads it once itself", async () => {

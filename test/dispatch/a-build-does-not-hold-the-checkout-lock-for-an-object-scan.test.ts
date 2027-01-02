@@ -122,3 +122,20 @@ test("W1-T20453: a store with objects missing elsewhere is scanned again by each
   assert.equal(w.prepared(), 1);
   assert.ok(w.scans.length >= 3 && w.scans.every((held) => !held));
 });
+
+test("W1-T20750: an empty tree that Git knows without a file is not a missing object", async (t) => {
+  const { clone } = world(t);
+  // A dispatch claim is a commit of the empty tree. Git never needs that tree's file, but its object scan asks for it.
+  const tree = clone.git("hash-object", "-w", "-t", "tree", "/dev/null");
+  clone.git("update-ref", "refs/rmd-dispatch/W1-T1", clone.git("commit-tree", tree, "-m", "claim"));
+  unlinkSync(objectFile(clone, tree));
+  const scan = await readGit(clone.dir, ["fsck", "--connectivity-only", "--no-dangling", "--name-objects"], 0);
+  assert.equal(scan.stdout, `missing tree ${tree} (refs/rmd-dispatch/W1-T1:)\n`, "control: the scan reports it");
+  // The real reader, not the fake one above: it is the one that added words of its own to the scan.
+  assert.deepEqual(await cloneIntegrityPreflight(clone.dir), { kind: "clean" });
+
+  const full = clone.git("rev-parse", "HEAD^{tree}"), gone = clone.git("commit-tree", full, "-m", "gone");
+  clone.git("update-ref", "refs/keep/child", clone.git("commit-tree", full, "-p", gone, "-m", "child"));
+  unlinkSync(objectFile(clone, gone));
+  assert.equal((await cloneIntegrityPreflight(clone.dir)).kind, "missing", "a commit that is really gone is still reported");
+});
