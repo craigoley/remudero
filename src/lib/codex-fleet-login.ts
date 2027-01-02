@@ -299,7 +299,7 @@ export async function installCodexLogins(ports: CodexInstallPorts): Promise<void
     cleanupFailed = true;
   }
   if (cleanupFailed) {
-    (ports.report ?? console.error)("codex-login: scratch cleanup failed; see installCodexLogins test/routing/the-leftover-proof-folder-is-removed-by-the-install-pass.test.ts");
+    (ports.report ?? console.error)("codex-login: scratch cleanup failed; stale folders wait until the next install pass");
   }
   const parent = loginParent(ports.realHome);
   sweepCodexLogins(ports.realHome, clock);
