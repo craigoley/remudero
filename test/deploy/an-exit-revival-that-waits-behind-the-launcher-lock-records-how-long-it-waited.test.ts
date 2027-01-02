@@ -42,7 +42,7 @@ if (format === "+%s" || format === "+%s%N") {
   const sequence = process.env.TEST_EPOCH_SEQUENCE_NS?.split(",");
   const epoch = sequence ? sequence[samples] : process.env.TEST_FIXED_EPOCH
     ? String(BigInt(process.env.TEST_FIXED_EPOCH) * 1_000_000_000n)
-    : require("node:child_process").execFileSync("/usr/bin/date", ["+%s%N"], { encoding: "utf8" }).trim();
+    : String(BigInt(Date.now()) * 1_000_000n);
   appendFileSync(process.env.TEST_EPOCHS, epoch + "\\n");
   console.log(format === "+%s" ? String(BigInt(epoch) / 1_000_000_000n) : epoch);
 } else {
