@@ -206,6 +206,7 @@ import { APPROVE_PUBLIC_REPLAY_FLAG, APPROVE_WORKING_TREE_REPLAY_FLAG, approveIn
 import { fileEfficiencyVia, fileMeasuredShardVia, runEfficiencyGardener } from "./lib/efficiency-gardener.js";
 import { cpuHistory, runCpuWaste } from "./lib/cpu-waste.js";
 import { gitMemoryHistory, memoryShard, runMemoryWaste } from "./lib/memory-waste.js";
+import { runScriptWaste, scriptShard } from "./lib/script-waste.js";
 import { inboxGardenerMode, inboxRetirementContext } from "./lib/inbox-retirement.js";
 import { createHandWorktree, defaultHandWorktreeParent, renderHandWorktree } from "./lib/hand-worktree.js";
 import { handShipArgs, runHandShip, stopHandShip, waitForHandShipStop, withHandShipRun } from "./lib/hand-ship.js";
@@ -27236,6 +27237,12 @@ export function buildRegisteredGarden(name: CommandGardenName, ctx: GardenBuildC
       };
       const taskOpen = (task: Task) => task.retirement === undefined && task.status !== "done" && task.status !== "merged";
       const fileMemory = fileMeasuredShardVia(workspace, mint, machineSplitChildJudge(risk), log, stateDir, "memory");
+      const fileScript = fileMeasuredShardVia(workspace, mint, machineSplitChildJudge(risk), log, stateDir, "script");
+      const tasksByOrigin = async (prefix: string) => new Map([
+        ...stagedTaskFileOrigins(config.root).map((s) => [s.origin, { id: s.relPath, state: "open" as const }] as const),
+        ...(await bothPlans()).flatMap((task) => task.origin?.startsWith(prefix)
+          ? [[task.origin, { id: task.id, state: taskOpen(task) ? "open" as const : task.retirement === undefined ? "closed" as const : "withdrawn" as const }] as const] : []),
+      ]);
       const efficiency = () => runEfficiencyGardener({
         stateDir, log, file: fileEfficiencyVia(workspace, mint, machineSplitChildJudge(risk), log, stateDir),
         planOrigins: async () => {
@@ -27251,13 +27258,14 @@ export function buildRegisteredGarden(name: CommandGardenName, ctx: GardenBuildC
         await efficiency();
         await runMemoryWaste({
           stateDir, log, escalate: raiseDuplicate, history: gitMemoryHistory(repoRoot, async () => (await bothPlans()).filter(taskOpen)), file: (finding) => fileMemory((root) => memoryShard(finding, root)),
-          tasks: async () => new Map([
-            ...stagedTaskFileOrigins(config.root).map((s) => [s.origin, { id: s.relPath, state: "open" as const }] as const),
-            ...(await bothPlans()).flatMap((task) => task.origin?.startsWith("memory:")
-              ? [[task.origin, { id: task.id, state: taskOpen(task) ? "open" as const : task.retirement === undefined ? "closed" as const : "withdrawn" as const }] as const] : []),
-          ]),
+          tasks: () => tasksByOrigin("memory:"),
         });
         await runCpuWaste({ stateDir, log, ...cpuHistory(gitMemoryHistory(repoRoot, async () => []), { repo: `${owner}/${repo}`, tasks: async () => (await bothPlans()).filter(taskOpen), github: ghJsonAsync }) });
+        await runScriptWaste({
+          stateDir, repo, log, escalate: raiseDuplicate, tasks: () => tasksByOrigin("script:"), file: (finding) => fileScript((root) => scriptShard(finding, root)),
+          catalog: () => ({ scripts: (JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as { scripts?: Record<string, string> }).scripts ?? {},
+            verbs: Object.fromEntries(COMMANDS.map(({ name, syntax }) => [name, syntax])) }),
+        });
       };
     }
     // W1-T9925: the queue judge re-ranks queued tasks by measured cost of delay through its own reviewed plan PR.

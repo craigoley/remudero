@@ -359,6 +359,13 @@ modules:
     use: join
     evidence: []
     reason: 'A verdict is only credited to an already-joined worker.assignment.'
+  - module: src/lib/script-waste.ts
+    source: per-module-read
+    class: unaffected
+    use: join
+    evidence:
+      - 'if (row.step === "run.start") {'
+    reason: 'A run.start opens a build that later rows fill in by run id, and only merged builds are compared, so a run with no worker is never counted.'
   - module: src/lib/skill-workshop.ts
     source: s13
     class: needs-change

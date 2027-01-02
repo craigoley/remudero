@@ -136,6 +136,42 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["off", "unavailable"],
   },
   {
+    step: "script_waste.day",
+    meaning: "One ended day's builds: how many started and merged, their tool calls, and the fixed commands that the most of them ran.",
+    writer: ["readAndRule"],
+    outcomes: ["recorded"],
+  },
+  {
+    step: "script_waste.found",
+    meaning: "The commands that enough of the week's merged builds ran together, with their calls and tokens, or why none is offered.",
+    writer: ["readAndRule"],
+    outcomes: ["recorded"],
+  },
+  {
+    step: "script_waste.filed",
+    meaning: "The machine filing accepted a task to replace the commands that builds repeat.",
+    writer: ["readAndRule"],
+    outcomes: ["filed"],
+  },
+  {
+    step: "script_waste.checked",
+    meaning: "What became of a filed task: saved, no saving, withdrawn, not landed or unmeasured, with the calls and tokens a build in the week before and after.",
+    writer: ["readAndRule"],
+    outcomes: ["settled"],
+  },
+  {
+    step: "script_waste.raised",
+    meaning: "Two tasks saved nothing on the same commands, so they went to the operator and are not filed a third time.",
+    writer: ["readAndRule"],
+    outcomes: ["escalated"],
+  },
+  {
+    step: "script_waste.declined",
+    meaning: "The script pass found the off switch, could not read the whole ledger, or could not land its filing.",
+    writer: ["readAndRule", "runScriptWaste"],
+    outcomes: ["off", "unavailable"],
+  },
+  {
     step: "cpu_waste.day",
     meaning: "One ended day's CPU per run, pass or hour of each kind of work, by source file or program, and how many run children started.",
     writer: ["pass"],

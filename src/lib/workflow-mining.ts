@@ -303,3 +303,82 @@ export function mineRecurringProcedures(
   const key = (p: RecurringProcedure): string => p.steps.join("\n");
   return out.sort((a, b) => b.score - a.score || (key(a) < key(b) ? -1 : key(a) > key(b) ? 1 : 0));
 }
+
+/** What resolves a signature to a command: package.json's `scripts`, and each rmd verb's usage line. */
+export interface CommandCatalog {
+  scripts: Readonly<Record<string, string>>;
+  verbs: Readonly<Record<string, string>>;
+}
+
+/** Scripts a worker hands test files or a test's name, so that no two calls are the same command. */
+const TEXT_SCRIPTS = /^scripts\/(?:test-run|native-test-run|test-with-retry|diff-coverage-local)\.mjs$/;
+const TEXT_NPM_SCRIPTS = /^(?:test|test:(?:ci|fast|slow))$/;
+
+/** Whether an rmd verb's usage requires a value, once its optional parts are taken out. */
+function usageTakesText(usage: string): boolean {
+  let required = usage.split(" | ")[0]!;
+  for (let before = ""; before !== required;) [before, required] = [required, required.replace(/\[[^[\]]*\]/g, "")];
+  return required.includes("<");
+}
+
+/**
+ * W1-T20811: the fixed command a tool-call signature ran, or undefined for a look, an edit or a call that takes free text. An npm
+ * script that only starts a script of this repository goes by that script's path, so both spellings count as one command.
+ */
+export function fixedCommand(signature: string, catalog: CommandCatalog): string | undefined {
+  const [, program, rest = ""] = /^Bash:(npm run(?:-script)?|node|tsx|rmd) (\S+)$/.exec(signature) ?? [];
+  if (program === undefined) return undefined;
+  if (program === "rmd") {
+    const usage = Object.hasOwn(catalog.verbs, rest) ? catalog.verbs[rest] : undefined;
+    return usage === undefined || usageTakesText(usage) ? undefined : `rmd ${rest}`;
+  }
+  let script = rest;
+  if (program.startsWith("npm")) {
+    const text = Object.hasOwn(catalog.scripts, rest) ? catalog.scripts[rest] : undefined;
+    if (text === undefined || TEXT_NPM_SCRIPTS.test(rest)) return undefined;
+    const alone = /^node (?:--import tsx )?(scripts\/\S+)$/.exec(text)?.[1];
+    if (alone === undefined) return `npm run ${rest}`;
+    script = alone;
+  }
+  return script.startsWith("scripts/") && !TEXT_SCRIPTS.test(script) ? `node ${script}` : undefined;
+}
+
+/** One build's fixed commands with how often it ran each, and what one of its calls cost. */
+export interface CommandBuild {
+  commands: Readonly<Record<string, number>>;
+  costPerCall: number;
+}
+export interface CommandGroup<B extends CommandBuild> {
+  commands: string[];
+  /** The builds that ran every one of them. */
+  builds: B[];
+  calls: number;
+  cost: number;
+}
+
+/**
+ * W1-T20811: the two or more commands that at least `minBuilds` of the builds each ran, at the highest cost: their calls in those
+ * builds times what a call cost there. Each common command is a start that takes on, one at a time, the command that raises the
+ * cost most while enough builds still ran them all. That is no exhaustive search, and its work stays small for any number of them.
+ */
+export function commandsRunTogether<B extends CommandBuild>(builds: readonly B[], minBuilds: number): CommandGroup<B> | undefined {
+  const common = [...new Set(builds.flatMap((build) => Object.keys(build.commands)))].sort()
+    .filter((command) => builds.filter((build) => build.commands[command] !== undefined).length >= minBuilds);
+  const groupOf = (commands: string[], among: readonly B[]): CommandGroup<B> => {
+    const own = among.filter((build) => commands.every((command) => build.commands[command] !== undefined));
+    const calls = own.map((build) => commands.reduce((sum, command) => sum + build.commands[command]!, 0));
+    return { commands, builds: own, calls: calls.reduce((a, b) => a + b, 0), cost: calls.reduce((sum, n, i) => sum + n * own[i]!.costPerCall, 0) };
+  };
+  const costliest = (groups: CommandGroup<B>[]): CommandGroup<B> | undefined =>
+    groups.reduce<CommandGroup<B> | undefined>((best, group) => best === undefined || group.cost > best.cost ? group : best, undefined);
+  return costliest(common.flatMap((start) => {
+    let group = groupOf([start], builds);
+    for (;;) {
+      const next = costliest(common.filter((command) => !group.commands.includes(command))
+        .map((command) => groupOf([...group.commands, command].sort(), group.builds)).filter((grown) => grown.builds.length >= minBuilds));
+      if (next === undefined || (group.commands.length > 1 && next.cost <= group.cost)) break;
+      group = next;
+    }
+    return group.commands.length > 1 ? [group] : [];
+  }));
+}
