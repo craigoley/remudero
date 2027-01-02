@@ -64,11 +64,11 @@ function put(root: string, path: string, text: string) {
 }
 
 /** A pull request whose change broke `older`, and a repair that rewrites the old expected value. */
-function fixture(t: TestContext, over: { verdict?: RiskJudgeVerdict | Error; probe?: "passes" | "fails" | "unrunnable"; red?: string[]; now?: number; taskId?: string } = {}) {
+function fixture(t: TestContext, over: { verdict?: RiskJudgeVerdict | Error; probe?: "passes" | "fails" | "unrunnable"; red?: string[]; now?: number; taskId?: string; main?: string } = {}) {
   const { dir: root } = ownedFixtureDir(t, "pin-request");
   const repoDir = join(root, "repos", "remudero");
   const { clone: repo } = originWithClone(repoDir, { scope: t, seed: {
-    "plan/tasks.yaml": "[]\n", [declared]: `${INVARIANT}export const value = 1;\n`, [older]: olderText(1),
+    "plan/tasks.yaml": "[]\n", [declared]: `${INVARIANT}export const value = 1;\n`, [older]: over.main ?? olderText(1),
   } });
   repo.git("config", "user.name", GIT_REPO_FIXTURE_IDENTITY.name);
   repo.git("config", "user.email", GIT_REPO_FIXTURE_IDENTITY.email);
@@ -380,4 +380,43 @@ test("a repair may ask to replace an outdated expected value until 16 January 20
     await f.round();
     assert.equal(f.asked.length, asked, now);
   }
+});
+
+const listText = (list: string, extra = "") => olderText(2).replace('test("the value"', `const ALLOWED = [${list}];\ntest("the value"`)
+  .replace("  assert.ok(value > 0);", `  assert.deepEqual([1, 2].filter((n) => n <= value), ALLOWED);${extra}`);
+
+test("an assertion whose text the repair keeps is shown to the judge as one that reads changed values", async (t) => {
+  const f = fixture(t, { main: listText("1") });
+  f.state.edits = { [older]: listText("1, 2") };
+  await f.round();
+  const { description } = f.asked[0]!.change;
+  const kept = "assert.deepEqual([1, 2].filter((n) => n <= value), ALLOWED)";
+  assert.ok(description.includes(`ASSERTIONS THAT KEEP THEIR TEXT in ${older}.`), description);
+  assert.ok(description.slice(description.indexOf("ASSERTIONS THAT KEEP THEIR TEXT")).includes(`- ${kept}`));
+  assert.doesNotMatch(description, /ASSERTIONS TO REPLACE/, "nothing is called replaced when no assertion's text changed");
+  assert.match(description, /-const ALLOWED = \[1\];\n\+const ALLOWED = \[1, 2\];/);
+  assert.deepEqual(f.rulings().map((row) => [row.outcome, row.replaces_pinned]), [["approved", [{ path: older, value: kept, textStays: true }]]]);
+  const [amended] = parseTasksFromYaml(f.inputs[0]!.content, recordPath);
+  assert.deepEqual(amended!.replaces_pinned, [{ path: older, value: kept }]);
+  assert.doesNotMatch(f.inputs[0]!.content, /textStays/, "the task record holds a path and a value only");
+});
+
+test("an assertion the repair rewrites is listed as one to replace, also when the test keeps an equal copy of it", async (t) => {
+  const twice = (second: number) => olderText(1, `\n  assert.equal(value, ${second});`);
+  const f = fixture(t, { main: twice(1) });
+  f.state.edits = { [older]: twice(2) };
+  await f.round();
+  const { description } = f.asked[0]!.change;
+  assert.ok(description.includes(`ASSERTIONS TO REPLACE in ${older}:\n- assert.equal(value, 1)`), description);
+  assert.doesNotMatch(description, /ASSERTIONS THAT KEEP THEIR TEXT/);
+});
+
+test("a ruling says that the judge read the repair's diff of each test, and keeps its verdict, confidence and bar", async () => {
+  const input = pinRequestJudgeInput({ task: { id: taskId, title: "t" }, prNumber: 1, headSha: "h", pins: [{ path: older, value: OLD }], diffs: new Map([[older, "+x"]]) });
+  const rule = (verdict: RiskJudgeVerdict) => rulePinRequest(input, async () => verdict, () => 0.8);
+  const shown = "judged on the task and the repair's diff of each test —";
+  assert.deepEqual(await rule(low), { outcome: "approved", confidence: 0.95, reason: `low-risk at confidence 0.95 (bar 0.8), ${shown} the task changes this value` });
+  assert.deepEqual(await rule({ ...low, confidence: 0.5, reasons: [] }), { outcome: "refused", confidence: 0.5, reason: `low-risk at confidence 0.50 (bar 0.8), ${shown} no reasons stated` });
+  assert.equal((await rule({ ...low, verdict: "high" })).outcome, "refused");
+  assert.match(input.change.description, /The diffs are the repair's whole edit of these tests, with any cut marked, so no other view of it follows\./);
 });

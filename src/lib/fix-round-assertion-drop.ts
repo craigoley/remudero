@@ -176,6 +176,10 @@ export function proofHeldAssertions(path: string, text: string, targets: ProofTa
 /** A `replaces_pinned` entry of a task record (plan.ts `ReplacedPin`): a test file and the pinned value replaced in it. */
 export interface ReplacedPin { readonly path: string; readonly value: string }
 
+/** An assertion a round's change is refused for. `textStays` marks one whose own text the round keeps: the values that
+ *  it reads through a variable changed. */
+export interface RefusedPin extends ReplacedPin { readonly textStays?: true }
+
 /** True when `statement`, in the file at `path`, holds `pin`'s value bounded by non-word characters on both sides: value
  *  `30` names `CPUWeight=30` but not `CPUWeight=300`. */
 export function replacedPinHeld(path: string, statement: string, pin: ReplacedPin): boolean {
