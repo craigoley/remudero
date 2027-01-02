@@ -4551,12 +4551,12 @@ export function openWeightEmptyReply(message: { content?: unknown; reasoning?: u
 /** Raised when a reply was cut off by the completion budget rather than finished. */
 export class OpenWeightTruncatedReplyError extends RmdError {
   readonly finishReason: string;
-  constructor(finishReason: string, completionTokens: number) {
+  constructor(finishReason: string, completionTokens: number, cap = `OPENWEIGHT_MAX_COMPLETION_TOKENS=${OPENWEIGHT_MAX_COMPLETION_TOKENS}`) {
     super(
       "usage",
       1,
       `openweight reply was TRUNCATED by the completion budget (finish_reason=${JSON.stringify(finishReason)}, ` +
-        `${completionTokens} completion tokens against OPENWEIGHT_MAX_COMPLETION_TOKENS=${OPENWEIGHT_MAX_COMPLETION_TOKENS}). ` +
+        `${completionTokens} completion tokens against ${cap}). ` +
         `Refusing to return a partial answer as a whole one — shrink the request or raise the budget.`,
       { finishReason, completionTokens },
     );
@@ -4761,6 +4761,16 @@ export const FOUNDRY_CLAUDE_PRICES: Readonly<Record<string, OpenWeightPrice>> = 
 
 export function isFoundryClaudeDeployment(deployment: string): boolean {
   return Object.hasOwn(FOUNDRY_CLAUDE_PRICES, deployment);
+}
+
+/** KIND: BACKSTOP (W1-T5451). The Foundry Opus and Sonnet `max_tokens`, which thinking counts toward, so it must
+ *  hold thinking plus the reply. It stops a runaway turn; effort is what normally sizes one. */
+export const FOUNDRY_CLAUDE_MAX_OUTPUT_TOKENS = 32_000;
+
+/** The output cap one request is sent with and reserved for. Haiku and the open-weight models keep theirs. */
+function cashOutputTokenCap(deployment: string): number {
+  return isFoundryClaudeDeployment(deployment) && !deployment.startsWith("claude-haiku-")
+    ? FOUNDRY_CLAUDE_MAX_OUTPUT_TOKENS : OPENWEIGHT_MAX_COMPLETION_TOKENS;
 }
 
 /** Deployments a squeezed request tries, best first; one lately 404 waits while another can serve. */
@@ -5471,12 +5481,12 @@ export function openWeightCommittedUsd(state: OpenWeightAllowanceState): number 
 }
 
 /** Reserve before sending: serialized UTF-8 bytes overestimate input tokens; output is bounded
- * by {@link OPENWEIGHT_MAX_COMPLETION_TOKENS}. Over-reservation is safe; settlement corrects it. */
+ * by the deployment's output cap. Over-reservation is safe; settlement corrects it. */
 export function openWeightReservationUsd(
   deployment: string,
   requestBodyBytes: number,
   extraInputTokens = 0,
-  outputTokenCeiling = OPENWEIGHT_MAX_COMPLETION_TOKENS,
+  outputTokenCeiling = cashOutputTokenCap(deployment),
   price: OpenWeightPrice = openWeightPriceFor(deployment),
 ): number {
   // W1-T3558: server-side tools such as web_search can bill input absent from the body.
@@ -5898,7 +5908,7 @@ export function reserveOpenWeightBudget(
     /** Input tokens this request may consume that its body does NOT carry — see
      *  {@link openWeightReservationUsd}. Omitted for an ordinary chat turn. */
     extraInputTokens?: number;
-    /** Output tokens this request may produce; omitted means OPENWEIGHT_MAX_COMPLETION_TOKENS. */
+    /** Output tokens this request may produce; omitted means the deployment's output cap. */
     outputTokenCeiling?: number;
     /** The caller's own price row; omitted means the deployment's row in the price table. */
     price?: OpenWeightPrice;
@@ -5918,7 +5928,7 @@ export function reserveOpenWeightBudget(
   const utcDay = openWeightUtcDay(input.atIso);
   const inputBound = Math.min(input.requestBodyBytes, input.inputTokenBound ?? input.requestBodyBytes);
   const wantUsd = openWeightReservationUsd(input.deployment, inputBound, input.extraInputTokens ?? 0,
-    input.outputTokenCeiling ?? OPENWEIGHT_MAX_COMPLETION_TOKENS, input.price ?? openWeightPriceFor(input.deployment));
+    input.outputTokenCeiling, input.price ?? openWeightPriceFor(input.deployment));
   const result = mutateOpenWeightAllowance(openWeightAllowancePath(config), utcDay, (state) => {
     if (Object.hasOwn(state.reservations, input.requestId)) {
       throw new Error(`cash allowance request identity already reserved: ${input.requestId}`);
@@ -7254,7 +7264,7 @@ export async function spawnFoundryClaudeWorker(
         model: selection.model,
         system: OPENWEIGHT_OUTPUT_CONTRACT,
         messages,
-        max_tokens: OPENWEIGHT_MAX_COMPLETION_TOKENS,
+        max_tokens: cashOutputTokenCap(selection.model),
         output_config: { effort: selection.effort === "default" ? "medium" : selection.effort },
         ...(tools.length ? { tools } : {}),
         // W1-T14629: a run allowed a second turn resends its whole history, so top-level automatic caching lets
@@ -7336,7 +7346,8 @@ export async function spawnFoundryClaudeWorker(
       }
       pending = undefined;
       if (!Array.isArray(payload.content)) throw new Error(`cash ${label} response has no content blocks`);
-      if (payload.stop_reason === "max_tokens") throw new OpenWeightTruncatedReplyError("max_tokens", completionTokens);
+      if (payload.stop_reason === "max_tokens") throw new OpenWeightTruncatedReplyError("max_tokens", completionTokens,
+        `max_tokens=${cashOutputTokenCap(selection.model)}`);
       if (payload.stop_reason === "refusal") {
         // `stop_details.category` names the safeguard that fired; `explanation` is display-only prose and is never copied.
         const category = payload.stop_details?.category;
