@@ -44180,7 +44180,8 @@ export async function runEscalationReconcile(
       continue;
     }
     // An instance episode owns a set of refusals; a single terminal PR cannot establish its recovery.
-    if ((c.requiresOperator && !c.derived.merged && !c.derived.closed) ||
+    // A withdrawn or retired record already answers an operator page that asks about that task alone.
+    if ((c.requiresOperator && !c.derived.merged && !c.derived.closed && !escalationTaskRetired(c)) ||
         (c.thread && c.thread.personReplied !== false) || isPrimaryShadowEpisodeTask(c.taskId)) {
       const terminal = c.derived.merged || c.derived.closed;
       keep(c, "left-live", c.requiresOperator && !c.derived.merged ? "operator" : c.thread?.personReplied ? "reply" : terminal ? "unread" : "open");
