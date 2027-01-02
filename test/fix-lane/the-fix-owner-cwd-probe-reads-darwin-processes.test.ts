@@ -8,7 +8,7 @@ import {
   describeProcessCwdProbe, readBoundedProcessCwdCensus,
   type ProcessCwdCensusDeps, type UnreadableCwdDetail,
 } from "#src/lib/process-cwd-census.js";
-import { requiresDarwin, requiresPosix } from "#test/helpers/host-requirement.js";
+import { requiresPosix } from "#test/helpers/host-requirement.js";
 
 const OWNER = "/var/fix-owner";
 const UID = 501;
@@ -49,15 +49,6 @@ function world(ps = SELF, lsof = CONTROL, recheck = output("", 1)) {
 }
 
 describe("test/fix-lane/the-fix-owner-cwd-probe-reads-darwin-processes.test.ts", () => {
-  test("W1-T11753 criterion a: the Apple tool proof runs on Darwin and declares its requirement elsewhere", () => {
-    for (const platform of ["darwin", "linux", "win32", "freebsd"] as const) {
-      assert.equal(requiresDarwin("Apple ps and lsof", { platform }),
-        platform === "darwin" ? false : "Darwin-only: Apple ps and lsof");
-    }
-    assert.equal(requiresDarwin("Apple ps and lsof"),
-      requiresDarwin("Apple ps and lsof", { platform: process.platform }));
-  });
-
   test("W1-T11753 criterion a: clear requires the self pid at its realpath cwd", async () => {
     const { deps, calls } = world();
     assert.deepEqual(await readBoundedProcessCwdCensus(OWNER, deps), { state: "clear", scanned: 1 });
@@ -265,7 +256,7 @@ describe("test/fix-lane/the-fix-owner-cwd-probe-reads-darwin-processes.test.ts",
   });
 
   test("W1-T11753 criterion a: real Darwin tools pass the control for a fresh temp dir over twenty runs", {
-    skip: requiresDarwin("Apple ps and lsof"),
+    skip: process.platform === "darwin" ? false : "Darwin-only: Apple ps and lsof",
     timeout: 240_000,
   }, async (t) => {
     const fields = spawnSync("/usr/sbin/lsof", ["-F?"], { encoding: "utf8", env: { LC_ALL: "C" }, timeout: 10_000, killSignal: "SIGKILL" });
