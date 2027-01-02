@@ -1614,14 +1614,12 @@ worktreeReapBoot:
 # DEFAULT_BUDGET_USD (run-task.ts, per-run) sits at $100 with MASTER-PLAN's own baseline recording
 # "0/31 trips, tenth cycle running", peak run $26.380 (W1-T504) — a tripwire nothing has approached
 # in ten cycles is not measuring runs. The entire band between an ordinary run and $100 is
-# unpoliced. This sentinel closes it RELATIVELY, never absolutely: a run costing more than
+# unpoliced. This sentinel compares each run against its class baseline. A run costing more than
 # `multiplier` times its own task CLASS's median cost (src/lib/cost-anomaly.ts's
 # `detectCostAnomalies`, over the same per-run `cost_usd`/`taskClass` ledger fields
 # src/lib/retro.ts's `aggregateByClass` already reads) ledgers exactly one `cost.anomaly` row,
 # idempotent per run id, and surfaces in `rmd status`'s NEEDS ME (src/lib/status-board.ts). It
 # REPORTS ONLY (design note v) — no dispatch deferred, no worker stopped, no merge blocked.
-# BOTH rows below are net-new: no source literal of either shape (a cost multiplier over a class
-# median, a minimum-sample floor before a median is trusted) ever existed in src/ to lift from.
 
 # Autonomous repository maintenance after admission; Git owns locking and gc.log recovery.
 objectReap:
@@ -1700,6 +1698,19 @@ costAnomaly:
     origin: "net-new"
     min: 3
     max: 15
+  # Incident 21bb8b6adf12d785 (2026-11-08 06:52:17–06:52:18 UTC) shows two priced triage
+  # candidates at $0.03, each against a displayed $0.00 median (8x, n=5). A $0.04 floor
+  # clears the entire rounding interval for $0.03. Replay of the two published candidates
+  # goes from 2 to 0. Both suppressed cases displayed $0.03.
+  # The incident lists 26 events and publishes only two. The raw settled-run sample is
+  # unavailable here, so the ordinary cost range, full candidate counts and any higher-cost
+  # suppressions outside the excerpt remain unmeasured. $0.04 is the smallest whole-cent
+  # floor supported by the incident and is provisional until replayed against raw run costs.
+  triageMinCostUsd:
+    value: 0.04
+    origin: "net-new"
+    min: 0.04
+    max: 0.10
 
 # W1-T2568: the GitHub-event wake's bounded recent-delivery dedup window (src/lib/
 # github-event-wake.ts's `createDeliveryDedupStore`, consumed by `POST /v1/hooks/github`,
