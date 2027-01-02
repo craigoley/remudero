@@ -18,7 +18,7 @@ import { mkdirSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import { slug as kebabSlug } from "./feedback-docket.js";
-import { systemClock, type Clock } from "./clock.js";
+import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { ledgerProposalVerdicts, loadProposalRegistry, SKILL_DRAFT_ID_PREFIX, updateProposalRegistry, type Proposal, type SkillLifecycleAction, type UpdateProposalRegistryOpts } from "./inbox.js";
 import { mergeVerdictReceipts, verdictReceiptOf, type VerdictReceipt } from "./inbox-verdict-receipts.js";
 import { inflightLockPath } from "./inflight-lock.js";
@@ -29,7 +29,7 @@ import { LedgerAppendConflict, ledgerFileVersion, ledgerRotationLockPath, readLi
 import { ledgerLivePath, ledgerRotationDigests, ledgerRotationEntries, readLedgerUnionRecordsSync, realLedgerFs, type LedgerRotationHook, type LedgerUnionRecordRead } from "./ledger-union.js";
 import { seededRandom, seedOf } from "./knowledge-value.js";
 import { mergeDifferenceSequence, type MergeDifferenceObservation, type MergeDifferenceSequence } from "./sequential-test.js";
-import { TASK_ARM_UNIT } from "./task-arm.js";
+import { TASK_ARM_UNIT, taskArmWithheld } from "./task-arm.js";
 import { mineRecurringProcedures, type TranscriptLedgerRow, type TranscriptRun } from "./workflow-mining.js";
 
 /** The fields {@link renderSkillDraft} reads off a mined procedural candidate — see this module's
@@ -1072,48 +1072,89 @@ export interface SkillEffectivenessArm extends SkillEffectivenessCohort {
   cost_per_merged_pr: number | null;
 }
 
+/** One comparison of two arms' harm: a period, or a whole report when nothing divides it. */
+type HarmArms = { selected: SkillEffectivenessCohort; control: SkillEffectivenessCohort };
+
 /** One-sided Fisher exact p-value that the selected arm's harm rate exceeds the control's: with each arm's terminal
  *  runs and the total harm fixed, the chance that the selected arm holds at least the harm it shows. 1 when either
  *  arm has no terminal run, since nothing is compared. */
 export function harmExcessPValue(selected: SkillEffectivenessCohort, control: SkillEffectivenessCohort): number {
-  const runs = selected.terminal_runs, total = runs + control.terminal_runs;
-  if (runs === 0 || control.terminal_runs === 0) return 1;
-  const harm = selected.harmful_terminal_runs + control.harmful_terminal_runs;
-  const lnFactorial = [0];
-  for (let i = 1; i <= total; i++) lnFactorial.push(lnFactorial[i - 1]! + Math.log(i));
-  const lnChoose = (n: number, k: number): number => lnFactorial[n]! - lnFactorial[k]! - lnFactorial[n - k]!;
-  let p = 0;
-  for (let x = selected.harmful_terminal_runs; x <= Math.min(harm, runs); x++) {
-    p += Math.exp(lnChoose(harm, x) + lnChoose(total - harm, runs - x) - lnChoose(total, runs));
+  return harmExcessPValueAcross([{ selected, control }]);
+}
+
+/** W1-T20809: the same exact test over several periods. Each period keeps its own arms and its own total harm fixed, and
+ *  the chance is that of at least the selected arms' harm summed over them. A period with an empty arm compares nothing. */
+export function harmExcessPValueAcross(periods: readonly HarmArms[]): number {
+  let observed = 0;
+  // chance[x]: the probability that the periods read so far put x harmful runs in the selected arm.
+  let chance = [1];
+  let compared = false;
+  for (const { selected, control } of periods) {
+    const runs = selected.terminal_runs, total = runs + control.terminal_runs;
+    if (runs === 0 || control.terminal_runs === 0) continue;
+    compared = true;
+    observed += selected.harmful_terminal_runs;
+    const harm = selected.harmful_terminal_runs + control.harmful_terminal_runs;
+    const lnFactorial = [0];
+    for (let i = 1; i <= total; i++) lnFactorial.push(lnFactorial[i - 1]! + Math.log(i));
+    const lnChoose = (n: number, k: number): number => lnFactorial[n]! - lnFactorial[k]! - lnFactorial[n - k]!;
+    const next = new Array<number>(chance.length + Math.min(harm, runs)).fill(0);
+    for (let x = Math.max(0, runs - (total - harm)); x <= Math.min(harm, runs); x++) {
+      const p = Math.exp(lnChoose(harm, x) + lnChoose(total - harm, runs - x) - lnChoose(total, runs));
+      chance.forEach((before, sum) => { next[sum + x]! += before * p; });
+    }
+    chance = next;
   }
-  return Math.min(1, p);
+  return compared ? Math.min(1, chance.slice(observed).reduce((sum, p) => sum + p, 0)) : 1;
 }
 
 /** The harm comparison a report's reader and a retirement proposal both show, so a verdict names its evidence. */
 function renderHarmComparison(report: SkillEffectivenessReport): string {
   return `selected ${report.selected.harmful_terminal_runs}/${report.selected.terminal_runs}, ` +
     `control ${report.control.harmful_terminal_runs}/${report.control.terminal_runs}; one-sided exact ` +
-    `p=${harmExcessPValue(report.selected, report.control).toFixed(3)}; harm alone retires below p=${SKILL_EFFECTIVENESS_HARM_ALPHA}`;
+    `p=${harmExcessPValueAcross(report.periods).toFixed(3)}; harm alone retires below p=${SKILL_EFFECTIVENESS_HARM_ALPHA}`;
 }
 
-/** Each arm's cost per merged PR from a seeded bootstrap of its costed runs: the one-sided lower bound of
- *  (offered minus control), or null below the horizon. Draws from the skill name, so the same rows give one verdict. */
-function costDifferenceLowerBound(skillName: string, offered: readonly CostSample[], control: readonly CostSample[]): number | null {
-  if (offered.length < SKILL_EFFECTIVENESS_HORIZON || control.length < SKILL_EFFECTIVENESS_HORIZON) return null;
+/** One period's costed runs in each arm. */
+interface PeriodCostSamples {
+  selected: CostSample[];
+  control: CostSample[];
+}
+
+/**
+ * Each arm's cost per merged PR from a seeded bootstrap of its costed runs: the one-sided lower bound of
+ * (offered minus control), or null below the horizon. Draws from the skill name, so the same rows give one verdict.
+ *
+ * W1-T20809: runs are drawn again inside their own period, and both arms weigh a period alike. An arm's figure is its
+ * weighted mean cost over its weighted merge share, so a change over time that moves both arms moves both figures alike,
+ * however unevenly the arms are spread over the periods. A weight is n·m/(n+m) of the period's two arm sizes: the more a
+ * period can say, the more it counts, and no outcome moves it.
+ */
+function costDifferenceLowerBound(skillName: string, periods: readonly PeriodCostSamples[]): number | null {
+  const compared = periods.filter((p) => p.selected.length > 0 && p.control.length > 0);
+  for (const arm of ["selected", "control"] as const) {
+    if (compared.reduce((sum, p) => sum + p[arm].length, 0) < SKILL_EFFECTIVENESS_HORIZON) return null;
+    if (!compared.some((p) => p[arm].some((s) => s.merged))) return null;
+  }
   const rng = seededRandom(seedOf(skillName));
-  const resampled = (samples: readonly CostSample[]): number => {
+  const resampled = (arm: "selected" | "control", other: "selected" | "control"): number => {
     let cost = 0;
     let merged = 0;
-    for (let i = 0; i < samples.length; i++) {
-      const s = samples[Math.floor(rng() * samples.length)]!;
-      cost += s.cost;
-      if (s.merged) merged++;
+    for (const period of compared) {
+      const samples = period[arm];
+      // The period's weight over this arm's size: what each of its runs counts for.
+      const perRun = period[other].length / (samples.length + period[other].length);
+      for (let i = 0; i < samples.length; i++) {
+        const s = samples[Math.floor(rng() * samples.length)]!;
+        cost += perRun * s.cost;
+        if (s.merged) merged += perRun;
+      }
     }
     return merged === 0 ? Infinity : cost / merged;
   };
   const diffs: number[] = [];
   for (let k = 0; k < SKILL_COST_BOOTSTRAP_DRAWS; k++) {
-    const d = resampled(offered) - resampled(control);
+    const d = resampled("selected", "control") - resampled("control", "selected");
     diffs.push(Number.isNaN(d) ? 0 : d);
   }
   diffs.sort((a, b) => a - b);
@@ -1157,6 +1198,24 @@ export interface SkillEffectivenessReport {
   /** One-sided 95% lower bound of (selected minus control) cost per merged PR; null when not compared. */
   cost_difference_lower_bound_usd: number | null;
   merge_difference: MergeDifferenceSequence;
+  /** W1-T20809: the stretches the arms are compared inside, oldest first. `selected` and `control` above are their totals, for
+   *  a reader; no comparison reads those. */
+  periods: SkillEffectivenessPeriod[];
+}
+
+/**
+ * W1-T20809: one UTC week of one offered share. Costs and merge shares move over time, and a staged retirement turns the share
+ * round ({@link skillWithheldUnderRetirement}), so the offered arm's runs and its controls can come from different dates. Pooled,
+ * a fall in every build's cost then read as the skill's own cost. Inside one period both arms met the same conditions.
+ */
+export interface SkillEffectivenessPeriod {
+  /** The Monday the week begins on, as YYYY-MM-DD; null for untimed rows, and for rows drawn before task-keyed arms, which form
+   *  one period as before. */
+  week: string | null;
+  /** The share of tasks offered the skill; null when the row names no task or epoch to draw again for. */
+  offered_share: number | null;
+  selected: SkillEffectivenessArm;
+  control: SkillEffectivenessArm;
 }
 
 export interface SkillEffectivenessApartRows {
@@ -1184,6 +1243,23 @@ interface SelectionObservation {
   digest: string | null;
   epoch: string | null;
   startMs: number;
+  /** W1-T20809: {@link SkillEffectivenessPeriod.offered_share}. */
+  offeredShare: number | null;
+}
+
+/** W1-T20809: the share of tasks a row's skill was offered to when it was drawn. The draw is a pure function of the row's task,
+ *  skill and epoch, so drawing again tells a normal assignment from a turned one, and old rows need no new field. */
+function offeredShareOf(row: SkillLedgerRow, skillName: string, withheld: boolean | undefined): number | null {
+  if (withheld === undefined || row.arm_unit !== TASK_ARM_UNIT || typeof row.arm_epoch !== "string" || typeof row.task_id !== "string") return null;
+  const drawn = taskArmWithheld({ taskId: row.task_id, unit: skillName, share: SKILL_WITHHOLDING_SHARE, epoch: row.arm_epoch });
+  return drawn === withheld ? 1 - SKILL_WITHHOLDING_SHARE : SKILL_WITHHOLDING_SHARE;
+}
+
+/** The Monday (UTC) of an instant's week; 1970-01-01 was a Thursday, three days after one. */
+function utcWeekOf(ms: number): string | null {
+  if (!Number.isFinite(ms)) return null;
+  const monday = Math.floor((ms / DAY_MS + 3) / 7) * 7 - 3;
+  return clockFromMillisFn(() => monday * DAY_MS).iso().slice(0, 10);
 }
 
 const stringArray = (value: unknown): string[] =>
@@ -1247,14 +1323,16 @@ export function buildSkillEffectivenessReport(
     if (!isSkillSelection(row)) continue;
     const digests = row.skill_digests;
     const digest = digests !== null && typeof digests === "object" ? (digests as Record<string, unknown>)[skillName] : undefined;
+    const withheld = Array.isArray(row.withheld_names) ? stringArray(row.withheld_names).includes(skillName) : undefined;
     selectionByKey.set(runTaskKey(row), {
       runId: row.run_id,
       namesTask: typeof row.task_id === "string",
       selected: stringArray(row.selected_names).includes(skillName),
-      ...(Array.isArray(row.withheld_names) ? { withheld: stringArray(row.withheld_names).includes(skillName) } : {}),
+      ...(withheld === undefined ? {} : { withheld }),
       digest: typeof digest === "string" ? digest : null,
       epoch: row.arm_unit === TASK_ARM_UNIT ? (typeof row.arm_epoch === "string" ? row.arm_epoch : "unrecorded-epoch") : null,
       startMs: rowMs(row) ?? Number.NEGATIVE_INFINITY,
+      offeredShare: offeredShareOf(row, skillName, withheld),
     });
   }
 
@@ -1379,18 +1457,17 @@ export function buildSkillEffectivenessReport(
   // Pair by enrollment, so completion order cannot pick the comparison's early observations.
   const enrollments = [...selectionByKey].sort(([aKey, a], [bKey, b]) =>
     a.startMs !== b.startMs ? (a.startMs < b.startMs ? -1 : 1) : aKey < bKey ? -1 : Number(aKey > bKey));
-  const mergeSamples = { selected: [] as MergeDifferenceObservation[], control: [] as MergeDifferenceObservation[] };
-  const costSamples = { selected: [] as CostSample[], control: [] as CostSample[] };
-  const buildCohort = (selected: boolean): SkillEffectivenessArm => {
+  const buildCohort = (observations: readonly (readonly [string, SelectionObservation])[], treated: boolean) => {
     const cohort = emptyCohort();
-    const arm = selected ? "selected" : "control";
-    const samples = costSamples[arm];
-    for (const [key, observation] of enrollments) {
-      if (!inArm(observation, selected)) continue;
+    const costs: CostSample[] = [];
+    const merges: (MergeDifferenceObservation & { startMs: number })[] = [];
+    for (const [key, observation] of observations) {
+      if (!inArm(observation, treated)) continue;
       cohort.observed_eligible_runs++;
       const resolved = resolve(key, observation);
       const merged = resolved?.outcome === "merged";
-      mergeSamples[arm].push({
+      merges.push({
+        startMs: observation.startMs,
         lower: Number(merged),
         upper: Number(merged || !resolved || PENDING_VERDICTS.includes(resolved.outcome)),
       });
@@ -1402,19 +1479,34 @@ export function buildSkillEffectivenessReport(
       if (outcome === "not_merged") cohort.not_merged_runs++;
       if (PENDING_VERDICTS.includes(outcome)) cohort.pending_merge_runs++;
       if ((SKILL_EFFECTIVENESS_HARM_OUTCOMES as readonly string[]).includes(outcome)) cohort.harmful_terminal_runs++;
-      if (cost !== undefined) samples.push({ runId: key, cost, merged: outcome === "merged" });
+      if (cost !== undefined) costs.push({ runId: key, cost, merged: outcome === "merged" });
     }
     // Summed in run order, so the same rows in any order give the same figures.
-    samples.sort((a, b) => (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
-    cohort.costed_runs = samples.length;
-    cohort.cost_usd = samples.reduce((sum, s) => sum + s.cost, 0);
-    const mergedCosted = samples.filter((s) => s.merged).length;
+    costs.sort((a, b) => (a.runId < b.runId ? -1 : a.runId > b.runId ? 1 : 0));
+    cohort.costed_runs = costs.length;
+    cohort.cost_usd = costs.reduce((sum, s) => sum + s.cost, 0);
+    const mergedCosted = costs.filter((s) => s.merged).length;
     cohort.cost_per_merged_pr = mergedCosted === 0 ? null : cohort.cost_usd / mergedCosted;
-    return cohort;
+    return { cohort, costs, merges };
   };
 
-  const selected = buildCohort(true);
-  const control = buildCohort(false);
+  const selected = buildCohort(enrollments, true).cohort;
+  const control = buildCohort(enrollments, false).cohort;
+  // W1-T20809: the compared runs of each period. Rows drawn before task-keyed arms stay one period, compared as before.
+  const byPeriod = new Map<string, { week: string | null; offeredShare: number | null; runs: [string, SelectionObservation][] }>();
+  for (const enrollment of enrollments) {
+    const [, o] = enrollment;
+    if (isApart(o)) continue;
+    const week = armEpoch === null ? null : utcWeekOf(o.startMs);
+    const id = `${week ?? ""}\0${o.offeredShare ?? ""}`;
+    const period = byPeriod.get(id) ?? { week, offeredShare: o.offeredShare, runs: [] };
+    period.runs.push(enrollment);
+    byPeriod.set(id, period);
+  }
+  const periods = [...byPeriod.values()].map(({ week, offeredShare, runs }) => {
+    const arms = { selected: buildCohort(runs, true), control: buildCohort(runs, false) };
+    return { arms, shown: { week, offered_share: offeredShare, selected: arms.selected.cohort, control: arms.control.cohort } };
+  });
   const versionByDigest = new Map<string | null, SkillEffectivenessVersion>();
   for (const [key, observation] of selectionByKey) {
     const treated = inArm(observation, true);
@@ -1429,17 +1521,23 @@ export function buildSkillEffectivenessReport(
   }
   const zeroSelectionAtHorizon =
     selected.observed_eligible_runs === 0 && control.terminal_runs >= SKILL_EFFECTIVENESS_HORIZON;
+  const shownPeriods = periods.map((p) => p.shown);
+  const comparedRuns = comparedTerminalRuns(shownPeriods);
   const belowComparisonHorizon =
-    selected.terminal_runs < SKILL_EFFECTIVENESS_HORIZON || control.terminal_runs < SKILL_EFFECTIVENESS_HORIZON;
-  const pairCount = Math.min(mergeSamples.selected.length, mergeSamples.control.length);
-  const mergeDifference = mergeDifferenceSequence(mergeSamples.selected.slice(0, pairCount).map((sample, index) => {
-    const baseline = mergeSamples.control[index]!;
-    return { lower: sample.lower - baseline.upper, upper: sample.upper - baseline.lower };
-  }));
+    comparedRuns.selected < SKILL_EFFECTIVENESS_HORIZON || comparedRuns.control < SKILL_EFFECTIVENESS_HORIZON;
+  // Each pair takes both runs from one period. Pairs are read in the order their later run enrolled: no outcome picks that
+  // order, and a pair that a new run completes always comes last.
+  const mergePairs = periods.flatMap(({ arms: { selected: { merges: treated }, control: { merges: baseline } } }) =>
+    treated.slice(0, baseline.length).map((sample, index) => {
+      const other = baseline[index]!;
+      return { enrolledMs: Math.max(sample.startMs, other.startMs), lower: sample.lower - other.upper, upper: sample.upper - other.lower };
+    }));
+  mergePairs.sort((a, b) => (a.enrolledMs < b.enrolledMs ? -1 : Number(a.enrolledMs > b.enrolledMs)));
+  const mergeDifference = mergeDifferenceSequence(mergePairs);
   const consistentMergeBounds = mergeDifference.lower <= mergeDifference.upper;
 
-  const costLowerBound = selected.cost_per_merged_pr === null || control.cost_per_merged_pr === null
-    ? null : costDifferenceLowerBound(skillName, costSamples.selected, costSamples.control);
+  const costLowerBound = costDifferenceLowerBound(skillName,
+    periods.map(({ arms }) => ({ selected: arms.selected.costs, control: arms.control.costs })));
 
   let status: SkillEffectivenessStatus;
   let basis: SkillEffectivenessReport["basis"];
@@ -1449,7 +1547,7 @@ export function buildSkillEffectivenessReport(
   } else if (belowComparisonHorizon) {
     status = "INSUFFICIENT EVIDENCE";
     basis = "below-horizon";
-  } else if (harmExcessPValue(selected, control) < SKILL_EFFECTIVENESS_HARM_ALPHA) {
+  } else if (harmExcessPValueAcross(shownPeriods) < SKILL_EFFECTIVENESS_HARM_ALPHA) {
     status = "RETIRE-CANDIDATE";
     basis = "named-harm-signal";
   } else if (costLowerBound !== null && costLowerBound > 0) {
@@ -1482,6 +1580,18 @@ export function buildSkillEffectivenessReport(
     settle_window_ms: settleWindowMs,
     cost_difference_lower_bound_usd: costLowerBound,
     merge_difference: mergeDifference,
+    periods: shownPeriods,
+  };
+}
+
+const isComparedPeriod = (p: SkillEffectivenessPeriod): boolean => p.selected.terminal_runs > 0 && p.control.terminal_runs > 0;
+
+/** Each arm's terminal runs that have a control, or are one, in their own period: the runs the horizon counts. */
+function comparedTerminalRuns(periods: readonly SkillEffectivenessPeriod[]): { selected: number; control: number } {
+  const compared = periods.filter(isComparedPeriod);
+  return {
+    selected: compared.reduce((sum, p) => sum + p.selected.terminal_runs, 0),
+    control: compared.reduce((sum, p) => sum + p.control.terminal_runs, 0),
   };
 }
 
@@ -1518,8 +1628,29 @@ export function renderSkillEffectivenessReport(report: SkillEffectivenessReport)
     report.assignment === "randomized"
       ? "interpretation: a randomized comparison at a small horizon is evidence, not proof; this report does not modify a skill."
       : "interpretation: descriptive selection/outcome evidence only; this report does not prove causation or modify a skill.",
+    ...renderPeriods(report.periods),
     `skill versions: ${renderSkillVersions(report.versions)}`,
   ].join("\n");
+}
+
+/** How many periods the verdict rests on, for the report and a retirement proposal alike. */
+function renderPeriodCount(periods: readonly SkillEffectivenessPeriod[]): string {
+  const compared = periods.filter(isComparedPeriod).length;
+  const runs = comparedTerminalRuns(periods);
+  return `runs are compared only inside one UTC week of one offered share; ${compared} of ${periods.length} period(s) have terminal runs ` +
+    `in both arms, with ${runs.selected} selected and ${runs.control} control`;
+}
+
+/** One line per period: its dates, its offered share and both arms, and whether an empty arm leaves it out. */
+function renderPeriods(periods: readonly SkillEffectivenessPeriod[]): string[] {
+  const arm = (c: SkillEffectivenessArm): string => `runs=${c.terminal_runs} merged=${c.merged_runs} harmful=${c.harmful_terminal_runs} ` +
+    `cost_usd=${c.cost_usd.toFixed(2)} cost_per_merged_pr=${c.cost_per_merged_pr === null ? "none" : c.cost_per_merged_pr.toFixed(2)}`;
+  return [
+    `periods: ${renderPeriodCount(periods)}`,
+    ...periods.map((p) => `period ${p.week === null ? "of undated or run-keyed rows" : `week of ${p.week}`}, ` +
+      `offered share ${p.offered_share === null ? "unrecorded" : p.offered_share}: selected ${arm(p.selected)}; control ${arm(p.control)}` +
+      (isComparedPeriod(p) ? "" : `; left out, no terminal run in the ${p.selected.terminal_runs === 0 ? "selected" : "control"} arm`)),
+  ];
 }
 
 function renderMergeComparison(report: SkillEffectivenessReport): string {
@@ -1616,7 +1747,7 @@ function skillLifecycleEvidenceRefusal(report: SkillEffectivenessReport): string
     }
     return (
       `below horizon: selected terminal_runs=${report.selected.terminal_runs}, ` +
-      `control terminal_runs=${report.control.terminal_runs}, horizon=${report.horizon}`
+      `control terminal_runs=${report.control.terminal_runs}, horizon=${report.horizon}; ${renderPeriodCount(report.periods)}`
     );
   }
   if (report.status === "REVIEW-CANDIDATE") {
@@ -1635,6 +1766,7 @@ function renderSkillLifecycleSummary(report: SkillEffectivenessReport, action: S
     `Harm: ${renderHarmComparison(report)}`,
     `Cost: ${renderCostComparison(report)}`,
     `Merge: ${renderMergeComparison(report)}`,
+    `Periods: ${renderPeriodCount(report.periods)}`,
     `Selected: observed=${report.selected.observed_eligible_runs}; terminal=${report.selected.terminal_runs}; ` +
       `merged=${report.selected.merged_runs}; harmful=${report.selected.harmful_terminal_runs}; ` +
       `outcomes=${renderOutcomes(report.selected.outcomes)}`,
