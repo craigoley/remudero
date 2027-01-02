@@ -32312,6 +32312,7 @@ async function runSweepPinned(
   // W1-T7734: entries acting on a view read DURING this pass, and when each read happened.
   const rederivedIndices = new Set<number>();
   const freshReadAtMs = new Map<number, number>();
+  const staleSnapshotReasons = new Map<number, string>();
   const snapshotBaseMs = deps.snapshotPublishedAtMs ?? now;
   const passClockMs = (): number => (deps.now ? deps.now() : systemClock.now());
   const snapshotAgeMs = (index: number): number => Math.max(0, passClockMs() - (freshReadAtMs.get(index) ?? snapshotBaseMs));
@@ -32418,7 +32419,7 @@ async function runSweepPinned(
         : reason) + (policyCause ? `; ${policyCause}` : "") + (refusedMergeState && mainTipSha !== undefined
           ? ` — mergeability unread this pass; last known "${refusedMergeState.state}" for head ${pr.headSha.slice(0, 7)} ` +
             `was read against main ${refusedMergeState.mainSha?.slice(0, 7) ?? "(unrecorded)"}, and main is now ${mainTipSha.slice(0, 7)}, so it is not inherited (W1-T11166)`
-          : "");
+          : "") + (staleSnapshotReasons.has(index) ? ` — ${staleSnapshotReasons.get(index)}` : "");
     if (dispatchHold !== undefined) extraDisposedFields = { ...extraDisposedFields, ...dispatchHold.fields };
     const blocker: PrBlocker = incidentHeldPrs.has(pr.prNumber) ? "awaiting-ci" : infrastructureBlockerByPr.get(pr.prNumber) ??
       finalBlocker(ruleBlockerByIndex.get(index)!, {
@@ -32682,6 +32683,13 @@ async function runSweepPinned(
   let lightConflictActed = 0;
   let lightConflictDeferred = 0;
   const rederivedPrs = new Set<number>();
+  const requeueFreshView = (index: number, fresh: OpenPrView, disposition: Disposition, walkStep: number): void => {
+    byDisposition[disposition]--;
+    openPrs[index] = fresh;
+    rederivedIndices.add(index);
+    freshReadAtMs.set(index, passClockMs());
+    walkOrder.splice(walkStep + 1, 0, index);
+  };
   const admissionFinalizations: Array<() => Promise<void>> = [];
   let walkEndedAt: number | undefined;
   /** W1-T19179 — the stops an operator's own arm released during this pass, which `ledgerLines` does not show yet. */
@@ -34731,6 +34739,29 @@ async function runSweepPinned(
         // pass. Forcing `alreadyDone` true, rather than adding a no-op case to the action switch,
         // keeps `acted` false unconditionally, so a wait is re-derived and re-ledgered every pass.
         alreadyDone = true;
+        if (ruleBlockerByIndex.get(prIndex) === "security-unknown-hold" && codeqlConfigurationWarningWait(pr) &&
+            !deps.dryRun && deps.rereadPrAtAct && !rederivedPrs.has(pr.prNumber) && !rederivedIndices.has(prIndex)) {
+          rederivedPrs.add(pr.prNumber);
+          let fresh: OpenPrView | undefined;
+          try {
+            const reread = await deps.rereadPrAtAct(pr);
+            if (reread === undefined) {
+              reason += " — the single-PR re-read found the PR no longer open; holding on the snapshot";
+            } else if (reread.headSha !== pr.headSha) {
+              reason += ` — the single-PR re-read answered head ${reread.headSha.slice(0, 8)}, not ${pr.headSha.slice(0, 8)}; holding on the snapshot`;
+            } else if (!codeqlConfigurationWarningWait(reread)) {
+              fresh = reread;
+            }
+          } catch (caught) {
+            const error = String((caught as Error)?.message ?? caught);
+            reason += ` — the single-PR re-read failed (${error}); holding on the snapshot`;
+          }
+          if (fresh !== undefined) {
+            staleSnapshotReasons.set(prIndex, "stale snapshot read security-merge-policy unknown: codeql-configuration-not-found; the same-head re-read cleared that wait");
+            requeueFreshView(prIndex, fresh, disposition, walkStep);
+            continue;
+          }
+        }
         // W1-T1116 — the fourth silent guard. Forcing `alreadyDone` true is BY DESIGN, since there
         // is no refusal to distinguish, but the row still read `acted:false` with nothing saying why. `reason` already narrates what is being waited on, reused verbatim.
         // W1-T13470: a full pass observes a configuration-not-found wait; it still acts on nothing the arms own.
@@ -34988,11 +35019,7 @@ async function runSweepPinned(
             }
             if (fresh !== undefined) {
               appendLine(deps.ledgerPath, { ...movedRow, rederived: true, reread_head_sha: fresh.headSha });
-              byDisposition[disposition]--;
-              openPrs[prIndex] = fresh;
-              rederivedIndices.add(prIndex);
-              freshReadAtMs.set(prIndex, passClockMs());
-              walkOrder.splice(walkStep + 1, 0, prIndex);
+              requeueFreshView(prIndex, fresh, disposition, walkStep);
               continue;
             }
             acted = false;
