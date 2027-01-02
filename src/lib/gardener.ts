@@ -76,6 +76,8 @@ export interface GardenState<C extends string> {
   refusedActions?: Record<string, RefusedGardenAction>;
   /** W1-T14640: the actions of a refused landing of several, not yet told apart: the next drafts bisect them. */
   refusedSuspects?: { keys: string[]; at: string };
+  /** W1-T20797: the dropped actions the last pass logged, so an unchanged drop is not logged again every pass. */
+  lastDropped?: string[];
   /** W1-T20367: since when each class has had something to do and landed nothing ({@link gardenTrialDue}). */
   idleSince?: Partial<Record<C, string>>;
   /** W1-T12221: the last land's files wait for the shared landing PR of task files. No class acts while they
@@ -1863,7 +1865,15 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   const draft = gardenDraft(plan, state, deps.repoRoot, clock.now());
   const drafted = draft.plan;
   const dropped = [...skippedRefusals, ...draft.dropped];
-  if (dropped.length > 0) deps.log(`${spec.name}.garden_refused_actions_dropped`, { actions: dropped });
+  // W1-T20797: a drop is recorded when it first happens and again when its set changes, not once per pass while it holds.
+  const droppedKey = JSON.stringify([...dropped].sort());
+  if (dropped.length > 0 && JSON.stringify([...(state.lastDropped ?? [])].sort()) !== droppedKey) {
+    deps.log(`${spec.name}.garden_refused_actions_dropped`, { actions: dropped });
+  }
+  if (JSON.stringify(state.lastDropped ?? []) !== JSON.stringify(dropped)) {
+    state = { ...state, lastDropped: dropped.length > 0 ? dropped : undefined };
+    writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");
+  }
   if (draft.bisecting) deps.log(`${spec.name}.garden_refusal_bisected`, { suspects: state.refusedSuspects!.keys, drafted: drafted.actions.map(gardenActionKey) });
   const scorecard = spec.scorecard(inventory, drafted);
   const acting = drafted.acting[0];

@@ -1,0 +1,66 @@
+import assert from "node:assert/strict";
+import { cpSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+
+import { fixedClock } from "#src/lib/clock.js";
+import { gardenStatePath, runGarden, type GardenerDeps } from "#src/lib/gardener.js";
+import { planGardenSpec } from "#src/lib/plan-gardener.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
+
+const shard = (id: string) => `plan/tasks.d/${id}-task.yaml`;
+
+function fixture(t: TestContext) {
+  const { dir: repoRoot } = gitRepo({ scope: t });
+  const stateDir = join(repoRoot, "state");
+  mkdirSync(join(repoRoot, "plan/tasks.d"), { recursive: true });
+  mkdirSync(stateDir);
+  writeFileSync(join(repoRoot, "plan/tasks.yaml"), "[]\n");
+  writeFileSync(gardenStatePath(stateDir, "plan"), JSON.stringify({ classes: { merge: { alpha: 1000, beta: 1 }, retire: { alpha: 3, beta: 1 }, repoint: { alpha: 1, beta: 1 } } }));
+  const add = (id: string) => writeFileSync(join(repoRoot, shard(id)), [
+    `- id: ${id}`, "  title: record the queue size", "  repo: remudero", "  type: implement", "  files: [src/lib/example.ts]",
+    "  acceptance:", '    - claim: "the delivered change is present"', "      proof: 'grep: delivered in src/lib/example.ts'", "  status: queued", "",
+  ].join("\n"));
+  add("W1-T14019");
+  add("W1-T14020");
+  let tick = 0;
+  let refuse = false;
+  const dropped: unknown[] = [];
+  const deps: GardenerDeps = {
+    repoRoot, stateDir, seed: 1,
+    log: (event, data) => { if (event === "plan.garden_refused_actions_dropped") dropped.push(data?.actions); },
+    mergedPlanLint: () => undefined,
+    openWorkspace: () => {
+      const root = join(repoRoot, "draft", String(tick));
+      cpSync(join(repoRoot, "plan"), join(root, "plan"), { recursive: true });
+      return { root, land: () => (refuse ? undefined : "https://github.com/acme/remudero/pull/1"), dispose: () => rmSync(root, { recursive: true }) };
+    },
+  };
+  const spec = { ...planGardenSpec(deps), cheapFingerprint: () => String(tick) };
+  return {
+    dropped,
+    pass: (refused = false) => {
+      tick++;
+      refuse = refused;
+      return runGarden(spec, { ...deps, clock: fixedClock(tick * 86_400_000) });
+    },
+  };
+}
+
+test("W1-T20797: fix-lane.garden_refused_actions_dropped no longer recurs", (t) => {
+  const f = fixture(t);
+  f.pass(true);
+  f.pass();
+  f.pass();
+  f.pass();
+  assert.equal(f.dropped.length, 1, "one unchanged drop is recorded once, not once per pass");
+});
+
+test("W1-T20797: the symptom is still recorded when its failure occurs", (t) => {
+  const f = fixture(t);
+  f.pass(true);
+  assert.deepEqual(f.dropped, []);
+  f.pass();
+  assert.equal(f.dropped.length, 1, "the first drop is recorded");
+  assert.ok(Array.isArray(f.dropped[0]) && (f.dropped[0] as string[]).length > 0);
+});
