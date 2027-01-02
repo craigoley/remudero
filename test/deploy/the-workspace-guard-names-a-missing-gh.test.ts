@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from "node:fs
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const guard = join(REPO_ROOT, "deploy/workspace-retirement-guard.sh");
@@ -12,7 +13,7 @@ const fallbacks = ["/opt/homebrew/bin/gh", "/usr/local/bin/gh"];
 const quiet = { GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null" };
 
 function tools(...names: string[]) {
-  const root = mkdtempSync(join(tmpdir(), "w1-t20801-"));
+  const root = mkdtempSync(join(tmpdir(), `${RMD_TMP_PREFIX}w1-t20801-`));
   const bin = join(root, "bin");
   mkdirSync(bin);
   for (const name of names) {
