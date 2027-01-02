@@ -24,8 +24,11 @@ function probe(t: TestContext) {
   t.after(() => rmSync(github.dir, { recursive: true, force: true }));
   const state = join(root, "state");
   const stubs = join(root, "stubs");
+  const engine = join(root, "engine");
   mkdirSync(state);
   mkdirSync(stubs);
+  mkdirSync(join(engine, "bin"), { recursive: true });
+  writeFileSync(join(engine, "bin", "rmd"), '#!/bin/sh\n[ "$1" = gh ] && [ "$2" = with-credential ] || exit 2\nshift 2\nwhile [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done\n[ "$#" -gt 0 ] || exit 2\nshift\nexec "$@"\n', { mode: 0o755 });
   const ledger = join(state, "ledger.ndjson");
   const marker = join(state, "idle-starved.marker");
   writeFileSync(ledger, "");
@@ -40,7 +43,7 @@ function probe(t: TestContext) {
     gitCalls: () => existsSync(join(root, "git-calls")) ? readFileSync(join(root, "git-calls"), "utf8") : "",
     run: (elapsed: number, opts: { mode?: string; board?: string; target?: string; runs?: string; alerts?: string } = {}) => {
       const now = START + elapsed;
-      const result = spawnSync("bash", [join(REPO_ROOT, "deploy", "idle-starved-probe.sh"), "fake/arcade", root, BASE, state, SINCE, marker, root, opts.mode ?? "full"], {
+      const result = spawnSync("bash", [join(REPO_ROOT, "deploy", "idle-starved-probe.sh"), "fake/arcade", root, BASE, state, SINCE, marker, engine, opts.mode ?? "full"], {
         encoding: "utf8", timeout: WAKE_PROBE_DEADLINE_MS,
         env: {
           ...ambient, PATH: `${stubs}:${github.dir}:${process.env.PATH ?? ""}`, GH_TOKEN: "fixture",

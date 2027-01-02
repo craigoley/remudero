@@ -112,7 +112,7 @@ import { censusRefusalRepairable, censusRetryLines } from "../../lib/fix-census-
 import { readCiGateRequiredNames, readPostedGates, resolveCiGateRequiredSource } from "../../lib/ci-gate-required.js";
 import { FIX_CI_WAIT_HANDOFF_STEP, gateScopeExceededPaths, mergeBaseScopeQuotedPaths, SCOPE_EXCEEDED_GATE_REFUSAL, pendingChecksField, pendingForJudge, pendingQualityGateNames, type FixCiWaitHandoff, type FixDispatchEvidence, type LiveRoundHandoff } from "../../lib/sweep.js";
 import { dropDerivativeAggregateCiFailure } from "../../lib/derivative-ci-failure.js";
-import { ghJson, parseReport, WorkerAbandonedError, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, resolveWorkerCapabilities, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
+import { anchoredCommitMessage, ghJson, parseReport, WorkerAbandonedError, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, resolveWorkerCapabilities, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
 import { fleetAdmissionHold } from "../../lib/fleet-control.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, WorktreePointerRefusedError } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
@@ -5089,7 +5089,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T18018: the adopted merge answered the review's only finding, so a worker has nothing to fix and the head needs a review.
     if (scopeAnswered && !noReviewYet && currentMergeConflict === undefined && !review.testTheater && review.criteria.every((c) => c.met)) {
       const reason = `the merge of main at ${currentPrHeadSha} answered the review's only finding, the file scope; the head waits for an ordinary review`;
-      deps.log("fix.stood_down", { site: "rung.scope_answered", strike: strikes + 1, head_sha: currentPrHeadSha, reason });
+      deps.log("fix.stood_down", { site: "rung.scope_answered", strike: strikes + 1, head_sha: currentPrHeadSha,
+        outcome: "handed_off", owner: "sweep", sha: currentPrHeadSha, reason });
       deps.say(`fix rung: standing down before strike ${strikes + 1} — ${reason}`);
       return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
     }
@@ -7041,7 +7042,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // on failure, folded into `fix.dispatch` so a completed spawn's duration is measurable at all.
     let spawnElapsedMs: number | undefined;
     // W1-T15270: only edits THIS worker saved can buy a census retry, never edits an earlier strike left behind.
-    const editsBeforeWorker = censusSnapshotPath === undefined ? undefined : await worktreeContentTree(opts.worktreePath, deps.say);
+    const editsBeforeWorker = !fixHarnessOwnsGit ? undefined : await worktreeContentTree(opts.worktreePath, deps.say);
     try {
       // W1-T1044: bounds this ONE spawn by wall-clock time (spawnFixWorkerBounded's doc: why).
       const spawnOutcome = await host.withPredecessorTranscriptCopies(fixArgs, {
@@ -7344,6 +7345,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     const readWorkerPaths = () => hostWorktreeGitAsync(opts.worktreePath,
       ["status", "--porcelain", "-z", "--no-renames", host.GIT_UNTRACKED_FILES_ALL]).then(host.workerChangedPaths, () => undefined);
+    /** W1-T20798: every saved path is one the harness may commit, and the worker named the commit it wants. */
+    const savedNamedRepair = async (): Promise<boolean> => {
+      if (!fixHarnessOwnsGit || proofRepairRound || !workerSavedEdits || censusCheck?.refusal !== undefined ||
+          !/^[a-z]+(?:\([^)]+\))?!?: \S/.test(anchoredCommitMessage(fixReport) ?? "")) return false;
+      const changed = await readWorkerPaths();
+      return changed !== undefined && changed.length > 0 && changed.every((path) => fixDeclaredPaths.includes(path) ||
+        (admitFixTests && path.startsWith("test/") && !refusedTests().includes(path)));
+    };
     const decideRoundAction = async (): Promise<ReturnType<typeof decideFixOutcomeAction>> => {
       // The host census offers a fixture repair before an exception. Retry that repair once;
       // this is feedback to the worker, never a grant to widen DECLARED.
@@ -7382,6 +7391,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         admitTests: admitFixTests, refusedTests: refusedTests(), attribution, declaredAtMain, outsideRoundContract, hasInScopeEdits,
         hasWorktreeEdits: roundOutcome?.kind === "NEEDS_SCOPE" && paths.length === 0 ? fixLeftEdits() : undefined,
         mergesMain: currentMergeConflict !== undefined && merged?.started === true,
+        savedRepair: roundOutcome?.kind === "FLAKE" && await savedNamedRepair(),
       });
       if (action.kind === "tests-admitted") {
         const correctedPaths = scopeCorrection?.paths;

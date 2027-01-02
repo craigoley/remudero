@@ -17,6 +17,8 @@
 # head. Distinct from P107 (a filed follow-up is offered again because the plan is not read): that repair would still see two different ids.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). A remedy shipped under another name must update
 # this record.
+# R177: the cost is now complete. W1-T20760 (#26262) deleted the test that W1-T20642 (#26139) had added, because W1-T20611 (#26099) already held it. One
+# remark on W1-T20491's test took three tasks, and the last one only undid the second.
 id: P118
 title: 'A review finding gets a new id at every reviewed head, so one remark is harvested and can be built more than once'
 status: open
