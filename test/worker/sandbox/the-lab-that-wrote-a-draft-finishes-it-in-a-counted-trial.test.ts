@@ -82,9 +82,9 @@ test("W1-T20593 criterion 2: no turn when the trial is off, over, for another re
   assert.throws(() => takeDraftTurn(TRIAL, task, DRAFT, join(dir, "in-the-way"), NOW), /ENOTDIR|EEXIST/);
 });
 
-test("W1-T20593 criterion 3: the committed setting never allows more than the 15 tasks of core that the operator approved", () => {
+test("W1-T20707 criterion 3: the committed setting grants the 15 tasks of core that the operator approved", () => {
   const trial = readDraftTrial()!;
-  assert.ok(trial.tasks <= 15);
+  assert.equal(trial.tasks, 15);
   assert.deepEqual([trial.id, trial.repo, trial.until], ["hand-over-1", "remudero", "2027-01-15T00:00:00Z"]);
 });
 
