@@ -234,3 +234,26 @@ test("W1-T6014: the oracle on a cold projection ingests the whole store, past an
   assert.deepEqual(s.reads, [s.facts], "one unbounded read");
   assert.deepEqual(canonical(board), canonical(drain2(s)));
 });
+
+test("W1-T20678 criterion 2: ordinary chunked ingestion still honors row and time bounds", (t) => {
+  const s = store(t);
+  const byRows = s.board({ chunkRows: CHUNK });
+  const byTime = s.board({ chunkRows: CHUNK, chunkMs: 0 });
+  const check = (rows: number): void => {
+    assert.ok(rows > CHUNK);
+    for (const [board, budget] of [[byRows, CHUNK], [byTime, 1]] as const) {
+      const updates = drain(board);
+      assert.ok(updates.length > 1);
+      assert.ok(updates.slice(0, -1).every((u) => !u.caughtUp && !u.derived && u.newRows === budget));
+      assert.equal(updates.at(-1)!.caughtUp, true);
+      assert.ok(updates.at(-1)!.newRows <= budget);
+      assert.equal(updates.reduce((n, u) => n + u.newRows, 0), rows);
+    }
+    const cold = drain2(s);
+    assert.deepEqual(byRows.rows(), cold.rows());
+    assert.deepEqual(byTime.rows(), cold.rows());
+  };
+  check(s.facts);
+  s.append(...IDS.map((id, n) => ({ ts: iso(20_000 + n), step: "run.start", task_id: id, run_id: `warm-${id}` })));
+  check(IDS.length);
+});
