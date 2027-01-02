@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import fc from "fast-check";
+import * as fc from "fast-check";
 import { buildFieldTrialsFlowSnapshot, buildFieldTrialsRelease, findPrivateReleaseKey, projectFlowRow,
   type FieldTrialsConsent, type FieldTrialsLedgerRead } from "#src/lib/field-trials-flow.js";
 
@@ -44,10 +44,10 @@ test("W1-T19198: a private key is found wherever a text holds it, and nowhere el
   assert.deepEqual(release(snapshot.privateKeys), { state: "refused", reason: "private-join-key-in-release" });
 });
 
-test("W1-T19198: on random keys and texts the new check answers as the old one", () => {
+test("W1-T19198: on random keys and texts the new check answers as the old one", async () => {
   const text = fc.array(fc.constantFrom("a", "b", "c", "A", "-", "\0", "😀", "\ud83d", "\ude00"), { maxLength: 40 })
     .map((chars) => chars.join(""));
-  fc.assert(fc.property(fc.array(text, { maxLength: 8 }), fc.array(text, { maxLength: 8 }), fc.nat(), fc.boolean(),
+  await fc.assert(fc.property(fc.array(text, { maxLength: 8 }), fc.array(text, { maxLength: 8 }), fc.nat(), fc.boolean(),
     (texts, randomKeys, offset, includeHeld) => {
       const keys = [...randomKeys, ...texts.map((value) => includeHeld
         ? value.slice(offset % (value.length + 1)) : `${value.slice(0, 6)}!${value.slice(-6)}`)];
