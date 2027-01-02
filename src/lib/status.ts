@@ -1201,12 +1201,12 @@ const arrayFilter = Array.prototype.filter;
 const arrayFlatMap = Array.prototype.flatMap;
 
 /** Pin an append-only prefix and a tentative last row. Materialize the array only if the caller edits it. */
-function retainedLedgerSnapshot(rows: LedgerRow[], pending: LedgerRow | undefined, torn: number, present: boolean): LedgerLines {
-  let retained: LedgerRow[] | undefined = rows;
+function retainedLedgerSnapshot(rows: readonly LedgerRow[], pending: LedgerRow | undefined, torn: number, present: boolean): LedgerLines {
+  let retained: readonly LedgerRow[] | undefined = rows;
   const prefixLength = rows.length;
   const length = prefixLength + Number(pending !== undefined);
   const out = withReadMeta([], torn, present);
-  const rowAt = (index: number) => index === prefixLength ? pending! : retained![index]!;
+  const rowAt = (index: number) => freezeLedgerRow(index === prefixLength ? pending! : retained![index]!);
   const indexOf = (key: string | symbol): number => {
     if (typeof key !== "string") return -1;
     const i = Number(key);
@@ -1311,6 +1311,7 @@ function retainedLedgerSnapshot(rows: LedgerRow[], pending: LedgerRow | undefine
 
 // Parsed JSON is shared across snapshots. Freeze nested values as well as the row itself.
 function freezeLedgerRow(row: LedgerRow): LedgerRow {
+  if (Object.isFrozen(row)) return row;
   const objects: object[] = row !== null && typeof row === "object" ? [row] : [];
   while (objects.length > 0) {
     const object = objects.pop()!;
@@ -1393,10 +1394,15 @@ function advanceStatusLedger(path: string, fd: number, stat: fs.Stats, held: Sta
     anchor: Buffer.from(bytes.subarray(next - start - guard, next - start)) };
 }
 
-/** Stable live-file snapshots share their retained prefix until the file is replaced or rewritten. */
+/** Reuse the shared live rows where available; otherwise retain a private prefix across reads. */
 export function createLedgerLinesReader(path: string): () => LedgerLines {
   let held: StatusLedgerTail | undefined;
   return () => {
+    const kept = keptLiveLedgerRows(path);
+    if (kept !== undefined) {
+      held = undefined;
+      return retainedLedgerSnapshot(kept.rows, undefined, kept.torn, fs.existsSync(path));
+    }
     let fd: number | undefined;
     try {
       fd = fs.openSync(path, "r");
