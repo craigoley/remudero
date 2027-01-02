@@ -4,35 +4,12 @@
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
 # Covers id reservation on a real branch, self-hand-off, mid-session credential expiry and PR-body defects that
 # need `gh pr edit`.
-# R127: wt-sbx-26 asks for a reviewed harness sandbox profile so fast preflight can run for wipe-test subjects;
-# wt-sbx-25/26 stood down on open needs-human escalations (remudero-ops #4085, #4130). W1-T13723, a read-only
-# session, asks for a write-enabled one to save its deliverable docs/forensics/inbox-recommendation-refused.md.
-# R141: W1-T17715 and W1-T15570 each ask a later reader to correct wording in their own PR body (W1-T17715's
-# model.successor.refused naming; W1-T15570's 'still grows with plan size' line).
-# R142: both W1-T17715 fix rounds ask a later reader to correct that PR's own body wording (overseer classification; successor pricing).
-# R159: W1-T10385 (#25152) asks whether risk-judge remarks that name no defect should become unmet criteria, 'because no
-# commit can remove them': a remedy no worker commit can reach (rule 23).
-# R161: W1-T18187 (#25372) asks for a ruling on whether the machine filing judge may act on ops-held records;
-# W1-T18235 (#25367) and W1-T8266 (#25389) each ask someone else to correct a sentence in their own PR body.
-# R162: W1-T19937 can finish only in an authorized host session that can read the newest Azure export. W1-T19826, W1-T19653,
-# W1-T18881, W1-T19831 and W1-T19655 each ask someone else to correct their own PR body.
-# R163: W1-T19937 was dispatched again (W1-T19937-1798598824320, 02:47Z) after R162 recorded that only an authorized session can read the
-# Azure export, and it ends by asking for the same export.
-# R164: W1-T10264 (#25646) cannot change a default until an operator records a template policy choice, and W1-T12044 (#25628) says the operator
-# must release every rewrite by hand until the admission rules list its tasks.
-# R166: W1-T13399's fix round (#25730) could finish only after an operator withdrew one constraint and added a `replaces_pinned` entry to the task
-# record; no worker may do either.
-# R167: W1-T13424 (#25806) must put a ledger mismatch count in the PR body; its worker can read neither the live ledger nor edit that body.
-# R168: W1-T11753 needs Mac tool and timing evidence from outside its worker. Since W1-T20422 (#25878) the falsifier below matches code that
-# has already landed, so it reads as met while the three operator-only remedies are unbuilt. It must name one of those before it can settle this record.
-# R169: W1-T14010 (#25968) must measure `read_model.consistency` rows, and its worker asks for a ledger extract it cannot read.
+# R127 to R177: in most cycles one to six tasks ended by asking for something only a person can do. Four kinds recur: evidence from outside the worker (an Azure
+# export, a live ledger extract, a Mac run, a CodeQL alert's location), a ruling or policy choice, a release or withdrawn constraint in a task record, and a correction
+# to the task's own PR body. Re-dispatch never helped: W1-T19937, W1-T20249 and W1-T4274 each ran again and asked again. W1-T20249 merged (#26227) once its price rows
+# came. Git holds the readings: `git show 79b94fbc3c:plan/proposals.d/P77-remedy-needs-an-authority-no-worker-holds.yaml`.
 # R169 replaced the falsifier. The old one (`pinsThatAdmit in src/lib/fix-pin-request.ts`) matched code that had already landed. The new one names what
 # the remaining remedies share: a task that declares it needs an operator's authority, and a dispatcher that holds it until that authority acts.
-# R173: W1-T20249 asks for a filtered Azure response that its worker cannot reach. It failed in R171's and R172's windows too.
-# R176: W1-T20249 asks again for its Azure price rows. W1-T4274, which needs the path, line range and message of CodeQL alert #144, was dispatched at 00:56Z and
-# again at 03:39Z on 2 January, and both runs ended by asking for them.
-# R177: W1-T13767 was dispatched although its gate asks for a day of overlay reads and a matching change in remudero-ops. Its worker could neither see the reads nor
-# make the change, and asks for both. W1-T20249 merged (#26227), so its price rows are no longer waited for.
 id: P77
 title: 'A gate whose remedy needs an authority no worker holds is a deadlock re-dispatch cannot clear'
 status: open
