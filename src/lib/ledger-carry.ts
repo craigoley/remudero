@@ -248,11 +248,34 @@ export const COUNT_ENDED_STEPS: ReadonlyMap<string, string> = new Map([
   ["daemon.sweep_light.held", "Instance holds span PR stages independently of merges or newer holds; the newest-N cap bounds live rows and the stage clock reads older evidence from archives."],
 ]);
 
+/** PRIMARY CONTROL: how long a row of {@link AGE_ENDED_STEPS} stays. Its longest look back is the status board's day. */
+const AGE_ENDED_KEPT_MS = 3 * 24 * 60 * 60 * 1000;
+
+/** W1-T20688: steps whose rows leave {@link AGE_ENDED_KEPT_MS} after they were written, each with the live reader that looks no further
+ *  back. The newest row of each step stays whatever its age. They name no pull request, so no merge ends them, and too few
+ *  come in a day for the newest-N cap to hold them small. */
+export const AGE_ENDED_STEPS: ReadonlyMap<string, string> = new Map([
+  ["daemon.freshness_drain.completed", "restartCycleRow reads the drain of the restart that just ran; priorChildPlacements reads the newest row, and a wait measured since moves a kind again"],
+  ["daemon.freshness_exit", "restartCycleRow, the crash check and the watchdog read the newest lifetime's end; the seven-day history reads the archives"],
+  ["daemon.summary", "the crash check reads the newest lifetime's row and the board the newest one; its week of restarts comes from the archives"],
+  ["daemon_selfrestart_for_freshness", "restartCycleRow reads the restart that just ran; the heartbeat reads the newest row"],
+  ["daemon.handoff_yielded", "restartCycleRow reads the handoff of the restart that just ran"],
+  ["daemon.standby_promoted", "restartCycleRow reads the handoff of the restart that just ran"],
+  ["daemon.signal_exit", "the crash check and stoppedCycleRow read the newest lifetime's end, the latter from the archives too"],
+  ["daemon.signal_drain.started", "stoppedCycleRow reads the newest lifetime's drain, from the archives too"],
+  ["daemon.signal_drain.completed", "stoppedCycleRow reads the newest lifetime's drain, from the archives too"],
+  ["lane.idle_summary", "the board sums one day, the dispatch-stall rule two hours, and a start reads the newest row"],
+  ["inbox.draft_batch", "the heartbeat reads the newest row"],
+  ["inbox.draft_batch.skipped", "the heartbeat reads the newest row"],
+  ["inbox.draft_batch.deferred", "the heartbeat reads the newest row"],
+  ["run_child.boot_settlement", "no code reads it back; a person reads the last starts"],
+]);
+
 /** When the rows of `step` leave the live log, or undefined when nothing says so. `endsByAge` is ledger.ts's own time bounds. */
 export function carriedStepEnd(step: string, endsByAge: (step: string) => boolean): CarriedStepEnd | undefined {
   if (MERGED_PR_SPENT_STEPS.has(step) || OPEN_PR_RECEIPT_STEPS.has(step) || OWN_MERGE_RULE_STEPS.has(step)) return "merge";
   if (LATEST_ROW_LEDGER_STEPS.has(step)) return "newer_row";
-  if (endsByAge(step)) return "age";
+  if (AGE_ENDED_STEPS.has(step) || endsByAge(step)) return "age";
   return COUNT_ENDED_STEPS.has(step) ? "count" : undefined;
 }
 
@@ -527,6 +550,7 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[], nowMs
     const keyOf = row.step === undefined ? undefined : LATEST_ROW_LEDGER_STEPS.get(row.step);
     // File order, not ts order: the readers take the LAST row in the file.
     if (keyOf) latestByKey.set(`${row.step}\u0000${keyOf(row.json)}`, row);
+    else if (row.step !== undefined && AGE_ENDED_STEPS.has(row.step)) latestByKey.set(row.step, row);
   }
   const ciWaits = liveCiWaitHandoffs(rows, merged);
   const prKeyOf = rowPrKeyOf(rows);
@@ -537,6 +561,9 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[], nowMs
     if (row.step === FINDING_ROUTED_STEP) return !merged.has(prUrlKey(row.json.pr_url) ?? "");
     const keyOf = LATEST_ROW_LEDGER_STEPS.get(row.step);
     if (keyOf) return latestByKey.get(`${row.step}\u0000${keyOf(row.json)}`) === row;
+    if (AGE_ENDED_STEPS.has(row.step)) {
+      return latestByKey.get(row.step) === row || !(nowMs - Date.parse(String(row.json.ts)) > AGE_ENDED_KEPT_MS);
+    }
     if (row.step === RISK_STOP_CHECKED_STEP) {
       const ended = row.json.decided_by === "main_check" || merged.has(prKeyOf(row.json) ?? ""); // main is asked about a merge only
       return !(ended && nowMs - Date.parse(String(row.json.ts)) > RISK_STOP_CHECKED_KEPT_MS);
