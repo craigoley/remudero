@@ -916,7 +916,7 @@ export function isSinglePathCredited(store: CreditStore, taskId: string): boolea
 }
 
 /** W1-T206: read-only shared rows; non-enumerable metadata preserves plain-array `assert.deepEqual` compatibility. */
-export type LedgerLines = Array<Readonly<Record<string, unknown>>> & {
+export type LedgerLines<Row extends Readonly<Record<string, unknown>> = Readonly<Record<string, unknown>>> = Row[] & {
   /** Count of unparseable/torn lines dropped THIS read (0 when every line parsed clean). */
   readonly torn: number;
   /**
@@ -929,10 +929,10 @@ export type LedgerLines = Array<Readonly<Record<string, unknown>>> & {
 };
 
 /** Attach per-read metadata to {@link LedgerLines} without changing consumers' array shape. */
-function withReadMeta(out: Array<Record<string, unknown>>, torn: number, present: boolean): LedgerLines {
+function withReadMeta<Row extends Readonly<Record<string, unknown>>>(out: Row[], torn: number, present: boolean): LedgerLines<Row> {
   Object.defineProperty(out, "torn", { value: torn, enumerable: false, configurable: true });
   Object.defineProperty(out, "present", { value: present, enumerable: false, configurable: true });
-  return out as LedgerLines;
+  return out as LedgerLines<Row>;
 }
 
 /** Read a week of rotations ({@link readLedgerUnionBounded}); file counts cannot bound time coverage.
@@ -1196,16 +1196,20 @@ export function readLedgerLines(
 }
 
 type LedgerRow = Record<string, unknown>;
+type FrozenLedgerValue = string | number | boolean | null | FrozenLedgerRow | readonly FrozenLedgerValue[];
+interface FrozenLedgerRow {
+  readonly [key: string]: FrozenLedgerValue | undefined;
+}
 const arrayIterator = Array.prototype[Symbol.iterator];
 const arrayFilter = Array.prototype.filter;
 const arrayFlatMap = Array.prototype.flatMap;
 
 /** Pin an append-only prefix and a tentative last row. Materialize the array only if the caller edits it. */
-function retainedLedgerSnapshot(rows: readonly LedgerRow[], pending: LedgerRow | undefined, torn: number, present: boolean): LedgerLines {
+function retainedLedgerSnapshot(rows: readonly LedgerRow[], pending: LedgerRow | undefined, torn: number, present: boolean): LedgerLines<FrozenLedgerRow> {
   let retained: readonly LedgerRow[] | undefined = rows;
   const prefixLength = rows.length;
   const length = prefixLength + Number(pending !== undefined);
-  const out = withReadMeta([], torn, present);
+  const out = withReadMeta<FrozenLedgerRow>([], torn, present);
   const rowAt = (index: number) => freezeLedgerRow(index === prefixLength ? pending! : retained![index]!);
   const indexOf = (key: string | symbol): number => {
     if (typeof key !== "string") return -1;
@@ -1218,7 +1222,7 @@ function retainedLedgerSnapshot(rows: readonly LedgerRow[], pending: LedgerRow |
     retained = undefined;
   }
   // Inbox scans and filters the whole snapshot. Use the backing rows directly for those traversals.
-  function* iterate(this: LedgerLines) {
+  function* iterate(this: LedgerLines<FrozenLedgerRow>) {
     if (this !== snapshot) {
       yield* arrayIterator.call(this);
       return;
@@ -1227,21 +1231,21 @@ function retainedLedgerSnapshot(rows: readonly LedgerRow[], pending: LedgerRow |
       yield retained === undefined ? out[i] : rowAt(i);
     }
   }
-  function visit(callback: (row: LedgerRow, index: number, lines: LedgerLines) => void): void {
+  function visit(callback: (row: FrozenLedgerRow, index: number, lines: LedgerLines<FrozenLedgerRow>) => void): void {
     for (let i = 0; i < length; i++) {
       if (retained !== undefined) callback(rowAt(i), i, snapshot);
       else if (i in out) callback(out[i]!, i, snapshot);
     }
   }
-  function filter(this: LedgerLines, accept: (row: LedgerRow, index: number, lines: LedgerLines) => unknown, receiver?: unknown): LedgerRow[] {
+  function filter(this: LedgerLines<FrozenLedgerRow>, accept: (row: FrozenLedgerRow, index: number, lines: LedgerLines<FrozenLedgerRow>) => unknown, receiver?: unknown): FrozenLedgerRow[] {
     if (this !== snapshot || retained === undefined || typeof accept !== "function") {
       return Reflect.apply(arrayFilter, this, [accept, receiver]);
     }
-    const result: LedgerRow[] = [];
+    const result: FrozenLedgerRow[] = [];
     visit((row, index, lines) => { if (Reflect.apply(accept, receiver, [row, index, lines])) result.push(row); });
     return result;
   }
-  function flatMap<T>(this: LedgerLines, map: (row: LedgerRow, index: number, lines: LedgerLines) => T | readonly T[], receiver?: unknown): T[] {
+  function flatMap<T>(this: LedgerLines<FrozenLedgerRow>, map: (row: FrozenLedgerRow, index: number, lines: LedgerLines<FrozenLedgerRow>) => T | readonly T[], receiver?: unknown): T[] {
     if (this !== snapshot || retained === undefined || typeof map !== "function") {
       return Reflect.apply(arrayFlatMap, this, [map, receiver]);
     }
@@ -1310,8 +1314,8 @@ function retainedLedgerSnapshot(rows: readonly LedgerRow[], pending: LedgerRow |
 }
 
 // Parsed JSON is shared across snapshots. Freeze nested values as well as the row itself.
-function freezeLedgerRow(row: LedgerRow): LedgerRow {
-  if (Object.isFrozen(row)) return row;
+function freezeLedgerRow(row: LedgerRow): FrozenLedgerRow {
+  if (Object.isFrozen(row)) return row as FrozenLedgerRow;
   const objects: object[] = row !== null && typeof row === "object" ? [row] : [];
   while (objects.length > 0) {
     const object = objects.pop()!;
@@ -1320,7 +1324,7 @@ function freezeLedgerRow(row: LedgerRow): LedgerRow {
       if (value !== null && typeof value === "object") objects.push(value);
     }
   }
-  return row;
+  return row as FrozenLedgerRow;
 }
 
 interface StatusLedgerTail {
@@ -1395,7 +1399,7 @@ function advanceStatusLedger(path: string, fd: number, stat: fs.Stats, held: Sta
 }
 
 /** Reuse the shared live rows where available; otherwise retain a private prefix across reads. */
-export function createLedgerLinesReader(path: string): () => LedgerLines {
+export function createLedgerLinesReader(path: string): () => LedgerLines<FrozenLedgerRow> {
   let held: StatusLedgerTail | undefined;
   return () => {
     const kept = keptLiveLedgerRows(path);
