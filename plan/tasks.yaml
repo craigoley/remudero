@@ -12,7 +12,7 @@
 #    merged PR whose body carries the trailer `Remudero-Task: <id>`. Projection cached to state/status.json.
 #  - A YAML round-trip would destroy these comments and a machine writer would race the human editor —
 #    conflict classes we simply do not have by never writing status back.
-# W1-T20670 criterion 3 is a regression guard.
+# W1-T20670 criterion 3 is a regression guard (kind: guard).
 #
 # budget_usd is a RUNAWAY TRIPWIRE, not an allowance. It exists to catch a worker in a loop, not to
 # ration honest work. On subscription these dollars are NOTIONAL (an API-equivalent meter, not billed
