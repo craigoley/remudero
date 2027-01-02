@@ -2001,7 +2001,6 @@
     "test/ci/parity/a-light-gate-asks-its-census-counts-first.test.ts": 1500,
     "test/ci/parity/a-pull-request-first-ci-risk-is-scored-advisory-only.test.ts": 2500,
     "test/ci/parity/a-review-status-is-not-a-workflow-diagnosis.test.ts": 2400,
-    "test/ci/parity/a-rule-suite-read-set-names-what-a-diff-could-skip.test.ts": 3100,
     "test/ci/parity/a-runaway-refusal-names-the-host-load-it-ran-under.test.ts": 730,
     "test/ci/parity/a-short-run-selects-suites-behind-a-helper.test.ts": 820,
     "test/ci/parity/a-source-pr-has-one-test-verdict.test.ts": 3100,
