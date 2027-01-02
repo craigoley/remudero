@@ -3941,7 +3941,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
   // Each spawn gets its own redirected HOME with empty rc files and required links. Sharing by runId let
   // one teardown remove a live sibling's HOME (WS-2). Keep runId first for reclamation and reap only this
   // spawn's directory on every exit (W1-T18, W1-T170, W1-T2463, W1-T2800).
-  let ownScratch: string | undefined; // this spawn's darwin temp base, reaped beside its home
+  let ownScratch: string | undefined; // this spawn's own temp base, reaped beside its home
   let spawnSettingsFile: string | undefined;
   try {
     // Keychain-unlock gate, macOS only: guarantee the DEDICATED always-unlocked worker keychain before any spawn and point
@@ -4057,7 +4057,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
     // rather than being silently dropped.
     const claudeBin = claudeTranscriptExecutable(resolvedClaudeBin, childEnv);
     const observeClaudeApiLaunch = captureClaudeApiLaunchObserver();
-    ownScratch = ownDarwinSpawnTmpdir(childEnv, platform); // W1-T16452
+    ownScratch = ownSpawnTmpdir(childEnv, platform); // W1-T16452, W1-T20808
     const ownSocketDir = platform === "darwin" ? claudeScratchRoot({ env: childEnv, platform })! : undefined;
     // W1-T16452: the caller's file is a per-run template. A darwin spawn renders its own copy carrying its own TMPDIR grant,
     // and from here `args.settingsFile` names that copy, so the policy below is read from the file this spawn runs under.
@@ -5437,12 +5437,12 @@ export function evaluateDenyFloor(obs: {
   };
 }
 
-/** W1-T16452: on darwin, give this spawn a sandbox TMPDIR of its own. The CLI's default `claude-<uid>` root is shared by
- * every worker of one user, so a spawn whose caller set no CLAUDE_CODE_TMPDIR gets a base of its own inside it (where the
- * stale-scratch sweep reaches a crash's leftover). Returns the directory made here, for the caller to remove. Not
- * elsewhere: Linux ignores `allowUnixSockets`, so no grant is written there. */
-function ownDarwinSpawnTmpdir(childEnv: Record<string, string>, platform: NodeJS.Platform): string | undefined {
-  if (platform !== "darwin" || childEnv.CLAUDE_CODE_TMPDIR) return undefined;
+/** Give this spawn a sandbox TMPDIR of its own (W1-T16452 on macOS, W1-T20808 everywhere). The CLI's default `claude-<uid>`
+ * root is shared by every worker of one user, so one could overwrite or delete another's files. A spawn whose caller set no
+ * CLAUDE_CODE_TMPDIR gets a base of its own inside it, where the stale-scratch sweep reaches a crash's leftover. Returns the
+ * directory made here, for the caller to remove. The unix-socket grant is the caller's, and stays on macOS. */
+function ownSpawnTmpdir(childEnv: Record<string, string>, platform: NodeJS.Platform): string | undefined {
+  if (childEnv.CLAUDE_CODE_TMPDIR) return undefined;
   const shared = claudeScratchRoot({ env: childEnv, platform })!;
   fs.mkdirSync(shared, { recursive: true, mode: 0o700 });
   return childEnv.CLAUDE_CODE_TMPDIR = fs.mkdtempSync(join(fs.realpathSync(shared), `${RMD_TMP_PREFIX}w-`));
