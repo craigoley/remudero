@@ -1003,6 +1003,15 @@ export interface ShippedResult {
   discrepancies: string[];
 }
 
+/** The task id every retro ledger row carries (the retro lane shares one constant key). */
+export const RETRO_LANE_TASK_ID = "RETRO";
+
+/** The key a run's GitHub trailer is read under: a retro row's own run key (`RETRO-<epoch>`, the value
+ *  `ensureTaskTrailer` writes), the task id for every other row. */
+export function retroRunCreditKey(r: RunSummary): string {
+  return r.taskId === RETRO_LANE_TASK_ID ? r.runId : r.taskId;
+}
+
 /** UNION ledger and GitHub merges by merge time, whenever the run began (W1-T5113). P9 requires the PR head to
  *  match the run's branch. Missing merge times are named, never replaced by run start. */
 export function shippedSince(
@@ -1042,7 +1051,7 @@ export function shippedSince(
       return ts === undefined || !Number.isFinite(Date.parse(ts)) || Date.parse(ts) > sinceMs;
     }
     if (r.startTs > (sinceTs as string)) return true;
-    const merged = trailerMergeOf(r.taskId);
+    const merged = trailerMergeOf(retroRunCreditKey(r));
     return merged !== undefined && merged.ms > sinceMs;
   };
 
@@ -1079,7 +1088,7 @@ export function shippedSince(
         ...(r.verdictSource === "ledger-credit" ? { annotation: ledgerCreditAnnotation(r) } : {}),
       });
     } else {
-      const pr = github.findMergedByTrailer(r.taskId);
+      const pr = github.findMergedByTrailer(retroRunCreditKey(r));
       if (!pr) continue; // no GitHub evidence either — genuinely not shipped
       const head = github.headRefName(pr.url);
       if (head !== ownBranch) {
@@ -1090,7 +1099,7 @@ export function shippedSince(
         continue;
       }
       // Merge time is `mergedAt` or the trailer commit's date, never a per-PR `gh pr view` spawn (W1-T5649).
-      const mergeTs = pr.mergedAt ?? (sinceTs ? trailerMergeOf(r.taskId)?.iso : undefined);
+      const mergeTs = pr.mergedAt ?? (sinceTs ? trailerMergeOf(retroRunCreditKey(r))?.iso : undefined);
       if (sinceTs && (mergeTs === undefined || !Number.isFinite(Date.parse(mergeTs)))) {
         discrepancies.push(`${r.taskId} (${r.runId}): merge time is unknown for ${pr.url} — cannot credit this window`);
         continue;

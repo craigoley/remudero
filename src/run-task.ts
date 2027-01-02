@@ -1245,6 +1245,7 @@ import {
   type RetroBackoffDecision,
   type RetroBackoffPolicy,
   serializeRetroDispatch,
+  retroRunCreditKey,
 } from "./lib/retro.js";
 import {
   runRetroPrepublishPreflight,
@@ -20359,7 +20360,7 @@ function retroTriggerPrelude(
   const runs = gatherRuns(records);
   const { deferredRunIds } = retroRunWindow(runs, marker?.ts);
   const creditedKeys = new Set(marker?.credited_keys);
-  const taskIdsWithRuns = new Set(runs.map((r) => r.taskId));
+  const taskIdsWithRuns = new Set(runs.flatMap((r) => [r.taskId, retroRunCreditKey(r)]));
 
   const backoffPolicy = retroBackoffPolicyFor(policy);
   const lastAttempt = loadRetroAttemptRecord(retroAttemptPath(config.root));

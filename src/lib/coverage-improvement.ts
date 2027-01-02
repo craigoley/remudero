@@ -142,6 +142,50 @@ export function classifyImprovementTier(
   return "healthy";
 }
 
+export interface CoverageDeltaReport {
+  baselineRevision?: string;
+  headRevision?: string;
+  baseline: { brf: number; brh: number; pct: number };
+  head: { brf: number; brh: number; pct: number };
+  tier: CoverageImprovementTier;
+  files: { file: string; baselineUncovered: number; headUncovered: number; delta: number }[];
+}
+
+/** Compare in-repo branch debt between two LCOV reports; revision labels are opaque metadata. */
+export function coverageDeltaReport(
+  baselineLcovText: string,
+  headLcovText: string,
+  revisions: { baselineRevision?: string; headRevision?: string } = {},
+): CoverageDeltaReport {
+  const sides = [baselineLcovText, headLcovText].map((text) => {
+    const records = parseLcovFileRecords(text);
+    let brf = 0;
+    let brh = 0;
+    const uncovered = new Map<string, number>();
+    for (const record of records) {
+      brf += record.brf;
+      brh += record.brh;
+      uncovered.set(record.file, (uncovered.get(record.file) ?? 0) + record.brf - record.brh);
+    }
+    return { totals: { brf, brh, pct: aggregateBranchesPct(records) }, uncovered };
+  });
+  const [baseline, head] = sides;
+  const files = [...new Set([...baseline.uncovered.keys(), ...head.uncovered.keys()])].map((file) => {
+    const baselineUncovered = baseline.uncovered.get(file) ?? 0;
+    const headUncovered = head.uncovered.get(file) ?? 0;
+    return { file, baselineUncovered, headUncovered, delta: headUncovered - baselineUncovered };
+  });
+  files.sort((a, b) => b.delta - a.delta || (a.file < b.file ? -1 : a.file > b.file ? 1 : 0));
+  return {
+    baselineRevision: revisions.baselineRevision,
+    headRevision: revisions.headRevision,
+    baseline: baseline.totals,
+    head: head.totals,
+    tier: classifyImprovementTier(head.totals.pct),
+    files,
+  };
+}
+
 // ── Per-file debt ranking (clause (5): names files and uncovered-branch COUNTS, never a %) ──
 
 export interface FileDebt {
