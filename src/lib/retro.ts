@@ -133,6 +133,8 @@ export interface RetroLedgerRead extends RetroLedgerRetention {
   /** Decompressed bytes, including rows outside the window and malformed lines. */
   bytesRead: number;
   ms: number;
+  /** W1-T20556: set when the budget cut a marker's window, so the unread runs were read for themselves. */
+  unreadRuns?: { kept: number; deferred: number; rows: number; bytes: number };
 }
 
 type ReportableRetroLedgerRead = RetroLedgerRetention & Partial<RetroLedgerRead>;
@@ -151,9 +153,149 @@ export function retroLedgerWindowSince(markerTs: string | undefined, nowMs: numb
   return msToIso(fromMs);
 }
 
+/** The window of one retro pass: what may be read, and the marker after which every run is still to be consumed. */
+export function retroLedgerWindow(markerTs: string | undefined, nowMs: number): { sinceTs: string; markerTs: string | undefined } {
+  return { sinceTs: retroLedgerWindowSince(markerTs, nowMs), markerTs };
+}
+
+/** Whether the budget left rows of the window out. They are its oldest ones, so the next runs to consume are among them. */
+function windowHeadUnread(read: RetroLedgerRead): boolean {
+  return read.droppedRows > 0 || read.unreadRotations > 0;
+}
+
+/** Steps written under another writer's run id about a run's task: its merge credit, its reviews and its repairs. */
+const isTaskJoinedStep = (step: unknown): boolean =>
+  typeof step === "string" && (GATHER_RUNS_LEDGER_STEPS.includes(step) || step === "review.finding" || step === "fix.dispatch");
+
+interface UnreadRun { runId: string; startTs: string; rows: Map<string, number> }
+
+/**
+ * W1-T20556 — every row of the oldest runs started after the marker, as many as one pass consumes. Over budget, the
+ * runs that started last leave WHOLE: a run kept is complete, and none kept started after one left for a later pass.
+ */
+async function readUnreadRuns(
+  stateDir: string, markerTs: string, limits: { maxBytes: number; maxRows: number; maxRuns: number }, io?: LedgerUnionStreamIO,
+) {
+  const { maxBytes, maxRows, maxRuns } = limits;
+  const runs = new Map<string, UnreadRun>();
+  const byTask = new Map<string, UnreadRun>();
+  const later = new Set<string>();
+  let overBudget = false;
+  const work = { rotationsOpened: 0, rowsRead: 0, bytesRead: 0 };
+  let laterFrom: string | undefined;
+  let bytes = 0;
+  let rows = 0;
+  const union = openLedgerUnion(stateDir, {
+    sinceTs: markerTs,
+    dedupe: false,
+    suffixTraversal: {
+      forceOldestFirst: true, onOrder: () => {}, stopBeforeRotation: () => false, onSkippedRotation: () => {}, onOrderLost: () => {},
+      onSourceEnd: (source) => {
+        if (source.rotation) work.rotationsOpened++;
+        work.rowsRead += source.rows;
+        work.bytesRead += source.bytes;
+      },
+    },
+  }, io);
+  for await (const row of union) {
+    const runId = typeof row.run_id === "string" ? row.run_id : "";
+    if (row.step === "run.start" && runId !== "" && typeof row.ts === "string" && row.ts > markerTs && !runs.has(runId)) {
+      if (laterFrom !== undefined && row.ts >= laterFrom) later.add(runId);
+      else {
+        const started = { runId, startTs: row.ts, rows: new Map<string, number>() };
+        runs.set(runId, started);
+        if (typeof row.task_id === "string") byTask.set(row.task_id, started);
+      }
+    }
+    if (later.has(runId)) continue; // Its task may have an earlier run here, which must not take its rows.
+    const run = runs.get(runId) ?? (typeof row.task_id === "string" && isTaskJoinedStep(row.step) ? byTask.get(row.task_id) : undefined);
+    if (run === undefined) continue;
+    const line = JSON.stringify(row);
+    if (run.rows.has(line)) continue;
+    const cost = Buffer.byteLength(line, "utf8") + 1;
+    run.rows.set(line, cost);
+    bytes += cost;
+    rows++;
+    for (;;) {
+      const cut = bytes > maxBytes || rows > maxRows;
+      if (!cut && runs.size <= maxRuns) break;
+      const starts = [...new Set([...runs.values()].map((one) => one.startTs))].sort();
+      if (starts.length < 2) break; // The oldest run stays whatever its size, or the marker could never move.
+      overBudget ||= cut;
+      laterFrom = starts.at(-1)!;
+      for (const last of [...runs.values()].filter((one) => one.startTs === laterFrom)) {
+        runs.delete(last.runId);
+        later.add(last.runId);
+        for (const [task, one] of byTask) if (one === last) byTask.delete(task);
+        for (const size of last.rows.values()) bytes -= size;
+        rows -= last.rows.size;
+      }
+    }
+  }
+  // Runs past the pass's own limit stay known by the rows other reads keep: the limit already holds the marker back.
+  // Once the budget holds fewer runs than the limit, no later run may count as read.
+  const deferred = overBudget ? later : new Set<string>();
+  return { lines: new Set([...runs.values()].flatMap((run) => [...run.rows.keys()])), kept: runs.size, deferred, bytes, work };
+}
+
+const lineTs = (line: string): string => /^\{"ts":"([^"\\]*)"/.exec(line)?.[1] ?? String((JSON.parse(line) as LedgerRecord).ts ?? "");
+
+/**
+ * The newest rows that fit the budget serve the sections that measure the fleet. When they do not fill the window, the
+ * runs this pass consumes come first: all of their rows are kept, and the newest other rows fill the rest of the
+ * budget. Without it the marker passed runs known only by the few rows that rotation carries forward (P108).
+ */
+async function keepUnreadRuns(
+  read: RetroLedgerRead, stateDir: string, markerTs: string, limits: { maxBytes: number; maxRows: number; maxRuns: number }, io?: LedgerUnionStreamIO,
+): Promise<RetroLedgerRead> {
+  const { maxBytes, maxRows } = limits;
+  const started = performance.now();
+  const unread = await readUnreadRuns(stateDir, markerTs, limits, io);
+  // A deferred run's start row must go too: with it alone the run would count as read.
+  const others = read.ndjson.split("\n").filter((line) => {
+    if (line === "" || unread.lines.has(line)) return false;
+    if (unread.deferred.size === 0 || !line.includes('"run.start"')) return true;
+    const row = JSON.parse(line) as LedgerRecord;
+    return row.step !== "run.start" || !unread.deferred.has(String(row.run_id));
+  });
+  let bytes = unread.bytes;
+  let first = others.length;
+  while (first > 0 && others.length - first + unread.lines.size < maxRows) {
+    const cost = Buffer.byteLength(others[first - 1]!, "utf8") + 1;
+    if (bytes + cost > maxBytes) break;
+    bytes += cost;
+    first--;
+  }
+  const droppedBytes = others.slice(0, first).reduce((sum, line) => sum + Buffer.byteLength(line, "utf8") + 1, 0);
+  // The folds keep the last row they meet. The runs' rows were gathered run by run, so order those by time, and merge
+  // them into the others, which stay in read order.
+  const rows: string[] = [];
+  const own = [...unread.lines].map((line) => ({ line, ts: lineTs(line) })).sort((a, b) => (a.ts < b.ts ? -1 : a.ts > b.ts ? 1 : 0));
+  let next = 0;
+  for (const line of others.slice(first)) {
+    const ts = lineTs(line);
+    while (next < own.length && own[next]!.ts <= ts) rows.push(own[next++]!.line);
+    rows.push(line);
+  }
+  for (const rest of own.slice(next)) rows.push(rest.line);
+  return {
+    ...read,
+    ndjson: rows.join("\n"),
+    rowsKept: rows.length,
+    droppedRows: read.droppedRows + first,
+    droppedBytes: read.droppedBytes + droppedBytes,
+    oldestKeptTs: rows[0] === undefined ? undefined : lineTs(rows[0]),
+    rotationsOpened: read.rotationsOpened + unread.work.rotationsOpened,
+    rowsRead: read.rowsRead + unread.work.rowsRead,
+    bytesRead: read.bytesRead + unread.work.bytesRead,
+    ms: read.ms + Math.round(performance.now() - started),
+    unreadRuns: { kept: unread.kept, deferred: unread.deferred.size, rows: unread.lines.size, bytes: unread.bytes },
+  };
+}
+
 export async function readRetroLedgerNdjson(
   stateDir: string,
-  opts: { sinceTs?: string; maxBytes?: number; maxRows?: number } = {},
+  opts: { sinceTs?: string; markerTs?: string; maxBytes?: number; maxRows?: number; maxRuns?: number } = {},
   io?: LedgerUnionStreamIO,
 ): Promise<RetroLedgerRead> {
   const maxBytes = opts.maxBytes ?? RETRO_LEDGER_MAX_BYTES;
@@ -246,7 +388,7 @@ export async function readRetroLedgerNdjson(
     }
     const rows = newestFirst ? batches.reverse().flat() : [...retained.keys()];
     const oldest = rows[0] === undefined ? undefined : (JSON.parse(rows[0]) as LedgerRecord).ts;
-    return {
+    const read: RetroLedgerRead = {
       ndjson: rows.join("\n"),
       sinceTs: opts.sinceTs,
       rowsKept: rows.length,
@@ -262,6 +404,9 @@ export async function readRetroLedgerNdjson(
       ...work,
       ms: Math.round(performance.now() - started),
     };
+    const { markerTs, maxRuns = RETRO_MAX_RUNS_PER_PASS } = opts;
+    if (markerTs === undefined || Number.isNaN(Date.parse(markerTs)) || !windowHeadUnread(read)) return read;
+    return keepUnreadRuns(read, stateDir, markerTs, { maxBytes, maxRows, maxRuns }, io);
   }
 }
 
@@ -293,8 +438,12 @@ export function reportRetroLedgerTruncation(
     rows_kept: read.rowsKept,
     bytes_read: read.bytesRead,
     ms: read.ms,
+    ...(read.unreadRuns === undefined ? {} : {
+      unread_runs_kept: read.unreadRuns.kept, unread_runs_deferred: read.unreadRuns.deferred,
+      unread_run_rows: read.unreadRuns.rows, unread_run_bytes: read.unreadRuns.bytes,
+    }),
   });
-  const unread = unreadRotationNote(read);
+  const unread = unreadRotationNote(read) + unreadRunNote(read);
   if (read.droppedRows <= 0 && !unread) return false;
   append(ctx.ledgerPath, {
     ...identity,
@@ -323,6 +472,12 @@ function unreadRotationNote(read: { unreadRotations?: number }): string {
   return count > 0 ? ` ${count} older rotation(s) were not read.` : "";
 }
 
+function unreadRunNote(read: Pick<ReportableRetroLedgerRead, "unreadRuns">): string {
+  if (read.unreadRuns === undefined) return "";
+  const { kept, deferred } = read.unreadRuns;
+  return ` Every row of the oldest ${kept} run(s) started after the marker was kept${deferred > 0 ? `; ${deferred} newer run(s) wait for a later pass` : ""}.`;
+}
+
 /** Identify the input to a fold. A cutoff alone does not tell us what the reader discarded. */
 export function windowIdentity(read: Pick<ReportableRetroLedgerRead, "sinceTs"> &
   Partial<Pick<ReportableRetroLedgerRead, "rowsKept" | "droppedRows" | "droppedBytes" | "unreadRotations" | "oldestKeptTs">>) {
@@ -344,7 +499,7 @@ export function retroLedgerScopeNote(read: ReportableRetroLedgerRead): string {
         `${RETRO_LEDGER_MAX_BYTES}-byte and ${RETRO_LEDGER_MAX_ROWS}-row read budgets, so this window is itself ` +
         `incomplete at its old end.`
       : "";
-  return `\n_Scope: counted over ${window.label} — ${window.rowsKept} row(s), not over all history._${truncation}${unreadRotationNote(window)}`;
+  return `\n_Scope: counted over ${window.label} — ${window.rowsKept} row(s), not over all history._${truncation}${unreadRotationNote(window)}${unreadRunNote(read)}`;
 }
 
 /** The reduced summary of ONE run (all lines sharing a run_id). */
