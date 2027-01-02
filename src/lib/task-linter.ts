@@ -6,6 +6,7 @@ import type { AcceptanceCriterion, MachineFilingAdmissionContext, Plan, Task, Ta
 import { PlanError, RETIREMENT_REASONS, computedTestFolder, isPlacedTestPath, machineFilingAdmissionViolations, mergePlanBlobs, placementImports, placementSubsystemMap, unmetDependencies, withoutOneMovedFromLine } from "./plan.js";
 import { placeTest } from "./test-placement.js";
 import { isInPlanScope } from "./plan-architect.js";
+import { proofTargetFor } from "./proof-grammar.js";
 import {
   isDemonstrationProof,
   explainGrepProofRefusal,
@@ -757,6 +758,13 @@ export function proofShapeViolations(task: Task): LintViolation[] {
 // `demonstration:` is checked first: honest on `verify: human`, an escape on `verify: auto`.
 // Why: docs/forensics/task-linter.md#proofdialectviolations.
 
+/** The suite `unit test:` proofs are judged against: a resolved owner's, else that of the task's own repository when it
+ *  is the one being linted (`localRepoName`). Any other task keeps the core default. */
+function lintProofTarget(task: Task, opts: LintOpts): ReturnType<typeof proofTargetFor> {
+  if (opts.taskRepoOwner === undefined && opts.localRepoName !== task.repo) return undefined;
+  return proofTargetFor(task.repo, opts.taskRepoOwner);
+}
+
 /** A typo-like dialect prefix at the start of a proof; it still falls through to free prose. */
 export const NEAR_MISS_PREFIX_RE = /^(?:unit tests\s*:|unit test over\b|integration test\s*:)/i;
 
@@ -771,7 +779,7 @@ function looksLikeNonTitleBody(body: string): boolean {
  *  draws a separate WARN. */
 export function proofDialectViolations(task: Task, opts: LintOpts = {}): LintViolation[] {
   const severity: LintSeverity = opts.proofDialect ?? "block";
-  const target = opts.taskRepoOwner === undefined ? undefined : { owner: opts.taskRepoOwner, repo: task.repo };
+  const target = lintProofTarget(task, opts);
   const violations: LintViolation[] = [];
   (task.acceptance ?? []).forEach((c, i) => {
     if (c.satisfied_by) return; // Architect-only; never expected to be executable prose
@@ -3693,7 +3701,7 @@ export interface LintOpts {
   requireDesignInvariantDeclaration?: boolean;
   /** This checkout's repo name; call-site analysis skips other repos' tasks. */
   localRepoName?: string;
-  /** Resolved owner of the task's repository; absent retains the parser's legacy core default. */
+  /** Resolved owner of the task's repository; absent, {@link lintProofTarget} reads it from `localRepoName`. */
   taskRepoOwner?: string;
   /** The task's resolved mount turn-budget — only needed to opt INTO budget-sanity. */
   mountMaxTurns?: number;
@@ -3911,7 +3919,7 @@ export function invariantSlugViolations(task: Task, opts: LintOpts = {}): LintVi
       block(`acceptance claim invariant:${slug} has an empty proof`);
       continue;
     }
-    const target = opts.taskRepoOwner === undefined ? undefined : { owner: opts.taskRepoOwner, repo: task.repo };
+    const target = lintProofTarget(task, opts);
     if (!parseWhitelistedProof(proof, target) && !parseWhitelistedProof(proof, target, opts.grepProofTargetKind)) {
       block(`acceptance claim invariant:${slug} needs an executable proof dialect even when satisfied_by supplies prior credit`);
     }

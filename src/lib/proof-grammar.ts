@@ -1,4 +1,7 @@
-import { isDemonstrationProof, isLegacyDialectPrefixed, parseAcceptanceBlock, parseWhitelistedProof } from "./review.js";
+import {
+  isDemonstrationProof, isLegacyDialectPrefixed, parseAcceptanceBlock, parseWhitelistedProof, registeredSuiteTarget,
+  type SuiteRegistryTarget,
+} from "./review.js";
 
 // W1-T8625: the `grep:` rules, true of the executor whoever writes the proof, worded ONCE and spread into both
 // grammars below.
@@ -110,4 +113,16 @@ export function inertAcceptanceProofs(body: string): string[] {
   return parseAcceptanceBlock(body)
     .map((c) => c.proof ?? "")
     .filter((p) => !isLegacyDialectPrefixed(p) || isDemonstrationProof(p) || parseWhitelistedProof(p) === null);
+}
+
+/**
+ * W1-T7800 — the suite a task's `unit test:` proofs are judged against, from `targetRepo`, the repository the plan is
+ * for. Its roots and runners are that repository's reviewed row in `contracts/target-profiles.json`. A caller that
+ * resolved `owner` gets that exact target, and an unregistered one is refused downstream. Without an owner the name
+ * must match one row. `undefined` is the core suite, for remudero and for a name with no row: never a wildcard.
+ */
+export function proofTargetFor(targetRepo: string, owner?: string): SuiteRegistryTarget | undefined {
+  if (owner !== undefined) return { owner, repo: targetRepo };
+  // Core keeps the parser's own default, so its refusal messages do not change.
+  return targetRepo === "remudero" ? undefined : registeredSuiteTarget(targetRepo);
 }
