@@ -474,12 +474,13 @@ export function computeBoardSnapshot(deps: BoardDeps, options: BoardComputeOptio
   const byId = catalog && options.projectCatalog
     ? options.projectCatalog(effectiveDeps, catalog)
     : projectPlan(plan, effectiveDeps);
+  const projections = [...byId.values()];
   options.captureProjections?.(byId);
   options.lap?.("project");
   const ledger = options.snapshotLedger;
   const lastActivity = ledger ? undefined : lastActivityByTask(lines);
-  const liveSpend = ledger ? undefined : liveRunSpendByTask(lines, [...byId.values()].filter((p) => p.phase).map((p) => p.taskId));
-  const tasks: BoardRow[] = [...byId.values()].map((p) => {
+  const liveSpend = ledger ? undefined : liveRunSpendByTask(lines, projections.filter((p) => p.phase).map((p) => p.taskId));
+  const tasks: BoardRow[] = projections.map((p) => {
     // Task-less escalations have no plan Task: fall back to their title/id and default risk
     // rather than crashing the snapshot with a non-null assertion (W1-T283).
     const task = plan.byId.get(p.taskId);
@@ -526,7 +527,7 @@ export function computeBoardSnapshot(deps: BoardDeps, options: BoardComputeOptio
       : { outcome: "unreadable" as const, observedAt: catalog.observedAt, reason: catalog.reason } }),
     github_unreachable,
     ...(githubFactsAgeMs !== undefined ? { github_facts_age_ms: githubFactsAgeMs, github_facts_status: safeFactsStale(effectiveDeps.github) ? "stale" : "fresh" } : {}),
-    counts: summarizeCounts(tasks, github_unreachable),
+    counts: summarizeCounts(tasks, github_unreachable, projections.filter(isRunningRow).length),
     spend: glanceSpendFor(deps, lines, now(), options.readsLiveTail === true, ledger),
     tasks,
     blockedPrs,
@@ -536,8 +537,8 @@ export function computeBoardSnapshot(deps: BoardDeps, options: BoardComputeOptio
   };
 }
 
-/** One in-flight predicate, shared by the header tally and the NOW rows so they can never
- *  disagree: a task is "running" iff it carries a live run `phase` (fb-1784902052582-c124f9). */
+/** A task is "running" iff it carries a live run `phase` (fb-1784902052582-c124f9).
+ *  The board tally uses projections because private rows omit phase. */
 export function isRunningRow(row: Pick<BoardRow, "phase">): boolean {
   return row.phase != null;
 }
@@ -557,10 +558,11 @@ export function isBlockedRow(row: Pick<BoardRow, "status" | "needsHuman">): bool
 export function summarizeCounts(
   tasks: Array<Pick<BoardRow, "phase" | "status" | "needsHuman">>,
   githubUnreachable: boolean,
+  running = tasks.filter(isRunningRow).length,
 ): CountSummary {
   return {
     total: tasks.length,
-    running: tasks.filter(isRunningRow).length,
+    running,
     merged: tasks.filter((t) => t.status === "merged" || t.status === "done").length,
     queued: tasks.filter((t) => t.status === "queued").length,
     blocked: tasks.filter(isBlockedRow).length,

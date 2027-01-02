@@ -153,8 +153,9 @@ test("prompt renderers: lib exports stay byte-identical to the pre-move dispatch
   // W1-T15530 adds the reviewer_rubric part; test/worker/the-implement-prompt-names-what-the-reviewer-checks.test.ts pins it.
   // W1-T19954 re-baselined implement: its contract says what to do when another task already did the work
   // (test/ledger/a-builder-says-when-another-task-already-did-the-work.test.ts pins the new words).
+  // W1-T9785 re-baselined implement: a git-capable worker gets the BASE CHECK lines.
   assert.doesNotMatch(implement, /PAPERCUT:/);
-  assert.equal(sha256(implement), "395577887f1e1b4bfeef00b6ae5253e8c41057a41544bf393814473b27cfdd52");
+  assert.equal(sha256(implement), "2d51904c72d45f32d63b596f87f20c7c7432081608e86e57f3e6bd8de4e9a4a6");
 });
 
 test("prompt renderers: run-task keeps compatibility re-exports of the lib templates", () => {
@@ -543,4 +544,19 @@ test("implementPromptParts / renderImplementPromptWithParts / renderImplementPro
   assert.ok(withParts.prompt.includes(block));
   assert.deepEqual(withParts.parts, parts, "the manifest returned alongside the prompt is the same part list");
   assert.equal(withParts.prompt, renderImplementPrompt(TASK, "ctx", "run-1", "", "", "", "", false, "", block));
+});
+
+test("the implement prompt carries a base check against origin/main before editing", () => {
+  const prompt = renderImplementPrompt(TASK, "ctx", "run-1");
+  const baseCheck = prompt.indexOf("# BASE CHECK");
+  const outputContract = prompt.indexOf("# OUTPUT CONTRACT");
+  assert.ok(baseCheck >= 0, "git-capable implement prompt includes the base check");
+  assert.ok(baseCheck < outputContract, "base check precedes the output contract");
+  assert.match(prompt, /Before editing, compare HEAD with origin\/main\./);
+  assert.match(prompt, /If they differ in any file this task declares, merge\norigin\/main into this run branch before editing; never rebase and never force-push\./);
+});
+
+test("W1-T9785 criterion 2: a shell-less implement prompt omits the base check", () => {
+  const prompt = renderImplementPrompt(TASK, "ctx", "run-1", "", "", "", "", true);
+  assert.doesNotMatch(prompt, /# BASE CHECK|compare HEAD with origin\/main/);
 });
