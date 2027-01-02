@@ -222,3 +222,18 @@ test("W1-T20692: the compressed file keeps its executable tokens", () => {
   assert.throws(() => assertSameTokens(executableTokens(mutated), tokens, "executable tokens are unchanged"),
     /executable tokens are unchanged\nfirst difference at index \d+/);
 });
+
+test("W1-T20796: comment compression preserves executable code", () => {
+  const before = compressionPinBase(statusPath, import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, statusPath), "utf8");
+  assert.ok(commentLines(source) < commentLines(before), "comment lines decrease from the PR base");
+  assertSameTokens(executableTokens(source), executableTokens(before), "executable tokens are unchanged");
+});
+
+test("W1-T20796: the compressed file keeps its executable tokens", () => {
+  const before = compressionPinBase(statusPath, import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, statusPath), "utf8");
+  assertSameTokens(executableTokens(source), executableTokens(before), "executable tokens are unchanged");
+});
