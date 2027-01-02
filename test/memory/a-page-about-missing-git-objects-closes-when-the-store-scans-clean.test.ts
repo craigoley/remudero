@@ -145,6 +145,8 @@ test("clean scans close every exact store match and tolerate gateways without cl
   assert.equal(w.pageRows().length, 2);
   for (const method of ["listOpen", "closeWithComment"] as const) {
     const unsupported = fixture(t);
+    unsupported.breakStore(); await unsupported.scan(); unsupported.restore();
+    unsupported.labels.length = 0;
     unsupported.issues[method] = undefined;
     await unsupported.scan();
     assert.equal((await lastStoreScan(unsupported.scanPath))?.kind, "clean");
@@ -155,4 +157,17 @@ test("clean scans close every exact store match and tolerate gateways without cl
   await scanStoreWhenDue(noGateway.clone.dir, noGateway.scanPath, { log: noGateway.deps.log });
   assert.equal((await lastStoreScan(noGateway.scanPath))?.kind, "clean");
   assert.deepEqual(noGateway.labels, []);
+});
+
+test("a store that was never scanned lists no issues, and one an earlier container read clean still does", async (t) => {
+  const w = fixture(t);
+  await w.scan();
+  assert.equal((await lastStoreScan(w.scanPath))?.kind, "clean");
+  assert.deepEqual(w.labels, [], "the first scan of a store has no page to look for");
+  // A page can open after a clean scan, when a later build finds an object missing. The next container's scan must close it.
+  w.pages.push({ number: 1, url: "https://github.com/example/project/issues/1", title: "missing", body: `**Git object store:** ${JSON.stringify(w.store)}` });
+  writeFileSync(w.scanPath, JSON.stringify({ host: "an-earlier-container", kind: "clean" }));
+  await w.scan();
+  assert.deepEqual(w.labels, [NEEDS_HUMAN_LABEL]);
+  assert.deepEqual(w.closed.map(({ url }) => url), [w.pages[0].url]);
 });

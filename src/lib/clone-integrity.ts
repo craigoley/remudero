@@ -229,8 +229,10 @@ export async function scanStoreWhenDue(dir: string, scanPath: string, deps: Inte
     if (reading.kind === "missing") reading = await repairMissingObjects(reading, deps);
     const reason = reading.kind === "clean" ? undefined : deps.scrub?.(reading.reason) ?? reading.reason;
     deps.log("clone_integrity.scanned", { kind: reading.kind, ms: Math.round(performance.now() - startedAt), reason });
+    // A page opens only after a scan, so a store that no container has scanned before has none to list.
+    const scannedBefore = await stat(scanPath).then(() => true, () => false);
     await writeFile(scanPath, JSON.stringify({ host: hostname(), kind: reading.kind, reason } satisfies StoreScan));
-    if (reading.kind === "clean" && deps.escalation) await closeStorePages(dir, deps, deps.escalation);
+    if (reading.kind === "clean" && scannedBefore && deps.escalation) await closeStorePages(dir, deps, deps.escalation);
   } finally {
     claim.release();
   }
