@@ -91,7 +91,7 @@ const YAML = `
 `;
 
 function fixturePlan(): Plan {
-  const dir = mkdtempSync(join(tmpdir(), "daemon-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-daemon-"));
   const f = join(dir, "tasks.yaml");
   writeFileSync(f, YAML);
   return loadPlan(f);
@@ -632,7 +632,7 @@ test("P29(ii) the W1-T29 x10 spin shape: a circuit-broken task is escalated EXAC
   const merged = new Set<string>();
   const ran: string[] = [];
   const broken: string[] = [];
-  const root = mkdtempSync(join(tmpdir(), "daemon-circuit-spin-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-circuit-spin-"));
   let calls = 0;
   const sleep = async (_ms: number) => {
     calls++;
@@ -733,7 +733,7 @@ test("W1-T316 the x10 shape: lifetime pressure does not create an idle spin or r
 test("STOP: checked first, every tick — halts within one tick, no subsequent spawns", async () => {
   const plan = fixturePlan();
   const merged = new Set<string>();
-  const root = mkdtempSync(join(tmpdir(), "daemon-stop-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-stop-"));
   const ran: string[] = [];
   const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
   const clock = fakeClock();
@@ -761,7 +761,7 @@ test("STOP: checked first, every tick — halts within one tick, no subsequent s
 
 test("STOP set before the daemon even starts: zero tasks attempted", async () => {
   const plan = fixturePlan();
-  const root = mkdtempSync(join(tmpdir(), "daemon-stop-pre-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-stop-pre-"));
   requestStop(root, "pre-armed");
   let spawned = 0;
   const clock = fakeClock();
@@ -780,7 +780,7 @@ test("STOP set before the daemon even starts: zero tasks attempted", async () =>
 
 test("STOP takes precedence over PAUSE when both flags are set", async () => {
   const plan = fixturePlan();
-  const root = mkdtempSync(join(tmpdir(), "daemon-both-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-both-"));
   requestPause(root, "b");
   requestStop(root, "a");
   const clock = fakeClock();
@@ -798,7 +798,7 @@ test("STOP takes precedence over PAUSE when both flags are set", async () => {
 test("PAUSE (drain-and-hold): issued mid-run, the in-flight task still reaches merged, no new spawn follows — and the loop IDLES IN-PROCESS (heartbeat per tick), never exiting on the pause itself", async () => {
   const plan = fixturePlan();
   const merged = new Set<string>();
-  const root = mkdtempSync(join(tmpdir(), "daemon-pause-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-pause-"));
   const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
   let sleeps = 0;
   const sleep: DaemonDeps["sleep"] = async (_ms) => {
@@ -841,7 +841,7 @@ test("PAUSE (drain-and-hold): issued mid-run, the in-flight task still reaches m
 test("PAUSE clears via rmd resume and the SAME process resumes dispatching on its next tick — no exit, no relaunch on either side", async () => {
   const plan = fixturePlan();
   const merged = new Set<string>();
-  const root = mkdtempSync(join(tmpdir(), "daemon-resume-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-resume-"));
   const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
   requestPause(root, "starts paused"); // the daemon boots INTO an already-paused fleet
   let sleeps = 0;
@@ -921,7 +921,7 @@ test("headroom: a near-limit reading is an IN-PROCESS idle heartbeat, never a st
     weekly: [{ label: "all models", percentUsed: 98, resetsAt: "Jul 25 at 12am" }],
   };
   let spawned = 0;
-  const root = mkdtempSync(join(tmpdir(), "daemon-headroom-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-headroom-"));
   const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
   let calls = 0;
   const sleep: DaemonDeps["sleep"] = async (_ms) => {
@@ -979,7 +979,7 @@ test("headroom governor DISABLED (ruling a4153e): percent_used 99 does NOT pause
     weekly: [{ label: "all models", percentUsed: 99, resetsAt: "Jul 25 at 12am" }], // 5 days out ⇒ ceiling 95, so 99 is over
   };
   let spawned = 0;
-  const root = mkdtempSync(join(tmpdir(), "daemon-headroom-off-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-headroom-off-"));
   const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
   const s = await runDaemon(
     plan,
@@ -1013,7 +1013,7 @@ test("a4153e falsifier (retargeted to disabled-by-config): with the governor dis
   };
   let spawned = 0;
   let sleeps = 0;
-  const root = mkdtempSync(join(tmpdir(), "daemon-headroom-falsifier-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-headroom-falsifier-"));
   // The posture is RESOLVED, not asserted: an explicitly opted-out config (this host's
   // `headroom.enabled: false`, the credits-burst posture) goes through the real
   // resolveHeadroomEnabled — so the falsifier covers the whole chain config ⇒ no gate,
@@ -1049,7 +1049,7 @@ test("headroom governor ENABLED explicitly: an at-ceiling reading idles EXACTLY 
     weekly: [{ label: "all models", percentUsed: 98, resetsAt: "Jul 25 at 12am" }],
   };
   let spawned = 0;
-  const root = mkdtempSync(join(tmpdir(), "daemon-headroom-on-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-headroom-on-"));
   const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
   let calls = 0;
   const s = await runDaemon(
@@ -1079,7 +1079,7 @@ test("headroom governor DISABLED + UNREADABLE usage: never a hold — dispatch p
   const plan = fixturePlan();
   let spawned = 0;
   let sleeps = 0;
-  const root = mkdtempSync(join(tmpdir(), "daemon-headroom-off-unreadable-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-headroom-off-unreadable-"));
   const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
   const s = await runDaemon(
     plan,
@@ -1415,7 +1415,7 @@ test("headroom: the SAME percent_used(98%) — inside the window's final day, di
   // 26 hours to the SAME reset (outside the final day) ⇒ the ceiling holds
   // at the reserve, 98% binds, the daemon idles instead of dispatching.
   let spawned = 0;
-  const root = mkdtempSync(join(tmpdir(), "daemon-headroom-timeaware-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-headroom-timeaware-"));
   let calls = 0;
   const outsideFinalDay = await runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
@@ -1445,7 +1445,7 @@ test("headroom policy is OVERRIDABLE DATA — a custom curve changes behaviour w
   // time-to-reset — proves the curve is consulted, not a hardcoded 95/100.
   const tightPolicy: HeadroomPolicy = [{ maxHoursToReset: Infinity, limitPct: 50 }];
   let spawned = 0;
-  const root = mkdtempSync(join(tmpdir(), "daemon-headroom-policy-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-headroom-policy-"));
   let calls = 0;
   const s = await runDaemon(
     plan,
@@ -1497,7 +1497,7 @@ test("headroom unreadable (undefined), WITHIN the bounded allowance, does not si
 
 test("headroom unreadable BEYOND the bounded allowance ESCALATES to the in-process idle heartbeat — it stops dispatching", async () => {
   const plan = fixturePlan();
-  const root = mkdtempSync(join(tmpdir(), "daemon-headroom-degraded-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-headroom-degraded-"));
   const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
   let spawned = 0;
   let calls = 0;
@@ -1626,7 +1626,7 @@ test("headroom heartbeat: two boots reading the SAME window a minute apart log t
   });
   const runOnce = async (resetsAt: string, now: () => Date) => {
     const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
-    const root = mkdtempSync(join(tmpdir(), "daemon-headroom-canon-"));
+    const root = mkdtempSync(join(tmpdir(), "rmd-daemon-headroom-canon-"));
     let calls = 0;
     await runDaemon(plan, {
       ...hostIndependentDaemonDeps(),
@@ -2023,7 +2023,7 @@ test("no runnable task right now: the daemon PACES itself (injected clock) and k
     // terminates — proving the loop was genuinely idling/polling, not stuck.
     if (calls >= 3) requestStop(root, "test done polling");
   };
-  const root = mkdtempSync(join(tmpdir(), "daemon-idle-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-idle-"));
   const s = await runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
     refreshMerged: () => isMerged,
@@ -2041,7 +2041,7 @@ test("default poll interval is passed to the injected clock unless overridden", 
   const plan = fixturePlan();
   const isMerged = mergedSetOf("A", "B", "C", "D");
   const seen: number[] = [];
-  const root = mkdtempSync(join(tmpdir(), "daemon-poll-ms-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-poll-ms-"));
   await runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
     refreshMerged: () => isMerged,
@@ -2292,7 +2292,7 @@ function toolchainBlockedError(reason = "claude executable not found or not runn
 
 test("W1-T113: a spawn-infra (blocked_toolchain) failure is NEVER a terminal 'error' stop", async () => {
   const plan = fixturePlan();
-  const root = mkdtempSync(join(tmpdir(), "daemon-spawn-infra-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-spawn-infra-"));
   let calls = 0;
   const sleep = async (_ms: number) => {
     calls++;
@@ -2312,7 +2312,7 @@ test("W1-T113: a spawn-infra (blocked_toolchain) failure is NEVER a terminal 'er
 
 test("W1-T113: dispatch backs off with DOUBLING sleeps while sweep keeps running every tick", async () => {
   const plan = fixturePlan();
-  const root = mkdtempSync(join(tmpdir(), "daemon-spawn-infra-backoff-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-spawn-infra-backoff-"));
   const backoffs: number[] = [];
   let sweepCalls = 0;
   const sleep = async (ms: number) => {
@@ -2333,7 +2333,7 @@ test("W1-T113: dispatch backs off with DOUBLING sleeps while sweep keeps running
 
 test("W1-T113: the backoff is capped at maxSpawnInfraBackoffMs, never grows unbounded", async () => {
   const plan = fixturePlan();
-  const root = mkdtempSync(join(tmpdir(), "daemon-spawn-infra-backoff-cap-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-spawn-infra-backoff-cap-"));
   const backoffs: number[] = [];
   const sleep = async (ms: number) => {
     backoffs.push(ms);
@@ -2402,7 +2402,7 @@ function fakeGitHub(opts: { byRef?: Record<string, PrRef>; byTrailer?: Record<st
 }
 
 function ledgerFile(lines: Array<Record<string, unknown>>): string {
-  const dir = mkdtempSync(join(tmpdir(), "daemon-recover-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-daemon-recover-"));
   const p = join(dir, "ledger.ndjson");
   writeFileSync(p, lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
   return p;
@@ -2490,7 +2490,7 @@ test("a THROWING sweep does not kill the loop — it logs daemon.sweep.failed an
   const plan = fixturePlan();
   const merged = new Set<string>();
   let sweeps = 0;
-  const root = mkdtempSync(join(tmpdir(), "daemon-sweep-throw-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-sweep-throw-"));
   const s = await runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
     refreshMerged: () => (id: string) => merged.has(id),
@@ -2521,7 +2521,7 @@ test("runDaemon: sweepOrphans runs once per tick and logs daemon.orphan_sweep wi
   const merged = new Set<string>();
   let sweepCalls = 0;
   const lines: Array<{ step: string; extra?: Record<string, unknown> }> = [];
-  const root = mkdtempSync(join(tmpdir(), "daemon-orphan-sweep-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-orphan-sweep-"));
   const s = await runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
     refreshMerged: () => (id: string) => merged.has(id),
@@ -2552,7 +2552,7 @@ test("runDaemon: a THROWING sweepOrphans does not kill the loop — it logs daem
   const plan = fixturePlan();
   const merged = new Set<string>();
   let sweepCalls = 0;
-  const root = mkdtempSync(join(tmpdir(), "daemon-orphan-sweep-throw-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-orphan-sweep-throw-"));
   const s = await runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
     refreshMerged: () => (id: string) => merged.has(id),
@@ -2575,7 +2575,7 @@ test("runDaemon: with no sweepOrphans injected, the loop behaves exactly as befo
   const plan = fixturePlan();
   const merged = new Set<string>();
   const lines: Array<{ step: string }> = [];
-  const root = mkdtempSync(join(tmpdir(), "daemon-no-orphan-sweep-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-no-orphan-sweep-"));
   await runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
     refreshMerged: () => (id: string) => merged.has(id),
@@ -3025,7 +3025,7 @@ test("W1-T513: a long tick occupant does not block the light pass", async () => 
   // tick observed here can only be explained by `deps.sweep()`'s OWN ticker (W1-T513), not the
   // pre-existing dispatch ticker.
   const isMerged = mergedSetOf("A", "B", "C", "D");
-  const root = mkdtempSync(join(tmpdir(), "daemon-t513-sweep-ticks-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-t513-sweep-ticks-"));
   let releaseSweep: (() => void) | undefined;
   const sweepGate = new Promise<void>((resolve) => {
     releaseSweep = resolve;
@@ -3069,7 +3069,7 @@ test("W1-T513: two light passes cannot double review one pull request", async ()
   // `sweepLight()` ticks. Two overlapping `runSweep([pr], …)` calls over the SAME PR are
   // exactly what two overlapping light passes (or a light pass racing the full sweep) reduce
   // to at this shared layer.
-  const root = mkdtempSync(join(tmpdir(), "daemon-t513-double-review-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-t513-double-review-"));
   const ledgerPath = join(root, "ledger.ndjson");
   const pr = {
     prNumber: 9513,
@@ -3132,7 +3132,7 @@ test("W1-T513: two light passes cannot double review one pull request", async ()
 test("a THROWING onCircuitBreak hook does not kill the loop", async () => {
   const plan = fixturePlan();
   let hookCalls = 0;
-  const root = mkdtempSync(join(tmpdir(), "daemon-escalate-throw-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-escalate-throw-"));
   let ticks = 0;
   const s = await runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
@@ -3693,7 +3693,7 @@ test("W1-T1272: a boot that outlives one iteration runs the full sweep more than
   const plan = fixturePlan();
   const merged = new Set<string>();
   let sweeps = 0;
-  const root = mkdtempSync(join(tmpdir(), "daemon-sweep-retrigger-iterations-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-sweep-retrigger-iterations-"));
   const s = await runDaemon(plan, {
     ...hostIndependentDaemonDeps(),
     refreshMerged: () => (id: string) => merged.has(id),
@@ -3760,7 +3760,7 @@ test("W1-T1272: a long-held dispatch re-triggers the full sweep more than once w
 
 test("W1-T1272: an over-running sweep is still abandoned when reached from the stale branch", async () => {
   const REAL_SLEEP: DaemonDeps["sleep"] = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  const root = mkdtempSync(join(tmpdir(), "daemon-sweep-retrigger-bound-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-daemon-sweep-retrigger-bound-"));
   const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
   let sweepStarted = false;
   const s = await runDaemon(

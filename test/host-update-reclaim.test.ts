@@ -152,9 +152,9 @@ function runHostUpdate(
     cpSync(join(REPO_ROOT, "deploy", "acr-login.sh"), join(dirname(scriptPath), "acr-login.sh"));
     cpSync(join(REPO_ROOT, "deploy", "host-recycle-lock.sh"), join(dirname(scriptPath), "host-recycle-lock.sh"));
   }
-  const dir = mkdtempSync(join(tmpdir(), "host-update-stub-"));
-  const rec = mkdtempSync(join(tmpdir(), "host-update-rec-"));
-  const state = mkdtempSync(join(tmpdir(), "host-update-state-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-host-update-stub-"));
+  const rec = mkdtempSync(join(tmpdir(), "rmd-host-update-rec-"));
+  const state = mkdtempSync(join(tmpdir(), "rmd-host-update-state-"));
   writeStubs(dir);
   const r = spawnSync("bash", [scriptPath, ...args], {
     encoding: "utf8",
@@ -384,7 +384,7 @@ test("MUTANT: collapsing the per-checkout report into one combined total is caug
     '  done\n  echo "host-update: git reclaim — freed $(human_kb "${TOTAL_FREED_KB}") total"\nfi\n\n# ── 4b.',
   );
   assert.notEqual(mutated, src, "the mutation must actually change the script");
-  const dir = mkdtempSync(join(tmpdir(), "host-update-mutant-vol-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-host-update-mutant-vol-"));
   const mutant = join(dir, "host-update.sh");
   writeFileSync(mutant, mutated, { mode: 0o755 });
   chmodSync(mutant, 0o755);
@@ -442,7 +442,7 @@ test("an image with NO REGISTRY DIGEST is not reported as a FIRST PULL after the
 function mutate(find: string, replace: string): string {
   const src = readFileSync(SCRIPT, "utf8");
   assert.equal(src.split(find).length - 1, 1, `the mutation target must be unique: ${JSON.stringify(find)}`);
-  const dir = mkdtempSync(join(tmpdir(), "host-update-mutant-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-host-update-mutant-"));
   const p = join(dir, "host-update.sh");
   writeFileSync(p, src.replace(find, replace), { mode: 0o755 });
   chmodSync(p, 0o755);
@@ -510,7 +510,7 @@ test("MUTANT: deciding presence by the digest again reinstates the false FIRST P
 
 /** A host with `<prefix>` holding an old ledger and `<prefix>2` holding a newer one. */
 function stateFixture(): { dead: string; live: string } {
-  const base = mkdtempSync(join(tmpdir(), "host-update-vol-"));
+  const base = mkdtempSync(join(tmpdir(), "rmd-host-update-vol-"));
   const dead = join(base, "rmd-state");
   const live = join(base, "rmd-state2");
   mkdirSync(join(dead, "state"), { recursive: true });
@@ -575,7 +575,7 @@ test("the HEALTHY direction: the newest volume prints OK and no warning at all",
 });
 
 test("a FRESH host is a NOTE, not a warning — refusing there would fire on a healthy condition", () => {
-  const base = mkdtempSync(join(tmpdir(), "host-update-fresh-"));
+  const base = mkdtempSync(join(tmpdir(), "rmd-host-update-fresh-"));
   const run = printWithState(join(base, "rmd-state"));
   assert.equal(run.status, 0);
   assert.match(run.out, /expected on a fresh host/);
@@ -593,7 +593,7 @@ test("MUTANT: reinstating the omission — no check at all — lets the dead vol
   const begin = src.indexOf("  # PRESENCE IS NOT THE SIGNAL");
   const end = src.indexOf("  echo\n  cat <<PRINTED");
   assert.ok(begin >= 0 && end > begin, "the guard block must be locatable, or this proves nothing");
-  const dir = mkdtempSync(join(tmpdir(), "host-update-mutant-vol-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-host-update-mutant-vol-"));
   const mutantPath = join(dir, "host-update.sh");
   writeFileSync(mutantPath, src.slice(0, begin) + src.slice(end), { mode: 0o755 });
   chmodSync(mutantPath, 0o755);
@@ -645,7 +645,7 @@ function realNowMs(): number {
 
 /** A credential directory whose token expires `offsetMs` from now (negative ⇒ already expired). */
 function credFixture(offsetMs: number, readNowMs: () => number = realNowMs): string {
-  const dir = mkdtempSync(join(tmpdir(), "host-update-cred-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-host-update-cred-"));
   writeFileSync(
     join(dir, ".credentials.json"),
     JSON.stringify({ claudeAiOauth: { accessToken: "sk-ant-oat01-x", expiresAt: readNowMs() + offsetMs } }),
@@ -699,7 +699,7 @@ test("the credential mount is the DIRECTORY and is NOT read-only — :ro can nev
 
 test("an existing Codex home is mounted read-write into the printed daemon invocation", () => {
   const { dead } = stateFixture();
-  const codex = mkdtempSync(join(tmpdir(), "host-update-codex-"));
+  const codex = mkdtempSync(join(tmpdir(), "rmd-host-update-codex-"));
   const run = printWithPaths(dead, credFixture(8 * 3600_000), SCRIPT, codex);
   assert.match(run.out, new RegExp(`-v ${codex.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}:/home/node/\\.codex`));
   assert.doesNotMatch(run.out, /\.codex:ro/);
@@ -707,7 +707,7 @@ test("an existing Codex home is mounted read-write into the printed daemon invoc
 
 test("an absent Codex home leaves the Claude daemon recipe runnable and creates no empty bind mount", () => {
   const { dead } = stateFixture();
-  const absent = join(mkdtempSync(join(tmpdir(), "host-update-no-codex-")), "absent");
+  const absent = join(mkdtempSync(join(tmpdir(), "rmd-host-update-no-codex-")), "absent");
   const run = printWithPaths(dead, credFixture(8 * 3600_000), SCRIPT, absent);
   assert.equal(run.status, 0);
   assert.match(run.out, /printed daemon stays Claude-only/);
@@ -756,7 +756,7 @@ test("a VALID credential says so with its remaining life, and warns about nothin
 
 test("an ABSENT credential warns and names the override, rather than printing a doomed invocation silently", () => {
   const { dead } = stateFixture();
-  const empty = mkdtempSync(join(tmpdir(), "host-update-nocred-"));
+  const empty = mkdtempSync(join(tmpdir(), "rmd-host-update-nocred-"));
   const run = printWithPaths(dead, empty);
   assert.match(run.out, /no readable credential/);
   assert.match(run.out, /RMD_CLAUDE_DIR=<path>/);
@@ -880,7 +880,7 @@ test("MUTANT: dropping the serve publish from the REAL block is caught by the lo
   const src = readFileSync(SCRIPT, "utf8");
   const line = "    -p 127.0.0.1:${SERVE_PORT}:${SERVE_PORT} \\\\\n";
   assert.equal(src.split(line).length - 1, 1, "the mutation target must be unique by occurrence count");
-  const dir = mkdtempSync(join(tmpdir(), "host-update-mutant-serve-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-host-update-mutant-serve-"));
   const mutant = join(dir, "host-update.sh");
   writeFileSync(mutant, src.replace(line, ""), { mode: 0o755 });
   chmodSync(mutant, 0o755);

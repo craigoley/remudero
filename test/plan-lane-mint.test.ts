@@ -99,9 +99,9 @@ function fakeWorker(text: string): WorkerResult {
 }
 
 function makeOrigin(): string {
-  const bare = mkdtempSync(join(tmpdir(), "planmint-origin-"));
+  const bare = mkdtempSync(join(tmpdir(), "rmd-planmint-origin-"));
   execFileSync("git", ["init", "--quiet", "--bare", "-b", "main", bare], { encoding: "utf8", env: GIT_ENV });
-  const seed = mkdtempSync(join(tmpdir(), "planmint-seed-"));
+  const seed = mkdtempSync(join(tmpdir(), "rmd-planmint-seed-"));
   execFileSync("git", ["init", "--quiet", "-b", "main", seed], { encoding: "utf8", env: GIT_ENV });
   mkdirSync(join(seed, "plan", "tasks.d"), { recursive: true });
   writeFileSync(join(seed, "plan", "tasks.yaml"), VALID_TASK("W1-T4", "a seed task the plan loader accepts"));
@@ -144,9 +144,9 @@ interface HarnessCtx {
 /** Run `body` with HOME/PATH/config pointed at throwaway fixtures; returns the parsed ledger. */
 async function withHarness(body: (ctx: HarnessCtx) => Promise<void>): Promise<Array<Record<string, unknown>>> {
   const bare = makeOrigin();
-  const home = mkdtempSync(join(tmpdir(), "planmint-home-"));
-  const configRoot = mkdtempSync(join(tmpdir(), "planmint-root-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "planmint-shim-"));
+  const home = mkdtempSync(join(tmpdir(), "rmd-planmint-home-"));
+  const configRoot = mkdtempSync(join(tmpdir(), "rmd-planmint-root-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-planmint-shim-"));
   const savedHome = process.env.HOME;
   const savedPath = process.env.PATH;
   const savedBranch = process.env.RMD_SHIM_BRANCH;
@@ -382,7 +382,7 @@ test("plan lane SKIPS ids a live cross-lane holder already reserved", async () =
 // ── reserveTaskIdBlock in isolation ──────────────────────────────────────────────────
 
 test("reserveTaskIdBlock hands back a contiguous run of ids and frees all of them on releaseAll", () => {
-  const dir = mkdtempSync(join(tmpdir(), "planmint-block-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-planmint-block-"));
   try {
     const block = reserveTaskIdBlock(7, 4, dir);
     assert.deepEqual(block.ids, [7, 8, 9, 10]);
@@ -397,7 +397,7 @@ test("reserveTaskIdBlock hands back a contiguous run of ids and frees all of the
 });
 
 test("reserveTaskIdBlock strands nothing when acquisition fails PART WAY through", () => {
-  const dir = mkdtempSync(join(tmpdir(), "planmint-partial-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-planmint-partial-"));
   try {
     // A live holder on every id in reach, plus maxScan=1, means the FIRST two acquisitions
     // succeed and the third has nowhere to go and throws. Without the rollback the two winners
@@ -414,7 +414,7 @@ test("reserveTaskIdBlock strands nothing when acquisition fails PART WAY through
 });
 
 test("reserveTaskIdBlock refuses a non-positive count instead of silently reserving nothing", () => {
-  const dir = mkdtempSync(join(tmpdir(), "planmint-count-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-planmint-count-"));
   try {
     assert.throws(() => reserveTaskIdBlock(1, 0, dir), TypeError);
     assert.throws(() => reserveTaskIdBlock(1, 1.5, dir), TypeError);
@@ -461,8 +461,8 @@ test("unreservedFiledIds names the ids a worker filed outside its reservation, a
 // ── the empty-config regression PR #1075 shipped ─────────────────────────────────────
 
 test("the reservation path works with an EMPTY config file — CI's normal state", () => {
-  const home = mkdtempSync(join(tmpdir(), "planmint-emptycfg-"));
-  const dir = mkdtempSync(join(tmpdir(), "planmint-emptycfg-dir-"));
+  const home = mkdtempSync(join(tmpdir(), "rmd-planmint-emptycfg-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-planmint-emptycfg-dir-"));
   const savedHome = process.env.HOME;
   try {
     mkdirSync(join(home, ".config", "remudero"), { recursive: true });

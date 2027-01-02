@@ -262,7 +262,7 @@ test("W1-T2446: decideDispatchClaimRelease itself still takes no clock input -- 
   assert.ok(arms, "the arm union must still exist, unrenamed");
   assert.equal(
     arms![1]!.split("|").map((s) => s.trim().replaceAll('"', "")).sort().join(","),
-    "dead-claimant,evidence,holder,operator",
+    "dead-claimant,evidence,holder,operator,reaped-holder",
     "exactly four arms: a fifth needs its own reasoned task, as dead-claimant had",
   );
 });

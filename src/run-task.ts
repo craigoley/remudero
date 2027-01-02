@@ -157,9 +157,9 @@ import {
 export { COVERAGE_BUILD_PUSH_SITE, IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, RUN_BRANCH_FILED_FORM, RUN_BRANCH_UNFILED_FORM, WORKER_ACTIVITY_LEDGER_STEP, WORKER_RUNAWAY_TURNS_LEDGER_STEP, FALLBACK_PUSH_EVIDENCE_ABSENT, ALREADY_SATISFIED_VERIFY_ATTEMPTS, ImplementBudgetBreach, PLAN_RECORD_ABSENT, RECON_MAX_TURNS, ManagedCheckoutRefreshRefusedError };
 export type { WorkerStateSensor, SyncedPlan, BoundaryCheckpointRestore, AddedTestsAtHead, PrHeadGateway, OwnershipVerdict, RemotePresenceProbeFailure, FallbackPushCause, PollDeps, PrOpenHandoffDeclineReason, ExternalWaitFreshness, CiGateOutcome, ReviewRunResult, FixRungOutcome, LiveHeadResult, WorktreeSnapshot, FixRebaseMergeFacts, FixRoundCommit, ReadFixRoundCommits, WorkerErrorVerdict, NoPrVerdict, AlreadySatisfiedClaim, AlreadySatisfiedRefusal, AlreadySatisfiedResolution, AlreadySatisfiedVerdict, ReconArtifact, ProbeKeyInputs, ProbeProof, ProbeVerdictCache, RunTaskContext, ManagedCheckoutRefresh, SourceSizeGatePostureResult, RunErrorCause, CensusPushRefusal, CensusChildResult, CensusChildRunner, FixRoundPushReceipt, CoveragePrecheck, CoverageRunResult, CoveragePrecheckPorts, CensusPushRungOutcome, MaterializationErrorClass, MaterializationFailure, WorkerEditCommit, RequiredCompanion, PublishAbandonedFixOwnerAheadDeps };
 import { newPublicTaskRecords, readCatalogNewTasksRow } from "./cli/commands/lint-plan.js";
-import { daemonCommand as daemonCommandFromModule, daemonMain } from "./daemon-main.js";
+import { daemonCommand as daemonCommandFromModule, } from "./daemon-main.js";
 import { daemonTargetCheckoutRoot, readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync, GARDEN_OPS_CACHE_FLAG, type DaemonCommandHost, type GardenBuildContext } from "./cli/commands/daemon.js";
-import { GH_CHECK_IDENTITY_UNREADABLE, ledgerCompactionNothingCompacted, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW, type DispatchObservationContext } from "./lib/daemon.js";
+import { daemonBoot, GH_CHECK_IDENTITY_UNREADABLE, ledgerCompactionNothingCompacted, installDaemonAlertPoll, learnedSweepBound, runDaemonAlertPoll, SWEEP_BOUND_WINDOW, type DispatchObservationContext } from "./lib/daemon.js";
 import { describeProcessCwdProbe, pathIsAtOrBelow, readBoundedProcessCwdCensus as readProcessCwdCensus, type ProcessCwdCensus, type ProcessCwdCensusDeps, type UnreadableCwdDetail } from "./lib/process-cwd-census.js";
 export type { ProcessCwdCensus, ProcessCwdCensusDeps } from "./lib/process-cwd-census.js";
 export { readPushedRunBranchesOutput, readPushedRunBranchesOutputAsync };
@@ -206,6 +206,7 @@ import { APPROVE_PUBLIC_REPLAY_FLAG, APPROVE_WORKING_TREE_REPLAY_FLAG, approveIn
 import { fileEfficiencyVia, fileMeasuredShardVia, runEfficiencyGardener } from "./lib/efficiency-gardener.js";
 import { cpuHistory, runCpuWaste } from "./lib/cpu-waste.js";
 import { gitMemoryHistory, memoryShard, runMemoryWaste } from "./lib/memory-waste.js";
+import { runScriptWaste, scriptShard } from "./lib/script-waste.js";
 import { inboxGardenerMode, inboxRetirementContext } from "./lib/inbox-retirement.js";
 import { createHandWorktree, defaultHandWorktreeParent, renderHandWorktree } from "./lib/hand-worktree.js";
 import { handShipArgs, runHandShip, stopHandShip, waitForHandShipStop, withHandShipRun } from "./lib/hand-ship.js";
@@ -261,7 +262,7 @@ import { realFixRoundReapplyPorts, reapplyFixRoundOnMovedTip, type FixRoundReapp
 import { productionDispatchBreakJudge, jobRerunRefusal,
   type JobRequeueOutcome } from "./lib/sweep.js";
 import { fetchPrDiffFilesViaGh } from "./lib/pr-diff-files.js";
-import { DEFAULT_GH_CALL_TIMEOUT_MS, requireGhVersion, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
+import { DEFAULT_GH_CALL_TIMEOUT_MS, requireGhVersion, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withDaemonGhTransportFloor, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
 import { installGithubCredentialMissingSink, resolveGithubCredential } from "./lib/github-credential.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createScanner, SyntaxKind } from "./lib/typescript-scanner.js";
@@ -1443,7 +1444,7 @@ import { previewPlanTaskMigration } from "./lib/plan-task-migration.js";
 import { movePlanTask } from "./lib/plan-task-move.js";
 import { PR_TERMINAL_STEP, RISK_STOP_DROP_STEP, terminalBlockerHistory } from "./lib/ledger-carry.js";
 import { blockerClearedRow, blockerEpisodes } from "./lib/pr-blocker.js";
-import { auditLedgerUnion, ledgerLineDigests, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
+import { auditLedgerUnion, ledgerLineDigests, createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, installLedgerArchiveTruncationSink, installLedgerRotationReadSink, LEDGER_ROTATION_READS_STEP, ledgerRowsFor, ledgerStepsSeen, listedLedgerFiles, readLedgerUnionRawLinesAsync, readLedgerUnionRecords, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, readValidatedRotationDigest, realLedgerFs, type LedgerUnionRecordRead } from "./lib/ledger-union.js";
 // W1-T2888: report-commands.ts imports meaningOfStep for ledgerGrepCommand.
 import { escalateRepeatingRules, ruleEfficacyReport, type RuleSignature } from "./lib/rule-efficacy.js";
 import {
@@ -3367,7 +3368,7 @@ import {
 import { materializeWorkerHome, perRunWorkerHomeDir, sweepStaleWorkerHomesAsync, workerClaudeStoreEnv, workerKeychainPaths, type ClaudeCredentialSeedEvent } from "./lib/worker-home.js";
 import { claudeSignInUsageSinks } from "./lib/claude-sign-in-alarm.js";
 import { FIX_CASH_TOOLS, FIX_WORKER_TOOLS, FIX_WORKER_TOOLS_HARNESS_COMMITS } from "./lib/fix-fence.js";
-import { acquireDrainLock, defaultIsPidAlive, DrainLockError, readDrainLock, type DrainLockHandle } from "./lib/drain-lock.js";
+import { acquireDrainLock, defaultIsPidAlive, DrainLockError, readDrainLock, type DrainLockHandle, type DrainLockInfo } from "./lib/drain-lock.js";
 import { asyncGit, checkCliFreshness, checkReviewerCodeFreshnessAsync, checkServiceFreshness, checkServiceFreshnessAsync, daemonFreshnessFromService, reviewerGit, testRunnerOnItsOwnCheckout, type ReviewerCodeFreshness, type SelfSyncDeps } from "./lib/self-sync.js";
 import { daemonClosureGit, daemonProcessClosure, daemonProcessEntry, withDaemonClosure, type ClosureGit } from "./lib/daemon-closure.js";
 import { LIVE_EDIT_TREES, runLiveEditLadder, type LiveEditLadderWiring, type LiveEditTree } from "./lib/live-edit-ladder.js";
@@ -27236,6 +27237,12 @@ export function buildRegisteredGarden(name: CommandGardenName, ctx: GardenBuildC
       };
       const taskOpen = (task: Task) => task.retirement === undefined && task.status !== "done" && task.status !== "merged";
       const fileMemory = fileMeasuredShardVia(workspace, mint, machineSplitChildJudge(risk), log, stateDir, "memory");
+      const fileScript = fileMeasuredShardVia(workspace, mint, machineSplitChildJudge(risk), log, stateDir, "script");
+      const tasksByOrigin = async (prefix: string) => new Map([
+        ...stagedTaskFileOrigins(config.root).map((s) => [s.origin, { id: s.relPath, state: "open" as const }] as const),
+        ...(await bothPlans()).flatMap((task) => task.origin?.startsWith(prefix)
+          ? [[task.origin, { id: task.id, state: taskOpen(task) ? "open" as const : task.retirement === undefined ? "closed" as const : "withdrawn" as const }] as const] : []),
+      ]);
       const efficiency = () => runEfficiencyGardener({
         stateDir, log, file: fileEfficiencyVia(workspace, mint, machineSplitChildJudge(risk), log, stateDir),
         planOrigins: async () => {
@@ -27251,13 +27258,14 @@ export function buildRegisteredGarden(name: CommandGardenName, ctx: GardenBuildC
         await efficiency();
         await runMemoryWaste({
           stateDir, log, escalate: raiseDuplicate, history: gitMemoryHistory(repoRoot, async () => (await bothPlans()).filter(taskOpen)), file: (finding) => fileMemory((root) => memoryShard(finding, root)),
-          tasks: async () => new Map([
-            ...stagedTaskFileOrigins(config.root).map((s) => [s.origin, { id: s.relPath, state: "open" as const }] as const),
-            ...(await bothPlans()).flatMap((task) => task.origin?.startsWith("memory:")
-              ? [[task.origin, { id: task.id, state: taskOpen(task) ? "open" as const : task.retirement === undefined ? "closed" as const : "withdrawn" as const }] as const] : []),
-          ]),
+          tasks: () => tasksByOrigin("memory:"),
         });
         await runCpuWaste({ stateDir, log, ...cpuHistory(gitMemoryHistory(repoRoot, async () => []), { repo: `${owner}/${repo}`, tasks: async () => (await bothPlans()).filter(taskOpen), github: ghJsonAsync }) });
+        await runScriptWaste({
+          stateDir, repo, log, escalate: raiseDuplicate, tasks: () => tasksByOrigin("script:"), file: (finding) => fileScript((root) => scriptShard(finding, root)),
+          catalog: () => ({ scripts: (JSON.parse(readFileSync(join(repoRoot, "package.json"), "utf8")) as { scripts?: Record<string, string> }).scripts ?? {},
+            verbs: Object.fromEntries(COMMANDS.map(({ name, syntax }) => [name, syntax])) }),
+        });
       };
     }
     // W1-T9925: the queue judge re-ranks queued tasks by measured cost of delay through its own reviewed plan PR.
@@ -28052,7 +28060,77 @@ export async function daemonCommand(
   rest: string[],
   deps: Parameters<typeof daemonCommandFromModule>[1] = {},
 ): Promise<number> {
+  deps = withPriorExitRow(deps);
   return daemonCommandFromModule(rest, deps, daemonCommandHost());
+}
+
+/** W1-T8176: what `state/drain.lock` held when this process started, before it could take the lock itself. `reclaimed` is
+ * null when the holder was alive then (a standby's predecessor) or the lock was unreadable: how it ended was not seen. */
+function drainLockAtStart(config: Pick<Config, "root"> | undefined): { reclaimed: boolean | null; holder?: DrainLockInfo } {
+  try {
+    const holder = readDrainLock(join((config ?? loadConfig()).root, "state", "drain.lock"));
+    if (!holder) return { reclaimed: false };
+    return { reclaimed: isHolderStale(holder, { isPidAlive: defaultIsPidAlive }) ? true : null, holder };
+  } catch (error) {
+    // The command itself loads the same config next and reports the failure to the operator.
+    void error;
+    return { reclaimed: null };
+  }
+}
+
+/** W1-T8176: the daemon deps whose boot first ledgers how an unexplained earlier daemon ended. */
+function withPriorExitRow(deps: NonNullable<Parameters<typeof daemonCommandFromModule>[1]>): typeof deps {
+  const drainLock = drainLockAtStart(deps.config);
+  const boot = deps.daemonBoot ?? daemonBoot;
+  return {
+    ...deps,
+    daemonBoot: async (...args) => {
+      const priorBoots = args[5]?.priorBoots() ?? [];
+      await ledgerUnrecordedPriorExit({ stateDir: join((deps.config ?? loadConfig()).root, "state"), priorBoots, drainLock, log: args[0] });
+      return boot(...args);
+    },
+  };
+}
+
+/** W1-T8176: one `daemon.prior_exit_unrecorded` row when the newest earlier daemon ran on this host and wrote no
+ * `daemon.summary`. It reads only the rows since that boot, whose time the crash-loop check already holds, and it runs
+ * before this boot's own `daemon.boot` row, so each such generation is reported once. Never throws: a boot goes on. */
+export async function ledgerUnrecordedPriorExit(i: {
+  stateDir: string;
+  priorBoots: readonly string[];
+  drainLock: { reclaimed: boolean | null; holder?: DrainLockInfo };
+  log: (step: string, extra?: Record<string, unknown>) => void;
+  localHost?: string;
+}): Promise<void> {
+  const bootTimes = i.priorBoots.map((ts) => Date.parse(ts)).filter(Number.isFinite);
+  if (bootTimes.length === 0) return;
+  const writerOf = (row: Record<string, unknown>): string => `${String(row.run_id)} ${String(row.actor_pid)}`;
+  const lastRowTs = new Map<string, string>();
+  const summarised = new Set<unknown>();
+  const unread: string[] = [];
+  const onUnread = (path: string): void => { unread.push(path); };
+  try {
+    const boots = await readLedgerUnionRecords(i.stateDir, {
+      sinceTs: fixedClock(bootTimes.reduce((a, b) => Math.max(a, b))).iso(),
+      onUnreadArchive: onUnread, onUnreadLive: onUnread, onUnreadDirectory: onUnread,
+      // Keep only the boot row: a generation's other rows are needed for their time alone.
+      where: (row) => {
+        if (row.step === "daemon.summary") summarised.add(row.run_id);
+        const ts = String(row.ts);
+        if (ts > (lastRowTs.get(writerOf(row)) ?? "")) lastRowTs.set(writerOf(row), ts);
+        return row.step === "daemon.boot";
+      },
+    });
+    if (unread.length > 0) throw new Error(`the ledger rows since the earlier boot could not all be read: ${unread.join(", ")}`);
+    const prior = boots.filter((row) => sameHost(row.host, i.localHost ?? hostname())).at(-1);
+    if (!prior || summarised.has(prior.run_id)) return;
+    i.log("daemon.prior_exit_unrecorded", {
+      prior_run_id: prior.run_id, prior_pid: prior.actor_pid ?? null, prior_boot_ts: prior.ts, last_row_ts: lastRowTs.get(writerOf(prior)),
+      drain_lock_reclaimed: i.drainLock.reclaimed, drain_lock_holder_pid: i.drainLock.holder?.pid ?? null,
+    });
+  } catch (error) {
+    i.log("daemon.prior_exit_unrecorded", { error: String((error as Error)?.message ?? error) });
+  }
 }
 
 /** W1-T9089: the daemon wiring's answer to a failing run-child contract. With the in-process restart path retired, `auto`
@@ -43497,7 +43575,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
     "daemon",
     async (rest) => {
       await loadHeavyVerb("daemon");
-      return await daemonMain(rest, daemonCommandHost);
+      return await withDaemonGhTransportFloor(() => daemonCommand(rest));
     },
   ],
   ["daemon-plist", async (rest) => await daemonPlistCommand(rest)],

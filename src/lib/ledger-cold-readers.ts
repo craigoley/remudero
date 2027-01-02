@@ -236,6 +236,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     "src/lib/routing-policy-estimate.ts": "recordRoutingPolicyEstimates",
     "src/lib/rule-efficacy.ts": "ledgerUnion",
     "src/lib/run-child.ts": "settleRunChildBacklog",
+    "src/lib/script-waste.ts": "buildRows",
     "src/lib/selector-shadow-gardener.ts": "readSelectorShadowObservations",
     "src/lib/serve-policy-convergence.ts": "serveImageSwapFirstSeenMsFromLedger",
     "src/lib/shared-run-failure.ts": "escalateSharedRunFailure",

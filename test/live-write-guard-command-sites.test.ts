@@ -129,10 +129,10 @@ function fakeWorker(text: string): WorkerResult {
 }
 
 function makeOrigin(feedbackId?: string): string {
-  const bare = mkdtempSync(join(tmpdir(), "cmdsite-origin-"));
+  const bare = mkdtempSync(join(tmpdir(), "rmd-cmdsite-origin-"));
   execFileSync("git", ["init", "--quiet", "--bare", "-b", "main", bare], { encoding: "utf8", env: GIT_ENV });
   appendFileSync(allowedOrigins, `${bare}\n`);
-  const seed = mkdtempSync(join(tmpdir(), "cmdsite-seed-"));
+  const seed = mkdtempSync(join(tmpdir(), "rmd-cmdsite-seed-"));
   execFileSync("git", ["init", "--quiet", "-b", "main", seed], { encoding: "utf8", env: GIT_ENV });
   mkdirSync(join(seed, "plan", "tasks.d"), { recursive: true });
   mkdirSync(join(seed, "plan", "feedback"), { recursive: true });
@@ -299,9 +299,9 @@ async function withHarness(
   shimOpts?: (configRoot: string) => Parameters<typeof writeGhShim>[2],
 ): Promise<Array<Record<string, unknown>>> {
   const bare = makeOrigin(feedbackId);
-  const home = mkdtempSync(join(tmpdir(), "cmdsite-home-"));
-  const configRoot = mkdtempSync(join(tmpdir(), "cmdsite-root-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "cmdsite-shim-"));
+  const home = mkdtempSync(join(tmpdir(), "rmd-cmdsite-home-"));
+  const configRoot = mkdtempSync(join(tmpdir(), "rmd-cmdsite-root-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-cmdsite-shim-"));
   const savedHome = process.env.HOME;
   const savedPath = process.env.PATH;
   const savedBranch = process.env.RMD_SHIM_BRANCH;
@@ -458,9 +458,9 @@ test("GUARDED SITE plan push: the run reaches planCommand's gitPushRunBranch", a
 // gateway (every other approve test does inject one, which replaces this code entirely).
 test("GUARDED SITE approve push and pr-create: the REAL un-injected gateway reaches both guarded lines through its private hook", async () => {
   const bare = makeOrigin(undefined);
-  const home = mkdtempSync(join(tmpdir(), "cmdsite-apphome-"));
-  const root = mkdtempSync(join(tmpdir(), "cmdsite-approot-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "cmdsite-appshim-"));
+  const home = mkdtempSync(join(tmpdir(), "rmd-cmdsite-apphome-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-cmdsite-approot-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-cmdsite-appshim-"));
   const owned = [bare, home, root, shimDir];
   const savedHome = process.env.HOME;
   const savedPath = process.env.PATH;
@@ -520,7 +520,7 @@ test("GUARDED SITE approve push and pr-create: the REAL un-injected gateway reac
     assert.match(refs, /run-/, `the ratification branch reached the origin; refs=${JSON.stringify(refs)}`);
     // The placeholder was really minted+reserved (not left as-is) — the pushed branch's plan
     // carries a concrete W1-Tnnn id, never the NEW-1 placeholder it started from.
-    const clone = mkdtempSync(join(tmpdir(), "cmdsite-appverify-"));
+    const clone = mkdtempSync(join(tmpdir(), "rmd-cmdsite-appverify-"));
     owned.push(clone);
     execFileSync("git", ["clone", "--quiet", bare, clone], { encoding: "utf8", env: GIT_ENV });
     const branch = refs.split("\n").find((l) => l.startsWith("run-"));
@@ -570,9 +570,9 @@ test("GUARDED SITE approve push and pr-create: the REAL un-injected gateway reac
 // `rmd review` run against a checkout with no matching ref.
 test("GUARDED SITE approve fresh-clone + full drive: ensureRepoDir clones, and the run reaches ci-green + review + the post-arm cleanup", async () => {
   const bare = makeOrigin(undefined);
-  const home = mkdtempSync(join(tmpdir(), "cmdsite-appfullhome-"));
-  const root = mkdtempSync(join(tmpdir(), "cmdsite-appfullroot-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "cmdsite-appfullshim-"));
+  const home = mkdtempSync(join(tmpdir(), "rmd-cmdsite-appfullhome-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-cmdsite-appfullroot-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-cmdsite-appfullshim-"));
   const savedHome = process.env.HOME;
   const savedPath = process.env.PATH;
   try {
@@ -736,9 +736,9 @@ test("W1-T968: rmd approve batch reports a standing prior arm as armed although 
 // branch's own diff) rather than a fresh `createRatificationBranch`.
 test("GUARDED SITE approve resume: findPushedBranch/completeRatificationBranch drive the REAL RESUME gateway", async () => {
   const bare = makeOrigin(undefined);
-  const home = mkdtempSync(join(tmpdir(), "cmdsite-appresumehome-"));
-  const root = mkdtempSync(join(tmpdir(), "cmdsite-appresumeroot-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "cmdsite-appresumeshim-"));
+  const home = mkdtempSync(join(tmpdir(), "rmd-cmdsite-appresumehome-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-cmdsite-appresumeroot-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-cmdsite-appresumeshim-"));
   const savedHome = process.env.HOME;
   const savedPath = process.env.PATH;
   try {
@@ -768,7 +768,7 @@ test("GUARDED SITE approve resume: findPushedBranch/completeRatificationBranch d
     // `priorApproveRunBranch` both route through, so this fixture seeds the branch a real prior
     // run would actually have pushed rather than a hand-written literal that can drift from it.
     const priorBranch = approveRunBranch("APPROVE-P-RESUME-1700000000000");
-    const priorClone = mkdtempSync(join(tmpdir(), "cmdsite-appresumeprior-"));
+    const priorClone = mkdtempSync(join(tmpdir(), "rmd-cmdsite-appresumeprior-"));
     execFileSync("git", ["clone", "--quiet", bare, priorClone], { encoding: "utf8", env: GIT_ENV });
     execFileSync("git", ["-C", priorClone, "checkout", "--quiet", "-b", priorBranch], { encoding: "utf8", env: GIT_ENV });
     appendFileSync(join(priorClone, "plan", "tasks.yaml"), VALID_TASK("W1-T50", "filed by a prior approve run"));
@@ -847,9 +847,9 @@ async function withApproveFullHarness(
   drive: (root: string) => Promise<number | undefined>,
 ): Promise<Array<Record<string, unknown>>> {
   const bare = makeOrigin(undefined);
-  const home = mkdtempSync(join(tmpdir(), "cmdsite-appcleanhome-"));
-  const root = mkdtempSync(join(tmpdir(), "cmdsite-appcleanroot-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "cmdsite-appcleanshim-"));
+  const home = mkdtempSync(join(tmpdir(), "rmd-cmdsite-appcleanhome-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-cmdsite-appcleanroot-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-cmdsite-appcleanshim-"));
   const savedHome = process.env.HOME;
   const savedPath = process.env.PATH;
   try {
@@ -942,9 +942,9 @@ test("GUARDED SITE approve unreadable review diff: the REAL gateway withholds th
 // Offline throughout, same fixture shape as the success test above.
 test("GUARDED SITE approve degraded-mint refusal: the REAL gateway throws before any write and approveCommand cleans up + rethrows", async () => {
   const bare = makeOrigin(undefined);
-  const home = mkdtempSync(join(tmpdir(), "cmdsite-apphome2-"));
-  const root = mkdtempSync(join(tmpdir(), "cmdsite-approot2-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "cmdsite-appshim2-"));
+  const home = mkdtempSync(join(tmpdir(), "rmd-cmdsite-apphome2-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-cmdsite-approot2-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-cmdsite-appshim2-"));
   const savedHome = process.env.HOME;
   const savedPath = process.env.PATH;
   try {
@@ -1023,10 +1023,10 @@ test("GUARDED SITE approve degraded-mint refusal: the REAL gateway throws before
 test("GUARDED SITE sweep fix-rung push: dispatchFix drives runFixRung to its best-effort push with a complete CI refusal receipt", async () => {
   const TASK = "W1-TSWEEP";
   const branch = `run-${TASK}-1785100000003`;
-  const bare = mkdtempSync(join(tmpdir(), "sweepfix-origin-"));
+  const bare = mkdtempSync(join(tmpdir(), "rmd-sweepfix-origin-"));
   execFileSync("git", ["init", "--quiet", "--bare", "-b", "main", bare], { encoding: "utf8", env: GIT_ENV });
   appendFileSync(allowedOrigins, `${bare}\n`);
-  const seed = mkdtempSync(join(tmpdir(), "sweepfix-seed-"));
+  const seed = mkdtempSync(join(tmpdir(), "rmd-sweepfix-seed-"));
   execFileSync("git", ["init", "--quiet", "-b", "main", seed], { encoding: "utf8", env: GIT_ENV });
   writeFileSync(join(seed, "README.md"), "seed\n");
   git(seed, "add", "-A");
@@ -1041,8 +1041,8 @@ test("GUARDED SITE sweep fix-rung push: dispatchFix drives runFixRung to its bes
   const headSha = git(seed, "rev-parse", "HEAD").trim();
   rmSync(seed, { recursive: true, force: true });
 
-  const root = mkdtempSync(join(tmpdir(), "sweepfix-root-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "sweepfix-shim-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-sweepfix-root-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-sweepfix-shim-"));
   const savedPath = process.env.PATH;
   try {
     const repoDir = join(root, "repos", "sandboxrepo");
@@ -1158,7 +1158,7 @@ function recordingGhShim(dir: string, logPath: string): void {
 }
 
 test("W1-T921: a sweep close does not delete the head branch", () => {
-  const root = mkdtempSync(join(tmpdir(), "w1t921-close-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-w1t921-close-"));
   const captured: string[][] = [];
   try {
     const effects = buildSweepEffects({
@@ -1209,9 +1209,9 @@ test("W1-T921: a sweep close does not delete the head branch", () => {
 // same "not on any branch" failure reaches `armAuto` from the same detached daemon checkout.
 
 test("arm merge: the head ref is absent after a merge with no local delete", () => {
-  const bare = mkdtempSync(join(tmpdir(), "w1t1050-mergeref-origin-"));
-  const seed = mkdtempSync(join(tmpdir(), "w1t1050-mergeref-seed-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "w1t1050-mergeref-shim-"));
+  const bare = mkdtempSync(join(tmpdir(), "rmd-w1t1050-mergeref-origin-"));
+  const seed = mkdtempSync(join(tmpdir(), "rmd-w1t1050-mergeref-seed-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-w1t1050-mergeref-shim-"));
   const savedPath = process.env.PATH;
   try {
     execFileSync("git", ["init", "--quiet", "--bare", "-b", "main", bare], { encoding: "utf8", env: GIT_ENV });
@@ -1268,8 +1268,8 @@ test("arm merge: the head ref is absent after a merge with no local delete", () 
 });
 
 test("arm merge: an immediate merge from a detached HEAD does not ask for a current branch", () => {
-  const repo = mkdtempSync(join(tmpdir(), "w1t1050-detached-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "w1t1050-detached-shim-"));
+  const repo = mkdtempSync(join(tmpdir(), "rmd-w1t1050-detached-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-w1t1050-detached-shim-"));
   const holdLedger = emptyHoldLedger();
   const savedPath = process.env.PATH;
   const savedCwd = process.cwd();
@@ -1323,7 +1323,7 @@ test("arm merge: an immediate merge from a detached HEAD does not ask for a curr
 });
 
 test("arm merge: the auto arm no longer asks the local git for a branch it does not have", () => {
-  const shimDir = mkdtempSync(join(tmpdir(), "w1t1111-auto-shim-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-w1t1111-auto-shim-"));
   const logPath = join(shimDir, "argv.log");
   const holdLedger = emptyHoldLedger();
   const savedPath = process.env.PATH;
@@ -1353,8 +1353,8 @@ test("arm merge: the auto arm no longer asks the local git for a branch it does 
 });
 
 test("arm merge: an auto arm from a detached HEAD does not ask for a current branch", () => {
-  const repo = mkdtempSync(join(tmpdir(), "w1t1111-detached-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "w1t1111-detached-shim-"));
+  const repo = mkdtempSync(join(tmpdir(), "rmd-w1t1111-detached-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-w1t1111-detached-shim-"));
   const holdLedger = emptyHoldLedger();
   const savedPath = process.env.PATH;
   const savedCwd = process.cwd();
@@ -1408,7 +1408,7 @@ test("arm merge: an auto arm from a detached HEAD does not ask for a current bra
 });
 
 test("arm merge: both immediate call sites drop the local branch delete", () => {
-  const shimDir = mkdtempSync(join(tmpdir(), "w1t1050-both-shim-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-w1t1050-both-shim-"));
   const logPath = join(shimDir, "argv.log");
   const holdLedger = emptyHoldLedger();
   const savedPath = process.env.PATH;
@@ -1496,7 +1496,7 @@ test("arm merge: a cleanup failure after a landed merge is not reported as a fai
 });
 
 test("W1-T921: the close argv is pinned against silent reinstatement", () => {
-  const root = mkdtempSync(join(tmpdir(), "w1t921-pin-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-w1t921-pin-"));
   const captured: string[][] = [];
   try {
     const effects = buildSweepEffects({
@@ -1541,8 +1541,8 @@ test("W1-T921: the close argv is pinned against silent reinstatement", () => {
 // its own seam, so the default and its catch arm never run). This one takes the default and really
 // shells out, against a recording `gh` shim on PATH rather than the live one.
 test("W1-T921: the default close runner really shells out and still omits the flag", () => {
-  const root = mkdtempSync(join(tmpdir(), "w1t921-default-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "w1t921-default-shim-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-w1t921-default-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-w1t921-default-shim-"));
   const logPath = join(shimDir, "argv.log");
   const savedPath = process.env.PATH;
   try {

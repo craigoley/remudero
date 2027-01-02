@@ -402,7 +402,7 @@ test("decideTriage: any file outside plan/ fails loud regardless of verdict (the
 // ── assertProposedPlanLoads (the W1-T236 triple-mint id-collision guard) ─────
 
 test("assertProposedPlanLoads: a minted id already owned by a tasks.d shard throws PlanError NAMING the duplicate — refused pre-push", () => {
-  const root = mkdtempSync(join(tmpdir(), "triage-idguard-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-triage-idguard-"));
   try {
     mkdirSync(join(root, "plan", "tasks.d"), { recursive: true });
     writeFileSync(
@@ -420,7 +420,7 @@ test("assertProposedPlanLoads: a minted id already owned by a tasks.d shard thro
 });
 
 test("assertProposedPlanLoads: a collision-free proposal loads clean — the guard adds no false refusal", () => {
-  const root = mkdtempSync(join(tmpdir(), "triage-idguard-ok-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-triage-idguard-ok-"));
   try {
     mkdirSync(join(root, "plan"), { recursive: true });
     writeFileSync(
@@ -1003,9 +1003,9 @@ const T348_SUMMARY_PAYLOAD = {
 test("W1-T348: a triage PROPOSE writes a validated decisionSummary onto the feedback entry it proposes from", async () => {
   const feedbackId = `fb-t348-propose-${Date.now()}`;
 
-  const bare = mkdtempSync(join(tmpdir(), "t348-origin-"));
+  const bare = mkdtempSync(join(tmpdir(), "rmd-t348-origin-"));
   execFileSync("git", ["init", "--quiet", "--bare", "-b", "main", bare], { encoding: "utf8", env: T348_GIT_ENV });
-  const seed = mkdtempSync(join(tmpdir(), "t348-seed-"));
+  const seed = mkdtempSync(join(tmpdir(), "rmd-t348-seed-"));
   execFileSync("git", ["init", "--quiet", "-b", "main", seed], { encoding: "utf8", env: T348_GIT_ENV });
   mkdirSync(join(seed, "plan", "tasks.d"), { recursive: true });
   mkdirSync(join(seed, "plan", "feedback"), { recursive: true });
@@ -1028,9 +1028,9 @@ test("W1-T348: a triage PROPOSE writes a validated decisionSummary onto the feed
   execFileSync("git", ["-C", seed, "push", "--quiet", "origin", "main"], { encoding: "utf8", env: T348_GIT_ENV });
   rmSync(seed, { recursive: true, force: true });
 
-  const home = mkdtempSync(join(tmpdir(), "t348-home-"));
-  const configRoot = mkdtempSync(join(tmpdir(), "t348-root-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "t348-ghshim-"));
+  const home = mkdtempSync(join(tmpdir(), "rmd-t348-home-"));
+  const configRoot = mkdtempSync(join(tmpdir(), "rmd-t348-root-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-t348-ghshim-"));
   const savedHome = process.env.HOME;
   const savedPath = process.env.PATH;
   try {
@@ -1137,9 +1137,9 @@ test("W1-T348: a triage PROPOSE writes a validated decisionSummary onto the feed
 test("W1-T348: a THROWING decision-summary rung still writes the `proposed` transition — fail-open, summary: null, never blocks the proposal", async () => {
   const feedbackId = `fb-t348-failopen-${Date.now()}`;
 
-  const bare = mkdtempSync(join(tmpdir(), "t348-origin-"));
+  const bare = mkdtempSync(join(tmpdir(), "rmd-t348-origin-"));
   execFileSync("git", ["init", "--quiet", "--bare", "-b", "main", bare], { encoding: "utf8", env: T348_GIT_ENV });
-  const seed = mkdtempSync(join(tmpdir(), "t348-seed-"));
+  const seed = mkdtempSync(join(tmpdir(), "rmd-t348-seed-"));
   execFileSync("git", ["init", "--quiet", "-b", "main", seed], { encoding: "utf8", env: T348_GIT_ENV });
   mkdirSync(join(seed, "plan", "tasks.d"), { recursive: true });
   mkdirSync(join(seed, "plan", "feedback"), { recursive: true });
@@ -1162,9 +1162,9 @@ test("W1-T348: a THROWING decision-summary rung still writes the `proposed` tran
   execFileSync("git", ["-C", seed, "push", "--quiet", "origin", "main"], { encoding: "utf8", env: T348_GIT_ENV });
   rmSync(seed, { recursive: true, force: true });
 
-  const home = mkdtempSync(join(tmpdir(), "t348-home-"));
-  const configRoot = mkdtempSync(join(tmpdir(), "t348-root-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "t348-ghshim-"));
+  const home = mkdtempSync(join(tmpdir(), "rmd-t348-home-"));
+  const configRoot = mkdtempSync(join(tmpdir(), "rmd-t348-root-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-t348-ghshim-"));
   const savedHome = process.env.HOME;
   const savedPath = process.env.PATH;
   try {
@@ -1274,9 +1274,9 @@ test("W1-T348: a THROWING decision-summary rung still writes the `proposed` tran
 test("W1-T348: a triage GRILL opens its needs-human issue WITH a validated decisionSummary in the body", async () => {
   const feedbackId = `fb-t348-grill-${Date.now()}`;
 
-  const bare = mkdtempSync(join(tmpdir(), "t348g-origin-"));
+  const bare = mkdtempSync(join(tmpdir(), "rmd-t348g-origin-"));
   execFileSync("git", ["init", "--quiet", "--bare", "-b", "main", bare], { encoding: "utf8", env: T348_GIT_ENV });
-  const seed = mkdtempSync(join(tmpdir(), "t348g-seed-"));
+  const seed = mkdtempSync(join(tmpdir(), "rmd-t348g-seed-"));
   execFileSync("git", ["init", "--quiet", "-b", "main", seed], { encoding: "utf8", env: T348_GIT_ENV });
   mkdirSync(join(seed, "plan", "tasks.d"), { recursive: true });
   mkdirSync(join(seed, "plan", "feedback"), { recursive: true });
@@ -1299,9 +1299,9 @@ test("W1-T348: a triage GRILL opens its needs-human issue WITH a validated decis
   execFileSync("git", ["-C", seed, "push", "--quiet", "origin", "main"], { encoding: "utf8", env: T348_GIT_ENV });
   rmSync(seed, { recursive: true, force: true });
 
-  const home = mkdtempSync(join(tmpdir(), "t348g-home-"));
-  const configRoot = mkdtempSync(join(tmpdir(), "t348g-root-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "t348g-ghshim-"));
+  const home = mkdtempSync(join(tmpdir(), "rmd-t348g-home-"));
+  const configRoot = mkdtempSync(join(tmpdir(), "rmd-t348g-root-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-t348g-ghshim-"));
   const argvLog = join(shimDir, "argv.txt");
   const savedHome = process.env.HOME;
   const savedPath = process.env.PATH;
@@ -1404,9 +1404,9 @@ test("W1-T348: a triage GRILL opens its needs-human issue WITH a validated decis
 test("W1-T2205: a triage GRILL driven through the FAITHFUL overlapping fixture (blocks: [text], not blocks: []) still opens its needs-human issue WITH a validated decisionSummary — the join no longer inflates two real options into four", async () => {
   const feedbackId = `fb-w1t2205-grill-${Date.now()}`;
 
-  const bare = mkdtempSync(join(tmpdir(), "w1t2205g-origin-"));
+  const bare = mkdtempSync(join(tmpdir(), "rmd-w1t2205g-origin-"));
   execFileSync("git", ["init", "--quiet", "--bare", "-b", "main", bare], { encoding: "utf8", env: T348_GIT_ENV });
-  const seed = mkdtempSync(join(tmpdir(), "w1t2205g-seed-"));
+  const seed = mkdtempSync(join(tmpdir(), "rmd-w1t2205g-seed-"));
   execFileSync("git", ["init", "--quiet", "-b", "main", seed], { encoding: "utf8", env: T348_GIT_ENV });
   mkdirSync(join(seed, "plan", "tasks.d"), { recursive: true });
   mkdirSync(join(seed, "plan", "feedback"), { recursive: true });
@@ -1425,9 +1425,9 @@ test("W1-T2205: a triage GRILL driven through the FAITHFUL overlapping fixture (
   execFileSync("git", ["-C", seed, "push", "--quiet", "origin", "main"], { encoding: "utf8", env: T348_GIT_ENV });
   rmSync(seed, { recursive: true, force: true });
 
-  const home = mkdtempSync(join(tmpdir(), "w1t2205g-home-"));
-  const configRoot = mkdtempSync(join(tmpdir(), "w1t2205g-root-"));
-  const shimDir = mkdtempSync(join(tmpdir(), "w1t2205g-ghshim-"));
+  const home = mkdtempSync(join(tmpdir(), "rmd-w1t2205g-home-"));
+  const configRoot = mkdtempSync(join(tmpdir(), "rmd-w1t2205g-root-"));
+  const shimDir = mkdtempSync(join(tmpdir(), "rmd-w1t2205g-ghshim-"));
   const argvLog = join(shimDir, "argv.txt");
   const savedHome = process.env.HOME;
   const savedPath = process.env.PATH;

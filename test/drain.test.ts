@@ -80,7 +80,7 @@ const YAML = `
 `;
 
 function fixturePlan(): Plan {
-  const dir = mkdtempSync(join(tmpdir(), "drain-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-drain-"));
   const f = join(dir, "tasks.yaml");
   writeFileSync(f, YAML);
   return loadPlan(f);
@@ -419,7 +419,7 @@ test("a closed or merged pr still releases its task after the fix", () => {
 });
 
 test("W1-T534: a shorter task id does not match a longer branch", () => {
-  const dir = mkdtempSync(join(tmpdir(), "drain-w1t534-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-drain-w1t534-"));
   const f = join(dir, "tasks.yaml");
   writeFileSync(
     f,
@@ -878,7 +878,7 @@ test("no_runnable: an empty/blocked-out plan stops cleanly", async () => {
 test("PAUSE (drain-and-hold): issued mid-run, the in-flight task still reaches merged; no new spawn follows", async () => {
   const plan = fixturePlan();
   const merged = new Set<string>();
-  const root = mkdtempSync(join(tmpdir(), "fleet-pause-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-fleet-pause-"));
   const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
   const s = await runDrain(
     plan,
@@ -906,7 +906,7 @@ test("PAUSE (drain-and-hold): issued mid-run, the in-flight task still reaches m
 test("STOP: kills within one tick — ledger stop line + no subsequent spawns", async () => {
   const plan = fixturePlan();
   const merged = new Set<string>();
-  const root = mkdtempSync(join(tmpdir(), "fleet-stop-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-fleet-stop-"));
   const lines: Array<{ step: string; extra: Record<string, unknown> }> = [];
   const ran: string[] = [];
   const s = await runDrain(
@@ -934,7 +934,7 @@ test("STOP: kills within one tick — ledger stop line + no subsequent spawns", 
 
 test("STOP set BEFORE a drain even starts: zero tasks attempted (a fresh drain also refuses to spawn)", async () => {
   const plan = fixturePlan();
-  const root = mkdtempSync(join(tmpdir(), "fleet-stop-pre-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-fleet-stop-pre-"));
   requestStop(root, "pre-armed");
   let spawned = 0;
   const s = await runDrain(
@@ -953,7 +953,7 @@ test("STOP set BEFORE a drain even starts: zero tasks attempted (a fresh drain a
 
 test("STOP takes precedence over PAUSE when both flags are set", async () => {
   const plan = fixturePlan();
-  const root = mkdtempSync(join(tmpdir(), "fleet-both-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-fleet-both-"));
   requestPause(root, "b");
   requestStop(root, "a");
   const s = await runDrain(
@@ -1025,7 +1025,7 @@ const CHAIN_ABC = `
 `;
 
 function chainAbcPlan(): Plan {
-  const dir = mkdtempSync(join(tmpdir(), "drain-curated-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-drain-curated-"));
   const f = join(dir, "tasks.yaml");
   writeFileSync(f, CHAIN_ABC);
   return loadPlan(f);
@@ -1280,7 +1280,7 @@ const IDLE_YAML = `- id: ELIGIBLE
 `;
 
 function idlePlan(): Plan {
-  const dir = mkdtempSync(join(tmpdir(), "idle-reasons-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-idle-reasons-"));
   const f = join(dir, "tasks.yaml");
   writeFileSync(f, IDLE_YAML);
   return loadPlan(f);
@@ -1333,7 +1333,7 @@ test("idle reasons: buckets are FIRST-MATCH — a task that is both merged and h
 
 test("idle reasons: the id list is bounded and reports how many it truncated", () => {
   const many = Array.from({ length: 12 }, (_, i) => `- id: H${i}\n  title: h\n  repo: remudero\n  type: implement\n  verify: human\n  depends_on: []\n  status: queued\n`).join("");
-  const dir = mkdtempSync(join(tmpdir(), "idle-cap-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-idle-cap-"));
   const f = join(dir, "tasks.yaml");
   writeFileSync(f, many);
   const plan = loadPlan(f);
@@ -1370,7 +1370,7 @@ test("idle reasons: the signature is stable for an unchanged picture and moves w
 // never a second dispatch-set implementation for the persistent loop.
 
 function twoDisjointFilesPlan(): Plan {
-  const dir = mkdtempSync(join(tmpdir(), "daemon-lanes-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-daemon-lanes-"));
   const f = join(dir, "tasks.yaml");
   writeFileSync(
     f,
@@ -1422,7 +1422,7 @@ test("W1-T343 acceptance: runDaemon at laneCount 2 dispatches two DISJOINT-files
 });
 
 test("W1-T343 acceptance: runDaemon at laneCount 2 NEVER co-batches a file-overlapping pair, or a task declaring NO files at all (fail-closed) — each dispatches on its own later pass instead", async () => {
-  const dir = mkdtempSync(join(tmpdir(), "daemon-lanes-overlap-"));
+  const dir = mkdtempSync(join(tmpdir(), "rmd-daemon-lanes-overlap-"));
   const f = join(dir, "tasks.yaml");
   writeFileSync(
     f,
@@ -1521,9 +1521,9 @@ test("W1-T916: the real dispatch options carry a pushed-branch supplier", async 
   // PRODUCTION construction in `drainCommand` and captures what that passes. Every other test in
   // this file supplies the dep by hand, which is exactly why none of them saw the defect: the
   // predicate was always fine, the argument was never sent.
-  const root = mkdtempSync(join(tmpdir(), "w1t916-supplier-"));
+  const root = mkdtempSync(join(tmpdir(), "rmd-w1t916-supplier-"));
   mkdirSync(join(root, "state"), { recursive: true });
-  const planDir = mkdtempSync(join(tmpdir(), "w1t916-plan-"));
+  const planDir = mkdtempSync(join(tmpdir(), "rmd-w1t916-plan-"));
   const planPath = join(planDir, "tasks.yaml");
   writeFileSync(planPath, "- id: W1-T916F\n  title: a\n  repo: remudero\n  type: implement\n  depends_on: []\n  status: queued\n");
   let captured: DrainDeps | undefined;
