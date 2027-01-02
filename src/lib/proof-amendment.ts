@@ -7,9 +7,9 @@
 // worker may PROPOSE a replacement proof; it is never handed GitHub body, branch, PR-create, or
 // task-edit authority. Every entry is validated against OBSERVED state — byte-identical claim, the
 // old proof is one of the review's own structured stale rows, the replacement parses under the
-// reviewer's grammar, discriminates head from base, and names evidence in the implementation diff
-// rather than the plan shard declaring it. Only then does this write anything, and only replacement
-// `proof:` scalars on a plan-only branch — never `claim:`, never a second amendment for the same
+// reviewer's grammar, passes at head, and discriminates head from base unless it guards an invariant.
+// It cannot name the plan shard declaring it. The plan-only branch carries replacement `proof:` scalars
+// and any newly declared `kind: guard` fields — never `claim:`, never a second amendment for the same
 // identity, and the only touch on the implementation PR itself is the guarded update-branch call
 // after a merged amendment.
 //
@@ -26,6 +26,7 @@ import { dirname, join, relative, resolve, sep } from "node:path";
 import { isDeepStrictEqual } from "node:util";
 import { isMap, isScalar, isSeq, parseDocument } from "yaml";
 import { RmdError } from "./errors.js";
+import { fileStateProofText } from "./file-state-proof.js";
 import { execFileLoopBounded } from "./loop-bounded-child.js";
 import { resolveRepoLayout } from "./repo-layout.js";
 import { RMD_TMP_PREFIX } from "./tmp.js";
@@ -56,6 +57,7 @@ export interface ProofAmendmentProposalEntry {
   readonly claim: string;
   readonly oldProof: string;
   readonly newProof: string;
+  readonly guard?: boolean;
 }
 
 /** The closed grammar a proof-discrimination worker's report uses to propose a replacement — never
@@ -79,8 +81,14 @@ export function parseProofAmendmentProposal(report: string): ProofAmendmentPropo
     const oldMatch = /^\s*old_proof:\s*(\S.*)$/.exec(lines[i + 1] ?? "");
     const newMatch = /^\s*new_proof:\s*(\S.*)$/.exec(lines[i + 2] ?? "");
     if (!oldMatch || !newMatch) break;
-    entries.push({ claim: claimMatch[1].trim(), oldProof: oldMatch[1].trim(), newProof: newMatch[1].trim() });
+    const entry = { claim: claimMatch[1].trim(), oldProof: oldMatch[1].trim(), newProof: newMatch[1].trim() };
     i += 3;
+    if (/^\s*kind:\s*guard\s*$/.test(lines[i] ?? "")) {
+      entries.push({ ...entry, guard: true });
+      i++;
+    } else {
+      entries.push(entry);
+    }
   }
   return entries;
 }
@@ -132,6 +140,7 @@ export type ProofAmendmentRefusalReason =
   | "no-proposal"
   | "duplicate-claim"
   | "claim-not-recognised"
+  | "guard-requires-invariant"
   | "parse-error"
   | "targets-plan-shard"
   | "head-moved"
@@ -221,6 +230,12 @@ export function validateProofAmendmentProposal(
         },
       };
     }
+    if (entry.guard && !entry.claim.startsWith("invariant:")) {
+      return {
+        ok: false,
+        refusal: { reason: "guard-requires-invariant", detail: `a guard requires a claim starting with invariant: ${entry.claim}` },
+      };
+    }
     const parsed = parseWhitelistedProof(entry.newProof);
     if (!parsed) {
       return {
@@ -267,7 +282,7 @@ export function validateProofAmendmentProposal(
         refusal: { reason: "base-unreadable", detail: `replacement could not execute at the merge base: ${entry.newProof}` },
       };
     }
-    if (baseResult === "pass") {
+    if (baseResult === "pass" && !entry.guard) {
       return {
         ok: false,
         refusal: { reason: "not-discriminating", detail: `replacement also passes at the merge base, so it discriminates nothing: ${entry.newProof}` },
@@ -324,13 +339,22 @@ export function rewriteShardProofLine(line: string, oldProof: string, newProof: 
   return `${quoted.head}${scalar}${quoted.tail}`;
 }
 
-/** Replace ONE criterion's `proof:` scalar in raw shard text, touching nothing else — the same
- *  line-scoped discipline as `insertPlanRepairFlag` (sweep.ts), so `criterionFieldTampered`'s
- *  ADD/DEL-of-a-field-line count sees exactly one field change per entry and nothing beside it.
- *  Returns `undefined` when `oldProof`'s exact text is no longer on a line under `claim`'s nearest
- *  preceding `claim:` line — the shard drifted since the evidence was read, and rewriting the wrong
- *  line would misattribute the repair. */
-export function replaceProofScalar(shardText: string, claim: string, oldProof: string, newProof: string): string | undefined {
+function criterionHasKind(lines: readonly string[], proofIdx: number, indent: string): boolean {
+  const kindField = /^(?:kind|"kind"|'kind')\s*:/;
+  const inFields = (line: string) => line.startsWith(indent) || /^\s*(?:#|$)/.test(line);
+  let start = proofIdx;
+  while (start > 0 && inFields(lines[start - 1])) start--;
+  let end = proofIdx + 1;
+  while (end < lines.length && inFields(lines[end])) end++;
+  // The first field can be written on the sequence item's dash line.
+  const firstField = /^\s*-\s+(.*)$/.exec(lines[start - 1] ?? "")?.[1];
+  return kindField.test(firstField ?? "") ||
+    lines.slice(start, end).some((line) => line.startsWith(indent) && kindField.test(line.slice(indent.length)));
+}
+
+/** Replace one criterion's `proof:` scalar and optionally add its missing `kind: guard` field.
+ *  Returns `undefined` if the proof can no longer be matched to its claim or nothing would change. */
+export function replaceProofScalar(shardText: string, claim: string, oldProof: string, newProof: string, guard = false): string | undefined {
   const lines = shardText.split("\n");
   const proofIdx = lines.findIndex((line) => /proof\s*:/.test(line) && shardProofLineCarries(line, oldProof));
   if (proofIdx < 0) return undefined;
@@ -342,9 +366,13 @@ export function replaceProofScalar(shardText: string, claim: string, oldProof: s
     }
   }
   if (!claimMatches) return undefined;
-  const replacedLine = rewriteShardProofLine(lines[proofIdx], oldProof, newProof);
-  if (replacedLine === lines[proofIdx]) return undefined;
+  const proofLine = lines[proofIdx];
+  const replacedLine = rewriteShardProofLine(proofLine, oldProof, newProof);
+  const indent = /^ */.exec(proofLine)![0];
+  const addGuard = guard && !criterionHasKind(lines, proofIdx, indent);
+  if (replacedLine === proofLine && !addGuard) return undefined;
   lines[proofIdx] = replacedLine;
+  if (addGuard) lines.splice(proofIdx + 1, 0, `${indent}kind: guard${proofLine.endsWith("\r") ? "\r" : ""}`);
   return lines.join("\n");
 }
 
@@ -442,6 +470,10 @@ export type ProofAmendmentOutcome =
   | { kind: "branch_update_requested"; ok: boolean; error?: string };
 
 function buildAmendmentCommitMessage(taskId: string, prNumber: number, entries: readonly ProofAmendmentProposalEntry[]): string {
+  if (entries.some((entry) => entry.guard)) {
+    return `fix(plan): amend stale proofs for #${prNumber}\n\n` +
+      `Update ${taskId}'s proof scalars and mark the proposed invariant criteria as regression guards.`;
+  }
   const subject = `repair ${entries.length} stale proof(s) discriminated by #${prNumber}`;
   const extraBody =
     `${taskId}'s shard declared a proof that reads MET without discriminating #${prNumber}'s implementation ` +
@@ -450,16 +482,19 @@ function buildAmendmentCommitMessage(taskId: string, prNumber: number, entries: 
   return `fix(plan): ${subject}\n\n${extraBody}`;
 }
 
-function buildAmendmentTitle(taskId: string, prNumber: number): string {
-  return `fix(plan): repair ${taskId}'s stale proof(s) discriminated by #${prNumber}`;
-}
-
 function buildAmendmentBody(
   taskId: string,
   prNumber: number,
   shardPath: string,
   entries: readonly ProofAmendmentProposalEntry[],
+  shardProof?: string,
 ): string {
+  if (shardProof !== undefined) {
+    const acceptance = renderAcceptanceBlock([{ claim: `${taskId}'s plan shard records the proof amendment`, proof: shardProof }]);
+    return `AUTOMATED PROOF AMENDMENT (W1-T3434): this PR amends stale proofs in ${shardPath} for #${prNumber} ` +
+      `(\`Remudero-Task: ${taskId}\`). The parent validated each replacement at the implementation head and ` +
+      `merge base. The proposed invariant guards can pass at both revisions.\n\n${acceptance}`;
+  }
   const intro =
     `AUTOMATED PROOF AMENDMENT (W1-T3434): #${prNumber} (\`Remudero-Task: ${taskId}\`) read CAPPED — every ` +
     `criterion was met, but ${entries.length} proof(s) below passed identically at the implementation head ` +
@@ -474,6 +509,24 @@ function buildAmendmentBody(
     "Acceptance:",
     ...criteria.map((c) => `- ${c.claim} | ${c.proof}`),
   ].join("\n");
+}
+
+/** The plan-only PR has its own discrimination check. Prove the edited shard there so it can merge
+ *  even when the implementation guard itself already passes in both revisions. */
+function guardAmendmentShardProof(path: string, before: string, after: string): string | undefined {
+  const lineCounts = (text: string) => {
+    const counts = new Map<string, number>();
+    for (const line of text.split(/\r?\n/)) {
+      if (line) counts.set(line, (counts.get(line) ?? 0) + 1);
+    }
+    return counts;
+  };
+  const beforeCounts = lineCounts(before);
+  const added = [...lineCounts(after)].filter(([line, count]) => count > (beforeCounts.get(line) ?? 0));
+  const evidence = added.find(([line]) => /^ +kind: guard$/.test(line)) ?? added[0];
+  if (!evidence) return undefined;
+  const [line, expected] = evidence;
+  return fileStateProofText({ kind: "line-count", path, line, expected });
 }
 
 /** THE PARENT-OWNED EFFECT. Given an implementation PR's observed state, this round's proof-
@@ -525,11 +578,16 @@ export function requestProofAmendment(request: ProofAmendmentRequest, deps: Proo
 
   let text = shard.text;
   for (const entry of validation.validated) {
-    const replaced = replaceProofScalar(text, entry.claim, entry.oldProof, entry.newProof);
+    const replaced = replaceProofScalar(text, entry.claim, entry.oldProof, entry.newProof, entry.guard);
     if (replaced === undefined) {
       return { kind: "refused", reason: "shard-drifted", detail: `shard text no longer carries the exact old proof for: ${entry.claim}` };
     }
     text = replaced;
+  }
+  const hasGuard = validation.validated.some((entry) => entry.guard);
+  const shardProof = hasGuard ? guardAmendmentShardProof(shard.path, shard.text, text) : undefined;
+  if (hasGuard && shardProof === undefined) {
+    return { kind: "refused", reason: "shard-drifted", detail: `cannot prove the guard amendment's change to ${shard.path}` };
   }
 
   const worktreePath = deps.worktreePathFor(request.taskId, request.prNumber);
@@ -540,8 +598,10 @@ export function requestProofAmendment(request: ProofAmendmentRequest, deps: Proo
     const commitSha = deps.gitCommit(worktreePath, buildAmendmentCommitMessage(request.taskId, request.prNumber, validation.validated));
     deps.gitPush(worktreePath, branch, commitSha);
     const created = deps.createPr({
-      title: buildAmendmentTitle(request.taskId, request.prNumber),
-      body: buildAmendmentBody(request.taskId, request.prNumber, shard.path, validation.validated),
+      title: hasGuard
+        ? `fix(plan): amend ${request.taskId}'s stale proofs for #${request.prNumber}`
+        : `fix(plan): repair ${request.taskId}'s stale proof(s) discriminated by #${request.prNumber}`,
+      body: buildAmendmentBody(request.taskId, request.prNumber, shard.path, validation.validated, shardProof),
       head: branch,
       base: "main",
     });

@@ -69,7 +69,7 @@ import { gardenPrState } from "../../lib/gardener.js";
 import { drainedQueuePlanner, findRegisteredProduct, openPullRequestReader, type OpenPullRequestRow, planExpandSpawn, ProductPlanOperationService, refreshProductPlanCheckout, verifyProductPlanCheckout, type ProductPlanOperationOptions } from "../../lib/product-plan-operation.js";
 import { ghProductRepositoryProvider } from "../../lib/product-repository.js";
 import { operatorIdentityFromFile } from "../../lib/operator-identity-file.js";
-import { loadManagedRepos } from "../../lib/managed-repos.js";
+import { loadManagedRepos, loadManagedReposWithSource } from "../../lib/managed-repos.js";
 import type { RunResult } from "../../lib/run-result.js";
 import { runBoundedTargetJob, type BoundedTargetJobPorts, type BoundedTargetJobOutcome, daemonBoot, daemonExitCodeForSummary, resolveFleetControlHold, RESTART_SCORE_LINE, runDaemon, type FleetControlHold, readRestartHistoryLines, RESTART_HISTORY_STEPS, restartHistoryDigests, type BootPhases, type CrashLoopVerdict, type DaemonDeps, type DaemonFreshness, type OpsTaskDispatchRead, type DaemonKick, type DaemonOpts, type DaemonSummary, type SignalDrain, priorUnrecognisedResetStrings, daemonPushTokenSource, receivePackCredentialProbe, type PauseInFlightUnit } from "../../lib/daemon.js";
 import { sweepStrandedReviewWorktreesAsync } from "../../lib/review-worktree-reclaim.js";
@@ -2747,6 +2747,16 @@ export async function daemonCommand(
     // Ruling fb-1784894405468-a4153e: the resolved governor posture, legible each boot.
     headroom_enabled: opts.headroomEnabled,
   });
+  {
+    let fields;
+    try {
+      const { source, repos } = loadManagedReposWithSource(effectiveRepoRoot);
+      fields = { source, repo_count: repos.length };
+    } catch (error) {
+      fields = { source: "unreadable", repo_count: 0, reason: String(error).slice(0, 240) };
+    }
+    log("managed_repos.source", fields);
+  }
   // The contract census precedes adoption and boot sweeps; an unreadable corpus is reported, never counted as empty.
   try {
     log("run_child.boot_census", { ...censusRunDirs(join(config.root, "state")) });

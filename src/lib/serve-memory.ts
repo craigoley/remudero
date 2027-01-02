@@ -47,7 +47,7 @@ import { NOW_VIEW_NAME } from "./now-view.js";
 import { cgroupFreeMemory } from "./serve-supervisor.js";
 import type { RouteHandler } from "./service.js";
 import type { EffectiveViewMode } from "./views.js";
-import type { ChildProcessMemory } from "./worker-heaps.js";
+import type { ChildProcessMemory, WorkerHeapReading } from "./worker-heaps.js";
 
 export { LEGACY_RELIEF_HEADROOM, SERVE_MEMORY_DIP_HEADROOM, SERVE_MEMORY_RELIEVED_STEP, SERVE_MEMORY_SAMPLE_MS, SERVE_MEMORY_STEP };
 export const SERVE_MEMORY_SAMPLE_FAILED_STEP = "serve.memory_sample_failed";
@@ -588,6 +588,40 @@ function memoryDipReading(sample: ServeMemorySample, peaks: Map<number, number>)
   return { lowest, children };
 }
 
+/** A reading the sample did not get; a measured zero stays 0. */
+const UNAVAILABLE = "unavailable";
+
+function heapEvidence(reading: HolderReading | WorkerHeapReading) {
+  const { name, bytes, error } = reading;
+  const used = (reading as WorkerHeapReading).used_bytes;
+  // An errored reading of 0 bytes measured nothing; a non-zero one is the threads that did answer.
+  return { name, bytes: error !== undefined && bytes === 0 ? UNAVAILABLE : bytes, used_bytes: used ?? UNAVAILABLE,
+    ...(error === undefined ? {} : { error }) };
+}
+
+/** W1-T20756: one sample that advanced the relief streak, compacted. Holder sizes are estimates taken before the drop. */
+function reliefEvidence(sampledAt: string, sample: ServeMemorySample, reliefs: readonly MemoryRelief[]) {
+  return {
+    sampled_at: sampledAt,
+    free_bytes: sample.free_bytes ?? UNAVAILABLE,
+    limit_bytes: sample.limit_bytes ?? UNAVAILABLE,
+    rss_bytes: sample.rss_bytes,
+    boot_head_sha: sample.boot_head_sha ?? UNAVAILABLE,
+    uptime_s: sample.uptime_s ?? UNAVAILABLE,
+    worker_heaps: sample.holders.filter((reading) => reading.kind === "worker-heap").map(heapEvidence),
+    child_processes: sample.child_processes?.map((child) => ({
+      name: child.name, pid: child.pid,
+      rss_bytes: child.rss_bytes ?? UNAVAILABLE, peak_rss_bytes: child.peak_rss_bytes ?? UNAVAILABLE,
+      swap_bytes: child.swap_bytes ?? UNAVAILABLE, heaps: child.heaps?.map(heapEvidence) ?? UNAVAILABLE,
+      ...(child.error === undefined ? {} : { error: child.error }),
+    })) ?? UNAVAILABLE,
+    attempted_drops: reliefs.map((relief) => ({
+      holder: relief.holder, tier: relief.tier, estimated_bytes_before_drop: relief.bytes,
+      ...(relief.error === undefined ? {} : { drop_error: relief.error }),
+    })),
+  };
+}
+
 /** What {@link startServeMemoryMonitor} needs: the holders, how to sample them, and where rows go. */
 export interface ServeMemoryMonitorOptions {
   holders: () => readonly MemoryHolder[];
@@ -617,6 +651,7 @@ export function startServeMemoryMonitor(opts: ServeMemoryMonitorOptions): () => 
   const clearTimer = opts.clearInterval ?? clearInterval;
   let streak = 0;
   let escalated = false;
+  let streakEvidence: ReturnType<typeof reliefEvidence>[] = [];
   const peaks = new Map<number, number>();
   let dipFiled = false;
 
@@ -647,7 +682,10 @@ export function startServeMemoryMonitor(opts: ServeMemoryMonitorOptions): () => 
     const message = `serve relieved memory on ${streak} consecutive samples; headroom=${Math.round((sample.headroom ?? 0) * 100)}% of ` +
       `${sample.limit_bytes} bytes, rss=${sample.rss_bytes}; last relief: ${reliefs.map((relief) => `${relief.holder} (${relief.bytes} bytes)`).join(", ")}`;
     try {
-      opts.incident?.(invariantFindingLedgerLine({ ruleId: SERVE_MEMORY_RELIEF_RULE_ID, message, longMs: intervalMs * streak, shortMs: intervalMs }, clock.now()));
+      opts.incident?.({
+        ...invariantFindingLedgerLine({ ruleId: SERVE_MEMORY_RELIEF_RULE_ID, message, longMs: intervalMs * streak, shortMs: intervalMs }, clock.now()),
+        relief_evidence: streakEvidence,
+      });
     } catch (e) {
       log(SERVE_MEMORY_ESCALATION_FAILED_STEP, { reason: String((e as Error)?.message ?? e) });
     }
@@ -675,11 +713,16 @@ export function startServeMemoryMonitor(opts: ServeMemoryMonitorOptions): () => 
     if (sample.headroom === null || sample.headroom >= LEGACY_RELIEF_HEADROOM) {
       streak = 0;
       escalated = false;
+      streakEvidence = [];
       return;
     }
     if (reliefs.length === 0) return;
     streak += 1;
-    if (streak >= escalateAfter && !escalated) escalate(sample, reliefs);
+    if (escalated) return;
+    streakEvidence.push(reliefEvidence(clock.iso(), sample, reliefs));
+    if (streak < escalateAfter) return;
+    escalate(sample, reliefs);
+    streakEvidence = [];
   };
 
   const timer = setTimer(tick, intervalMs);

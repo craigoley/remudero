@@ -93,7 +93,8 @@ async function runGit(dir: string, args: readonly string[], budgetMs: number): P
     return {
       code: typeof failure.code === "number" ? failure.code : -1,
       stdout: failure.stdout ?? "",
-      stderr: failure.stderr || (refused ? `not a git repository with a readable .git entry: ${failure.message}` : failure.message),
+      // When Git itself exits non-zero, only its own words count: Node's "Command failed" line names no object, and arrivedDuringScan read it as a complaint.
+      stderr: failure.stderr || (refused ? `not a git repository with a readable .git entry: ${failure.message}` : typeof failure.code === "number" ? "" : failure.message),
     };
   }
 }

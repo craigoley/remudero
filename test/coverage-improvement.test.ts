@@ -30,6 +30,107 @@ function fixtureLcov(entries: { file: string; brf: number; brh: number }[]): str
   return entries.map((e) => `SF:${e.file}\nBRF:${e.brf}\nBRH:${e.brh}\nend_of_record`).join("\n") + "\n";
 }
 
+test("W1-T20771 criterion 1: head totals are the sums of in-repo BRF and BRH and the percentage follows from them", () => {
+  const baseline = fixtureLcov([{ file: "src/a.ts", brf: 20, brh: 19 }, { file: "../old.ts", brf: 80, brh: 0 }]);
+  const head = fixtureLcov([
+    { file: "src/a.ts", brf: 10, brh: 8 },
+    { file: "scripts/b.mjs", brf: 30, brh: 25 },
+    { file: "../outside.ts", brf: 100, brh: 0 },
+    { file: "/tmp/outside.ts", brf: 100, brh: 100 },
+  ]);
+  const report = coverageImprovement.coverageDeltaReport(baseline, head);
+  assert.deepEqual(report.baseline, { brf: 20, brh: 19, pct: 95 });
+  assert.deepEqual(report.head, { brf: 40, brh: 33, pct: 82.5 });
+  assert.equal(report.tier, "remediate");
+  assert.deepEqual(report.files.map((entry) => entry.file), ["scripts/b.mjs", "src/a.ts"]);
+});
+
+test("W1-T20771 criterion 2: a file whose uncovered branches rise shows a positive delta and a file absent from the baseline counts zero there", () => {
+  const baseline = fixtureLcov([
+    { file: "src/rising.ts", brf: 10, brh: 9 },
+    { file: "src/removed.ts", brf: 8, brh: 5 },
+    { file: "src/improving.ts", brf: 10, brh: 5 },
+  ]);
+  const head = fixtureLcov([
+    { file: "src/rising.ts", brf: 10, brh: 5 },
+    { file: "src/added.ts", brf: 5, brh: 3 },
+    { file: "src/improving.ts", brf: 10, brh: 7 },
+    { file: "scripts/covered.mjs", brf: 2, brh: 2 },
+  ]);
+  assert.deepEqual(coverageImprovement.coverageDeltaReport(baseline, head).files, [
+    { file: "src/rising.ts", baselineUncovered: 1, headUncovered: 5, delta: 4 },
+    { file: "src/added.ts", baselineUncovered: 0, headUncovered: 2, delta: 2 },
+    { file: "scripts/covered.mjs", baselineUncovered: 0, headUncovered: 0, delta: 0 },
+    { file: "src/improving.ts", baselineUncovered: 5, headUncovered: 3, delta: -2 },
+    { file: "src/removed.ts", baselineUncovered: 3, headUncovered: 0, delta: -3 },
+  ]);
+});
+
+test("W1-T20771 criterion 3: files are listed by delta descending and ties are broken by path", () => {
+  const baseline = fixtureLcov([{ file: "src/first.ts", brf: 10, brh: 5 }]);
+  const head = fixtureLcov([
+    { file: "src/z.ts", brf: 10, brh: 8 },
+    { file: "src/first.ts", brf: 10, brh: 6 },
+    { file: "src/largest.ts", brf: 10, brh: 4 },
+    { file: "src/a.ts", brf: 10, brh: 8 },
+  ]);
+  assert.deepEqual(coverageImprovement.coverageDeltaReport(baseline, head).files.map(({ file, delta }) => ({ file, delta })), [
+    { file: "src/largest.ts", delta: 6 },
+    { file: "src/a.ts", delta: 2 },
+    { file: "src/z.ts", delta: 2 },
+    { file: "src/first.ts", delta: -1 },
+  ]);
+});
+
+test("W1-T20771 criterion 4: a head percentage of exactly 90 is reported healthy and 89.99 is reported improve", () => {
+  for (const [brh, pct, tier] of [[9000, 90, "healthy"], [8999, 89.99, "improve"]] as const) {
+    const report = coverageImprovement.coverageDeltaReport("", fixtureLcov([{ file: "src/a.ts", brf: 10000, brh }]));
+    assert.equal(report.head.pct, pct);
+    assert.equal(report.tier, tier);
+    assert.equal(report.tier, classifyImprovementTier(report.head.pct));
+  }
+});
+
+test("W1-T20771 criterion 5: the revision labels are returned exactly as passed, including labels that are not shas", () => {
+  const labels = { baselineRevision: "  release/old: not a sha\n", headRevision: "HEAD~2^{tree} $(never run)" };
+  const report = coverageImprovement.coverageDeltaReport("", "", labels);
+  assert.equal(report.baselineRevision, labels.baselineRevision);
+  assert.equal(report.headRevision, labels.headRevision);
+  const unlabelled = coverageImprovement.coverageDeltaReport("", "");
+  assert.equal(unlabelled.baselineRevision, undefined);
+  assert.equal(unlabelled.headRevision, undefined);
+  assert.deepEqual(coverageImprovement.coverageDeltaReport("", "", { baselineRevision: "", headRevision: "" }), {
+    baselineRevision: "", headRevision: "", baseline: { brf: 0, brh: 0, pct: 100 },
+    head: { brf: 0, brh: 0, pct: 100 }, tier: "healthy", files: [],
+  });
+});
+
+test("W1-T20771 criterion 6: the existing tier cuts still map 90 to healthy, 85 to improve and 84.99 to remediate", () => {
+  for (const [pct, tier] of [[90, "healthy"], [85, "improve"], [84.99, "remediate"]] as const) {
+    assert.equal(classifyImprovementTier(pct), tier);
+    const report = coverageImprovement.coverageDeltaReport("", fixtureLcov([{ file: "src/a.ts", brf: 10000, brh: pct * 100 }]));
+    assert.equal(report.tier, tier);
+  }
+});
+
+test("W1-T20771 criterion 7: parseLcovFileRecords keeps its per-file records for an lcov that mixes in-repo and out-of-repo files", () => {
+  const records = [
+    { file: "src/a.ts", brf: 10, brh: 8 },
+    { file: "scripts/b.mjs", brf: 6, brh: 3 },
+    { file: "src/a.ts", brf: 4, brh: 1 },
+  ];
+  const lcov = fixtureLcov([records[0], { file: "../outside.ts", brf: 100, brh: 0 }, records[1],
+    { file: "/tmp/outside.ts", brf: 50, brh: 0 }, records[2]]);
+  assert.deepEqual(parseLcovFileRecords(lcov), records);
+  const report = coverageImprovement.coverageDeltaReport(lcov, lcov);
+  assert.deepEqual(report.head, { brf: 20, brh: 12, pct: 60 });
+  assert.deepEqual(report.files, [
+    { file: "scripts/b.mjs", baselineUncovered: 3, headUncovered: 3, delta: 0 },
+    { file: "src/a.ts", baselineUncovered: 5, headUncovered: 5, delta: 0 },
+  ]);
+  assert.deepEqual(parseLcovFileRecords(lcov), records);
+});
+
 // ── W1-T470 tier two: name the files, dedupe on the ledger UNION, never a frozen percentage.
 // See src/lib/coverage-improvement.ts's own module doc for the full design rationale. ────────
 
