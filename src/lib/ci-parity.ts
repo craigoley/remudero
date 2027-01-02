@@ -7,7 +7,6 @@ import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
 import { parse as parseYaml } from "yaml";
 
 import { readAffectedSuitesInput, selectAffectedSuites, type AffectedSuitesInput } from "./affected-suites.js";
-import { flagValue } from "./cli-args.js";
 import { defaultPreflightSpawn, spawnFailureDetail, typecheckStep, type PreflightSpawn } from "./commit-message.js";
 import { LEDGER_STEP_FACTS_ENV, ownLedgerStepFacts } from "./ledger-step-facts.js";
 import { CENSUS_POPULATION, isRuleSuitePath, type CensusPopulationMember } from "./rule-suites.js";
@@ -3572,7 +3571,7 @@ export interface PreflightFastDeps {
   stepLog?: PreflightStepLog;
   /** W1-T11818: the light job set. `rule-checks` is not run and `census-precheck` answers its cheap counts only; both stay required in hosted CI. */
   light?: boolean;
-  /** Only the commands are wanted (`rmd preflight --ahead`): the report-only rule-suite line is left to the run itself. */
+  /** Compatibility option for callers that suppressed the former rule-suite shadow line. */
   commandsOnly?: true;
   spawn?: PreflightSpawn;
   /** Test seam — production reads the repo's real package.json. */
@@ -3968,17 +3967,6 @@ export function runPreflightFast(repoRoot: string, deps: PreflightFastDeps = {})
           `${FAST_GATE_CENSUS_REFERENCE_FLOOR_MS}ms, plus the margin); its own result would have PASSed. Refused by a bound ` +
           `derived from this run's own measurements, never by a written constant a growing corpus outgrows. Re-measured ${hostDetail}`,
       });
-    }
-  }
-  if (!consumer && !deps.light && !deps.commandsOnly && (authorStatic || gateSteps.some(({ runner }) => runner === "rule-checks"))) {
-    const base = (authorStatic ? flagValue(process.argv.slice(2), "--from") : undefined) ?? "origin/main";
-    try {
-      const { ruleSuiteShadowLine } = require("../../scripts/record-rule-suite-reads.mjs") as {
-        ruleSuiteShadowLine(root: string, listSuites: () => string[], base: string): string;
-      };
-      console.log(ruleSuiteShadowLine(repoRoot, () => listRuleSuites(repoRoot), base));
-    } catch (error) {
-      console.log(`rule-checks: shadow unavailable: ${String(error).replace(/\s+/g, " ")}`);
     }
   }
   return {

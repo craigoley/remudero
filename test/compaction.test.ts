@@ -136,7 +136,7 @@ test("outputContractLines: the OUTPUT CONTRACT tells the worker to substantiate 
 test("renderAnchorBlock: the hard-constraints tail is BYTE-IDENTICAL to outputContractLines(task.id) — never paraphrased", () => {
   const t = task();
   const anchor = renderAnchorBlock(t, "RUN-1");
-  const contract = outputContractLines(t.id).join("\n");
+  const contract = outputContractLines(t.id, false, "pointer", undefined, t.repo).join("\n");
   assert.equal(anchor.slice(anchor.length - contract.length), contract);
 });
 
@@ -145,7 +145,7 @@ test("renderAnchorBlock: the hard-constraints tail is ALSO byte-identical to the
   const runId = "RUN-7";
   const original = renderImplementPrompt(t, "", runId, "");
   const anchor = renderAnchorBlock(t, runId);
-  const contract = outputContractLines(t.id).join("\n");
+  const contract = outputContractLines(t.id, false, "pointer", undefined, t.repo).join("\n");
   assert.equal(original.slice(original.length - contract.length), contract);
   assert.equal(anchor.slice(anchor.length - contract.length), contract);
 });

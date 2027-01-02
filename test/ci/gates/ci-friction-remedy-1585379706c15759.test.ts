@@ -9,7 +9,7 @@ import { mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { SAVED_EDITS_COUNTS_COMMAND } from "#src/lib/compaction.js";
+import { CHECK_EDITS_COMMAND } from "#src/lib/compaction.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { readGateSummary } from "#src/lib/preopen-gate.js";
 import type { spawnWorker, WorkerResult } from "#src/lib/worker.js";
@@ -23,10 +23,11 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { runUntilPush, STOP_AT_PUSH } from "#test/helpers/run-until-push.js";
 
 type Tree = Record<string, string>;
-const PRECHECK = "scripts/census-precheck.mjs", LIST = "scripts/bound-kind-baseline.json";
+const LIST = "scripts/bound-kind-baseline.json";
 const list = (...grandfathered: string[]): Tree => ({ [LIST]: JSON.stringify({ grandfathered }) });
 const BASE: Tree = {
   "package.json": JSON.stringify({ type: "module" }),
+  "scripts/census-precheck.mjs": "// the real script runs from this repository\n",
   "scripts/clock-signature-baseline.json": "{}",
   "scripts/fixture-copy-baseline.json": JSON.stringify({ gitInitSites: 0, gitInitFiles: 0, repoBuilderFunctionNames: 0, ledgerHelperNames: 0 }),
   "scripts/write-only-ledger-step-baseline.json": JSON.stringify({ writeOnly: [], recordOnly: { "kept.record": "a record" } }),
@@ -76,9 +77,9 @@ async function build(t: TestContext, shell: boolean, repairs: boolean) {
     if (prompts.length === 2) write(cwd, { [FILE]: REFUSED });
     // The worker runs the count its prompt asks for, with the tools it has, and repairs what that names.
     let missed = prompts.length > 2;
-    if (shell && prompt.includes(`    ${SAVED_EDITS_COUNTS_COMMAND}`)) {
-      const ran = spawnSync(process.execPath, [join(REPO_ROOT, PRECHECK), "--root", cwd, "--counts-only", "--uncommitted"], { cwd, encoding: "utf8" });
-      told.push(ran.stderr);
+    if (shell && prompt.includes(`    ${CHECK_EDITS_COMMAND}`)) {
+      const ran = spawnSync(process.execPath, [join(REPO_ROOT, "scripts/check-edits.mjs"), "--root", cwd], { cwd, encoding: "utf8" });
+      told.push(ran.stdout);
       missed ||= ran.status !== 0;
     }
     if (missed && repairs) write(cwd, { [FILE]: REPAIRED });

@@ -5,7 +5,7 @@ import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { parse } from "@babel/parser";
 import { assertSameTokens, compressionPinBase } from "#test/helpers/compression-pin.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -413,3 +413,20 @@ test("W1-T20430: the compressed file keeps its executable tokens", (t) => {
   assertSameTokens(actual.tokens, original.tokens, "the compressed file keeps its executable tokens");
   assert.equal(actual.syntax, original.syntax, "newline-sensitive syntax remains unchanged");
 });
+
+function assertRunTaskCompression(t: TestContext) {
+  const sourcePath = "src/run-task.ts";
+  const before = compressionPinBase(sourcePath, import.meta.url);
+  if (before === undefined) return;
+  const original = snapshot(before);
+  const actual = snapshot(readFileSync(join(REPO_ROOT, sourcePath), "utf8"));
+  assertSameTokens(actual.tokens, original.tokens, "executable token kinds and spellings match the PR base");
+  assert.equal(actual.syntax, original.syntax, "newline-sensitive syntax matches the PR base");
+  assert.ok(actual.commentLines < original.commentLines, "comment lines decrease from the PR base");
+  assert.ok(actual.commentBytes < original.commentBytes, "comment bytes decrease from the PR base");
+  t.diagnostic(`comments: ${original.commentLines} -> ${actual.commentLines} lines, ` +
+    `${original.commentBytes} -> ${actual.commentBytes} bytes`);
+}
+
+test("W1-T20821: comment compression preserves executable code", assertRunTaskCompression);
+test("W1-T20821: the compressed file keeps its executable tokens", assertRunTaskCompression);
