@@ -4042,7 +4042,8 @@ export async function attachEscalationConditions(
     const fleetDefaultDue = dueFleetDefault(c, nowMs) !== undefined;
     const eligible = (terminal && c.thread !== undefined) || retiring || cleared || fleetDefaultDue;
     // W1-T19627: a merge settles what an operator page asks about its PR, so that page's thread is read like any other's.
-    const awaitsOperator = c.requiresOperator && c.derived?.merged !== true;
+    // A withdrawn or retired record is the operator's answer too, so that page's thread is read as well.
+    const awaitsOperator = c.requiresOperator && c.derived?.merged !== true && c.retirement === undefined;
     if (!eligible || awaitsOperator || isPrimaryShadowEpisodeTask(c.taskId) || c.derived?.indeterminate || c.issueNumber === undefined || reads >= MAX_ESCALATION_CLOSES_PER_CYCLE) {
       out.push(candidate);
       continue;
