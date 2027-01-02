@@ -5,6 +5,8 @@ The janitor never removes unpublished, dirty or ignored work, so on an account t
 cleaned by hand those checkouts accumulate until the disk is full. This phase saves that work
 first and retires a checkout only after the copy is verified. It is opt-in per account through an
 owner-private config file; without it the phase reports "disabled" and changes nothing.
+Remote defaults come from the account's janitor.conf. Explicit managed_remotes and
+published_remotes in preserve-retire.json take precedence.
 
 Invariants (JANITOR.md "Preserve-then-retire"):
 - Every candidate is preserved before any candidate is deleted, and a candidate whose copy cannot
@@ -41,6 +43,8 @@ Usage: preserve-retire.py --home DIR [--apply] [--config PATH] [--journal PATH] 
 import argparse, glob, gzip, json, os, pwd, re, shlex, shutil, stat, subprocess, sys, tarfile, tempfile, time
 
 CONFIG_REL = ".local/state/remudero/preserve-retire.json"
+JANITOR_CONFIG_REL = ".config/remudero/janitor.conf"
+DEFAULT_OWNER_REMOTE = "github.com/craigoley"
 JOURNAL_REL = ".local/state/remudero/janitor-decisions.tsv"
 # The janitor passes its own journal and pass ID; alone, the phase uses the account's default journal.
 JOURNAL = {"path": "", "pass": f"preserve-retire-{int(time.time())}-{os.getpid()}", "identity": None}
@@ -54,9 +58,10 @@ DEFAULTS = {"enabled": False, "idle_hours": 24, "retain_days": 30, "interval_hou
                       "Developer/remudero-operator-recovered-worktrees-*", "Downloads/remudero-*",
                       ".local/share/remudero/source-recovery"],
             "temp_roots": [],
-            "managed_remotes": ["github.com/craigoley/remudero"],
-            "published_remotes": ["https://github.com/craigoley/", "git@github.com:craigoley/",
-                                  "ssh://git@github.com/craigoley/"]}
+            "managed_remotes": [f"{DEFAULT_OWNER_REMOTE}/remudero"],
+            "published_remotes": [f"https://{DEFAULT_OWNER_REMOTE}/",
+                                  f"git@{DEFAULT_OWNER_REMOTE.replace('/', ':')}/",
+                                  f"ssh://git@{DEFAULT_OWNER_REMOTE}/"]}
 # Regenerable trees that are neither preserved nor counted as data.
 SKIP_DIRS = ("node_modules", "coverage", "dist", ".turbo", ".next")
 # Outside a checkout these are removed once idle; `dist` may be a deliverable, so it stays.
@@ -134,6 +139,25 @@ def private_file(path, uid, home):
         parent = os.path.dirname(parent)
 
 
+def janitor_remote_defaults(home):
+    """Read the same account-local owner remote as the shell janitor and temp refresh."""
+    path = os.path.join(home, JANITOR_CONFIG_REL)
+    if not os.path.lexists(path):
+        return {key: DEFAULTS[key] for key in ("managed_remotes", "published_remotes")}
+    if private_file(path, os.getuid(), home) is not True:
+        raise ValueError("unsafe janitor config")
+    result = run(["git", "config", "--no-includes", "--file", path, "--get", "janitor.ownerRemote"], timeout=30)
+    if result.returncode == 1:
+        owner = DEFAULT_OWNER_REMOTE
+    else:
+        owner = result.stdout.decode("ascii").rstrip("\n")
+        if result.returncode or not re.fullmatch(r"[A-Za-z0-9.-]+/[A-Za-z0-9._-]+", owner):
+            raise ValueError("invalid ownerRemote in janitor config")
+    host, namespace = owner.split("/")
+    return {"managed_remotes": [f"{owner}/remudero"],
+            "published_remotes": [f"https://{owner}/", f"git@{host}:{namespace}/", f"ssh://git@{owner}/"]}
+
+
 def load_config(home, path, temp_base=TEMP_BASE):
     ok = private_file(os.path.abspath(path), os.getuid(), home)
     if ok is None:
@@ -155,6 +179,12 @@ def load_config(home, path, temp_base=TEMP_BASE):
         return None, f"refused: numeric settings must be whole numbers, idle_hours >= {MIN_IDLE_HOURS}"
     if cfg["enabled"] is not True:
         return None, "disabled (config enabled=false)"
+    try:
+        for key, value in janitor_remote_defaults(home).items():
+            if key not in raw:
+                cfg[key] = value
+    except (OSError, ValueError) as error:
+        return None, f"refused: {error}"
     if type(cfg["managed_remotes"]) is not list or any(type(m) is not str or not m.strip() for m in cfg["managed_remotes"]):
         return None, "refused: managed_remotes must be a list of non-empty strings"
     cfg["preserve_root"] = os.path.join(home, cfg["preserve_root"])
@@ -1326,6 +1356,8 @@ def main_authorized():
     if cfg is None:
         say(why)
         return 2 if why.startswith("refused") else 0
+    if not os.path.lexists(os.path.join(home, JANITOR_CONFIG_REL)):
+        say("janitor config:", "missing; using built-in values", os.path.join(home, JANITOR_CONFIG_REL))
     require_action_authorized()
     now = a.now or int(time.time())
     stamp_file = os.path.join(home, STAMP_REL)
