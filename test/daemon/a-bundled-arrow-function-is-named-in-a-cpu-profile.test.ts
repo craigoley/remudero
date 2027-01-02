@@ -118,18 +118,21 @@ test("a stall row names the arrow functions of a bundle, and places an inline ca
   assert.ok(inclusive.includes("run"));
 });
 
-test("W1-T20578 criterion 1: a pause of the profiled thread is charged to run and run is a source name", async (t) => {
+test("W1-T20704 criterion 2: a pause is charged to run and run is a source name", async (t) => {
   const { profile } = await profiled(t);
   const run = profile.nodes.find((node) => node.callFrame.functionName === "run");
-  const declared = profile.nodes.find((node) => node.callFrame.functionName === "declared");
   assert.ok(run);
-  assert.ok(declared);
-  // Keep the captured call tree and give the spin and pause fixed durations.
-  const spinUs = 120_000;
-  const pauseUs = 400_000;
-  profile.samples = [declared.id, declared.id, run.id, run.id];
-  profile.timeDeltas = [0, spinUs, 0, pauseUs];
-  profile.endTime = profile.startTime + spinUs + pauseUs;
+  assert.ok(profile.samples?.length);
+  assert.ok(profile.timeDeltas);
+  const capturedSamples = profile.samples.length;
+  const capturedUs = profile.endTime - profile.startTime;
+  const lastSampleUs = profile.timeDeltas.reduce((total, delta) => total + delta, 0);
+  // Start the synthetic pause at the capture's end and make it longer than any captured caller time.
+  const pauseUs = capturedUs + 400_000;
+  profile.samples.push(run.id, run.id);
+  profile.timeDeltas.push(capturedUs - lastSampleUs, pauseUs);
+  profile.endTime += pauseUs;
+  assert.equal(profile.samples.length, capturedSamples + 2);
 
   const row = await stallRow(profile);
   const held = row.top_callers as Frame[];
