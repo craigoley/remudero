@@ -259,7 +259,8 @@ test("PROPERTY parsePlanVerdict: never throws under arbitrary interleaving", asy
   );
 });
 
-test("PROPERTY parsePlanVerdict: last marker wins under arbitrary interleaving", async () => {
+test("PROPERTY parsePlanVerdict: last marker wins under arbitrary interleaving under fast-check v5", async () => {
+  assert.match(fc.__version, /^5\./);
   // The caller acts on ONE verdict. If an earlier marker could win, an Architect that reconsidered
   // mid-output would have its FIRST answer executed — the opposite of what it decided.
   const KIND_OF: Record<string, string> = { CLEAR: "clear", GRILL: "grill", PROPOSED: "proposed" };

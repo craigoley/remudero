@@ -205,7 +205,8 @@ const ledgerArb = fc
     fc.subarray(rows, { maxLength: Math.min(rows.length, 12) }).map((dupes) => [...rows, ...dupes]),
   );
 
-test("R-23 (a) the indexed projection is deep-equal to the pre-index whole-ledger scan", async () => {
+test("R-23 (a) the indexed projection is deep-equal to the pre-index whole-ledger scan under fast-check v5", async () => {
+  assert.match(fc.__version, /^5\./);
   const p = plan([
     task(PLAN_IDS[0]),
     task(PLAN_IDS[1], { pr: 9 }),
