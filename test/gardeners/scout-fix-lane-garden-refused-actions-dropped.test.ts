@@ -39,6 +39,10 @@ function fixture(t: TestContext) {
   const spec = { ...planGardenSpec(deps), cheapFingerprint: () => String(tick) };
   return {
     dropped, add,
+    revise: (id: string) => writeFileSync(join(repoRoot, shard(id)), [
+      `- id: ${id}`, "  title: revise the queued record", "  repo: remudero", "  type: implement", "  files: [src/lib/example.ts]",
+      "  acceptance:", '    - claim: "the delivered change is present"', "      proof: 'grep: delivered in src/lib/example.ts'", "  status: queued", "",
+    ].join("\n")),
     pass: (refused = false) => {
       tick++;
       refuse = refused;
@@ -55,6 +59,8 @@ test("W1-T20797: fix-lane.garden_refused_actions_dropped no longer recurs", (t) 
   const repeats = [f.pass(), f.pass(), f.pass()];
   assert.deepEqual(repeats.map((r) => r.ran), [false, false, false], "unchanged held refusals short-circuit before drafting");
   assert.equal(f.dropped.length, 1, "the real drop was recorded before repeat passes stopped");
+  f.revise("W1-T14019");
+  assert.equal(f.pass().ran, true, "a changed shard with the same task id invalidates the held-pass fingerprint");
 });
 
 test("W1-T20797: the symptom is still recorded when its failure occurs", (t) => {

@@ -1778,6 +1778,10 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   }
   if (failure !== undefined) rmSync(failurePath, { force: true });
   const fingerprint = spec.fingerprint(inventory);
+  // A refusal can leave this garden with no action to draft. Its task-specific fingerprint may
+  // intentionally omit record fields, so include the parsed inventory shape for this held set.
+  // This lets a refiled record invalidate the quiet pass even when its id and count are unchanged.
+  const heldRefusalFingerprint = (base: string) => `${base}:held:${JSON.stringify(inventory)}`;
   if (state.pending) {
     const held = state.pending;
     const recordedAt = state.pendingRecordedAt;
@@ -1813,7 +1817,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   }
   const trusted = state.pending !== undefined || state.waiting !== undefined || state.lastPass?.landed !== undefined ||
     (state.lastDropped?.length ?? 0) > 0 || !spec.unfinished?.(inventory);
-  if (state.lastPass?.fingerprint === fingerprint && trusted && trial === undefined) {
+  const repeatFingerprint = (state.lastDropped?.length ?? 0) > 0 ? heldRefusalFingerprint(fingerprint) : fingerprint;
+  if (state.lastPass?.fingerprint === repeatFingerprint && trusted && trial === undefined) {
     writeAtomic(statePath, JSON.stringify({ ...state, lastCheap: cheap }, null, 2) + "\n");
     return { ran: false };
   }
@@ -2028,7 +2033,8 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   const pendingRecordedAt = prUrl && acting !== undefined ? (judgedByDecision(spec, acting) ? clock.iso() : undefined) : state.pendingRecordedAt;
   // W1-T14640: a pass that left a refused action out has not done its work: a change to that shard is read again.
   const lastPass = prUrl ? { fingerprint, landed: prUrl } :
-    (dropped.length > 0 && drafted.actions.length > 0) || preflightRefused.length > 0 ? undefined : { fingerprint };
+    (dropped.length > 0 && drafted.actions.length > 0) || preflightRefused.length > 0 ? undefined :
+      { fingerprint: dropped.length > 0 ? heldRefusalFingerprint(fingerprint) : fingerprint };
   const idleSince = seen === undefined ? state.idleSince : idleAfter(state, seen, prUrl || waiting ? acting : undefined, trial, clock.iso());
   writeAtomic(statePath, JSON.stringify({ ...state, idleSince, pending, pendingRecordedAt, waiting: waitingNow, lastCheap: cheap, lastPass, filingFailures: undefined }, null, 2) + "\n");
   return { ran: true, plan: drafted, prUrl, scorecard };
