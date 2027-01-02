@@ -14,6 +14,9 @@
 # second run did not use.
 # R177: five more by ancestry, over four tasks: both earlier runs of W1-T18377 (#26230), and one each of W1-T20696 (#26214), W1-T20749 (#26257) and W1-T20751
 # (#26269). W1-T20615 is the other kind: each of its first two runs left a commit that the third did not use.
+# R178: the ancestry test used above is about to stop working. Since W1-T14463 (#26293) a continued build deletes the branch it continued from, once its own pushed
+# branch holds that tip. The fact is then in the ledger: `implement.checkpoint_source_retired` names the source branch, its head and the new branch, and nothing
+# reads it. That row is the simplest input for the repair, because it names the earlier run directly.
 id: P57
 title: 'The stale/foreign rejection label covers sibling runs and genuinely foreign branches alike'
 status: open
