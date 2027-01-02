@@ -11648,8 +11648,12 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       if (phaseBound && grow && growHeldFor.get(lane) === phaseBound) return undefined;
       // Own the park before awaiting its measurement: a sibling can finish while the read is in flight.
       const phaseBoundWaitingOn = [...inFlightTasks].map((t) => t.id);
+      let phaseBoundParkActive = true;
       const phaseBoundPark = parkAtPhaseBound && !grow
-        ? new Promise<Task | undefined>((wake) => parkedLanes.push({ lane, finished: finished!, wake })) : undefined;
+        ? new Promise<Task | undefined>((wake) => parkedLanes.push({ lane, finished: finished!, wake: (next) => {
+          phaseBoundParkActive = false;
+          wake(next);
+        } })) : undefined;
       if (phaseBoundPark) laneParkedFor.delete(lane);
       const finishPhaseBound = (waiting: Record<string, unknown>): Task | undefined | Promise<Task | undefined> => {
         timing.write();
@@ -11658,6 +11662,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
           return holdGrow(lane, phaseBound!, fields);
         }
         if (phaseBoundPark) {
+          if (!phaseBoundParkActive) return phaseBoundPark;
           log("dispatch.lane_parked", { lane, finished_task: finished!.id, reason: phaseBound, ...fields,
             waiting_on: phaseBoundWaitingOn });
           sampleLaneChange();
