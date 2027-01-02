@@ -2402,7 +2402,7 @@ function rotateLedgerLocked(
 
   // W1-T15382: episodes derivable before pruning; any the survivors lose gets a sweep.blocker_cleared row below.
   const blockerEpisodesBefore = blockerEpisodes(candidates.map((p) => p.json ?? {}), isRecordedBlocker);
-  const carried = dropSupersededReviews(pruneCarriedRows(candidates));
+  const carried = dropSupersededReviews(pruneCarriedRows(candidates, nowMs));
   const reviewMarkers = planOnlyReviewMarkers(candidates, carried);
   archivedLineCount += candidates.length - carried.length;
   candidates = carried;

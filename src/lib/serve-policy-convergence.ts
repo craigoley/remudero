@@ -716,6 +716,15 @@ function recordedAtMs(path: string): number | undefined {
   }
 }
 
+function readServeHandoffLedgerUnion(stateDir: string) {
+  return readLedgerUnionRawLinesSync(stateDir, {
+    step: [ASK_ACKED_STEP, HANDOFF_DONE_STEP, HANDOFF_ABORTED_STEP, HANDOFF_FAILED_STEP, HANDOFF_SKIPPED_STEP],
+    rotationWindowMs: SERVE_SOURCE_HANDOFF_DEADLINE_MS,
+    minRotations: 1,
+    refuseIncomplete: true,
+  });
+}
+
 /** The real serve seams, or none when this state root is not the registry's primary instance. */
 export function realServePolicyDeps(
   o: Pick<RealDeployOpts, "installPath" | "stateRoot" | "instance" | "selectedRegistryObservation">,
@@ -759,12 +768,7 @@ export function realServePolicyDeps(
   const stateDir = dirname(ledgerPath);
   /** W1-T11143: the supervisor's handoff rows in the live ledger and the rotations a deadline reaches; undefined when unread. */
   const handoffRows = (): LedgerRow[] | undefined => {
-    const union = readLedgerUnionRawLinesSync(stateDir, {
-      step: [ASK_ACKED_STEP, HANDOFF_DONE_STEP, HANDOFF_ABORTED_STEP, HANDOFF_FAILED_STEP, HANDOFF_SKIPPED_STEP],
-      rotationWindowMs: SERVE_SOURCE_HANDOFF_DEADLINE_MS,
-      minRotations: 1,
-      refuseIncomplete: true,
-    });
+    const union = readServeHandoffLedgerUnion(stateDir);
     if (!union.ok) return undefined; // an unread archive shows no end to the handoff, so its deadline decides
     // The step filter parsed each line it kept, so a row cut off mid-write is not among them.
     return union.rawLines.map((line) => {
