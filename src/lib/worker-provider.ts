@@ -5370,11 +5370,13 @@ export function openWeightUsageUsd(deployment: string, promptTokens: number, com
 
 /** W1-T5629: subscription tokens at the routed model's published BASE rate, never billed.
  * `notional_cost_usd` carries this; `costUsd` stays 0 for budgets/caps. Session totals cannot
- * select a per-request long-context tier. Input includes cache reads; unpriced models return
- * `undefined`, never 0 (see {@link CODEX_NOTIONAL_PRICES}). */
+ * select a per-request long-context tier, EXCEPT a row whose long-context threshold is below 0:
+ * that row charges the long-context rate on every request, so it prices at that rate. Input
+ * includes cache reads; unpriced models return `undefined`, never 0 (see {@link CODEX_NOTIONAL_PRICES}). */
 export function codexNotionalCostUsd(model: string, tokens: { input: number; output: number; cacheRead: number }): number | undefined {
   if (!Object.hasOwn(CODEX_NOTIONAL_PRICES, model)) return undefined;
-  const price = CODEX_NOTIONAL_PRICES[model];
+  const row = CODEX_NOTIONAL_PRICES[model];
+  const price = row.longContext !== undefined && row.longContext.thresholdInputTokens < 0 ? row.longContext : row;
   const cached = Math.min(tokens.input, tokens.cacheRead);
   return ((tokens.input - cached) * price.inputUsdPerMillion +
     cached * (price.cachedInputUsdPerMillion ?? price.inputUsdPerMillion) +
