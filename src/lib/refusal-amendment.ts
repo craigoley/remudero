@@ -617,21 +617,26 @@ const REFUSAL_EVIDENCE = /^ *# {3}worker evidence: (.*)$/;
 export interface LiveRefusal { criterion: number; class: string; evidence: string }
 
 /**
- * W1-T16983: the refusals whose hold still stands in this shard. A run of pointers shares the one hold line that
- * closes it, so the lines are read in order: a hold line makes its run live, and a released line drops its run. PURE.
+ * W1-T16983: the shard's refusals, split by whether their hold still stands. A run of pointers shares the one hold line
+ * that closes it, so the lines are read in order: a hold line makes its run live, and a released line makes it amended,
+ * which is a redesign's answer to it. PURE.
  */
-export function liveRefusals(shardText: string): LiveRefusal[] {
+export function refusalsByHold(shardText: string): { live: LiveRefusal[]; amended: LiveRefusal[] } {
   const live: LiveRefusal[] = [];
+  const amended: LiveRefusal[] = [];
   let run: LiveRefusal[] = [];
   for (const line of shardText.split("\n")) {
     const named = line.includes(REFUSAL_AMENDMENT_MARKER) ? REFUSAL_POINTER.exec(line) : null;
     if (named !== null) run.push({ criterion: Number(named[1]), class: named[2]!, evidence: "" });
     else if (line.search(REFUSAL_HOLD_LINE) === 0) { live.push(...run); run = []; }
-    else if (line.search(REFUSAL_HOLD_RELEASED) === 0) run = [];
+    else if (line.search(REFUSAL_HOLD_RELEASED) === 0) { amended.push(...run); run = []; }
     else if (run.length > 0) run.at(-1)!.evidence ||= REFUSAL_EVIDENCE.exec(line)?.[1] ?? "";
   }
-  return live;
+  return { live, amended };
 }
+
+/** The refusals whose hold still stands. PURE. */
+export const liveRefusals = (shardText: string): LiveRefusal[] => refusalsByHold(shardText).live;
 
 /** The classes of {@link liveRefusals}. PURE. */
 export function liveRefusalClasses(shardText: string): Set<string> {
