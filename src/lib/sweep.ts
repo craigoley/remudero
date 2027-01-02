@@ -24640,7 +24640,7 @@ export async function buildFixProgressInputWithHostedProofs(
       // live snapshot's original counts, ordering and proof evidence for every other signal.
       const lineageRows = (rows: readonly Record<string, unknown>[]) => rows.filter(row =>
         (row.step === "review.finding" || row.step === "review.posted" || row.step === "fix.dispatch" || row.step === "fix.retrigger" || row.step === "fix.done" ||
-          row.step === CONTRACT_AMENDED_REFRESH_STEP) &&
+          row.step === CONTRACT_AMENDED_REFRESH_STEP || row.step === "fix.progress_judged" || row.step === "fix.scope_amendment") &&
         (facts.taskId !== undefined ? row.task_id === facts.taskId : rowPrNumber(row) === facts.prNumber)).map(projectFixReviewChronology);
       const { newFindingRounds, repeatedFindingRounds, recordAmendedAfterRounds } = buildFixProgressInput({
         ...facts, ledger: mergePriorRoundHistory(lineageRows(history.rows), lineageRows(facts.ledger)),
@@ -30382,7 +30382,7 @@ async function runSweepPinned(
       const input = await buildSweepProgressInput({ redClassNames: prRedClassNames(pr), pendingChecks: pendingForJudge(pr), ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber, headSha: pr.headSha,
         strikesSpent: pr.priorStrikes,
         currentRed: [...redCheckNames(pr).filter(r => !r.startsWith("review:")), ...pr.unmetCriteria.map(c => `review:${c.claim}`)],
-        ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint,
+        ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint, contractRevision: progressWitness(pr).contractRevision,
         formerCeiling: pr.repeatedFixRefusal !== undefined ? 2 : fixCeilingInForce(pr, policy.strikeCap, policy.clarify), parkedReason });
       const judgeAndRecord = async (): Promise<FixProgressReaskResult> => {
         const { decision: result, receipt } = await resolveFixProgress(input, ledgerLines,
@@ -34010,7 +34010,7 @@ async function runSweepPinned(
           redClassNames: prRedClassNames(pr), pendingChecks: pendingForJudge(pr), ciFailures: pr.ciFailures,
           reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: fixLedgerTaskIdFor(pr),
           prNumber: pr.prNumber, headSha: pr.headSha, currentRed: proofDiscrimination.proofs.map(proof => `proof:${proof.proof}`),
-          ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint,
+          ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint, contractRevision: progressWitness(pr).contractRevision,
         }) : undefined;
         const moved = cappedInput && pr.priorStrikes >= ceiling
           ? await progressHeadMoved(cappedInput, judgeLiveHead(deps, pr).readLiveHead) : undefined;
@@ -35542,7 +35542,7 @@ async function runSweepPinned(
                   currentRed: [...redCheckNames(pr).filter(r => !r.startsWith("review:")),
                     ...pr.unmetCriteria.map(c => `review:${c.claim}`),
                     ...(pr.reviewState === "failure" && pr.unmetCriteria.length === 0 ? ["remudero-review"] : [])], ledger: ledgerLines,
-                  operatorAnswer: pr.pendingAnswer?.constraint,
+                  operatorAnswer: pr.pendingAnswer?.constraint, contractRevision: progressWitness(pr).contractRevision,
                   formerCeiling: progressParkedReason?.startsWith("proof-repair-refusals") ? MAX_PROOF_REPAIR_REFUSALS_PER_HEAD
                     : progressParkedReason?.startsWith("rerun-still-red") || progressParkedReason?.startsWith("amendment-closed") ? 1
                     : fixCeilingInForce(pr, policy.strikeCap, policy.clarify), parkedReason: progressParkedReason };

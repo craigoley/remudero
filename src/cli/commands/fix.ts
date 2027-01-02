@@ -945,6 +945,8 @@ export interface FixDeps {
   log?: (step: string, extra?: Record<string, unknown>) => void;
   /** W1-T11146: names the pull request's head now, so a judgment is never asked about a head it has left. */
   readLiveState?: SweepDeps["readLiveState"];
+  /** W1-T20804: the task record's revision now; absent or unreadable, a correction after the last round stays unknown. */
+  readTaskContractRevision?: SweepDeps["readTaskContractRevision"];
   /** W1-T15751: age's epoch milliseconds, defaulting to wall time; ignores a spread `SweepDeps` clock function. */
   now?: number | SweepDeps["now"];
 }
@@ -2518,7 +2520,14 @@ async function routeFix(
       log("fix.live_head_indeterminate", { site: "fix-strike", pr_number: pr.prNumber, error: String(error) });
       return undefined;
     });
-    const input = await buildFixProgressInputWithHostedProofs({ taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha, liveHeadSha,
+    let contractRevision: string | undefined;
+    try {
+      contractRevision = pr.taskId === undefined ? undefined : deps.readTaskContractRevision?.(pr.taskId);
+    } catch (error) {
+      // An unread record is an unknown revision, which leaves the answer as it was.
+      log("sweep.progress_contract_unreadable", { site: "fix-strike", task_id: pr.taskId, error: String(error) });
+    }
+    const input = await buildFixProgressInputWithHostedProofs({ taskId: pr.taskId, prNumber: pr.prNumber, headSha: pr.headSha, liveHeadSha, contractRevision,
       ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined,
       strikesSpent: pr.priorStrikes, pendingChecks: pendingForJudge(pr),
       currentRed: isBlockedCi(pr) || securityFix ? ciFailures.map((f) => f.name)
@@ -5342,7 +5351,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           operatorAnswer: opts.constraint, formerCeiling: retriggers >= retriggerCap ? retriggerCap : opts.strikeCap,
           parkedReason: consecutiveMergeRefusalReasons.length > 0
             ? `Consecutive merge refusals:\n${consecutiveMergeRefusalReasons.join("\n")}`
-            : refusedTwice !== undefined ? `refused-twice: ${refusedTwice}` : progressRoundReason }, readHostedProofs, readProgressHistory);
+            : refusedTwice !== undefined ? `refused-twice: ${refusedTwice}` : progressRoundReason,
+          contractRevision: currentContractRevision }, readHostedProofs, readProgressHistory);
         // W1-T15386: a refused answer is asked again in this pass instead of handing the round off until the next one.
         const judged = await resolveFixProgress(input, persisted,
           { judge: progressJudge, firstRound: true, reviewInputDigest: progressReviewInputDigest,
