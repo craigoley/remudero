@@ -199,7 +199,7 @@ test("the shipped serve wiring reads the serve role against remudero-serve and r
   const created: string[] = [];
   const gateway: IssueGateway = { create: (title) => (created.push(title), "https://github.com/o/r/issues/1"), listOpen: () => [] };
   const exec = (cmd: string, args: string[]): string => {
-    if (cmd === "bash" && args[0] === "-c") return execFileSync(cmd, args, { encoding: "utf8", env });
+    if (cmd === "env" && args.at(-2) === "-c") return execFileSync(cmd, args, { encoding: "utf8", env });
     calls.push([cmd, ...args]);
     if (cmd === "docker" && args.includes("{{json .HostConfig}}")) return JSON.stringify(hostConfig);
     if (cmd === "docker") return `${running}\n`;
@@ -247,7 +247,7 @@ test("operator ruling 2026-10-19: serve's 5 GiB reservation and 1 GiB of swap re
   // serve as it ran before the ruling: the 2026-10-02 limits, a 5 GiB memory.low and 1 GiB of swap.
   const live = { Memory: 7680 * MIB, MemorySwap: 8704 * MIB, CpuShares: 4096, MemoryReservation: 5120 * MIB };
   const exec = (cmd: string, args: string[]): string =>
-    cmd === "bash" ? execFileSync(cmd, args, { encoding: "utf8", env }) : JSON.stringify(live);
+    cmd === "env" ? execFileSync(cmd, args, { encoding: "utf8", env }) : JSON.stringify(live);
   try {
     const drift = realServePolicyDeps({ installPath: root, stateRoot: root }, exec).servePolicyDrift!();
     assert.deepEqual(drift, [
@@ -272,7 +272,7 @@ test("the shipped serve drift reader honors learned memory high in its actual st
   let memory = ON_POLICY.Memory;
   const policyCalls: string[][] = [];
   const exec = (cmd: string, args: string[]): string => {
-    if (cmd === "bash") {
+    if (cmd === "env") {
       policyCalls.push(args);
       // Serve's hard limit is pinned by the operator override (W1-T11130): unset, the shared budget sizes it
       // and the 16 GiB host's floors leave serve no ceiling, which is not what this test is about.
@@ -294,7 +294,7 @@ test("the shipped serve drift reader honors learned memory high in its actual st
     for (annotation of [5632, 6144, 6400, 6656]) {
       assert.deepEqual(seams.servePolicyDrift!(), [], `learned owner permits startup annotation ${annotation} MiB`);
     }
-    assert.ok(policyCalls.every(args => args.at(-1) === stateRoot), "every real policy read receives the live state root");
+    assert.ok(policyCalls.every(args => args.includes(`rmd_policy_state_root=${stateRoot}`)), "every real policy read receives the live state root");
     annotation = 5376;
     assert.deepEqual(seams.servePolicyDrift!(), [{ field: "MemoryHigh", expected: 6400 * MIB, actual: 5376 * MIB }],
       "learning never excuses an annotation below the unchanged policy floor");

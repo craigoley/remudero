@@ -53,29 +53,27 @@ function run(real: Partial<DeployDeps>, calls: string[][]) {
   assert.equal(calls.filter(([cmd]) => cmd === "env").length, 1, "the cycle invokes exactly one recorded replacement");
 }
 
-test("selected serve policy replacement names the instance and uses deploy-run's trusted selection wrapper", async t => {
+test("selected serve policy replacement names the instance and uses deploy-run's trusted selection environment", async t => {
   const f = fixture();
   t.after(() => rmSync(f.root, { recursive: true, force: true }));
   const calls: string[][] = [];
-  const exec = (cmd: string, args: string[]) => { calls.push([cmd, ...args]); return ""; };
+  let childEnv: NodeJS.ProcessEnv | undefined;
+  const exec = (cmd: string, args: string[], options?: { env: NodeJS.ProcessEnv }) => {
+    calls.push([cmd, ...args]);
+    childEnv = options?.env;
+    return "";
+  };
 
   await withInstanceRegistryRuntime(async () => {
     const packet = trustedInstanceRegistryLaunchPacket("owner").split("\n");
     const real = realServePolicyDeps({ installPath: f.installPath, stateRoot: f.stateRoot }, exec, undefined, () => BUDGET);
     run(real, calls);
-  const command = calls.find(([cmd]) => cmd === "env")!;
-    assert.equal(command[0], "env");
-    assert.ok(command.includes("bash"));
-    const scriptIndex = command.indexOf(join(f.installPath, SERVE_SCRIPT));
-    assert.ok(scriptIndex > 0, "replacement reaches the real serve launcher path");
-    assert.deepEqual(command.slice(scriptIndex), [join(f.installPath, SERVE_SCRIPT), "--replace", "--instance", "owner"]);
-    assert.deepEqual(command.slice(command.indexOf("selected-registry-launch")), [
-      "selected-registry-launch", packet[1]!, packet[2]!, packet[3]!,
-      join(f.installPath, SERVE_SCRIPT), "--replace", "--instance", "owner",
-    ]);
-    assert.deepEqual(command.slice(1, 2 + serveReplaceAdmissionEnv(BUDGET).length), [
+    assert.deepEqual(calls.find(([cmd]) => cmd === "env"), ["env",
       `RMD_STATE_DIR=${f.stateRoot}`, ...serveReplaceAdmissionEnv(BUDGET),
+      "bash", join(f.installPath, SERVE_SCRIPT), "--replace", "--instance", "owner",
     ]);
+    assert.deepEqual([childEnv?.RMD_INSTANCE_REGISTRY, childEnv?.RMD_INSTANCE_REGISTRY_DIGEST,
+      childEnv?.RMD_INSTANCE_REGISTRY_LAUNCH_BINDING], packet.slice(1, 4));
   }, { envPath: f.selectedPath, instanceName: "owner" });
 });
 

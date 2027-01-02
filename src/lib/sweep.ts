@@ -20213,26 +20213,31 @@ function fleetWithheldStageIntervals(rows: ReadonlyArray<Record<string, unknown>
     .sort((a, b) => a.at - b.at);
   const held: StageInterval[] = [];
   passes.forEach(({ row, at }, i) => {
-    const text = `${String(row.stand_down_reason ?? "")} ${String(row.reason ?? "")}`;
-    const admissionHeld = row.acted === false && typeof row.stand_down_reason === "string" && (
-      /^not admitted this pass: semantic post-review admission bound \d+(?:, in-flight \d+)?(?:; admitted #\d+(?:, #\d+)* ahead)?(?:; queued behind reviews that need no person: .+)?$/.test(row.stand_down_reason) ||
-      /^not admitted this pass: at most \d+ plan-filing post-review admissions (?:per light pass|available across light passes)$/.test(row.stand_down_reason) ||
-      /^not admitted this pass: plan-lane bound \d+, in-flight \d+$/.test(row.stand_down_reason) ||
-      /^flow allocation fix share \d+ exhausted — repair remains queued$/.test(row.stand_down_reason) ||
-      /^not admitted this pass: flow allocation review slots available \d+$/.test(row.stand_down_reason) ||
-      row.stand_down_reason === FLOW_ALLOCATION_EXPIRED ||
-      row.stand_down_reason === "not admitted this pass: restart latched, and the review would outlast its drain" ||
-      row.stand_down_reason === "overtaken by a repair queued before it — this review keeps its place in the queue, re-derived next pass" ||
-      row.stand_down_reason === "review lanes taken by repairs queued before their reviews — re-derived next pass" ||
-      row.stand_down_reason === RE_REVIEW_HELD_FOR_BUILD_REASON
-    );
-    if (row.acted === true || !((row.acted === false && row.light_pass_scope !== undefined) ||
-      FLEET_WITHHELD_STAND_DOWN.test(text) || admissionHeld ||
-      (row.cause === "fleet-held" && row.probe_result === "present"))) return;
+    if (!fleetWithheldPass(row)) return;
     const end = Math.min(passes[i + 1]?.at ?? nowMs, nowMs);
     if (end > at) held.push([at, end]);
   });
   return held;
+}
+
+/** Whether a pass left its PR un-acted because of a stand-down the fleet placed on itself. */
+function fleetWithheldPass(row: Readonly<Record<string, unknown>>): boolean {
+  const text = `${String(row.stand_down_reason ?? "")} ${String(row.reason ?? "")}`;
+  const admissionHeld = row.acted === false && typeof row.stand_down_reason === "string" && (
+    /^not admitted this pass: semantic post-review admission bound \d+(?:, in-flight \d+)?(?:; admitted #\d+(?:, #\d+)* ahead)?(?:; queued behind reviews that need no person: .+)?$/.test(row.stand_down_reason) ||
+    /^not admitted this pass: at most \d+ plan-filing post-review admissions (?:per light pass|available across light passes)$/.test(row.stand_down_reason) ||
+    /^not admitted this pass: plan-lane bound \d+, in-flight \d+$/.test(row.stand_down_reason) ||
+    /^flow allocation fix share \d+ exhausted — repair remains queued$/.test(row.stand_down_reason) ||
+    /^not admitted this pass: flow allocation review slots available \d+$/.test(row.stand_down_reason) ||
+    row.stand_down_reason === FLOW_ALLOCATION_EXPIRED ||
+    row.stand_down_reason === "not admitted this pass: restart latched, and the review would outlast its drain" ||
+    row.stand_down_reason === "overtaken by a repair queued before it — this review keeps its place in the queue, re-derived next pass" ||
+    row.stand_down_reason === "review lanes taken by repairs queued before their reviews — re-derived next pass" ||
+    row.stand_down_reason === RE_REVIEW_HELD_FOR_BUILD_REASON
+  );
+  return row.acted !== true && ((row.acted === false && row.light_pass_scope !== undefined) ||
+    FLEET_WITHHELD_STAND_DOWN.test(text) || admissionHeld ||
+    (row.cause === "fleet-held" && row.probe_result === "present"));
 }
 
 function stageStallInstanceHold(row: Readonly<Record<string, unknown>>): boolean {
@@ -20260,6 +20265,23 @@ function stageStallEvidence(rows: Array<Record<string, unknown>>): Array<Record<
     if (stageStallInstanceHold(row) || stageStallUnheld(row)) evidence.add(row);
   }
   return [...new Set([...evidence, ...first.values(), ...last.values()])];
+}
+
+/** The stall clock reads archives this far back. A stage that is older still counts its earlier time as its owner's. */
+const STAGE_STALL_HISTORY_WINDOW_MS = 14 * 24 * 60 * 60_000;
+
+const STAGE_STALL_FIELDS = ["ts", "run_id", "task_id", "step", "pr_number", "pr_url", "acted", "light_pass_scope", "cause",
+  "probe_result", "control", "surface"];
+const STAGE_STALL_TEXT_FIELDS = ["stand_down_reason", "reason", "detail"];
+
+/** Keeps what the stall clock reads of an archived row, and its prose only when the prose is what makes the row a hold.
+ *  Whole rows grew the shared snapshot to 678 MB, past the longest string Node can read back, so no new process could use it. */
+function stageStallRow(row: Record<string, unknown>): Record<string, unknown> {
+  const pick = (fields: readonly string[]) => Object.fromEntries(fields.filter(field => row[field] !== undefined)
+    .map(field => [field, row[field]]));
+  const lean = pick(STAGE_STALL_FIELDS);
+  return fleetWithheldPass(lean) === fleetWithheldPass(row) && stageStallInstanceHold(lean) === stageStallInstanceHold(row)
+    ? lean : { ...lean, ...pick(STAGE_STALL_TEXT_FIELDS) };
 }
 
 let stageStallHistory: ReturnType<typeof createEscalationTriageHistoryReader> | undefined;
@@ -29885,7 +29907,8 @@ async function runSweepPinned(
       try {
         stageStallHistory ??= createEscalationTriageHistoryReader({ slice: {
           holder: "sweep-stage-stall", steps: [], rawPattern: /"DAEMON-|"sweep\.disposed"/,
-          version: "first-and-last-run-rows-v2", sharedSnapshot: true, reduce: stageStallEvidence,
+          version: "first-and-last-run-rows-v3", sharedSnapshot: true, reduce: stageStallEvidence,
+          project: stageStallRow, rotationWindowMs: STAGE_STALL_HISTORY_WINDOW_MS,
         } });
         const archived = await stageStallHistory.rotations(dirname(deps.ledgerPath));
         if (!archived.ok) throw new Error(`stage clock history unreadable: ${archived.unread.join(", ")}`);

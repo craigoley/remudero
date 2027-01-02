@@ -48,36 +48,26 @@ const isLifecycleAction = (action: RegistryConsumerAction): boolean => action.st
 interface ConsumerScope { observer: SelectedRegistryObserver | undefined; active: boolean; qualifiedRun?: boolean }
 const consumerScope = new AsyncLocalStorage<ConsumerScope>();
 
-/** W1-T10573's deployer wrapper that binds an active selection before `exec bash "$@"` (src/lib/deployer.ts). */
-export const SELECTED_REGISTRY_LAUNCH_WRAPPER =
-  'export RMD_INSTANCE_REGISTRY="$1" RMD_INSTANCE_REGISTRY_DIGEST="$2" RMD_INSTANCE_REGISTRY_LAUNCH_BINDING="$3"; shift 3; exec bash "$@"';
-
-/** The argv prefix and bound command sent by deployer through the shared selected-registry wrapper. */
-export function selectedRegistryLaunchArgs(
-  registryPath: string, digest: string, launchBinding: string, command: readonly string[],
-): string[] {
-  return [
-    "-c", SELECTED_REGISTRY_LAUNCH_WRAPPER, "selected-registry-launch", registryPath, digest, launchBinding, ...command,
-  ];
+/** Bind an active selection in the lifecycle child's environment. */
+export function selectedRegistryLaunchEnv(registryPath: string, digest: string, launchBinding: string) {
+  return {
+    RMD_INSTANCE_REGISTRY: registryPath,
+    RMD_INSTANCE_REGISTRY_DIGEST: digest,
+    RMD_INSTANCE_REGISTRY_LAUNCH_BINDING: launchBinding,
+  };
 }
 /** BACKSTOP on one trusted child script's size; the whole file is read, since option cases can sit anywhere. */
 export const TRUSTED_CHILD_SCRIPT_MAX_BYTES = 4 * 1024 * 1024;
-
-/** The recycler as `bash <recycler> …`, or behind the derived-wait `recycle-wait` wrapper, at `args[from]`. */
-function recyclerAt(args: readonly string[], from: number, recycler: string): boolean {
-  return args[from] === recycler
-    || (args[from] === "-c" && args[from + 2] === "recycle-wait" && args[from + 4] === recycler);
-}
 
 /** Invocation-private argv, admitted only at the supervisor's two known shell children. */
 export function selectedRegistryLifecycleExec(installRoot: string, binding: { session?: string; pin?: string }) {
   const { session, pin } = binding;
   const recycler = join(installRoot, "deploy/recycle-container.sh"), serve = join(installRoot, "deploy/serve-container.sh");
   return (cmd: string, args: string[], options?: { env: NodeJS.ProcessEnv }): string => {
-    const selectedLaunch = args[0] === "-c" && args[1] === SELECTED_REGISTRY_LAUNCH_WRAPPER && args[2] === "selected-registry-launch";
-    const script = cmd === "bash" && (recyclerAt(args, 0, recycler) || (selectedLaunch && recyclerAt(args, 6, recycler))) ? recycler
-      : cmd === "env" && args[0]?.startsWith("RMD_STATE_DIR=") && args.at(-3) === "bash"
-        && args.at(-2) === serve && args.at(-1) === "--replace" ? serve : undefined;
+    const serveCommand = args.at(-2) === "--instance" ? args.slice(0, -2) : args;
+    const script = cmd === "bash" && args[0] === recycler ? recycler
+      : cmd === "env" && args[0]?.startsWith("RMD_STATE_DIR=") && serveCommand.at(-3) === "bash"
+        && serveCommand.at(-2) === serve && serveCommand.at(-1) === "--replace" ? serve : undefined;
     let forward = false;
     if (script && session && pin) {
       try {

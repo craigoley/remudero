@@ -17,7 +17,6 @@ const DERIVED_WAIT_S = 1680;
 const REST_FALLBACK_S = 760;
 /** The longest observed run (39 minutes) plus the time outside the wait. */
 const OBSERVED_BOUND_S = 39 * 60 + REST_FALLBACK_S;
-const HANDOFF_SHELL = 'export RMD_RECYCLE_WAIT_S="$1"; shift; exec bash "$@"';
 
 interface Row {
   step: string;
@@ -28,7 +27,7 @@ interface Harness {
   root: string;
   script: string;
   rows: Row[];
-  scripts: string[][];
+  scripts: Array<{ args: string[]; wait?: string }>;
   alerts: string[];
   escalations: number;
   /** A new `realDeployDeps` object on the same state directory, as a new tick's process makes. */
@@ -77,10 +76,10 @@ function harness(t: TestContext, opts: { history?: boolean; ledgerRows?: Record<
           h.escalations += 1;
           return "https://example.invalid/issues/1";
         },
-        execFile: (cmd, args) => {
+        execFile: (cmd, args, options) => {
           if (cmd === "launchctl") throw Object.assign(new Error("spawnSync launchctl ENOENT"), { code: "ENOENT" });
           if (cmd === "bash") {
-            h.scripts.push(args);
+            h.scripts.push({ args, wait: options?.env.RMD_RECYCLE_WAIT_S });
             if (refusal !== undefined) throw new Error(refusal);
           }
           return "";
@@ -213,8 +212,7 @@ test("W1-T12294: the recycle starts on the first tick at which it fits", (t) => 
   const result = tick(ended);
   assert.equal(result.deployed, true);
   assert.equal(ended.rowsOf("deploy.recycle_wait_fit").at(-1)?.fits, true);
-  assert.deepEqual(ended.scripts, [["-c", 'export RMD_RECYCLE_WAIT_S="${RMD_RECYCLE_WAIT_S:-$1}"; shift; exec bash "$@"',
-    "recycle-wait", String(38 * 60), ended.script]]);
+  assert.deepEqual(ended.scripts, [{ args: [ended.script], wait: String(38 * 60) }]);
   // The predicted remainder plus the time outside the wait fits the time left.
   const room = harness(t);
   stepEndsIn(t, DERIVED_WAIT_S + REST_FALLBACK_S - 10);
@@ -222,7 +220,7 @@ test("W1-T12294: the recycle starts on the first tick at which it fits", (t) => 
   stepEndsIn(t, DERIVED_WAIT_S + REST_FALLBACK_S + 10);
   assert.equal(tick(room).deployed, true);
   assert.equal(room.scripts.length, 1);
-  assert.equal(room.scripts[0]![3], String(DERIVED_WAIT_S), "the script gets the derived wait, as in W1-T12247");
+  assert.equal(room.scripts[0]!.wait, String(DERIVED_WAIT_S), "the script gets the derived wait, as in W1-T12247");
 });
 
 test("W1-T12294: each deferral writes a row with deferred_since", async (t) => {
@@ -301,7 +299,7 @@ test("W1-T12294: past the bound the recycle takes a drain handoff with the wait 
   assert.equal(handoff[0]!.deferred_since, new Date(since).toISOString());
   assert.equal(wait, Number(handoff[0]!.step_left_s) - REST_FALLBACK_S);
   assert.ok(wait + REST_FALLBACK_S <= Number(handoff[0]!.step_left_s) && wait > 1200 && wait < DERIVED_WAIT_S, `wait_s was ${wait}`);
-  assert.deepEqual(h.scripts, [["-c", HANDOFF_SHELL, "recycle-wait", String(wait), h.script]]);
+  assert.deepEqual(h.scripts, [{ args: [h.script], wait: String(wait) }]);
   // A step with no time left for a wait defers again.
   const late = harness(t);
   stepEndsIn(t, REST_FALLBACK_S + 3);
@@ -330,7 +328,8 @@ test("W1-T12294: a refusal of the bounded handoff takes the existing refusal pat
   h.real().restartBackends!().find((b) => b.name === "recycle-container")!.restart();
   assert.equal(h.rowsOf("deploy.recycle_bounded_handoff").length, 2);
   assert.equal(h.scripts.length, 2);
-  assert.equal(h.scripts[1]![1], HANDOFF_SHELL);
+  assert.deepEqual(h.scripts[1]!.args, [h.script]);
+  assert.equal(h.scripts[1]!.wait, String(h.rowsOf("deploy.recycle_bounded_handoff").at(-1)?.wait_s));
 });
 
 test("W1-T12294: a verified recycle ends the deferral", async (t) => {

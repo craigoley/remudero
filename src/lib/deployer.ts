@@ -31,7 +31,7 @@ import { fixedClock } from "./clock.js";
 import { InstanceRegistryRuntimeError, runtimeInstanceRegistryPrivateFile, runtimeInstanceRegistryText,
   runtimeInstanceRegistryInstanceName, assertInstanceRegistryRuntimeCurrent, trustedInstanceRegistryLaunchPacket } from "./instance-registry-selection.js";
 import { createSelectedRegistryObserver, observeSelectedRegistry, selectedRegistryObserverInContext,
-  selectedRegistryLaunchArgs, type SelectedRegistryConsumerOptions } from "./selected-registry-consumers.js";
+  selectedRegistryLaunchEnv, type SelectedRegistryConsumerOptions } from "./selected-registry-consumers.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import {
   DEPLOY_RESTART_PRESSURE_STEP,
@@ -206,17 +206,17 @@ export function readResourcePolicyDrift(
   stateRoot?: string, // config.root: where the tuner records a learned memory.high (state/memory-high-tuned-*.json)
 ): ResourcePolicyDrift[] | undefined {
   try {
-    const expectedArgs = exec("bash", [
-      "-c",
-      'STATE_DIR="$4"; source "$1" || exit 2; if [ "$2" = serve ]; then resource_policy_serve_args; a=("${RESOURCE_POLICY_SERVE_ARGS[@]}"); ' +
-        'else resource_policy_build_args "$3"; a=("${RESOURCE_POLICY_BUILD_ARGS[@]}"); fi; printf "%s\\n" "${a[@]}"; ' +
+    const expectedArgs = exec("env", [
+      `rmd_policy_file=${join(installPath, "deploy", "resource-policy.sh")}`,
+      `rmd_policy_role=${role}`,
+      `rmd_policy_container=${container}`,
+      `rmd_policy_state_root=${stateRoot ?? ""}`,
+      "bash", "-c",
+      'STATE_DIR="$rmd_policy_state_root"; source "$rmd_policy_file" || exit 2; ' +
+        'if [ "$rmd_policy_role" = serve ]; then resource_policy_serve_args; a=("${RESOURCE_POLICY_SERVE_ARGS[@]}"); ' +
+        'else resource_policy_build_args "$rmd_policy_container"; a=("${RESOURCE_POLICY_BUILD_ARGS[@]}"); fi; printf "%s\\n" "${a[@]}"; ' +
         `if [ -n "\${RP_HIGH_LEARNED:-}" ] && [ -n "\${RP_HIGH_POLICY:-}" ]; then printf '${LEARNED_MEMORY_HIGH_FLOOR}%s\\n' "$((RP_HIGH_POLICY * 1024 * 1024))"; fi; ` +
-        `if [ "$2" = serve ] && live="$(resource_policy_live_high "$3")"; then printf '${LIVE_MEMORY_HIGH}%s\\n' "$live"; fi`,
-      "resource-policy",
-      join(installPath, "deploy", "resource-policy.sh"),
-      role,
-      container, // the build policy is THIS container's share of the host budget, not a shared ceiling
-      stateRoot ?? "",
+        `if [ "$rmd_policy_role" = serve ] && live="$(resource_policy_live_high "$rmd_policy_container")"; then printf '${LIVE_MEMORY_HIGH}%s\\n' "$live"; fi`,
     ]);
     return resourcePolicyDriftFrom(expectedArgs, exec("docker", ["inspect", container, "--format", "{{json .HostConfig}}"]));
   } catch {
@@ -258,9 +258,10 @@ export function applyResourcePolicyLive(
     if (stored[field] !== want[field]) throw new Error(`${field} reads ${stored[field]} after the update, not ${want[field]}`);
   }
   if (!raised.has("Memory")) return;
-  const live = exec("bash", ["-c",
-    'source "$1" && cg="$(mht_cgroup_dir "$(docker inspect --format "{{.Id}}" "$2")")" && cat "$cg/memory.max" "$cg/memory.swap.max"',
-    "live-limits", join(installPath, "deploy", "memory-high-tuner.sh"), container]).trim().split(/\s+/);
+  const live = exec("env", [
+    `rmd_tuner_file=${join(installPath, "deploy", "memory-high-tuner.sh")}`, `rmd_policy_container=${container}`, "bash", "-c",
+    'source "$rmd_tuner_file" && cg="$(mht_cgroup_dir "$(docker inspect --format "{{.Id}}" "$rmd_policy_container")")" && cat "$cg/memory.max" "$cg/memory.swap.max"',
+  ]).trim().split(/\s+/);
   const limits = [["memory.max", want.Memory], ["memory.swap.max", want.MemorySwap - want.Memory]] as const;
   limits.forEach(([file, bytes], n) => {
     if (live[n] !== String(bytes)) throw new Error(`${file} reads ${live[n] ?? "nothing"} after the update, not ${bytes}`);
@@ -313,11 +314,15 @@ export function readMountPlanDrift(
   container: string,
 ): MountPlanDrift[] | undefined {
   try {
-    const plan = exec("bash", [
-      "-c",
-      '(source "$1" || exit 2; scratch_plan "$2" "$3" || exit 3; ' +
+    const plan = exec("env", [
+      `rmd_scratch_file=${join(installPath, "deploy", "scratch-mounts.sh")}`,
+      `rmd_scratch_state_root=${stateDir}`,
+      `rmd_scratch_container=${container}`,
+      `rmd_serve_launcher=${join(installPath, "deploy", "serve-container.sh")}`,
+      "bash", "-c",
+      '(source "$rmd_scratch_file" || exit 2; scratch_plan "$rmd_scratch_state_root" "$rmd_scratch_container" || exit 3; ' +
         // W1-T13278: a green serve (a blue-green swap's replacement) owns the -green /tmp, so its plan is green's.
-        "case \"$3\" in *-serve) [ \"$(docker inspect --format '{{index .Config.Labels \"rmd.serve.color\"}}' \"$3\" 2>/dev/null)\" != green ] || " +
+        "case \"$rmd_scratch_container\" in *-serve) [ \"$(docker inspect --format '{{index .Config.Labels \"rmd.serve.color\"}}' \"$rmd_scratch_container\" 2>/dev/null)\" != green ] || " +
         "scratch_serve_colour -green ;; esac; " +
         'for d in "${SCRATCH_DIRS[@]}"; do [ "$d" = "$(scratch_test_slot_dir)" ] && continue; p="$d"; ' +
         'while [ ! -e "$p" ]; do p="$(dirname "$p")"; done; { [ -d "$p" ] && [ -w "$p" ]; } || exit 4; done; ' +
@@ -325,12 +330,7 @@ export function readMountPlanDrift(
         "[ -n \"$s\" ] && printf 'bind\\t%s\\t%s\\n' \"$s\" \"$t\"; done; " +
         'i=0; while [ "$i" -lt "${#SCRATCH_ARGS[@]}" ]; do [ "${SCRATCH_ARGS[$i]}" = -e ] && ' +
         "printf 'env\\t%s\\n' \"${SCRATCH_ARGS[$((i + 1))]}\"; i=$((i + 2)); done); " +
-        'if [ "$3" = remudero-serve ] && [ -f "$4" ]; then bash "$4" --fleet-auth-plan || exit 5; fi; exit 0',
-      "scratch-mounts",
-      join(installPath, "deploy", "scratch-mounts.sh"),
-      stateDir,
-      container,
-      join(installPath, "deploy", "serve-container.sh"),
+        'if [ "$rmd_scratch_container" = remudero-serve ] && [ -f "$rmd_serve_launcher" ]; then bash "$rmd_serve_launcher" --fleet-auth-plan || exit 5; fi; exit 0',
     ]);
     return mountPlanDriftFrom(
       plan,
@@ -3233,15 +3233,16 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
       // unresolved instance still invokes it bare, so the refusal stands rather than a guess.
       const script = [recycleContainerScript, ...(recycleInstance ? ["--instance", recycleInstance] : []),
         ...(bootedImage === undefined ? [] : ["--local-image", bootedImage])];
-      const options = { env: { ...process.env, RMD_RECYCLE_CALLER: "deploy-tick" } };
-      const runScript = (command: string[]) => {
+      const env: NodeJS.ProcessEnv = { ...process.env, RMD_RECYCLE_CALLER: "deploy-tick" };
+      const runScript = (wait?: string) => {
+        if (wait !== undefined) env.RMD_RECYCLE_WAIT_S = wait;
         beforeStart?.();
-        if (selectedPacket === undefined) return exec("bash", command, options);
+        if (selectedPacket === undefined) return exec("bash", script, { env });
         const packet = selectedPacket.split("\n");
         try {
-          return exec("bash", selectedRegistryLaunchArgs(packet[1]!, packet[2]!, packet[3]!, command), options);
+          return exec("bash", script, { env: { ...env, ...selectedRegistryLaunchEnv(packet[1]!, packet[2]!, packet[3]!) } });
         } catch {
-          // Child/OS errors can quote private argv; unknown launch failure is never a public diagnostic of those bytes.
+          // Child/OS errors can contain private binding bytes.
           throw new InstanceRegistryRuntimeError("launcher_failed");
         }
       };
@@ -3281,7 +3282,7 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
             bound_s: bound.bound_s,
             deferred_since: fixedClock(sinceMs).iso(),
           });
-          runScript(["-c", 'export RMD_RECYCLE_WAIT_S="$1"; shift; exec bash "$@"', "recycle-wait", String(handoffWaitS), ...script]);
+          runScript(String(handoffWaitS));
           return;
         }
         throw deferredFitError(
@@ -3299,13 +3300,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
           },
         );
       }
-      if (useDerived) {
-        // The derived wait is a DEFAULT: an operator's RMD_RECYCLE_WAIT_S wins, decided by the shell so this
-        // file reads no environment itself.
-        runScript(["-c", 'export RMD_RECYCLE_WAIT_S="${RMD_RECYCLE_WAIT_S:-$1}"; shift; exec bash "$@"', "recycle-wait", String(derived.waitS), ...script]);
-        return;
-      }
-      runScript(script);
+      // A non-empty operator wait overrides the derived default.
+      runScript(useDerived ? env.RMD_RECYCLE_WAIT_S || String(derived.waitS) : undefined);
     }, true),
   };
 
@@ -3762,7 +3758,8 @@ export function realDeployDeps(o: RealDeployOpts, sensorExec?: DeploySensorExec)
         }
         // A lane-less worker: its pid is gone, or the pid now belongs to a younger process than the blocker was.
         const out = exec("docker", [
-          "exec", imageShaContainer, "sh", "-c", `ps -o etimes= -p ${Math.trunc(blocker.pid ?? 0)} 2>/dev/null; echo done`,
+          "exec", "-e", `rmd_blocker_pid=${Math.trunc(blocker.pid ?? 0)}`, imageShaContainer,
+          "sh", "-c", 'ps -o etimes= -p "$rmd_blocker_pid" 2>/dev/null; echo done',
         ]);
         const etimes = Number(out.split("\n")[0]!.trim());
         return !Number.isFinite(etimes) || out.split("\n")[0]!.trim() === "" || etimes < blocker.ageS;
