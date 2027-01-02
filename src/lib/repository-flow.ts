@@ -3,7 +3,7 @@
 import { z } from "zod";
 import { createBoardSnapshotReader, readOpenBoardSnapshot } from "./board-snapshot-cache.js";
 import { fingerprintLedgerLine, openLedgerUnion } from "./ledger-union.js";
-import { buildBatchedGithub, taskIdFromRunBranch } from "./status.js";
+import { buildBatchedGithub, debunkedTrailerUrls, taskIdFromRunBranch } from "./status.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import type { BoardPrRest } from "./open-prs-rest.js";
 import { ANALYTICS_REFRESH_INTERVAL_MS, ANALYTICS_REFRESH_TIMEOUT_MS } from "./analytics-route.js";
@@ -361,10 +361,6 @@ export async function captureRepositoryFlow(root: string, stateDir: string, repo
       if (parsePrefixedTaskId(id) || /^W\d+-T\d+[A-Za-z]?$/.test(id)) candidates.add(id);
     }
   }
-  for (const id of candidates) {
-    const hit = lookup?.(id);
-    if (hit) credit(hit.number, id);
-  }
   const prComplete = closed.closed !== undefined && open.ok;
   result.sources.openObservedAt = openAt === undefined ? null : fixedClock(openAt).iso();
   result.sources.closedObservedAt = closedAt === undefined ? null : fixedClock(closedAt).iso();
@@ -380,6 +376,7 @@ export async function captureRepositoryFlow(root: string, stateDir: string, repo
   let complete = true, live = false, earliest: number | undefined, latest: number | undefined, overflow = false;
   const fingerprints = new Set<string>();
   const repairs = new Map<string, Repair>();
+  const corrections: Record<string, unknown>[] = [];
   const ledgerFrom = result.windows[1]!.from;
   const costs = deliveredCosts(repository, ledgerFrom);
   const stream = openLedgerUnion(stateDir, { since: ledgerFrom, dedupe: false,
@@ -389,6 +386,7 @@ export async function captureRepositoryFlow(root: string, stateDir: string, repo
       const at = time(row.ts);
       if (at === undefined || at > now) { complete = false; return; }
       costs.accept(row, raw, at);
+      if (row.step === "correction.provenance") corrections.push(row);
       earliest = earliest === undefined ? at : Math.min(earliest, at);
       latest = latest === undefined ? at : Math.max(latest, at);
       if (overflow || row.step !== "fix.dispatch") return;
@@ -432,6 +430,12 @@ export async function captureRepositoryFlow(root: string, stateDir: string, repo
     // The public ledgerCorpus remains partial/unavailable and repair totals cannot claim completeness.
     complete = false;
     gaps.add("ledger collection failed; repair totals are unavailable");
+  }
+  // Trailer credit waits for the ledger: a correction debunks its (task, PR url) pair, as in deriveStatus. Only the
+  // trailing-window rows are read here, so a correction older than the window is not applied.
+  for (const id of candidates) {
+    const hit = lookup?.(id);
+    if (hit && !debunkedTrailerUrls(corrections, id).has(hit.url)) credit(hit.number, id);
   }
   result.sources.ledgerObservedAt = live ? clock.iso() : null;
   result.sources.ledgerCorpus = live && complete ? "observed" : live || earliest !== undefined ? "partial" : "unavailable";
