@@ -308,7 +308,7 @@ export async function runModelHoldout(input: ModelHoldoutInput): Promise<string>
 /** The retro's call: a throw is printed and never fails the retro. */
 export async function reportModelHoldout(input: ModelHoldoutInput, say: (line: string) => void): Promise<void> {
   try {
-    say(`model holdout: ${await runModelHoldout(input)}`);
+    await runModelHoldout(input);
   } catch (error) {
     say(`model holdout: the pass failed: ${shortReason(error)}`);
   }

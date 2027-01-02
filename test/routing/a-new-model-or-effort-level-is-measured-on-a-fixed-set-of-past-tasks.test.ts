@@ -164,6 +164,10 @@ test("W1-T12156 criterion 4: a pass that cannot run names its reason and writes 
   const said: string[] = [];
   await reportModelHoldout({ ...f.input, trials: () => { throw new Error("bad registration"); } }, (line) => said.push(line));
   assert.deepEqual(said, ["model holdout: the pass failed: bad registration"]);
+
+  said.length = 0;
+  await reportModelHoldout({ ...f.input, trials: () => [], codexTrials: () => [] }, (line) => said.push(line));
+  assert.deepEqual(said, [], "no candidate means the pass has nothing to report");
 });
 
 test("W1-T12156 criterion 4: a cut pair counts its start, is tried again, and the start cap ends with too few graded", async (t) => {
