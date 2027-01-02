@@ -93,7 +93,7 @@ export const LEDGER_COLD_READER_REGISTRY: readonly LedgerColdReaderRow[] = [
     reason: "serve policy gate: a rotation window with no floor under it, and no cold check" },
   { file: "src/lib/serve-policy-convergence.ts", site: "readFileSync", cold: "full-history",
     reason: "serve policy gate: a rotation window with no floor under it, and no cold check" },
-  { file: "src/lib/serve-policy-convergence.ts", site: "sleep", cold: "full-history",
+  { file: "src/lib/serve-policy-convergence.ts", site: "readServeHandoffLedgerUnion", cold: "full-history",
     reason: "serve policy gate: reads the supervisor's handoff rows over the deadline's rotation window, with no cold check; an unread ledger leaves the deadline deciding" },
   { file: "src/log-request-child.ts", site: "oneRead", cold: "refuses",
     reason: "onColdExcluded makes the answer report the count as incomplete" },

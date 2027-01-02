@@ -9,6 +9,8 @@
  * (delta archiving), so a union reader still sees it; only the live file drops it.
  */
 
+import { systemClock } from "./clock.js";
+
 /** The rotation's parsed row, structurally — ledger.ts's own `ParsedLedgerLine` satisfies it. */
 export interface CarriedRow {
   json?: Record<string, unknown>;
@@ -145,6 +147,11 @@ export const MERGED_PR_SPENT_STEPS: ReadonlySet<string> = new Set([
   // W1-T20049: the first is read from the archives only, the others by one open pull request or its head, and by gardens from the archives.
   // `fix.commit_refused` and `fix.stood_down` stay: they end a TASK's round (sweep.ts's readFixRungEnd), whose `fix.dispatch` row stays too.
   "fix.self_check", "fix.learnings_outcome", "fix.pin_request", "sweep.fix.dispatch_failed",
+  // W1-T20685: each live reader looks these up by an open pull request, its head or its url; the other readers take the archives.
+  "automerge.direct_merge_updated", "sweep.update_branch.updated", "sweep.update_branch.attempted",
+  "sweep.update_branch.pending_guard", "sweep.update_head_confirmed", "fix.live_round_resumed", "sweep.task_hold_comment",
+  "sweep.contract_amended.refresh", "sweep.head_contract_refresh.attempted", "sweep.repeat_review_held",
+  "sweep.repeat_review_hold_ended", "sweep.ci_gate_reaggregated", "sweep.base_red.stood_down",
 ]);
 
 /** review.ts's re-review request, named here because review.ts reaches this module through ledger.ts. */
@@ -225,13 +232,26 @@ export const OPEN_PR_RECEIPT_STEPS: ReadonlyMap<string, (row: Record<string, unk
   ["sweep.update_branch.updated", isOwnFileRefreshRow],
 ]);
 
+/** PRIMARY CONTROL: how long a row of {@link AGED_AFTER_MERGE_STEPS} stays once its pull request has merged. A refusal amendment looks three days back. */
+const AGED_AFTER_MERGE_KEPT_MS = 3 * 24 * 60 * 60 * 1000;
+
+/** W1-T20691: steps whose rows leave {@link AGED_AFTER_MERGE_KEPT_MS} after they were written, and only once their pull request has
+ *  merged. Their live readers ask about an open pull request, one head, the newest lifetime or a task's last three days; the gardeners, trials and
+ *  learners read the archives. The steps readFixRungEnd folds by task stay: a task's later pull request would read a gap
+ *  in them as another end. */
+export const AGED_AFTER_MERGE_STEPS: ReadonlySet<string> = new Set([
+  "fix.base_refreshed", "fix.exhausted", "fix.needs_design", "fix.strike_refunded", "fix.superseded", "review.in_process_reclaimed", "review.post_refused", "review.semantic_incomplete",
+  "review.skipped_closed_lifecycle", "shadow.review.semantic_incomplete", "sweep.base_fixed.refresh", "sweep.base_red.refresh",
+  "sweep.fix.checkout_claim_declined",
+]);
+
 /** How the rows of a carried step leave the live log: their pull request merges, a newer row takes their place, a set time
  *  passes, or the step's newest-N cap drops the oldest. */
 export type CarriedStepEnd = "merge" | "newer_row" | "age" | "count";
 
 /** Steps that {@link pruneCarriedRows} ends at the merge by a rule of their own, beside {@link MERGED_PR_SPENT_STEPS}. */
 const OWN_MERGE_RULE_STEPS: ReadonlySet<string> = new Set(["sweep.disposed", "review.posted", REVIEW_REQUEUED_STEP, "fix.ci_wait_handoff",
-  FINDING_ROUTED_STEP]);
+  FINDING_ROUTED_STEP, "sweep.fix.claim_yielded", "risk_judge.stop_checked"]);
 
 /**
  * W1-T19726: steps whose rows only the newest-N cap ends, each with why no merge, newer row or age may end them. A new
@@ -241,13 +261,43 @@ export const COUNT_ENDED_STEPS: ReadonlyMap<string, string> = new Map([
   ["daemon.sweep_light.held", "Instance holds span PR stages independently of merges or newer holds; the newest-N cap bounds live rows and the stage clock reads older evidence from archives."],
 ]);
 
+/** PRIMARY CONTROL: how long a row of {@link AGE_ENDED_STEPS} stays. Its longest look back is the status board's day. */
+const AGE_ENDED_KEPT_MS = 3 * 24 * 60 * 60 * 1000;
+
+/** W1-T20688: steps whose rows leave {@link AGE_ENDED_KEPT_MS} after they were written, each with the live reader that looks no further
+ *  back. The newest row of each step stays whatever its age. They name no pull request, so no merge ends them, and too few
+ *  come in a day for the newest-N cap to hold them small. */
+export const AGE_ENDED_STEPS: ReadonlyMap<string, string> = new Map([
+  ["daemon.freshness_drain.completed", "restartCycleRow reads the drain of the restart that just ran; priorChildPlacements reads the newest row, and a wait measured since moves a kind again"],
+  ["daemon.freshness_exit", "restartCycleRow, the crash check and the watchdog read the newest lifetime's end; the seven-day history reads the archives"],
+  ["daemon.summary", "the crash check reads the newest lifetime's row and the board the newest one; its week of restarts comes from the archives"],
+  ["daemon_selfrestart_for_freshness", "restartCycleRow reads the restart that just ran; the heartbeat reads the newest row"],
+  ["daemon.handoff_yielded", "restartCycleRow reads the handoff of the restart that just ran"],
+  ["daemon.standby_promoted", "restartCycleRow reads the handoff of the restart that just ran"],
+  ["daemon.signal_exit", "the crash check and stoppedCycleRow read the newest lifetime's end, the latter from the archives too"],
+  ["daemon.signal_drain.started", "stoppedCycleRow reads the newest lifetime's drain, from the archives too"],
+  ["daemon.signal_drain.completed", "stoppedCycleRow reads the newest lifetime's drain, from the archives too"],
+  ["lane.idle_summary", "the board sums one day, the dispatch-stall rule two hours, and a start reads the newest row"],
+  ["inbox.draft_batch", "the heartbeat reads the newest row"],
+  ["inbox.draft_batch.skipped", "the heartbeat reads the newest row"],
+  ["inbox.draft_batch.deferred", "the heartbeat reads the newest row"],
+  ["run_child.boot_settlement", "no code reads it back; a person reads the last starts"],
+]);
+
 /** When the rows of `step` leave the live log, or undefined when nothing says so. `endsByAge` is ledger.ts's own time bounds. */
 export function carriedStepEnd(step: string, endsByAge: (step: string) => boolean): CarriedStepEnd | undefined {
-  if (MERGED_PR_SPENT_STEPS.has(step) || OPEN_PR_RECEIPT_STEPS.has(step) || OWN_MERGE_RULE_STEPS.has(step)) return "merge";
+  if (MERGED_PR_SPENT_STEPS.has(step) || AGED_AFTER_MERGE_STEPS.has(step) || OPEN_PR_RECEIPT_STEPS.has(step) || OWN_MERGE_RULE_STEPS.has(step)) return "merge";
   if (LATEST_ROW_LEDGER_STEPS.has(step)) return "newer_row";
-  if (endsByAge(step)) return "age";
+  if (AGE_ENDED_STEPS.has(step) || endsByAge(step)) return "age";
   return COUNT_ENDED_STEPS.has(step) ? "count" : undefined;
 }
+
+/** W1-T20685: every step whose rows a merge ends, so that a merged pull request they name belongs on the sweep's list. Beside the
+ *  spent steps: a checked stop, which stays {@link RISK_STOP_CHECKED_KEPT_MS}, and a round that yielded, which ledger.ts keeps by its
+ *  surface. It voids a dispatch row of one head of an open pull request; adaptive-wip.ts reads the archives. */
+const MERGE_ENDED_STEPS: ReadonlySet<string> = new Set([...MERGED_PR_SPENT_STEPS, ...AGED_AFTER_MERGE_STEPS, "sweep.fix.claim_yielded", "risk_judge.stop_checked"]);
+
+export const stepEndsAtMerge = (step: string): boolean => MERGE_ENDED_STEPS.has(step);
 
 /** A row {@link OPEN_PR_RECEIPT_STEPS} keeps for its PR's open life. */
 export function isOpenPrReceiptRow(row: Record<string, unknown>): boolean {
@@ -297,6 +347,11 @@ export function riskStopFindings(row: Readonly<Record<string, unknown>>): string
 
 /** How long after its merge a pull request may still get its ruling for the record (sweep.ts's `recordMergedRulings`). */
 export const RISK_RECORD_WINDOW_MS = 24 * 60 * 60 * 1000;
+
+/** W1-T20685 — how long a checked stop outlives its merge. {@link RISK_RECORD_WINDOW_MS} after a merge no stop is checked again
+ *  (sweep.ts's `mergedRiskStops`), and the daily summary counts one day. Every other reader takes the archives.
+ *  BACKSTOP: twice that window. */
+export const RISK_STOP_CHECKED_KEPT_MS = 2 * RISK_RECORD_WINDOW_MS;
 
 /**
  * W1-T19157 — which of `rows` the count of stopped pull requests still needs, as a test over one row: a stop until its pull
@@ -493,7 +548,7 @@ export function mergedPrListKeys(row: Readonly<Record<string, unknown>>): string
 }
 
 /** Rows the next live file need not carry: merged PRs' sweep and review rows, and superseded latest-only rows. */
-export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] {
+export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[], nowMs = systemClock.now()): T[] {
   const merged = new Set<string>();
   // W1-T5759: a CLOSED terminal row covers only the PR's rows that precede it in file order, because a closed
   // PR can be reopened and the rows the sweep writes while it is open again are live. A merge cannot be undone.
@@ -508,6 +563,7 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] 
     const keyOf = row.step === undefined ? undefined : LATEST_ROW_LEDGER_STEPS.get(row.step);
     // File order, not ts order: the readers take the LAST row in the file.
     if (keyOf) latestByKey.set(`${row.step}\u0000${keyOf(row.json)}`, row);
+    else if (row.step !== undefined && AGE_ENDED_STEPS.has(row.step)) latestByKey.set(row.step, row);
   }
   const ciWaits = liveCiWaitHandoffs(rows, merged);
   const prKeyOf = rowPrKeyOf(rows);
@@ -518,10 +574,20 @@ export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[]): T[] 
     if (row.step === FINDING_ROUTED_STEP) return !merged.has(prUrlKey(row.json.pr_url) ?? "");
     const keyOf = LATEST_ROW_LEDGER_STEPS.get(row.step);
     if (keyOf) return latestByKey.get(`${row.step}\u0000${keyOf(row.json)}`) === row;
-    if (MERGED_PR_SPENT_STEPS.has(row.step)) {
-      return !merged.has(prKeyOf(row.json) ?? "") && !(CLOSED_PR_SPENT_STEPS.has(row.step) && longClosed(row.json));
+    if (AGE_ENDED_STEPS.has(row.step)) {
+      return latestByKey.get(row.step) === row || !(nowMs - Date.parse(String(row.json.ts)) > AGE_ENDED_KEPT_MS);
+    }
+    if (row.step === RISK_STOP_CHECKED_STEP) {
+      const ended = row.json.decided_by === "main_check" || merged.has(prKeyOf(row.json) ?? ""); // main is asked about a merge only
+      return !(ended && nowMs - Date.parse(String(row.json.ts)) > RISK_STOP_CHECKED_KEPT_MS);
+    }
+    if (AGED_AFTER_MERGE_STEPS.has(row.step)) {
+      return !(merged.has(prKeyOf(row.json) ?? "") && nowMs - Date.parse(String(row.json.ts)) > AGED_AFTER_MERGE_KEPT_MS);
     }
     const receipt = isOpenPrReceiptRow(row.json);
+    if (stepEndsAtMerge(row.step) && !receipt) {
+      return !merged.has(prKeyOf(row.json) ?? "") && !(CLOSED_PR_SPENT_STEPS.has(row.step) && longClosed(row.json));
+    }
     // W1-T17990: a `sweep.review_requeued` row releases one head's verdict, so it leaves with its PR's `review.posted` rows.
     if (row.step !== "sweep.disposed" && row.step !== "review.posted" && row.step !== REVIEW_REQUEUED_STEP && !receipt) return true;
     const key = sweepPrKey(row.json);

@@ -15,11 +15,14 @@ import { loadMounts, mountsPath } from "#src/lib/mounts.js";
 import { spendRoleOf } from "#src/lib/spend-rows.js";
 import { captureGardenerSpendSource, foldGardenerSpend } from "#src/lib/gardener-spend.js";
 import { workerExecutionEvidence } from "#src/lib/worker-execution-evidence.js";
+import { benchmarkEvidenceByLane } from "#src/lib/evidence-coverage-gardener.js";
+import { collectWorkerResult } from "#src/lib/worker.js";
+import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
 /** The Foundry deployment a sonnet spawn from this checkout starts on: the committed table picks it, so it moves with the lead. */
 const SONNET = foundryClaudeLadder("sonnet", "balanced", loadMounts(mountsPath(REPO_ROOT)).capabilities)[0]!;
 
-function assignment(id: string, provider: "cash" | "codex", model: string): WorkerSelectionAssignment {
+function assignment(id: string, provider: WorkerSelectionAssignment["selected"]["provider"], model: string): WorkerSelectionAssignment {
   return { version: 1, id, phase: "pre-execution",
     requested: { model: "requested", effort: "medium", maxTurns: 2 },
     selected: { provider, model, effort: "medium" },
@@ -296,14 +299,14 @@ test("cash ladder fallback attempts keep each selected model and cost on its own
   } finally { clearOpenWeightAbsence(); rmSync(root, { recursive: true, force: true }); }
 });
 
-test("real cash worker boundary emits a distinct assignment for each walked model", async () => {
+test("real cash worker boundary emits a distinct assignment for each walked model through the default sweep-fix spawn", async () => {
   const root = mkdtempSync(join(tmpdir(), "rmd-benchmark-real-cash-"));
   clearOpenWeightAbsence();
   try {
     const settingsFile = join(root, "settings.json");
     writeFileSync(settingsFile, JSON.stringify({ sandbox: { enabled: true, failIfUnavailable: true, allowUnsandboxedCommands: false } }), "utf8");
     const models: string[] = [];
-    const final = await benchmarkNonDispatchSpawn("inbox-draft", spawnWorker)({
+    const final = await benchmarkNonDispatchSpawn("sweep-fix")({
       cwd: REPO_ROOT,
       permissionMode: "bypassPermissions",
       settingsFile,
@@ -331,6 +334,11 @@ test("real cash worker boundary emits a distinct assignment for each walked mode
     assert.deepEqual(attempts.map((row) => row.selection_assignment_id), assignments.map((row) =>
       (row.worker_assignment as WorkerSelectionAssignment).id));
     assert.equal(final.selectionAssignmentId, (assignments[1]!.worker_assignment as WorkerSelectionAssignment).id);
+    assert.deepEqual(attempts.map(row => row.total_cost_usd), [0, 0.25]);
+    const snapshot = benchmarkEvidenceByLane(ledger, new Date().toISOString()).get("sweep-fix")!;
+    assert.equal(snapshot.joinedTerminalOutcomes, 2);
+    assert.deepEqual(snapshot.outcomes, { success: 1, failure: 1, unavailable: 0 });
+    assert.equal(snapshot.accounting.apiRequestCostUsd, 0.25);
   } finally { clearOpenWeightAbsence(); rmSync(root, { recursive: true, force: true }); }
 });
 
@@ -366,25 +374,132 @@ test("real cash ladder continues when a fallback telemetry callback throws", asy
     rmSync(root, { recursive: true, force: true }); }
 });
 
-test("non-dispatch benchmark receipt failure preserves normal flow", async () => {
+test("non-dispatch benchmark receipt failure preserves normal flow", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-benchmark-sweep-write-failure-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
   const selected = assignment("unpersisted", "cash", "model");
   const returned = result("cash", "model", selected.id);
   const raw = (async (input: SpawnWorkerArgs) => {
     input.onSelectionAssignment?.(selected);
     return returned;
   }) as typeof spawnWorker;
-  let originalAssignmentCalls = 0;
-  assert.equal(await benchmarkNonDispatchSpawn("triage", raw)({ ...args("/dev/null"),
-    onSelectionAssignment: () => { originalAssignmentCalls += 1; } }), returned,
-    "an unavailable ledger root cannot fail or change the worker");
-  assert.equal(originalAssignmentCalls, 1, "benchmark sink failure cannot skip the original callback");
   const thrown = new Error("worker failed");
   const failing = (async (input: SpawnWorkerArgs) => {
     input.onSelectionAssignment?.(selected);
     throw thrown;
   }) as typeof spawnWorker;
-  await assert.rejects(benchmarkNonDispatchSpawn("triage", failing)(args("/dev/null")),
-    (error: unknown) => error === thrown, "telemetry cannot replace the worker's error");
+  for (const ledgerRoot of [root, "/dev/null"]) {
+    const calls: WorkerSelectionAssignment[] = [];
+    const input = { ...args(ledgerRoot), onSelectionAssignment: (value: WorkerSelectionAssignment) => { calls.push(value); } };
+    assert.equal(await benchmarkNonDispatchSpawn("sweep-fix", raw)(input), returned,
+      "an unavailable ledger root cannot fail or change the worker");
+    await assert.rejects(benchmarkNonDispatchSpawn("sweep-fix", failing)(input),
+      (error: unknown) => error === thrown, "telemetry cannot replace the worker's error");
+    assert.deepEqual(calls, [selected, selected], "each original callback survives receipt failure");
+  }
+  const failed = rows(root).find(row => row.step === "worker.attempt" && row.success === false)!;
+  assert.equal(failed.cost_unavailable_reason, "worker-result-not-reported");
+  assert.equal(failed.total_cost_usd, undefined);
+});
+
+test("test/benchmark-nondispatch-attempts.test.ts: sweep-fix costs retain joins, buckets and missing reasons", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-benchmark-sweep-cost-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const ledger = writeLedger([], { dir: join(root, "state") });
+  // The SDK preserves a priced error result after its post-result throw; an empty stream supplies only placeholders.
+  const subscription = await collectWorkerResult((async function* () {
+    yield { type: "result", subtype: "success", total_cost_usd: 0.5, num_turns: 1 };
+  })(), { childEnvKeys: [] });
+  const sdkFailure = await collectWorkerResult((async function* () {
+    yield { type: "result", subtype: "error_during_execution", is_error: true, total_cost_usd: 0.0625, num_turns: 1 };
+    throw new Error("Claude Code returned an error result: provider failed");
+  })(), { childEnvKeys: ["ANTHROPIC_API_KEY"] });
+  const empty = await collectWorkerResult((async function* () {})(), { childEnvKeys: [] });
+  assert.equal(empty.subtype, "error_incomplete_output");
+  const cases = [
+    { id: "empty", value: { ...empty, selectionAssignmentId: "empty" }, reason: "worker-result-envelope-not-reported" },
+    { id: "paid", value: result("cash", "cash", "paid"), cost: 0.25 },
+    { id: "failed", value: { ...result("cash", "cash", "failed", true), costUsd: 0.125 }, cost: 0.125 },
+    { id: "zero", value: { ...result("cash", "cash", "zero"), costUsd: 0 }, cost: 0 },
+    { id: "subscription", value: { ...subscription, selectionAssignmentId: "subscription" }, cost: 0.5 },
+    { id: "sdk-failure", value: { ...sdkFailure, selectionAssignmentId: "sdk-failure" }, cost: 0.0625 },
+    { id: "placeholder", value: { ...result("codex", "codex", "placeholder"), costUsd: 0 },
+      reason: "subscription-cost-not-reported" },
+    { id: "absent", value: { ...result("codex", "codex", "absent", true), costUsd: 0,
+      outputRetention: { text: { state: "complete", bytesRead: 0 }, blocks: { state: "complete", bytesRead: 0 },
+        stderr: { state: "complete", bytesRead: 0 }, originalSubtype: "error_exit_143",
+        completion: { state: "absent", reason: "Codex stdout report is absent" } } satisfies NonNullable<WorkerResult["outputRetention"]> },
+      reason: "codex-stdout-report-absent" },
+  ];
+  for (const entry of cases) {
+    const raw = (async (input: SpawnWorkerArgs) => {
+      input.onSelectionAssignment?.(assignment(entry.id, entry.value.provider ?? "claude", entry.value.model));
+      return entry.value;
+    }) as typeof spawnWorker;
+    assert.equal(await benchmarkNonDispatchSpawn("sweep-fix", raw)(args(root)), entry.value);
+  }
+  const departed = { ...result("cash", "cash-a", "fallback-paid", true), costUsd: 0.375 };
+  const final = { ...result("cash", "cash-b", "fallback-final"), costUsd: 0.625 };
+  const fallbackCalls: string[] = [];
+  const fallback = (async (input: SpawnWorkerArgs) => {
+    input.onSelectionAssignment?.(assignment("fallback-paid", "cash", "cash-a"));
+    const attempt = { selectionAssignmentId: "fallback-paid", model: "cash-a", reason: "draft-contract" as const, result: departed };
+    input.onModelFallbackAttempt?.(attempt);
+    input.onModelFallbackAttempt?.(attempt);
+    input.onSelectionAssignment?.(assignment("fallback-missing", "cash", "cash-missing"));
+    input.onModelFallbackAttempt?.({ selectionAssignmentId: "fallback-missing", model: "cash-missing", reason: "unsupported-response-format" });
+    input.onSelectionAssignment?.(assignment("fallback-final", "cash", "cash-b"));
+    return final;
+  }) as typeof spawnWorker;
+  assert.equal(await benchmarkNonDispatchSpawn("sweep-fix", fallback)({ ...args(root),
+    onModelFallbackAttempt: attempt => { fallbackCalls.push(attempt.model); } }), final);
+  assert.deepEqual(fallbackCalls, ["cash-a", "cash-a", "cash-missing"]);
+  const failure = Object.assign(new Error("transport /private/worker/session sk-secretvalue"), { code: "EIO" });
+  const throwing = (async (input: SpawnWorkerArgs) => {
+    input.onSelectionAssignment?.(assignment("thrown", "codex", "codex"));
+    throw failure;
+  }) as typeof spawnWorker;
+  await assert.rejects(benchmarkNonDispatchSpawn("sweep-fix", throwing)(args(root)), error => error === failure);
+  const attempts = rows(root).filter(row => row.step === "worker.attempt");
+  assert.equal(attempts.length, 12, "a repeated fallback callback writes no duplicate attempt");
+  for (const entry of cases) {
+    const row = attempts.find(row => row.selection_assignment_id === entry.id)!;
+    assert.equal(row.total_cost_usd, entry.cost, entry.id);
+    assert.equal(row.cost_unavailable_reason, entry.reason, entry.id);
+  }
+  assert.deepEqual(attempts.slice(8).map(row => [row.selection_assignment_id, row.total_cost_usd, row.cost_unavailable_reason]), [
+    ["fallback-paid", 0.375, undefined], ["fallback-missing", undefined, "worker-result-not-reported"],
+    ["fallback-final", 0.625, undefined], ["thrown", undefined, "worker-result-not-reported"],
+  ]);
+  const thrown = attempts.at(-1)!;
+  assert.equal(thrown.pre_selection, false);
+  assert.equal(thrown.error_class, "Error");
+  assert.equal(thrown.error_code, "EIO");
+  assert.equal(thrown.error_message, "transport <path> <secret>");
+  assert.equal(thrown.worker_failure, "spawn-threw-before-result");
+  assert.equal(rows(root).some(row => row.step === "verdict"), false, "advisory coverage emits no sweep outcome");
+  const assigned = rows(root).filter(row => row.step === "worker.assignment");
+  assert.deepEqual(attempts.map(row => row.selection_assignment_id),
+    assigned.map(row => (row.worker_assignment as WorkerSelectionAssignment).id));
+  // Retained receipts may predate both cost and billing metadata; replayed rows must not add charges.
+  ledger.append([
+    { step: "worker.assignment", lane: "sweep-fix", worker_assignment: assignment("legacy-missing", "claude", "claude") },
+    { step: "worker.attempt", lane: "sweep-fix", selection_assignment_id: "legacy-missing" },
+    { step: "worker.assignment", lane: "sweep-fix", worker_assignment: assignment("legacy-unclassified", "claude", "claude") },
+    { step: "worker.attempt", lane: "sweep-fix", selection_assignment_id: "legacy-unclassified", success: true, total_cost_usd: 0.875 },
+    assigned[0]!, attempts[0]!,
+  ]);
+  const snapshot = benchmarkEvidenceByLane(rows(root), new Date().toISOString()).get("sweep-fix")!;
+  assert.equal(snapshot.assignments, 14);
+  assert.equal(snapshot.joinedTerminalOutcomes, 14);
+  assert.equal(snapshot.assignmentsWithoutTerminal, 0);
+  assert.equal(snapshot.terminalsWithoutAssignment, 0);
+  assert.deepEqual(snapshot.duplicates, { assignmentRows: 1, terminalRows: 1 });
+  assert.deepEqual(snapshot.outcomes, { success: 6, failure: 7, unavailable: 1 });
+  assert.deepEqual(snapshot.coverage.cost, { denominator: 14, observed: 8, noTerminal: 0, notRecorded: 6 });
+  assert.deepEqual(snapshot.accounting, { source: "worker-result-estimate-not-invoice",
+    apiRequestsWithCost: 6, apiRequestCostUsd: 1.4375,
+    subscriptionCallsWithNotionalCost: 1, subscriptionNotionalCostUsd: 0.5, unclassifiedCostRows: 1 });
 });
 
 test("Codex attempts preserve explicit notional pricing without turning it into cash or a served model", async () => {

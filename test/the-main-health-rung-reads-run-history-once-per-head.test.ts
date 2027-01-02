@@ -34,6 +34,7 @@ interface Harness {
   historyFails: boolean;
   historyUndefined: boolean;
   jobsFail: boolean;
+  firstParentFails: boolean;
   nowMs: number;
   historyReads: number;
   jobsReads: number;
@@ -53,6 +54,7 @@ function harness(options: { injectReader?: boolean } = {}): Harness {
     historyFails: false,
     historyUndefined: false,
     jobsFail: false,
+    firstParentFails: false,
     nowMs: 1_000,
     historyReads: 0,
     jobsReads: 0,
@@ -70,6 +72,7 @@ function harness(options: { injectReader?: boolean } = {}): Harness {
     if (path === "repos/o/r/commits/trunk") return { sha: h.head };
     // W1-T6023: main's first-parent window, which a fallback run's head must sit in.
     if (path.startsWith("repos/o/r/commits?")) {
+      if (h.firstParentFails) throw new Error("first-parent history unavailable");
       const chain = [...new Set([h.head, HEAD, LAST])];
       return chain.map((sha, i) => ({ sha, parents: chain[i + 1] ? [{ sha: chain[i + 1] }] : [] }));
     }
@@ -267,4 +270,23 @@ test("W1-T5630: an unreadable jobs page is never cached; cached history still re
   } finally {
     h.cleanup();
   }
+});
+
+test("coverage cases: completed run history needs a readable first-parent window before it can decide main health", async (t) => {
+  const h = harness();
+  t.after(h.cleanup);
+  h.firstParentFails = true;
+  const incomplete = await h.observe();
+  assert.equal(incomplete.state, "undetermined");
+  assert.equal(incomplete.run_history_source, "fetched");
+  assert.equal(h.jobsReads, 0);
+  assert.ok(h.rows.some((row) => row.step === "main.health.recent_commits_unreadable" && row.error === "first-parent history unavailable"));
+
+  h.firstParentFails = false;
+  const complete = await h.observe();
+  assert.equal(complete.run_history_source, "cache");
+  assert.equal(complete.state, "green");
+  assert.equal(complete.decided_by_sha, LAST);
+  assert.equal(h.historyReads, 1);
+  assert.equal(h.jobsReads, 1);
 });

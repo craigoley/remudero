@@ -15,7 +15,7 @@ import { dirname, join } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { createLedgerRotationMemo, ledgerRotationDigests, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, type LedgerGrepFsDeps, type LedgerRotationHook, type LedgerRotationMemo, type LedgerRotationMemoPass } from "./ledger-union.js";
 import { enterKeptRead } from "./kept-reads.js";
-import { createLiveLedgerTail, keptLiveLedgerRows } from "./live-ledger-tail.js";
+import { keptLiveLedgerRows } from "./live-ledger-tail.js";
 import { PLAN_ONLY_REVIEW_MARKER_STEP } from "./ledger-carry.js";
 import { MOVED_FROM_VALUE, type DependencyMergeEvidence, type Plan, type Task, type TaskStatus } from "./plan.js";
 import type { PlanShardRecord } from "./plan-reconcile.js";
@@ -1202,23 +1202,224 @@ export function readLedgerLines(
   return parseLedgerContent(path, ledgerFs.readFileSync(path, "utf8"), onTorn, keep);
 }
 
-/** A caller-owned live-file snapshot: append reads keep rows, while resets discard rows and torn counts. */
-export function createLedgerLinesReader(path: string): () => LedgerLines {
-  let torn = 0, unfinished = false;
-  const tail = createLiveLedgerTail(path, Number.POSITIVE_INFINITY, {
-    keepUntimed: true,
-    onKeep: (rows) => { if (rows === undefined) torn = 0; },
-    onTorn: () => { torn++; },
-    onUnfinished: (value) => { unfinished = value; },
+type LedgerRow = Record<string, unknown>;
+const arrayIterator = Array.prototype[Symbol.iterator];
+const arrayFilter = Array.prototype.filter;
+const arrayFlatMap = Array.prototype.flatMap;
+
+/** Pin an append-only prefix and a tentative last row. Materialize the array only if the caller edits it. */
+function retainedLedgerSnapshot(rows: LedgerRow[], pending: LedgerRow | undefined, torn: number, present: boolean): LedgerLines {
+  let retained: LedgerRow[] | undefined = rows;
+  const prefixLength = rows.length;
+  const length = prefixLength + Number(pending !== undefined);
+  const out = withReadMeta([], torn, present);
+  const rowAt = (index: number) => index === prefixLength ? pending! : retained![index]!;
+  const indexOf = (key: string | symbol): number => {
+    if (typeof key !== "string") return -1;
+    const i = Number(key);
+    return Number.isInteger(i) && i >= 0 && i < length && String(i) === key ? i : -1;
+  };
+  function materialize(): void {
+    if (retained === undefined) return;
+    for (let i = 0; i < length; i++) out.push(rowAt(i));
+    retained = undefined;
+  }
+  // Inbox scans and filters the whole snapshot. Use the backing rows directly for those traversals.
+  function* iterate(this: LedgerLines) {
+    if (this !== snapshot) {
+      yield* arrayIterator.call(this);
+      return;
+    }
+    for (let i = 0; i < (retained === undefined ? out.length : length); i++) {
+      yield retained === undefined ? out[i] : rowAt(i);
+    }
+  }
+  function visit(callback: (row: LedgerRow, index: number, lines: LedgerLines) => void): void {
+    for (let i = 0; i < length; i++) {
+      if (retained !== undefined) callback(rowAt(i), i, snapshot);
+      else if (i in out) callback(out[i]!, i, snapshot);
+    }
+  }
+  function filter(this: LedgerLines, accept: (row: LedgerRow, index: number, lines: LedgerLines) => unknown, receiver?: unknown): LedgerRow[] {
+    if (this !== snapshot || retained === undefined || typeof accept !== "function") {
+      return Reflect.apply(arrayFilter, this, [accept, receiver]);
+    }
+    const result: LedgerRow[] = [];
+    visit((row, index, lines) => { if (Reflect.apply(accept, receiver, [row, index, lines])) result.push(row); });
+    return result;
+  }
+  function flatMap<T>(this: LedgerLines, map: (row: LedgerRow, index: number, lines: LedgerLines) => T | readonly T[], receiver?: unknown): T[] {
+    if (this !== snapshot || retained === undefined || typeof map !== "function") {
+      return Reflect.apply(arrayFlatMap, this, [map, receiver]);
+    }
+    const result: T[] = [];
+    visit((row, index, lines) => {
+      const value = Reflect.apply(map, receiver, [row, index, lines]);
+      if (Array.isArray(value)) {
+        const size = value.length;
+        for (let i = 0; i < size; i++) if (i in value) result.push(value[i] as T);
+      } else result.push(value as T);
+    });
+    return result;
+  }
+  const snapshot = new Proxy(out, {
+    get(target, key, receiver) {
+      if (retained !== undefined) {
+        if (key === "length") return length;
+        const i = indexOf(key);
+        if (i !== -1) return rowAt(i);
+      }
+      const value: unknown = Reflect.get(target, key, receiver);
+      if (retained !== undefined) {
+        if (key === Symbol.iterator && value === arrayIterator) return iterate;
+        if (key === "filter" && value === arrayFilter) return filter;
+        if (key === "flatMap" && value === arrayFlatMap) return flatMap;
+      }
+      return value;
+    },
+    has(target, key) {
+      return (retained !== undefined && indexOf(key) !== -1) || Reflect.has(target, key);
+    },
+    ownKeys(target) {
+      const keys = Reflect.ownKeys(target);
+      return retained === undefined ? keys : [...Array.from({ length }, (_, i) => String(i)), ...keys];
+    },
+    getOwnPropertyDescriptor(target, key) {
+      if (retained !== undefined) {
+        if (key === "length") return { value: length, writable: true, enumerable: false, configurable: false };
+        const i = indexOf(key);
+        if (i !== -1) return { value: rowAt(i), writable: true, enumerable: true, configurable: true };
+      }
+      return Reflect.getOwnPropertyDescriptor(target, key);
+    },
+    set(target, key, value, receiver) {
+      materialize();
+      return Reflect.set(target, key, value, receiver);
+    },
+    defineProperty(target, key, descriptor) {
+      materialize();
+      return Reflect.defineProperty(target, key, descriptor);
+    },
+    deleteProperty(target, key) {
+      materialize();
+      return Reflect.deleteProperty(target, key);
+    },
+    preventExtensions(target) {
+      materialize();
+      return Reflect.preventExtensions(target);
+    },
+    setPrototypeOf(target, prototype) {
+      materialize();
+      return Reflect.setPrototypeOf(target, prototype);
+    },
   });
+  return snapshot;
+}
+
+// Parsed JSON is shared across snapshots. Freeze nested values as well as the row itself.
+function freezeLedgerRow(row: LedgerRow): LedgerRow {
+  const objects: object[] = row !== null && typeof row === "object" ? [row] : [];
+  while (objects.length > 0) {
+    const object = objects.pop()!;
+    Object.freeze(object);
+    for (const value of Object.values(object)) {
+      if (value !== null && typeof value === "object") objects.push(value);
+    }
+  }
+  return row;
+}
+
+interface StatusLedgerTail {
+  stat: fs.Stats;
+  rows: LedgerRow[];
+  offset: number;
+  head: Buffer;
+  anchor: Buffer;
+  pendingBytes: Buffer;
+  pending?: LedgerRow;
+  torn: number;
+  unfinished: boolean;
+}
+
+const STATUS_LEDGER_ANCHOR_BYTES = 64;
+
+function statusLedgerBytes(fd: number, start: number, length: number): Buffer {
+  const bytes = Buffer.alloc(length);
+  return length === 0 ? bytes : bytes.subarray(0, fs.readSync(fd, bytes, 0, length, start));
+}
+
+function advanceStatusLedger(path: string, fd: number, stat: fs.Stats, held: StatusLedgerTail | undefined): StatusLedgerTail {
+  if (held?.stat.dev !== stat.dev || held.stat.ino !== stat.ino || stat.size < held.offset) held = undefined;
+  if (held && held.stat.size === stat.size && held.stat.mtimeMs === stat.mtimeMs && held.stat.ctimeMs === stat.ctimeMs
+      && stat.size === held.offset + held.pendingBytes.length) return held;
+
+  // Reuse the append cursor only while the bytes at the watermark match. For an in-place rewrite, check the head too.
+  let start = held ? held.offset - held.anchor.length : 0;
+  let bytes = statusLedgerBytes(fd, start, stat.size - start);
+  if (held && (!bytes.subarray(0, held.anchor.length).equals(held.anchor) ||
+      (start > 0 && stat.size <= held.offset + held.pendingBytes.length && !statusLedgerBytes(fd, 0, held.head.length).equals(held.head)))) {
+    held = undefined;
+    if (start > 0) bytes = statusLedgerBytes(fd, 0, stat.size);
+    start = 0;
+  }
+  const offset = held?.offset ?? 0;
+  const chunk = bytes.subarray(offset - start);
+  const end = chunk.lastIndexOf(0x0a) + 1;
+  const rows = held?.rows ?? [];
+  const prevPending = held?.pendingBytes;
+  const pendingLength = prevPending?.length ?? 0;
+  const prevRow = held?.pending;
+  const promote = prevRow !== undefined && prevPending !== undefined &&
+    chunk[pendingLength] === 0x0a && chunk.subarray(0, pendingLength).equals(prevPending);
+  if (promote) rows.push(prevRow);
+  const complete = chunk.subarray(promote ? pendingLength + 1 : 0, end).toString("utf8");
+  const parsed = ledgerContentRows(path, complete);
+  for (const row of parsed.rows) rows.push(freezeLedgerRow(row));
+
+  const pendingBytes = Buffer.from(chunk.subarray(end));
+  let pending = held?.pending;
+  let unfinished = held?.unfinished ?? false;
+  if (end > 0 || !held || !pendingBytes.equals(held.pendingBytes)) {
+    const text = pendingBytes.toString("utf8").trim();
+    pending = undefined;
+    unfinished = false;
+    if (text) {
+      try {
+        const row = JSON.parse(text) as LedgerRow;
+        if (row) pending = freezeLedgerRow(row);
+      } catch {
+        // An incomplete final line can still become a row, so report it only in this snapshot's count.
+        unfinished = true;
+      }
+    }
+  }
+  const next = offset + end;
+  const guard = Math.min(STATUS_LEDGER_ANCHOR_BYTES, next);
+  return { stat, rows, offset: next, pendingBytes, pending, unfinished, torn: (held?.torn ?? 0) + parsed.torn,
+    head: start === 0 ? Buffer.from(bytes.subarray(0, guard)) : held!.head,
+    anchor: Buffer.from(bytes.subarray(next - start - guard, next - start)) };
+}
+
+/** Stable live-file snapshots share their retained prefix until the file is replaced or rewritten. */
+export function createLedgerLinesReader(path: string): () => LedgerLines {
+  let held: StatusLedgerTail | undefined;
   return () => {
-    const present = fs.existsSync(path);
-    const rows = tail(0);
-    return withReadMeta([...rows], torn + Number(unfinished), present);
+    let fd: number | undefined;
+    try {
+      fd = fs.openSync(path, "r");
+      held = advanceStatusLedger(path, fd, fs.fstatSync(fd), held);
+      return retainedLedgerSnapshot(held.rows, held.pending, held.torn + Number(held.unfinished), true);
+    } catch (error) {
+      held = undefined;
+      if (fd === undefined && (error as NodeJS.ErrnoException).code === "ENOENT") return withReadMeta([], 0, false);
+      throw error;
+    } finally {
+      if (fd !== undefined) fs.closeSync(fd);
+    }
   };
 }
 
-function parseLedgerContent(path: string, content: string, onTorn?: (raw: string) => void, keep?: (line: string) => boolean): LedgerLines {
+function ledgerContentRows(path: string, content: string, onTorn?: (raw: string) => void, keep?: (line: string) => boolean) {
   const out: Array<Record<string, unknown>> = [];
   let torn = 0;
   let bytes = 0;
@@ -1234,7 +1435,12 @@ function parseLedgerContent(path: string, content: string, onTorn?: (raw: string
       console.error(`ledger: dropping unparseable line in ${path}: ${l}`);
     }
   }
-  return enterKeptRead("live-read", withReadMeta(out, torn, true), { entries: out.length, bytes });
+  return { rows: out, torn, bytes };
+}
+
+function parseLedgerContent(path: string, content: string, onTorn?: (raw: string) => void, keep?: (line: string) => boolean): LedgerLines {
+  const { rows, torn, bytes } = ledgerContentRows(path, content, onTorn, keep);
+  return enterKeptRead("live-read", withReadMeta(rows, torn, true), { entries: rows.length, bytes });
 }
 
 /** W1-T6358: the rows and index one selection pass shares. Its rows can be another reader's (W1-T18962), so they are read-only. */

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { IncomingMessage, ServerResponse } from "node:http";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { test } from "node:test";
-import type { AddressInfo } from "node:net";
+import { Socket, type AddressInfo } from "node:net";
+import type { OperatorAgentRowsRead } from "#src/lib/operator-agent-read-model.js";
 import { createService } from "../src/lib/service.js";
 import {
   buildOperatorAgentRoutes,
@@ -392,4 +394,50 @@ test("operator-agent expires pending proposals, preserves rejected history, and 
   const history = readOperatorAgentHistory({ ledgerPath, now });
   assert.equal(history.find((item) => item.proposalId === proposal.proposalId)?.status, "expired");
   assert.equal(history.find((item) => item.proposalId === "operator-agent:repo:fix:rejected")?.status, "rejected");
+});
+
+test("coverage cases: proposal reads report unavailable, stale, and invalid-scope outcomes", async (t) => {
+  const { ledgerPath, proposal } = fixture();
+  t.after(() => rmSync(dirname(dirname(ledgerPath)), { recursive: true, force: true }));
+  let snapshot: OperatorAgentRowsRead = { reason: "view refresh pending", sources: [] };
+  const routes = buildOperatorAgentRoutes({
+    ledgerPath,
+    panelRows: {
+      read: async () => snapshot,
+      noteWrite: () => assert.fail("proposal reads do not write"),
+    },
+  });
+  const path = "/v1/operator-agent/proposals";
+  const route = routes.find((candidate) => candidate.method === "GET" && candidate.path === path);
+  assert.ok(route);
+  const getProposals = async (query = "") => {
+    const req = new IncomingMessage(new Socket());
+    req.method = "GET";
+    req.url = path + query;
+    const res = new ServerResponse(req);
+    const end = t.mock.method(res, "end", () => res);
+    await route.handler(req, res, { params: {} });
+    assert.equal(end.mock.callCount(), 1);
+    return {
+      status: res.statusCode,
+      stale: res.getHeader("x-rmd-stale-sources"),
+      body: JSON.parse(String(end.mock.calls[0]?.arguments[0])),
+    };
+  };
+
+  const unavailable = await getProposals();
+  assert.equal(unavailable.status, 503);
+  assert.equal(unavailable.body.error, "unavailable");
+  assert.equal(unavailable.body.reason, "view refresh pending");
+
+  snapshot = { rows: [{ step: OPERATOR_AGENT_PROPOSAL_STEP, proposal }], stale: ["operator-agent"] };
+  const stale = await getProposals();
+  assert.equal(stale.status, 200);
+  assert.equal(stale.stale, "operator-agent");
+  assert.deepEqual(stale.body.proposals.map((entry: OperatorAgentProposal) => entry.proposalId), [proposal.proposalId]);
+  const invalid = await getProposals("?principalId=operator");
+  assert.equal(invalid.status, 400);
+  assert.equal(invalid.body.error, "invalid_request");
+  assert.match(invalid.body.detail, /repository query parameters/);
+  assert.equal(existsSync(ledgerPath), false);
 });
