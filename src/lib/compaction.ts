@@ -173,7 +173,7 @@ export const CENSUS_CONTRACT_ANCHORS = [
  * to close fleet PRs (#4330, #4324, #4343, #4333); workers need the rule in their prompt
  * because spawnWorker uses settingSources: [] rather than loading CLAUDE.md.
  */
-export function ratchetContractLines({ shellless = false }: { shellless?: boolean } = {}): string[] {
+export function ratchetContractLines({ shellless = false, oneCommand = false }: { shellless?: boolean; oneCommand?: boolean } = {}): string[] {
   /*
    * Keep baseline-recording gates separate from no-allowlist gates: the latter need repairs,
    * not recorded debt. Name all three; source-text-assertion-census was missed in #4351.
@@ -182,7 +182,7 @@ export function ratchetContractLines({ shellless = false }: { shellless?: boolea
    * Describe both indirectly rather than weakening those assertions.
    */
   return [
-    ...(shellless ? [] : [
+    ...(shellless ? [] : oneCommand ? checkEditsLines("BEFORE YOUR FIRST PUSH,") : [
     "- BEFORE YOUR FIRST PUSH, run the two CHEAP ratchets over your own change — seconds, not",
     "  minutes, and the single most common reason a fleet build lands red:",
     "    npm run --silent comment-load-signal",
@@ -197,7 +197,7 @@ export function ratchetContractLines({ shellless = false }: { shellless?: boolea
       "- YOU HAVE NO SHELL THIS ROUND, so you cannot find or run the census suites your diff joins. The",
       "  harness runs its census precheck on your saved edits before it commits them. A census you could",
       "  not run is NOT MEASURED, which is not a pass: say so in your report.",
-    ] : [
+    ] : oneCommand ? [] : [
     "- THEN ASK WHICH CENSUS SUITES YOUR DIFF JOINS, and run the ones it names:",
     "    rmd census-membership",
     "  A census suite WALKS a population — every tracked src file, every test file, every COMMANDS",
@@ -286,19 +286,33 @@ export const GH_PR_EDIT_FALLBACK_LINES: readonly string[] = [
 /** W1-T19382: the repository's counted totals, asked of saved edits the harness has not committed yet, new files included. */
 export const SAVED_EDITS_COUNTS_COMMAND = "node scripts/census-precheck.mjs --counts-only --uncommitted";
 
+/** W1-T20810: every fixed check of saved edits in one call. Each call sends the whole conversation to the model again,
+ *  and a build used to ask for these checks one at a time. */
+export const CHECK_EDITS_COMMAND = "node scripts/check-edits.mjs";
+
+/** Whether the repository a task changes carries {@link CHECK_EDITS_COMMAND}'s script. Only this one does. */
+export function hasCheckEdits(repo: string | undefined): boolean {
+  return repo === "remudero";
+}
+
+function checkEditsLines(when: string): string[] {
+  return [
+    `- ONE COMMAND RUNS EVERY FIXED CHECK ON YOUR SAVED EDITS. ${when} run:`,
+    `    ${CHECK_EDITS_COMMAND}`,
+    "  It takes a minute or two (allow ten) and needs no commit: new files are included. It asks the census counts, comment",
+    "  load, source size, coverage blanking, test tiers, test placement, the census suites your edits join and the",
+    "  typecheck, so do not run those one by one. It prints one line when all pass. Otherwise it prints each failed",
+    "  check with its repair: make that repair, and run it again until it prints `check-edits: OK`. A check it names",
+    "  NOT MEASURED did not run, which is not a pass: say so in your report.",
+  ];
+}
+
 /** What the harness does for a worker it commits for, in place of the pre-push checks a shell worker runs itself. */
 function harnessCheckLines(): string[] {
   return [
     "- THE HARNESS CHECKS YOUR CHANGE FOR YOU: before the pull request opens, it runs the repository's",
     "  fast checks on your edits. If a step fails, it hands that step back to you once to fix.",
-    // W1-T19382: the count check was the costliest step handed back, and it needs seconds and nothing from the harness.
-    "- ONE OF THOSE CHECKS IS YOURS TO RUN FIRST. When your edits are done, if you have a shell and this",
-    "  repository has the script, run:",
-    `    ${SAVED_EDITS_COUNTS_COMMAND}`,
-    "  It takes seconds. It counts totals that may not grow, with your new files included: ledger steps that",
-    "  nothing reads, test helpers that build a repository or a ledger by hand, tests that import",
-    "  src/run-task.ts. Repair each count it names, the way it says, and run it again until it prints",
-    "  `counts OK`.",
+    ...checkEditsLines("When your edits are done, if you have a shell and this repository has the script,"),
     ...UNRECORDABLE_RATCHET_LINES,
     "- Never add or edit an acceptance claim or proof under `plan/` beside a code change; review refuses it.",
   ];
@@ -309,7 +323,7 @@ function harnessCheckLines(): string[] {
  * name a commit subject; the harness commits, pushes and opens the PR. Reporting, follow-ups,
  * learnings and ALREADY_SATISFIED remain required; forge authority stays with the harness.
  */
-export function outputContractLines(taskId: string, harnessCommits = false, recordDelivery: "pointer" | "inline" = "pointer", design?: string): string[] {
+export function outputContractLines(taskId: string, harnessCommits = false, recordDelivery: "pointer" | "inline" = "pointer", design?: string, repo?: string): string[] {
   return [
     "# OUTPUT CONTRACT",
     // Check scope before editing, including in the shell-less variant (IMPLEMENT_CASH_TOOLS).
@@ -323,7 +337,7 @@ export function outputContractLines(taskId: string, harnessCommits = false, reco
     "  proof already passes on origin/main — if every one does, the exit is ALREADY_SATISFIED (below).",
     "  Then act on what you found.",
     "- Make ONLY the change described in TASK; one concern.",
-    ...(harnessCommits ? harnessCheckLines() : ratchetContractLines()),
+    ...(harnessCommits ? harnessCheckLines() : ratchetContractLines({ oneCommand: hasCheckEdits(repo) })),
     // W1-T502: checkpoint objects/refs survive reapStaleWorktrees in the parent clone;
     // dirty files do not. Conventional checkpoint subjects still pass local message gates.
     ...(harnessCommits ? [] : [
@@ -454,7 +468,7 @@ export const PAPERCUT_REPORT_CONTRACT = [
  * the empty default preserves existing two-argument callers' output.
  */
 export function renderAnchorBlock(
-  task: Pick<Task, "id" | "title" | "prompt" | "acceptance"> & Partial<Pick<Task, "design">>,
+  task: Pick<Task, "id" | "title" | "prompt" | "acceptance"> & Partial<Pick<Task, "design" | "repo">>,
   runId: string,
   ruleHeadlinesPart = "",
   // W1-T3696: match turn 0 or compaction tells a shell-less worker to commit again.
@@ -480,7 +494,7 @@ export function renderAnchorBlock(
     criteria || "(none declared)",
     "",
     ...(recordDelivery === "inline" && inlineContract ? ["## INLINE TASK CONTRACT", inlineContract, ""] : []),
-    ...outputContractLines(task.id, harnessCommits, recordDelivery, task.design),
+    ...outputContractLines(task.id, harnessCommits, recordDelivery, task.design, task.repo),
   ].join("\n");
 }
 

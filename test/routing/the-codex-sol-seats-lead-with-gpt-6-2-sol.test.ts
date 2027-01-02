@@ -165,7 +165,7 @@ test("W1-T13445 criterion 4: a gpt-6.2-sol candidate joins a sol62 epoch, Sol 6.
     assert.equal(sol62.revisitOn, "2026-11-17");
   }
   const million = 1_000_000;
-  assert.equal(codexNotionalCostUsd(SOL62, { input: million, output: 0, cacheRead: 0 }), 2, "$2 per 1M input");
-  assert.equal(codexNotionalCostUsd(SOL62, { input: million, output: 0, cacheRead: million }), 0.1, "$0.10 per 1M cached input");
-  assert.equal(codexNotionalCostUsd(SOL62, { input: 0, output: million, cacheRead: 0 }), 10, "$10 per 1M output");
+  assert.equal(codexNotionalCostUsd(SOL62, { input: million, output: 0, cacheRead: 0 }), 4, "$4 per 1M input");
+  assert.equal(codexNotionalCostUsd(SOL62, { input: million, output: 0, cacheRead: million }), 0.2, "$0.20 per 1M cached input");
+  assert.equal(codexNotionalCostUsd(SOL62, { input: 0, output: million, cacheRead: 0 }), 15, "$15 per 1M output");
 });
