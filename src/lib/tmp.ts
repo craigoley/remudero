@@ -276,6 +276,44 @@ function testContextRefusal(opts: TempSweepOpts): string | undefined {
 /** Default age ceiling for {@link sweepStaleTempDirs}: 24 hours. */
 export const DEFAULT_TEMP_SWEEP_MAX_AGE_MS = 24 * 60 * 60 * 1000;
 
+const stateTempUuid = "[0-9a-fA-F]{8}(?:-[0-9a-fA-F]{4}){3}-[0-9a-fA-F]{12}";
+const stateTempName = new RegExp(`\\.json(?:\\.${stateTempUuid}\\.tmp|\\.tmp-\\d+(?:-${stateTempUuid})?)(?:\\.discarded)?(?![\\s\\S])`);
+
+/** Reap day-old atomic JSON stages in state and its rotation-slice cache, without descending into other folders. */
+export function sweepStaleStateTempFiles(stateDir: string): Pick<TempSweepSummary, "removed" | "kept"> {
+  const removed: string[] = [], kept: string[] = [];
+  const now = systemClock.now();
+  for (const folder of ["", join("cache", "rotation-slices")]) {
+    const root = join(stateDir, folder);
+    let entries: string[];
+    try {
+      if (!fs.lstatSync(stateDir).isDirectory()) break;
+      if (folder && (!fs.lstatSync(join(stateDir, "cache")).isDirectory() || !fs.lstatSync(root).isDirectory())) continue;
+      entries = fs.readdirSync(root);
+    } catch {
+      // A missing or unreadable folder supplies no candidates; the other folder still gets its sweep.
+      continue;
+    }
+    for (const name of entries) {
+      if (!stateTempName.test(name)) continue;
+      const path = join(root, name), relativeName = join(folder, name);
+      try {
+        const st = fs.lstatSync(path);
+        if (!st.isFile() || now - st.mtimeMs < DEFAULT_TEMP_SWEEP_MAX_AGE_MS) {
+          kept.push(relativeName);
+          continue;
+        }
+        fs.unlinkSync(path);
+        removed.push(relativeName);
+      } catch {
+        // An unreadable or unremovable entry is kept, just like a young stage; neither blocks boot or later entries.
+        kept.push(relativeName);
+      }
+    }
+  }
+  return { removed, kept };
+}
+
 /**
  * Boot-time reap of stale rmd-owned temp dirs (design point (iii)) — the
  * structural backstop for the 26,711-dir ENOSPC incident. Only touches
