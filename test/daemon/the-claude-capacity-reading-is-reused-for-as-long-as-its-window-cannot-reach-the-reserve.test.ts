@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, readFileSync, rmdirSync, unlinkSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmdirSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { runDaemon } from "#src/lib/daemon.js";
@@ -137,14 +137,47 @@ test("the rate starts over when the reset window or the account changes", async 
   assert.equal(reader.opens(), 4);
 });
 
-test("a failed ledger append leaves the row retryable after refusal history recovers", async t => {
+test("W1-T20755 criterion 1: a failed capacity reuse append reports once for the same bound", async t => {
   const reader = capacityReader(t);
+  await reader.read(0, 40);
   unlinkSync(reader.ledgerPath);
   mkdirSync(reader.ledgerPath);
   const errors = t.mock.method(console, "error", () => {});
-  assert.equal((await reader.read(0, 40)).detail, "Claude refusal history unreadable");
+  reader.config.workerProviders.capacityCacheMs = MINUTE / 2;
+  for (const elapsed of [1, 2, 3]) {
+    assert.equal((await reader.read(elapsed, 50)).detail, "Claude refusal history unreadable");
+  }
+  assert.equal(errors.mock.callCount(), 1);
   assert.match(String(errors.mock.calls[0]?.arguments[0]), /Could not record Claude capacity reuse/);
+  reader.config.workerProviders.capacityCacheMs = MINUTE / 4;
+  await reader.read(4, 50);
+  await reader.read(5, 50);
+  assert.equal(errors.mock.callCount(), 2, "a changed bound gets one new attempt");
   rmdirSync(reader.ledgerPath);
-  assert.equal((await reader.read(1, 50)).windows[1]?.usedPercent, 40);
-  assert.equal(reader.rows()[0]?.outcome, "reused");
+  assert.equal((await reader.read(6, 50)).windows[1]?.usedPercent, 40);
+  assert.equal(existsSync(reader.ledgerPath), false, "recovery alone does not retry the same bound");
+  reader.config.workerProviders.capacityCacheMs = MINUTE / 8;
+  await reader.read(7, 50);
+  await reader.read(8, 50);
+  assert.deepEqual(reader.rows().map(row => [row.outcome, row.basis, row.max_age_ms]), [
+    ["reused", "capacityCacheMs", MINUTE / 8],
+  ]);
+  assert.equal(errors.mock.callCount(), 2);
+  assert.equal(reader.opens(), 1, "ledger failures do not discard the capacity reading");
+});
+
+test("W1-T20755 criterion 2: successful capacity reuse logging remains once per changed bound", async t => {
+  const reader = capacityReader(t);
+  await reader.read(0, 30);
+  await reader.read(1, 50);
+  await reader.read(MINUTE, 60);
+  await reader.read(MINUTE + 1, 80);
+  reader.config.workerProviders.reservePercent = 20;
+  await reader.read(MINUTE + 2, 80);
+  await reader.read(MINUTE + 3, 80);
+  assert.deepEqual(reader.rows().map(row => [row.outcome, row.basis, row.max_age_ms]), [
+    ["refreshed", "capacityCacheMs", MINUTE],
+    ["refreshed", "distance", MINUTE],
+    ["reused", "distance", MINUTE * 20 / 30],
+  ]);
 });

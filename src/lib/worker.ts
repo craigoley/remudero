@@ -2342,7 +2342,7 @@ export function capacityReadingMaxAge(
   return { maxAgeMs, basis: "rate", distancePercent, ratePercentPerMs: slope };
 }
 
-let claudeCapacityCache: { root: string; readings: CapacityReading[]; logged?: CapacityAgeBound } | undefined;
+let claudeCapacityCache: { root: string; readings: CapacityReading[]; attempted?: CapacityAgeBound } | undefined;
 
 export interface ClaudeCapacityDeps {
   now?: () => number;
@@ -2420,14 +2420,15 @@ export async function readClaudeProviderCapacity(
   const cache = claudeCapacityCache?.root === config.root
     ? claudeCapacityCache : (claudeCapacityCache = { root: config.root, readings: [] });
   const report = (bound: CapacityAgeBound, outcome: "reused" | "refreshed"): void => {
-    if (cache.logged?.maxAgeMs === bound.maxAgeMs && cache.logged.basis === bound.basis) return;
+    if (cache.attempted?.maxAgeMs === bound.maxAgeMs && cache.attempted.basis === bound.basis) return;
+    cache.attempted = bound;
     try {
-      if (appendLedgerWhole(join(config.root, "state", LEDGER_FILENAME), {
+      appendLedgerWhole(join(config.root, "state", LEDGER_FILENAME), {
         run_id: process.env.REMUDERO_RUN_ID ?? `claude-capacity-${process.pid}`,
         task_id: process.env.REMUDERO_TASK_ID ?? "claude-capacity",
         step: "provider.capacity_reuse", provider: "claude", outcome, max_age_ms: bound.maxAgeMs, basis: bound.basis,
         distance_percent: bound.distancePercent, rate_percent_per_ms: bound.ratePercentPerMs,
-      })) cache.logged = bound;
+      });
     } catch (error) {
       console.error(`Could not record Claude capacity reuse: ${String(error)}`);
     }
