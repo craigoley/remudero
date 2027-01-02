@@ -292,6 +292,36 @@ normal auction then, which weighs both subscriptions by headroom and time to res
   word is the reason a build could not move.
 - To roll back, set `share` to 0. Change `id` for a new sample.
 
+### Live Claude trial draws can prefer a safe subscription
+
+A Claude registration in `.remudero/model-trials.json` may opt in with
+`liveClaudeSubscription: true`. Only `sonnet-5-6-low-vs-5-5` enables it. Its existing handover
+still decides when new tasks enter; task-stable arms, effort, stop dates and decision rules stay
+the same. A decided trial no longer supplies this preference.
+
+An automatic, unpinned implement spawn carrying that live draw prefers Claude before the ordinary
+balanced Codex preference. Both arms use the same safety checks, independently of arm identity,
+effort and the balanced cohort's sample share (which stays zero). The checks reuse that cohort's
+`review_reserve_percent`: every Claude window must have more room left, its reading must be fresh,
+and the review queue must be known and empty. Without the reserve configuration, ordinary routing
+applies. Explicit provider or model preferences, mount pins, exclusions, continuation and draft
+affinity, and reviewer role preferences retain priority. Fix spawns keep ordinary routing.
+
+The preference opens only a Claude subscription route. A failed check leaves ordinary routing and
+its existing fallback rules in charge; it does not open credits or cash. The assignment's
+`routing.decision.modelTrialPreference` records the trial id and outcome, including the reason a
+check refused it. A successful preference names the rule `model-trial-preference`. A draw served
+by another provider stays visible as `model_trial_elsewhere` and does not enter the live Claude
+arm counts.
+
+After deployment, check the first daily `model_trial.result` for the low-effort trial: both arms
+should gain live assignments when eligible draws occur. Compare each arm's `assigned` and
+`elsewhere` counts with its `worker.assignment` rows. For each crossover, inspect
+`routing.decision.modelTrialPreference.outcome`, the recorded routing rule, exclusions, policy and
+capacity evidence; a higher-priority route can bypass the trial preference entirely. An empty
+arm with no eligible draws is incomplete evidence, not a trial verdict. To withdraw this route,
+remove the opt-in or set it to false.
+
 ### A handed draft goes to the lab that wrote it, for a counted trial
 
 A build can go on from code on the branch `start-<task id>`, but only when the router picks the lab that wrote it.

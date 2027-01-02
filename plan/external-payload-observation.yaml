@@ -1,0 +1,383 @@
+schema_version: 1
+source_sha: 50027b03b9363161a01c199661dcfa2f20598fae
+reproduction: >-
+  In a fresh directory TREE, extract git archive 50027b03b9363161a01c199661dcfa2f20598fae src test.
+  Run node scripts/external-payload-observation.mjs --root TREE --labels plan/external-payload-observation.yaml.
+  The JSON inventories every opened file and every candidate. The inventory digest commits to the
+  sorted array of [path, byte length, SHA-256 of bytes] tuples. The archived file and byte totals
+  agree with git ls-tree -r -l for src/ and test/ at this commit.
+labels:
+  - site: src/lib/open-prs-rest.ts:400:11
+    field: row.body
+    form: '??'
+    classification: external
+    positive_control: true
+    evidence: fetchOpenPrsRestSteps passes rows obtained with openPrsRestArgs to mapRestPr at src/lib/open-prs-rest.ts:720-750.
+  - site: src/lib/open-prs-rest.ts:455:11
+    field: row.state
+    form: '??'
+    classification: external
+    evidence: mapBoardPr passes a REST pulls-list row to prStateFromRest at src/lib/open-prs-rest.ts:840-845.
+  - site: src/lib/review-evidence-record.ts:250:62
+    field: entry.description
+    form: '??'
+    classification: external
+    evidence: The successful parse of the GraphQL reply at src/lib/review-evidence-record.ts:240 yields entry at line 246.
+  - site: src/cli/commands/run-task-verb.ts:8078:20
+    field: v.statusCheckRollup
+    form: '??'
+    classification: external
+    evidence: The production fix-rung dependency reads gh pr view --json statusCheckRollup on line 8075 and projects it on line 8078.
+  - site: src/lib/worker-provider.ts:3786:23
+    field: event.error.message
+    form: '??'
+    classification: external
+    evidence: Live Codex child stdout feeds the accumulator at src/lib/worker-provider.ts:8101 and consumeLine parses each line at 3719.
+  - site: src/lib/worker-provider.ts:3796:7
+    field: this.usageRefusal
+    form: '??='
+    classification: internal
+    evidence: This accumulator slot is populated by local detectUsageLimitRefusal inference at src/lib/worker-provider.ts:3796 and retained across events.
+census:
+  status: complete
+  limits:
+    files: 12000
+    bytes: 201326592
+  counts:
+    src:
+      files: 1054
+      bytes: 38255583
+      parsed: 1053
+      opaque: 1
+      candidates: 15797
+      by_form:
+        ??: 14027
+        "||": 477
+        "&&": 1057
+        ??=: 156
+        "||=": 8
+        "&&=": 4
+        Boolean: 25
+        "!!": 43
+      by_class:
+        external: 4
+        internal: 1
+        unresolved: 15792
+    test:
+      files: 8686
+      bytes: 102561752
+      parsed: 8193
+      opaque: 493
+      candidates: 6877
+      by_form:
+        ??: 6336
+        "||": 67
+        "&&": 431
+        ??=: 27
+        "||=": 0
+        "&&=": 0
+        Boolean: 10
+        "!!": 6
+      by_class:
+        external: 0
+        internal: 0
+        unresolved: 6877
+  bytes_read: 140817335
+  inventory_sha256: 11ef4bad5537f02982b28c7b9d7ea29fc07ec47b41b4336e903ef516f320837f
+  supported_forms:
+    - ??
+    - "||"
+    - "&&"
+    - ??=
+    - "||="
+    - "&&="
+    - Boolean
+    - "!!"
+  limitations:
+    - "Direct member operands only: dot, optional chain, and string/number literal brackets on identifier or this paths."
+    - No alias, destructuring, computed-key, interprocedural, or implicit truthiness analysis. Boolean is matched by spelling and may be shadowed.
+    - Test fixtures and non-code files are inventoried as bytes. Candidates in tests are separate from the production denominator.
+    - Classifications require exact reviewed labels. Unlabelled syntax remains unresolved regardless of names.
+  positive_control:
+    site: src/lib/open-prs-rest.ts:400:11
+    field: row.body
+    form: ??
+    fallback: empty_string
+    classification: external
+    evidence: fetchOpenPrsRestSteps passes rows obtained with openPrsRestArgs to mapRestPr at src/lib/open-prs-rest.ts:720-750.
+  issues: []
+  bound_exceeded: false
+cohort:
+  selection: >-
+    Purposive control and contrast sample. Start with draft and list/detail mergeability, then include
+    REST state and body from the same data path. Trace review recovery's GraphQL status and the fix rung's
+    gh rollup from their transport calls. Trace Codex error and usage events from live stdout through the
+    parser. Include typed guards outside the syntax census where needed to observe omission semantics.
+  limits: {total: 24, per_family: 6}
+  denominator:
+    reviewed_sites: 9
+    production_candidates: 15797
+    test_candidates: 6877
+    screen_sample: {reviewed: 5, external: 4, internal: 1, unresolved: 0}
+    interpretation: >-
+      The 9 sites span 4 families (5 REST, 1 GraphQL, 1 gh JSON, 2 provider).
+      The candidate totals exclude the positive control. Five purposively chosen production hits
+      received boundary classifications beyond the control. Within those hits, 4/5 were external and
+      1/5 internal. That is sample precision for the broad syntax screen on these five hits. The
+      selection cannot estimate corpus precision, recall, incident frequency, or the historical
+      74-site count from the second-hand feedback.
+  exclusions:
+    - Test-only candidates, non-code artifacts, and source files embedded under test/fixtures are outside the production denominator.
+    - Other endpoints and commands within these four families, and field aliases or indirect dataflow outside the supported syntax.
+    - Reviewed guard sites are counted in the cohort only unless they independently match a supported expression.
+  uncovered_families:
+    - Other model/provider adapters and SDK responses, including Claude and gateway HTTP. The Anthropic Statuspage recording covers service health, outside model response scope.
+    - Webhook deliveries, subprocess protocols outside gh and Codex, local configuration, and ledger payloads.
+  sites:
+    - id: rest-draft
+      family: github_rest
+      transport: GET /repos/{owner}/{repo}/pulls?state=open&per_page=100
+      reader: mapRestPr
+      caller: fetchOpenPrsRestSteps maps REST list rows, buildOpenPrViews carries isDraft, and selectUpdateBranchTarget checks explicit true.
+      field: 'rows[].draft'
+      location: src/lib/open-prs-rest.ts:404
+      contract: unknown
+      contract_evidence: RestPullRow makes draft optional locally. W1-T528 documents unknown draft as distinct from false, without establishing the endpoint's presence guarantee.
+      outcomes:
+        absent: Omits isDraft on the mapped row. The tick view has undefined and the selector does not take the explicit draft hold.
+        'null': Copied as null at runtime. The explicit true check does not take the draft hold.
+        'false': Copied as false. The selector does not take the draft hold.
+        empty: An empty string or collection is copied as supplied. Neither equals true.
+        wrong_type: A non-boolean is copied without validation and cannot equal boolean true.
+      tests:
+        - {path: test/open-prs-rest.test.ts, provenance: author_written}
+      missing_signal: {signal: Omitted isDraft retains uncertainty, consumer: buildOpenPrViews and selectUpdateBranchTarget}
+      evidence_gaps: [No checked-in open-list recording showing missing draft or malformed draft. The closed-list recording is a different query.]
+      disposition: safe_uncertainty
+    - id: rest-list-mergeability
+      family: github_rest
+      transport: GET /repos/{owner}/{repo}/pulls?state=open&per_page=100
+      reader: fetchOpenPrsRestSteps and mapRestPr
+      caller: buildOpenPrViews hydrates a bounded subset through hydrateMergeStateObservationsSteps at src/lib/tick-read-worker.ts:2577.
+      field: 'rows[].{mergeable,mergeable_state}'
+      location: src/lib/open-prs-rest.ts:1108-1114
+      contract: conditionally_absent
+      contract_evidence: Source documents these fields as single-PR-only. The checked-in closed-list example also omits them.
+      outcomes:
+        absent: The list projection leaves mergeability to the separate detail read. Unhydrated PRs retain undefined.
+        'null': The list projection ignores both fields.
+        'false': The list projection ignores both fields. A false detail value is handled in the detail reader.
+        empty: The list projection ignores both fields.
+        wrong_type: The list projection ignores both fields.
+      tests:
+        - {path: test/rest-list-merged-at.test.ts, provenance: recorded}
+        - {path: test/sweep-conflicted-disposition.test.ts, provenance: author_written}
+      missing_signal: {signal: No computed mergeState until detail hydration succeeds, consumer: buildOpenPrViews and sweep conflict predicates}
+      evidence_gaps: [The recording is a closed-list sample. Open-list and single-PR captures were unavailable.]
+      disposition: valid_omission
+    - id: rest-detail-mergeability
+      family: github_rest
+      transport: GET /repos/{owner}/{repo}/pulls/{number}
+      reader: mergeStateFromRest and hydrateMergeStateObservationsSteps
+      caller: buildOpenPrViews uses computed states for conflict candidates and reuses only computed observations.
+      field: '{mergeable_state,mergeable}'
+      location: src/lib/open-prs-rest.ts:1133-1140,1179-1191
+      contract: conditionally_absent
+      contract_evidence: The source documents asynchronous mergeability and an explicit unknown token. Hydration preserves raw typed facts separately from computed state.
+      outcomes:
+        absent: No computed state. If both facts are missing no map entry is emitted.
+        'null': Treated as absent for both fields.
+        'false': A boolean false mergeable is retained as a raw fact. A false mergeable_state is ignored.
+        empty: An empty mergeable_state string maps to clean via the catch-all. Empty non-strings are ignored.
+        wrong_type: Non-string state and non-boolean mergeable are ignored. Unrecognized nonempty strings other than unknown also map to clean.
+      tests:
+        - {path: test/sweep-conflicted-disposition.test.ts, provenance: author_written}
+        - {path: test/open-prs-rest.test.ts, provenance: author_written}
+      missing_signal: {signal: Undefined computed state for omission or unknown, consumer: buildOpenPrViews retains uncertainty and arm-auto-merge handles asynchronous calculation separately}
+      evidence_gaps: [No single-PR capture with unknown or malformed mergeability. Empty and unrecognized strings warrant a separate contract check.]
+      disposition: safe_uncertainty
+    - id: rest-body
+      family: github_rest
+      transport: GET /repos/{owner}/{repo}/pulls?state=open&per_page=100
+      reader: mapRestPr
+      caller: fetchOpenPrsRestSteps feeds openPrWithRollupSteps and the tick reader uses the body for task attribution.
+      field: 'rows[].body'
+      location: src/lib/open-prs-rest.ts:400
+      contract: optional
+      contract_evidence: RestPullRow allows string, null or omission. The authored mapRestPr test pins that null becomes the empty body used by the trailer regex.
+      outcomes:
+        absent: Empty body and therefore no task trailer from this field.
+        'null': Empty body.
+        'false': Passed through as false despite the local type.
+        empty: Empty string is kept. Empty collections are passed through as wrong-type values.
+        wrong_type: A non-nullish value is passed through.
+      tests:
+        - {path: test/open-prs-rest.test.ts, provenance: author_written}
+      missing_signal: null
+      evidence_gaps: [No open-list capture showing whether the key itself can be omitted. The local mapper treats omission as no body.]
+      disposition: valid_omission
+    - id: rest-state
+      family: github_rest
+      transport: GET /repos/{owner}/{repo}/pulls list, or GET /repos/{owner}/{repo}/pulls/{number}
+      reader: prStateFromRest
+      caller: mapBoardPr and liveStateFromRest paths use the derived uppercase state.
+      field: 'rows[].state'
+      location: src/lib/open-prs-rest.ts:453-455
+      contract: unknown
+      contract_evidence: The closed-list capture includes state. The reader allows missing state and first checks merged or merged_at.
+      outcomes:
+        absent: UNKNOWN when the independent merge evidence is absent.
+        'null': UNKNOWN when the independent merge evidence is absent.
+        'false': Calling toUpperCase throws if the independent merge evidence does not short-circuit.
+        empty: Empty string yields UNKNOWN. Empty collections throw on toUpperCase unless already merged.
+        wrong_type: A non-string generally throws at toUpperCase unless already merged.
+      tests:
+        - {path: test/rest-list-merged-at.test.ts, provenance: recorded}
+        - {path: test/open-prs-rest.test.ts, provenance: author_written}
+      missing_signal: {signal: UNKNOWN state, consumer: ghLiveState and board readers}
+      evidence_gaps: [Recorded rows are closed PRs. The recording establishes neither wire optionality nor malformed cases.]
+      disposition: safe_uncertainty
+    - id: graphql-status-description
+      family: graphql
+      transport: gh api graphql -f query=<Commit status context query> -f owner=<owner> -f name=<repo> -f sha=<judged head>
+      reader: readReviewEvidenceRecord
+      caller: The sweep installs readReviewEvidenceRecord with its JSON transport at src/lib/sweep.ts:4353 and handles onReject at line 40470.
+      field: data.repository.object.status.context.description
+      location: src/lib/review-evidence-record.ts:52-62,235-252
+      contract: required
+      contract_evidence: statusResponseSchema requires a nullable string for the selected field. An exact-input author-written recovery test supplies null.
+      outcomes:
+        absent: Schema rejects and onReject receives the review status could not be read.
+        'null': Schema accepts and the reviewer-code comparison receives undefined. An unversioned record can still match.
+        'false': Schema rejects and onReject receives the review status could not be read.
+        empty: Empty string parses and yields no reviewer-code suffix. Empty lists or objects fail the schema.
+        wrong_type: Schema rejects non-strings other than null.
+      tests:
+        - {path: test/review/preserve-per-criterion-failure-tails-in-recoverable-review-evidence.test.ts, provenance: author_written}
+        - {path: test/sweep/scout-sweep-review-evidence-recovery-failed.test.ts, provenance: author_written}
+      missing_signal: {signal: onReject and undefined recovery, consumer: The sweep records a deduplicated sweep.review_evidence_recovery_failed rejection}
+      evidence_gaps: [No wire recording for this query or for a missing status context. Required describes the local recovery contract.]
+      disposition: safe_uncertainty
+    - id: gh-rollup
+      family: gh_cli_json
+      transport: gh pr view <pr-url> --json statusCheckRollup
+      reader: readCiRollup and fixRungCiFailures in run-task-verb.ts
+      caller: runFixRung calls readCiRollup for pre-strike and stand-down checks. Refresh uses fixRungCiFailures and its gh fallback when ciGateSha has no SHA.
+      field: statusCheckRollup
+      location: src/cli/commands/run-task-verb.ts:3993-3998,8072-8078
+      contract: unknown
+      contract_evidence: The command explicitly requests the field. The cast makes it optional and both consumers normalize nullish input to an empty list.
+      outcomes:
+        absent: ReadCiRollup returns an empty list and the no-SHA failure miner returns zero failures. The checks-state consumer sees none, so the data cannot attest green.
+        'null': Same as absent.
+        'false': Passed through by both nullish defaults. Consumers expecting an iterable or an array can throw.
+        empty: Empty array gives none or zero failures. Empty strings or objects are passed through as wrong-type values.
+        wrong_type: Not shape-checked here. The checks-state consumer calls filter and the failure miner iterates the rollup.
+      tests:
+        - {path: test/fix-rung-empty-failures-stand-down.test.ts, provenance: author_written}
+        - {path: test/fix/an-empty-ci-evidence-stand-down-waits-for-ci-to-settle.test.ts, provenance: author_written}
+      missing_signal: null
+      evidence_gaps: [No gh output recording for this argv. Authored tests drive downstream fix decisions and establish neither gh presence guarantees nor transport equivalence.]
+      disposition: evidence_gap
+    - id: codex-usage
+      family: model_provider
+      transport: codex exec --json stdout, turn.completed event
+      reader: CodexEventsAccumulator.consumeLine
+      caller: Live child stdout at src/lib/worker-provider.ts:8101 and offline parseCodexJsonl at 3874 feed the same accumulator.
+      field: 'usage.{input_tokens,output_tokens,cached_input_tokens}'
+      location: src/lib/worker-provider.ts:3764-3780
+      contract: conditionally_absent
+      contract_evidence: A completed turn alone does not establish observed usage in the local contract. All three values must be valid nonnegative safe integers with a valid cache subset.
+      outcomes:
+        absent: The turn completes, but adds a missing-usage turn. Aggregate reporting is unavailable or partial.
+        'null': Null usage or a null count likewise adds a missing-usage turn.
+        'false': False usage or a false count is invalid and adds a missing-usage turn.
+        empty: Empty object, list or string supplies no valid counts. Reported numeric zero for all counts is valid and observed.
+        wrong_type: Strings, fractions, invalid numbers or invalid cache subsets add a missing-usage turn.
+      tests:
+        - {path: test/codex-preflight-contract.test.ts, provenance: recorded}
+        - {path: test/a-codex-price-requires-reported-usage.test.ts, provenance: author_written}
+      missing_signal: {signal: tokenUsageState unavailable or partial, consumer: Live Codex notional price is only calculated for observed usage at src/lib/worker-provider.ts:8158}
+      evidence_gaps: [Recorded isolation probe includes usage. Omitted or invalid usage is exercised with authored events only.]
+      disposition: safe_uncertainty
+    - id: codex-terminal-message
+      family: model_provider
+      transport: codex exec --json stdout, terminal error or turn.failed event
+      reader: CodexEventsAccumulator.consumeLine
+      caller: The same live stdout adapter and parseCodexJsonl feed the accumulator.
+      field: error.message
+      location: src/lib/worker-provider.ts:3783-3796
+      contract: unknown
+      contract_evidence: The parser marks failure before reading the message and falls back to the event type for nullish text. No terminal error is present in the reviewed recording.
+      outcomes:
+        absent: Failure is retained and the diagnostic defaults to the event type.
+        'null': Failure is retained and the diagnostic defaults to the event type.
+        'false': The nullish fallback preserves false and sends the non-string to the diagnostic path.
+        empty: Empty string goes through rawPayload. Empty collections take the non-string path.
+        wrong_type: Non-nullish non-strings flow to pushError and the usage-refusal classifier without validation.
+      tests:
+        - {path: test/worker-provider.test.ts, provenance: author_written}
+      missing_signal: {signal: Failed event and fallback diagnostic, consumer: The live Codex worker adapter builds its result from the accumulator}
+      evidence_gaps: [No checked-in terminal-error recording was identified. Malformed-message semantics require provider contract evidence before changing this path.]
+      disposition: safe_uncertainty
+fixtures:
+  github_rest:
+    - status: recorded
+      path: test/fixtures/rest-pulls-list/pulls-state-closed.json
+      provenance: Captured 2026-07-31 from the public pulls list with state=closed, narrowed to two rows with the original 36 keys.
+      redaction: Row selection only. Per test/rest-list-merged-at.test.ts:33-36, the two public rows are otherwise unmodified.
+      replay_reader: prStateFromRest and mapBoardPr in test/rest-list-merged-at.test.ts:76.
+      scope: Closed-list response. It cannot establish detail mergeability or missing open-list draft behavior.
+    - {status: unavailable, gap: No usable open-list or single-PR capture was identified for these fields.}
+  graphql:
+    - {status: unavailable, gap: No usable commit-status GraphQL response recording was identified. The adoption tests construct responses.}
+  gh_cli_json:
+    - {status: unavailable, gap: No usable gh pr view statusCheckRollup stdout recording was identified. Fix tests construct rollups or failure rows.}
+  model_provider:
+    - status: recorded
+      path: test/fixtures/codex-0.152.0-isolation-probe.jsonl
+      provenance: Codex 0.152.0 Azure isolation probe retained by 87526c75ee and replayed in test/codex-preflight-contract.test.ts.
+      redaction: The checked-in thread ID is explicitly sanitized. The retained transcript is a scoped isolation probe. Full redaction procedure was unavailable.
+      replay_reader: parseCodexJsonl and CodexEventsAccumulator via test/codex-preflight-contract.test.ts:33.
+      scope: Successful stream with usage. No terminal error envelope or missing-usage event.
+    - {status: unavailable, gap: No matching terminal-error or missing-usage recording was identified for the Codex reader.}
+  # test/fixtures/review-replay/sample.ndjson contains recorded review verdicts with its own
+  # sanitization contract. review-replay-sample.ts consumes it as review evidence, not wire transport input.
+follow_up_recommendations:
+  recorded_payload_pilots:
+    action: >-
+      Use the existing REST closed-list and Codex isolation replays as two initial pilots. Add one approved
+      dated, redacted success/uncertainty sample for the GraphQL status query and the gh rollup command.
+      Add REST detail and Codex terminal samples only after provenance and scrub checks are available.
+    files: [test/rest-list-merged-at.test.ts, test/codex-preflight-contract.test.ts, test/fixtures/review-status-graphql.json, test/fixtures/gh-pr-status-check-rollup.json]
+    dependencies: [Separate reviewed filing, approved public or redacted captures, and access to replay through the named production readers]
+  refresh_ownership:
+    action: >-
+      Have GitHub transport and worker-provider maintainers own their captures and review them on CLI or
+      schema upgrades. Propose one capture per endpoint or adapter variant per refresh, at most quarterly
+      unless upgrading, with a 90-day stale review marker. Record unavailable access and stale evidence
+      distinctly. Run replays offline and defer automated refresh until ownership and access are established.
+    files: [plan/external-payload-observation.yaml, scripts/expiring-fixture-census.mjs]
+    dependencies: [Named maintainers, expiry policy review, per-family redaction and access review]
+  field_semantics:
+    action: >-
+      Keep draft and mergeability uncertainty, nullable GraphQL description, and Codex usage availability
+      field-specific. Verify the gh rollup omission guarantee and REST detail enum values before proposing
+      scoped changes. Preserve valid list omission and reported numeric zero.
+    files: [src/lib/open-prs-rest.ts, src/lib/review-evidence-record.ts, src/cli/commands/run-task-verb.ts, src/lib/worker-provider.ts]
+    dependencies: [Authoritative field contract or usable recorded examples for each proposed change]
+  caller_signals:
+    action: >-
+      Reuse GraphQL adoption rejection and Codex token usage state. If gh rollup is proven required, propose
+      a distinct unavailable-evidence result through the fix rung before evaluating a caller-visible signal.
+      Keep genuine no-checks and required-field violations distinguishable. Defer a universal throw or gate.
+    files: [src/cli/commands/run-task-verb.ts, src/lib/tick-read-worker.ts, src/cli/commands/fix.ts]
+    dependencies: [Recorded gh rollup pilot, durable caller-level omission and empty-array replay proofs, separate reviewed filing]
+  census_precision:
+    action: >-
+      Repeat the offline scan at a named commit. Sample a fixed-seed set of up to 24 production hits
+      stratified by syntax form, independent of transport names. Trace producers and report external hits
+      divided by reviewed hits, unresolved separately, alongside a manual out-of-form control. The present
+      purposive 4/5 sample does not support a drift gate or shared reader.
+    files: [scripts/external-payload-observation.mjs, plan/external-payload-observation.yaml]
+    dependencies: [Independent review of the sample and named evidence for any asserted transport boundary]

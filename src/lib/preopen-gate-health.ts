@@ -8,9 +8,13 @@ const coldStartMs = 15 * 60_000;
 // PRIMARY CONTROL: a non-pass streak must have at most this probability under the last passing window.
 const unhealthyProbability = 0.01;
 
-const readHistory = createIncrementalLedgerUnion({ holder: "preopen-gate-health", reducerVersion: "4",
+export const PROJECT_ADMISSION_STEP = "project:admission";
+/** The first line from boundedSuiteLeaf when the supervisor ends a product command. */
+export const PROJECT_SUITE_KILLED_LINE = /^FAIL — project:[^\r\n]+ exceeded its \d+ms wall-clock ceiling; its process group was killed with SIGKILL\. The suite's failure set is UNVERIFIED\./;
+
+const readHistory = createIncrementalLedgerUnion({ holder: "preopen-gate-health", reducerVersion: "5",
   project: row => Object.fromEntries(["ts", "step", "run_id", "result", "reason", "duration_ms", "light_duration_ms", "backstop_ms", "backstop_basis",
-    "failed", "failed_detail", "action", "streak_first_ts", "health_state",
+    "failed", "failed_detail", "environment_steps", "environment_line", "action", "streak_first_ts", "health_state",
     "decided_by", "hosted_outcome", "hosted_agrees", "hosted_queue_ms", "hosted_run_ms", "suites_ms"].filter(key => row[key] !== undefined).map(key => [key, row[key]])) });
 
 /** Read the same fleet history for gate admission and alert deduplication; never trust a partial corpus. */
@@ -39,6 +43,18 @@ function timestamp(row: Row): number {
 }
 function measured(row: Row): boolean {
   return row.result === "pass" || row.result === "fail";
+}
+
+function countsTowardStreak(row: Row): boolean {
+  if (row.result === "fail") return true;
+  if (row.result !== "unmeasured" || !Array.isArray(row.environment_steps)) return false;
+  if (row.environment_steps.includes(PROJECT_ADMISSION_STEP)) return true;
+  const lines = row.environment_line;
+  return lines !== null && typeof lines === "object" && row.environment_steps.some(name => {
+    if (typeof name !== "string" || !name.startsWith("project:")) return false;
+    const line = (lines as Row)[name];
+    return typeof line === "string" && PROJECT_SUITE_KILLED_LINE.test(line);
+  });
 }
 
 /** What a step's name starts with when it is an older test that the hosted run saw this build break. The test's path follows. */
@@ -102,7 +118,7 @@ export function preopenGateHealth(rows: readonly Row[], now: number): PreopenGat
   const lastPassIndex = gates.findLastIndex(row => row.result === "pass");
   const lastPassRow = gates[lastPassIndex];
   const trailing = gates.slice(lastPassIndex + 1);
-  const nonPassStreak = trailing.filter(row => row.result === "fail").length;
+  const nonPassStreak = trailing.filter(countsTowardStreak).length;
   const baseline = lastPassRow ? gates.slice(0, lastPassIndex + 1)
     .filter(row => measured(row) && timestamp(row) >= timestamp(lastPassRow) - windowMs) : [];
   // Laplace smoothing keeps one historical pass from making every subsequent failure impossible.
