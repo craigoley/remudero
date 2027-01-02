@@ -28,10 +28,10 @@ function probe(t: TestContext, storedLogin = false) {
     .filter(([name]) => !/^(GH_APP_|GH_TOKEN$|GITHUB_TOKEN$|RMD_)/.test(name)));
   return {
     github, git,
-    run(mode: "pr-board" | "full", token?: string) {
+    run(mode: "pr-board" | "full", token?: string, engine = REPO_ROOT) {
       const since = new Date().toISOString().replace(/\.[0-9]{3}Z$/, ".000Z");
       const out = spawnSync("bash", [join(REPO_ROOT, "deploy/idle-starved-probe.sh"),
-        "fixture/product", root, BASE, state, since, marker, REPO_ROOT, mode], {
+        "fixture/product", root, BASE, state, since, marker, engine, mode], {
         encoding: "utf8", timeout: 60_000,
         env: { ...ambient, HOME: root, GH_CONFIG_DIR: config, GH_TOKEN: token, RMD_SELF_SYNC_DONE: "1",
           PATH: `${github.dir}:${git.dir}:${process.env.PATH ?? ""}`, NODE_V8_COVERAGE: undefined },
@@ -52,10 +52,22 @@ test("W1-T20800 criterion 1: a tokenless probe names the missing credential on s
 
 test("W1-T20800 criterion 2: a tokenless probe never invokes gh", (t) => {
   const p = probe(t, true);
-  for (const mode of ["pr-board", "full"] as const) for (const token of [undefined, ""]) p.run(mode, token);
-  assert.deepEqual(p.github.calls(), [], "a stored operator login must not allow any gh invocation");
-  assert.deepEqual(p.git.calls(), [], "a tokenless probe must not read the GitHub git origin either");
-  const authenticated = p.run("full", "fixture-token");
+  for (const mode of ["pr-board", "full"] as const) for (const token of [undefined, ""]) {
+    p.run(mode, token);
+    assert.deepEqual(p.github.calls(), [], "a stored operator login must not allow any gh invocation");
+    assert.deepEqual(p.git.calls(), [], "a tokenless probe must not read the GitHub git origin either");
+  }
+  // Only the call-log control bypasses resolver startup; tokenless cases use the real engine.
+  const engine = ownedFixtureDir(t, "probe-engine").dir;
+  mkdirSync(join(engine, "bin"));
+  writeFileSync(join(engine, "bin/rmd"), `#!/bin/sh
+[ "$1 $2" = "gh with-credential" ] || exit 2
+while [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done
+[ "$#" -gt 0 ] || exit 2
+shift
+exec "$@"
+`, { mode: 0o755 });
+  const authenticated = p.run("full", "fixture-token", engine);
   assert.equal(authenticated.status, 0, authenticated.stderr);
   assert.ok(p.github.calls().some((call) => call.includes("/pulls?")), "positive control: a supplied token permits the PR read");
   assert.ok(p.git.calls().some((call) => call.includes("ls-remote")), "positive control: full mode reads the origin");
