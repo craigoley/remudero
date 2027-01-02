@@ -35,7 +35,7 @@ import { DAEMON_THREAD_ROLES } from "./daemon-memory-telemetry.js";
 import { DAEMON_HEAP_PROFILE_STEP } from "./daemon-heap-profiler.js";
 import { CENSUS_FILING_BYTES, CENSUS_FILING_SHARE, DAEMON_MEMORY_STEP, quantile } from "./daemon-memory-census.js";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
-import type { MeasuredShard } from "./efficiency-gardener.js";
+import { DraftRefusedError, type MeasuredShard } from "./efficiency-gardener.js";
 import type { Escalation } from "./escalate.js";
 import { slug } from "./feedback-docket.js";
 import { writeAtomic } from "./fs-race-safe.js";
@@ -66,6 +66,10 @@ const SERVE_AGE_S = { from: 30 * 60, to: 90 * 60 };
  *  saving, so it files and raises nothing: the check goes on, and other parts no longer wait for it. */
 const CHECK_DAYS = 7;
 const PARTS_KEPT = 24;
+/** How long a part waits once its draft was refused, so that one part cannot keep the others from being offered. */
+const REFUSED_DAYS = 3;
+/** Drafts offered a day: each one costs a judge's call. */
+const OFFERS_A_DAY = 3;
 
 export const UNNAMED_PART = "unnamed";
 export const TOTAL_PART = "total";
@@ -123,6 +127,8 @@ export interface MemoryFinding {
   frames: string[];
   /** The task whose change brought no saving, on the second filing. */
   previous?: string;
+  /** This part's own median of one process on each of the last days, oldest first: what a reader can check the finding against. */
+  measured?: Array<{ day: string; bytes: number; readings: number }>;
 }
 interface Pending { finding: MemoryFinding; filing: string; tries: number; spread: number; loads: [number, number]; seen?: true; unmeasured?: true; recounted?: true; closed?: { day: string; shas: string[] } }
 interface MemoryState {
@@ -132,6 +138,8 @@ interface MemoryState {
   pending: Record<string, Pending>;
   /** Parts handed to the operator, at the size they had: only more than this is a finding again. */
   raised: Record<string, number>;
+  /** Parts whose draft was refused, with the day it was. */
+  refused?: Record<string, string>;
 }
 
 /** What main's history says about the code behind a measurement. */
@@ -372,6 +380,8 @@ function allowed(state: Pick<MemoryState, "raised">, decisions: readonly MemoryD
 
 /** The heap profile that shows this kind's heap. The web server's child process has none. */
 const heapFrames = (day: MemoryDay, kind: string): string[] => kind === "daemon" ? day.frames : kind === SERVE ? day.serve_frames ?? [] : [];
+/** That profile covers the process's main heap, which holds neither a thread's heap nor memory outside the heap. */
+const inMainHeap = (part: string): boolean => !part.startsWith(THREAD_PREFIX) && part !== BUFFERS_PART && part !== EXTERNAL_PART;
 
 /** The part of each kind that grew the most, and has stayed above its past for two days. */
 export function memoryGrowth(state: Pick<MemoryState, "days" | "best" | "raised">, decisions: readonly MemoryDecision[]): MemoryFinding[] {
@@ -393,7 +403,7 @@ export function memoryGrowth(state: Pick<MemoryState, "days" | "best" | "raised"
       const under = past.filter((r) => r.bytes <= crossed.level + margin(crossed.level, crossed.spread)).at(-1);
       const from = under?.day.kinds[kind]?.shas.at(-1), to = now.shas.at(-1);
       return [{ reason: "growth", kind, part, origin: memoryOrigin(kind, part), bytes, level: crossed.level, hostBytes, alive: now.alive, day: today.day,
-        ...(from !== undefined && to !== undefined ? { commits: `${from}..${to}` } : {}), frames: heapFrames(today, kind) }];
+        ...(from !== undefined && to !== undefined ? { commits: `${from}..${to}` } : {}), frames: inMainHeap(part) ? heapFrames(today, kind) : [] }];
     });
     // The whole is named only when no part of it explains the rise.
     const parts = found.filter((f) => f.part !== TOTAL_PART);
@@ -410,7 +420,7 @@ export function steadyMemory(state: Pick<MemoryState, "days" | "raised">, decisi
     const cost = (k: KindDay | undefined): number => (k?.parts[part] ?? 0) * (k?.alive ?? 0);
     const hostBytes = Math.min(cost(now), cost(before.kinds[kind]));
     if (part === TOTAL_PART || hostBytes < CENSUS_FILING_BYTES || allowed(state, decisions, kind, part) > 0) return [];
-    return [{ reason: "steady", kind, part, origin: memoryOrigin(kind, part), bytes, level: 0, hostBytes, alive: now.alive, day: today.day, frames: heapFrames(today, kind) }];
+    return [{ reason: "steady", kind, part, origin: memoryOrigin(kind, part), bytes, level: 0, hostBytes, alive: now.alive, day: today.day, frames: inMainHeap(part) ? heapFrames(today, kind) : [] }];
   })).sort((a, b) => b.hostBytes - a.hostBytes);
 }
 
@@ -561,27 +571,35 @@ async function pass(ports: MemoryWastePorts): Promise<void> {
   const busy = (kind: string): boolean => Object.values(state.pending).some((p) => !p.unmeasured && p.finding.kind === kind) || findings.some((f) => f.finding.kind === kind);
   const show = (f: MemoryFinding): string => `${f.kind}: ${f.part}, ${mib(f.level)} to ${mib(f.bytes)}, ${mib(f.hostBytes)} on the host`;
   const held: string[] = [];
+  const refused = state.refused = Object.fromEntries(Object.entries(state.refused ?? {}).filter(([, day]) => startOf(through) - startOf(day) < REFUSED_DAYS * DAY_MS));
+  const offered = (f: MemoryFinding): boolean => refused[keyOf(f.kind, f.part)] === undefined;
   const free = async (finding: MemoryFinding): Promise<boolean> => {
     const by = await heldBy(state, finding, ports.history);
     if (by !== undefined) held.push(`${finding.reason} ${show(finding)}, held by ${by}`);
     return by === undefined;
   };
-  for (const finding of memoryGrowth(state, decisions).filter((f) => !busy(f.kind))) if (await free(finding)) findings.push({ finding, tries: 1 });
+  for (const finding of memoryGrowth(state, decisions).filter((f) => !busy(f.kind) && offered(f))) if (await free(finding)) findings.push({ finding, tries: 1 });
   const steady = steadyMemory(state, decisions).filter((f) => state.pending[keyOf(f.kind, f.part)] === undefined);
+  // One steady part becomes a task at a time. The next ones stand by, for the day the first one's draft is refused.
+  const standby: typeof findings = [];
   if (findings.length === 0 && Object.values(state.pending).every((p) => p.unmeasured)) {
-    for (const finding of steady) if (await free(finding)) { findings.push({ finding, tries: 1 }); break; }
+    for (const finding of steady.filter(offered)) if (standby.length < OFFERS_A_DAY && await free(finding)) standby.push({ finding, tries: 1 });
   }
-  ports.log("memory_waste.found", { day: through, would_file: findings.map(({ finding }) => `${finding.reason} ${show(finding)}`), held, recounted, steady: steady.slice(0, 12).map(show) });
+  const first = findings.length > 0 ? findings : standby.slice(0, 1);
+  ports.log("memory_waste.found", { day: through, would_file: first.map(({ finding }) => `${finding.reason} ${show(finding)}`), held, recounted, refused: Object.entries(refused).map(([part, day]) => `${part} on ${day}`), steady: steady.slice(0, 12).map(show) });
   if (!(ports.filesTasks ?? MEMORY_FILES_TASKS)) return save();
-  for (const { finding, tries } of findings) {
+  for (const { finding: found, tries } of [...findings, ...standby]) {
     if (existsSync(join(ports.stateDir, MEMORY_WASTE_OFF))) return ports.log("memory_waste.declined", { reason: MEMORY_WASTE_OFF });
-    const { kind, part, origin } = finding;
+    const { kind, part, origin } = found;
     const past = seriesOf(state.days, kind, part).slice(-WEEK);
+    const finding: MemoryFinding = { ...found, measured: past.map(({ day, bytes }) => ({ day: day.day, bytes, readings: day.kinds[kind]!.readings })) };
     let filing = tasks.get(origin)?.state === "open" ? tasks.get(origin)!.id : undefined;
     try {
       filing ??= await ports.file(finding);
     } catch (error) {
       ports.log("memory_waste.declined", { kind, part, origin, reason: String(error), failed: true });
+      if (error instanceof DraftRefusedError) refused[keyOf(kind, part)] = through;
+      else if (standby.length > 0) break; // Nobody read the draft, so the next part's would fail the same way.
     }
     if (filing === undefined) {
       if (tries > 1) state.raised[keyOf(kind, part)] = finding.bytes;
@@ -591,6 +609,7 @@ async function pass(ports: MemoryWastePorts): Promise<void> {
     state.pending[keyOf(kind, part)] = { finding, filing, tries, spread: spreadOf(past), loads: [Math.min(...loads), Math.max(...loads)] };
     save();
     ports.log("memory_waste.filed", { ...finding, frames: finding.frames.length, filing, tries, next: steady.filter((f) => f.origin !== origin).slice(0, 5).map((f) => `${f.kind}: ${f.part}, ${mib(f.hostBytes)}`) });
+    if (standby.length > 0) break;
   }
   save();
 }
@@ -637,15 +656,26 @@ function ownCode(kind: string, part: string): string[] {
   return partFiles(kind, part).filter((file) => file.startsWith("src/") && file !== CENSUS_FILE);
 }
 
+/** Where a part's figure comes from, for a reader who has only the task. */
+function measuredIn(kind: string, part: string): string {
+  const step = kind === SERVE || kind === SERVE_CHILD ? SERVE_MEMORY_STEP : kind !== "daemon" ? `${RUN_AGENT_WAIT_HEAP_STEP} or ${RUN_AGENT_WAIT_MEMORY_STEP}` : part.startsWith(THREAD_PREFIX) ? DAEMON_ALIVE_STEP : DAEMON_MEMORY_STEP;
+  return `Each reading comes from one ${step} row of the ledger${part.startsWith(THREAD_PREFIX) ? ": the used heap that V8 reports for this one thread, apart from every other heap of the process" : ""}.`;
+}
+
 /** The task one finding becomes: cut the part, or accept it with a reason, and say which in memory-decisions.ts. */
 export function memoryShard(finding: MemoryFinding, root: string): MeasuredShard {
   const { kind, part, bytes, level, hostBytes, alive, day } = finding;
+  const measured = finding.measured ?? [];
   const files = ["src/lib/memory-decisions.ts", ...partFiles(kind, part).filter((file) => existsSync(join(root, file)))];
   const found = finding.reason === "growth"
     ? `"${part}" of the ${kind} process grew from ${mib(level)} to ${mib(bytes)} and stayed there for two days, to ${day}.`
     : `"${part}" of the ${kind} process holds ${mib(bytes)} at the median of ${day}. No decision accepts it.`;
   const rationale = [
     `OBSERVED ${found} With ${alive} alive at once on average, that is ${mib(hostBytes)} on the host.`,
+    ...(measured.length === 0 ? [] : [`OBSERVED the median of "${part}" alone, in one ${kind} process, day by day: ${measured.map((m) => `${m.day} ${mib(m.bytes)} (${m.readings} readings)`).join(", ")}. ` +
+      `${measuredIn(kind, part)}`]),
+    `WHO CHECKS THE SAVING: the loop that filed this task (src/lib/memory-waste.ts). It measures "${part}" every day in the running fleet. After this task's change runs, it compares a day of like load with ${mib(bytes)}. ` +
+      "A cut that shows no saving there brings one more task, and after that a question to a person. So a row in memory-decisions.ts alone never closes the matter.",
     ...(finding.commits ? [`The commits between the last day under that level and ${day}: ${finding.commits}.`] : []),
     ...(finding.previous ? [`An earlier task on this part brought no measured saving: ${finding.previous}. Read it first and take another way.`] : []),
     ...(finding.frames.length > 0 ? [`Code that allocated the most of the ${kind} process's live heap that day (code < its callers): ${finding.frames.join("; ")}.`] : []),
@@ -655,11 +685,14 @@ export function memoryShard(finding: MemoryFinding, root: string): MeasuredShard
     record: (taskId) => ({
       title: `Cut or accept the memory the ${kind} process holds as "${part}"`, priority: costPriority(hostBytes / MIB), origin: finding.origin, files, risk: "high", band_meaning: "blast-radius",
       acceptance: [{ claim: "The part is made smaller, or accepted with its reason, and the decision is recorded for the loop that measures it",
-        proof: `grep: task: "${taskId}" in src/lib/memory-decisions.ts` }],
+        proof: `grep: task: "${taskId}" in src/lib/memory-decisions.ts` },
+      { claim: "A test measures on made-up rows what the decision rests on. For a cut it fails without the change, because the part then still holds what was cut. For an accepted part it fails when one entry holds more bytes than the reason names",
+        proof: `unit test: ${taskId}: the memory decision rests on a measured size` }],
       design: [
         "1. Find what holds the part, and measure it offline before and after the change.",
         "2. Free it, share it or read it when it is needed. Do not add a limit or a cap, and do not raise one.",
         `3. Add one row to MEMORY_DECISIONS: task "${taskId}", kind "${kind}", part "${part}". Say "cut" with the bytes expected now, or "accepted" with the bytes it needs and the reason, when every way to cut it costs more than it saves.`,
+        `Name one test "${taskId}: the memory decision rests on a measured size" and measure there what this task decides on.`,
         ...(part === UNNAMED_PART && kind === "daemon" ? ["4. The census names no holder for this part. Start from the heap profile below. A holder that is found and stays is added to the census, so the next look can name it."] : []),
         ...(part === UNNAMED_PART && kind === SERVE ? ["4. No holder in serve.memory names this part. Start from serve's own heap profile below. A holder that is found and stays is added to serve's holders, so the next look can name it."] : []),
         ...(part === UNNAMED_PART && kind === SERVE_CHILD ? ["4. This is the main heap of the child process, not of its threads."] : []),
