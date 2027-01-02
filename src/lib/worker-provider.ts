@@ -5908,7 +5908,7 @@ export function reserveOpenWeightBudget(
     /** Input tokens this request may consume that its body does NOT carry — see
      *  {@link openWeightReservationUsd}. Omitted for an ordinary chat turn. */
     extraInputTokens?: number;
-    /** Output tokens this request may produce; omitted means the deployment's output cap. */
+    /** Output tokens this request may produce; omitted means OPENWEIGHT_MAX_COMPLETION_TOKENS. */
     outputTokenCeiling?: number;
     /** The caller's own price row; omitted means the deployment's row in the price table. */
     price?: OpenWeightPrice;
@@ -5928,7 +5928,7 @@ export function reserveOpenWeightBudget(
   const utcDay = openWeightUtcDay(input.atIso);
   const inputBound = Math.min(input.requestBodyBytes, input.inputTokenBound ?? input.requestBodyBytes);
   const wantUsd = openWeightReservationUsd(input.deployment, inputBound, input.extraInputTokens ?? 0,
-    input.outputTokenCeiling, input.price ?? openWeightPriceFor(input.deployment));
+    input.outputTokenCeiling ?? OPENWEIGHT_MAX_COMPLETION_TOKENS, input.price ?? openWeightPriceFor(input.deployment));
   const result = mutateOpenWeightAllowance(openWeightAllowancePath(config), utcDay, (state) => {
     if (Object.hasOwn(state.reservations, input.requestId)) {
       throw new Error(`cash allowance request identity already reserved: ${input.requestId}`);
@@ -7309,7 +7309,7 @@ export async function spawnFoundryClaudeWorker(
           const atIso = clock.iso();
           const reservation = reserveOpenWeightBudget(config, { requestId, identity, deployment: selection.model,
             requestBodyBytes: Buffer.byteLength(body, "utf8"), inputTokenBound: cashLaterTurnInputTokens(body, previousTurn),
-            atIso, squeezed: args.cashSqueezed === true });
+            outputTokenCeiling: cashOutputTokenCap(selection.model), atIso, squeezed: args.cashSqueezed === true });
           previousTurn = undefined;
           budgetReservedUsd += reservation.reservedUsd;
           pending = { requestId, identity, atIso, reservation };
