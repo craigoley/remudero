@@ -91,8 +91,8 @@
 #   RMD_CLEANUP_LSOF            the lsof command (must accept -Fn and print n<path> lines)
 #   RMD_CLEANUP_CONTAINER_MAP   host_prefix:container_prefix — a held container-side name also counts
 #   RMD_CLEANUP_NO_FETCH       legacy no-op: publication never fetches objects
-#   RMD_CLEANUP_GH_TOKEN_FILE   token file read into GH_TOKEN when it is unset (default ~/.gh-token),
-#                               so the GitHub publication proof works under cron (2026-11-07)
+#   RMD_STATE_DIR               host state root containing daemon-install (default ~/rmd-state2).
+#                               Configure GitHub credentials with resolver references for the cron account.
 #   RMD_CLEANUP_CODEX_SESSION_DAYS  Codex rollout logs idle this many days (mtime and ctime) and not
 #                               open are deleted from ~/.codex/sessions and archived_sessions (default
 #                               7, 0 = off; the Mac's preserve-retire uses the same 7)
@@ -300,12 +300,6 @@ CLAUDE_FLEET_OLDER_STORE="${RMD_CLEANUP_CLAUDE_FLEET_OLDER_STORE-$CLEAN_HOME/.cl
 CLAUDE_WRITER_CGROUPS="${RMD_CLEANUP_CLAUDE_WRITER_CGROUPS:-}"
 FLEET_ARCHIVE_FLOOR_MINUTES=$(( 14 * 1440 ))
 AGENT_SCRATCH="${RMD_CLEANUP_AGENT_SCRATCH-$CLEAN_HOME/rmd-work}"
-# The GitHub publication proof (workspace-retirement-guard.sh) asks gh, which cron runs with no
-# login: every Claude worktree whose commits GitHub held stayed "not-proven-published" for days.
-GH_TOKEN_FILE="${RMD_CLEANUP_GH_TOKEN_FILE:-$CLEAN_HOME/.gh-token}"
-if [ -z "${GH_TOKEN:-}" ] && [ -f "$GH_TOKEN_FILE" ] && [ ! -L "$GH_TOKEN_FILE" ] && [ -r "$GH_TOKEN_FILE" ]; then
-  GH_TOKEN="$(head -n 1 -- "$GH_TOKEN_FILE" 2>/dev/null)"; [ -n "$GH_TOKEN" ] && export GH_TOKEN
-fi
 # Not /tmp: a root-created 0644 lock there could not be opened for write by the user cron, and
 # with fs.protected_regular=2 root cannot O_CREAT-open a user's file in a sticky directory either.
 if ! SCRIPT_DIR="$(cd -P -- "$(dirname -- "${BASH_SOURCE[0]:-}")" && pwd -P)"; then
@@ -1341,13 +1335,63 @@ sweep_worktree() {
 }
 
 # ── W1-T14929: linked worktrees of home clones ──
+# The installed host job uses the service's daemon-install; a checkout can also run this script directly.
+CLEANUP_ENGINE="${RMD_STATE_DIR:-$CLEAN_HOME/rmd-state2}/daemon-install"
+if [ -z "${RMD_STATE_DIR:-}" ] && [ -x "$SEED_GUARD_DIR/../bin/rmd" ]; then
+  CLEANUP_ENGINE="$SEED_GUARD_DIR/.."
+fi
+
+cleanup_github_diagnostics() {
+  local line missing=0 unavailable=0
+  while IFS= read -r line; do
+    case "$line" in
+      'rmd gh with-credential: no GitHub credential;'*)
+        [ "$missing" = 0 ] || continue
+        missing=1 ;;
+      'rmd-host-cleanup: credential command unavailable'*)
+        [ "$unavailable" = 0 ] || continue
+        unavailable=1 ;;
+    esac
+    printf '%s\n' "$line" >&2
+  done
+}
+
+cleanup_gh_commit_pulls() {
+  local slug="$1" commit="$2" jq="$3" errors="$4" gh
+  if [ ! -x "$CLEANUP_ENGINE/bin/rmd" ]; then
+    echo "rmd-host-cleanup: credential command unavailable in engine checkout $CLEANUP_ENGINE; GitHub publication cannot be checked" >&5
+    return 1
+  fi
+  gh=$(command -v gh 2>/dev/null) || { [ -x /opt/homebrew/bin/gh ] && gh=/opt/homebrew/bin/gh; } || { [ -x /usr/local/bin/gh ] && gh=/usr/local/bin/gh; } || gh=gh
+  local -a bound
+  if command -v timeout >/dev/null 2>&1; then bound=(timeout 20)
+  else bound=(perl -e 'alarm 20; exec @ARGV'); fi
+  GH_PROMPT_DISABLED=1 "${bound[@]}" "$CLEANUP_ENGINE/bin/rmd" gh with-credential "$slug" --read --allow-missing -- \
+    bash -c 'if [ "$1" = capture ]; then shift; exec "$@" 2>&1; fi; shift; exec "$@" 2>/dev/null' \
+    _ "$errors" "$gh" api "repos/$slug/commits/$commit/pulls" --jq "$jq" 2>&5
+}
+
+# The guard's publication and finished-PR checks call this function by name.
+# Override the GitHub lookup for this job, including checks entered through the sourced guard.
+rmd_gh_commit_pulls() {
+  local repo="$1" commit="$2" jq="$3" url slug
+  url=$(rmd_retirement_git "$repo" config --get remote.origin.url 2>/dev/null) || return 1
+  case "$url" in
+    https://github.com/*|git@github.com:*|ssh://git@github.com/*) slug=${url#*github.com}; slug=${slug#[:/]}; slug=${slug%.git} ;;
+    *) return 1 ;;
+  esac
+  case "$slug" in */*/*|/*|*/|''|*[!A-Za-z0-9._/-]*) return 1 ;; esac
+  case "$commit" in *[!0-9a-f]*|'') return 1 ;; esac
+  cleanup_gh_commit_pulls "$slug" "$commit" "$jq" quiet
+}
+
 # home_tree_open_pr <worktree>: true when a pull request on GitHub is open for its HEAD or for any published branch
 # tip its HEAD contains, or when that cannot be established. The branch name, a detached HEAD or a missing
 # same-named origin ref does not matter. If HEAD is outside the default branch, query HEAD itself and origin refs
 # that hold it or that it holds outside the default branch. A non-GitHub origin has no pull requests.
 HOME_PR_MAX_LOOKUPS="${RMD_CLEANUP_HOME_PR_MAX_LOOKUPS:-20}"
 home_tree_open_pr() {
-  local wt="$1" url base head tips tip n count=0 head_in_base=1 head_result head_error gh slug branch upstream upstream_tip
+  local wt="$1" url base head tips tip n count=0 head_in_base=1 head_result head_error slug branch upstream upstream_tip
   url="$(rgit "$wt" config --get remote.origin.url 2>/dev/null)" || return 1
   case "$url" in https://github.com/*|git@github.com:*|ssh://git@github.com/*) ;; *) return 1 ;; esac
   base="$(rgit "$wt" rev-parse -q --verify refs/remotes/origin/HEAD 2>/dev/null)" ||
@@ -1387,12 +1431,7 @@ home_tree_open_pr() {
       # related published tips below still need their own checks. Other API failures stay closed.
       slug=${url#*github.com}; slug=${slug#[:/]}; slug=${slug%.git}
       case "$slug" in */*/*|/*|*/|' '|''|*[!A-Za-z0-9._/-]*) return 0 ;; esac
-      gh=$(command -v gh 2>/dev/null) || { [ -x /opt/homebrew/bin/gh ] && gh=/opt/homebrew/bin/gh; } || { [ -x /usr/local/bin/gh ] && gh=/usr/local/bin/gh; } || return 0
-      if command -v timeout >/dev/null 2>&1; then
-        head_error="$(GH_PROMPT_DISABLED=1 timeout 20 "$gh" api "repos/$slug/commits/$head/pulls" --jq '[.[] | select(.state == "open")] | length' 2>&1)" && head_result="$head_error"
-      else
-        head_error="$(GH_PROMPT_DISABLED=1 perl -e 'alarm 20; exec @ARGV' "$gh" api "repos/$slug/commits/$head/pulls" --jq '[.[] | select(.state == "open")] | length' 2>&1)" && head_result="$head_error"
-      fi
+      head_error="$(cleanup_gh_commit_pulls "$slug" "$head" '[.[] | select(.state == "open")] | length' capture)" && head_result="$head_error"
       if [ -z "${head_result:-}" ]; then
         case "$head_error" in
           *'HTTP 422:'*|*'HTTP 422 '*|*'status: 422'*|*'No commit found for SHA:'*'(HTTP 422)'*) continue ;;
@@ -4498,6 +4537,8 @@ phase() {   # phase <name>: closes the open phase (its line) and opens <name>; `
   fi
   PHASE_NAME="$1" PHASE_WALL0="$wall" PHASE_CPU0="$cpu"
 }
+
+exec 5> >(cleanup_github_diagnostics)
 
 phase open-snapshot
 snapshot_open
