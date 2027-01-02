@@ -320,3 +320,48 @@ test("W1-T14972 criterion 4: coverage lock owner records with live, foreign or i
     assert.match(out, new RegExp(`KEEP ${r.coverage}: coverage cache; its lock .* ${label === "live pid" ? `is held by live pid ${process.pid}` : label === "foreign host" ? "is held from host another-host" : "has an unattributed holder"}`));
   }
 });
+
+const WEEK_HOURS = 7 * 24;
+
+/** A test slot folder whose compile cache holds a file of `hours` in each of two Node versions, and one younger file. */
+function slotCache(r: Rig, hours: number) {
+  const slots = join(r.fx.root, "test-slots");
+  const cache = join(slots, "node-compile-cache");
+  const retired = folder(join(cache, "v24.22.2-x64-964aae3f-1000"), "0a1b2c3d");
+  const current = folder(join(cache, "v24.24.0-x64-964aae3f-1000"), "00000001");
+  writeFileSync(join(current, "00000002"), "written by a recent test run\n");
+  age(join(retired, "0a1b2c3d"), hours);
+  age(join(current, "00000001"), hours);
+  age(join(current, "00000002"), WEEK_HOURS - 1);
+  return { slots, cache, retired, current, env: { RMD_CLEANUP_SLOT_COMPILE_CACHES: cache } };
+}
+
+test("the test slots' compile cache loses the files not written for seven days, then the emptied version folder", () => {
+  const r = rig();
+  const { cache, retired, current, env } = slotCache(r, WEEK_HOURS + 1);
+  const out = pass(r, env);
+  assert.match(out, new RegExp(`PRUNE ${cache}: [0-9]+ bytes, 2 compile cache files not written for 7 days`));
+  assert.deepEqual(readdirSync(retired), [], "a Node version no longer in use loses every file");
+  assert.deepEqual(readdirSync(current), ["00000002"], "the version in use loses only its old file");
+
+  age(retired, WEEK_HOURS + 1);
+  pass(r, env);
+  assert.equal(existsSync(retired), false, "the emptied version folder goes on a later pass");
+  assert.equal(existsSync(current), true);
+});
+
+test("trimming the slots' compile cache keeps younger files, slot records and other folders, and a dry run removes nothing", () => {
+  const r = rig();
+  const { slots, cache, retired, current, env } = slotCache(r, WEEK_HOURS + 1);
+  const note = join(folder(join(cache, "notes")), "payload");
+  const record = join(slots, "slot-1.json");
+  writeFileSync(record, "{}\n");
+  age(note, WEEK_HOURS + 1);
+  age(record, WEEK_HOURS + 1);
+  const dry = pass(r, { ...env, DRY_RUN: "1" });
+  assert.deepEqual([readdirSync(retired), readdirSync(current)], [["0a1b2c3d"], ["00000001", "00000002"]], `a dry run removes nothing:\n${dry}`);
+  pass(r, env);
+  assert.deepEqual(readdirSync(current), ["00000002"], "the younger file stays");
+  assert.equal(existsSync(note), true, "a folder that is no Node version's stays");
+  assert.equal(existsSync(record), true, "the slot records beside the cache stay");
+});

@@ -129,6 +129,6 @@ test("W1-T12170 criterion 4: each job names all missing sources once and keeps i
 
   const probe = await probeFixture(t, false);
   assert.equal(probe.out.status, 2, probe.out.stderr);
-  assert.equal(probe.out.stderr.split("\n").filter((line) => line === missingLine).length, 1);
+  assert.equal(probe.out.stderr.split("\n").filter((line) => line === "idle-starved-probe: no GitHub credential in the environment (GH_TOKEN or GH_APP_*); exiting 2 so the daemon judges").length, 1);
   assert.deepEqual(probe.calls, []);
 });

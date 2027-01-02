@@ -146,7 +146,8 @@ rmd_gh_commit_pulls() {
   case "$slug" in */*/*|/*|*/|'') return 1 ;; esac
   case "$slug" in *[!A-Za-z0-9._/-]*) return 1 ;; esac
   case "$commit" in *[!0-9a-f]*|'') return 1 ;; esac
-  gh=$(command -v gh 2>/dev/null) || { [ -x /opt/homebrew/bin/gh ] && gh=/opt/homebrew/bin/gh; } || { [ -x /usr/local/bin/gh ] && gh=/usr/local/bin/gh; } || return 1
+  gh=$(command -v gh 2>/dev/null) || { [ -x /opt/homebrew/bin/gh ] && gh=/opt/homebrew/bin/gh; } || { [ -x /usr/local/bin/gh ] && gh=/usr/local/bin/gh; } \
+    || { echo 'rmd: gh not found; GitHub cannot say which pull requests hold this commit' >&2; return 1; }
   if command -v timeout >/dev/null 2>&1; then
     GH_PROMPT_DISABLED=1 timeout 20 "$gh" api "repos/$slug/commits/$commit/pulls" --jq "$jq" 2>/dev/null || return 1
   else

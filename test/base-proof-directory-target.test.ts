@@ -28,6 +28,8 @@ import {
   explainGrepProofRefusal,
   GREP_PROOF_FILE_TARGET_REQUIREMENT,
   grepProofTargetNamesNoFile,
+  grepProofTargetKindAt,
+  grepTargetDeclaredByTask,
   judgeCriterion,
   parseWhitelistedProof,
   ProofTargetIsDirectoryError,
@@ -156,4 +158,41 @@ test("R-12: `rmd check-proof` refuses the directory proof and prints the reason 
   assert.match(out, /^parse:\s+REFUSED/m);
   assert.match(out, /reason: .*names no file/m, out);
   assert.match(out, /must name a FILE/);
+});
+
+// ── task scope (W1-T20802) ───────────────────────────────────────────────────────────────────────
+
+test("W1-T20802 criterion 1: an extensionless grep target declared in task scope is accepted", () => {
+  const checkout = mkdtempSync(join(tmpdir(), "rmd-t20802-checkout-"));
+  try {
+    const read = (path: string) => grepProofTargetKindAt(checkout, path);
+    const proof = "grep: FROM node in Dockerfile";
+    assert.equal(read("Dockerfile"), "absent", "the task has not created the file yet");
+    assert.equal(parseWhitelistedProof(proof, undefined, read), null, "undeclared, it is refused as before");
+    const declared = parseWhitelistedProof(proof, undefined, read, ["src/lib/review.ts", "Dockerfile"]);
+    assert.ok(declared && declared.kind === "grep");
+    assert.deepEqual(declared!.args, ["-arn", "--", "FROM node", "Dockerfile"]);
+    assert.equal(explainGrepProofRefusal(proof, read, ["Dockerfile"]), undefined);
+    assert.equal(grepTargetDeclaredByTask("./Dockerfile", ["Dockerfile"]), true);
+    assert.equal(grepTargetDeclaredByTask("Dockerfile", ["docker/Dockerfile"]), false);
+  } finally {
+    rmSync(checkout, { recursive: true, force: true });
+  }
+});
+
+test("W1-T20802 criterion 2: undeclared extensionless and directory grep targets remain refused", () => {
+  const checkout = mkdtempSync(join(tmpdir(), "rmd-t20802-checkout-"));
+  try {
+    mkdirSync(join(checkout, "hooks"), { recursive: true });
+    const read = (path: string) => grepProofTargetKindAt(checkout, path);
+    const declared = ["Makefile", "hooks"];
+    assert.match(explainGrepProofRefusal("grep: all in Dockerfile", read, declared)!, /does not exist in this checkout/);
+    assert.equal(parseWhitelistedProof("grep: all in Dockerfile", undefined, read, declared), null);
+    assert.match(explainGrepProofRefusal("grep: all in hooks", read, declared)!, /is a directory in this checkout/);
+    assert.equal(parseWhitelistedProof("grep: all in hooks", undefined, read, declared), null, "a declared directory stays refused");
+    assert.ok(parseWhitelistedProof("grep: all in Makefile", undefined, read, declared), "control: the declared file parses");
+    assert.ok(explainGrepProofRefusal(DIRECTORY_PROOF, undefined, ["src/lib"]), "a name-only check still refuses a directory shape");
+  } finally {
+    rmSync(checkout, { recursive: true, force: true });
+  }
 });

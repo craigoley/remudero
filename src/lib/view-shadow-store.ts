@@ -61,6 +61,8 @@ export interface ViewShadowState {
   skipped?: number;
   lastSkippedMs?: number;
   lastSkipReason?: string;
+  /** The active skip episode, from its first skip until the next counted comparison. */
+  held?: { sinceMs: number; skipped: number; reported: boolean };
   /** What the next summary row reports: counts since `sinceMs`, the last one (or the first sample). */
   summary?: { sinceMs: number; samples: number; skipped: number; diffs: Record<ShadowClassification, number> };
 }

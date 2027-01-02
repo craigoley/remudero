@@ -1418,8 +1418,9 @@ import { activateBenchmarkPaidPilot, benchmarkPaidPilotCommand } from "./lib/ben
 import { PAIRED_ATTEMPT_MAX_BUDGET_USD, pairedPilotReportView, sealedPairedAttemptDispatcher } from "./lib/paired-trial.js";
 import { prospectiveAaCommand, runProspectiveAa } from "./lib/benchmark-aa-prospective.js";
 import { codexBalancedTrialCommand, registerCodexBalancedTrial } from "./lib/codex-balanced-trial.js";
-import { evaluateStagedSkillDraft, skillEvalCommand, skillEvalProductionInput, skillEvalStack } from "./lib/skill-eval-command.js";
+import { evaluateStagedSkillDraft, readCorpusRows, skillEvalCommand, skillEvalProductionInput, skillEvalStack } from "./lib/skill-eval-command.js";
 import { autoEvaluateSkillDrafts, reportSkillEvalAuto } from "./lib/skill-eval-auto.js";
+import { reportModelHoldout } from "./lib/model-holdout.js";
 import { proceduresCommand, proceduresProductionInput } from "./lib/procedures-command.js";
 import { dispatchReadOnlyInspection, isTaskRecordInspection } from "./lib/read-only-inspection.js";
 import { GhReadBroker, ghBrokerCommand, ghBrokerLoginStatus, ghCommand, serveGhReadBroker } from "./lib/gh-read-broker.js";
@@ -2015,13 +2016,24 @@ function prepareWorktreeToolchain(
   repoDir: string,
   worktreePath: string,
   resolveSource: (target: string) => string | undefined = (target) => resolveLaneNodeModulesSource(target, worktreePath).source,
+  matchLockfile = false,
 ): boolean {
-  const linked = linkWorktreeToolchain(repoDir, worktreePath, {
+  let installFailed = false;
+  const deps: Parameters<typeof linkWorktreeToolchain>[2] = {
     resolveSource,
-    log: (step, fields) => appendLedger(ledgerPathFor(loadConfig()), {
-      run_id: `TOOLCHAIN-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields,
-    }),
-  });
+    log: (step, fields) => {
+      installFailed ||= fields?.stage !== undefined; // only the row of a failed install names the stage it failed at
+      appendLedger(ledgerPathFor(loadConfig()), {
+        run_id: `TOOLCHAIN-${process.pid}`, task_id: "HARNESS", step, lane: "harness", ...fields,
+      });
+    },
+  };
+  const linked = linkWorktreeToolchain(repoDir, worktreePath, deps);
+  // W1-T20748: a repair of a package upgrade, and the review it ends with, run on the packages its own lockfile names. A failed
+  // install is ledgered and keeps the link. The set the link step has just failed to install is not tried a second time.
+  if (matchLockfile && linked === "linked-lockfile-mismatch" && !installFailed) {
+    reprovisionWorktreeDependencies(repoDir, worktreePath, "the repaired branch locks other packages", deps);
+  }
   // This is deliberately the existing common-dir helper rather than a reviewer-local ignore file.
   // Its best-effort contract is retained; it may report a permission diagnostic but cannot turn a proven symlink into a different code revision.
   excludeNodeModulesFromGit(worktreePath);
@@ -3291,7 +3303,7 @@ export function handedOffHeadRiskJudge(
 import { applyCorrection } from "./lib/correct.js";
 import { projectHeldTaskQuestionGates, renderHeldTaskQuestions } from "./lib/human-gate.js";
 import { DEFAULT_PRUNE_GRACE_MS, ghJson, parseFollowups, parseReport, pruneStaleRuns, pruneStaleRunsAsync, removeWorktreeBase, removeRunLock, renderWorkerSettings, resolveGenericRouteToolBound, IMPLEMENT_CLAUDE_TOOLS, WORKER_RULE_TOOL_NAME, implementToolBound, resolveDispatchLaneToolBound, cashDivertSpawnFields, dispatchLaneWriteFields, spawnWorker, readClaudeProviderCapacity, activeWorkerCount, capStderrExcerpt, REPORT_EXCERPT_CAP, STDERR_EXCERPT_CAP, runLockPath, runLockRecord, workerLedgerFields, workerTranscript, withAssignmentTrailer, uniqueRunBranch, excludeNodeModulesFromGit, linkWorktreeNodeModules, linkWorktreeToolchain, resolveNodeModulesSource, worktreeAdd, worktreeAddAsync, worktreeLockIsPidAlive, worktreeRemove, worktreeRemoveAsync, worktreeRemoveIfPresent, worktreeRemoveIfPresentAsync, worktreesDir, type RunLockInfo, type SpawnWorkerArgs, buildInboxDraftWorkerArgs, type WorkerResult, openUsageProbeSession, type UsageProbeQueryFn, type WorkerStreamObserver, type WorkerStreamEvent, type WorkerSelectionAssignment, WorkerAbandonedError, SubscriptionOnlyRefusedError, deliverOperatorAnswerToRunningWorker, sharesHarnessCheckout, JUDGE_SHADOW_TRIAL_ID, unwireCredentialHelperSocket, wireCredentialHelperSocket, workerContinuation, workerExecutionForProvider, taskInputAnswerWithLedger } from "./lib/worker.js";
-import { healedReviewerTreeTools, readTaskInputAnswer, matchTreePackages, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
+import { healedReviewerTreeTools, readTaskInputAnswer, matchTreePackages, reprovisionWorktreeDependencies, workerHeadroomTiming, workerSpawnRetiredBy, WorkerNotStartedError, WorkerSpawnRetiredError } from "./lib/worker.js";
 import {
   QuietRoundEndedError, createQuietBoundHistory,
   runQuietWorkerWatchdog, type QuietBoundHistory, type QuietWorkerJudge,
@@ -22941,6 +22953,9 @@ async function retroCommand(
   // that time cost the whole retro before a word was written.
   afterRetro.push(() => reportSkillEvalAuto(() => autoEvaluateSkillDrafts(skillEvalInput,
     (proposalId, approval, runId) => evaluateStagedSkillDraft(proposalId, approval, skillEvalInput, runId)), say));
+  // W1-T12156: one pair of a trial's candidate on the frozen list of past tasks. It records, and nothing decides on it.
+  const holdoutRestart = opts.recycleYield;
+  if (holdoutRestart) afterRetro.push(() => reportModelHoldout({ config, repoRoot: checkoutRoot, log, restart: holdoutRestart, readRows: readCorpusRows, workerAbandonMs: sealedAttemptClockBound(), loadPlanTasks: () => readGatherPlan()?.tasks ?? [] }, say));
   const draftPath = join(config.root, "state", "retro-draft.json");
   const keptDraft = opts.automated ? readRetroDraft(draftPath, { markerTs: marker?.ts, nowMs: retroReadStartedMs }, log) : undefined;
   // W1-T2601: THE RETIREMENT ARM'S ONE CALL SITE. `retireSettledFollowups` (lib/retro.ts) shipped
@@ -31663,7 +31678,7 @@ export async function createFixRungWorktreeWithToolchain(
   worktreePath: string,
   branch: string,
   prepare: (repoDir: string, worktreePath: string) => boolean =
-    (dir, path) => prepareWorktreeToolchain(dir, path, resolveNodeModulesSource),
+    (dir, path) => prepareWorktreeToolchain(dir, path, resolveNodeModulesSource, true),
 ): Promise<FixHeadRecovery | undefined> {
   const recovery = await createFixRungWorktree(repoDir, worktreePath, branch);
   if (!prepare(repoDir, worktreePath)) {
