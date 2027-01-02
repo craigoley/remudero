@@ -23,6 +23,10 @@
 # an average of 0. This window prints $0.000 for five triage runs while G-17 prices four triage rows at $0.33. Print unpriced runs as unknown, or read that row.
 # W1-T9575 (#26091) also reads $0.000, and that may be true: its second run only merged main and opened the PR. Its first run did the build, counts as `failed`, and
 # carries the spend, as in R170. The input stamp now reads 69 rows for 35 src runs, so it must count runs, as R175 asked.
+# R178: two more cases, run at 2e6f79ff4f with the real functions. The retro lane is counted as free for the same reason as triage: its price is on
+# `retro.synthesized`, so `gatherRuns` gives 0 and `costSource: none`, and both tables print $0.000. G-17 prices three retros in this gather at $12.75, which makes
+# the retro dearer per run than an average build. The class table also drops runs without a word. `aggregateByClass` leaves out a run that died
+# before doing any work (`isNeverWorkedVerdict`) and returns how many as `excludedCount`, but the renderer never prints it: this gather's rows add up to 39 of 40 runs.
 id: P72
 title: 'Coverage stamps must follow every derived column''s input population'
 status: open

@@ -101,6 +101,10 @@ new_approvals="$(printf '%s' "$approvals" | jq -ser --arg since "$since" \
   'map(select((.step == "ratify.approved" or .step == "dispatch.breaker_released") and .ts >= $since)) | length')" || exit 2
 [ "$new_approvals" = 0 ] || exit 10
 
+if [ -z "${GH_TOKEN:-}" ] && { [ -z "${GH_APP_ID:-}" ] || [ -z "${GH_APP_INSTALLATION_ID:-}" ] || [ -z "${GH_APP_PRIVATE_KEY_PATH:-}" ]; }; then
+  echo "idle-starved-probe: no GitHub credential in the environment (GH_TOKEN or GH_APP_*); exiting 2 so the daemon judges" >&2
+  exit 2
+fi
 if [ ! -x "$engine/bin/rmd" ]; then
   echo "idle-starved-probe: credential command unavailable in engine checkout $engine" >&2
   exit 2

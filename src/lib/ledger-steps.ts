@@ -226,6 +226,18 @@ const SEED_ROWS: readonly SeedRow[] = [
     outcomes: ["paired", "skipped"],
   },
   {
+    step: "model_holdout.pass",
+    meaning: "One automated retro's pass that found a trial candidate with no result on the fixed list of past tasks. progressed: one pair was stored or the result was written. not-run: reason says why (for example list-unreadable, ledger-unreadable, too-few-eligible-tasks, codex-attempt-not-sealed, quota, memory, restart or fault). done is the stored pairs and starts the pair starts used. A record only.",
+    writer: ["runModelHoldout"],
+    outcomes: ["progressed", "not-run"],
+  },
+  {
+    step: "model_holdout.result",
+    meaning: "The one result of a trial candidate on the fixed list of past tasks, beside the model it would replace: per arm passed, failed, ungraded with reasons, cost and minutes; the pairs, discordant counts, exact p-value, the list's hash and its oldest and newest merge dates. measured needs at least 15 graded pairs; too-few-graded says nothing about the model. A record only.",
+    writer: ["runModelHoldout"],
+    outcomes: ["measured", "too-few-graded"],
+  },
+  {
     step: "routing.policy.estimate",
     meaning: "A daily estimate for one routed cell (capability, effort and task class) of how always-Claude, always-Codex and the logged policy would have done in each pipeline, from the probabilities the headroom auction and the fix learner logged. Hajek weights, a 0.05 trim, task-cluster bootstrap intervals and effective sample sizes; excluded rows are counted by reason. It reads concluded only past the experiments' decision rule and floor. One row per cell per day; nothing routes on it.",
     writer: ["recordRoutingPolicyEstimates"],
