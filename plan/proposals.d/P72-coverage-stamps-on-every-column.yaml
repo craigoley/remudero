@@ -18,6 +18,11 @@
 # the marker. That W1-T20541 is such a run is inferred from these readings; its ledger row is not in the gather. The repair is to leave the price undefined.
 # The input stamp has a fault too. It counts completion rows, not runs, and a run may have two. This window's src row prints 31 inputs for 31 runs, one of
 # which has no turns. Count the runs that carried the value.
+# R176: a triage run is counted as free. It writes its price on `triage.synthesized`, and `gatherRuns` reads a price only from a verdict or a completion row, so
+# it marks the run `costSource: none`. `aggregateByType` ignores that mark and prints $0.000. Run at a916a7f311, a triage run with an $0.08 row gives 0, `none`, and
+# an average of 0. This window prints $0.000 for five triage runs while G-17 prices four triage rows at $0.33. Print unpriced runs as unknown, or read that row.
+# W1-T9575 (#26091) also reads $0.000, and that may be true: its second run only merged main and opened the PR. Its first run did the build, counts as `failed`, and
+# carries the spend, as in R170. The input stamp now reads 69 rows for 35 src runs, so it must count runs, as R175 asked.
 id: P72
 title: 'Coverage stamps must follow every derived column''s input population'
 status: open

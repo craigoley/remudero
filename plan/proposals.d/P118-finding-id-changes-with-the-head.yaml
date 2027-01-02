@@ -1,0 +1,24 @@
+# P118 — minted by R176 (RETRO-1798863814356). Highest prior id was P117 across the records and the MASTER-PLAN index.
+# A review finding's id is a digest that includes the reviewed commit and the line number (src/lib/review-findings.ts). When a PR is reviewed again at a new head, the
+# same remark gets a new id. The harvest (`mineFollowups` in src/lib/retro.ts) uses that id to decide what it has already offered, so it offers the remark again.
+# The check for near-copies cannot help. Each offered text holds the finding id, the commit and the line, and `mergeOrKeep` keeps two texts apart when their
+# numbers differ.
+# R176 evidence:
+#   - run at a916a7f311 with the real `mineFollowups`: two findings with the same words, path, line and `lineage_key`, from two heads, are both kept, in one pass and
+#     across two. `mergeOrKeep` scores them 0.82 against a cutoff of 0.2 and keeps them as `changed-number`. The remark alone merges;
+#   - W1-T20611 (#26099, $0.284) and W1-T20642 (#26139) each add the same assertion to one test of W1-T20491 (#25955), five hours apart. The review of #26139 says it
+#     adds no new coverage. This gather lists four findings on #25955. That the two tasks came from two of them is inferred, because their records are not public;
+#   - R164, R166 and R168 each saw one fault offered under two or three ids (see P95).
+# Cost: a second task is filed, built and reviewed for work already done.
+# Remedy: the finding already carries `lineage_key`, made from the PR, criterion, category, path and the text of the line, without the commit. The fix lane reads it and
+# the harvest does not. Use it as the harvest's id. A reviewer can file one remark under another category, which changes that key, so compare the remark's own words
+# as well, without ids, commits and line numbers.
+# Distinct from P110 (a task's own id in one of two requests): there both copies come from one reader and one pass, here the producer makes a new identity at every
+# head. Distinct from P107 (a filed follow-up is offered again because the plan is not read): that repair would still see two different ids.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). A remedy shipped under another name must update
+# this record.
+id: P118
+title: 'A review finding gets a new id at every reviewed head, so one remark is harvested and can be built more than once'
+status: open
+falsifier: 'grep: lineage_key in src/lib/retro.ts'
+source: 'R176 mint; review finding on #26139'

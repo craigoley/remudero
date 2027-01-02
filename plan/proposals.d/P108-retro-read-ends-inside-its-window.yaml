@@ -19,17 +19,14 @@
 # written from a partial read. Distinct from P54 (two windows differ): here one window has a hole at its start. P70 is the opposite, a repeat.
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
 # identifier is a proposed name, so a remedy shipped under another name must update this record.
-# R168: the start was lost again, and the cause is narrower than the mint says. Rotation keeps the newest 200 `run.start` rows (MAX_RETAINED_LINES_PER_STEP in
-# src/lib/ledger.ts), so the retro sees about its last 200 runs wherever its marker is, and the archives add little. Weekly burn counts 200 to 202 runs in
-# every cycle read since R162. G-17's table is built from the same rows, and about 200 of its reviewer rows are one model's kept quota.
-# R169 to R175: the start was not lost. Nothing was repaired (DR-18(i)); the retro caught up, and ran between 12.9 and 21.7 hours behind its marker.
-# R174: `oldestKeptTs`, printed on D-10's window line, is the first row of the oldest archive read. Before it the retro sees only what rotation carries.
-# This narrows the remedy: compare `oldestKeptTs` with the marker, which the reader already has, and print the gap. In R175 it is 9.0 hours after the marker.
-# R175: the reach, measured. W1-T8889's run of 23:52Z on 12-31 is in this gather, and W1-T11143's of 23:05Z is not, though it merged inside the window
-# (see P65). The newest row is 21:08Z on 1 January, so the reach is between 21.3 and 22.1 hours at this pace. The next marker is near 11:33Z, so a
-# retro that starts before about 05:30Z on 2 January should be safe, and one that starts after about 08:50Z should expect a loss.
+# R168: the start was lost again. Rotation carries the newest 200 `run.start` rows forward, so a retro saw about its last 200 runs wherever its marker was.
+# R169 to R175: the start was not lost, because the retro ran less than 22 hours behind its marker. Git holds the measurements:
+# `git show 348f4492fc:plan/proposals.d/P108-retro-read-ends-inside-its-window.yaml`.
+# Settled by W1-T20556 (#26195), read by R176. When the budget cuts the window, a second read starts at the marker and keeps every row of the oldest runs the
+# pass will settle (`readUnreadRuns`), and a run that does not fit waits whole for a later pass. R176 is the first pass to print it: 16.8 hours behind, every row
+# of its 40 runs was kept. Its tests pass at a916a7f311. One limit remains: tables about the whole fleet (G-17, weekly burn) still count what rotation keeps.
 id: P108
 title: 'The retro''s bounded ledger read can end inside its own window, and the marker then moves past runs it never saw'
-status: open
+status: adopted
 falsifier: 'grep: windowHeadUnread in src/lib/retro.ts'
-source: 'R167 mint'
+source: 'R167 mint; shipped W1-T20556 #26195'
