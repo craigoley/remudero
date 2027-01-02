@@ -1,0 +1,25 @@
+# P121 — minted by R179 (RETRO-1798902801825). Highest prior id was P120 across the records and the MASTER-PLAN index.
+# A worker can report a tool problem in its final report: the tool, one word for the symptom, what it tried, what it expected and what happened (PAPERCUT_REPORT_CONTRACT in
+# src/lib/compaction.ts). `parseWorkerPapercuts` (src/lib/worker.ts) keeps the tool and the word. `workerPapercutRows` (src/lib/papercuts.ts) writes those two with the task
+# class and the provider. The rest is left out on purpose, because free text could hold a secret. When the same tool and word recur, the gardener files a task:
+# `Reproduce that symptom with an isolated regression test, starting from how the cited runs used the tool`. Nothing in the rows says which call it was.
+# R179 evidence:
+#   - run at 456d607f12 with the real functions: a report that names a command and the message it got gives a row with neither;
+#   - W1-T20749 (#26257, `bash: unclear-message`) widened CODEX_SHELL_WRAPPER_RE in src/lib/worker-provider.ts. Its only caller is `observeToolCalls`, which names a command in
+#     the ledger after the command has ended, and the worker is never shown the result. So the message a worker found unclear cannot have come from it. Its test inputs come from no recorded run;
+#   - W1-T19188 (#24621, `bash: refused-valid-use`) changed the same expression, for the same use, six days earlier;
+#   - W1-T20806 (#26300) was then filed to find the real command, and found that no field can hold one. It read the runs of the fix and its review, not those that reported.
+# Ten such fixes have merged since 25 December. The other eight name a script or a command of ours, or a time limit, where the word can be enough; they were not judged here.
+# The task may edit only the file that owns the tool and one test. For bash that file is the provider adapter, so a cause elsewhere cannot be repaired in scope (P63).
+# Cost: a tool and a word that were filed once are never filed again (`acceptedFilingKeys`), so a wrong fix also hides the real problem.
+# Remedy: put the failed call on the row in the form the ledger already allows. `worker.activity` rows carry a bounded `tool_signature` and a `tool_outcome` for each call, so
+# the row can name the run's calls to that tool that ended in error. When there is none, file a question, not a fix. Make the task's proof name the run its input came from.
+# Not known: whether those signatures (a program and at most one subcommand) say enough. If not, the worker's own words need a check for secrets before they are kept.
+# Distinct from P117 (a scout fix proved by a test title) and P93 (a proof that skips its producer): there the evidence exists and the proof does not use it, here it was never kept.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its identifier is a proposed name, so a remedy
+# shipped under another name must update this record.
+id: P121
+title: 'A worker''s tool-problem report is stored without the call that failed, so the task filed from it is fixed on an invented input'
+status: open
+falsifier: 'grep: failed_call in src/lib/papercuts.ts'
+source: 'R179 mint; W1-T20749 #26257 and W1-T20806 #26300'

@@ -1849,6 +1849,18 @@ export function createReadModelTicker(opts: ReadModelTickerOptions): ReadModelTi
       const store = fileShadowStore(viewShadowPath(opts.stateDir), home.db, home.lease, qualifications);
       comparator = { db: home.db, shadow: createViewShadow({
         clock, log, qualifications, projectPages,
+        onHeld: ({ view, sinceMs, skipped, reason }) => {
+          if (!opts.escalation) return;
+          tryEscalate({
+            class: "MANUAL",
+            taskId: `VIEW-SHADOW-${view.toUpperCase()}-${sinceMs}`,
+            summary: `view ${view} has stopped counting shadow samples`,
+            detail: `Every comparison since ${fixedClock(sinceMs).iso()} skipped (${skipped} samples). The last skip reason was ${reason}.`,
+            options: [{ label: "investigate the skipped comparisons", detail: "Use the last skip reason to find which input is holding the comparison and restore that input.", kind: { type: "operator-only" } }],
+            recommendation: "investigate the skipped comparisons",
+            consequence: "The comparison collects no new cutover evidence until it counts a sample again.",
+          }, opts.escalation);
+        },
         // Retry only persistence: comparing again would count the same sample and requests twice.
         store: { ...store, save: (...args) => retryBusy(() => store.save(...args)) },
         ...(inboxPopulations ? { populations: inboxPopulations, populationViews: [INBOX_VIEW_NAME] } : {}),
@@ -2782,6 +2794,8 @@ export interface ReadModelViewsData {
   tickMs: number;
   /** The projector's lease holder: bodies are written under it, so a write still fences on the lease. */
   holder: string;
+  /** The projector's escalation destination for comparisons that stop counting. */
+  escalationRepository?: string;
   registry?: ReadModelWorkerData["registry"];
   /** A module URL whose default export lists views built beside the built-in ones. */
   viewsModule?: string;
@@ -2825,6 +2839,8 @@ export function runReadModelViewWorker(
 ): void {
   const post = (m: ReadModelWorkerMessage): void => port.postMessage(m);
   const log = readModelWorkerLog(post, true, data.lane);
+  const [owner, repo] = data.escalationRepository?.split("/") ?? [];
+  const escalation = owner && repo ? { issues: ghIssueGateway(owner, repo), ledgerPath: join(data.stateDir, LEDGER_FILENAME), runId: READ_MODEL_WORKER_KIND, clock } : undefined;
   setLedgerMemoRetentionContext({ thread: "views", ...(data.lane ? { lane: data.lane } : {}), log, instances: data.instances });
   let ticker: ReadModelTicker | undefined;
   let timer: NodeJS.Timeout | undefined;
@@ -2909,6 +2925,7 @@ export function runReadModelViewWorker(
     ticker = createReadModelTicker({
       stateDir: data.stateDir, instances: data.instances, tickMs: data.tickMs, clock, holder: data.holder, post, viewsOnly: true, oracle: "off", demand, ...(data.lane ? { lane: data.lane } : {}), ...(data.restoreCosts === false ? { restoreCosts: false } : {}),
       allowInitializingShadowCounters: true,
+      ...(escalation ? { escalation } : {}),
       views: [...readModelLaneViews(data, clock, log, demand, catalogs), ...extra],
     });
     ticker.start();
@@ -3590,6 +3607,7 @@ export function runReadModelWorker(
   const holder = randomUUID();
   const views = threadViews({
     data: { catalogBridgeVersion: data.catalogBridgeVersion, stateDir: data.stateDir, instances: data.instances, tickMs: data.tickMs, holder, ...(data.registry ? { registry: data.registry } : {}), ...(data.viewsModule ? { viewsModule: data.viewsModule } : {}), ...(data.slowLane?.inbox ? { inboxRoot: data.slowLane.inbox.inboxRoot } : {}), ...hostOf(data.slowLane), ...(data.modelApprovalConfig ? { modelApprovalConfig: data.modelApprovalConfig } : {}), ...(data.selectedRegistryIntent === undefined ? {} : { selectedRegistryIntent: data.selectedRegistryIntent }),
+      ...(data.escalationRepository ? { escalationRepository: data.escalationRepository } : {}),
       ...(data.slowLane?.dailyProgress?.timeZone ? { dailyProgressTimeZone: data.slowLane.dailyProgress.timeZone } : {}) },
     relay: (m) => port.postMessage(m), log, clock,
   });

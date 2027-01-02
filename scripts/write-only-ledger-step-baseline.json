@@ -1604,6 +1604,7 @@
     "usage.credential_refresh": "W1-T19822: a diagnostic of what each due renewal of the Claude sign-in did; the watch learns of a refusal in the same process, so an operator reads the row and no code decides on it.",
     "usage.weekly_only": "W1-T19098: records a readable weekly-only usage answer that the governor can act on; the caller receives the snapshot directly, so no code needs to read this ledger row.",
     "view.retirement_gate": "An operator report of the evidence for retiring old routes. The reporter reads its previous rows only to suppress same-day repeats; no switch or hold is changed by the answer.",
+    "view.shadow_held": "W1-T18975: an operator receipt for a view comparison that has skipped every sample for two hours. The counter store tracks the episode and the worker opens the issue directly.",
     "wipe_test.attempt_disposition": "W1-T15572: an operator audit of measured attempts closed, archived or refused, including restore commands; later passes decide from fresh branch and PR state and pair rows, not this receipt.",
     "wipe_test.attempt_shadow": "W1-T15571: a shadow census of wipe-test attempt branches (measured, unmeasured, open PR) against the pair rows that name their run id; it drops nothing, and an operator reads it to see which attempts no pair measured.",
     "wipetest.arm_git_status": "An operator reads each arm boundary's checkout, head and Git status to diagnose contamination after its worktree is removed; pair metrics and dispatch decisions do not read these diagnostic rows.",
