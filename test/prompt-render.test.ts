@@ -151,8 +151,9 @@ test("prompt renderers: lib exports stay byte-identical to the pre-move dispatch
   // W1-T15530 adds the reviewer_rubric part; test/worker/the-implement-prompt-names-what-the-reviewer-checks.test.ts pins it.
   // W1-T19954 re-baselined implement: its contract says what to do when another task already did the work
   // (test/ledger/a-builder-says-when-another-task-already-did-the-work.test.ts pins the new words).
+  // W1-T9785 re-baselined implement: a git-capable worker gets the BASE CHECK lines.
   assert.doesNotMatch(implement, /PAPERCUT:/);
-  assert.equal(sha256(implement), "bf87f438c30b69c041cdb562f5a74054478bece290b7e3a68682c948f8c8439d");
+  assert.equal(sha256(implement), "47941beac4b44abbaf979882dd27fc47edea8c55f4977970bdb38721404b2c45");
 });
 
 test("prompt renderers: run-task keeps compatibility re-exports of the lib templates", () => {
@@ -546,11 +547,11 @@ test("implementPromptParts / renderImplementPromptWithParts / renderImplementPro
 test("W1-T9785 criterion 1: the implement prompt checks HEAD against origin/main before editing and merges without rebasing", () => {
   const prompt = renderImplementPrompt(TASK, "ctx", "run-1");
   const baseCheck = prompt.indexOf("# BASE CHECK");
-  const taskBody = prompt.indexOf("# TASK");
+  const outputContract = prompt.indexOf("# OUTPUT CONTRACT");
   assert.ok(baseCheck >= 0, "git-capable implement prompt includes the base check");
-  assert.ok(baseCheck < taskBody, "base check precedes task instructions and editing");
+  assert.ok(baseCheck < outputContract, "base check precedes the output contract");
   assert.match(prompt, /Before editing, compare HEAD with origin\/main\./);
-  assert.match(prompt, /If they differ in any file this task declares, merge origin\/main into this run branch before editing; never rebase and never force-push\./);
+  assert.match(prompt, /If they differ in any file this task declares, merge\norigin\/main into this run branch before editing; never rebase and never force-push\./);
 });
 
 test("W1-T9785 criterion 2: a shell-less implement prompt omits the base check", () => {
