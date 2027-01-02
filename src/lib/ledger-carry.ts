@@ -9,6 +9,8 @@
  * (delta archiving), so a union reader still sees it; only the live file drops it.
  */
 
+import { systemClock } from "./clock.js";
+
 /** The rotation's parsed row, structurally — ledger.ts's own `ParsedLedgerLine` satisfies it. */
 export interface CarriedRow {
   json?: Record<string, unknown>;
@@ -546,7 +548,7 @@ export function mergedPrListKeys(row: Readonly<Record<string, unknown>>): string
 }
 
 /** Rows the next live file need not carry: merged PRs' sweep and review rows, and superseded latest-only rows. */
-export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[], nowMs = Date.now()): T[] {
+export function pruneCarriedRows<T extends CarriedRow>(rows: readonly T[], nowMs = systemClock.now()): T[] {
   const merged = new Set<string>();
   // W1-T5759: a CLOSED terminal row covers only the PR's rows that precede it in file order, because a closed
   // PR can be reopened and the rows the sweep writes while it is open again are live. A merge cannot be undone.
