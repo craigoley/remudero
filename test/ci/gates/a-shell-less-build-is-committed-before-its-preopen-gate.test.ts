@@ -233,6 +233,31 @@ test("W1-T20830 criterion 2: a repair that changed the commit is measured again"
   assert.equal(steps(h.rows, "implement.preopen_gate_kept").length, 0);
 });
 
+test("W1-T20830: a commit that could not be read after the failed gate is not a known one, so the gate runs again", async t => {
+  // History still reads with a broken index, and the worktree's status does not.
+  const indexOf = (cwd: string) => git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "index");
+  let index: Buffer | undefined;
+  const h = await build(t, {
+    files: ["src/D.ts"],
+    turns: [edit(1, "feat(d): add the value"), cwd => {
+      writeFileSync(indexOf(cwd), index!);
+      write(cwd, { "src/undeclared.ts": "export const other = 1;\n" });
+      return "REPORT\nCOMMIT_MESSAGE: fix(d): repair another file\n";
+    }],
+    gate: async (path, n) => {
+      if (n === 1) {
+        index = readFileSync(indexOf(path));
+        writeFileSync(indexOf(path), "not an index");
+      }
+      return failsOnce(path, n);
+    },
+  });
+  assert.equal(h.gates.length, 2);
+  assert.equal(h.gates[1]!.head, h.gates[0]!.head, "the same commit, which the first read could not name");
+  assert.equal(steps(h.rows, "implement.preopen_gate_kept").length, 0);
+  assert.equal(h.outcome.verdict, "pushed");
+});
+
 test("W1-T9741: a repair with no commit line reuses the first commit's harness-derived subject", async t => {
   const derived = "feat(src): shell-less gate fixture";
   const h = await build(t, {
