@@ -5,13 +5,15 @@
 # Every R123 rejection is a sibling-run shape (same task, other epoch) filed under `stale/foreign trailer`.
 # R149 to R162: a filing PR is one more meaning. W1-T2867's runs were refused against #4047, the plan PR that filed the task (R149, R156). In R151, R159 and
 # R162, 32 trailers over 29 tasks were refused against a PR that a later run of the same task merged, and every one of those tasks shipped.
-# R170 to R176: a fifth meaning, a build continued after a restart. The earlier run's commits are in the next run's branch and merge with it, yet the
+# R170 to R177: a fifth meaning, a build continued after a restart. The earlier run's commits are in the next run's branch and merge with it, yet the
 # earlier run is refused as stale/foreign against that PR. R170 found eight (five of them from one container recycle at 2026-12-31T10:26Z), R171 to R173
 # one each (W1-T16426, W1-T20490, W1-T20524), and R175 three, all confirmed by ancestry: W1-T19978 (#26102), W1-T20541 (#26043) and W1-T9575 (#26091).
 # R174 and R175 count W1-T19978's and W1-T20541's earlier runs as `failed`, though their commits merged. Of R175's other refusals, six have no earlier
 # branch left here to compare. Git holds the per-cycle readings.
 # R176: three more by ancestry, W1-T9575 (#26091), W1-T18280 (#26191) and W1-T17876 (#26194). W1-T20592 is the other kind: its first run left two commits that its
 # second run did not use.
+# R177: five more by ancestry, over four tasks: both earlier runs of W1-T18377 (#26230), and one each of W1-T20696 (#26214), W1-T20749 (#26257) and W1-T20751
+# (#26269). W1-T20615 is the other kind: each of its first two runs left a commit that the third did not use.
 id: P57
 title: 'The stale/foreign rejection label covers sibling runs and genuinely foreign branches alike'
 status: open

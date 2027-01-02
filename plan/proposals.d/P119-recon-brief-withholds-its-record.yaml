@@ -1,0 +1,27 @@
+# P119 — minted by R177 (RETRO-1798892631863). Highest prior id was P118 across the records and the MASTER-PLAN index.
+# A recon for a task in the private ops catalog gets no criteria, files or design. The dispatcher builds the contract and passes it in (`dispatchTaskRecord` in
+# src/cli/commands/run-task-verb.ts), but `renderReconPrompt` in src/lib/prompt-render.ts looks at `task.catalog` first. For `ops` it prints `YOUR TASK'S RECORD IS
+# HELD IN THE PRIVATE OPS CATALOG` and never reaches the line that would print the contract. The builder that follows does get it.
+# Since W1-T19589 (#25068, 2026-12-28) half of the recons are also told to read the record first, to list what its `files:` leaves out, and to check every line it
+# cites. Two of those five questions cannot be answered without the record.
+# R177 evidence:
+#   - run at 7a366d9d90 with the real functions: an ops task with one criterion and a design gives a prompt that holds the notice and neither of them, with either brief.
+#     The same task without `catalog: ops` gives both;
+#   - eight tasks in this harvest ask for their own record: W1-T13767, W1-T20402, W1-T20538, W1-T20729, W1-T20741, W1-T20753, W1-T20754 and W1-T20763. Five of them
+#     merged, so the recon is wasted more often than the task is lost. Nearly every task now filed is private (P107).
+# The choice is already made. docs/recon/w1-t15251-w1-t14812-reconciliation.md (W1-T18183 #23383, 2026-12-23) rules that recon gets the contract and keeps the notice only
+# when no contract was supplied. No merge since then builds it.
+# Cost: a recon that guesses, and a trial that may judge its brief wrongly. RECON_BRIEF_TRIAL in src/lib/orientation-cost.ts decides at 1,800 builds or after 28 days.
+# Remedy: print a supplied ops contract before the notice. Two tests must change with it: `the held-record line carries no ops path and no record body` in
+# test/recon-names-its-task.test.ts pins the present order, and test/worker/an-ops-task-recon-brief-carries-its-own-contract.test.ts passes only because its task has no
+# `catalog`. Restart the trial's count after the change.
+# Why no counter shows it: recon-without-spec reads `dispatch.task_record`, which records what the builder got.
+# Distinct from P68 (closed on the belief that this path delivers the record). Distinct from P93 (a proof that injects its producer's output), though the second test
+# above is a case of it.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its identifier is a proposed name, so a remedy
+# shipped under another name must update this record.
+id: P119
+title: 'The recon for a private task is told to read its record, and the same prompt withholds it'
+status: open
+falsifier: 'grep: suppliedOpsContract in src/lib/prompt-render.ts'
+source: 'R177 mint; unbuilt ruling of W1-T18183 #23383'

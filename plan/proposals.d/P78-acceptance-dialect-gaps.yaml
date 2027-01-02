@@ -16,8 +16,12 @@
 # such as `Dockerfile`, because a missing target is judged by its name alone.
 # R176: four more reviews report an invariant proof that also passes at the merge base, and each says that this is expected: W1-T20670 (#26162), W1-T20688 (#26180),
 # W1-T20691 (#26185) and W1-T20698 (#26189). The last now refuses a new task whose proof is a whole test file that main already has, but gives no form to use instead.
+# R177: the first of the three gaps is closed under another name. A criterion with `kind: guard` is a proof that also passes at the merge base, and review, the open check
+# and the linter accept it (src/lib/review.ts, src/lib/pr-open.ts, src/lib/task-linter.ts). It existed when R176 wrote that no form is offered; what was missing was a way
+# for a repair to ask for it, which W1-T20761 (#26263) and W1-T20762 (#26273) add. Two gaps remain. `grepProofTargetNamesNoFile` still judges a missing target by its
+# name alone, and a `unit test:` title that names no test still grades as a missing test. The title and the falsifier now name what remains.
 id: P78
-title: 'The acceptance dialect lacks a non-regression form, an in-scope grep target and a resolvable unit-test title'
+title: 'The acceptance dialect lacks an in-scope grep target and a resolvable unit-test title'
 status: open
-falsifier: 'grep: non-regression in src/lib/review.ts'
+falsifier: 'grep: grepTargetDeclaredByTask in src/lib/review.ts'
 source: 'R55 mint; DEBT (8)'

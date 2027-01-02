@@ -262,7 +262,7 @@ import { productionDispatchBreakJudge, jobRerunRefusal,
   type JobRequeueOutcome } from "./lib/sweep.js";
 import { fetchPrDiffFilesViaGh } from "./lib/pr-diff-files.js";
 import { DEFAULT_GH_CALL_TIMEOUT_MS, requireGhVersion, ghExec, ghJsonAsync, ghLinesAsync, ghTextAsync, setGhReadActorResolver, withGhTransportFloor, withGhTransportFloorMode, type GhAsyncExecutor } from "./lib/github-transport.js";
-import { installGithubCredentialMissingSink } from "./lib/github-credential.js";
+import { installGithubCredentialMissingSink, resolveGithubCredential } from "./lib/github-credential.js";
 import { createHash, randomUUID } from "node:crypto";
 import { createScanner, SyntaxKind } from "./lib/typescript-scanner.js";
 // @ts-expect-error a plain .mjs script with no declaration file, as src/lib/plan-index.ts imports its sibling.
@@ -275,7 +275,7 @@ import { bodyGuardUnbackedRefusal, evaluateGate as acceptanceBodyGate, isPlanOnl
 import { closeSync, constants as fsConstants, copyFileSync, existsSync, fstatSync, fsyncSync, linkSync, lstatSync, mkdirSync, mkdtempSync, openSync, readdirSync, readFileSync, readlinkSync, readSync, realpathSync, rmSync, statSync, symlinkSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { inboxVerbViaServe, proposalVerdictInProcess, proposalVerdictViaServe, publishLocalServePort, resolveLocalServePort, retractLocalServePort } from "./lib/inbox-cli-serve.js";
-import { cpus as osCpus, homedir, hostname, loadavg as osLoadavg, tmpdir } from "node:os";
+import { constants as osConstants, cpus as osCpus, homedir, hostname, loadavg as osLoadavg, tmpdir } from "node:os";
 import { basename, delimiter, dirname, isAbsolute, join, normalize, relative, resolve, sep } from "node:path";
 import { ledgerDayRowsMemoSize, readWholeLedgerDayRows } from "./lib/ledger-day-rows.js";
 import { fileURLToPath } from "node:url";
@@ -20017,6 +20017,34 @@ export function recordRetroAttempt(root: string, at: Date, mergesSinceMarker = 0
   saveRetroAttemptRecord(path, stampRetroAttempt(nextRetroAttemptRecord(prior, at, markerTs, mergesSinceMarker), prior));
 }
 
+/** The preflight terminal row hands a capacity deferral back to the daemon through its attempt record. */
+function retroPreflightLog(
+  log: RunRetroPrepublishPreflightOptions["log"],
+  claim: RetroAttemptClaim | undefined,
+): RunRetroPrepublishPreflightOptions["log"] {
+  return (step, fields) => {
+    log(step, fields);
+    if (step !== "retro.preflight_over_capacity" || !claim) return;
+    const current = loadRetroAttemptRecord(claim.path);
+    if (current?.retroAttemptAt !== claim.retroAttemptAt) return;
+    const deferred = { ...current, prior: claim.prior, capacityDeferred: true };
+    saveRetroAttemptRecord(claim.path, deferred);
+  };
+}
+
+function consumeRetroCapacityDeferral(root: string): boolean {
+  const path = retroAttemptPath(root);
+  let record: { retroAttemptAt?: string; prior?: RetroAttemptRecord | null; capacityDeferred?: boolean } | null;
+  try {
+    record = JSON.parse(readFileSync(path, "utf8"));
+  } catch (error) {
+    // Match the attempt reader's soft fence for absent or unreadable state.
+    return false;
+  }
+  if (record?.capacityDeferred !== true || typeof record.retroAttemptAt !== "string") return false;
+  return undoRetroAttempt({ path, retroAttemptAt: record.retroAttemptAt, prior: record.prior ?? null }, saveRetroAttemptRecord) !== "superseded";
+}
+
 /** W1-T4664: TIME-ONLY view of {@link evaluateRetroBackoff} — passes the record's OWN
  *  `mergesSinceMarker` back in as "current", so the merges-based leg can never independently
  *  open early here (comparing a value to itself plus a positive threshold is always false); this
@@ -20972,7 +21000,13 @@ export function buildRetroDaemonHooks(deps: {
   const check = deps.check ?? (() => retroTriggerCheckAsync());
   return {
     // W1-T9119: the gate's two reads ride on the check itself, so the daemon's existing `checkRetroTrigger` wiring carries them.
-    checkRetroTrigger: Object.assign(() => check(), {
+    checkRetroTrigger: Object.assign(() => {
+      // One declined check clears the daemon's crossing key. The next check can fire
+      // for the same reason with the previous backoff record restored.
+      const config = deps.config ?? (deps.check ? undefined : loadConfig());
+      if (config && consumeRetroCapacityDeferral(config.root)) return undefined;
+      return check();
+    }, {
       projectRetroReadCost: () => projectRetroReadCost(join((deps.config ?? loadConfig()).root, "state")),
       readRetroHistory: () => readRetroCadenceHistory(deps.config ?? loadConfig()),
     }),
@@ -23154,7 +23188,7 @@ async function retroCommand(
       suiteReadsPath,
       provenance,
       remotePrExisted,
-      log,
+      log: retroPreflightLog(log, opts.retroAttempt),
       repair: async (repairPrompt) => {
         // A resume token belongs to one backend. Narrowing the copied config to the producing
         // provider makes provider routing capacity-aware within that backend without ever handing
@@ -23227,6 +23261,12 @@ async function retroCommand(
       ? await opts.prepublishPreflight(preflightOptions)
       : await runRetroPrepublishPreflight(preflightOptions);
     if (preflight.yielded && retroYielded("prepublish-preflight", runId)) { worktreeRemove(repoDir, worktreePath); return RETRO_YIELD_EXIT_CODE; }
+    if (preflight.overCapacity) {
+      say(`${preflight.readings.note} — marker unchanged`);
+      if (preflight.repaired) dropRetroDraft(draftPath, "repair-not-validated", log);
+      worktreeRemove(repoDir, worktreePath);
+      return 0;
+    }
     const violations = preflight.ok ? retroProposalParityRefusal(worktreePath, "origin/main") : undefined;
     // A draft that failed its check, or that is about to be published, is never taken up again.
     dropRetroDraft(draftPath, preflight.ok && !violations ? "publishing" : "check-failed", log);
@@ -41983,6 +42023,51 @@ export async function cashReconcileCommand(rest: string[], host: { config?: () =
   }
 }
 
+async function withGithubCredentialCommand(rest: string[]): Promise<number> {
+  const separator = rest.indexOf("--");
+  const [repo, ...options] = rest.slice(0, separator);
+  const command = rest[separator + 1];
+  if (separator < 1 || !repo || !/^[\w.-]+\/[\w.-]+$/.test(repo) || !command ||
+      options.some((option) => !["--read", "--allow-missing", "--help"].includes(option) && !option.startsWith("--state-dir=")) ||
+      options.includes("--help")) {
+    console.error("Usage: rmd gh with-credential <owner/repo> [--read] [--allow-missing] [--state-dir=<path>] -- <command> [args...]");
+    return 2;
+  }
+
+  const env = { ...process.env };
+  const stateDir = options.find((option) => option.startsWith("--state-dir="))?.slice("--state-dir=".length);
+  const query = { repo, env, stateDir, write: !options.includes("--read"), mayRunWithout: () => true };
+  let credential = resolveGithubCredential(query);
+  // The supervisor inherits the App configuration, while each daemon holds its own minted token.
+  // Supply that same ambient source when references and the inherited environment did not answer.
+  if ((credential.source === "none" || credential.source === "gh-login") &&
+      env.GH_APP_ID && env.GH_APP_INSTALLATION_ID && env.GH_APP_PRIVATE_KEY_PATH) {
+    await refreshInstallationToken({ env });
+    credential = resolveGithubCredential(query);
+  }
+  if (credential.source === "none") {
+    console.error(`rmd gh with-credential: no GitHub credential; sources tried: ${credential.tried.map(({ source }) => source).join(", ")}`);
+    if (!options.includes("--allow-missing")) return 2;
+  } else {
+    console.error(`rmd gh with-credential: GitHub credential source: ${credential.source}`);
+  }
+
+  try {
+    const child = spawnSync(command, rest.slice(separator + 2), { env: credential.childEnv(env), stdio: "inherit" });
+    if (child.error) {
+      const { code } = child.error as NodeJS.ErrnoException;
+      console.error(`rmd gh with-credential: child could not start (${code ?? "unknown error"})`);
+      return code === "ENOENT" ? 127 : 126;
+    }
+    return child.signal ? 128 + osConstants.signals[child.signal] : child.status ?? 1;
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    // Node's argument validation can include the rejected environment value in the exception.
+    console.error("rmd gh with-credential: invalid child arguments or environment");
+    return 126;
+  }
+}
+
 const COMMANDS: readonly CommandSpec[] = [
   {
     name: "run-task",
@@ -42141,7 +42226,7 @@ const COMMANDS: readonly CommandSpec[] = [
     name: "gh",
     syntax: "rmd gh [--class interactive|agent|background] [--client claude|codex|agent] [--fresh] -- <gh args>",
     summary: "Run a gh READ through this Mac account's GitHub read broker; prints exactly what gh would.",
-    detail: "W1-T10279: with a live broker (rmd gh-broker serve), the read is served from its cache inside GitHub's own max-age, coalesced with identical reads in flight from any session, revalidated with If-None-Match, queued interactive-first then agent then background (round-robin by caller), and paced from GitHub's retry-after, secondary-limit refusals and x-ratelimit headers. Reads only: a write (the one write rule, ghArgvIsWrite) or any auth call is refused with exit 2 and never run; run it as a plain gh call, where hooks/deny-floor.sh judges it. With no live broker a read runs gh directly. --class defaults from the caller's actor (RMD_GH_CLASS overrides); --client names the reader (claude, codex or agent) in the broker's request log (W1-T10302); --fresh forces revalidation. Exits with gh's own exit code. Dispatches before credential refresh and self-sync, so it adds no network call of its own.",
+    detail: "W1-T10279: with a live broker (rmd gh-broker serve), the read is served from its cache inside GitHub's own max-age, coalesced with identical reads in flight from any session, revalidated with If-None-Match, queued interactive-first then agent then background (round-robin by caller), and paced from GitHub's retry-after, secondary-limit refusals and x-ratelimit headers. Reads only: a write (the one write rule, ghArgvIsWrite) or any auth call is refused with exit 2 and never run; run it as a plain gh call, where hooks/deny-floor.sh judges it. With no live broker a read runs gh directly. --class defaults from the caller's actor (RMD_GH_CLASS overrides); --client names the reader (claude, codex or agent) in the broker's request log (W1-T10302); --fresh forces revalidation. Exits with gh's own exit code. Dispatches before credential refresh and self-sync, so it adds no network call of its own. For scheduled jobs, run rmd gh with-credential <owner/repo> [--read] [--allow-missing] [--state-dir=<path>] -- <command> [args...]. The wrapper resolves the credential and reports its source on stderr. --read permits read-only references. --allow-missing runs the child even when no source answers. --state-dir selects the directory that holds the references file.",
   },
   {
     name: "gh-broker",
@@ -43377,7 +43462,7 @@ const HANDLERS: ReadonlyMap<string, CommandHandler> = new Map<string, CommandHan
   ["ledger-grep", (rest) => ledgerGrepCommand(rest, { usage: usageOf("ledger-grep"), commandSyntax: commandSyntax("ledger-grep") })],
   ["inspect", (rest) => rest[0] === "selected-registry-shadow"
     ? selectedRegistryShadowMain(rest.slice(1)) : dispatchReadOnlyInspection(rest, inspectionTaskPlan)],
-  ["gh", async (rest) => await ghCommand(rest)],
+  ["gh", (rest) => rest[0] === "with-credential" ? withGithubCredentialCommand(rest.slice(1)) : ghCommand(rest)],
   ["gh-broker", async (rest) => await ghBrokerCommand(
     rest,
     async (dir) => await serveGhReadBroker({ dir, broker: new GhReadBroker(dir) }),
@@ -43615,7 +43700,11 @@ async function main(
   // W1-T12075: installed before the early read verbs below, because `rmd gh` and `rmd pr-state` spawn gh too.
   // It writes nothing until a gh call finds no credential; then the row names the sources tried, never a value.
   // Explicit preview precedes invocation logging, housekeeping and credential diagnostics.
-  const previewArgv = stripRepoRootFlag(process.argv.slice(2));
+  const cliArgv = process.argv.slice(2);
+  if (cliArgv[0] === "gh" && cliArgv[1] === "with-credential") {
+    return await flushThenExit(await dispatchCommand("gh", cliArgv.slice(1), REGISTRY, USAGE));
+  }
+  const previewArgv = stripRepoRootFlag(cliArgv);
   if (previewArgv[0] === "migration-preview" || previewArgv[0] === "move-task" ||
     (previewArgv[0] === "plan-destination" && isOpsTaskPrBody(previewArgv.slice(1)))) {
     if (previewArgv.includes("--help") || previewArgv.includes("-h")) {

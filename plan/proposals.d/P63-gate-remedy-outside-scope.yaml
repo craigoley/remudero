@@ -8,23 +8,11 @@
 # a caller or producer of the changed value, or a test that pins the old value. Git holds the tasks: `git show 3c3b2f641c:plan/proposals.d/P63-gate-remedy-outside-scope.yaml`.
 # R166's lesson stands. A pinned expectation is readable at filing: search test/ for the declared symbols and name each suite that asserts the old value,
 # before the first run is paid for.
-# R170: five tasks with open PRs need a file outside their scope. W1-T8889 (#25963) needs deploy/resource-policy.sh and asked twice, W1-T20490 (#25977)
-# src/run-task.ts and src/lib/preopen-gate.ts and asked twice, W1-T16426 (#25978) src/cli/commands/daemon.ts, which its own design step 5 requires,
-# W1-T14240 (#25959) two test files the review refuses its head without, and W1-T11158 (#25964) one map entry in a production file.
-# R171: two more tasks need a file outside their scope. W1-T19212 (#25992) needs src/lib/ledger-cold-readers.ts for a one-entry removal it has already
-# verified, and W1-T12275 needs src/lib/sweep.ts, the only producer of the value its change decides on.
-# R173: two more tasks need a baseline file outside their scope. W1-T7747 (#26026) lowered a count that an exact census pins, and the check on expected
-# values refuses the edit the census demands. W1-T15885 (#26036) needs scripts/census-precheck-parity-baseline.json for a deletion.
-# R174: five more tasks need a file outside their scope. W1-T14017 (#26096) needed seven caller and fixture paths before its tested change could be
-# published, W1-T13467 (#26106) needs src/lib/rule-suites.ts and a census test that pins the old text, W1-T8953 the writer and the reader it changes,
-# W1-T12118 (#26116) one sweep test, and W1-T18624 (#26053) three paths, where a merged amendment then had no effect (P116).
-# R175: two more. W1-T19642 (#26124) had to change a gate test that pinned the record it removed, and W1-T20628 (#26120) needed src/lib/panel-graph.ts to
-# share one batch of open PRs. Both have merged with those files.
-# R176: ten more, the most in one cycle. Merged: W1-T12155 (#26145) needed src/lib/ledger-carry.ts, W1-T11755 (#26178) two test files, W1-T17671 (#26166) seven,
-# W1-T20697 (#26184) and W1-T20698 (#26189) one each, and W1-T20648 (#26136) merged without the source file it asked for (P117). W1-T12789 (#26192) needed one
-# security assertion. Not merged at this base: W1-T20672 needs src/lib/risk-judge.ts, W1-T11753 (#26168) a test helper, W1-T13761 four tests. Six of the ten are tests that
-# pin the old value, which R166's search at filing would find. W1-T20699 (#26193) now lets a repair ask for every refused source file at once, which saves rounds but
-# not the first refusal.
+# R170 to R176: 26 more tasks, ten of them in R176. Six of R176's ten are tests that pin the old value, which R166's search would find. W1-T20699 (#26193) lets a
+# repair ask for every refused source file at once, which saves rounds but not the first refusal. Git holds the tasks:
+# `git show ba0dc522c7:plan/proposals.d/P63-gate-remedy-outside-scope.yaml`.
+# R177: W1-T18377 (#26230) waited for a scope amendment for one test file, and merged once it landed.
+# W1-T11755 (#26178)'s two declared test files import test/helpers/triage-proof-needle.ts.
 id: P63
 title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open

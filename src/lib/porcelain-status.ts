@@ -68,13 +68,16 @@ export function sandboxPlaceholderPaths(dir: string, rawStatus: string, declared
 
 export interface TaskScratchOmission { entries: string[]; files: number; bytes: number }
 
-/** Only untracked root entries owned by this task, outside its declared surface. */
+/** Only untracked root entries owned by this task, outside its declared surface. W1-T20790: a worker may name its folder
+ *  after the task's number alone (`.t462-data`, `.vitest-t405`), and a restart save committed a test token from both. */
 export function taskScratchPaths(rawStatus: string, taskId: string, declaredPaths: readonly string[] = []): Set<string> {
   const prefix = `.${taskId.toLowerCase()}`;
+  const number = /-(t\d+)$/.exec(prefix)?.[1];
   return new Set(porcelainStatusEntries(rawStatus).filter(({ code, path }) => {
     const root = path.split("/")[0]!.toLowerCase();
-    return code === "??" && root.startsWith(prefix) &&
-      (root.length === prefix.length || /^[^a-z0-9]/.test(root.slice(prefix.length))) &&
+    const named = root.startsWith(prefix) && (root.length === prefix.length || /^[^a-z0-9]/.test(root.slice(prefix.length)));
+    const numbered = number !== undefined && root.startsWith(".") && root.slice(1).split(/[^a-z0-9]+/).includes(number);
+    return code === "??" && (named || numbered) &&
       !pathIsUnderDeclaredSurface(path, declaredPaths);
   }).map(({ path }) => path));
 }
