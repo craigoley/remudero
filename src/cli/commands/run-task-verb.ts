@@ -22,7 +22,7 @@ import { composeSecondaryPlan, findTaskInCatalogs, isOpsCatalogSourceLabel, opsP
 import { opsTaskRecordContract, renderAbsentTaskRecordContext, renderTaskRecordContext, TASK_RECORD_ABSENT_STEP, taskRecordAbsentFields, taskRecordContractForWorker, taskRecordDelivery, taskRecordInBase, type TaskRecordContract } from "../../lib/task-record-context.js";
 import { taskRecordMarker } from "../../lib/task-record-marker.js";
 import { renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
-import { WORKER_CHANGED_NOTHING_REASON, type TaskScratchOmission } from "../../lib/porcelain-status.js";
+import { porcelainChangedPaths, WORKER_CHANGED_NOTHING_REASON, type TaskScratchOmission } from "../../lib/porcelain-status.js";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmdirSync, writeFileSync } from "node:fs";
 import { hostname } from "node:os";
@@ -6539,17 +6539,20 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       IMPLEMENT_REFUSAL_REPORT_CONTRACT, IMPLEMENT_WAIT_TARGET_CONTRACT, BRANCH_NAME_CONTRACT_PART,
       SELF_FORECAST_REPORT_CONTRACT, PAPERCUT_REPORT_CONTRACT,
     ].join("\n");
-    // The task file list is the pre-edit snapshot. Reflect the same answer in the prompt and anchor.
-    const censusPaths = implementTask.files ?? [];
+    // Shell-less workers also need membership for edits already visible to the harness, beyond the declaration.
     let censusPart = "";
-    if (censusPaths.length > 0) {
-      try {
+    try {
+      const censusPaths = [...new Set([
+        ...implementTask.files ?? [],
+        ...harnessOwnsGit ? porcelainChangedPaths(await readHarnessWorktreeStatus(worktreePath)) : [],
+      ])];
+      if (censusPaths.length > 0) {
         const membership = await host.censusMembershipSnapshot(censusPaths, worktreePath);
         censusPart = "\n" + censusMembershipContractLines(membership, !harnessOwnsGit).join("\n");
-      } catch (error) {
-        const reason = String(error).slice(0, 300);
-        censusPart = `\n- INCOMPLETE: the harness could not compute census membership (${reason}).`;
       }
+    } catch (error) {
+      const reason = String(error).slice(0, 300);
+      censusPart = `\n- INCOMPLETE: the harness could not compute census membership (${reason}).`;
     }
     const promptInMode = (mode: string): string =>
       `${renderedImplementPrompt}${censusPart}${reconcilePrompt}${mode}${scopeRecoveryPrompt}${ruleToolPointer}\n${implementContractTail}${publicationRestriction}`;
