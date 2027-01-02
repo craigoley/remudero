@@ -73,8 +73,9 @@ test("W1-T18975 criterion 1: two hours of skips produce one row and one issue", 
   f.advance(HOUR);
   assert.equal(f.sample("still waiting"), true);
   assert.deepEqual(f.held(), [{ view: VIEW, sinceMs: START, skipped: 3, reason: "legacy waiting for source" }]);
-  assert.equal(f.opened.length, 1);
-  assert.match(f.opened[0]!.body!, /2026-12-25T01:49:43\.000Z.*3 samples.*legacy waiting for source/);
+  const opened = f.opened;
+  assert.equal(opened.length, 1);
+  assert.match(opened[0]!.body!, /2026-12-25T01:49:43\.000Z.*3 samples.*legacy waiting for source/);
   assert.equal(f.state()?.samples, 0);
   assert.equal(f.state()?.skipped, 4);
 });
