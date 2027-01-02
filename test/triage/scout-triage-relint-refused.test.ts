@@ -199,13 +199,6 @@ test("W1-T20491: the symptom is still recorded when its failure occurs", async (
   assert.equal(loggedRefusals[0].stop, "exhausted");
 });
 
-test("W1-T20642 criterion 1: the recorded symptom includes the relint refusal row", async (t) => {
-  const { rows } = await runExhaustedTriage(t);
-  const loggedRefusals = rows.filter((row) => row.step === "triage.relint_refused");
-  assert.equal(loggedRefusals.length, 1);
-  assert.equal(loggedRefusals[0].stop, "exhausted");
-});
-
 test("W1-T20611 criterion 1: the triage lane relint refusal writes its refusal ledger row", async (t) => {
   const { exitCode, rows } = await runExhaustedTriage(t);
   assert.equal(exitCode, 1);
