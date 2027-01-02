@@ -27,7 +27,7 @@
 # not the first refusal.
 # W1-T11755 (#26178)'s two declared test files import test/helpers/triage-proof-needle.ts.
 id: P63
-title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock; W1-T11755 imports test/helpers/triage-proof-needle.ts'
+title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open
 falsifier: 'grep: remedy in src/lib/fix-test-scope.ts'
 source: 'R39 mint; DEBT (8) shares its scope-admission half'
