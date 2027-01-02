@@ -1562,6 +1562,13 @@ export function implementPromptParts(
     // run), not injected knowledge — placed just before the task body, after every KNOWLEDGE part.
     { name: "capability_context", value: capabilityContextPart },
     { name: "admitted_outside_files", value: admittedOutsideFiles },
+    ...(!harnessCommits ? [{
+      name: "base_check",
+      value: [
+        "# BASE CHECK",
+        "Before editing, compare HEAD with origin/main. If they differ in any file this task declares, merge origin/main into this run branch before editing; never rebase and never force-push.",
+      ].join("\n"),
+    }] : []),
     { name: "task_body", value: body },
     ...(codeMapPart ? [{ name: "code_map", value: codeMapPart }] : []),
   ];
@@ -1645,6 +1652,7 @@ export function renderImplementPromptWithParts(
     // convention above.
     ...(partValue("capability_context") ? [partValue("capability_context")] : []),
     ...(partValue("admitted_outside_files") ? [partValue("admitted_outside_files")] : []),
+    ...(parts.some((p) => p.name === "base_check") ? [partValue("base_check")] : []),
     ...(parts.some((p) => p.name === "code_map") ? [partValue("code_map")] : []),
     "",
     "# TASK",

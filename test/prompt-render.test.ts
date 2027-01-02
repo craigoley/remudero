@@ -542,3 +542,18 @@ test("implementPromptParts / renderImplementPromptWithParts / renderImplementPro
   assert.deepEqual(withParts.parts, parts, "the manifest returned alongside the prompt is the same part list");
   assert.equal(withParts.prompt, renderImplementPrompt(TASK, "ctx", "run-1", "", "", "", "", false, "", block));
 });
+
+test("W1-T9785 criterion 1: the implement prompt checks HEAD against origin/main before editing and merges without rebasing", () => {
+  const prompt = renderImplementPrompt(TASK, "ctx", "run-1");
+  const baseCheck = prompt.indexOf("# BASE CHECK");
+  const taskBody = prompt.indexOf("# TASK");
+  assert.ok(baseCheck >= 0, "git-capable implement prompt includes the base check");
+  assert.ok(baseCheck < taskBody, "base check precedes task instructions and editing");
+  assert.match(prompt, /Before editing, compare HEAD with origin\/main\./);
+  assert.match(prompt, /If they differ in any file this task declares, merge origin\/main into this run branch before editing; never rebase and never force-push\./);
+});
+
+test("W1-T9785 criterion 2: a shell-less implement prompt omits the base check", () => {
+  const prompt = renderImplementPrompt(TASK, "ctx", "run-1", "", "", "", "", true);
+  assert.doesNotMatch(prompt, /# BASE CHECK|compare HEAD with origin\/main/);
+});
