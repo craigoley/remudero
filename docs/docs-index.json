@@ -134,6 +134,12 @@
       "grepHint": "Campaign shard writers and projection vocabulary"
     },
     {
+      "path": "docs/audits/coverage-improvement-refused-rows.md",
+      "title": "Coverage improvement refusals from W1-T20649",
+      "summary": "Both recorded refusals carry HTTP 502 from the GitHub Actions workflow jobs list. The current reader retries that failure once.",
+      "grepHint": "Coverage improvement refusals from W1-T20649"
+    },
+    {
       "path": "docs/audits/fix-dispatch-ci-red-scope.md",
       "title": "Audit note scoping the fix-dispatch path and its CI-red tests",
       "summary": "Source inspection distinguishes the retained fix-dispatch entry-point anchor from live sweep execution and maps the shared rung's CI-red tests.",
