@@ -165,24 +165,26 @@ test("parseCostAnomalyPolicy: an out-of-bound multiplier.value is refused, never
   );
 });
 
-test("parseCostAnomalyPolicy: a configured triage floor must be positive and within finite bounds", () => {
-  const row = { value: 0.04, origin: "net-new", min: 0.04, max: 0.10 };
+function assertValidTriageFloor(value: number): void {
+  const row = { value, origin: "net-new", min: value, max: value * 2 };
   const costAnomaly = {
     multiplier: { value: 3, origin: "net-new", min: 2, max: 8 },
     minSamples: { value: 5, origin: "net-new", min: 3, max: 15 },
   };
   assert.deepEqual(parseCostAnomalyPolicy({ costAnomaly: { ...costAnomaly, triageMinCostUsd: row } }), {
-    ...POLICY, triageMinCostUsd: 0.04,
+    ...POLICY, triageMinCostUsd: value,
   });
-  for (const invalid of [null, 0.04, { ...row, value: "0.04" }, { ...row, value: NaN }, { ...row, max: Infinity },
-    { ...row, min: 0.11 }, { ...row, value: 0.03 }, { ...row, value: 0.11 }, { ...row, origin: "lifted" },
-    { ...row, value: 0, min: 0 }, { ...row, value: -0.01, min: -0.02 }]) {
+  for (const invalid of [
+    null, value, { ...row, value: String(value) }, { ...row, value: NaN }, { ...row, max: Infinity },
+    { ...row, min: row.max + 1 }, { ...row, value: value / 2 }, { ...row, value: row.max + 1 },
+    { ...row, origin: "lifted" }, { ...row, value: 0, min: 0 }, { ...row, value: -0.01, min: -0.02 },
+  ]) {
     throwsCostAnomalyPolicyError(
       () => parseCostAnomalyPolicy({ costAnomaly: { ...costAnomaly, triageMinCostUsd: invalid } }),
       /'costAnomaly\.triageMinCostUsd(?:\.\w+)?'/,
     );
   }
-});
+}
 
 test("parseCostAnomalyPolicy: a minSamples row spelled 'lifted:...' is refused — both rows are net-new, never a source literal", () => {
   const fixture = {
@@ -569,9 +571,10 @@ test("loadCostAnomalyPolicy: a file that is not valid YAML is refused, naming th
 // ── W1-T4417: a runaway run's finding is ledgered EIGHT TIMES and acted on NEVER — route cost
 // and duration anomalies into the SRE gardener's incident ingest (W1-T4383) ──────────────────────
 
-test("runSweep: the committed triage floor suppresses $0.03 and admits the exact floor at a zero median", async () => {
-  const { minSamples, triageMinCostUsd } = loadCostAnomalyPolicy(join(REPO_ROOT, "plan", "policy.yaml"));
+test("runSweep: the committed triage floor is validated, suppresses $0.03 and admits the exact floor at a zero median", async () => {
+  const { multiplier, minSamples, triageMinCostUsd } = loadDefaultCostAnomalyPolicy();
   assert.ok(triageMinCostUsd !== undefined && triageMinCostUsd > 0.03);
+  assertValidTriageFloor(triageMinCostUsd);
   const path = ledgerTmpPath();
   const ts = "2026-08-01T00:00:00.000Z";
   const belowFloor = triageMinCostUsd - 0.0001;
@@ -581,7 +584,17 @@ test("runSweep: the committed triage floor suppresses $0.03 and admits the exact
     { runId: "ROUNDS-TO-FLOOR", costUsd: belowFloor },
     { runId: "AT-FLOOR", costUsd: triageMinCostUsd },
   ];
-  writeFileSync(path, `${runs.map((r) => runLines({ ...r, taskId: r.runId, taskClass: "triage", ts })).join("\n")}\n`);
+  const ndjson = `${runs.map((r) => runLines({ ...r, taskId: r.runId, taskClass: "triage", ts })).join("\n")}\n`;
+  writeFileSync(path, ndjson);
+
+  const legacyPath = ledgerTmpPath();
+  writeFileSync(legacyPath, ndjson);
+  await runSweep([], fakeSweepDeps(legacyPath, { costAnomalyPolicy: { multiplier, minSamples } }));
+  const legacyLines = parseLedger(readFileSync(legacyPath, "utf8"));
+  assert.deepEqual(legacyLines.filter((r) => r.step === COST_ANOMALY_STEP).map((r) => r.run_id),
+    ["AT-FLOOR", "INCIDENT-NOISE", "ROUNDS-TO-FLOOR"]);
+  assert.deepEqual(legacyLines.filter((r) => r.step === "incident.event").map((r) => r.run_id),
+    ["INCIDENT-AT-FLOOR", "INCIDENT-INCIDENT-NOISE", "INCIDENT-ROUNDS-TO-FLOOR"]);
 
   await runSweep([], fakeSweepDeps(path));
 
