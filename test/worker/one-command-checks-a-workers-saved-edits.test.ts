@@ -3,6 +3,7 @@
  * again. Two of those checks measured the committed diff, so for a worker whose edits the harness commits they said nothing.
  */
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -254,6 +255,13 @@ test("W1-T20810: the build and repair instructions name the one command", () => 
   assert.deepEqual(outputContractLines("D", false, "pointer", undefined, "another"), outputContractLines("D"));
   for (const old of OLD.slice(0, 3)) assert.ok(outputContractLines("D").join("\n").includes(old));
   assert.ok(existsSync(join(REPO_ROOT, CHECK_EDITS_COMMAND.split(" ")[1]!)));
+});
+
+test("W1-T20810: run as a command it answers with its exit code, and a tree it cannot compare is not a pass", (t) => {
+  const { dir } = gitRepo({ scope: t });
+  const ran = spawnSync(process.execPath, [join(REPO_ROOT, "scripts", "check-edits.mjs"), "--root", dir, "--base", "no-such-base"], { encoding: "utf8" });
+  assert.equal(ran.status, 2, ran.stderr);
+  assert.match(ran.stdout, /^check-edits: NOT MEASURED, which is not a pass: /);
 });
 
 test("W1-T20810: the check before a pull request still runs every step", () => {
