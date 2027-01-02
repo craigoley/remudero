@@ -72,8 +72,8 @@ function host(t: TestContext, world: World) {
       return "";
     }
     if (cmd === "git" && args.includes("show")) return "{}";
-    if (cmd === "docker" && args.includes("ask-handoff")) {
-      const ask = JSON.parse(args[args.indexOf("ask-handoff") + 1]!) as { id: string };
+    if (cmd === "docker" && args.some((arg) => arg.startsWith("rmd_ask_json="))) {
+      const ask = JSON.parse(args.find((arg) => arg.startsWith("rmd_ask_json="))!.slice("rmd_ask_json=".length)) as { id: string };
       asked.push(ask.id);
       if (world.supervisor !== "silent") {
         appendFileSync(ledgerPath, row(clock.now + 1000, "serve.handoff_ask_acked", world.supervisor === "accepts"

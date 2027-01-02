@@ -322,7 +322,7 @@ test("selected supervisor hands immutable private identity only to its trusted r
     await runtimeRegistryRunner()(() => {
       const options: Parameters<typeof realDeployDeps>[0] = { installPath: fixture.root, stateRoot, daemonLabel: "fixture", serveLabel: "fixture-serve",
         servePort: 1, uid: 1, ledgerPath: join(stateRoot, "unused"), log: () => {},
-        execFile: (cmd, args, execOptions) => { calls.push([cmd, ...args]); callerKinds.push(execOptions?.env.RMD_RECYCLE_CALLER); return ""; } };
+        execFile: (cmd, args, execOptions) => { calls.push([cmd, ...args, ...Object.entries(execOptions?.env ?? {}).map(([key, value]) => `${key}=${value}`)]); callerKinds.push(execOptions?.env.RMD_RECYCLE_CALLER); return ""; } };
       const deps = realDeployDeps(options), recycler = deps.restartBackends!().find(b => b.name === "recycle-container")!;
       options.instance = "retargeted";
       recycler.restart();
@@ -493,7 +493,7 @@ test("selected supervisor defaults cover target refusals derived waits and neste
     await runtimeRegistryRunner()(async () => {
       const options: Parameters<typeof realDeployDeps>[0] = { installPath: fixture.root, stateRoot, daemonLabel: "fixture", serveLabel: "fixture-serve",
         servePort: 1, uid: 1, ledgerPath: join(stateRoot, "unused"), log: () => {},
-        execFile: (cmd, args) => { calls.push([cmd, ...args]); return ""; } };
+        execFile: (cmd, args, execOptions) => { calls.push([cmd, ...args, ...Object.entries(execOptions?.env ?? {}).map(([key, value]) => `${key}=${value}`)]); return ""; } };
       for (const over of [{ stateRoot: join(fixture.root, "unselected-state") }, { instance: "different" }]) {
         assert.throws(() => realDeployDeps({ ...options, ...over }), /selected instance registry unavailable \(target_missing_or_mismatched\)/);
       }
