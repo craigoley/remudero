@@ -3759,14 +3759,9 @@ export function writeSyncLine(fd: 1 | 2, line: string): void {
  *  W1-T8621: `findStalledWorkers` reads it back from the live file, so rotation keeps each run's newest row. */
 export const WORKER_STATE_LEDGER_STEP = "worker.state";
 
-/** One bounded, structured row per observed stream event. Unlike `worker.state` (transitions),
- *  this carries `turns_so_far` whenever the stream event supplies it, keeping the running count
- *  visible during a spawn. It gives the console a real tool name, a bounded rationale, tool
- *  timing/outcome, and heartbeat cadence. A tool-executing row adds `tool_call_index` (from 0, per
- *  run) and `tool_signature`, the {@link toolStepSignature} of at most 120 characters: a Bash
- *  program and subcommand, or a file tool and its repo-relative path. A row never carries a prompt,
- *  a raw tool argument, a flag value, or tool output. It is diagnostic telemetry only and must
- *  never become a dispatch decision input. */
+/** Stream telemetry carries `turns_so_far` when supplied. Tool rows add a zero-based per-run
+ *  `tool_call_index` and a `tool_signature` capped at 120 characters by `toolStepSignature`.
+ *  Keep prompts, raw arguments, flag values and tool output out of these rows. Dispatch must never use them as input. */
 
 /** W1-T2557: appended AT MOST ONCE per run, the instant {@link WorkerStateTracker.turnsSoFar} first clears the bound {@link
  * WorkerStateSensor.setRunawayBound} configured (see {@link deriveRunawayTurnBound}) — an EARLIER, NON-FATAL OBSERVATION, exactly the rationale's own
@@ -4071,14 +4066,10 @@ export function readWorkerTail(
   return { runId, live, found: true, lines };
 }
 
-/** `rmd peek <runId> [--lines <n>] [--follow]` (W1-T945, design note ii): prints the last `--lines` (default {@link PEEK_DEFAULT_LINES}) lines of
- * `state/runs/<runId>.tail` and exits 0, stating plainly whether the run is LIVE or FINISHED. Works identically on a FINISHED run's RETAINED tail (design
- * note iii) — the surviving half of fb-1784821673624-321a4b, whose final-message half already shipped as `report_excerpt` (#1584; not re-implemented here).
- * An unknown run id or an absent tail prints a NAMED reason and still exits 0 (design note iv) — never silent empty output. `--follow` re-reads on a poll
- * and reprints only when the content changes, stopping on its own the moment the run is no longer live — it never hangs on an already-finished run (design
- * note ii's own termination requirement), reusing the SAME `readWorkerTail`/`liveInflightRuns` read every tick, never a second liveness definition.
- * READ-ONLY BY CONSTRUCTION: `--lines`/`--follow` only change how much of the SAME read-only file is printed and how often — neither this command nor any
- * flag on it writes to, signals, resumes or kills the run (design note i; there is no steering surface in v1). */
+/** `rmd peek <runId> [--lines <n>] [--follow]` reads live and retained tails (W1-T945, fb-1784821673624-321a4b).
+ * Unknown runs and absent tails get a reason and still exit 0. Follow prints changes and stops when
+ * `liveInflightRuns` no longer sees the run, including when it was already finished. Both flags are read-only.
+ * The final-message half of the feedback shipped as `report_excerpt` in #1584. */
 export async function peekCommand(
   rest: string[],
   deps: {
@@ -12153,14 +12144,8 @@ function creditedMergedIdsForWholePlan(
     return undefined; // unresolvable — the caller falls back to `status:` and SAYS which key it used
   }
 }
-/** W1-T278: the git-HISTORY half of the mint, layered on top of {@link mintNextTaskId}'s current-tree union (lib/task-id.ts, untouched by this task). A task
- * filed then FOLDED away — removed from tasks.yaml, every `tasks.d/` shard, and its PR long since merged/closed — leaves NO trace in any of the three
- * sources that module already unions, by construction: each of those reads the CURRENT tree, and a fold is exactly a removal from the current tree. Git
- * history is the one source that survives it: every id ever DECLARED under `plan/` across every commit that ever touched it, recoverable without a network
- * call and without checking out any ref other than the one already on disk. Only the id's ADDITION counts (a `+`-prefixed line in `git log -p`'s patch
- * stream) — its later removal (the fold itself) never un-counts it, which is the entire point: once filed, always treated as used, so the derivation MAY
- * skip a number but must never hand back one some past commit already owned. Renumbering, reclaiming a folded id, and changing the id format are explicitly
- * out of scope (W1-T278's own design note). */
+/** W1-T278: local plan history supplements {@link mintNextTaskId} after a filed id is folded out
+ * of the current tree. Count only added declarations in `git log -p` so a later removal never frees an id. */
 const ADDED_TASK_ID_RE = /^\+\s*(?:-\s*)?id:\s*["']?W1-T(\d+)/gm;
 
 /** Ids DECLARED in lines a `git log -p` patch ADDS — see {@link ADDED_TASK_ID_RE}. */
@@ -12222,14 +12207,9 @@ function writeTaskIdHistoryCache(cachePath: string, cache: TaskIdHistoryCache): 
   }
 }
 
-/** Every task id ever DECLARED under `planRelPath` across the git history of `repoRoot`, bounded by a cache keyed on the commit sha it last scanned through
- * (measured on this repo: a full `git log -p` over `plan/`'s ~260 history-touching commits costs ~0.12s; a warm, cache-bounded rescan of only the commits
- * ADDED since is ~0.01s — the shape the design note asked for, cheap enough for an interactive verb either way). The id set is append-only in practice
- * (renumbering a filed id stays out of scope), so a cached sha that is still resolvable is trusted as a floor and only the NEW commits are walked; a cache
- * that fails to parse, or whose sha has been pruned (a history rewrite), triggers a full rescan rather than trusting stale data. DEGRADES HONESTLY: a `git`
- * invocation that fails (no work tree, `git` unavailable, a corrupt object store) is reported via {@link MintDegradation} exactly like an unreadable shard
- * — never swallowed into an empty, falsely-reassuring result. `degraded` here always means "this scan could not prove completeness"; the caller decides
- * what that means for the mint's exit code, same as every other source. */
+/** W1-T278: scan historical declarations under `planRelPath`. The append-only id set lets a
+ * resolvable cached SHA serve as the scan floor. An invalid cache or pruned SHA requires a full
+ * rescan. A failed git read reports {@link MintDegradation} so the caller knows the scan is incomplete. */
 export function taskIdsEverFiled(
   repoRoot: string,
   planRelPath: string,
@@ -13362,14 +13342,9 @@ export function emissionsCommand(rest: string[], opts: { stateDir?: string } = {
   return 0;
 }
 
-/** FOLD ONE `state`/`merged_at!=null` ROW INTO THE MOST DECISIVE `prState` SEEN SO FAR for one head — OPEN beats merged beats closed, and this never
- * downgrades. Shared by the bulk paginated walk and the per-head follow-up (`perHeadPrState`) below it so the "most decisive wins" rule is defined exactly
- * once (W1-T2246). OPEN LEADS, AND W1-T3020 CORRECTED IT TO — the original order read `merged` as most decisive, which is right for a branch used ONCE and
- * wrong for a REUSED NAME. `prState` decides whether a REF may be deleted, and merged/closed are statements about PAST pull requests on that name while
- * `open` is a statement about the ref RIGHT NOW. MEASURED on the live repo: `claude/resolve-p27- findings-rnvu61` carries ten merged PRs and one open
- * (#4392, filed hours earlier), and #4391's `claude/remudero-planning-clarify-*` head the same shape — under merged-leads both folded to `merged`, landed
- * in `plan.deletable`, and a prune would have deleted the head of two live PRs. A stale branch whose old PR was never closed now HOLDS instead, which is
- * the safe direction for a decision that removes a ref. */
+/** W1-T2246 shares the state fold between the bulk and per-head reads. Open beats merged, which
+ * beats closed. W1-T3020 put open first so an old merge on a reused branch cannot make an open
+ * PR deletable, as seen on #4391 and #4392. */
 export function foldPrState(
   cur: BranchFacts["prState"] | undefined,
   state: string,
@@ -15814,14 +15789,9 @@ export function scopeReadOutageLine(outage: ScopeReadOutage): string {
   return `(overlap check incomplete: the open-PR file scope could not be read — ${outage.reason} — this candidate was NOT checked for overlap, not confirmed clean)`;
 }
 
-/** W1-T917 — THE READER. `rareOverlapWarnings` shipped with W1-T533/#1968 and had ZERO callers outside its own module; W1-T533's design (iv) forbids exactly
- * that ("this must print where a filer already reads, or it is not worth building"). This is the call site, and the mint path is the one surface a filer
- * always crosses. ADVISORY, NEVER A GATE (W1-T533 design iii): this returns lines to PRINT. It cannot refuse a mint, cannot change the id, and cannot alter
- * the exit code — a false block on legitimately adjacent work would be worse than the duplication it prevents. AND IT DEGRADES RATHER THAN THROWS. This
- * puts network I/O into the verb an operator runs before every filing; an advisory that can break the verb it advises is worse than none. But degrading
- * must not mean going MUTE (W1-T2606): a genuine failure — unreachable, rate-limited, malformed — now yields exactly ONE {@link scopeReadOutageLine}, never
- * the bare `[]` a clean no-overlap read also produces. The two are distinguishable in the OUTPUT, not merely internally. This still never throws, so it
- * cannot break the verb it advises. */
+/** W1-T917 wires `rareOverlapWarnings` (W1-T533/#1968) into the mint path. The advisory cannot
+ * change the id or exit code. Failed reads return one {@link scopeReadOutageLine} so the output
+ * distinguishes an outage from a clean read with no overlap (W1-T2606). */
 export function overlapWarningLinesFor(
   candidateFiles: readonly string[],
   owner: string,
@@ -15912,14 +15882,9 @@ export function declaredFilesForFiledIds(planPath: string, ids: readonly string[
   }
 }
 
-/** W1-T985 — the advisory for an EXPLICIT candidate list, for the three lanes that file without a human at a terminal. `nextTaskIdCommand` reaches the same
- * advisory through {@link overlapAdvisoryLines}, which parses `--files` off an argv nobody types in a lane; this is the same reader with the candidate list
- * handed in instead. NO NEW PREDICATE, POLICY OR SIGNAL (design (vi)): this adds READERS for lines {@link overlapWarningLinesFor} already returns. Nothing
- * is ledgered and no field is introduced — a "lane advisory fired" row with no consumer would be another built-and-unread mechanism, which is the class
- * this task exists to close. ADVISORY MEANS ADVISORY (design (v)). This cannot refuse a mint, change an id, or alter an exit code, and the outer `catch`
- * means a lane's outcome is byte-identical whether this warns, stays silent, or fails outright. `overlapWarningLinesFor` already converts its own failures
- * into a single {@link scopeReadOutageLine} rather than throwing — W1-T2606's rule that degrading must not mean going mute — and this arm exists for
- * anything that could still escape it. */
+/** W1-T985 gives filing lanes the same advisory as `nextTaskIdCommand`, using their candidate
+ * list directly. The reader reports outages (W1-T2606), and the outer catch keeps any escaping
+ * failure from changing the lane outcome. The advisory writes no ledger signal. */
 export function printLaneOverlapAdvisory(
   candidateFiles: readonly string[],
   owner: string,
@@ -20612,14 +20577,9 @@ export function ratifyCommand(rest: string[], deps: { now?: () => Date; ratified
   return 0;
 }
 
-/** The auto-triage rung's PRODUCER (impl-DM), mirroring {@link buildRetroDaemonHooks} exactly. ★ WHY THIS EXISTS AT ALL. PR #1066 shipped the rung's
- * CONSUMER — `daemon.ts` reads `deps.checkAutoTriage` inside its idle branch — and never wired a producer. `deps.checkAutoTriage` was therefore `undefined`
- * in every production boot, the `if` was always false, and setting `autoTriage.enabled: true` in policy did nothing at all. Eighteen tests passed,
- * diff-coverage passed, the review went green, and the feature was inert on main. That is the seventh instance in three days of code that is written,
- * tested, merged and never reached. TWO ROOTS, AND THEY ARE NOT THE SAME ONE. The lock and the marker live under `config.root` (`<root>/state/…`) because
- * that is where every other fleet latch lives and where the CLI's own `triageLockPath(cfg.root)` already points. The feedback entries live under `repoRoot`
- * (`<repo>/plan/feedback/*.yaml`) because they are committed artifacts. Passing one root for both would read an empty candidate list and silently never
- * fire — the same shape of quiet nothing this change exists to remove. */
+/** Wires the idle daemon's auto-triage hooks, which #1066 left without a production producer.
+ * Store the lock and marker under `config.root` and read committed feedback under `repoRoot`.
+ * Using the state root for feedback can silently yield an empty candidate list. */
 export function buildAutoTriageDaemonHooks(deps: {
   check?: (signals: { deferralPending: boolean; dispatchCount: number; laneBudget: number }) => AutoTriageDecision | Promise<AutoTriageDecision>;
   runTriage?: (feedbackId: string) => Promise<number>;
@@ -20662,15 +20622,9 @@ export function buildAutoTriageDaemonHooks(deps: {
   };
 }
 
-/** The rung's real decision, assembled from live state. Pure-ish: every input is read here and handed to the PURE {@link decideAutoTriage}, which owns every
- * bound and is unchanged by this PR. `idle: true` is not an assumption — it is a fact about the CALL SITE. `daemon.ts` consults this hook only from inside
- * its idle branch (`if (!next) { … }`), so by construction the daemon has nothing dispatchable and nothing in flight whenever this runs. The parameter
- * stays on the pure function because tests must be able to assert the not-idle refusal. `opts.policy` is the SAME injection seam {@link retroTriggerCheck}
- * already offers, and it exists for a measured reason. Without it this function's ONLY policy source is the CHECKED-IN `plan/policy.yaml`, resolved through
- * `repoRoot` — which is derived from the running process's own cwd, so a test driving this reads the REPO's policy no matter what fixture it built. That is
- * not hypothetical: `test/auto-triage-wiring.test.ts` asserted an unconditional refusal under a title claiming the flag was ABSENT, its fixture wrote no
- * policy file at all, and it was really pinning "the shipped default is false". It passed by coincidence of that value until the flag was genuinely flipped
- * (#1093). Production still passes nothing and reads the checked-in file exactly as before. */
+/** Assembles live inputs for {@link decideAutoTriage}. The daemon calls this hook only from its
+ * idle branch. Without `opts.policy` this reads checked-in `plan/policy.yaml` under `repoRoot`.
+ * Inject policy to exercise the absent-flag case independently of the shipped default (#1093). */
 export async function autoTriageCheck(
   opts: {
     config?: Config;
@@ -24298,16 +24252,10 @@ type QueueGovernorGate = (() => QueueGovernorResult | undefined) & {
   settledAssignmentHistory?: () => Promise<void>;
 };
 
-/** W1-T3144 — bridge the complete open-board observation already made inside `projectPlan` to the
- * dispatch governor. Gateways without the optional batch method retain the historical projection
- * fallback; a batch method that ran and failed throws so W1-T342's existing governor wrapper fails
- * admission closed. One helper serves drain and daemon so their queue definitions cannot drift.
- *
- * W1-T4465: `observe` now carries the FULL `PrRef[]` batch (status.ts), not merely its length, so
- * `readOwnership` below can classify each `headRefName` for the queue governor's ownership split
- * (design (i)) off this SAME single fetch. `read` is still the bare total. W1-T5046: the W1-T172
- * lane budget (`DrainDeps.openPrCount`/`DaemonDeps.openPrCount`) now reads `readOwnership().owned`,
- * because foreign PRs held every fleet lane at the WIP limit on 2026-10-01. */
+/** W1-T3144 shares the board observation between drain and daemon. Absent batch support
+ * falls back to projection. A failed batch closes admission (W1-T342). W1-T4465 uses the same
+ * batch for the total and for ownership by head. The W1-T172 lane budget uses only the owned
+ * count so foreign PRs cannot exhaust it (W1-T5046). */
 export function createOpenPrCountObservation(): {
   reset: () => void;
   observe: (openPrs: readonly PrRef[] | undefined) => void;
@@ -25315,14 +25263,9 @@ export function planReloader(
   };
 }
 
-/** W1-T3554 — the NON-self counterpart to {@link planReloader}. A `--repo <target>` daemon (a non-self target, no explicit `--plan`) used to freeze that
- * target's plan at boot forever: `planReloader` refuses whenever `target.isSelf` is false, and `checkFreshness` watches only the daemon's OWN engine
- * checkout — reported as fb-1789349833277-20ca42 (the CONSOLE-T1 incident this closes). A NEW function, not a modified `planReloader`: that function's self
- * arm, and its documented non-self refusal (test/daemon-plan-freshness.test.ts), are untouched; only the wiring below now also reaches this second
- * reloader. Same shape, same `deps.reloadPlan` placement, same "never mid-batch" guarantee as `planReloader` — inherited from the SAME caller
- * (`runDaemon`'s top-of-tick call, lib/daemon.ts), not reimplemented here. See the inline comments below for why this arm fetches and resets the working
- * tree where `planReloader`'s self arm needs neither. Returns a closure holding the last-seen plan tree sha: `null` while unchanged, a fresh `Plan` only
- * when the target's own origin/main genuinely moved. */
+/** W1-T3554 reloads a dedicated target's plan from its own origin/main, which engine freshness
+ * cannot see (fb-1789349833277-20ca42). Like {@link planReloader}, it runs at the top of a daemon
+ * tick, never mid-batch. The closure returns `null` until the target's plan tree SHA changes. */
 export function dedicatedTargetPlanReloader(
   target: { isSelf: boolean; planPath: string },
   log: (step: string, extra?: Record<string, unknown>) => void,
@@ -34932,14 +34875,6 @@ const PLAN_WORKER_TOOLS = ["Read", "Write", "Edit", "Grep", "Glob", "WebSearch",
  * grounds/researches/edits plan-scope files; this function OWNS every commit/push/PR/gate step deterministically, so the LLM can never skip the
  * Acceptance:/Remudero-Task: contract or open a PR touching code. CLEAR and GRILL verdicts touch nothing and open no PR — there is no per-item status file
  * to update here (unlike triage's feedback entry), so only a PROPOSED verdict reaches the commit/push/PR/gate machinery below. */
-/** Injectable seam (impl-BB) mirroring {@link runTask}'s own `opts` shape exactly — the
- *  same `spawn?: typeof spawnWorker` field, the same `config?: Config`, the same
- *  `?? real` defaulting inside, so this repo has ONE dependency-injection convention and
- *  not two. It exists because every line after the worker spawn in this function was
- *  unreachable from any offline test: with no seam, a test could not get past
- *  `spawnWorker` without paying for a real worker, so diff-coverage reported every added
- *  line here as uncovered whatever it contained. Passing nothing is the production
- *  contract and behaves exactly as before. */
 /** How many task ids `rmd plan` reserves before spawning. The lane files "one or more" tasks and the count is unknowable until the worker runs, so this is a
  * declared CEILING rather than a prediction: the worker is told it may file at most this many, and every unused id is released in the same `finally` as the
  * used ones. Five is chosen to be larger than any plan run this repo has produced (the largest single filing to date is the 8-task session harvest, which

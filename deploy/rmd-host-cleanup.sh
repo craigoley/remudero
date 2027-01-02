@@ -1342,9 +1342,18 @@ CLEANUP_ENGINE="${RMD_STATE_DIR:-$CLEAN_HOME/rmd-state2}/daemon-install"
 if [ -z "${RMD_STATE_DIR:-}" ] && [ -x "$SEED_GUARD_DIR/../bin/rmd" ]; then
   CLEANUP_ENGINE="$SEED_GUARD_DIR/.."
 fi
+# W1-T20788: a pass for another account (root's temporary-file pass) has no engine in its own home; the
+# installed copy's folder may hold one. The account's own engine and RMD_STATE_DIR still come first.
+CLEANUP_STATE_ARG=""
+if [ -z "${RMD_STATE_DIR:-}" ] && [ ! -x "$CLEANUP_ENGINE/bin/rmd" ] && [ -x "$SEED_GUARD_DIR/rmd-state2/daemon-install/bin/rmd" ]; then
+  CLEANUP_ENGINE="$SEED_GUARD_DIR/rmd-state2/daemon-install"
+  CLEANUP_STATE_ARG="--state-dir=$SEED_GUARD_DIR/rmd-state2/state"
+fi
 
 cleanup_github_diagnostics() {
   local line missing=0 unavailable=0
+  local -a seen=()
+  local prior
   while IFS= read -r line; do
     case "$line" in
       'rmd gh with-credential: no GitHub credential;'*)
@@ -1353,6 +1362,9 @@ cleanup_github_diagnostics() {
       'rmd-host-cleanup: credential command unavailable'*)
         [ "$unavailable" = 0 ] || continue
         unavailable=1 ;;
+      'GitHub lookup timed out'|'GitHub lookup failed ('*)
+        for prior in ${seen[@]+"${seen[@]}"}; do [ "$prior" != "$line" ] || continue 2; done
+        seen+=("$line") ;;
     esac
     printf '%s\n' "$line" >&2
   done
@@ -1368,9 +1380,22 @@ cleanup_gh_commit_pulls() {
   local -a bound
   if command -v timeout >/dev/null 2>&1; then bound=(timeout 20)
   else bound=(perl -e 'alarm 20; exec @ARGV'); fi
-  GH_PROMPT_DISABLED=1 "${bound[@]}" "$CLEANUP_ENGINE/bin/rmd" gh with-credential "$slug" --read --allow-missing -- \
-    bash -c 'if [ "$1" = capture ]; then shift; exec "$@" 2>&1; fi; shift; exec "$@" 2>/dev/null' \
+  local -a stateflag=()
+  [ -z "$CLEANUP_STATE_ARG" ] || stateflag=("$CLEANUP_STATE_ARG")
+  local rc
+  # The child keeps gh's error text to itself: it prints one fixed line for a failure that is not an answer.
+  GH_PROMPT_DISABLED=1 "${bound[@]}" "$CLEANUP_ENGINE/bin/rmd" gh with-credential "$slug" --read --allow-missing ${stateflag[@]+"${stateflag[@]}"} -- \
+    bash -c 'mode=$1; shift; ef=$(mktemp) || exit 1; "$@" 2>"$ef"; rc=$?
+      if [ "$rc" != 0 ]; then
+        st=$(grep -Eo "HTTP [0-9]{3}" "$ef" | head -n 1); st=${st#HTTP }
+        case "$st" in 404|422) ;; "") echo "GitHub lookup failed (no status)" >&2 ;; *) echo "GitHub lookup failed (HTTP $st)" >&2 ;; esac
+      fi
+      [ "$mode" != capture ] || cat "$ef"
+      rm -f "$ef"; exit "$rc"' \
     _ "$errors" "$gh" api "repos/$slug/commits/$commit/pulls" --jq "$jq" 2>&5
+  rc=$?
+  [ "$rc" != 124 ] || echo "GitHub lookup timed out" >&5
+  return "$rc"
 }
 
 # The guard's publication and finished-PR checks call this function by name.

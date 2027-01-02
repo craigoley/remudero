@@ -222,7 +222,7 @@ test("harness writes a read-only snapshot through host git, checks before commit
   const prompt = renderFixPrompt({ task: { id: "W1-T7182", title: "snapshot" }, round: 1,
     branch: "run-W1-T7182-1", evidence: { ciFailures: [{ name: "census", logTail: "red" }] },
     harnessCommits: true, censusSnapshotPath: snapshot });
-  assert.ok(prompt.includes(`RMD_CENSUS_SNAPSHOT='${snapshot}' node scripts/census-precheck.mjs --counts-only`));
+  assert.ok(prompt.includes(`RMD_CENSUS_SNAPSHOT='${snapshot}' node scripts/check-edits.mjs`));
   assert.ok(prompt.includes("Do NOT run git or gh"));
   const oldPath = process.env.PATH;
   process.env.PATH = f.env.PATH;
