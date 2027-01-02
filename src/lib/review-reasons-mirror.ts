@@ -217,6 +217,10 @@ function batchesOf(pending: readonly MirroredReview[]): string[][] {
     (_, i) => paths.slice(i * REVIEW_REASONS_BATCH_HEADS, (i + 1) * REVIEW_REASONS_BATCH_HEADS));
 }
 
+/** How many times one batch is tried when another host moves the branch first. */
+export const REVIEW_REASONS_PUSH_ATTEMPTS = 4;
+const isNotFastForward = (e: unknown): boolean => /not a fast forward/i.test(errorText(e));
+
 /** Commits these head files on top of the branch, after GitHub reports the destination private. Returns the commit. */
 async function commitHeads(ports: ReviewReasonsMirrorPorts, destination: { owner: string; repo: string }, files: ReadonlyMap<string, string>, reviews: number): Promise<string> {
   const repo = `repos/${destination.owner}/${destination.repo}`;
@@ -225,36 +229,47 @@ async function commitHeads(ports: ReviewReasonsMirrorPorts, destination: { owner
   if (meta?.private !== true || (meta.visibility !== undefined && meta.visibility !== "private")) {
     throw new Error(`refused: GitHub does not report ${destination.owner}/${destination.repo} private`);
   }
-  let parent: string | undefined;
-  let baseTree: string | undefined;
-  try {
-    const ref = await ports.api(["api", `${repo}/git/ref/heads/${REVIEW_REASONS_BRANCH}`]) as { object?: { sha?: unknown } };
-    parent = typeof ref?.object?.sha === "string" ? ref.object.sha : undefined;
-  } catch {
-    // deliberate: an absent branch reads as an error; the pass then creates it, and a create that collides fails the pass.
-    parent = undefined;
+  // Concurrent hosts race on the one branch; a PATCH that loses is not a fast forward. The loser re-reads the new head and
+  // rebuilds its commit on it (each file is a whole head record), a bounded number of times.
+  const commitOnce = async (): Promise<string> => {
+    let parent: string | undefined;
+    let baseTree: string | undefined;
+    try {
+      const ref = await ports.api(["api", `${repo}/git/ref/heads/${REVIEW_REASONS_BRANCH}`]) as { object?: { sha?: unknown } };
+      parent = typeof ref?.object?.sha === "string" ? ref.object.sha : undefined;
+    } catch {
+      // deliberate: an absent branch reads as an error; the pass then creates it, and a create that collides fails the pass.
+      parent = undefined;
+    }
+    if (parent !== undefined) {
+      const commit = await ports.api(["api", `${repo}/git/commits/${parent}`]) as { tree?: { sha?: unknown } };
+      if (typeof commit?.tree?.sha !== "string") throw new Error(`the ${REVIEW_REASONS_BRANCH} head commit names no tree`);
+      baseTree = commit.tree.sha;
+    }
+    const tree = await ports.api(["api", "--method", "POST", `${repo}/git/trees`, "--input", "-"], {
+      ...(baseTree === undefined ? {} : { base_tree: baseTree }),
+      tree: [...files].map(([path, content]) => ({ path, mode: "100644", type: "blob", content })),
+    }) as { sha?: unknown };
+    if (typeof tree?.sha !== "string") throw new Error("the tree write returned no sha");
+    const commit = await ports.api(["api", "--method", "POST", `${repo}/git/commits`, "--input", "-"], {
+      message: `review-reasons: mirror ${reviews} review(s) across ${files.size} head(s) (W1-T15465)`,
+      tree: tree.sha, parents: parent === undefined ? [] : [parent],
+    }) as { sha?: unknown };
+    if (typeof commit?.sha !== "string") throw new Error("the commit write returned no sha");
+    if (parent === undefined) {
+      await ports.api(["api", "--method", "POST", `${repo}/git/refs`, "-f", `ref=refs/heads/${REVIEW_REASONS_BRANCH}`, "-f", `sha=${commit.sha}`]);
+    } else {
+      await ports.api(["api", "--method", "PATCH", `${repo}/git/refs/heads/${REVIEW_REASONS_BRANCH}`, "-f", `sha=${commit.sha}`, "-F", "force=false"]);
+    }
+    return commit.sha;
+  };
+  for (let attempt = 1; ; attempt++) {
+    try {
+      return await commitOnce();
+    } catch (e) {
+      if (attempt >= REVIEW_REASONS_PUSH_ATTEMPTS || !isNotFastForward(e)) throw e;
+    }
   }
-  if (parent !== undefined) {
-    const commit = await ports.api(["api", `${repo}/git/commits/${parent}`]) as { tree?: { sha?: unknown } };
-    if (typeof commit?.tree?.sha !== "string") throw new Error(`the ${REVIEW_REASONS_BRANCH} head commit names no tree`);
-    baseTree = commit.tree.sha;
-  }
-  const tree = await ports.api(["api", "--method", "POST", `${repo}/git/trees`, "--input", "-"], {
-    ...(baseTree === undefined ? {} : { base_tree: baseTree }),
-    tree: [...files].map(([path, content]) => ({ path, mode: "100644", type: "blob", content })),
-  }) as { sha?: unknown };
-  if (typeof tree?.sha !== "string") throw new Error("the tree write returned no sha");
-  const commit = await ports.api(["api", "--method", "POST", `${repo}/git/commits`, "--input", "-"], {
-    message: `review-reasons: mirror ${reviews} review(s) across ${files.size} head(s) (W1-T15465)`,
-    tree: tree.sha, parents: parent === undefined ? [] : [parent],
-  }) as { sha?: unknown };
-  if (typeof commit?.sha !== "string") throw new Error("the commit write returned no sha");
-  if (parent === undefined) {
-    await ports.api(["api", "--method", "POST", `${repo}/git/refs`, "-f", `ref=refs/heads/${REVIEW_REASONS_BRANCH}`, "-f", `sha=${commit.sha}`]);
-  } else {
-    await ports.api(["api", "--method", "PATCH", `${repo}/git/refs/heads/${REVIEW_REASONS_BRANCH}`, "-f", `sha=${commit.sha}`, "-F", "force=false"]);
-  }
-  return commit.sha;
 }
 
 /**
