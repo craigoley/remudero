@@ -1112,6 +1112,12 @@ export interface components {
       processUnevidenced?: true;
       /** A dispatched run has neither a terminal verdict nor current PR or activity evidence. */
       orphaned?: true;
+      /** The fleet stopped this task after a failed or refused run and is not starting it now. */
+      independentFailureBlocked?: true;
+      /** When the fleet tries the stopped task again, as Unix time in milliseconds. Absent when only new evidence lifts the stop. */
+      independentFailureRetryAtMs?: number;
+      /** Why only new evidence lifts the stop; the same refusal was met twice on an unchanged task. */
+      independentFailureHold?: "identical-refusal";
       /** The row's observed remudero-review state; absent when no PR is attributed. */
       reviewState?: "success" | "failure" | "pending" | "none" | "unreadable" | "not-applicable";
       /** Trailer search hits rejected by the ownership/anchor asserts, each with a machine-readable reason. Present only when a candidate was actually rejected. */
