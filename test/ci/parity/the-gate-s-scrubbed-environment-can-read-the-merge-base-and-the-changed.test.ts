@@ -1,12 +1,12 @@
 import assert from "node:assert/strict";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { spawnSync } from "node:child_process";
-import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { readsMergeBase, resolveProjectPreflight, runProjectPreflight } from "#src/lib/ci-project-preflight.js";
 import type { PreflightSpawn } from "#src/lib/commit-message.js";
 import { unwrapLowPriority, type TestSlotOptions } from "#src/lib/test-slot.js";
+import { makeTempDir } from "#src/lib/tmp.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 
 const CHANGED = "tests/unit/changed.test.ts";
@@ -20,7 +20,7 @@ const consoleChecks = ["check-plan-dependencies", "check-core-contract-compatibi
 
 /** The environment preopen-gate.yml gives the gate: env -i HOME LANG PATH, with safe.directory '*'. */
 function scrubbedEnv(t: TestContext): NodeJS.ProcessEnv {
-  const home = mkdtempSync(join(tmpdir(), "gate-home-"));
+  const home = makeTempDir("gate-home");
   t.after(() => rmSync(home, { recursive: true, force: true }));
   writeFileSync(join(home, ".gitconfig"), "[safe]\n\tdirectory = *\n");
   return { PATH: `${dirname(process.execPath)}:/usr/local/bin:/usr/bin:/bin`, LANG: "C.UTF-8", HOME: home };
@@ -49,7 +49,7 @@ function fixture(t: TestContext) {
     // The vitest stub asks git for the changed files as vitest --changed does, and prints them.
     const body = name === "vitest"
       ? `import {spawnSync} from 'node:child_process';
-const r = spawnSync('git', ['diff', '--name-only', 'origin/main...HEAD'], {encoding: 'utf8'});
+const r = spawnSync('git', ['-C', process.cwd(), 'diff', '--name-only', 'origin/main...HEAD'], {encoding: 'utf8'});
 if (r.status !== 0) { process.stderr.write(r.stderr); process.exit(r.status ?? 1); }
 process.stdout.write(r.stdout);`
       : "";
