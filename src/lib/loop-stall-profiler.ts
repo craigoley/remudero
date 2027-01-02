@@ -173,7 +173,9 @@ export interface StallFrameRef {
   module?: string;
 }
 
-/** BACKSTOP for lifetime storage. Existing sites keep their totals once all 256 slots are occupied. */
+/** BACKSTOP: 256 is an explicit per-chain storage ceiling, a policy bound rather than a workload-derived threshold.
+ * Bounds per-chain lifetime state; existing sites keep exact totals. Later sites retain aggregate totals in
+ * overflow but lose per-site ranking, even when heavier than tracked sites. */
 export const LOOP_STALL_ATTRIBUTION_MAX_CHAINS = 256;
 
 interface StallAttributionTime {
