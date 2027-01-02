@@ -71,7 +71,7 @@ function installBigHost(t: TestContext) {
 /** Each instance's expected limits, read as drift against a bare container through the shipped reader. */
 function policyOf(root: string, env: NodeJS.ProcessEnv, role: "serve" | "build", container: string) {
   const drift = readResourcePolicyDrift(
-    (cmd, args) => (cmd === "bash" ? execFileSync(cmd, args, { encoding: "utf8", env }) : JSON.stringify(BARE)),
+    (cmd, args) => (cmd === "bash" || (cmd === "env" && args.includes("bash")) ? execFileSync(cmd, args, { encoding: "utf8", env }) : JSON.stringify(BARE)),
     root,
     role,
     container,

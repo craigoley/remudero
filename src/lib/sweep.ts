@@ -20213,26 +20213,31 @@ function fleetWithheldStageIntervals(rows: ReadonlyArray<Record<string, unknown>
     .sort((a, b) => a.at - b.at);
   const held: StageInterval[] = [];
   passes.forEach(({ row, at }, i) => {
-    const text = `${String(row.stand_down_reason ?? "")} ${String(row.reason ?? "")}`;
-    const admissionHeld = row.acted === false && typeof row.stand_down_reason === "string" && (
-      /^not admitted this pass: semantic post-review admission bound \d+(?:, in-flight \d+)?(?:; admitted #\d+(?:, #\d+)* ahead)?(?:; queued behind reviews that need no person: .+)?$/.test(row.stand_down_reason) ||
-      /^not admitted this pass: at most \d+ plan-filing post-review admissions (?:per light pass|available across light passes)$/.test(row.stand_down_reason) ||
-      /^not admitted this pass: plan-lane bound \d+, in-flight \d+$/.test(row.stand_down_reason) ||
-      /^flow allocation fix share \d+ exhausted — repair remains queued$/.test(row.stand_down_reason) ||
-      /^not admitted this pass: flow allocation review slots available \d+$/.test(row.stand_down_reason) ||
-      row.stand_down_reason === FLOW_ALLOCATION_EXPIRED ||
-      row.stand_down_reason === "not admitted this pass: restart latched, and the review would outlast its drain" ||
-      row.stand_down_reason === "overtaken by a repair queued before it — this review keeps its place in the queue, re-derived next pass" ||
-      row.stand_down_reason === "review lanes taken by repairs queued before their reviews — re-derived next pass" ||
-      row.stand_down_reason === RE_REVIEW_HELD_FOR_BUILD_REASON
-    );
-    if (row.acted === true || !((row.acted === false && row.light_pass_scope !== undefined) ||
-      FLEET_WITHHELD_STAND_DOWN.test(text) || admissionHeld ||
-      (row.cause === "fleet-held" && row.probe_result === "present"))) return;
+    if (!fleetWithheldPass(row)) return;
     const end = Math.min(passes[i + 1]?.at ?? nowMs, nowMs);
     if (end > at) held.push([at, end]);
   });
   return held;
+}
+
+/** Whether a pass left its PR un-acted because of a stand-down the fleet placed on itself. */
+function fleetWithheldPass(row: Readonly<Record<string, unknown>>): boolean {
+  const text = `${String(row.stand_down_reason ?? "")} ${String(row.reason ?? "")}`;
+  const admissionHeld = row.acted === false && typeof row.stand_down_reason === "string" && (
+    /^not admitted this pass: semantic post-review admission bound \d+(?:, in-flight \d+)?(?:; admitted #\d+(?:, #\d+)* ahead)?(?:; queued behind reviews that need no person: .+)?$/.test(row.stand_down_reason) ||
+    /^not admitted this pass: at most \d+ plan-filing post-review admissions (?:per light pass|available across light passes)$/.test(row.stand_down_reason) ||
+    /^not admitted this pass: plan-lane bound \d+, in-flight \d+$/.test(row.stand_down_reason) ||
+    /^flow allocation fix share \d+ exhausted — repair remains queued$/.test(row.stand_down_reason) ||
+    /^not admitted this pass: flow allocation review slots available \d+$/.test(row.stand_down_reason) ||
+    row.stand_down_reason === FLOW_ALLOCATION_EXPIRED ||
+    row.stand_down_reason === "not admitted this pass: restart latched, and the review would outlast its drain" ||
+    row.stand_down_reason === "overtaken by a repair queued before it — this review keeps its place in the queue, re-derived next pass" ||
+    row.stand_down_reason === "review lanes taken by repairs queued before their reviews — re-derived next pass" ||
+    row.stand_down_reason === RE_REVIEW_HELD_FOR_BUILD_REASON
+  );
+  return row.acted !== true && ((row.acted === false && row.light_pass_scope !== undefined) ||
+    FLEET_WITHHELD_STAND_DOWN.test(text) || admissionHeld ||
+    (row.cause === "fleet-held" && row.probe_result === "present"));
 }
 
 function stageStallInstanceHold(row: Readonly<Record<string, unknown>>): boolean {
@@ -20260,6 +20265,23 @@ function stageStallEvidence(rows: Array<Record<string, unknown>>): Array<Record<
     if (stageStallInstanceHold(row) || stageStallUnheld(row)) evidence.add(row);
   }
   return [...new Set([...evidence, ...first.values(), ...last.values()])];
+}
+
+/** The stall clock reads archives this far back. A stage that is older still counts its earlier time as its owner's. */
+const STAGE_STALL_HISTORY_WINDOW_MS = 14 * 24 * 60 * 60_000;
+
+const STAGE_STALL_FIELDS = ["ts", "run_id", "task_id", "step", "pr_number", "pr_url", "acted", "light_pass_scope", "cause",
+  "probe_result", "control", "surface"];
+const STAGE_STALL_TEXT_FIELDS = ["stand_down_reason", "reason", "detail"];
+
+/** Keeps what the stall clock reads of an archived row, and its prose only when the prose is what makes the row a hold.
+ *  Whole rows grew the shared snapshot to 678 MB, past the longest string Node can read back, so no new process could use it. */
+function stageStallRow(row: Record<string, unknown>): Record<string, unknown> {
+  const pick = (fields: readonly string[]) => Object.fromEntries(fields.filter(field => row[field] !== undefined)
+    .map(field => [field, row[field]]));
+  const lean = pick(STAGE_STALL_FIELDS);
+  return fleetWithheldPass(lean) === fleetWithheldPass(row) && stageStallInstanceHold(lean) === stageStallInstanceHold(row)
+    ? lean : { ...lean, ...pick(STAGE_STALL_TEXT_FIELDS) };
 }
 
 let stageStallHistory: ReturnType<typeof createEscalationTriageHistoryReader> | undefined;
@@ -29839,6 +29861,7 @@ async function runSweepPinned(
   const stageKey = (row: Record<string, unknown>) => JSON.stringify([row.pr_number, row.blocker, row.blocker_since]);
   const stuckStages = new Map<string, Record<string, unknown>>();
   const resolvedStages = new Set<string>();
+  const openFixEscalationHolds = new Map<number, { reason: string; issueUrl: string }>();
   for (const row of ledgerLines) {
     if (row.step === "pr.stuck" || (row.step === "sweep.disposed" && row.stage_stuck === true)) {
       stuckStages.set(stageKey(row), row);
@@ -29849,6 +29872,9 @@ async function runSweepPinned(
     standDownReason: string | undefined, escalationHandled: boolean, blockerReason?: string): Promise<void> => {
     if (deps.dryRun) return;
     const key = stageKey({ pr_number: pr.prNumber, ...fields });
+    const openHold = openFixEscalationHolds.get(pr.prNumber);
+    const coveredHold = fields.blocker === "own-red" && openHold?.reason === standDownReason ? openHold : undefined;
+    const deduplicates = (row: Record<string, unknown>) => row.stall_log_only !== true || coveredHold !== undefined;
     const record = (step: string, extra: Record<string, unknown>) => appendLine(deps.ledgerPath, {
       run_id: deps.runId, task_id: pr.taskId ?? "SWEEP", ts: clockFromMillisFn(() => now).iso(),
       pr_number: pr.prNumber, pr_url: pr.prUrl, head_sha: pr.headSha, step, ...extra,
@@ -29861,7 +29887,8 @@ async function runSweepPinned(
     }
     const ownerless = fields.blocker_owner === "NONE";
     const bound = policy.stageBackstops[fields.blocker];
-    if ((!ownerless && (!bound || fields.blocker_age_ms <= bound.minutes * 60_000)) || stuckStages.has(key) ||
+    const priorStuck = stuckStages.get(key);
+    if ((!ownerless && (!bound || fields.blocker_age_ms <= bound.minutes * 60_000)) || (priorStuck !== undefined && deduplicates(priorStuck)) ||
         /(?:MERGED|CLOSED)/.test(standDownReason ?? "")) return;
     const belongs = (row: Record<string, unknown>) => row.pr_number === pr.prNumber || row.pr_url === pr.prUrl ||
       (row.pr_number === undefined && row.pr_url === undefined && pr.taskId !== undefined && row.task_id === pr.taskId);
@@ -29885,7 +29912,8 @@ async function runSweepPinned(
       try {
         stageStallHistory ??= createEscalationTriageHistoryReader({ slice: {
           holder: "sweep-stage-stall", steps: [], rawPattern: /"DAEMON-|"sweep\.disposed"/,
-          version: "first-and-last-run-rows-v2", sharedSnapshot: true, reduce: stageStallEvidence,
+          version: "first-and-last-run-rows-v3", sharedSnapshot: true, reduce: stageStallEvidence,
+          project: stageStallRow, rotationWindowMs: STAGE_STALL_HISTORY_WINDOW_MS,
         } });
         const archived = await stageStallHistory.rotations(dirname(deps.ledgerPath));
         if (!archived.ok) throw new Error(`stage clock history unreadable: ${archived.unread.join(", ")}`);
@@ -29900,13 +29928,13 @@ async function runSweepPinned(
       stageHistoryError = String(error);
       log("sweep.stuck_history_unavailable", { pr_number: pr.prNumber, reason: stageHistoryError });
     }
-    const reportedStage = currentRows.find(row => row.step === "pr.stuck" && stageKey(row) === key);
+    const reportedStage = currentRows.find(row => row.step === "pr.stuck" && stageKey(row) === key && deduplicates(row));
     if (reportedStage) { stuckStages.set(key, reportedStage); return; }
     // A blocker that flaps between passes at one head restarts blocker_since, so the stage key above is new on
     // every flip: #14763 filed #14777, #14779 and #14783 in ten minutes at head 50628d6. One report per PR, head
     // and blocker; a new head or a different blocker is a new stage, and an unacted stall re-reports after STAGE_STALL_RENOTIFY_MS.
     const reportedAtHead = currentRows.findLast(row => row.step === "pr.stuck" && row.pr_number === pr.prNumber &&
-      row.head_sha === pr.headSha && row.blocker === fields.blocker);
+      row.head_sha === pr.headSha && row.blocker === fields.blocker && deduplicates(row));
     if (reportedAtHead && now - Date.parse(String(reportedAtHead.ts)) < STAGE_STALL_RENOTIFY_MS) {
       stuckStages.set(key, reportedAtHead);
       return;
@@ -29953,6 +29981,13 @@ async function runSweepPinned(
     const boundFields = { ...(ownerless ? { owner: "none" } : { bound_minutes: bound?.minutes, bound_kind: bound?.kind }),
       ...(stageHistoryError ? { stage_history_error: stageHistoryError } : {}),
       ...(lastRoundEnd === undefined ? {} : { last_fix_round_ended_at: lastRoundEnd }) };
+    if (coveredHold !== undefined) {
+      const row = { pr_number: pr.prNumber, ...fields, ...boundFields, diagnosis: coveredHold.reason, held_ms: heldMs, excluded_ms: excludedMs,
+        original_escalation_issue: coveredHold.issueUrl, stall_log_only: true };
+      record("pr.stuck", row);
+      stuckStages.set(key, row);
+      return;
+    }
     const recordStuck = (row: Record<string, unknown> & { diagnosis: string }): void => {
       record("pr.stuck", row);
       stuckStages.set(key, row);
@@ -30356,6 +30391,7 @@ async function runSweepPinned(
       ...(armVerdictHistory.error !== undefined ? { error: armVerdictHistory.error } : {}) });
   };
   const prior = priorActionsFromLedger(ledgerLines, openPrs, deps.sampleLoad, now);
+  const recoveredReviewerFreshnessKeys = new Set<string>();
   const freshnessBackoff = async (
     refusals: ReadonlyMap<string, ReviewerCodeFreshnessRefusal>, pr: OpenPrView,
   ): Promise<string | undefined> => {
@@ -30390,7 +30426,9 @@ async function runSweepPinned(
         refusal.probe = { attemptedAt: now, backoffMinutes: nextBackoff, loadedCodeSha: recovery.loadedCodeSha, fresh };
       }
     }
-    return reviewerCodeFreshnessBackoffReason(refusals, key, policy, now, recovery);
+    const backoff = reviewerCodeFreshnessBackoffReason(refusals, key, policy, now, recovery);
+    if (backoff === undefined && refusal?.freshness === "stale") recoveredReviewerFreshnessKeys.add(key);
+    return backoff;
   };
   if (deps.repairAdmissionSurface !== "light") {
     const eligibilityOutcomes: ReviewAdmissionOutcomes = {
@@ -32370,7 +32408,9 @@ async function runSweepPinned(
           ((row.step === "review.posted" || row.step === "review.post_refused") &&
             reviewOutcomeKey(String(row.task_id ?? ""), typeof row.pr_url === "string" ? row.pr_url : undefined,
               String(row.head_sha ?? ""), typeof row.review_input_digest === "string" ? row.review_input_digest : undefined) === reviewKey));
-        reviewerWithheld = latest?.step === "review.skipped_stale_reviewer_code" || latest?.reviewer_code_freshness === "stale";
+        const recoveredFreshness = recoveredReviewerFreshnessKeys.has(reviewKey);
+        reviewerWithheld = !recoveredFreshness &&
+          (latest?.step === "review.skipped_stale_reviewer_code" || latest?.reviewer_code_freshness === "stale");
       } catch (error) {
         blockerReadFailure = { reason: String(error) };
       }
@@ -32549,6 +32589,7 @@ async function runSweepPinned(
       const rerunMemory = rerunReceipt === undefined ? {} : Object.fromEntries(
         Object.entries(rerunReceipt).filter(([key]) => key.startsWith("no_commit_") ||
           (rerunReceipt.no_commit_refresh_attempted === true && (key === "run_base_sha" || key === "main_sha"))));
+      const stuckStage = stuckStages.get(stageKey({ pr_number: pr.prNumber, ...blockerRow }));
       const disposedLine = {
         run_id: deps.runId,
         task_id: pr.taskId ?? "SWEEP",
@@ -32563,7 +32604,8 @@ async function runSweepPinned(
         head_sha: pr.headSha,
         ...(disposition === "post-review" && pr.reviewPendingOwnerGone !== undefined
           ? { owner_gone_cause: pr.reviewPendingOwnerGone } : {}),
-        ...(stuckStages.has(stageKey({ pr_number: pr.prNumber, ...blockerRow })) ? { stage_stuck: true } : {}),
+        ...(stuckStage === undefined ? {} : { stage_stuck: true,
+          ...(stuckStage.stall_log_only === true ? { stall_log_only: true } : {}) }),
         // W1-T4633 — the branch a reversible plan-resequence close must keep; the reaper reads it.
         ...(disposition === "stale" && acted && pr.headRefName && reason.includes(PLAN_RESEQUENCE_CLOSE_MARKER)
           ? { keep_head_branch: pr.headRefName }
@@ -35328,10 +35370,13 @@ async function runSweepPinned(
                   pr.mergeConflict !== undefined, isBlockedCi(pr), deps.readTaskContractRevision?.(escalationTaskIdFor(pr)));
                 const holdKey = holdHead === pr.headSha ? escalationKey : { ...escalationKey, cause: undefined };
                 const openHold = issues.filter(issue => matchDuplicateEscalation(holdKey, [issue]) !== undefined)
-                  .map(issue => openEscalationStandDownReason(holdHead, issue, escalationKey.contractRevision,
-                    { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha },
-                    isBlockedCi(pr) ? redCheckNames(pr) : undefined,
-                    openEscalationRelease(pr.pendingAnswer, ledgerLines, pr.prNumber, holdHead))).find(hold => hold !== undefined);
+                  .map(issue => {
+                    const hold = openEscalationStandDownReason(holdHead, issue, escalationKey.contractRevision,
+                      { conflictEvidenceCaptured: hasCapturedMergeConflictEvidence(pr.mergeConflict), baseSha: mainTipSha },
+                      isBlockedCi(pr) ? redCheckNames(pr) : undefined,
+                      openEscalationRelease(pr.pendingAnswer, ledgerLines, pr.prNumber, holdHead));
+                    return hold === undefined ? undefined : { ...hold, issueUrl: issue.url };
+                  }).find(hold => hold !== undefined);
                 // W1-T12709: the fix lane would stand down on this open needs-human escalation. A pull request whose
                 // criteria or red checks a fix round can act on takes the remedy instead: one `parked_pr.remedy` row, then
                 // the dispatch below runs, and the fix lane's own stand-down is released for this pull request and head.
@@ -35350,6 +35395,7 @@ async function runSweepPinned(
                   acted = false;
                   spent = false;
                   standDownReason = openHold.reason;
+                  if (holdHead === pr.headSha) openFixEscalationHolds.set(pr.prNumber, openHold);
                   extraDisposedFields = { ...extraDisposedFields,
                     open_escalation_hold_since: (await openEscalationSince(pr)) ?? clockFromMillisFn(() => now).iso() };
                   break;

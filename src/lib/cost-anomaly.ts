@@ -40,16 +40,9 @@ import { isNeverWorkedVerdict } from "./never-worked.js";
  * a class's own median is noise (n=1 or n=2 is not a median at all) and {@link
  * detectCostAnomalies} emits nothing for it — never a false alarm on an under-sampled class.
  *
- * THE THRESHOLD IS POLICY DATA (design note i): {@link loadCostAnomalyPolicy} reads
- * `plan/policy.yaml`'s `costAnomaly.multiplier`/`costAnomaly.minSamples` rows and enforces their
- * own committed `min`/`max` bounds — no source literal gates either figure. Both rows carry
- * `origin: "net-new"` (no prior src/ constant of either shape ever existed to lift), so this
- * module validates that origin spelling itself rather than sharing `src/lib/policy.ts`'s
- * `EXPECTED_ORIGIN_KIND` table — this task's declared files are `src/lib/cost-anomaly.ts`,
- * `src/lib/sweep.ts`, `src/lib/status-board.ts`, `plan/policy.yaml`, `test/cost-anomaly.test.ts`
- * (plan/tasks.d/W1-T931-cost-anomaly-sentinel.yaml), and `src/lib/policy.ts`'s shared schema is
- * deliberately not one of them — this row's own loader owns its own bound/origin enforcement
- * instead of widening that shared table.
+ * {@link loadCostAnomalyPolicy} validates the `costAnomaly` rows in `plan/policy.yaml` against
+ * their committed bounds and `net-new` origin. The optional USD floor applies to triage
+ * candidates after computing the class median from all eligible priced runs.
  */
 
 export const COST_ANOMALY_STEP = "cost.anomaly";
@@ -61,14 +54,15 @@ export class CostAnomalyPolicyError extends Error {
   }
 }
 
-/** The two policy-data thresholds this sentinel reads from `plan/policy.yaml`'s `costAnomaly`
- *  block — see this module's header for why neither is a source literal. */
+/** Thresholds read from `plan/policy.yaml`'s `costAnomaly` block. */
 export interface CostAnomalyPolicy {
   /** A run costing more than this many times its class's median is an outlier. */
   multiplier: number;
   /** Below this many settled runs in a class, that class's median is not trusted at all
    *  (design note ii) — {@link detectCostAnomalies} emits nothing for it. */
   minSamples: number;
+  /** Minimum unrounded cost for a triage run to be reported, when configured. */
+  triageMinCostUsd?: number;
 }
 
 function isPlainObject(v: unknown): v is Record<string, unknown> {
@@ -77,7 +71,7 @@ function isPlainObject(v: unknown): v is Record<string, unknown> {
 
 /** Read+validate one bounded numeric `{value, origin, min, max}` row — same discipline as
  *  `src/lib/policy.ts`'s `numberField` (finite bounds, `min <= max`, `value` inside them), plus
- *  this module's own `origin` check (see the header: `costAnomaly`'s two rows are net-new, never
+ *  this module's own `origin` check (`costAnomaly`'s rows are net-new, never
  *  lifted, so `origin` must read exactly `"net-new"`). */
 function numberRow(path: string, raw: unknown): number {
   if (!isPlainObject(raw)) {
@@ -119,7 +113,12 @@ export function parseCostAnomalyPolicy(raw: unknown): CostAnomalyPolicy {
   if (!isPlainObject(section)) throw new CostAnomalyPolicyError("policy.yaml: 'costAnomaly' must be a mapping.");
   const multiplier = numberRow("costAnomaly.multiplier", section.multiplier);
   const minSamples = numberRow("costAnomaly.minSamples", section.minSamples);
-  return { multiplier, minSamples };
+  if (!Object.hasOwn(section, "triageMinCostUsd")) return { multiplier, minSamples };
+  const triageMinCostUsd = numberRow("costAnomaly.triageMinCostUsd", section.triageMinCostUsd);
+  if (triageMinCostUsd <= 0) {
+    throw new CostAnomalyPolicyError("policy.yaml: 'costAnomaly.triageMinCostUsd.value' must be positive.");
+  }
+  return { multiplier, minSamples, triageMinCostUsd };
 }
 
 /** Load+validate `costAnomaly` off a `plan/policy.yaml` file at `policyYamlPath`. */
@@ -239,8 +238,9 @@ export function detectCostAnomalies(
     const med = median(rs.map((r) => r.costUsd));
     const excluded = excludedByClass.get(taskClass) ?? 0;
     const unpriced = unpricedByClass.get(taskClass) ?? 0;
+    const minCostUsd = taskClass === "triage" ? policy.triageMinCostUsd : undefined;
     for (const r of rs) {
-      if (r.costUsd > med * policy.multiplier) {
+      if (r.costUsd > med * policy.multiplier && (minCostUsd === undefined || r.costUsd >= minCostUsd)) {
         out.push({
           runId: r.runId,
           taskId: r.taskId,

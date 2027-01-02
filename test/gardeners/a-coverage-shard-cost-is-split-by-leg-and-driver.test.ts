@@ -1,10 +1,11 @@
 import assert from "node:assert/strict";
+import { join } from "node:path";
 import { test } from "node:test";
 import * as friction from "#src/lib/ci-friction-gardener.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { measureGateFireRates } from "#src/lib/gate-fire-rate.js";
 import type { LedgerRecord } from "#src/lib/retro.js";
-import { selectorShadowFlakeEvidence, selectorShadowFlakeLedger } from "#src/lib/selector-shadow-gardener.js";
+import { readCoverageShardLogsAsync, readSelectorShadowRunsAsync, selectorShadowFlakeEvidence, selectorShadowFlakeLedger } from "#src/lib/selector-shadow-gardener.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
 const { CI_FRICTION_HALF_LIFE_MS, ciCoverageShardBreakdown, ciCoverageShardLeg, ciFailureLedgerEntry,
@@ -85,6 +86,60 @@ test("the coverage-shard breakdown prices a flake-retried leg's retry apart from
   const [unnamedJobs] = ciCoverageShardBreakdown(priceCiFrictionCauses(rounds, legacy), rounds, legacy);
   assert.equal(unnamedJobs?.legs[0]?.minutes, 20);
   assert.equal(unnamedJobs?.legs[0]?.retry, "UNKNOWN");
+});
+
+test("W1-T20714 criterion 1: selector-shadow evidence carries an unparsed failure class into the ledger", async (t) => {
+  const { dir } = ownedFixtureDir(t, "selector-shadow-classified-retry");
+  const headline = "2026-12-21T10:00:00.000Z FLAKE-RETRY: first attempt failed (unparsed-failure-class: missing-test-summary)";
+  const log = await readCoverageShardLogsAsync("acme", "repo", 700, {
+    readJson: async () => ({ total_count: 1, jobs: [{ id: 701, name: "coverage-shard (1/1)", status: "completed", conclusion: "success" }] }),
+    readText: async () => [
+      "AFFECTED-SUITES-SHADOW: " + JSON.stringify({ fullRun: true, floorSize: 1, failures: [] }),
+      headline,
+      "FLAKE-RETRY-FILES: retrying 1 failed file(s) uninstrumented — test/something.test.ts",
+      "FLAKE-RETRY-RECOVERED: every retried file passed",
+    ].join("\n"),
+  });
+  assert.ok(log.includes(headline), "the job-log reader retains the classified headline");
+  const flakes = selectorShadowFlakeEvidence(log);
+  assert.deepEqual(flakes, [{ shard: 1, file: "test/something.test.ts", retryOutcome: "recovered", failureClass: "missing-test-summary" }]);
+  const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
+  const runs = await readSelectorShadowRunsAsync("acme", "repo", 1, {
+    clock: fixedClock(now), cachePath: join(dir, "logs.json"), readLog: async () => log,
+    readJson: async () => ({ workflow_runs: [{ id: 700, head_sha: head, created_at: at, status: "completed", conclusion: "success" }] }),
+    onFlakes: selectorShadowFlakeLedger((step, extra) => rows.push({ step, extra })),
+  });
+  assert.ok(runs[0]!.log.includes(headline), "the cached-run reader retains the classified headline");
+  assert.deepEqual(rows, [{ step: "test.flake_retry", extra: {
+    file: "test/something.test.ts", headline: "recovered on retry", ci_run_id: 700, shard: 1,
+    source: "selector-shadow", retry_outcome: "recovered", head_sha: head, ci_run_created_at: at,
+    failure_class: "missing-test-summary",
+  } }]);
+});
+
+test("W1-T20714 criterion 2: selector-shadow evidence still parses legacy em-dash retry headlines", () => {
+  for (const label of ["a test, another test", '["a test, with a comma","another test"]', "(no test name parsed from output)"]) {
+    for (const failed of [false, true]) {
+      const log = [
+        `coverage-shard (2/16)\tSELECTOR-SHADOW-JOB: conclusion=${failed ? "failure" : "success"}`,
+        "coverage-shard (2/16)\tFLAKE-RETRY: first attempt failed — " + label,
+        "coverage-shard (2/16)\tFLAKE-RETRY-FILES: retrying 1 failed file(s) uninstrumented — test/something.test.ts",
+        failed ? "coverage-shard (2/16)\tFLAKE-RETRY: retry ALSO failed — failed again"
+          : "coverage-shard (2/16)\tFLAKE-RETRY-RECOVERED: every retried file passed",
+      ].join("\n");
+      const titles = failed ? ["failed again"] : label.startsWith("[") ? ["a test, with a comma", "another test"]
+        : label.startsWith("(") ? undefined : ["a test", "another test"];
+      const retryOutcome = failed ? "also_failed" : "recovered";
+      const flakes = selectorShadowFlakeEvidence(log);
+      assert.deepEqual(flakes, [{ shard: 2, file: "test/something.test.ts", retryOutcome, ...(titles ? { titles } : {}) }]);
+      const rows: Array<{ step: string; extra?: Record<string, unknown> }> = [];
+      selectorShadowFlakeLedger((step, extra) => rows.push({ step, extra }))(700, flakes);
+      assert.deepEqual(rows, [{ step: "test.flake_retry", extra: {
+        file: "test/something.test.ts", headline: failed ? "retry also failed" : "recovered on retry",
+        ci_run_id: 700, shard: 2, source: "selector-shadow", retry_outcome: retryOutcome, ...(titles ? { titles } : {}),
+      } }]);
+    }
+  }
 });
 
 test("the coverage-shard breakdown reports an absent cache restore record as unknown, never cold", () => {

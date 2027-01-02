@@ -73,7 +73,7 @@ import { assertCleanBoot, type BootAssertion } from "./env.js";
 import { classifyFailure } from "./classify.js";
 import { overdueRestartHold } from "./overdue-restart-hold.js";
 import { changesInstallInputs, coalesceFreshnessRestart, decideFreshnessRestart, DEFAULT_RESTART_BOUND_CAPS, freshnessAdvanceWorth, freshnessHandover, HANDOVER_DRAINED_BUSY_REASONS, DEPLOY_RESTART_RATE_CEILING_MS, deriveRestartBounds, DEPLOY_RESTART_SCORE_THRESHOLD, EXPEDITE_RELEASE, FRESHNESS_COALESCE_WINDOW_MS, FRESHNESS_DECISION_STEP, FRESHNESS_LIKELY_FRACTION, FRESHNESS_MAX_DRAIN_WAIT_MS, FRESHNESS_MIN_LIFETIME_MS, freshnessMinLifetimeForStall, INSTALL_INPUTS_RELEASE, LOOP_STALL_RELEASE, measuredRestarts, MIN_LIFETIME_HOLD, pendingExpedite, timeToLikelyFreshnessRestart, type DeployRestartPressureState, type DeployWorthChange, type RestartBoundCaps, type RestartBounds } from "./deploy-judge.js";
-import { EXTERNAL_DATA_VERDICT, INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
+import { INITIAL_RETRY_STATE, reasonAboutBlock, type RetryState } from "./block-reason.js";
 import {
   runnableCandidates,
   runnableCandidateIds,
@@ -144,6 +144,9 @@ import { recycleLetsBuildsStay } from "./recycle-yield.js";
 import { isRecyclePauseDetail } from "./fleet-control.js";
 import { buildDefaultHeadroomPolicy, resolveHeadroomLimitPct, RESET_UNKNOWN, UNREADABLE_DEGRADED_LIMIT, UnreadableUsageEpisode } from "./headroom.js";
 import type { HeadroomPolicy, UsageSnapshot } from "./headroom.js";
+import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
+import { capacityReadingMaxAge, rememberCapacityReading, type CapacityReading } from "./worker.js";
+import { claudeCapacityFromUsage } from "./worker-provider.js";
 // Type-only: daemon-health.ts imports a value from here; a value edge would cycle (W1-T372). This module never shells GitHub itself.
 import type { GhRateLimitBuckets } from "./daemon-health.js";
 import type {
@@ -533,7 +536,7 @@ export function settledSweepDurations(rawLines: readonly string[]): number[] {
 /** Default minimum gap between two full passes started by the in-flight ticker's retrigger; it never throttles the once-per-iteration call. Without a
  * retrigger a 38.5-minute phase got one full pass (W1-T1272). Trap: this interval is itself a route into a concurrent pass that the wall-clock bound does
  * not cover, so {@link SweepLiveness} excludes the duplicate (W1-T2582). Forensics: docs/forensics/daemon.md. */
-export const DEFAULT_SWEEP_RETRIGGER_INTERVAL_MS = 20 * 60_000;
+const DEFAULT_SWEEP_RETRIGGER_INTERVAL_MS = 20 * 60_000;
 
 /** BACKSTOP: no-history fallback (W1-T5761); measured run lengths govern later phases (W1-T7697). */
 export const DISPATCH_PHASE_REFILL_BOUND_MS = 20 * 60_000;
@@ -3658,7 +3661,7 @@ interface InFlightTickerOwner {
   active: boolean;
   generation: number;
   phase: "dispatch" | "retro" | "sweep";
-  headroomSampler?: { lastSampleMs: number; clock: Clock; policy: HeadroomPolicy; enforced: boolean; unreadable: UnreadableUsageEpisode };
+  headroomSampler?: HeadroomSampler;
   /** Read per tick, so a dispatch taking over a background sweep's runner also takes its retrigger (W1-T4998). */
   sweepRetrigger?: SweepRetrigger;
   onTick?: SweepRetrigger["onDispatchTick"];
@@ -3771,6 +3774,16 @@ function heldLightPassFields(passes: readonly RunningLightPass[], nowMs: number)
 /** BACKSTOP: refresh account headroom after 300s; policy data (rule 2). Sampling only after dispatch coupled staleness to spend: one 58-minute gap exhausted
  * an account from 30% used (2026-09-01). Reuses the disk-headroom ticker. Forensics: docs/forensics/daemon.md. */
 export const HEADROOM_SAMPLE_MAX_AGE_MS = 300_000;
+
+interface HeadroomSampler {
+  lastSampleMs: number;
+  clock: Clock;
+  policy: HeadroomPolicy;
+  enforced: boolean;
+  unreadable: UnreadableUsageEpisode;
+  due(nowMs: number): boolean;
+  record(snap: UsageSnapshot | undefined, at: number): void;
+}
 
 const nearLimitHeapObservers = new WeakMap<DaemonDeps, (surface: string) => NearLimitSample | undefined>();
 
@@ -3906,7 +3919,7 @@ function startInFlightTicker(
   diskHeadroomLatch: { escalated: boolean },
   sweepRetrigger?: SweepRetrigger,
   // Last account-headroom sample's wall clock, shared with the main loop to avoid double reads. Optional, trailing (W1-T2565).
-  headroomSampler?: { lastSampleMs: number; clock: Clock; policy: HeadroomPolicy; enforced: boolean; unreadable: UnreadableUsageEpisode },
+  headroomSampler?: HeadroomSampler,
 ): { stop: () => Promise<void> } {
   const onTick = phase === "dispatch" ? sweepRetrigger?.onDispatchTick : undefined;
   const lanesInFlight = phase === "dispatch" ? sweepRetrigger?.lanesInFlight : undefined;
@@ -4060,7 +4073,7 @@ function startInFlightTicker(
           // W1-T2565: sample stale headroom after liveness. Only the main loop can decide to idle.
           if (owner.headroomSampler && deps.readUsage) {
             const nowMs = owner.headroomSampler.clock.now();
-            if (nowMs - owner.headroomSampler.lastSampleMs >= HEADROOM_SAMPLE_MAX_AGE_MS) {
+            if (owner.headroomSampler.due(nowMs)) {
               owner.headroomSampler.lastSampleMs = nowMs;
               const sampler = owner.headroomSampler;
               const readUsage = deps.readUsage;
@@ -4072,6 +4085,7 @@ function startInFlightTicker(
               await turn(steps.start("usage_read", sampler, async () => {
                 try {
                   const snap = await readUsage((stage, reason) => { reports.push(`${stage}: ${reason}`); });
+                  sampler.record(snap, nowMs);
                   if (snap) sampler.unreadable.readable(nowMs);
                   else unavailable();
                   const reading = snap ? resolveHeadroomWindows(snap, new Date(nowMs), sampler.policy)[0] : undefined;
@@ -4089,6 +4103,7 @@ function startInFlightTicker(
                     });
                   }
                 } catch (e) {
+                  sampler.record(undefined, nowMs);
                   reports.push(`read threw: ${String((e as Error)?.message ?? e)}`);
                   unavailable();
                   // Skip unreadable samples here. Only main-loop reads can trigger degraded mode.
@@ -4278,7 +4293,7 @@ async function runGatedSweep(
   log: (step: string, extra?: Record<string, unknown>) => void,
   diskHeadroomLatch: { escalated: boolean },
   // W1-T2565: share the sampler with long passes, which can exhaust account headroom before the next tick.
-  headroomSampler: { lastSampleMs: number; clock: Clock; policy: HeadroomPolicy; enforced: boolean; unreadable: UnreadableUsageEpisode } | undefined,
+  headroomSampler: HeadroomSampler | undefined,
   liveness: SweepLiveness | undefined,
   exitPrepared: () => boolean,
   // W1-T5804: a pass run for a recycle PAUSE holds worker admission on the live STOP/PAUSE read even with `deps.workerAdmissionHold` unwired.
@@ -6374,8 +6389,29 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   } });
   if (sreFallbackRoot) sweepLiveness.conflictGarden = (stateDir, ports) =>
     conflictGardenPass(stateDir, { ...ports, stopped: tier => conflictGovernorState.stopped.has(tier) });
-  // W1-T2565: the loop and tickers share the last sample time to avoid duplicate reads. Zero makes the first sample immediate.
-  const headroomSampler = { lastSampleMs: 0, clock: daemonClock, policy: headroomPolicy, enforced: headroomEnabled, unreadable: new UnreadableUsageEpisode() };
+  // The loop and tickers share sample state to avoid duplicate reads. Zero makes the first sample immediate.
+  const headroomReadings: CapacityReading[] = [];
+  const routingConfig = !headroomEnabled && deps.readUsage && deps.fleetLane ? loadConfig() : undefined;
+  const headroomSampler: HeadroomSampler = {
+    lastSampleMs: 0, clock: daemonClock, policy: headroomPolicy, enforced: headroomEnabled, unreadable: new UnreadableUsageEpisode(),
+    due(nowMs) {
+      const maxAgeMs = headroomEnabled || headroomReadings.length < 2 ? HEADROOM_SAMPLE_MAX_AGE_MS
+        : capacityReadingMaxAge(headroomReadings, routingConfig
+          ? resolveProviderRoutingPolicy(routingConfig.root, routingConfig, { now: () => nowMs }).reservePercent
+          : 5, HEADROOM_SAMPLE_MAX_AGE_MS).maxAgeMs;
+      return nowMs - this.lastSampleMs >= maxAgeMs;
+    },
+    record(snap, at) {
+      if (headroomEnabled) return;
+      const value = claudeCapacityFromUsage(snap);
+      for (const window of value.windows) {
+        if (typeof window.resetsAt !== "string") continue;
+        const instant = parseResetInstant(window.resetsAt, fixedClock(at).date());
+        if (instant) window.resetsAt = formatResetInstant(instant);
+      }
+      rememberCapacityReading(headroomReadings, { at, value });
+    },
+  };
   const unreadableDegradedLimit = opts.unreadableDegradedLimit ?? DEFAULT_UNREADABLE_DEGRADED_LIMIT;
   const parkCeilingMs = opts.headroomParkCeilingMs ?? HEADROOM_PARK_CEILING_MS;
   // Only waits that can run the gated full pass consume wake events (W1-T2568). Idle sleeps label the liveness cursor (W1-T15983).
@@ -10137,12 +10173,13 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     };
 
     // Headroom holds spawns in process to avoid a supervisor loop. Per-tick reads see resets. With enforcement off, use the sampler cadence (W1-T13837).
-    if (deps.readUsage && (headroomEnabled || daemonClock.now() - headroomSampler.lastSampleMs >= HEADROOM_SAMPLE_MAX_AGE_MS)) {
-      // W1-T2565: stamp the sampler even on an unreadable attempt so the next ticker waits the full interval.
-      headroomSampler.lastSampleMs = daemonClock.now();
+    if (deps.readUsage && (headroomEnabled || headroomSampler.due(daemonClock.now()))) {
+      // Stamp unreadable attempts too, so the next ticker waits out the full sampling bound (W1-T2565).
+      const sampledAt = headroomSampler.lastSampleMs = daemonClock.now();
       cycleStage("read_usage");
       const usageReports: string[] = [];
       const snap = await held("read_usage", deps.readUsage((stage, reason) => { usageReports.push(`${stage}: ${reason}`); }));
+      headroomSampler.record(snap, sampledAt);
       cycleStage("headroom");
       if (snap) {
         headroomSampler.unreadable.readable(daemonClock.now());
@@ -10564,18 +10601,23 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
 
     // W1-T4077: console PR actions are read by `startPrActionPump` on its own detached timer, so a long iteration neither delays nor holds a nudge.
 
-    // W1-T8676: every release the latch projects leaves its row, once per blocking run.
-    const independentBlockReleasesThisPass = tickTiming.probe("independentBlockReleases", () => deps.independentBlockReleases?.()) ?? new Map<string, IndependentBlockRelease>();
-    for (const [taskId, release] of independentBlockReleasesThisPass) {
-      if (release.receiptRecorded || ledgeredIndependentBlockReleases.has(release.blockingRunId)) continue;
-      ledgeredIndependentBlockReleases.add(release.blockingRunId);
-      log(INDEPENDENT_BLOCK_RELEASED_STEP, {
-        task_id: taskId, blocking_run_id: release.blockingRunId, blocked_at: release.blockedAt, evidence: release.evidence,
-        evidence_at: release.recoveredAt ?? release.mergedAt ?? null, latch_count: release.latchCount, backoff_ms: release.backoffMs,
-        ...(release.mergedTaskId ? { merged_task_id: release.mergedTaskId } : {}),
-        ...(release.provider ? { provider: release.provider, recovered_task_id: release.recoveredTaskId, recovered_step: release.recoveredStep } : {}),
-      });
-    }
+    // W1-T8676: every release the latch projects leaves its row, once per blocking run. W1-T20721: read again at each selection, because the
+    // first one after a start can run before the ops catalog loads, and a lane refill outlives the tick by hours.
+    const readIndependentBlockReleases = (timing: typeof tickTiming, record = true): ReadonlyMap<string, IndependentBlockRelease> => {
+      const releases = timing.probe("independentBlockReleases", () => deps.independentBlockReleases?.()) ?? new Map<string, IndependentBlockRelease>();
+      for (const [taskId, release] of record ? releases : []) {
+        if (release.receiptRecorded || ledgeredIndependentBlockReleases.has(release.blockingRunId)) continue;
+        ledgeredIndependentBlockReleases.add(release.blockingRunId);
+        log(INDEPENDENT_BLOCK_RELEASED_STEP, {
+          task_id: taskId, blocking_run_id: release.blockingRunId, blocked_at: release.blockedAt, evidence: release.evidence,
+          evidence_at: release.recoveredAt ?? release.mergedAt ?? null, latch_count: release.latchCount, backoff_ms: release.backoffMs,
+          ...(release.mergedTaskId ? { merged_task_id: release.mergedTaskId } : {}),
+          ...(release.provider ? { provider: release.provider, recovered_task_id: release.recoveredTaskId, recovered_step: release.recoveredStep } : {}),
+        });
+      }
+      return releases;
+    };
+    let independentBlockReleasesThisPass = readIndependentBlockReleases(tickTiming);
     // W1-T19216: a finished build whose files were granted, or whose refused proof was corrected, already won its lane once. It
     // goes on ahead of fresh starts, as a yielded build does; at its ordinary place six such builds had waited 5 to 24 hours.
     const resumeFirst = (): Set<string> => new Set([...resumableHandoffs.keys(), ...[...independentBlockReleasesThisPass]
@@ -10640,6 +10682,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       planForBatch = catalogPlan;
       isMerged = mergedForCatalog;
       opsDispatchObservation = observation;
+      independentBlockReleasesThisPass = readIndependentBlockReleases(tickTiming);
       if (noStart?.tick) {
         noStart.tick.plan = planForBatch;
         noStart.tick.isMerged = isMerged;
@@ -10779,14 +10822,11 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       onLifetimePressure: (t) => lifetimePressureTasks.set(t.id, t),
       isIndependentFailureBlocked: (taskId) => {
         if (deps.categorizedRefusalRejoinFor?.(taskId)) independentFailureBlocksThisRun.delete(taskId);
-        // W1-T8676: a worker-error hold defers to the ledger's provider release, so this process cannot outlast it.
+        // The ledger decides when a hold ends, whatever the evidence; this process keeps none past a release that names the same run
+        // (W1-T8676, W1-T18393, W1-T18537, W1-T18774, W1-T18880, W1-T20721). A provider's recovery also frees a hold whose run is unknown.
         const release = independentBlockReleasesThisPass.get(taskId);
-        if (release?.evidence === "provider_recovered") independentFailureBlocksThisRun.delete(taskId);
-        // Clear the matching run's hold when the ledger records release for data, scope, proof or quiet time (W1-T18393, W1-T18537, W1-T18774, W1-T18880).
         const hold = independentFailureBlocksThisRun.get(taskId);
-        if ((hold?.verdict === EXTERNAL_DATA_VERDICT || release?.evidence === "scope_granted" || release?.evidence === "proof_corrected" ||
-            release?.evidence === "waited_alone") &&
-          hold?.runId !== undefined && release?.blockingRunId === hold.runId) {
+        if (release?.evidence === "provider_recovered" || (hold?.runId !== undefined && release?.blockingRunId === hold.runId)) {
           independentFailureBlocksThisRun.delete(taskId);
         }
         const environmentalAt = environmentalBlocksThisRun.get(taskId);
@@ -11608,8 +11648,12 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       if (phaseBound && grow && growHeldFor.get(lane) === phaseBound) return undefined;
       // Own the park before awaiting its measurement: a sibling can finish while the read is in flight.
       const phaseBoundWaitingOn = [...inFlightTasks].map((t) => t.id);
+      let phaseBoundParkActive = true;
       const phaseBoundPark = parkAtPhaseBound && !grow
-        ? new Promise<Task | undefined>((wake) => parkedLanes.push({ lane, finished: finished!, wake })) : undefined;
+        ? new Promise<Task | undefined>((wake) => parkedLanes.push({ lane, finished: finished!, wake: (next) => {
+          phaseBoundParkActive = false;
+          wake(next);
+        } })) : undefined;
       if (phaseBoundPark) laneParkedFor.delete(lane);
       const finishPhaseBound = (waiting: Record<string, unknown>): Task | undefined | Promise<Task | undefined> => {
         timing.write();
@@ -11618,6 +11662,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
           return holdGrow(lane, phaseBound!, fields);
         }
         if (phaseBoundPark) {
+          if (!phaseBoundParkActive) return phaseBoundPark;
           log("dispatch.lane_parked", { lane, finished_task: finished!.id, reason: phaseBound, ...fields,
             waiting_on: phaseBoundWaitingOn });
           sampleLaneChange();
@@ -11754,6 +11799,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
             lazyClosedUnmerged(closedRows === undefined ? undefined : () => closedRows),
           );
           const limit = budget > occupiedPoolLanes() ? laneCount : 0;
+          independentBlockReleasesThisPass = readIndependentBlockReleases(timing, !measuringPhaseBound);
           const candidateOpts = { ...refillDispatchOpts };
           // Selection callbacks can route work or escalate; a measurement only reads eligibility.
           if (measuringPhaseBound) for (const key of Object.keys(candidateOpts) as Array<keyof NextRunnableOpts>) {

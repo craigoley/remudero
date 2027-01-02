@@ -2631,6 +2631,8 @@ export interface TestSlotLease {
   executionAllowed?: boolean;
   concurrency: number;
   waitedMs: number;
+  /** What a static stage's wait was for; absent for a slot's own wait. */
+  waitedOn?: StaticWaitCauses;
   /** One line for the step detail: the run says whether it waited, and on whom. */
   note: string;
   /** Only a positively identified real descendant may borrow this owner; absent for unslotted runs. */
@@ -3884,11 +3886,20 @@ export interface StaticAdmission {
   outcome: "admitted" | "inherited" | "open" | "wait_bound_exceeded" | "exceeds_host_memory" | "slot";
   executionAllowed: boolean;
   waitedMs: number;
+  /** Absent when it did not wait. */
+  waitedOn?: StaticWaitCauses;
   note: string;
   /** Names this admission's slot directory to a child, so a nested static stage finds the record that covers it. */
   childEnvironment?: Record<string, string>;
   release(): void;
 }
+
+/**
+ * What a static stage's wait was for, in milliseconds per cause. Each poll counts toward the first cause that holds the
+ * stage back: `memory`, no room for its own peak; `suites`, room for it but not beside running test suites; `checks`, not
+ * beside other static stages; `cpu`, the memory fits and the CPU shed tier holds it.
+ */
+export type StaticWaitCauses = Partial<Record<"memory" | "suites" | "checks" | "cpu", number>>;
 
 /** One peak a static admission's scan counted: a slot's, or a static record's with when (if ever) it was admitted. */
 interface CountedPeak { bytes: number; slot: boolean; admittedAtMs?: number; name: string; ownerNonce?: string }
@@ -3949,7 +3960,7 @@ export class StaticPlace {
     const held = this.held;
     if (held === undefined || held.memoryBytes < memoryBytes) { this.release(); return undefined; }
     this.held = undefined;
-    return { ...held.admission, waitedMs: 0 };
+    return { ...held.admission, waitedMs: 0, waitedOn: undefined };
   }
 
   /** Keep what an ended stage held, for the next in line. */
@@ -4319,6 +4330,7 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
     return seen;
   };
   let announced = false;
+  const waitedOn: StaticWaitCauses = {};
   const memoryTotal = (opts.memoryTotal ?? (() => readMemoryTotal(undefined, opts.platform ?? process.platform)))();
   for (;;) {
     const seen = scan();
@@ -4337,6 +4349,7 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
       }
       if (announced) log(JSON.stringify({ step: "test_slot.static_admitted", label, outcome, waitedMs: waited() }));
       return { outcome, executionAllowed: true, waitedMs: waited(), release, note: `${why}${unrecorded ?? ""}`,
+        ...(Object.keys(waitedOn).length === 0 ? {} : { waitedOn }),
         ...(unrecorded ? {} : { childEnvironment: { [TEST_SLOT_DIR_ENV]: dir,
           NODE_COMPILE_CACHE: join(dir, "node-compile-cache") } }) };
     };
@@ -4386,6 +4399,11 @@ function* staticAdmission(label: string, opts: Omit<TestSlotOptions, "sleep"> & 
       log(JSON.stringify({ step: "test_slot.static_waiting", label, heldBy, headroomMiB: mib(headroom ?? 0), needMiB: mib(need), holders: seen.holders,
         ...(projected === undefined ? {} : { projectedMiB: mib(projected), projectedNeedMiB: mib(projectedNeed) }), ...cpuFields }));
     }
+    const room = Math.min(headroom ?? 0, projected === undefined ? Infinity : Math.max(projected, startRoom ?? -Infinity));
+    const suites = seen.counted.reduce((sum, held) => sum + (!held.slot ? 0 : projected === undefined ? held.bytes : slotCharge(held)), 0);
+    const cause = fits ? "cpu" : room < opts.memoryBytes ? "memory" : room < opts.memoryBytes + suites ? "suites" : "checks";
+    const from = clock.now();
     yield Math.min(pollMs, Math.max(0, waitBoundMs - waited()));
+    waitedOn[cause] = (waitedOn[cause] ?? 0) + clock.now() - from;
   }
 }

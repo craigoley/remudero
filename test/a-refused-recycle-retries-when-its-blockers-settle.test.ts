@@ -366,7 +366,7 @@ test("W1-T8138: the shipped deps read a lock blocker's settling off the lock and
     sleep: () => {},
     execFile: (_cmd, args) => {
       calls.push(args);
-      return args.join(" ").includes("ps -o etimes= -p 77") ? "\ndone\n" : "1000\ndone\n";
+      return args.includes("rmd_blocker_pid=77") ? "\ndone\n" : "1000\ndone\n";
     },
   });
   const record: DrainRefusalRecord = { atMs: NOW, toHead: HEAD, blockers: [LOCK] };
@@ -446,7 +446,7 @@ test("W1-T8138: the shipped backend derives its wait from the ledger and passes 
     JSON.stringify({ pid: 1, run_id: "run-9001", host: "h", startedAt: new Date(Date.now() - 600_000).toISOString() }),
   );
   const rows: Array<{ step: string; data: Record<string, unknown> }> = [];
-  const execs: Array<{ cmd: string; args: string[] }> = [];
+  const execs: Array<{ cmd: string; args: string[]; wait?: string }> = [];
   const deps = realDeployDeps({
     installPath: root,
     stateRoot: root,
@@ -457,8 +457,8 @@ test("W1-T8138: the shipped backend derives its wait from the ledger and passes 
     ledgerPath: ledger,
     log: (step, data) => rows.push({ step, data: data ?? {} }),
     sleep: () => {},
-    execFile: (cmd, args) => {
-      execs.push({ cmd, args });
+    execFile: (cmd, args, options) => {
+      execs.push({ cmd, args, wait: options?.env.RMD_RECYCLE_WAIT_S });
       return "";
     },
   });
@@ -467,15 +467,14 @@ test("W1-T8138: the shipped backend derives its wait from the ledger and passes 
   const derived = rows.find((r) => r.step === "deploy.recycle_wait_derived");
   assert.equal(derived?.data.source, "observed");
   assert.equal(derived?.data.samples, 20);
-  const call = execs.find((e) => e.cmd === "bash" && e.args[0] === "-c")!;
-  assert.match(call.args[1]!, /RMD_RECYCLE_WAIT_S:-\$1/, "an operator's own RMD_RECYCLE_WAIT_S wins over the derived default");
-  assert.match(call.args[3]!, /^\d+$/, "the derived wait is passed as an argument");
-  assert.equal(call.args[4], join(root, "deploy", "recycle-container.sh"));
+  const call = execs.find(e => e.cmd === "bash")!;
+  assert.deepEqual(call.args, [join(root, "deploy", "recycle-container.sh")]);
+  assert.equal(call.wait, process.env.RMD_RECYCLE_WAIT_S || String(derived?.data.wait_s));
   // No history: the script keeps its labelled fallback, so no override is passed.
   writeFileSync(ledger, "");
   execs.length = 0;
   backend.restart();
-  assert.equal(execs.some((e) => e.args[0] === "-c"), false);
+  assert.equal(execs.at(-1)?.wait, process.env.RMD_RECYCLE_WAIT_S);
   assert.equal(execs.at(-1)?.args[0], join(root, "deploy", "recycle-container.sh"));
   assert.equal(rows.filter((r) => r.step === "deploy.recycle_wait_derived").at(-1)?.data.source, "no_history_fallback");
   // An unreadable ledger is reported, and the fallback applies.

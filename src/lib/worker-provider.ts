@@ -80,7 +80,7 @@ import {
   recordTypecheckPeak, seedFromCanonical, takeTypecheckObservation, TYPECHECK_BUILDINFO_NAME,
   typecheckEnv, typecheckPeakBytes, watchTypecheckReuse, type TypecheckObservation, type TypecheckPeakRow,
 } from "./typecheck-buildinfo.js";
-import { acquireTestSlotAsync, admitStaticWorkAsync, defaultTestSlots, readHostLoad, readMemoryHeadroom, testRunConcurrency, TEST_SLOT_DIR_ENV, TEST_SLOTS_ENV } from "./test-slot.js";
+import { acquireTestSlotAsync, admitStaticWorkAsync, defaultTestSlots, readHostLoad, readMemoryHeadroom, testRunConcurrency, TEST_SLOT_DIR_ENV, TEST_SLOTS_ENV, type StaticWaitCauses } from "./test-slot.js";
 import { selectFromRoutingPool, type RoutingPoolDecision, type RoutingPoolRequest, type RoutingPoolSnapshot } from "./model-pool.js";
 import {
   spawnDetachedGroup,
@@ -3959,21 +3959,14 @@ function hasGitMarkerAtOrAbove(cwd: string): boolean {
   return false;
 }
 
-/**
- * The `project_doc_max_bytes` the Codex spawn pins (W1-T3135). KIND: BACKSTOP (W1-T1266) — the
- * PRIMARY CONTROL on this lane's doctrine size is the CLAUDE.md budget ratchet
- * (`scripts/claude-md-budget-baseline.json`'s `capBytes`), and this ceiling binds only if that
- * control is breached. Codex's own default, 32768, sits BELOW that cap and truncates silently, so
- * this must stay above it; the test asserts it against the baseline file rather than a second
- * hand-typed number, making a raised doc budget fail loudly instead of cutting doctrine.
- */
+/** W1-T3135: project_doc_max_bytes. KIND: BACKSTOP (W1-T1266); PRIMARY CONTROL is the CLAUDE.md
+ * budget ratchet (scripts/claude-md-budget-baseline.json capBytes). Codex defaults to 32768,
+ * silently truncating below that budget. The test compares this ceiling with the baseline so
+ * a raised budget fails instead of losing doctrine. */
 export const CODEX_PROJECT_DOC_MAX_BYTES = 65536;
 
-/**
- * The nudge every Codex worker prompt opens with (W1-T3135/W1-T3267). It names the maintained source, not
- * the generated index, and stays despite `project_doc_fallback_filenames`: a worker told what it was
- * given reads it as doctrine rather than as background.
- */
+/** W1-T3135/W1-T3267: name the maintained doctrine source despite project_doc_fallback_filenames,
+ * so workers treat the loaded document as instructions rather than background. */
 export const CODEX_DOCTRINE_PRELUDE =
   "Before acting, read and follow the repository instruction files present in the checkout, starting with CLAUDE.md — this repository's standing instructions, which are also loaded as your project doc.\n\n";
 
@@ -3989,17 +3982,10 @@ interface WorkerPreToolUseHook {
   hooks: WorkerCommandHook[];
 }
 
-/**
- * Translate the already-validated worker settings' PreToolUse hooks into Codex's inline TOML
- * profile. Claude consumes the JSON file directly; Codex has no settings-file flag, so omitting
- * this translation silently dropped the repository's deterministic deny floor while preserving
- * the same GitHub credential and network access.
- *
- * Fail closed on an unreadable hook shape. A worker policy without its floor is not a weaker but
- * acceptable profile: it is a different authority boundary.
- *
- * A judge may pass the committed template, whose hooks directory is a placeholder: it is the `hooks/` beside `settings/`.
- */
+/** Translate validated PreToolUse JSON hooks to Codex inline TOML; Codex has no settings-file flag.
+ * Omitting this lost the deterministic deny floor while retaining GitHub credentials and network access.
+ * Fail closed on unreadable hooks: the floor defines the authority boundary.
+ * Judges may use the committed template; its placeholder resolves to hooks/ beside settings/. */
 export function codexPreToolUseProfile(settingsFile: string): string[] {
   const settings = validateWorkerSettingsFile(settingsFile);
   const configured = (settings.hooks as { PreToolUse?: unknown } | undefined)?.PreToolUse;
@@ -4064,11 +4050,8 @@ function codexCanResume(args: CodexSpawnArgs): boolean {
   return codexReadOnly(args) || args.sandboxIntent === "disposable-review";
 }
 
-/**
- * W1-T6148 — WHO COMMITS A CODEX WRITER'S EDITS. The worker cannot (no gitdir write), so: its CALLER when
- * the caller told it the harness owns git (a shell-less bound, or a declared cash surface — the coherence
- * rule run-task.ts holds), else this module, after the run, through the host git leaf.
- */
+/** W1-T6148: writers cannot write the gitdir. The caller commits when its prompt claims ownership
+ * (shell-less or declared cash surface, per run-task.ts); otherwise this module uses the host git leaf. */
 export function codexHarnessCommits(args: Pick<CodexSpawnArgs, "sandboxIntent" | "tools" | "cashTools">): boolean {
   if (args.sandboxIntent === "disposable-review" || codexReadOnly(args as CodexSpawnArgs)) return false;
   const shellLess = Array.isArray(args.tools) && !args.tools.includes("Bash");
@@ -4129,12 +4112,9 @@ export function commitCodexWriterEdits(cwd: string, text: string, declaredFiles:
   }
 }
 
-/**
- * A Codex WRITER's grant to the host-wide test slot (src/lib/typecheck-run.ts). Without it the model's own
- * `npm run typecheck` resolves no {@link TEST_SLOT_DIR_ENV} and falls to a sandbox-local directory that
- * serialises against nothing. Grants the ONE directory (lock records only, no credential, no git config)
- * and names it, plus the slot count. Nothing outside the fleet (unset) or inside a test process.
- */
+/** Grant writers the host test slot directory and count (src/lib/typecheck-run.ts), avoiding a
+ * sandbox-local lock that serialises nothing. The directory holds only locks, never credentials
+ * or git config. No grant outside the fleet or inside tests. */
 export function codexTestSlotArgs(env: NodeJS.ProcessEnv = process.env): string[] {
   const dir = env[TEST_SLOT_DIR_ENV];
   if (!dir || env.NODE_TEST_CONTEXT) return [];
@@ -4149,23 +4129,15 @@ interface PrivateRegistryCodexProfile {
   overrides: readonly string[];
 }
 
-/**
- * W1-T11437: the TOML inline table a Codex permission profile's `network.domains` takes, built from the
- * SAME list the Claude sandbox's `allowedDomains` is pinned to (settings.ts `ALLOWED_NETWORK_DOMAINS`), so
- * both providers egress through one allowlist. Codex's `network_proxy` refuses every unlisted host with a
- * 403 CONNECT. Legacy `sandbox_workspace_write.network_access` cannot carry an allowlist at all: it is
- * either open egress or, with the proxy on, no egress.
- */
+/** W1-T11437: network.domains shares settings.ts ALLOWED_NETWORK_DOMAINS with Claude.
+ * The proxy returns 403 CONNECT for unlisted hosts; legacy network_access offers only open or no egress. */
 export function codexNetworkDomains(domains: readonly string[] = ALLOWED_NETWORK_DOMAINS): string {
   return `{${domains.map((domain) => `${JSON.stringify(domain)}="allow"`).join(",")}}`;
 }
 
-/**
- * W1-T11437: a legacy Codex writer's sandbox. `:workspace` keeps the worktree and tmp writable and the
- * worktree's git config protected, exactly as `--sandbox workspace-write` did (measured in-container),
- * while its egress goes through Codex's allowlist proxy instead of `network_access=true`. The host test
- * slot and the native cache keep their `--add-dir` and are also granted here, so a profile never narrows them.
- */
+/** W1-T11437: :workspace preserves writable worktree/tmp and protected git config (measured in-container).
+ * Use allowlisted proxy egress; also grant the host test slot and native cache so the profile
+ * preserves their --add-dir access. */
 export function codexWriterProfileArgs(nativeCacheRoot: string | undefined, env: NodeJS.ProcessEnv = process.env): string[] {
   const slot = env[TEST_SLOT_DIR_ENV] && !env.NODE_TEST_CONTEXT ? env[TEST_SLOT_DIR_ENV] : undefined;
   const writable = [slot, nativeCacheRoot].filter((dir): dir is string => typeof dir === "string" && dir !== "");
@@ -6569,15 +6541,10 @@ function fullSelection(reason: string): AffectedSelection {
 type UnitTestSelectionOptions = NonNullable<Parameters<PreflightSpawn>[2]> & { timeout?: number };
 type UnitTestSelectionSpawnSync = (file: string, args: string[], opts?: UnitTestSelectionOptions) => ReturnType<PreflightSpawn>;
 
-/**
- * The suites a worktree's diff against its merge base with origin/main affects, by the same
- * selector `preflight-author.mjs`'s authorSelection uses: the NARROW arm (changed tests, suites
- * naming a changed symbol or its src/ caller, path readers and namers) when every changed source
- * file names a symbol, else the floor. Every input is read from git and from files as DATA;
- * the census listings come from {@link HARNESS_ROOT}'s diff-class.mjs pointed at the worktree,
- * since the worktree's own copy is model-writable code this process must not execute.
- * Anything unreadable is a FULL selection naming why — never a narrower guess.
- */
+/** Use preflight-author.mjs authorSelection against the origin/main merge base: NARROW includes
+ * changed tests, symbol/caller suites and path readers/namers when every source names a symbol;
+ * otherwise use the floor. Read git/files as data and execute only HARNESS_ROOT's diff-class.mjs,
+ * never the model-writable worktree copy. Unreadable inputs select FULL with a reason. */
 export function selectOpenWeightUnitTestSuites(cwd: string, spawnSelectionSync: UnitTestSelectionSpawnSync = (file, args, opts) => {
   if (opts?.timeout !== undefined) {
     // Only the trusted diff-class listing uses this path. Its allowlist replaces the parent environment.
@@ -6971,7 +6938,7 @@ export async function executeOpenWeightTool(
           recordTypecheckPeak(row => {
             appendLedger(ledgerPathFor(ledger.config), { run_id: ledger.runId ?? "unattributed", task_id: ledger.taskId ?? "HARNESS", ...row });
             keepTypecheckWarmPeak(ledgerPathFor(ledger.config), row);
-          }, "bwrap", warm, observation, `${compilerOutput}\n${compilerStderr}`, slot?.waitedMs);
+          }, "bwrap", warm, observation, `${compilerOutput}\n${compilerStderr}`, slot?.waitedMs, 1, slot?.waitedOn);
         }
         slot?.release();
       }
@@ -7536,12 +7503,9 @@ async function reconcileBoundedProviderAttempt(
   return { ...result, externalEffect: reconciliation };
 }
 
-/** Run one bounded OpenAI-compatible Azure conversation.
- *
- * `response_format` is now PER DEPLOYMENT, not forbidden outright. The original
- * prohibition was measured against gpt-oss-120b, which returns malformed JSON under json_object --
- * that deployment still declares no support and still refuses. The gpt-5.6 deployments answer it
- * correctly, so they declare it and a caller may opt in through `args.responseFormat`. */
+/** Run a bounded Azure conversation; response_format support belongs to each deployment.
+ * gpt-oss-120b still refuses json_object because it produced malformed JSON. gpt-5.6 supports it
+ * through args.responseFormat. */
 export async function spawnOpenWeightWorker(
   args: OpenWeightSpawnArgs,
   config: Config,
@@ -7878,12 +7842,9 @@ export async function spawnOpenWeightWorker(
   }
 }
 
-/**
- * Reserve, perform and settle ONE brokered web search. The reservation commits BEFORE the request, with
- * its own ceiling because input is not bounded by the bytes sent
- * (see {@link CASH_WEB_SEARCH_MAX_RETRIEVED_TOKENS}). SETTLEMENT FOLLOWS THE RECEIPT, NOT THE VERDICT:
- * a refused search was billed, so it settles from its usage block like an accepted one.
- */
+/** Reserve before each brokered search, allowing for input beyond the sent bytes
+ * (CASH_WEB_SEARCH_MAX_RETRIEVED_TOKENS). Settle from the usage receipt even when the search
+ * is refused: the provider still billed it. */
 async function brokerCashWebSearch(input: {
   args: Record<string, unknown>;
   config: Config;
@@ -7955,10 +7916,20 @@ function codexWorkerExit(code: number | null, signal: NodeJS.Signals | null | un
   return { kind: "unobserved" };
 }
 
+/** The known causes that hold a plain count of milliseconds; anything else in the relayed object is dropped. */
+function relayedWaitCauses(raw: unknown): { waited_on?: StaticWaitCauses } {
+  const given = (typeof raw === "object" && raw !== null ? raw : {}) as Record<string, unknown>;
+  const known = (["memory", "suites", "checks", "cpu"] as const).flatMap((cause) => {
+    const ms = given[cause];
+    return typeof ms === "number" && Number.isSafeInteger(ms) && ms >= 0 ? [[cause, ms] as const] : [];
+  });
+  return known.length === 0 ? {} : { waited_on: Object.fromEntries(known) };
+}
+
 /** Only the typed observation crosses from completed command output into the host ledger. */
 export function readRelayedTypecheckPeaks(output: string): TypecheckPeakRow[] {
   const rows: TypecheckPeakRow[] = [];
-  for (const match of output.matchAll(/^rmd-typecheck-peak:(\{[^\r\n]{1,280}\})\r?$/gm)) {
+  for (const match of output.matchAll(/^rmd-typecheck-peak:(\{[^\r\n]{1,400}\})\r?$/gm)) {
     let row: Partial<TypecheckPeakRow> | null;
     try {
       row = JSON.parse(match[1]!);
@@ -7975,6 +7946,7 @@ export function readRelayedTypecheckPeaks(output: string): TypecheckPeakRow[] {
       ...(typeof row.rechecked_files === "number" && row.rechecked_files >= 0 && Number.isSafeInteger(row.rechecked_files)
         ? { rechecked_files: row.rechecked_files } : {}),
       ...(typeof row.waited_ms === "number" && row.waited_ms >= 0 && Number.isSafeInteger(row.waited_ms) ? { waited_ms: row.waited_ms } : {}),
+      ...relayedWaitCauses(row.waited_on),
       ...(typeof row.changed_files === "number" && row.changed_files >= 0 && Number.isSafeInteger(row.changed_files)
         ? { changed_files: row.changed_files } : {}),
       ...(typeof row.reuse_lost === "string" && /^(?:settings|globals|packages):[\w@./-]{1,40}$/.test(row.reuse_lost)
@@ -8010,7 +7982,7 @@ async function spawnCodexWorkerInPrivateTemp(
         peak: typeof row.peak_rss_bytes === "number" ? row.peak_rss_bytes : undefined,
         rechecked: row.rechecked_files,
         ...(row.changed_files === undefined ? {} : { reuse: { changed: row.changed_files, lost: row.reuse_lost } }),
-      }, "", row.waited_ms);
+      }, "", row.waited_ms, 1, row.waited_on);
     }
   },
     (text, tsMs) => args.streamObserver?.({ kind: "message", tsMs, text }),

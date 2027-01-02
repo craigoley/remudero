@@ -65,7 +65,7 @@ import { isSelfServeBaseline, judgeSelfServeRound, selfServeBaselinesForFailures
 import { isInPlanScope } from "../../lib/plan-architect.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "../../lib/plan-filing-fix-guard.js";
 import { createPlanPrRest, probeExistingPlanPr, renderAcceptanceBlock } from "../../lib/plan-pr-emitter.js";
-import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requestOpsScopeAmendment, opsScopeRequestMissing, requestScopeAmendment, isUngrantableInstrumentPath, instrumentScopeForRound, SCOPE_AMENDMENT_RETRYABLE_REFUSALS, saveScopeAmendmentWork, restoreScopeAmendmentWork, ScopeRecoveryConflictError, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentOutcome } from "../../lib/proof-amendment.js";
+import { findTaskShard, parseProofAmendmentProposal, requestProofAmendment, requestOpsScopeAmendment, opsScopeRequestMissing, requestScopeAmendment, isUngrantableInstrumentPath, instrumentScopeForRound, SCOPE_AMENDMENT_RETRYABLE_REFUSALS, SCOPE_GRANTABLE_INSTRUMENTS, saveScopeAmendmentWork, restoreScopeAmendmentWork, ScopeRecoveryConflictError, type OpsScopeAmendmentIo, type ScopeAmendmentOutcome, type ScopeAmendmentRequest, type ProofAmendmentOutcome } from "../../lib/proof-amendment.js";
 import type { ProductionPlanGardenOpsOptions } from "../../lib/plan-gardener.js";
 import { appendLedger, isSpawnInfraBlockedError, LEDGER_COST_TAG_INFRA } from "../../lib/ledger.js";
 import { PR_TERMINAL_STEP, prUrlKey } from "../../lib/ledger-carry.js";
@@ -8623,20 +8623,43 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
           pr_number: prNumber, main_sha: mainTip.status === 0 ? mainTip.stdout.trim() : undefined,
           changed_paths: changed && fixAction.paths.filter((path) => changed.includes(path)), changed_paths_error: "error" in read ? read.error : undefined });
       } else {
+        const readRefusedSources = async (workerChanged: string[]): Promise<{ kept: string[]; restored: string[] } | undefined> => {
+          const candidates = changedPathsOutsideDeclaredFiles([...new Set(scopeRefusedPaths())], roundDeclaredFiles())
+            .filter((path) => !path.startsWith("test/") && !path.startsWith("plan/") &&
+              !protectedScopePath(path) && !SCOPE_GRANTABLE_INSTRUMENTS.has(path));
+          if (candidates.length === 0) return undefined;
+          const git = (args: string[]) => hostWorktreeGitAsync(opts.worktreePath, args, { maxBuffer: 1 << 26 });
+          try {
+            const base = (await git(["merge-base", "refs/remotes/origin/main", "HEAD"])).trim();
+            // Compare the saved repair, including uncommitted restorations, with the merge base.
+            const tree = await worktreeContentTree(opts.worktreePath, deps.say);
+            if (tree === undefined) return undefined;
+            const changed = new Set((await git(["diff", "--name-only", "--no-renames", "-z", base, tree])).split("\0"));
+            return { kept: candidates.filter((path) => changed.has(path)),
+              restored: candidates.filter((path) => workerChanged.includes(path) && !changed.has(path)) };
+          } catch (error) {
+            deps.say(`fix rung: asking only for the worker's scope paths because the merge-base diff is unreadable: ${String(error)}`);
+            return undefined;
+          }
+        };
         const ask = async (extra: { retry?: 1 }): Promise<ScopeAmendmentOutcome> => {
           scopeAsks++;
           try {
-            // An already-published path counts as changed. One amendment can cover tests and their refused sources.
             const tests = refusedTests().filter((path) => scopeAction.paths.includes(path));
-            const changed = [...readWorkerChanged(), ...tests,
-              ...(tests.length > 0 ? scopeRefusedPaths().filter((path) => !path.startsWith("test/")) : [])];
+            const workerChanged = readWorkerChanged();
+            const sources = await readRefusedSources(workerChanged);
+            const kept = sources?.kept ?? [];
+            const restored = sources?.restored ?? [];
+            const requested = [...new Set([...scopeAction.paths, ...kept])];
+            const changed = [...workerChanged.filter((path) => !restored.includes(path)), ...tests, ...kept];
             // W1-T10900: drop untouched paths before requesting scope. W1-T15484: judge an all-untouched ask and open one reviewed amendment.
-            const touched = scopeAction.paths.filter((path) => changed.includes(path));
+            const touched = requested.filter((path) => changed.includes(path));
             const dropped = scopeAction.paths.filter((path) => !changed.includes(path));
             answeredPaths = touched.length === 0 ? scopeAction.paths : touched;
             if (touched.length === 0) return await amendScope(scopeAction.paths, changed, priorHeadSha, true, { ...extra, judged_on_request: true });
-            if (dropped.length === 0) return await amendScope(scopeAction.paths, changed, priorHeadSha, true, extra);
-            return await amendScope(touched, changed, priorHeadSha, true, { ...extra, dropped_paths: dropped });
+            return await amendScope(touched, changed, priorHeadSha, true, { ...extra,
+              ...(dropped.length > 0 ? { dropped_paths: dropped } : {}),
+              ...(restored.length > 0 ? { saved_paths: [...touched, ...restored] } : {}) });
           } catch (error) {
             const refused = { kind: "refused" as const, reason: "worker-diff-unreadable", detail: String(error) };
             deps.log("fix.scope_amendment", { outcome: refused.kind, ...refused, paths: scopeAction.paths, head_sha: priorHeadSha, ...extra });

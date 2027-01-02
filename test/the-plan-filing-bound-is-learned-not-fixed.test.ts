@@ -61,9 +61,9 @@ function passes(t: TestContext, costMs = 100) {
     failFiles: () => { failFiles = true; } };
 }
 
-test("W1-T20560 criterion 1: the plan filing cap uses remaining installation reads", async (t) => {
+test("W1-T20726 criterion 2: the plan filing cap uses remaining installation reads", async (t) => {
   const h = passes(t);
-  h.budget.record({ remaining: 14, limit: 100, reset: Math.floor(systemClock.now() / 1000) + 2 });
+  h.budget.record({ remaining: 14, limit: 100, reset: Math.floor(systemClock.now() / 1000) + 120 });
   for (let i = 0; i < 3; i++) assert.equal(h.budget.claimRead().ok, true);
   assert.equal(h.budget.allowance(), 4);
   assert.equal(h.budget.admit().ok, true);

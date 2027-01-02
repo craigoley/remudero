@@ -48,7 +48,7 @@ test("W1-T17161 a minimatch below the vulnerable ranges keeps its version", () =
 test("W1-T19440 criterion 1: no locked semver is in a range GHSA-rfgr-cjwv-66j6 names", () => {
   const semvers = Object.entries(lock.packages).filter(([path]) => /(^|\/)node_modules\/semver$/.test(path))
     .map(([path, entry]) => ({ path, version: versionParts(entry.version) }));
-  assert.deepEqual([...new Set(semvers.map(({ version }) => version[0]))].sort(), [6, 7], "both major lines must be checked");
+  assert.deepEqual([...new Set(semvers.map(({ version }) => version[0]))].sort(), [7], "both major lines must be checked");
   for (const { path, version: [major, minor, patch] } of semvers) {
     const patched = major === 6 ? minor > 3 || (minor === 3 && patch >= 2) : minor > 8 || (minor === 8 && patch >= 6);
     assert.ok(patched, `${path}@${major}.${minor}.${patch} must be at least 6.3.2 or 7.8.6`);

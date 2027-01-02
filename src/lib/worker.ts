@@ -17,7 +17,8 @@ import {
 import { canonicalToolInput } from "./tool-step-signature.js";
 import { errorSignatureLoopPredicate, hashToolCall, repeatedToolCallPredicate, type TurnSnapshot } from "./flight-signals.js";
 import { noteAgentStart } from "./agent-wait-heap.js";
-import { appendLedger, type LedgerLine } from "./ledger.js";
+import { appendLedger, appendLedgerWhole, type LedgerLine } from "./ledger.js";
+import { median } from "./fix-round-economics.js";
 import { LEDGER_FILENAME } from "./ledger-path.js";
 import { refusedReviewerModels } from "./reviewer-model-incidents.js";
 import { unavailableWorkerInitSummary, workerInitSummaryFromMessage, type WorkerInitSummary } from "./worker-init-summary.js";
@@ -243,6 +244,8 @@ import {
   type CodexModelTier,
   type EconomyFirstReason,
   type ProviderCapacity,
+  windowHoursToReset,
+  windowReserveCeiling,
   OPENWEIGHT_FUNCTIONS,
   writeScopeRefusal,
   ProviderCapacityBlockedError,
@@ -2277,15 +2280,78 @@ async function applyFixLearner(input: {
   };
 }
 
-let claudeCapacityCache: { at: number; value: ProviderCapacity } | undefined;
+export interface CapacityReading {
+  at: number;
+  value: ProviderCapacity;
+}
+
+const CAPACITY_SLOPE_HISTORY = 4;
+
+export function rememberCapacityReading(readings: CapacityReading[], reading: CapacityReading): void {
+  readings.push(reading);
+  if (readings.length > CAPACITY_SLOPE_HISTORY) readings.shift();
+}
+
+interface CapacityAgeBound {
+  maxAgeMs: number;
+  basis: "rate" | "distance" | "capacityCacheMs";
+  distancePercent?: number;
+  ratePercentPerMs?: number;
+}
+
+export function capacityReadingMaxAge(
+  readings: readonly CapacityReading[], reservePercent: number, fallbackMs: number,
+): CapacityAgeBound {
+  const fallback = { maxAgeMs: fallbackMs, basis: "capacityCacheMs" } as const;
+  const latest = readings.at(-1);
+  if (!latest || !latest.value.readable || fallbackMs <= 0 || latest.value.windows.some(
+    ({ usedPercent }) => !Number.isFinite(usedPercent) || usedPercent < 0 || usedPercent > 100,
+  )) return fallback;
+  const tightest = latest.value.windows.reduce<ProviderCapacity["windows"][number] | undefined>(
+    (tightest, window) => !tightest || window.usedPercent > tightest.usedPercent ? window : tightest, undefined,
+  );
+  if (!tightest) return fallback;
+  const distancePercent = windowReserveCeiling(tightest, reservePercent) - tightest.usedPercent;
+  if (distancePercent <= 0) return { maxAgeMs: fallbackMs, basis: "distance", distancePercent };
+  const resetHours = windowHoursToReset(tightest.resetsAt, latest.at);
+  if (resetHours !== null && resetHours <= 0) return fallback;
+
+  // Fit only consecutive observations of this account and reset window.
+  const points = [{ x: 0, y: tightest.usedPercent }];
+  for (let i = readings.length - 2; i >= 0; i--) {
+    const { at, value } = readings[i]!;
+    if (!value.readable || value.accountLabel !== latest.value.accountLabel) break;
+    const window = value.windows.find(window => window.name === tightest.name && window.resetsAt === tightest.resetsAt);
+    if (!window || !Number.isFinite(window.usedPercent) || window.usedPercent < 0 || window.usedPercent > 100 ||
+        (resetHours === null && window.usedPercent > points[0]!.y) || at - latest.at >= points[0]!.x) break;
+    points.unshift({ x: at - latest.at, y: window.usedPercent });
+  }
+  // Theil–Sen slope, as in the host resource gardener. Capacity needs no fitted intercept.
+  const slopes: number[] = [];
+  for (const [i, from] of points.entries()) {
+    for (const to of points.slice(i + 1)) slopes.push((to.y - from.y) / (to.x - from.x));
+  }
+  const slope = median(slopes);
+  if (slope === undefined || slope <= 0) return fallback;
+  const projectedMs = distancePercent / slope;
+  const resetMs = resetHours === null ? Infinity : resetHours * 3_600_000;
+  const maxAgeMs = Math.min(projectedMs, resetMs);
+  if (points.some((point, index) => index > 0 && distancePercent <= point.y - points[index - 1]!.y)) {
+    return { maxAgeMs: Math.min(maxAgeMs, fallbackMs), basis: "distance", distancePercent, ratePercentPerMs: slope };
+  }
+  return { maxAgeMs, basis: "rate", distancePercent, ratePercentPerMs: slope };
+}
+
+let claudeCapacityCache: { root: string; readings: CapacityReading[]; logged?: CapacityAgeBound } | undefined;
 
 export interface ClaudeCapacityDeps {
   now?: () => number;
   openSession?: () => UsageProbeSession;
   /** Bypass the routing cache at an attribution boundary. */
   forceRefresh?: boolean;
-  /** W1-T2828: which account this reading is taken under. Injectable — appended LAST so no
-   *  existing caller shifts — and defaulting to {@link readClaudeAccountLabel}. */
+  /** The reserve already resolved by the routing auction, when the caller has one. */
+  reservePercent?: number;
+  /** W1-T2828: which account this reading is taken under. Defaults to {@link readClaudeAccountLabel}. */
   accountLabel?: () => string | undefined;
 }
 
@@ -2350,7 +2416,33 @@ export async function readClaudeProviderCapacity(
     return applyClaudeRefusalHold(value, join(config.root, "state"), now());
   };
   const cacheMs = config.workerProviders?.capacityCacheMs ?? 60_000;
-  if (!deps.forceRefresh && claudeCapacityCache && now() - claudeCapacityCache.at < cacheMs) return held(claudeCapacityCache.value);
+  const reservePercent = deps.reservePercent ?? resolveProviderRoutingPolicy(config.root, config, { now }).reservePercent;
+  const cache = claudeCapacityCache?.root === config.root
+    ? claudeCapacityCache : (claudeCapacityCache = { root: config.root, readings: [] });
+  const report = (bound: CapacityAgeBound, outcome: "reused" | "refreshed"): void => {
+    if (cache.logged?.maxAgeMs === bound.maxAgeMs && cache.logged.basis === bound.basis) return;
+    try {
+      if (appendLedgerWhole(join(config.root, "state", LEDGER_FILENAME), {
+        run_id: process.env.REMUDERO_RUN_ID ?? `claude-capacity-${process.pid}`,
+        task_id: process.env.REMUDERO_TASK_ID ?? "claude-capacity",
+        step: "provider.capacity_reuse", provider: "claude", outcome, max_age_ms: bound.maxAgeMs, basis: bound.basis,
+        distance_percent: bound.distancePercent, rate_percent_per_ms: bound.ratePercentPerMs,
+      })) cache.logged = bound;
+    } catch (error) {
+      console.error(`Could not record Claude capacity reuse: ${String(error)}`);
+    }
+  };
+  const fresh = (value: ProviderCapacity): Promise<ProviderCapacity> => {
+    rememberCapacityReading(cache.readings, { at: now(), value });
+    report(capacityReadingMaxAge(cache.readings, reservePercent, cacheMs), "refreshed");
+    return held(value);
+  };
+  const cached = cache.readings.at(-1);
+  const bound = capacityReadingMaxAge(cache.readings, reservePercent, cacheMs);
+  if (!deps.forceRefresh && cached && now() - cached.at < bound.maxAgeMs) {
+    report(bound, "reused");
+    return held(cached.value);
+  }
   let session: UsageProbeSession;
   try {
     session = (deps.openSession ?? openUsageProbeSession)();
@@ -2358,23 +2450,20 @@ export async function readClaudeProviderCapacity(
     if (!(error instanceof WorkerKeychainError)) throw error;
     const value: ProviderCapacity = { provider: "claude", readable: false, windows: [],
       detail: `capacity credential unavailable: ${error.reasonClass}` };
-    claudeCapacityCache = { at: now(), value };
-    return held(value);
+    return fresh(value);
   }
   try {
     const method = session.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
     if (typeof method !== "function") {
       const value = claudeCapacityFromUsage(undefined);
-      claudeCapacityCache = { at: now(), value };
-      return held(value);
+      return fresh(value);
     }
     try {
       const value = claudeCapacityFromUsageCase(
         sdkUsageReadingCase(await method.call(session) as never),
         (deps.accountLabel ?? readClaudeAccountLabel)(),
       );
-      claudeCapacityCache = { at: now(), value };
-      return held(value);
+      return fresh(value);
     } catch (error) {
       const value: ProviderCapacity = {
         provider: "claude",
@@ -2382,8 +2471,7 @@ export async function readClaudeProviderCapacity(
         windows: [],
         detail: `capacity read failed: ${String((error as Error)?.message ?? error)}`,
       };
-      claudeCapacityCache = { at: now(), value };
-      return held(value);
+      return fresh(value);
     }
   } finally {
     try {
@@ -3156,7 +3244,9 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
       providers.map((provider) => {
         if (provider === "codex") return readCodexFor(routingPolicy.codexModelPreference, economyCapability);
         if (claudeHealthRoute && !claudeHealthRoute.eligible) return unavailableClaudeCapacity(claudeHealthRoute);
-        return (args.providerRouting?.readClaude ?? (() => readClaudeProviderCapacity(config)))()
+        return (args.providerRouting?.readClaude ?? (() => readClaudeProviderCapacity(config, {
+          reservePercent, now: args.providerRouting?.now,
+        })))()
           .then((capacity) => claudeHealthRoute
             ? annotateClaudeCapacity(capacity, claudeHealthRoute, args.effort)
             : capacity);
@@ -8028,18 +8118,6 @@ const EMPTY_UNTRACKED_HASH = createHash("sha256").digest("hex");
 
 export function worktreeSnapshotIsClean(snapshot: WorktreeSnapshotLike | undefined): boolean {
   return !!snapshot && snapshot.status === "" && snapshot.diff === "" && snapshot.untrackedHash === EMPTY_UNTRACKED_HASH;
-}
-
-/** Recheck all three facts in a clean birth snapshot without refreshing the on-disk index. */
-export async function worktreeIsStillClean(worktreePath: string): Promise<boolean> {
-  for (const args of [
-    ["status", "--porcelain=v1", "-z", "--no-renames"],
-    ["diff", "--no-ext-diff", "--binary", "HEAD"],
-    ["ls-files", "--others", "--exclude-standard", "-z"],
-  ]) {
-    if (await hostWorktreeGitAsync(worktreePath, args, { env: { GIT_OPTIONAL_LOCKS: "0" } }) !== "") return false;
-  }
-  return true;
 }
 
 export function worktreeStatusFacts(status: string): WorktreeStatusFact[] {

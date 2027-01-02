@@ -869,7 +869,7 @@ import { ghTraceGateway } from "./lib/trace.js";
 import { inCheckout, runSessionDraftPass, sessionDraftGit, sessionDraftsDue, type SessionDraftPorts } from "./lib/triage-session-drafts.js";
 import { CONVENTIONAL_LIMITS, checkCommitMessage, defaultPreflightSpawn, fitConventionalTitle, runPreflight, shapeCommitMessage, wrapBodyLines, type PreflightDeps, type PreflightSpawn } from "./lib/commit-message.js";
 import { planFilingFixRoundRefusal, readPlanFilingFixRoundInput } from "./lib/plan-filing-fix-guard.js";
-import { resolveProjectPreflight, runProjectPreflight } from "./lib/ci-project-preflight.js";
+import { readsMergeBase, resolveProjectPreflight, runProjectPreflight } from "./lib/ci-project-preflight.js";
 import { observeSynchronousPreflightPhase, reportPreflightPhase, type PreflightPhaseReporter } from "./lib/preflight-phase-progress.js";
 import { PREFLIGHT_CHECK_GARDEN, preflightCheckGardenSpec } from "./lib/preflight-check-gardener.js";
 import {
@@ -1214,7 +1214,7 @@ import {
   renderPlanStateTruth,
   resolveMarkerForGather,
   readRetroLedgerNdjson,
-  retroLedgerWindowSince,
+  retroLedgerWindow,
   retroLedgerScopeNote,
   retroCreditsForPass,
   retroRunWindow,
@@ -19543,6 +19543,7 @@ export async function preflightCommand(rest: string[], deps: PreflightCommandDep
   const root = deps.projectRoot ?? repoRoot;
   const project = resolveProjectPreflight(root, {
     ciParity: rest.includes("--ci-parity"), coverage: rest.includes("--coverage"), proofs: rest.includes("--proofs"),
+    light: rest.includes("--light") && await readsMergeBase(root),
   });
   const core = project.kind === "core";
   if (stepLog) {
@@ -22677,9 +22678,7 @@ async function retroCommand(
   // resolution above was moved ABOVE this read to supply the window — it is a pure file read, and
   // failing a corrupt marker before ~60s of decompression is strictly better ordering besides.
   const retroReadStartedMs = Date.now();
-  const retroLedgerRead = await readRetroLedgerNdjson(dirname(ledgerPath), {
-    sinceTs: retroLedgerWindowSince(marker?.ts, retroReadStartedMs),
-  });
+  const retroLedgerRead = await readRetroLedgerNdjson(dirname(ledgerPath), retroLedgerWindow(marker?.ts, retroReadStartedMs));
   const ledgerNdjson = retroLedgerRead.ndjson;
   // NEVER SILENT, and UNCONDITIONAL on purpose: the no-op arm lives inside
   // `reportRetroLedgerTruncation`, so this line runs on every retro and both arms stay reachable

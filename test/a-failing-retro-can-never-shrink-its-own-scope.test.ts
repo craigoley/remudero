@@ -69,6 +69,16 @@ test("W1-T2875: consecutive failures do not grow the scope", () => {
   );
 });
 
+test("W1-T20556 criterion 2: a run-count-capped pass advances only through consumed runs", () => {
+  const all = ledger(7);
+  const first = buildGather({ ...BASE, ledgerNdjson: all, maxRunsPerPass: 3 });
+  const second = buildGather({ ...BASE, ledgerNdjson: all, maxRunsPerPass: 3, sinceTs: first.consumedThroughTs });
+  const third = buildGather({ ...BASE, ledgerNdjson: all, maxRunsPerPass: 3, sinceTs: second.consumedThroughTs });
+  assert.deepEqual([first, second, third].map((pass) => [pass.totalRuns, pass.runsDeferred, pass.consumedThroughTs]), [
+    [3, 4, "2026-01-03T00:00:00.000Z"], [3, 1, "2026-01-06T00:00:00.000Z"], [1, 0, "2026-01-07T00:00:00.000Z"],
+  ]);
+});
+
 test("W1-T2875: a corrupt marker still fails closed", () => {
   // UNCHANGED BEHAVIOUR, ASSERTED SO THIS TASK CANNOT ERODE IT. A corrupt-but-present marker must
   // never collapse into "no marker": that reading replays the whole already-consumed window, which
