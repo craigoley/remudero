@@ -62,20 +62,24 @@ function fixture(t: TestContext, enabled = true) {
 
 test("W1-T18975 criterion 1: two hours of skips produce one row and one issue", (t) => {
   const f = fixture(t);
+  // `deepEqual(f.opened, [])` asserts `f.opened` is `never[]`; checking it inside this function
+  // keeps that narrowing here, so `f.opened[0]` below is still an `OpenIssue`.
+  const nothingYet = () => {
+    assert.deepEqual(f.held(), []);
+    assert.deepEqual(f.opened, []);
+  };
   assert.equal(f.sample("warming"), true);
   f.advance(2 * HOUR - 1);
   assert.equal(f.sample("catching up"), true);
-  assert.deepEqual(f.held(), []);
-  assert.deepEqual(f.opened, []);
+  nothingYet();
 
   f.advance(1);
   assert.equal(f.sample("waiting for source"), true);
   f.advance(HOUR);
   assert.equal(f.sample("still waiting"), true);
   assert.deepEqual(f.held(), [{ view: VIEW, sinceMs: START, skipped: 3, reason: "legacy waiting for source" }]);
-  const opened = f.opened;
-  assert.equal(opened.length, 1);
-  assert.match(opened[0]!.body!, /2026-12-25T01:49:43\.000Z.*3 samples.*legacy waiting for source/);
+  assert.equal(f.opened.length, 1);
+  assert.match(f.opened[0]!.body!, /2026-12-25T01:49:43\.000Z.*3 samples.*legacy waiting for source/);
   assert.equal(f.state()?.samples, 0);
   assert.equal(f.state()?.skipped, 4);
 });
