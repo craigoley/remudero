@@ -38,7 +38,7 @@ test("W1-T20696 criterion 1: the cleanup failure line names no test path and say
     scratchRoot: join(f.stale, "auth.json"), clock: fixedClock(f.now),
     report: (line) => { lines.push(line); },
   });
-  assert.deepEqual(lines, ["codex-login: scratch cleanup failed; stale proof folders stay until the next install pass"]);
+  assert.deepEqual(lines, ["codex-login: scratch cleanup failed; stale folders wait until the next install pass"]);
 });
 
 test("W1-T20696 criterion 3: a cleanup failure is reported once and the installs still complete" +
@@ -97,7 +97,7 @@ test("W1-T20696 criterion 3: a cleanup failure is reported once and the installs
       }
       assert.equal(readFileSync(join(codexHome, "auth.json"), "utf8"), staged);
       assert.deepEqual(lines, [
-        "codex-login: scratch cleanup failed; stale proof folders stay until the next install pass",
+        "codex-login: scratch cleanup failed; stale folders wait until the next install pass",
         "codex-login: installed", "codex-login: installed",
       ]);
       assert.equal(existsSync(f.stale), true);
