@@ -8,7 +8,7 @@
  */
 
 import { resolveReviewTaskId } from "./untasked-review.js";
-import { execFileSync } from "node:child_process";
+import { execFileSync, type ExecFileSyncOptionsWithStringEncoding } from "node:child_process";
 import { closeSync, constants, existsSync, fstatSync, lstatSync, mkdirSync, openSync, opendirSync, readdirSync, readFileSync, readSync, realpathSync, writeFileSync } from "node:fs";
 import { homedir, hostname as osHostname } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve } from "node:path";
@@ -108,7 +108,10 @@ import { readFeedbackEntry, type FeedbackEntry } from "./feedback.js";
 import { ghTraceGateway, renderTraceChain, traceForward, traceReverse } from "./trace.js";
 import { extractTaskTrailerId } from "./review.js";
 import { mapRestPr, singlePrRestArgs, type RestPullRow } from "./open-prs-rest.js";
-import { createGhCallPacer, ghExecFile, ghJson, GH_RATE_LIMIT_BUCKET_UNKNOWN } from "./github-transport.js";
+import { applyGhReadCadence, createGhCallPacer, ghBrokerClassForActor, ghExecFile, ghJson, ghOptionsWithDefaultTimeout,
+  GhJsonUnreadableResponseError, GhPaceWouldBlockError, GH_RATE_LIMIT_BUCKET_UNKNOWN, refuseSentinelGhToken } from "./github-transport.js";
+import { ghBrokerClientSpawn, ghBrokerRouteFor } from "./gh-read-broker-client.js";
+import { deriveLedgerActor } from "./ledger.js";
 import { worktreesDir, readWorktreeBase } from "./worker.js";
 import { readCheckoutHealth } from "./checkout-health.js";
 import { hostWorktreeGit } from "./worktree-git.js";
@@ -1442,6 +1445,9 @@ export interface CaseFileCommandInput extends ReportRepoContext {
   readProjection?: (task: Task, ledger: CaseLedgerRead) => StatusProjection | undefined;
   readPr?: (number: number, owner: string, repo: string, readAt: string) => CasePrRead;
   nowIso?: () => string;
+  clock?: Pick<typeof systemClock, "now">;
+  githubDeadlineMs?: number;
+  githubExec?: (file: string, args: string[], opts: ExecFileSyncOptionsWithStringEncoding) => string;
   stateDir?: string;
   out?: (line: string) => void;
   err?: (line: string) => void;
@@ -1449,6 +1455,59 @@ export interface CaseFileCommandInput extends ReportRepoContext {
 }
 
 const CASE_FILE_TASK_ID = /^W\d+-T\d+$/;
+export const CASE_FILE_GITHUB_DEADLINE_MS = 60_000;
+const CASE_FILE_FINALIZE_RESERVE_MS = 5_000;
+const CASE_FILE_DEADLINE_REASON = "github-deadline-exhausted";
+
+function caseFileGithubBudget(deps: CaseFileCommandInput) {
+  const clock = deps.clock ?? systemClock;
+  const budget = deps.githubDeadlineMs ?? CASE_FILE_GITHUB_DEADLINE_MS;
+  const deadline = clock.now() + Math.max(0, budget - Math.min(CASE_FILE_FINALIZE_RESERVE_MS, Math.floor(budget / 6)));
+  let exhausted = false;
+  const remaining = () => exhausted ? 0 : Math.max(0, Math.floor(deadline - clock.now()));
+  // The gateway can catch a timeout before deriveStatus returns, so latch it at the source.
+  const timedOut = (error: unknown): boolean => {
+    exhausted ||= remaining() === 0 || (error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT";
+    return exhausted;
+  };
+  const assertTime = () => {
+    const timeout = Math.min(remaining(), GH_CALL_TIMEOUT_MS);
+    if (timeout <= 0) throw Object.assign(new Error(CASE_FILE_DEADLINE_REASON), { code: "ETIMEDOUT" });
+    return timeout;
+  };
+  const exec = (file: string, args: string[], opts: ExecFileSyncOptionsWithStringEncoding): string => {
+    try {
+      return (deps.githubExec ?? ghExecFile)(file, args, { ...opts, timeout: assertTime() });
+    } catch (error) {
+      timedOut(error);
+      throw error;
+    }
+  };
+  const sleepSync = (ms: number) => {
+    if (ms > remaining()) {
+      exhausted = true;
+      // Cadence's lock treats other exceptions from sleepSync as a filesystem failure.
+      throw new GhPaceWouldBlockError(ms);
+    }
+    Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+  };
+  const readGhPr = (args: string[]): unknown => {
+    if (deps.readGhPr) return deps.readGhPr(args);
+    assertTime();
+    refuseSentinelGhToken("gh", args, undefined);
+    const socket = ghBrokerRouteFor();
+    if (socket !== undefined) {
+      const spawned = ghBrokerClientSpawn(socket, args, ghBrokerClassForActor(deriveLedgerActor()));
+      return ghJson(args, undefined, (_file, _args, opts) => exec(spawned.file, spawned.args, opts));
+    }
+    applyGhReadCadence(args, { sleepSync });
+    // ghExecFile performs the direct read's installation admission and credential selection.
+    const raw = exec("gh", args, ghOptionsWithDefaultTimeout({ encoding: "utf8" as const }));
+    try { return JSON.parse(raw); }
+    catch (error) { throw new GhJsonUnreadableResponseError("command", error); }
+  };
+  return { assertTime, timedOut, exec, sleepSync, readGhPr };
+}
 
 /** `--tasks <id,id,...>` and `--tasks-file <path>` (ids split on commas or whitespace), deduped in order. */
 function caseFileBatchIds(rest: string[]): string[] | string {
@@ -1478,36 +1537,46 @@ function caseFileBatchIds(rest: string[]): string[] | string {
 
 /** One task's GitHub side: the batched board read (shared across a batch) and one exact PR read. */
 function assembleCaseFile(task: Task, ledger: CaseLedgerRead, asOf: string, root: string, deps: CaseFileCommandInput,
-  github: (owner: string, repo: string) => ReturnType<typeof buildBatchedGithub>): TaskCaseFile {
+  github: (owner: string, repo: string) => ReturnType<typeof buildBatchedGithub>,
+  budget: ReturnType<typeof caseFileGithubBudget>): TaskCaseFile {
   let projection: StatusProjection | undefined;
   let prRead: CasePrRead;
   let ownerRepo: { owner: string; repo: string } | undefined;
   try {
+    budget.assertTime();
     ownerRepo = reportOwnerRepo(deps, root);
     projection = deps.readProjection ? deps.readProjection(task, ledger) : deriveStatus(task, {
       ledgerPath: ledgerPathFor((deps.loadConfig ?? loadConfig)()),
       readLedger: () => ledger.state === "observed" ? ledger.rows : [],
       github: github(ownerRepo.owner, ownerRepo.repo),
     });
+    budget.assertTime();
     if (projection?.indeterminate === true && projection.prNumber === undefined) {
       // A failed status read is not an observed absence: "no PR" here would read as a run that ended without one.
       prRead = { state: "unavailable", reason: `projection-indeterminate:${projection.unavailableReason ?? "unclassified"}` };
     } else if (projection?.prNumber !== undefined) {
       prRead = deps.readPr ? deps.readPr(projection.prNumber, ownerRepo.owner, ownerRepo.repo, asOf)
-        : parseCasePrSnapshot((deps.readGhPr ?? ghJson)(["pr", "view", String(projection.prNumber), "--repo", `${ownerRepo.owner}/${ownerRepo.repo}`,
+        : parseCasePrSnapshot(budget.readGhPr(["pr", "view", String(projection.prNumber), "--repo", `${ownerRepo.owner}/${ownerRepo.repo}`,
           "--json", "number,url,state,headRefOid,body,mergedAt,statusCheckRollup"]), asOf);
+      budget.assertTime();
     } else {
       prRead = { state: "unavailable", reason: "no-pr-in-current-projection" };
     }
   } catch (error) {
-    prRead = { state: "unavailable", reason: `github-read-failed:${error instanceof Error ? error.name : "unknown"}` };
+    prRead = { state: "unavailable", reason: budget.timedOut(error) ? CASE_FILE_DEADLINE_REASON
+      : `github-read-failed:${error instanceof Error ? error.name : "unknown"}` };
   }
-  return buildTaskCaseFile({ task, projection, ledger, prRead, asOf });
+  const file = buildTaskCaseFile({ task, projection, ledger, prRead, asOf });
+  if (prRead.state === "unavailable" && prRead.reason === CASE_FILE_DEADLINE_REASON) {
+    file.mergedSource = { state: "unavailable", reason: "current-pr-head-unavailable", source: "github-merge", asOf };
+  }
+  return file;
 }
 
 /** `rmd case-file`: one task (or a `--tasks` batch under one asOf and ONE ledger union pass),
  * bounded local ledger union, batched board read, one exact PR read per task. */
 export async function caseFileCommand(rest: string[], deps: CaseFileCommandInput = {}): Promise<number> {
+  const budget = caseFileGithubBudget(deps);
   const out = deps.out ?? ((line: string) => console.log(line));
   const err = deps.err ?? ((line: string) => console.error(line));
   const batch = rest.includes("--tasks") || rest.includes("--tasks-file");
@@ -1538,8 +1607,10 @@ export async function caseFileCommand(rest: string[], deps: CaseFileCommandInput
   // A cold walk stops at the board's page ceiling, below this repository's closed-PR count, so every
   // older task read as indeterminate. The daemon's persisted snapshot turns it into a delta read.
   const github = (owner: string, repo: string) => gateway ??= (deps.buildGithub ?? buildBatchedGithub)(owner, repo,
-    { snapshotCache: createBoardSnapshotCache(dirname(stateDir), owner, repo) });
-  const files = tasks.map((task, index) => assembleCaseFile(task, ledgers.get(task.id)!, asOf, roots[index]!, deps, github));
+    { snapshotCache: createBoardSnapshotCache(dirname(stateDir), owner, repo),
+      pacer: createGhCallPacer({ sleepSync: budget.sleepSync }),
+      exec: (args) => budget.exec("gh", args, { encoding: "utf8", stdio: ["ignore", "pipe", "pipe"], maxBuffer: 1 << 26 }) });
+  const files = tasks.map((task, index) => assembleCaseFile(task, ledgers.get(task.id)!, asOf, roots[index]!, deps, github, budget));
   // JSON is also the default so every evidence state, source, and as-of remains machine-readable.
   out(JSON.stringify(batch ? files : files[0], null, 2));
   return 0;
