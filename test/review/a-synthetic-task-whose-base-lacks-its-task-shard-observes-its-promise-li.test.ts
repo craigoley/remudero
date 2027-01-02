@@ -16,8 +16,8 @@ const record = (promise: string): string => [
   "",
 ].join("\n");
 
-/** origin/main holds `base` as the task's shard (none when undefined); the PR head holds `head`. */
-function fixture(t: TestContext, base: string | undefined, head: string) {
+/** origin/main holds `base` as the task's shard (none when undefined); the PR head holds `head` (none when both are undefined). */
+function fixture(t: TestContext, base: string | undefined, head: string | undefined) {
   const repo = gitRepo();
   t.after(() => repo.cleanup());
   mkdirSync(join(repo.dir, "plan/tasks.d"), { recursive: true });
@@ -27,7 +27,7 @@ function fixture(t: TestContext, base: string | undefined, head: string) {
   repo.git("update-ref", "refs/remotes/origin/main", repo.git("rev-parse", "HEAD"));
   repo.git("switch", "-c", "pr-head");
   mkdirSync(join(repo.dir, "plan/tasks.d"), { recursive: true });
-  writeFileSync(join(repo.dir, SHARD), head);
+  writeFileSync(join(repo.dir, head === undefined ? "README.md" : SHARD), head ?? "head\n");
   repo.git("add", "."); repo.git("commit", "-m", "head");
   const headSha = repo.git("rev-parse", "HEAD");
   return { diff: "", headSha, headCheckoutDir: repo.dir, task: { id: TASK, sourcePath: SHARD } };
@@ -41,6 +41,11 @@ const texts = (observed: Awaited<ReturnType<typeof observePromisedFollowUps>>): 
 test("synthetic task head shard reads promise list from head", async t => {
   const observed = await observePromisedFollowUps(fixture(t, undefined, record("the head promise")));
   assert.deepEqual(texts(observed), ["the head promise"]);
+});
+
+test("absent shard at both base and head yields empty promise list", async t => {
+  const observed = await observePromisedFollowUps(fixture(t, undefined, undefined));
+  assert.deepEqual(observed, { state: "complete", promised: [], planRecords: [] });
 });
 
 test("head-only shard unreported promise fails judgeReview", async t => {

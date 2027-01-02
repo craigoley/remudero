@@ -10,6 +10,7 @@ import { headClearsTheater, type AddedTestLine, type HeadFileReader } from "./te
 import { createScanner, SyntaxKind } from "./typescript-scanner.js";
 import { isScalar, parseDocument } from "yaml";
 import { promisedFollowUps, unreportedFollowUps, followUpPlanRecords, parseHarvestableFollowUps, type HarvestableFollowUp, type PromisedFollowUp, type FollowUpPlanRecord } from "./promised-follow-ups.js";
+import { isWipeTestArmSubject } from "./escalate.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
 import { planDestinationRepository } from "./plan-destination.js";
 import { readOpsCatalogSnapshotAsync } from "./ops-catalog-source.js";
@@ -6236,6 +6237,8 @@ export async function observePromisedFollowUps(args: {
       let sourceSha = baseSha!;
       if (args.task.sealedRecord === undefined && !(await holds(baseSha!))) {
         if (!(await holds(headSha!))) {
+          // W1-T14439: a generated subject need not have a plan shard anywhere, so one absent at both owes nothing.
+          if (isWipeTestArmSubject(args.task.id) && promised.length === 0) return empty;
           return { state: "unknown", cause: "task-shard-absent-at-base",
             reason: `promise source unavailable: task shard ${taskPath} is absent at pinned origin/main ${baseSha}` };
         }
