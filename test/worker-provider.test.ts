@@ -12,6 +12,8 @@ import {
   CodexToolchainBlockedError,
   isCodexWorkerOutputLimitError,
   ProviderCapacityBlockedError,
+  providerEligibility,
+  providerRefusalCondition,
   abandonProviderWindowMeasurement,
   beginProviderWindowMeasurement,
   buildWorkerCapabilityContract,
@@ -162,6 +164,30 @@ test("toolchain failures keep the blocked classification", () => {
 
 test("provider selector rejects an out-of-range percentage instead of treating it as headroom", () => {
   assert.throws(() => selectWorkerProvider([capacity("codex", -1)]), ProviderCapacityBlockedError);
+});
+
+test("coverage cases: a timed provider refusal expires while unavailable credits are classified separately", () => {
+  const reset = Date.parse("2026-12-20T12:00:00Z");
+  const claude = { ...capacity("claude", 12), refusedUntilMs: reset };
+  const codex: ProviderCapacity = {
+    ...capacity("codex", 100),
+    exhausted: true,
+    credits: { hasCredits: true, unlimited: false, balance: 20, blocked: "spend control reached" },
+  };
+  const policy = buildDefaultHeadroomPolicy();
+  assert.deepEqual(providerEligibility(claude, 5, { nowMs: reset - 1, policy }), {
+    eligible: false, reason: "refused-until-reset", headroomPercent: null,
+  });
+  assert.throws(() => selectWorkerProvider([claude, codex], 5, 0, undefined, { nowMs: reset - 1, policy }), ProviderCapacityBlockedError);
+  assert.equal(providerRefusalCondition(codex), "full");
+  assert.equal(providerRefusalCondition({ ...capacity("codex"), readable: false }), "cannot-be-asked");
+
+  const recovered = selectWorkerProvider([claude, codex], 5, 0, undefined, { nowMs: reset, policy });
+  assert.equal(recovered.provider, "claude");
+  assert.equal(recovered.tightestRemainingPercent, 88);
+  assert.deepEqual(recovered.draw?.probabilities, [{ provider: "claude", probability: 1 }]);
+  const prepaid = { ...codex, credits: { hasCredits: true, unlimited: false, balance: 20 } };
+  assert.equal(selectWorkerProvider([claude, prepaid], 5, 0, undefined, { nowMs: reset - 1, policy }).lane, "codex-credits");
 });
 
 test("provider selector splits exact ties by its seeded draw at equal probability", () => {

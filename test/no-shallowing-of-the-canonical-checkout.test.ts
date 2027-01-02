@@ -44,6 +44,8 @@ import { join, posix } from "node:path";
 import { parseSync, type Identifier, type CallExpression, type AssignmentExpression, type Node } from "@swc/core";
 import { fileURLToPath } from "node:url";
 
+import { gitRepo } from "#test/helpers/git-repo.js";
+
 const REPO_ROOT = fileURLToPath(new URL("..", import.meta.url));
 
 // ─────────────────────────────────── the flag table (design (i)(a)) ───────────────────────────
@@ -313,22 +315,22 @@ function unusedExemptions(hits: FlagHit[], exemptions: Exemption[]): Exemption[]
   return exemptions.filter((e) => !hits.some((h) => isExempt(h, [e])));
 }
 
-// ──────────────────────────────────── tracked-tree scanning ───────────────────────────────────
+// ─────────────────────────────────────── tree scanning ───────────────────────────────────────
 
 /** `git ls-files` under `dirs`, NUL-separated so no filename can be misread. Every path it names
  *  is then read WITHOUT a surrounding try/catch — a path git considers tracked but the
  *  filesystem cannot deliver is exactly the "read that failed reported as a read that said no"
  *  failure mode this task's design (iv) refuses to allow; it must throw, not vanish. */
-function trackedFiles(root: string, dirs: string[]): string[] {
-  const listing = execFileSync("git", ["-C", root, "ls-files", "-z", "--", ...dirs], {
+function censusFiles(root: string, dirs: string[]): string[] {
+  const listing = execFileSync("git", ["-C", root, "ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", ...dirs], {
     encoding: "utf8", maxBuffer: 1 << 28,
   });
-  return listing.split("\0").filter(Boolean);
+  return [...new Set(listing.split("\0").filter(Boolean))];
 }
 
 function scanForForbiddenFlagHits(root: string, dirs: string[]): FlagHit[] {
   const hits: FlagHit[] = [];
-  for (const file of trackedFiles(root, dirs)) {
+  for (const file of censusFiles(root, dirs)) {
     const source = readFileSync(join(root, file), "utf8");
     hits.push(...findForbiddenFlagHits(source, file));
   }
@@ -390,7 +392,7 @@ test("no-shallowing-of-the-canonical-checkout: src/, scripts/, deploy/ and .gith
 // created, and this is asserted rather than left to convention"
 
 test("no-shallowing-of-the-canonical-checkout: every test/ fixture that shallow-clones also `git init`s the repo it clones from", () => {
-  const files = trackedFiles(REPO_ROOT, ["test"]).filter((f) => f.endsWith(".ts"));
+  const files = censusFiles(REPO_ROOT, ["test"]).filter((f) => f.endsWith(".ts"));
   const filesWithHits: string[] = [];
   const violations: FlagHit[] = [];
   for (const file of files) {
@@ -445,6 +447,18 @@ test("findForbiddenFlagHits: a seeded production-shaped offender is caught, and 
   assert.match(message, /src\/lib\/fixture-offender\.ts/, "message must name the file");
   assert.match(message, /:2:/, "message must name the line");
   assert.match(message, /--depth/, "message must name the flag");
+});
+
+test("W1-T20474 criterion 3: the shallow-fetch census reports an untracked file", (t) => {
+  const { dir } = gitRepo({ scope: t, seedCommit: false, fresh: true });
+  const file = "scripts/fetch.sh";
+  const command = ["git", "fetch", "--depth", "1", "origin"].join(" ");
+  mkdirSync(join(dir, "scripts"));
+  writeFileSync(join(dir, file), `${command}\n`);
+
+  assert.deepEqual(scanForForbiddenFlagHits(dir, SCOPE_A_DIRS), [
+    { file, line: 1, flag: "--depth", snippet: command },
+  ]);
 });
 
 test("findForbiddenFlagHits + hasSelfCreatedGitSource: a seeded test/ fixture that shallow-clones an existing checkout (no git init anywhere in the file) is caught by name, line and flag", () => {

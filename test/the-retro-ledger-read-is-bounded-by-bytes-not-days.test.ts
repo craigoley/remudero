@@ -29,6 +29,7 @@ import {
   readRetroLedgerNdjson,
   reportRetroLedgerTruncation,
   retroLedgerScopeNote,
+  retroLedgerWindow,
   retroLedgerWindowSince,
 } from "../src/lib/retro.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
@@ -288,4 +289,10 @@ test("W1-T3229: a read that dropped nothing reports NOTHING — no row, no warni
   assert.equal(reported, false);
   assert.deepEqual(rows, [], "a complete read must not write a truncation row");
   assert.deepEqual(warnings, []);
+});
+
+test("W1-T20556: a pass's window carries the marker itself beside the time the read starts from", () => {
+  const markerTs = "2026-09-03T02:24:39.835Z";
+  assert.deepEqual(retroLedgerWindow(markerTs, 0), { sinceTs: retroLedgerWindowSince(markerTs, 0), markerTs });
+  assert.equal(retroLedgerWindow(undefined, 0).markerTs, undefined);
 });

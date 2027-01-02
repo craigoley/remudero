@@ -198,12 +198,12 @@ test("the shipped serve wiring reads remudero-serve's binds against the shared s
   let launched = false;
   const calls: string[][] = [];
   const exec = (cmd: string, args: string[]): string => {
-    if (cmd === "bash") return execFileSync(cmd, args, { encoding: "utf8", env: f.env });
+    if (cmd === "env" && args.includes("-c")) return execFileSync(cmd, args, { encoding: "utf8", env: f.env });
     calls.push([cmd, ...args]);
     if (cmd === "docker" && args.at(-1)!.includes(".Mounts")) return f.inspect(launched);
     if (cmd === "docker" && args.at(-1)!.includes(".State")) return "true false\n";
     if (cmd === "docker") throw new Error("Error: No such object"); // HostConfig: limits UNKNOWN
-    if (cmd === "env") launched = true;
+    if (cmd === "env" && args.includes("--replace")) launched = true;
     return "";
   };
   const seams = realServePolicyDeps({ installPath: f.install, stateRoot: f.state }, exec);
@@ -227,10 +227,11 @@ test("the shipped serve wiring reads remudero-serve's binds against the shared s
 test("the shipped serve mount reading is UNKNOWN with scratch off or an unreadable inspect", (t) => {
   const f = fixture(t);
   const off = (cmd: string, args: string[]): string =>
-    cmd === "bash" ? execFileSync(cmd, args, { encoding: "utf8", env: { ...f.env, RMD_SCRATCH: "off" } }) : f.inspect(false);
+    cmd === "env" && args.includes("-c")
+      ? execFileSync(cmd, args, { encoding: "utf8", env: { ...f.env, RMD_SCRATCH: "off" } }) : f.inspect(false);
   assert.equal(realServePolicyDeps({ installPath: f.install, stateRoot: f.state }, off).serveMountPlanDrift!(), undefined);
   const noInspect = (cmd: string, args: string[]): string => {
-    if (cmd === "bash") return execFileSync(cmd, args, { encoding: "utf8", env: f.env });
+    if (cmd === "env" && args.includes("-c")) return execFileSync(cmd, args, { encoding: "utf8", env: f.env });
     throw new Error("Error: No such object: remudero-serve");
   };
   assert.equal(realServePolicyDeps({ installPath: f.install, stateRoot: f.state }, noInspect).serveMountPlanDrift!(), undefined);

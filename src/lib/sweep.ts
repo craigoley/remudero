@@ -20213,26 +20213,31 @@ function fleetWithheldStageIntervals(rows: ReadonlyArray<Record<string, unknown>
     .sort((a, b) => a.at - b.at);
   const held: StageInterval[] = [];
   passes.forEach(({ row, at }, i) => {
-    const text = `${String(row.stand_down_reason ?? "")} ${String(row.reason ?? "")}`;
-    const admissionHeld = row.acted === false && typeof row.stand_down_reason === "string" && (
-      /^not admitted this pass: semantic post-review admission bound \d+(?:, in-flight \d+)?(?:; admitted #\d+(?:, #\d+)* ahead)?(?:; queued behind reviews that need no person: .+)?$/.test(row.stand_down_reason) ||
-      /^not admitted this pass: at most \d+ plan-filing post-review admissions (?:per light pass|available across light passes)$/.test(row.stand_down_reason) ||
-      /^not admitted this pass: plan-lane bound \d+, in-flight \d+$/.test(row.stand_down_reason) ||
-      /^flow allocation fix share \d+ exhausted — repair remains queued$/.test(row.stand_down_reason) ||
-      /^not admitted this pass: flow allocation review slots available \d+$/.test(row.stand_down_reason) ||
-      row.stand_down_reason === FLOW_ALLOCATION_EXPIRED ||
-      row.stand_down_reason === "not admitted this pass: restart latched, and the review would outlast its drain" ||
-      row.stand_down_reason === "overtaken by a repair queued before it — this review keeps its place in the queue, re-derived next pass" ||
-      row.stand_down_reason === "review lanes taken by repairs queued before their reviews — re-derived next pass" ||
-      row.stand_down_reason === RE_REVIEW_HELD_FOR_BUILD_REASON
-    );
-    if (row.acted === true || !((row.acted === false && row.light_pass_scope !== undefined) ||
-      FLEET_WITHHELD_STAND_DOWN.test(text) || admissionHeld ||
-      (row.cause === "fleet-held" && row.probe_result === "present"))) return;
+    if (!fleetWithheldPass(row)) return;
     const end = Math.min(passes[i + 1]?.at ?? nowMs, nowMs);
     if (end > at) held.push([at, end]);
   });
   return held;
+}
+
+/** Whether a pass left its PR un-acted because of a stand-down the fleet placed on itself. */
+function fleetWithheldPass(row: Readonly<Record<string, unknown>>): boolean {
+  const text = `${String(row.stand_down_reason ?? "")} ${String(row.reason ?? "")}`;
+  const admissionHeld = row.acted === false && typeof row.stand_down_reason === "string" && (
+    /^not admitted this pass: semantic post-review admission bound \d+(?:, in-flight \d+)?(?:; admitted #\d+(?:, #\d+)* ahead)?(?:; queued behind reviews that need no person: .+)?$/.test(row.stand_down_reason) ||
+    /^not admitted this pass: at most \d+ plan-filing post-review admissions (?:per light pass|available across light passes)$/.test(row.stand_down_reason) ||
+    /^not admitted this pass: plan-lane bound \d+, in-flight \d+$/.test(row.stand_down_reason) ||
+    /^flow allocation fix share \d+ exhausted — repair remains queued$/.test(row.stand_down_reason) ||
+    /^not admitted this pass: flow allocation review slots available \d+$/.test(row.stand_down_reason) ||
+    row.stand_down_reason === FLOW_ALLOCATION_EXPIRED ||
+    row.stand_down_reason === "not admitted this pass: restart latched, and the review would outlast its drain" ||
+    row.stand_down_reason === "overtaken by a repair queued before it — this review keeps its place in the queue, re-derived next pass" ||
+    row.stand_down_reason === "review lanes taken by repairs queued before their reviews — re-derived next pass" ||
+    row.stand_down_reason === RE_REVIEW_HELD_FOR_BUILD_REASON
+  );
+  return row.acted !== true && ((row.acted === false && row.light_pass_scope !== undefined) ||
+    FLEET_WITHHELD_STAND_DOWN.test(text) || admissionHeld ||
+    (row.cause === "fleet-held" && row.probe_result === "present"));
 }
 
 function stageStallInstanceHold(row: Readonly<Record<string, unknown>>): boolean {
@@ -20260,6 +20265,23 @@ function stageStallEvidence(rows: Array<Record<string, unknown>>): Array<Record<
     if (stageStallInstanceHold(row) || stageStallUnheld(row)) evidence.add(row);
   }
   return [...new Set([...evidence, ...first.values(), ...last.values()])];
+}
+
+/** The stall clock reads archives this far back. A stage that is older still counts its earlier time as its owner's. */
+const STAGE_STALL_HISTORY_WINDOW_MS = 14 * 24 * 60 * 60_000;
+
+const STAGE_STALL_FIELDS = ["ts", "run_id", "task_id", "step", "pr_number", "pr_url", "acted", "light_pass_scope", "cause",
+  "probe_result", "control", "surface"];
+const STAGE_STALL_TEXT_FIELDS = ["stand_down_reason", "reason", "detail"];
+
+/** Keeps what the stall clock reads of an archived row, and its prose only when the prose is what makes the row a hold.
+ *  Whole rows grew the shared snapshot to 678 MB, past the longest string Node can read back, so no new process could use it. */
+function stageStallRow(row: Record<string, unknown>): Record<string, unknown> {
+  const pick = (fields: readonly string[]) => Object.fromEntries(fields.filter(field => row[field] !== undefined)
+    .map(field => [field, row[field]]));
+  const lean = pick(STAGE_STALL_FIELDS);
+  return fleetWithheldPass(lean) === fleetWithheldPass(row) && stageStallInstanceHold(lean) === stageStallInstanceHold(row)
+    ? lean : { ...lean, ...pick(STAGE_STALL_TEXT_FIELDS) };
 }
 
 let stageStallHistory: ReturnType<typeof createEscalationTriageHistoryReader> | undefined;
@@ -29885,7 +29907,8 @@ async function runSweepPinned(
       try {
         stageStallHistory ??= createEscalationTriageHistoryReader({ slice: {
           holder: "sweep-stage-stall", steps: [], rawPattern: /"DAEMON-|"sweep\.disposed"/,
-          version: "first-and-last-run-rows-v2", sharedSnapshot: true, reduce: stageStallEvidence,
+          version: "first-and-last-run-rows-v3", sharedSnapshot: true, reduce: stageStallEvidence,
+          project: stageStallRow, rotationWindowMs: STAGE_STALL_HISTORY_WINDOW_MS,
         } });
         const archived = await stageStallHistory.rotations(dirname(deps.ledgerPath));
         if (!archived.ok) throw new Error(`stage clock history unreadable: ${archived.unread.join(", ")}`);
@@ -30356,6 +30379,7 @@ async function runSweepPinned(
       ...(armVerdictHistory.error !== undefined ? { error: armVerdictHistory.error } : {}) });
   };
   const prior = priorActionsFromLedger(ledgerLines, openPrs, deps.sampleLoad, now);
+  const recoveredReviewerFreshnessKeys = new Set<string>();
   const freshnessBackoff = async (
     refusals: ReadonlyMap<string, ReviewerCodeFreshnessRefusal>, pr: OpenPrView,
   ): Promise<string | undefined> => {
@@ -30390,7 +30414,9 @@ async function runSweepPinned(
         refusal.probe = { attemptedAt: now, backoffMinutes: nextBackoff, loadedCodeSha: recovery.loadedCodeSha, fresh };
       }
     }
-    return reviewerCodeFreshnessBackoffReason(refusals, key, policy, now, recovery);
+    const backoff = reviewerCodeFreshnessBackoffReason(refusals, key, policy, now, recovery);
+    if (backoff === undefined && refusal?.freshness === "stale") recoveredReviewerFreshnessKeys.add(key);
+    return backoff;
   };
   if (deps.repairAdmissionSurface !== "light") {
     const eligibilityOutcomes: ReviewAdmissionOutcomes = {
@@ -32312,6 +32338,7 @@ async function runSweepPinned(
   // W1-T7734: entries acting on a view read DURING this pass, and when each read happened.
   const rederivedIndices = new Set<number>();
   const freshReadAtMs = new Map<number, number>();
+  const staleSnapshotReasons = new Map<number, string>();
   const snapshotBaseMs = deps.snapshotPublishedAtMs ?? now;
   const passClockMs = (): number => (deps.now ? deps.now() : systemClock.now());
   const snapshotAgeMs = (index: number): number => Math.max(0, passClockMs() - (freshReadAtMs.get(index) ?? snapshotBaseMs));
@@ -32369,7 +32396,9 @@ async function runSweepPinned(
           ((row.step === "review.posted" || row.step === "review.post_refused") &&
             reviewOutcomeKey(String(row.task_id ?? ""), typeof row.pr_url === "string" ? row.pr_url : undefined,
               String(row.head_sha ?? ""), typeof row.review_input_digest === "string" ? row.review_input_digest : undefined) === reviewKey));
-        reviewerWithheld = latest?.step === "review.skipped_stale_reviewer_code" || latest?.reviewer_code_freshness === "stale";
+        const recoveredFreshness = recoveredReviewerFreshnessKeys.has(reviewKey);
+        reviewerWithheld = !recoveredFreshness &&
+          (latest?.step === "review.skipped_stale_reviewer_code" || latest?.reviewer_code_freshness === "stale");
       } catch (error) {
         blockerReadFailure = { reason: String(error) };
       }
@@ -32418,7 +32447,7 @@ async function runSweepPinned(
         : reason) + (policyCause ? `; ${policyCause}` : "") + (refusedMergeState && mainTipSha !== undefined
           ? ` — mergeability unread this pass; last known "${refusedMergeState.state}" for head ${pr.headSha.slice(0, 7)} ` +
             `was read against main ${refusedMergeState.mainSha?.slice(0, 7) ?? "(unrecorded)"}, and main is now ${mainTipSha.slice(0, 7)}, so it is not inherited (W1-T11166)`
-          : "");
+          : "") + (staleSnapshotReasons.has(index) ? ` — ${staleSnapshotReasons.get(index)}` : "");
     if (dispatchHold !== undefined) extraDisposedFields = { ...extraDisposedFields, ...dispatchHold.fields };
     const blocker: PrBlocker = incidentHeldPrs.has(pr.prNumber) ? "awaiting-ci" : infrastructureBlockerByPr.get(pr.prNumber) ??
       finalBlocker(ruleBlockerByIndex.get(index)!, {
@@ -32682,6 +32711,13 @@ async function runSweepPinned(
   let lightConflictActed = 0;
   let lightConflictDeferred = 0;
   const rederivedPrs = new Set<number>();
+  const requeueFreshView = (index: number, fresh: OpenPrView, disposition: Disposition, walkStep: number): void => {
+    byDisposition[disposition]--;
+    openPrs[index] = fresh;
+    rederivedIndices.add(index);
+    freshReadAtMs.set(index, passClockMs());
+    walkOrder.splice(walkStep + 1, 0, index);
+  };
   const admissionFinalizations: Array<() => Promise<void>> = [];
   let walkEndedAt: number | undefined;
   /** W1-T19179 — the stops an operator's own arm released during this pass, which `ledgerLines` does not show yet. */
@@ -34731,6 +34767,29 @@ async function runSweepPinned(
         // pass. Forcing `alreadyDone` true, rather than adding a no-op case to the action switch,
         // keeps `acted` false unconditionally, so a wait is re-derived and re-ledgered every pass.
         alreadyDone = true;
+        if (ruleBlockerByIndex.get(prIndex) === "security-unknown-hold" && codeqlConfigurationWarningWait(pr) &&
+            !deps.dryRun && deps.rereadPrAtAct && !rederivedPrs.has(pr.prNumber) && !rederivedIndices.has(prIndex)) {
+          rederivedPrs.add(pr.prNumber);
+          let fresh: OpenPrView | undefined;
+          try {
+            const reread = await deps.rereadPrAtAct(pr);
+            if (reread === undefined) {
+              reason += " — the single-PR re-read found the PR no longer open; holding on the snapshot";
+            } else if (reread.headSha !== pr.headSha) {
+              reason += ` — the single-PR re-read answered head ${reread.headSha.slice(0, 8)}, not ${pr.headSha.slice(0, 8)}; holding on the snapshot`;
+            } else if (!codeqlConfigurationWarningWait(reread)) {
+              fresh = reread;
+            }
+          } catch (caught) {
+            const error = String((caught as Error)?.message ?? caught);
+            reason += ` — the single-PR re-read failed (${error}); holding on the snapshot`;
+          }
+          if (fresh !== undefined) {
+            staleSnapshotReasons.set(prIndex, "stale snapshot read security-merge-policy unknown: codeql-configuration-not-found; the same-head re-read cleared that wait");
+            requeueFreshView(prIndex, fresh, disposition, walkStep);
+            continue;
+          }
+        }
         // W1-T1116 — the fourth silent guard. Forcing `alreadyDone` true is BY DESIGN, since there
         // is no refusal to distinguish, but the row still read `acted:false` with nothing saying why. `reason` already narrates what is being waited on, reused verbatim.
         // W1-T13470: a full pass observes a configuration-not-found wait; it still acts on nothing the arms own.
@@ -34988,11 +35047,7 @@ async function runSweepPinned(
             }
             if (fresh !== undefined) {
               appendLine(deps.ledgerPath, { ...movedRow, rederived: true, reread_head_sha: fresh.headSha });
-              byDisposition[disposition]--;
-              openPrs[prIndex] = fresh;
-              rederivedIndices.add(prIndex);
-              freshReadAtMs.set(prIndex, passClockMs());
-              walkOrder.splice(walkStep + 1, 0, prIndex);
+              requeueFreshView(prIndex, fresh, disposition, walkStep);
               continue;
             }
             acted = false;

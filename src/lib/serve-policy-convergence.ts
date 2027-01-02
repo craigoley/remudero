@@ -59,7 +59,7 @@ import { isPaused } from "./fleet-control.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { loadHostMemoryBudgetPolicy, type HostMemoryBudgetPolicy } from "./host-memory-shadow.js";
 import { ledgerLivePath, readLedgerUnionRawLinesSync, realLedgerFs, type LedgerGrepFsDeps } from "./ledger-union.js";
-import { createSelectedRegistryObserver, observeSelectedRegistrySync, selectedRegistryObserverInContext } from "./selected-registry-consumers.js";
+import { createSelectedRegistryObserver, observeSelectedRegistrySync, selectedRegistryLaunchEnv, selectedRegistryObserverInContext } from "./selected-registry-consumers.js";
 
 export const SERVE_POLICY_CONTAINER = "remudero-serve";
 export const SERVE_POLICY_FAILED_FILE = "SERVE_POLICY_FAILED";
@@ -716,10 +716,19 @@ function recordedAtMs(path: string): number | undefined {
   }
 }
 
+function readServeHandoffLedgerUnion(stateDir: string) {
+  return readLedgerUnionRawLinesSync(stateDir, {
+    step: [ASK_ACKED_STEP, HANDOFF_DONE_STEP, HANDOFF_ABORTED_STEP, HANDOFF_FAILED_STEP, HANDOFF_SKIPPED_STEP],
+    rotationWindowMs: SERVE_SOURCE_HANDOFF_DEADLINE_MS,
+    minRotations: 1,
+    refuseIncomplete: true,
+  });
+}
+
 /** The real serve seams, or none when this state root is not the registry's primary instance. */
 export function realServePolicyDeps(
   o: Pick<RealDeployOpts, "installPath" | "stateRoot" | "instance" | "selectedRegistryObservation">,
-  exec: (cmd: string, args: string[]) => string = (cmd, args) => execFileSync(cmd, args, { encoding: "utf8" }),
+  exec: NonNullable<RealDeployOpts["execFile"]> = (cmd, args, options) => execFileSync(cmd, args, { ...options, encoding: "utf8" }),
   issuesFor: (owner: string, repo: string) => IssueGateway = ghIssueGateway,
   budget: () => HostMemoryBudgetPolicy = () => loadHostMemoryBudgetPolicy(),
   sleep: (ms: number) => void = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms),
@@ -759,12 +768,7 @@ export function realServePolicyDeps(
   const stateDir = dirname(ledgerPath);
   /** W1-T11143: the supervisor's handoff rows in the live ledger and the rotations a deadline reaches; undefined when unread. */
   const handoffRows = (): LedgerRow[] | undefined => {
-    const union = readLedgerUnionRawLinesSync(stateDir, {
-      step: [ASK_ACKED_STEP, HANDOFF_DONE_STEP, HANDOFF_ABORTED_STEP, HANDOFF_FAILED_STEP, HANDOFF_SKIPPED_STEP],
-      rotationWindowMs: SERVE_SOURCE_HANDOFF_DEADLINE_MS,
-      minRotations: 1,
-      refuseIncomplete: true,
-    });
+    const union = readServeHandoffLedgerUnion(stateDir);
     if (!union.ok) return undefined; // an unread archive shows no end to the handoff, so its deadline decides
     // The step filter parsed each line it kept, so a row cut off mid-write is not among them.
     return union.rawLines.map((line) => {
@@ -815,8 +819,7 @@ export function realServePolicyDeps(
       if (selectedPacket !== undefined || !existsSync(launcher)) return undefined;
       let unmounted: string[] | undefined;
       try {
-        const plan = exec("bash", ["-c", 'RMD_STATE_DIR="$1" exec bash "$2" "$3"', "instance-mount-plan", o.stateRoot, launcher,
-          "--instance-mount-plan"]);
+        const plan = exec("env", [`RMD_STATE_DIR=${o.stateRoot}`, "bash", launcher, "--instance-mount-plan"]);
         unmounted = unmountedInstancesFrom(plan, () => exec("docker", ["inspect", SERVE_POLICY_CONTAINER, "--format", "{{json .Mounts}}"]));
       } catch {
         return undefined; // the launcher refused the plan: unknown, never drift
@@ -891,8 +894,9 @@ export function realServePolicyDeps(
       const id = `${nowMs}-${targetSha.slice(0, 9)}`;
       const ask = JSON.stringify({ id, targetSha });
       // written whole, then renamed into place, so the supervisor never reads half an ask; an unset directory is no supervisor of ours
-      const place = 'd="${RMD_SERVE_GENS_DIR:-}"; [ -n "$d" ] || exit 3; f="$d/$2"; printf %s "$1" > "$f.tmp" && mv "$f.tmp" "$f"';
-      exec("docker", ["exec", SERVE_POLICY_CONTAINER, "sh", "-c", place, "ask-handoff", ask, SERVE_HANDOFF_ASK_FILE]);
+      const place = 'd="${RMD_SERVE_GENS_DIR:-}"; [ -n "$d" ] || exit 3; f="$d/$rmd_ask_file"; printf %s "$rmd_ask_json" > "$f.tmp" && mv "$f.tmp" "$f"';
+      const askFileEnv = `rmd_ask_file=${SERVE_HANDOFF_ASK_FILE}`;
+      exec("docker", ["exec", "-e", askFileEnv, "-e", `rmd_ask_json=${ask}`, SERVE_POLICY_CONTAINER, "sh", "-c", place]);
       let waited = 0;
       for (;;) {
         const answered = handoffRows()?.find((row) => row.step === ASK_ACKED_STEP && row.ask_id === id);
@@ -907,7 +911,8 @@ export function realServePolicyDeps(
       }
       try {
         // an ask no supervisor read must not wait there for a later one to find it
-        exec("docker", ["exec", SERVE_POLICY_CONTAINER, "sh", "-c", 'rm -f "${RMD_SERVE_GENS_DIR:-/nonexistent}/${1}" "${RMD_SERVE_GENS_DIR:-/nonexistent}/${1}.tmp"', "withdraw-ask", SERVE_HANDOFF_ASK_FILE]);
+        exec("docker", ["exec", "-e", askFileEnv, SERVE_POLICY_CONTAINER, "sh", "-c",
+          'f="${RMD_SERVE_GENS_DIR:-/nonexistent}/$rmd_ask_file"; rm -f "$f" "$f.tmp"']);
       } catch {
         /* the supervisor consumes an ask it reads; a leftover one is answered once, and the replace below does not depend on it */
       }
@@ -926,8 +931,11 @@ export function realServePolicyDeps(
     },
     growServe: (drift) => {
       const want = (field: ResourcePolicyDrift["field"]): string => String(drift.find((d) => d.field === field)?.expected ?? 0);
-      exec("bash", ["-c", 'source "$1" && shift && mht_grow_running "$@"', "grow-serve", join(o.installPath, "deploy", "memory-high-tuner.sh"),
-        SERVE_POLICY_CONTAINER, want("Memory"), want("MemorySwap"), want("MemoryHigh")]);
+      exec("env", [
+        `rmd_tuner_file=${join(o.installPath, "deploy", "memory-high-tuner.sh")}`, `rmd_policy_container=${SERVE_POLICY_CONTAINER}`,
+        `rmd_policy_memory=${want("Memory")}`, `rmd_policy_swap=${want("MemorySwap")}`, `rmd_policy_high=${want("MemoryHigh")}`, "bash", "-c",
+        'source "$rmd_tuner_file" && mht_grow_running "$rmd_policy_container" "$rmd_policy_memory" "$rmd_policy_swap" "$rmd_policy_high"',
+      ]);
     },
     replaceServe: () => observeSelectedRegistrySync(observer, "serve-policy-replace", {
       instanceName: selectedInstance ?? instanceName, stateRoot: o.stateRoot, containerName: SERVE_POLICY_CONTAINER, namespace: "host",
@@ -950,9 +958,9 @@ export function realServePolicyDeps(
           }
           const packet = selectedPacket.split("\n");
           try {
-            exec("env", [`RMD_STATE_DIR=${o.stateRoot}`, ...admission, "bash", "-c",
-              'export RMD_INSTANCE_REGISTRY="$1" RMD_INSTANCE_REGISTRY_DIGEST="$2" RMD_INSTANCE_REGISTRY_LAUNCH_BINDING="$3"; shift 3; exec bash "$@"',
-              "selected-registry-launch", packet[1]!, packet[2]!, packet[3]!, script, "--replace", "--instance", selectedInstance!]);
+            exec("env", [`RMD_STATE_DIR=${o.stateRoot}`, ...admission, "bash", script, "--replace", "--instance", selectedInstance!], {
+              env: { ...process.env, ...selectedRegistryLaunchEnv(packet[1]!, packet[2]!, packet[3]!) },
+            });
           } catch (err) {
             if (err instanceof InstanceRegistryRuntimeError) throw err;
             const status = (err as { status?: unknown }).status;

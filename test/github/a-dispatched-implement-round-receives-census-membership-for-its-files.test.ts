@@ -62,3 +62,25 @@ test("W1-T15885 criterion 2: census membership invocation uses the supplied chan
     assert.ok(text.includes("rmd census-membership --paths src/lib/policy.ts,test/x.test.ts"), "and the invocation that takes the snapshot");
   }
 });
+
+test("W1-T20706 criterion 1: shell-less rounds receive membership for an edited unlisted path", async () => {
+  const { prompt, anchor } = await dispatched(true);
+  for (const text of [prompt, anchor]) {
+    const paths = text.split("\n").find((line) => line.startsWith("    paths: "))?.slice("    paths: ".length).split(" ");
+    assert.ok(paths?.includes("test/unmodelled-walk.test.ts"), "the worker worktree's edited unlisted path reaches the snapshot");
+    assert.match(text, /\n      test\/unmodelled-walk\.test\.ts\n(?:      \S[^\n]*\n)*(?:        -> [^\n]+\n)*        -> source-text-census\n/,
+      "membership for the edited unlisted path reaches both dispatch and compaction");
+  }
+});
+
+test("W1-T20706 criterion 2: declared paths remain in the census membership snapshot", async () => {
+  const { prompt, anchor } = await dispatched(true);
+  for (const text of [prompt, anchor]) {
+    const paths = text.split("\n").find((line) => line.startsWith("    paths: "))?.slice("    paths: ".length).split(" ");
+    assert.ok(paths?.includes("test/unmodelled-walk.test.ts"), "the snapshot includes the unlisted edit alongside the declaration");
+    assert.ok(paths?.includes("src/lib/policy.ts"));
+    assert.ok(paths?.includes("test/x.test.ts"));
+    assert.match(text, /\n      src\/lib\/policy\.ts\n(?:        -> [^\n]+\n)*        -> policy-surface-census\n/);
+    assert.match(text, /\n      test\/x\.test\.ts\n(?:      \S[^\n]*\n)*(?:        -> [^\n]+\n)*        -> source-text-census\n/);
+  }
+});

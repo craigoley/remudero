@@ -181,7 +181,7 @@ test("the recycle reason names each drifted limit as expected and actual", () =>
   const { root, env } = fixture();
   const inspected: string[][] = [];
   const execFile = (cmd: string, args: string[]): string => {
-    if (cmd === "bash") return execFileSync(cmd, args, { encoding: "utf8", env });
+    if (cmd === "bash" || (cmd === "env" && args.includes("bash"))) return execFileSync(cmd, args, { encoding: "utf8", env });
     inspected.push(args);
     return `${JSON.stringify(UNLIMITED)}\n`;
   };
@@ -239,7 +239,7 @@ test("W1-T12532 criterion 4, W1-T13293 criterion 2: serve launched on the 4096 w
   };
   let live: Record<string, unknown> = onPolicy;
   const execFile = (cmd: string, args: string[]): string =>
-    cmd === "bash" ? execFileSync(cmd, args, { encoding: "utf8", env }) : `${JSON.stringify(live)}\n`;
+    cmd === "bash" || (cmd === "env" && args.includes("bash")) ? execFileSync(cmd, args, { encoding: "utf8", env }) : `${JSON.stringify(live)}\n`;
   const read = () => withEnv({ RMD_RESOURCE_POLICY_CONTAINER: "remudero-serve", RMD_RESOURCE_POLICY_ROLE: "serve" }, () =>
     shippedReader(root, execFile)(),
   );
@@ -255,10 +255,10 @@ test("W1-T12532 criterion 4, W1-T13293 criterion 2: serve launched on the 4096 w
 test("an unreadable container inspect never forces a recycle", () => {
   const { root, env } = fixture();
   try {
-    const bash = (args: string[]) => execFileSync("bash", args, { encoding: "utf8", env });
+    const bash = (cmd: string, args: string[]) => execFileSync(cmd, args, { encoding: "utf8", env });
     // The container is down or absent: docker inspect fails.
     const down = shippedReader(root, (cmd, args) => {
-      if (cmd === "bash") return bash(args);
+      if (cmd === "bash" || (cmd === "env" && args.includes("bash"))) return bash(cmd, args);
       throw new Error("Error: No such object: remudero-daemon");
     })();
     assert.equal(down, undefined, "an unreadable inspect is UNKNOWN, never drift and never 'matched'");
@@ -268,7 +268,7 @@ test("an unreadable container inspect never forces a recycle", () => {
     }
     // The policy side unreadable (no policy file in this install) is UNKNOWN too.
     rmSync(join(root, "deploy", "resource-policy.sh"));
-    const noPolicy = shippedReader(root, (cmd, args) => (cmd === "bash" ? bash(args) : JSON.stringify(UNLIMITED)))();
+    const noPolicy = shippedReader(root, (cmd, args) => (cmd === "bash" || (cmd === "env" && args.includes("bash")) ? bash(cmd, args) : JSON.stringify(UNLIMITED)))();
     assert.equal(noPolicy, undefined);
 
     // UNKNOWN changes no decision: the tick stays up-to-date.

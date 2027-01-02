@@ -15,7 +15,7 @@ import { loadPlan, loadPlanFromYaml } from "#src/lib/plan.js";
 import { freshReadGeneration, type ReadGeneration } from "#src/lib/read-plane.js";
 import type { RunResult } from "#src/lib/run-result.js";
 import type { ProjectPlanPhases } from "#src/lib/status.js";
-import { createTickReadProducer, type TickReadOptions } from "#src/lib/tick-read-worker.js";
+import { createTickReadProducer, openPrListReadStart, type TickReadOptions } from "#src/lib/tick-read-worker.js";
 import { createGhCallPacer } from "#src/lib/github-transport.js";
 import { makeTempDir } from "#src/lib/tmp.js";
 import { hostIndependentDaemonDeps } from "#test/helpers/daemon-host-pins.js";
@@ -233,4 +233,43 @@ test("W1-T14883 criterion 3: the same picks, holds and merged set with and witho
   const decisions = (run: typeof measured) => ({ ...run, rows: run.rows.filter(({ step }) => step !== timingStep) });
   assert.deepEqual(decisions(measured), decisions(withoutTiming));
   assert.deepEqual(decisions(unmeasured), decisions(withoutTiming));
+});
+
+test("coverage cases: a failed tick list read and a dispatch-only read attribute different stages", async (t) => {
+  const { options, planPath, root } = tree(t);
+  writeFileSync(join(root, "state", "status.json"), "{");
+  const rows: Array<{ step: string; reason: unknown }> = [];
+  const reads: string[] = [];
+  const plan = loadPlan(planPath);
+  const read = createTickReadProducer(options, {
+    ...scriptedIo(0),
+    fetchAsync: async (args) => {
+      if (args.join(" ").includes("state=open")) {
+        reads.push(args.join(" "));
+        throw new Error("open listing unavailable");
+      }
+      return answerFor(args);
+    },
+    log: (step, fields) => rows.push({ step, reason: fields?.reason }),
+  });
+  const full = await withShim(() => read({ plan }));
+  assert.equal(full.openPrError, "Error: open listing unavailable");
+  assert.equal(full.openPrRows, undefined);
+  assert.equal(full.openPrRowsWhole, undefined);
+  assert.deepEqual(full.openPrViews, []);
+  assert.ok(rows.some(({ step, reason }) => step === "read_plane.open_failed" && reason === full.openPrError));
+  assert.ok(rows.some(({ step, reason }) => step === "read_plane.previous_unreadable" && typeof reason === "string"));
+  assert.equal(reads.length, 1);
+  assert.ok(Number.isFinite(full.readStageMs.open_pr_reads));
+  assert.equal(openPrListReadStart(100, full.readStageMs), 100 + full.readStageMs.before_open_pr_list!);
+
+  for (const purpose of ["catalog-reselection", "lane-refill"] as const) {
+    const dispatch = await withShim(() => read({ plan, purpose, previousProjection: full.projection }));
+    assert.equal(dispatch.openPrError, undefined);
+    assert.equal(dispatch.readStageMs.open_pr_views, undefined);
+    assert.ok(Number.isFinite(dispatch.readStageMs.projection_settled));
+    assert.equal(openPrListReadStart(100, dispatch.readStageMs), undefined);
+    assert.deepEqual(dispatch.projection, full.projection);
+  }
+  assert.equal(reads.length, 1);
 });

@@ -38,6 +38,7 @@
           "test:e2e": "playwright test"
         },
         "scriptArgs": { "test:unit": ["--", "--maxWorkers=1"] },
+        "lightArgs": { "test:unit": ["--changed=origin/main"] },
         "checks": ["check-plan-dependencies", "check-core-contract-compatibility", "check-core-write-parity", "check-core-read-contract"],
         "run": ["typecheck", "test:unit"],
         "tools": ["tsc", "vitest"],
