@@ -8,6 +8,8 @@ import { createScanner, SyntaxKind } from "typescript/ast";
 import { assertSameTokens, compressionPinBase } from "#test/helpers/compression-pin.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
+const statusPath = "src/lib/status.ts";
+
 // For a .ts file, the comment-load measure counts lines starting with //, /*, or *.
 // @source-text-subject: this task preserves status.ts tokens while compressing its comments.
 function commentLines(text: string): number {
@@ -194,6 +196,27 @@ test("W1-T19877: the compressed file keeps its executable tokens", () => {
   const before = compressionPinBase("src/lib/status.ts", import.meta.url) ?? source;
   const tokens = executableTokens(before);
   assertSameTokens(executableTokens(source), tokens, "executable tokens are unchanged");
+  const mutated = source.replace(/^ {2}return ([^;\n]+);$/m, "  return [$1];");
+  assert.notEqual(mutated, source, "the control must change one statement");
+  assert.throws(() => assertSameTokens(executableTokens(mutated), tokens, "executable tokens are unchanged"),
+    /executable tokens are unchanged\nfirst difference at index \d+/);
+});
+
+test("W1-T20692: comment compression preserves executable code", () => {
+  const before = compressionPinBase(statusPath, import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, statusPath), "utf8");
+  assert.ok(commentLines(source) < commentLines(before), "comment lines decrease from the PR base");
+  assertSameTokens(executableTokens(source), executableTokens(before), "executable tokens are unchanged");
+});
+
+test("W1-T20692: the compressed file keeps its executable tokens", () => {
+  const before = compressionPinBase(statusPath, import.meta.url);
+  if (before === undefined) return;
+  const source = readFileSync(join(REPO_ROOT, statusPath), "utf8");
+  const tokens = executableTokens(before);
+  assertSameTokens(executableTokens(source), tokens, "executable tokens are unchanged");
+
   const mutated = source.replace(/^ {2}return ([^;\n]+);$/m, "  return [$1];");
   assert.notEqual(mutated, source, "the control must change one statement");
   assert.throws(() => assertSameTokens(executableTokens(mutated), tokens, "executable tokens are unchanged"),
