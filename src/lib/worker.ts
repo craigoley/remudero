@@ -7537,7 +7537,7 @@ function finishWorktreeAdd(repoDir: string, worktreePath: string, deps: Worktree
     if (seed === "mismatch" && Array.isArray(observation.donors) && observation.donors[0]?.reason === "version-mismatch") {
       try { retireSupersededWholeTypecheckSeed(worktreePath); }
       catch (error) {
-        deps.log?.("worktree.typecheck_seed_failed", { worktreePath, outcome: "unwritable", operation: "retire-superseded-whole", error: String(error) });
+        deps.log?.("worktree.typecheck_seed_failed", { worktreePath, outcome: "unwritable", operation: "retire-superseded-whole", ...observation, error: String(error) });
       }
     }
   }
