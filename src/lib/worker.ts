@@ -51,8 +51,8 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
-// Use default `fs` property access only for run.lock (writeRunLock/readRunLock/removeRunLock).
-// W1-T208: `t.mock.method(fs, ...)` needs that access. Spying on a named ESM import throws "Cannot redefine property".
+// `run.lock` I/O uses default `fs` access so `t.mock.method(fs, ...)` works; named ESM imports cannot be spied
+// (W1-T208).
 import fs from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, resolve, sep } from "node:path";
@@ -303,8 +303,7 @@ import {
   type PinnedWorktreeGit,
 } from "./worktree-git.js";
 
-/** SDK result `usage`: NonNullableUsage, snake_case API fields (SDK 0.3.209 sdk.d.ts).
- * Zeroed only when no result envelope arrived: transport failure. */
+/** SDK result `usage` (snake_case, SDK 0.3.209); zeroed only on transport failure, when no envelope arrived. */
 export interface TokenUsage {
   input: number;
   output: number;
@@ -373,8 +372,8 @@ export interface WorkerResult {
   sdkReportedUsageRatedUsd?: number;
   /** W1-T5629: Codex NOTIONAL price (`codexNotionalCostUsd`), never billed or in costUsd; absent without a Codex price row. */
   notionalCostUsd?: number;
-  /** SDK num_turns on success and error; check numTurnsAbsent before using the zero fallback.
-   * Compare only with this row's maxTurns: Options.maxTurns uses different units (W1-T303). */
+  /** SDK num_turns; check numTurnsAbsent before using the zero fallback. Compare only with this row's maxTurns
+   * (W1-T303). */
   numTurns: number;
   /** True when the SDK stream supplied no finite num_turns; omitted by other providers and legacy fixtures. */
   numTurnsAbsent?: boolean;
@@ -391,31 +390,29 @@ export interface WorkerResult {
   isError: boolean;
   /** W1-T6027: process end, never inferred from subtype. Every runner sets {@link WorkerExit}; optional for fixtures. */
   exit?: WorkerExit;
-  /** Anthropic `<synthetic>`/isApiErrorMessage signal. TRAP: WS-0 envelopes may still say subtype: "success".
-   * Transient classifier outcome: retry without a strike or task failure. */
+  /** Anthropic `<synthetic>`/isApiErrorMessage signal. TRAP: subtype may still say "success". Transient: retry without a
+   * strike. */
   apiError: boolean;
-  /** Account session/usage refusal. TRAP: SDK emits success THEN throws; catch sets isError but leaves subtype untouched.
-   * Cost is no proxy: seven refusals had non-zero cost (W1-T2564; docs/forensics/worker.md). See {@link apiError}. */
+  /** Account usage refusal. TRAP: SDK emits success THEN throws, and cost is no proxy (W1-T2564;
+   * docs/forensics/worker.md). See {@link apiError}. */
   usageRefusal?: { matched: string; resetsAtText?: string; resetsAtMs?: number };
-  /** Last SDK safeguard refusal wins. Keep category (null if absent), retry direction and fallbackModel.
-   * Use the notice alone. This observation never drives strikes or retries and is distinct from usageRefusal. */
+  /** Last SDK safeguard refusal wins. Observational: never drives strikes or retries, and is distinct from usageRefusal. */
   safeguardRefusal?: { category: string | null; retried: boolean; originalModel: string; fallbackModel?: string };
-  /** Final stop_reason: prefer a string on the result envelope, else the last non-null assistant value.
-   * Absent if neither supplied one; observational only, distinguishing early stops from refusals. */
+  /** Final stop_reason (result envelope, else last assistant value); observational, absent if neither supplied one. */
   finalStopReason?: string;
   /** Permission denials the SDK surfaced (hook/permission blocks). */
   permissionDenials: unknown[];
   /** The exact env the child was spawned with (billing-boundary proof). */
   childEnvKeys: string[];
-  /** Account NAME from {@link resolveActiveAccountId}, fresh per spawn on every platform, never a secret.
-   * Attributes spend; undefined when unresolved, never guessed (W1-T265, W1-T268). */
+  /** Account NAME from {@link resolveActiveAccountId}, never a secret; undefined when unresolved, never guessed
+   * (W1-T265, W1-T268). */
   accountLabel?: string;
   /** Configured SpawnWorkerArgs.model input, never envelope data; defaults to DEFAULT_MODEL_LABEL. */
   model: string;
   /** Concrete provider model selected after health/capability routing. */
   routedModel?: string;
-  /** Billing defines cash (W1-T3575/W1-T3607). Reserve at adapter prices or ceiling and settle to receipts.
-   * Unread spend stays charged. Keep accumulated usage when refusal follows paid turns. */
+  /** Billing defines cash (W1-T3575/W1-T3607). Unread spend stays charged; keep accumulated usage when refusal follows
+   * paid turns. */
   budgetReservedUsd?: number;
   budgetSettledUsd?: number;
   /** Cash-only accounting evidence; absent on providers that do not expose these fields. */
@@ -450,42 +447,35 @@ export interface WorkerResult {
   tokenUsageState?: "observed" | "partial" | "unavailable";
   /** Per-model breakdown off the envelope's `modelUsage` map (`{}` if none seen). */
   modelUsage: Record<string, ModelUsageEntry>;
-  /** Last real msg.message.model. Never infer it from cost keys or the request. Null needs
-   * {@link servedModelReason} (W1-T2572, docs/forensics/worker.md). */
+  /** Last real msg.message.model, never inferred from cost keys or the request. Null needs {@link servedModelReason}
+   * (W1-T2572). */
   servedModel?: string | null;
   /** Reason for an unresolved servedModel (W1-T2572); absent, never blank, when a real model id is known. */
   servedModelReason?: string;
-  /** Compaction events observed in this call's stream (MASTER-PLAN 8B), detected live off `type:"system",
-   * subtype:"compact_boundary"` messages by `detectCompactionEvents` (compaction.ts). `[]` when the call never compacted. */
+  /** Compaction events seen live on `compact_boundary` messages (compaction.ts). `[]` when the call never compacted. */
   compactionEvents: CompactionEvent[];
-  /** SDK compact_result: 'failed' attempts lack compact_boundary and used to look unattempted.
-   * [] means checked. Excluded from qualitySuspect: nothing compacted (W1-T2245). */
+  /** SDK compact_result: 'failed' attempts lack compact_boundary. Excluded from qualitySuspect: nothing compacted
+   * (W1-T2245). */
   compactionFailures?: CompactionFailure[];
-  /** Options autoCompactEnabled index check distinguishes NEVER-NEEDED from DISABLED; adds no option.
-   * TRAP: the key belongs to Settings, not Options; settingSources: [] leaves every call false,
-   * with no live fleet channel enabling auto-compaction (W1-T2245). */
+  /** Distinguishes never-needed from disabled compaction. TRAP: the key is on Settings, not Options, and settingSources:
+   * [] leaves it false (W1-T2245). */
   compactionConfigured?: boolean;
   /** Lost or healed worker-home grants; absent when all landed (see {@link lostWorkerHomeGrants}). */
   lostGrants?: WorkerHomeGrantOutcome[];
-  /** W1-T2699: wiring failure reason; present means git used ambient credentials without the boundary.
-   * Previously untraced; absent on healthy spawns. */
+  /** W1-T2699: present means git used ambient credentials without the boundary. */
   credentialHelperUnwired?: string;
   /** Egress refusal in observe mode or readiness stall/retry evidence. Absent on healthy readiness or when off. */
   egressUnenforced?: string;
-  /** `true` the moment ONE compaction fired (`compactionEvents.length > 0`, MASTER-PLAN 8B). This call's acceptance proofs
-   * must then be re-verified against repo state (W1-T3F), never trusted from a possibly-lossy REPORT. */
+  /** True once compaction fired: re-verify acceptance proofs against repo state, never a possibly lossy REPORT (W1-T3F). */
   qualitySuspect: boolean;
-  /** SDK query milliseconds around {@link collectWorkerResult}'s loop, excluding local/free setup.
-   * Fixtures omit it; workerLedgerFields preserves absence rather than guessing 0 (W1-T477). */
+  /** SDK query milliseconds around {@link collectWorkerResult}'s loop. Absent on fixtures, never guessed as 0 (W1-T477). */
   workerDurationMs?: number;
   /** First nonempty assistant text relative to the same loop start; null carries a named timing gap. */
   workerFirstTextMs?: number | null;
   workerFirstTextReason?: string;
-  /** Reset-stable window percentage points consumed under exclusive provider ownership.
-   * Opt-in multi-provider only; default Claude routing omits this field and performs no extra capacity reads. */
+  /** Window percentage points consumed under exclusive provider ownership; opt-in multi-provider only. */
   windowConsumption?: ProviderWindowConsumption;
-  /** W1-T3097: observational capability-table-unavailable fallback after all mounts paths fail.
-   * worker-provider.ts uses balanced; absent for table-served routes, including unmapped models using balanced. */
+  /** W1-T3097: capability-table-unavailable fallback (balanced) after all mounts paths fail; observational. */
   codexCapabilityFallback?: {
     reason: "capability-table-unavailable";
     requestedModel?: string;
@@ -497,8 +487,7 @@ export interface WorkerResult {
   executionEvidence?: WorkerExecutionEvidenceV1;
 }
 
-/** `model`/`effort` label logged when a call rides no explicit mount override (e.g. recon, the advisory reviewer) — an honest
- * "unset", never a guessed value. */
+/** Labels logged when a call has no explicit mount override: "unset", never a guessed value. */
 export const DEFAULT_MODEL_LABEL = "default";
 export const DEFAULT_EFFORT_LABEL = "default";
 
@@ -557,16 +546,14 @@ export function selectWorkerProviderWithExclusions(
     ...(candidates.exclusion_unhonoured ? { exclusion_unhonoured: candidates.exclusion_unhonoured } : {}) };
 }
 
-/** The routing decision recorded just before a worker call: an assignment, not a provider receipt
- * ({@link WorkerResult.servedModel} alone says what was served). Its bounded capacity snapshot makes a
- * later policy proposal reproducible without keeping a prompt, credential, reset-credit id or raw response. */
+/** The routing decision recorded before a call: an assignment, not a provider receipt. It keeps no prompt, credential or
+ * raw response. */
 export interface WorkerSelectionAssignment {
   version: 1;
   id: string;
   phase: "pre-execution";
   harness_owns_git?: boolean;
-  /** W1-T12152: the hash of the prompt template and tool list this call declared ({@link workerPromptRevision}), or the named
-   *  reason it has none. Written on every assignment {@link spawnWorker} emits. */
+  /** W1-T12152: {@link workerPromptRevision} of this call, or the named reason it has none. */
   prompt_revision?: WorkerPromptRevision;
   requested: {
     model: string;
@@ -597,16 +584,14 @@ export interface WorkerSelectionAssignment {
     allocationSharePercent?: number;
     reset_aware?: ProviderSelection["resetAware"];
     preferenceBypass?: { provider: WorkerProviderId; reason: string };
-    /** Present when the requested capability's declared preference governed an automatic auction. W1-T14298:
-     * `stoodAside` names why it returned the spawn to the headroom auction instead. */
+    /** The declared capability preference governed this auction; `stoodAside` names why it did not (W1-T14298). */
     capabilityPreference?: RoutedCapabilityPreference;
     /** W1-T12172: present when the worker role's declared preference governed an automatic auction. */
     rolePreference?: { role: string; provider: WorkerProviderId };
     /** WHY: the rule that fired, what it weighed, and each subscription's headroom at that moment. */
     decision?: RoutingDecision;
     propensity?: RoutingPropensity;
-    /** W1-T12148: the choice the auction would have made with each weight multiplied by the provider's measured advantage on
-     *  this pipeline. Present when two or more providers were eligible; it changes no routing. */
+    /** W1-T12148: the choice had weights carried each provider's measured advantage; it changes no routing. */
     pipeline_value_shadow?: PipelineValueShadow;
     experiment?: ExperimentIntentionToTreat;
     /** W1-T12150: the effort arm a Codex build on the current Sol ran under; absent outside the effort experiment. */
@@ -678,8 +663,7 @@ export interface RoutingDecision {
     lane?: ProviderLane;
     /** W1-T10382: the Codex credit balance this read saw; `null` when the balance was unreadable. */
     creditsBalance?: number | null;
-    /** W1-T13855: how credits rescued this capacity: the path, the tier chosen, the projected balance and, for a
-     *  carried reading, its age and the probe failure it was carried over. */
+    /** W1-T13855: how credits rescued this capacity. */
     creditsRescue?: {
       path: "carried" | "generic-bucket";
       tier: ProviderLane;
@@ -694,12 +678,10 @@ export interface RoutingDecision {
   headroomPercent: Partial<Record<WorkerProviderId, number | null>>;
 }
 
-/** Subscription default: buildWorkerEnv strips ANTHROPIC_* (W1-T1). With overflow enabled (W1-T258),
- * derive each call's billing mode from its actual child env keys, never guess. */
+/** Subscription default strips ANTHROPIC_* (W1-T1). Billing mode comes from each call's actual child env keys (W1-T258). */
 export const BILLING_MODE: BillingMode = "subscription";
 
-/** Mirror tokens.cacheRead/cacheCreation as flat SDK snake_case columns for grep/jq cache-reuse queries
- * on one ledger row (MASTER-PLAN 8A; W1-T35). */
+/** Flat SDK snake_case mirrors of the cache counts for grep/jq queries (W1-T35). */
 export function cacheTokenLedgerFields(tokens: TokenUsage): {
   cache_read_input_tokens: number;
   cache_creation_input_tokens: number;
@@ -710,9 +692,7 @@ export function cacheTokenLedgerFields(tokens: TokenUsage): {
   };
 }
 
-/** Cap persisted stderr, never {@link WorkerResult}'s in-memory copy, to prevent ledger bloat.
- * Two credential-dead spawns lost their only diagnostic: "Not logged in · Please run /login"
- * (W1-T238; docs/archive/FINDINGS.md). */
+/** Cap only the persisted stderr, never {@link WorkerResult}'s copy, to prevent ledger bloat (W1-T238). */
 export const STDERR_EXCERPT_CAP = 4000;
 
 /** Truncate `s` to {@link STDERR_EXCERPT_CAP} chars, noting how much was cut — never a silent drop. */
@@ -725,8 +705,7 @@ export function withoutPapercutDeclarations(text: string): string {
   return text.replace(/^[ \t]*PAPERCUT:[^\r\n]*(?:\r\n?|\n|$)/gim, "");
 }
 
-/** The capped, ledger-safe excerpt of a FAILED spawn's stderr plus error-result text (W1-T238). Returns `undefined` for a
- * clean spawn, so a success line never carries an empty excerpt. */
+/** Capped, ledger-safe stderr and error text of a FAILED spawn; `undefined` for a clean one (W1-T238). */
 export function workerFailureExcerpt(r: Pick<WorkerResult, "isError" | "stderr" | "text">): string | undefined {
   if (!r.isError) return undefined;
   const combined = [r.stderr, r.text]
@@ -736,29 +715,26 @@ export function workerFailureExcerpt(r: Pick<WorkerResult, "isError" | "stderr" 
   return combined ? capStderrExcerpt(combined) : undefined;
 }
 
-/** Cap terminal-success reports like {@link STDERR_EXCERPT_CAP}; run-task.ts's silent-no-op guard
- * parses them three times and used to drop reports without a PR (W1-T407). */
+/** Cap terminal-success reports too; run-task.ts's silent-no-op guard parses them (W1-T407). */
 export const REPORT_EXCERPT_CAP = 4000;
 export const WORKER_OUTPUT_BYTES = 256 * 1024;
 
-/** Join once. TRAP: SDK result echoes the last assistant block; hand-rolled joins double-count it.
- * Remove only that duplicate; retain ordering, non-repeats and "last marker line wins" (W1-T2205). */
+/** TRAP: SDK result echoes the last assistant block, so remove that duplicate and keep order for "last marker line wins"
+ * (W1-T2205). */
 export function workerTranscript(r: Pick<WorkerResult, "text" | "blocks">): string {
   const overlaps = r.blocks.length > 0 && r.blocks[r.blocks.length - 1] === r.text;
   const blocks = overlaps ? r.blocks.slice(0, -1) : r.blocks;
   return [r.text, ...blocks].join("\n");
 }
 
-/** Capped text + blocks matching run-task.ts's fullText. Whitespace-only input is undefined,
- * never a blank field, like {@link workerFailureExcerpt}. */
+/** Capped text matching run-task.ts's fullText; whitespace-only input is undefined. */
 export function noPrReportExcerpt(r: Pick<WorkerResult, "text" | "blocks">): string | undefined {
   const combined = [r.text, r.blocks.join("\n")].filter((s) => s && s.trim().length > 0).join("\n");
   const trimmed = withoutPapercutDeclarations(combined).trim();
   return trimmed ? capStderrExcerpt(trimmed, REPORT_EXCERPT_CAP) : undefined;
 }
 
-/** W1-T18003: the providers the router found eligible for the call this evidence describes, or undefined when it names none.
- *  Reads a live result's evidence and the copy an older ledger row holds alike. */
+/** W1-T18003: the providers the router found eligible, from a live result or an older ledger row. */
 export function eligibleProvidersOf(evidence: unknown): WorkerProviderId[] | undefined {
   const considered = (evidence as { assignment?: { value?: { routing?: { decision?: { considered?: unknown } } } } } |
     undefined)?.assignment?.value?.routing?.decision?.considered;
@@ -769,8 +745,7 @@ export function eligibleProvidersOf(evidence: unknown): WorkerProviderId[] | und
   return eligible.length > 0 ? eligible : undefined;
 }
 
-/** W1-T18003: write attempt evidence once on `worker.attempt`. Result rows join via
- * `execution_attempt_id` from {@link workerLedgerFields}. Duplicating evidence bloated the live ledger after rotation. */
+/** W1-T18003: write attempt evidence once on `worker.attempt`; duplicating it bloated the ledger. */
 export function workerEvidenceFields(r: WorkerResult): {
   execution_evidence?: WorkerExecutionEvidenceV1;
   capability_contract?: WorkerCapabilityContract;
@@ -787,9 +762,8 @@ export function workerEvidenceFields(r: WorkerResult): {
   };
 }
 
-/** Shared worker/brain-plane telemetry keeps the verdict per call (W1-T6, W1-T36, W1-T2245).
- * Compaction fields distinguish disabled, unneeded and failed. Keep max_turns and emit stderr_excerpt on error.
- * Always emit served_model, using null when unknown (W1-T303, W1-T238, W1-T2572). */
+/** Shared worker telemetry. Keep max_turns, emit stderr_excerpt on error and always emit served_model, null when unknown
+ * (W1-T2572). */
 export function workerLedgerFields(r: WorkerResult): {
   execution_attempt_id?: string;
   eligible_providers?: string[];
@@ -900,8 +874,7 @@ export function workerLedgerFields(r: WorkerResult): {
     ...(r.numTurnsAbsent ? { num_turns_absent: true as const } : {}),
     // Verbatim WorkerResult.accountLabel NAME, never a credential; undefined if unresolved (W1-T268).
     account_label: r.accountLabel,
-    // Refusal outranks subtype: SDK writes success before throwing; the old ternary called both arms success.
-    // W1-T2564: 793 refusals across five rungs were misrecorded as completed work.
+    // Refusal outranks subtype: the SDK writes success before throwing (W1-T2564).
     verdict: r.usageRefusal ? "usage_refused" : r.isError ? r.subtype : "success",
     ...(r.usageRefusal
       ? {
@@ -956,8 +929,7 @@ export function workerLedgerFields(r: WorkerResult): {
   };
 }
 
-/** Pure WorkerHomeReapResult projection: target, reason and spawn identity expose live-sibling reap races.
- * Not a ledger row; excluded from DECISION_RELEVANT_LEDGER_STEPS because no deciding reader uses it (W1-T2441). */
+/** Projection of WorkerHomeReapResult; not a ledger row, since no deciding reader uses it (W1-T2441). */
 export function workerHomeReapLogFields(
   result: WorkerHomeReapResult,
   spawn: { runId?: string; taskId?: string },
@@ -972,14 +944,12 @@ export function workerHomeReapLogFields(
   };
 }
 
-/** Default {@link SpawnWorkerArgs.logHomeReap} sink — one JSON line to stderr, matching this file's other best-effort
- * exit-path diagnostics (e.g. `assertWorktreeBaseCurrent`'s `warn`). */
+/** Default {@link SpawnWorkerArgs.logHomeReap} sink: one JSON line to stderr. */
 function defaultLogHomeReap(result: WorkerHomeReapResult, spawn: { runId?: string; taskId?: string }): void {
   console.error(JSON.stringify(workerHomeReapLogFields(result, spawn)));
 }
 
-/** Log observed keychain headroom on every Darwin provisioning call, including calls without expectedRunMs.
- * W1-T2518 restores the measurement introduced by W1-T2398. */
+/** Logs keychain headroom on every Darwin provisioning call (W1-T2518). */
 export function workerKeychainHeadroomLogFields(
   summary: WorkerKeychainSummary,
   expectedRunMs: number | undefined,
@@ -995,8 +965,7 @@ export function workerKeychainHeadroomLogFields(
   };
 }
 
-/** Default {@link SpawnWorkerArgs.logKeychainHeadroom} sink — one JSON line to stderr, matching this file's other best-effort
- * exit-path diagnostics (e.g. `defaultLogHomeReap` above). */
+/** Default {@link SpawnWorkerArgs.logKeychainHeadroom} sink: one JSON line to stderr. */
 function defaultLogKeychainHeadroom(
   summary: WorkerKeychainSummary,
   expectedRunMs: number | undefined,
@@ -1005,8 +974,7 @@ function defaultLogKeychainHeadroom(
   console.error(JSON.stringify(workerKeychainHeadroomLogFields(summary, expectedRunMs, spawn)));
 }
 
-/** W1-T6252: a spawn that provisioned or healed the shared Claude credential store says so on stderr. This module
- * writes no ledger rows; the usage probe's sink in run-task.ts records the same event durably. */
+/** W1-T6252: report a provisioned or healed shared credential store on stderr. */
 function logClaudeCredentialSeed(event: ClaudeCredentialSeedEvent): void {
   console.error(JSON.stringify({ event: `worker.credential_${event.kind}`, store: event.store, prior_verdict: event.priorVerdict }));
 }
@@ -1025,22 +993,19 @@ export interface ClaudeExecutableCandidate {
   resolve: (env: NodeJS.ProcessEnv, home: string) => string | undefined;
 }
 
-/** First runnable install wins. Upstream deprecates npm installs and names `~/.local/bin/claude` as
- * the native launcher. The fleet supports the npm-global prefix (Standing rule 7, MASTER-PLAN Field Finding 3). */
+/** First runnable install wins: the native `~/.local/bin/claude` launcher or the npm-global prefix. */
 export const CLAUDE_EXECUTABLE_LOCATIONS: ClaudeExecutableCandidate[] = [
   { label: "npm-global", resolve: (_env, home) => join(home, ".npm-global", "bin", "claude") },
   { label: "native-installer (~/.local/bin)", resolve: (_env, home) => join(home, ".local", "bin", "claude") },
 ];
 
-/** --version failure: errno/exit code and truncated first stderr line only. Never child env
- * (W1-T442 billing/credential boundary) or unbounded stderr (W1-T901 design (iii)). */
+/** --version failure: errno/exit code and truncated first stderr line only, never child env (W1-T442, W1-T901). */
 export interface CanExecuteFailure {
   code?: string;
   message?: string;
 }
 
-/** One resolution attempt, kept for the refusal reason: which label, which path, whether it existed, whether it ran (only
- * meaningful if it did), and — when it existed but didn't run — the probe's cause (W1-T901). */
+/** One resolution attempt, kept for the refusal reason (W1-T901). */
 export interface SearchedClaudeCandidate {
   label: string;
   path: string;
@@ -1049,8 +1014,7 @@ export interface SearchedClaudeCandidate {
   cause?: CanExecuteFailure;
 }
 
-/** Refusal detail distinguishes missing, non-executable and crashing candidates; retain bare failure
- * text when no cause was captured (W1-T901, W1-T113). */
+/** Refusal detail for a missing, non-executable or crashing candidate (W1-T901, W1-T113). */
 function describeSearched(s: SearchedClaudeCandidate): string {
   if (!s.existed) return "missing";
   if (s.ran) return "ok";
@@ -1058,8 +1022,7 @@ function describeSearched(s: SearchedClaudeCandidate): string {
   return parts.length ? `exists, --version failed (${parts.join(": ")})` : "exists, --version failed";
 }
 
-/** Infrastructure refusal lists missing paths and failed version probes (W1-T91).
- * String `reasonClass` lets daemon.ts classify it without importing the class. */
+/** Infrastructure refusal (W1-T91). The string `reasonClass` lets daemon.ts classify it without importing the class. */
 export class ClaudeToolchainBlockedError extends Error {
   readonly reasonClass = "blocked_toolchain" as const;
   readonly searched: SearchedClaudeCandidate[];
@@ -1082,17 +1045,14 @@ export function createClaudeExecutableCache(): ClaudeExecutableCache {
   return {};
 }
 
-/** Injectable seams for `resolveClaudeExecutable`. The real call site defaults every one to the live filesystem, PATH and
- * subprocess; tests inject fakes so "pinned path absent, table hit" and "everything absent" are provable with no real binary. */
+/** Injectable seams for `resolveClaudeExecutable`; production uses the live filesystem, PATH and subprocess. */
 export interface ResolveClaudeExecutableDeps {
   env?: NodeJS.ProcessEnv;
   home?: string;
   exists?: (path: string) => boolean;
-  /** A LIVE `which claude` lookup, never PATH resolved once and cached to disk — that staleness is config.ts's
-   * `resolveClaudeBin`, which this routes around. `undefined` when `claude` is off PATH. */
+  /** A LIVE `which claude` lookup, avoiding config.ts's stale disk-cached `resolveClaudeBin`. */
   which?: () => string | undefined;
-  /** --version probe: true on success; false remains valid for old fakes, or return CanExecuteFailure
-   * to include the cause in the refusal (W1-T901 design (i)). */
+  /** --version probe: true on success; false or CanExecuteFailure on failure (W1-T901). */
   canExecute?: (path: string) => boolean | CanExecuteFailure;
   /** The candidate table — DATA, defaults to `CLAUDE_EXECUTABLE_LOCATIONS`. */
   locations?: ClaudeExecutableCandidate[];
@@ -1110,8 +1070,7 @@ function defaultWhich(): string | undefined {
 /** Cap on the captured stderr excerpt (W1-T901 design (iii)) — a diagnosis needs a first line, not a dump. */
 const CAN_EXECUTE_FAILURE_MESSAGE_MAX = 200;
 
-/** Capture errno or exit code and a bounded first stderr line. Avoid `.cmd` and `process.env` to keep
- * argv and the child environment out of the diagnostic (W1-T442). */
+/** Avoid `.cmd` and `process.env` so argv and the child environment stay out of the diagnostic (W1-T442). */
 function describeExecFailure(err: unknown): CanExecuteFailure {
   const e = err as (NodeJS.ErrnoException & { stderr?: Buffer | string | null }) | undefined;
   const code = typeof e?.code === "string" ? e.code : undefined;
@@ -1123,8 +1082,7 @@ function describeExecFailure(err: unknown): CanExecuteFailure {
 
 function defaultCanExecute(path: string): boolean | CanExecuteFailure {
   try {
-    // stdout ignored; stderr piped so a crashing binary's first diagnostic line is capturable, still bounded and never the
-    // child env — see describeExecFailure above.
+    // Pipe only stderr, bounded, so a crashing binary's first line is capturable.
     execFileSync(path, ["--version"], { stdio: ["ignore", "ignore", "pipe"] });
     return true;
   } catch (err) {
@@ -1132,8 +1090,7 @@ function defaultCanExecute(path: string): boolean | CanExecuteFailure {
   }
 }
 
-/** Probe override, live PATH, then known locations with `--version`. Cache the first runnable path.
- * {@link ClaudeToolchainBlockedError} records missing and failed candidates before the SDK spawns (W1-T113). */
+/** Probe override, live PATH, then known locations, caching the first runnable path (W1-T113). */
 export function resolveClaudeExecutable(cache: ClaudeExecutableCache, deps: ResolveClaudeExecutableDeps = {}): string {
   if (cache.resolved) return cache.resolved;
   const env = deps.env ?? process.env;
@@ -1172,15 +1129,13 @@ export function resolveClaudeExecutable(cache: ClaudeExecutableCache, deps: Reso
 /** Shared spawnWorker cache; daemon boot logs the same answer without resolving separately (W1-T113). */
 export const claudeExecutableCache: ClaudeExecutableCache = createClaudeExecutableCache();
 
-/** Pure macOS grants: fresh claudeBin, never stale config.claudeBin, plus /usr/bin/security.
- * Testable without keychain side effects or platform gates (W1-T113). */
+/** Pure macOS grants: fresh claudeBin plus /usr/bin/security (W1-T113). */
 export function workerKeychainGrantApps(claudeBin: string): string[] {
   return [claudeBin, "/usr/bin/security"];
 }
 
-/** Read accountUuid/emailAddress fresh so ensureWorkerKeychain detects Anthropic account switches.
- * The keychain acct is the OS username across switches. Keep this read local to avoid the
- * account-usage.ts → panel-actions.ts → worker.ts cycle. Read failures are soft (W1-T265). */
+/** Read the account fresh to detect Anthropic account switches; the keychain acct does not change. Kept local to avoid
+ * an import cycle (W1-T265). */
 export function resolveActiveAccountId(path: string = join(homedir(), ".claude.json")): string | undefined {
   try {
     const parsed = JSON.parse(readFileSync(path, "utf8")) as {
@@ -1195,13 +1150,11 @@ export function resolveActiveAccountId(path: string = join(homedir(), ".claude.j
   }
 }
 
-/** `<root>/state/account-usage-projection.json`. Invariant: it MUST equal account-usage.ts's own `USAGE_PROJECTION_REL`.
- * Duplicated rather than imported for the cycle reason {@link resolveActiveAccountId} gives, and a test asserts the two
- * literals stay equal (W1-T2516). */
+/** Invariant: MUST equal account-usage.ts's `USAGE_PROJECTION_REL`; duplicated to avoid a cycle, and a test pins
+ * equality (W1-T2516). */
 export const WORKER_USAGE_PROJECTION_REL = join("state", "account-usage-projection.json");
 
-/** Persist cachedUsageUtilization before HOME reaping or headless hosts lose the panel's primary reading.
- * Atomically write only uuid, fetchedAtMs and two usage windows. Fail silently and return whether written (W1-T2516). */
+/** Persist cachedUsageUtilization before HOME reaping, atomically and failing silently (W1-T2516). */
 export function captureWorkerUsageProjection(
   root: string,
   workerHome: string,
@@ -1270,8 +1223,7 @@ export interface SpawnWorkerArgs {
   permissionMode: PermissionMode;
   /** Path to the worker settings file (permissions + hooks + sandbox). */
   settingsFile: string;
-  /** W1-T1289: egress mode defaults to worker-egress env, else observe. Broker failure reports and proceeds in observe,
-   * refuses in enforce; off skips it. Hooks replace production's CLI check and broker start in tests. */
+  /** W1-T1289: egress mode defaults to worker-egress env, else observe. Enforce refuses on broker failure; off skips it. */
   egress?: {
     mode?: WorkerEgressMode;
     checkVersion?: (bin: string) => string;
@@ -1291,16 +1243,16 @@ export interface SpawnWorkerArgs {
   logWorkerSpawnWithheld?: (row: Record<string, unknown>) => void;
   /** W1-T20385: green pull requests that waited for a review when this build was let in; undefined when nobody could tell. */
   reviewsWaiting?: number;
-  /** W1-T20593: the provider whose lab wrote the draft this build finishes, for a task with a turn in the draft trial (draft-trial.ts). It is
-   *  asked first, before the capability's preference. The operator's own preference and every capacity rule stand above it. */
+  /** W1-T20593: the provider that wrote the draft this build finishes, asked before the capability preference
+   * (draft-trial.ts). */
   draftProvider?: WorkerProviderId;
   /** Enables the implement lane's read-only rule lookup, with a ledger sink for every call. */
   ruleLookup?: {
     onPulled: WorkerRulePulledSink;
     learningLookup?: WorkerLearningLookup;
   };
-  /** SDK Options.disallowedTools hides tools; settings deny can leak under bypassPermissions (claude-code#20946;
-   * {@link DenyFloorVerdict}). Caller default is unrestricted (W1-T2591); every spawn adds connector denies (W1-T9489). */
+  /** SDK disallowedTools hides tools, which settings deny may not under bypassPermissions. Every spawn adds connector
+   * denies (W1-T9489). */
   disallowedTools?: readonly string[];
   /** W1-T15434: worktree directories `Write` is limited to on Claude and cash spawns; absent adds no limit. */
   writeScope?: readonly string[];
@@ -1314,8 +1266,8 @@ export interface SpawnWorkerArgs {
   /** Resume an existing session (auto-choose round-trip, fix rounds). */
   resumeSessionId?: string;
   forkSession?: true;
-  /** W1-T10164: identity comes from the prior result, not the requested mount. contextPrompt is
-   * self-contained task/action context for a selected provider that cannot resume that session. */
+  /** W1-T10164: identity comes from the prior result. contextPrompt is self-contained context for a provider that cannot
+   * resume. */
   continuation?: { provider?: WorkerProviderId; contextPrompt: string };
   /** Extra env vars merged into the allowlisted child env (never ANTHROPIC_*). */
   env?: Record<string, string>;
@@ -1340,11 +1292,10 @@ export interface SpawnWorkerArgs {
   routingFallback?: { rule: "cash-fallback" | "cash-opus-fallback" | "cash-sonnet-fallback" | "overflow-fallback"; capacities: ProviderCapacity[];
     /** W1-T14200: the blocked auction's own clock and reset curve, so the fallback's record judges as it did. */
     headroomTiming?: ProviderHeadroomTiming };
-  /** W1-T13672: set only on the auction re-entry of a cash-mount spawn whose expected cost missed its allowance share.
-   *  A blocked auction then hands the spawn back to its own cash route instead of a squeeze fallback. */
+  /** W1-T13672: set only on a deferred cash-mount spawn's auction re-entry; a blocked auction returns it to its cash
+   * route. */
   cashDeferred?: CashAdmissionDecision;
-  /** A known-answer review measures this one cash deployment: no deferral to a subscription, no other rung of the ladder.
-   *  The fleet's daily cash limit still holds. */
+  /** A known-answer review measures this one cash deployment only; the daily cash limit still holds. */
   cashPinnedDeployment?: string;
   /** The cash-simple trial's decision for this run; the cash arm also restricts the cash ladder. */
   routingTrial?: { id: string; arm: string; reason: string; models?: readonly string[] };
@@ -1379,8 +1330,7 @@ export interface SpawnWorkerArgs {
       config: Config,
       selection?: Pick<ProviderCapacity, "model" | "effort">,
     ) => Promise<WorkerResult>;
-    /** Test seam for the contained Azure adapter. Production reads the daemon-only API key
-     * directly and never places it in a worker environment. */
+    /** Test seam for the contained Azure adapter; production reads the daemon-only API key, never in worker env. */
     spawnOpenWeight?: (
       args: Omit<SpawnWorkerArgs, "env"> & { workerEnv?: Record<string, string>; workerHome: string; zdotdir?: string },
       config: Config,
@@ -1389,8 +1339,7 @@ export interface SpawnWorkerArgs {
     /** Test seam: the auction's drawn value in [0, 1), in place of the seeded draw (W1-T4617). */
     draw?: number;
     /**
-     * W1-T5535: the fix rung's learned acceptance arms. Set ONLY by `runFixRung`; absent, the auction weighs
-     * headroom alone, exactly as before. Ignored for a task enrolled in a live routing experiment.
+     * W1-T5535: the fix rung's learned acceptance arms, set ONLY by `runFixRung`. Ignored in a live routing experiment.
      */
     learnedArms?: FixLearnedArms;
     /** Best-effort durable projection for the console; never allowed to change spawn outcome. */
@@ -1399,12 +1348,9 @@ export interface SpawnWorkerArgs {
     /** Test seam (W1-T14200): the reset curve in place of plan/policy.yaml's `headroom.curve`. */
     loadHeadroomPolicy?: () => HeadroomPolicy;
   };
-  /** Restrict built-in tools; `sandboxIntent` marks the exact-head disposable reviewer, and
-   * `sandboxReadRoots` is ignored outside that intent. Unselected Claude interprets only `tools`;
-   * Codex also uses the intent to choose its sandbox permission profile. */
+  /** Restrict built-in tools; `sandboxIntent` marks the disposable reviewer, the only user of `sandboxReadRoots`. */
   tools?: string[];
-  /** Equivalent cash tools for a blocked auction (W1-T3692, W1-T3696). The prompt precedes the
-   * auction, so declare these only when it gives git to the harness. Otherwise fallback judges `tools`. */
+  /** Cash tools for a blocked auction (W1-T3692); declare only when the prompt gives git to the harness. */
   cashTools?: readonly string[];
   /** The task's own `files:`, for a provider whose adapter commits the writer's edits (W1-T18810). */
   declaredFiles?: readonly string[];
@@ -1412,61 +1358,48 @@ export interface SpawnWorkerArgs {
   rulesByPointer?: true;
   sandboxIntent?: "disposable-review";
   sandboxReadRoots?: string[];
-  /** The containment probe's empty target beside its cwd. A private-registry Claude worker gets it READ-ONLY, so an
-   * outside write meets a real OS refusal instead of a private tmpfs. Any other shape is refused, and no other route reads it. */
+  /** The containment probe's target, READ-ONLY for a private-registry Claude worker so an outside write meets a real OS
+   * refusal. */
   probeReadOnlyDir?: string;
-  /** Override the toolchain-resolution cache and seams. Omitted means the shared per-process `claudeExecutableCache` and live
-   * fs/PATH/subprocess; tests inject a fresh cache and fakes here rather than reaching into the module-level singleton
-   * (W1-T113). */
+  /** Override the toolchain-resolution cache and seams; omitted uses the shared `claudeExecutableCache` (W1-T113). */
   claudeExecutable?: { cache?: ClaudeExecutableCache; deps?: ResolveClaudeExecutableDeps };
-  /** Override the darwin-only keychain-provisioning gate and seams. Omitted means the real `process.platform` and
-   * `ensureWorkerKeychain`'s live defaults; tests inject `platform: "darwin"` plus a fake runner and exists to drive this
-   * gate on a non-macOS runner with no real keychain (W1-T113). */
+  /** Override the darwin keychain gate and seams, so tests can drive it off macOS (W1-T113). */
   keychain?: {
     platform?: NodeJS.Platform;
     runner?: SecurityRunner;
     exists?: (path: string) => boolean;
-    /** Injectable reader for the NON-DARWIN credential file, mirroring `runner`/`exists`. Omitted reads the real file. The
-     * suite drives that production default against real fixture files, because a test that only ever supplies its own reader
-     * proves nothing about the shipping path. */
+    /** Reader for the non-darwin credential file; omitted reads the real file. */
     readCredentialFile?: (path: string) => string;
-    /** The active Anthropic account identity for THIS spawn — a NAME, never a secret — so an account switch under the
-     * unlabelled default store re-provisions instead of silently spending the stale copy. Omitted resolves fresh via {@link
-     * resolveActiveAccountId}, never off the keychain's `acct` (W1-T265). */
+    /** The active account NAME for this spawn, so an account switch re-provisions. Omitted resolves via {@link
+     * resolveActiveAccountId} (W1-T265). */
     accountId?: string;
-    /** Set when the PRIOR spawn died on the containment preflight's expiry-named reason, forcing re-provisioning even when the
-     * sidecar expiry check saw nothing wrong. NOT YET WIRED to any containment token — this is the hook a future caller sets
-     * (W1-T293 arm 3). */
+    /**
+     * Forces re-provisioning after an expiry-named preflight death. NOT YET WIRED to any containment token (W1-T293).
+     */
     priorSpawnCredentialExpired?: boolean;
-    /** The dispatcher's own run-length estimate, forwarded verbatim to `ensureWorkerKeychain`'s `expectedRunMs`; a real
-     * estimate belongs at this call site, never invented inside worker-home.ts. Supplied, it widens the effective expiry skew
-     * and — after a re-provision attempt — refuses the spawn with `credential-too-short-for-run` when even a fresh credential
-     * cannot outlast the run. Appended LAST, so no positional caller shifts (W1-T2518, W1-T2398). */
+    /**
+     * The dispatcher's run-length estimate for `ensureWorkerKeychain`, which may refuse `credential-too-short-for-run`
+     * (W1-T2518). Appended LAST.
+     */
     expectedRunMs?: number;
-    /** W1-T15917: the setup token `ensureWorkerKeychain` treats as the credential. Omitted with this seam supplied means NO
-     * token, so a suite that fakes the keychain never picks up an exported `CLAUDE_CODE_OAUTH_TOKEN`; with no seam at all
-     * (every production spawn) the process environment's token is used. */
+    /**
+     * W1-T15917: the setup token. With this seam and no value there is none; without the seam the env token is used.
+     */
     envToken?: string;
   };
-  /** Attribution markers threaded into the child's env. Env propagates downhill through `bash -c`, so every descendant
-   * inherits them and the orphan sweep attributes a stray survivor back to its run and task. Optional: omitting them still
-   * gets process-group containment, but a survivor cannot be re-attributed if teardown itself never ran (W1-T117). */
+  /** Attribution env markers, inherited by descendants so the orphan sweep can attribute survivors (W1-T117). */
   runId?: string;
   /** Internal coding-canary identity; never included in the worker prompt. */
   canaryAttemptId?: string;
   /** Internal worker-spawn identity, assigned by spawnWorker before the reducer runs. */
   workerSpawnAttemptId?: string;
   taskId?: string;
-  /** Synchronous, durable sink for the pre-execution provider/model assignment. The worker
-   * catches a sink failure and does not start attributing terminal rows to an event it could not
-   * write; routing and billing behavior stay unchanged when telemetry is unavailable. */
+  /** Synchronous durable sink for the pre-execution assignment; its failure never changes routing or billing. */
   onSelectionAssignment?: (assignment: WorkerSelectionAssignment) => void;
-  /** W1-T19981: the longest one Bash command of a Claude worker may run, default and maximum. Read when the process starts,
-   * after {@link onSelectionAssignment}, so it can follow the chosen model. Not part of `env`: that replaces the daemon's
-   * own environment where a blocked spawn looks for its paid fallback. Undefined leaves the worker's usual limit. */
+  /** W1-T19981: Bash command time limits, read after {@link onSelectionAssignment}. Not part of `env`, which replaces
+   * the daemon's environment. */
   shellCommandLimitMs?: () => number | undefined;
-  /** Called with the chosen shell-backed provider, and the model Codex would run, before its home, credential or process
-   * exists. A throw refuses the start and reaches the caller unchanged. Cash has no shell, so its own adapter boundary answers for it. */
+  /** Called with the chosen shell-backed provider before its home or process exists; a throw refuses the start. */
   assertProviderProven?: (provider: "claude" | "codex", model?: string) => void;
   draftRouting?: {
     lane: string;
@@ -1481,18 +1414,16 @@ export interface SpawnWorkerArgs {
     cashAvoidModels?: readonly string[];
     subscriptionRetry?: boolean;
   };
-  /** A departing cash-ladder rung or outer fallback selection, before its successor. A routing
-   * refusal does not establish invocation; the result retains the actual terminal evidence.
-   * The final rung remains the ordinary worker result; a sink failure never changes flow. */
+  /**
+   * A departing cash-ladder rung or fallback selection; not proof of invocation, and a sink failure never changes flow.
+   */
   onModelFallbackAttempt?: (attempt: {
     selectionAssignmentId?: string;
     model: string;
     reason: "deployment-absent" | "unsupported-response-format" | "draft-contract" | "cash-sonnet-refused" | "capacity_shortfall" | "cash-draft-fit";
     result?: WorkerResult;
   }) => void;
-  /** Injectable seam: override the process-group spawn and teardown. Omitted means the real
-   * `spawnDetachedGroup`/`teardownProcessGroup`, so containment wiring stays provable without a real `claude` binary
-   * (W1-T117). */
+  /** Override the process-group spawn and teardown so containment is testable (W1-T117). */
   containment?: {
     spawn?: (
       opts: ContainedSpawnOptions,
@@ -1501,56 +1432,43 @@ export interface SpawnWorkerArgs {
     ) => ContainedProcess;
     teardown?: (pgid: number) => void;
   };
-  /** Sink for a spawn's ASYNCHRONOUS 'error' event — the only place the errno appears, since the no-pid throw unwinds before
-   * the event fires. A callback rather than a holder the caller reads after catching, and the reason is a race: the event may
-   * not have fired when the catch runs, so a holder is read too early exactly when the spawn failed fastest. Wired here but
-   * destined for run-task.ts's ledger, which worker.ts cannot reach. Omitted swallows the error as before (W1-T442). */
+  /**
+   * Sink for the spawn's async 'error' event, the only place the errno appears. A callback, because a holder would race
+   * (W1-T442).
+   */
   onSpawnError?: (err: NodeJS.ErrnoException) => void;
-  /** Receives the worker's bound ROOT pid the moment the SDK spawns it — the same pid `pidRef` tears down. The quiet-worker
-   * watchdog reads the process tree under it (W1-T7807). Must not throw. Omitted leaves behaviour byte-identical. */
+  /** Receives the worker's ROOT pid for the quiet-worker watchdog (W1-T7807). Must not throw. */
   onWorkerPid?: (pid: number) => void;
-  /** Injectable seam: override the SDK's own `query()` entry point. Omitted means the real SDK `query`, a live `claude`
-   * subprocess. Tests inject a fake async iterable so the process-group teardown wiring is exercised end to end, on both
-   * paths, with no real binary (W1-T117). */
+  /** Override the SDK's `query()` so tests can run without a real binary (W1-T117). */
   queryFn?: typeof query;
-  /** Forwarded verbatim to {@link collectWorkerResult}'s `streamObserver` — the ONE seam turning the SDK message stream this
-   * call already consumes into working, tool-executing and heartbeat events. Omitted leaves behaviour byte-identical.
-   * run-task.ts wires the REAL observer at its own spawn call sites, so `worker.state` comes from live runs and not only from
-   * a test (Standing rule 14; W1-T942). */
+  /** Forwarded to {@link collectWorkerResult}'s `streamObserver`; run-task.ts wires the real one (W1-T942). */
   streamObserver?: WorkerStreamObserver;
   /** W1-T14037: a reviewer spawn's recorded proof commands; its tool lineage then kinds each command call. Omitted: unchanged. */
   reviewer?: WorkerToolLineageOptions["reviewer"];
-  /** THE CLOCK BOUND. Omitted means no `AbortController` is constructed at all. When set, {@link
-   * createWorkerClockBoundWatchdog} aborts THIS call's query once `boundMs` elapses since the last observed stream activity —
-   * never on total run age — and `spawnWorker` throws {@link WorkerAbandonedError} carrying the evidence. run-task.ts wires
-   * the real bound at its dispatch-spawn wrapper, never here (Standing rule 14; W1-T1045). */
+  /**
+   * THE CLOCK BOUND. Omitted builds no `AbortController`. {@link createWorkerClockBoundWatchdog} aborts after `boundMs`
+   * of stream silence, never total age, and `spawnWorker` throws {@link WorkerAbandonedError} (W1-T1045).
+   */
   clockBound?: { boundMs: number; now?: () => number; pollMs?: number };
-  /** W1-T5659 — a caller's cancel. Aborting it aborts THIS call's query (chained into the same `options.abortController` the
-   * clock bound uses; one is constructed when only this is set). Omitted leaves behaviour byte-identical. */
+  /** W1-T5659: a caller's cancel, chained into the same `options.abortController` as the clock bound. */
   signal?: AbortSignal;
   memoryAdmissionSinceMs?: number;
   memoryRankAs?: WorkerClass;
   /** W1-T18116: the lane this call works for. The memory line's rows name it; it decides nothing. */
   memoryLane?: string;
   onMemoryAdmissionEnd?: () => void;
-  /** Observe the per-spawn worker-home reap this teardown already runs. `reapWorkerHome` ALREADY COMPUTES a {@link
-   * WorkerHomeReapResult} naming what it removed and why, and that value was discarded in statement position until this.
-   * Called on EVERY exit path including a thrown error, never allowed to throw. INSTRUMENTATION ONLY: it observes, it never
-   * decides what is reaped or when (W1-T2441). */
+  /** Observes the per-spawn home reap on every exit path. INSTRUMENTATION ONLY, never throws (W1-T2441). */
   logHomeReap?: (result: WorkerHomeReapResult, spawn: { runId?: string; taskId?: string }) => void;
-  /** Sink for the darwin keychain rung's {@link WorkerKeychainSummary}, observed on EVERY darwin provisioning call whether or
-   * not `expectedRunMs` was supplied, so how often the credential's expiry margin is really exercised becomes answerable
-   * off-host. Never called on the non-darwin path, which returns no summary. Omitted logs {@link defaultLogKeychainHeadroom}
-   * to stderr (W1-T2518). */
+  /** Sink for the darwin {@link WorkerKeychainSummary}; omitted logs {@link defaultLogKeychainHeadroom} (W1-T2518). */
   logKeychainHeadroom?: (
     summary: WorkerKeychainSummary,
     expectedRunMs: number | undefined,
     spawn: { runId?: string; taskId?: string },
   ) => void;
-  /** W1-T2699: the daemon-held secret boundary. Omitted, this spawn's env stays byte-identical. With
-   *  both model fields, `CLAUDE_CODE_OAUTH_TOKEN` is replaced by a sentinel and a loopback base URL;
-   *  with `credentialHelperSocketPath`, `args.cwd`'s worktree git config points at the socket helper.
-   *  The daemon (W1-T5115) passes the git half ALONE, leaving the model credential env untouched. */
+  /**
+   * W1-T2699: the daemon-held secret boundary. Model fields swap `CLAUDE_CODE_OAUTH_TOKEN` for a sentinel;
+   * `credentialHelperSocketPath` wires git. The daemon passes the git half ALONE.
+   */
   secretBoundary?: SecretBoundaryHandles;
 }
 
@@ -1583,9 +1501,8 @@ export function buildInboxDraftWorkerArgs(args: {
   };
 }
 
-/** W1-T3573, PRIMARY CONTROL (test/bound-kind-declared.test.ts): keep review and manual out of
- * the shared implement spawn's unrestricted default. Their output contract needs Bash for git
- * and gh, plus web tools, while AskUserQuestion, Agent, and Monitor are unsafe unattended. */
+/** W1-T3573, PRIMARY CONTROL (test/bound-kind-declared.test.ts): keep review and manual out of the implement spawn's
+ * unrestricted default; AskUserQuestion, Agent and Monitor are unsafe unattended. */
 export const GENERIC_ROUTE_TOOL_BOUNDS = {
   review: ["Read", "Write", "Edit", "Grep", "Glob", "Bash", "WebSearch", "WebFetch"],
   manual: ["Read", "Write", "Edit", "Grep", "Glob", "Bash", "WebSearch", "WebFetch"],
@@ -1593,33 +1510,29 @@ export const GENERIC_ROUTE_TOOL_BOUNDS = {
 
 export type GenericRouteLane = keyof typeof GENERIC_ROUTE_TOOL_BOUNDS;
 
-/** PRIMARY CONTROL (W1-T3616, W1-T1266; test/bound-kind-declared.test.ts): missing lanes inherit
- * unrestricted tools. Derive bounds from lane prompts: recon and diagnose need read-only git,
- * retro edits one existing plan file and creates proposal records, and alert_fix needs fix tools plus commit and push.
- * "ROUTE NOTHING HERE". W1-T3656 pairs Claude Bash with openweight RunCheck (W1-T3615, W1-T3617,
- * W1-T3572) so shell-less command lanes can still run. TRAP: openWeightTools throws on Bash.
- * The guard must still redden if Claude loses Bash. */
+/**
+ * PRIMARY CONTROL (W1-T3616, W1-T1266; test/bound-kind-declared.test.ts): missing lanes inherit unrestricted tools, so
+ * bounds derive from lane prompts. "ROUTE NOTHING HERE". W1-T3656 pairs Claude Bash with openweight RunCheck; TRAP:
+ * openWeightTools throws on Bash, and the guard must redden if Claude loses Bash.
+ */
 export const DISPATCH_LANE_TOOL_BOUNDS = {
   recon: { claude: ["Read", "Grep", "Glob", "Bash"], openweight: ["Read", "Grep", "Glob", "RunCheck"] },
   diagnose: { claude: ["Read", "Grep", "Glob", "Bash"], openweight: ["Read", "Grep", "Glob", "RunCheck"] },
   // W1-T19047: Claude and cash both limit Write to DISPATCH_LANE_WRITE_SCOPES.
   retro: { claude: ["Read", "Grep", "Glob", "Edit", "Write", "Bash"], openweight: ["Read", "Grep", "Glob", "Edit", "Write", "RunCheck"] },
-  // Acceptance reviewer (runReview, run-task.ts), added after W1-T3726. Claude mirrors SPECIALIST_TOOLS;
-  // test/the-review-lane-diverts-to-cash-under-a-squeeze.test.ts pins it without a cyclic specialist-panel.ts import.
+  // Acceptance reviewer (runReview). Claude mirrors SPECIALIST_TOOLS, pinned by
+  // test/the-review-lane-diverts-to-cash-under-a-squeeze.test.ts.
   review: { claude: ["Read", "Grep", "Glob", "Bash"], openweight: ["Read", "Grep", "Glob", "RunCheck"] },
-  // alert_fix commits and pushes, which the check-runner deliberately cannot do (no git write, no
-  // forge). It has no open-weight equivalent and stays Claude-only until one is ruled on.
+  // alert_fix commits and pushes, which the check-runner cannot, so it stays Claude-only.
   alert_fix: { claude: FIX_WORKER_TOOLS },
 } as const satisfies Record<string, { claude: readonly string[]; openweight?: readonly string[] }>;
 
-/** W1-T3696 (2)/(3): separate implement lists because Claude lacks RunCheck and cash refuses Bash;
- * Claude was historically unrestricted (W1-T2591/W1-T3573). {@link harnessOwnsGitFor} keeps forge verbs with
- * the harness, preserving W1-T3572's removal of cheap-model forge authority. */
+/** W1-T3696: separate implement lists because Claude lacks RunCheck and cash refuses Bash. {@link harnessOwnsGitFor}
+ * keeps forge verbs with the harness (W1-T3572). */
 export const IMPLEMENT_CASH_TOOLS: readonly string[] = ["Read", "Write", "Edit", "Grep", "Glob", "RunCheck"];
 
-/** W1-T3696 (2): bound Claude implement like alert_fix/FIX_WORKER_TOOLS, closing W1-T2591's unrestricted default.
- * Builds need npm/git/gh, not web (W1-T210) or cost-multiplying Task subagents. Review/manual retain web.
- * FALSIFIER: WorkerResult.permissionDenials; widen only after an observed denial. */
+/** W1-T3696: bound Claude implement like FIX_WORKER_TOOLS: npm/git/gh, no web or Task. FALSIFIER:
+ * WorkerResult.permissionDenials; widen only after an observed denial. */
 export const IMPLEMENT_CLAUDE_TOOLS: readonly string[] = ["Read", "Write", "Edit", "Grep", "Glob", "Bash"];
 
 /** W1-T4094: the in-process rule tool, added to a declared bound only when a spawn carries `ruleLookup`. */
@@ -1637,8 +1550,7 @@ export interface WorkerRulePullMeta {
 
 export type WorkerRulePulledSink = (id: string, status: "found" | "missing" | "error", meta?: WorkerRulePullMeta) => void;
 
-/** `selected`, when present, is the run-bound contract: only those handles are served, each from its own store. Without it,
- *  `allowedIds` gates a lookup against the merged layered corpus (the legacy/ad-hoc shape, unchanged). */
+/** `selected`, when present, serves only those handles; otherwise `allowedIds` gates the merged corpus. */
 export interface WorkerLearningLookup {
   homes: LayeredLearningsHomes;
   allowedIds: readonly string[];
@@ -1712,9 +1624,8 @@ export function implementToolBound(
   fallback: readonly string[] | undefined,
 ): readonly string[] | undefined {
   if (canonicalWorkerProviderId(provider ?? "") === "cash") return IMPLEMENT_CASH_TOOLS;
-  // `fallback` is the generic-route bound for `review`/`manual` -- a DIFFERENT task type that was deliberately granted WebSearch+WebFetch.
-  // Only the implement lane's own `undefined` (W1-T2591's unrestricted default) becomes the declared bound here; a lane that already names
-  // its tools keeps them.
+  // Only the implement lane's `undefined` becomes the declared bound; `review`/`manual` keep their web-granting
+  // `fallback`.
   return fallback ?? IMPLEMENT_CLAUDE_TOOLS;
 }
 
@@ -1745,9 +1656,8 @@ function writeScopeHook(cwd: string, writeScope: readonly string[]): HookCallbac
   };
 }
 
-/** W1-T3726: offer {@link DISPATCH_LANE_TOOL_BOUNDS}' cash surface to a blocked auction; undefined stays subscription-only.
- * TRAP: args.cashTools ?? args.tools gave recon/diagnose Claude Bash, which cash refused despite W1-T3656's rows.
- * Unlike {@link resolveDispatchLaneToolBound}, missing cash rows are allowed (alert_fix needs forge verbs); unknown lanes throw. */
+/** W1-T3726: the cash surface offered to a blocked auction. TRAP: args.cashTools ?? args.tools gave recon/diagnose Bash,
+ * which cash refuses. Unknown lanes throw. */
 export function cashDivertToolsForLane(lane: string): readonly string[] | undefined {
   const byProvider = (DISPATCH_LANE_TOOL_BOUNDS as Record<string, Record<string, readonly string[] | undefined>>)[lane];
   if (byProvider === undefined) {
@@ -1758,27 +1668,23 @@ export function cashDivertToolsForLane(lane: string): readonly string[] | undefi
   return byProvider.openweight;
 }
 
-/** Shape {@link cashDivertToolsForLane} for an unconditional spawn call, like harnessCommitForShellLessWorker.
- * Keep the tested branch here: recon/diagnose call sites in run-task.ts lack unit coverage,
- * and diff-coverage would flag each added conditional line. */
+/** Keeps the tested branch here, not at the uncovered recon/diagnose call sites in run-task.ts. */
 export function cashDivertSpawnFields(lane: string): { cashTools?: readonly string[] } {
   const tools = cashDivertToolsForLane(lane);
   return tools === undefined ? {} : { cashTools: tools };
 }
 
-/** What a spawn pinned to one cash deployment adds: that deployment, and the lane's cash tools, because no blocked auction
- *  swaps them in for it. A mount on any other provider adds nothing. */
+/** Adds the pinned deployment and the lane's cash tools; other providers add nothing. */
 export function cashPinSpawnFields(lane: string, mount: { provider?: WorkerProviderId; model?: string }): Pick<SpawnWorkerArgs, "cashPinnedDeployment" | "tools"> {
   const tools = cashDivertToolsForLane(lane);
   return mount.provider !== "cash" || mount.model === undefined || tools === undefined ? {}
     : { cashPinnedDeployment: mount.model, tools: [...tools] };
 }
 
-/** W1-T3692: cash eligibility must check actual tools, not lane names: openWeightTools throws
- * on unsupported tools, turning a guessed fallback into a crash. Undefined inherits unrestricted
- * Bash (git write/forge), which the check-runner lacks, so an absent bound is never eligible. */
-/** W1-T3696: harness owns git exactly for declared shell-less bounds, matching the output contract.
- * Undefined tools inherits Bash, so false: that worker could have committed itself. */
+/**
+ * W1-T3692: judge cash eligibility on actual tools, since openWeightTools throws on unsupported ones. Undefined
+ * inherits Bash, so it is never eligible, and the harness owns git only for declared shell-less bounds (W1-T3696).
+ */
 export function harnessOwnsGitFor(tools: readonly string[] | undefined): boolean {
   if (tools === undefined) return false;
   return !tools.includes("Bash");
@@ -1790,15 +1696,13 @@ function harnessOwnsGitForProvider(args: SpawnWorkerArgs, provider: WorkerProvid
 }
 
 export function cashCanServeToolSurface(tools: readonly string[] | undefined): boolean {
-  // Empty is declared, not absent: RISK_JUDGE_TOOLS (lib/risk-judge.ts) and both feedback judges
-  // need no exploration ("everything it needs is in the prompt — no exploration"); every([]) is true.
+  // Empty is declared, not absent: the risk and feedback judges need no exploration, and every([]) is true.
   if (tools === undefined) return false;
   return tools.every((tool) => OPENWEIGHT_FUNCTIONS[tool] !== undefined);
 }
 
-/** W1-T3692: ledger the specific reason a blocked auction cannot divert to cash. */
-/** Re-exported from config.ts, where it lives so {@link providerRoutingOwnsHeadroom} can read the
- *  SAME rule rather than a second copy of it (W1-T3705). */
+/** W1-T3692: the ledgered reason a blocked auction cannot divert to cash. Re-exported from config.ts to keep one rule
+ * (W1-T3705). */
 export { overflowFallbackRefusal };
 
 
@@ -1825,8 +1729,7 @@ function cashAdmissionApplies(args: SpawnWorkerArgs, routable: readonly WorkerPr
     args.cashSonnetEmergency !== true && args.cashDeferred === undefined && args.cashPinnedDeployment === undefined && routable.some((provider) => provider !== "cash");
 }
 
-/** The deferral when this cash-mount spawn's cheapest holding candidate misses its share; an unreadable allowance keeps
- *  the cash-first route, since the adapter's own reservation stays binding there. */
+/** Deferral when the cheapest holding candidate misses its share; an unreadable allowance keeps cash first. */
 function cashDeferral(config: Config, args: SpawnWorkerArgs, candidates: readonly string[], prompt: string,
   draftStats: DraftStats | undefined): CashAdmissionDecision | undefined {
   const nowIso = fixedClock((args.providerRouting?.now ?? Date.now)()).iso();
@@ -1870,8 +1773,7 @@ export function cashSonnetAlternatives(prompt: string, config: Config, ctx: { ru
   });
 }
 
-/** Fail-closed: an undeclared lane REFUSES rather than falling back to unrestricted (falsifier:
- * deleting a declared bound must make its own lookup refuse, not silently resume unrestricted). */
+/** Fail closed: an undeclared lane REFUSES rather than running unrestricted. */
 export function resolveGenericRouteToolBound(lane: string): readonly string[] {
   if (lane === "review" || lane === "manual") return GENERIC_ROUTE_TOOL_BOUNDS[lane];
   throw new Error(
@@ -1879,8 +1781,7 @@ export function resolveGenericRouteToolBound(lane: string): readonly string[] {
   );
 }
 
-/** Dispatch rungs have a separate fail-closed resolver: merging with resolveGenericRouteToolBound would let
- * a typo in task.type silently select a pipeline rung's bound. */
+/** A separate fail-closed resolver, so a task.type typo cannot silently select a pipeline rung's bound. */
 export function resolveDispatchLaneToolBound(lane: string, provider: string = "claude"): readonly string[] {
   const byProvider = (DISPATCH_LANE_TOOL_BOUNDS as Record<string, Record<string, readonly string[] | undefined>>)[lane];
   if (byProvider === undefined) {
@@ -1890,8 +1791,7 @@ export function resolveDispatchLaneToolBound(lane: string, provider: string = "c
   }
   const bound = byProvider[provider];
   if (bound !== undefined) return bound;
-  // Fail closed for ineligible providers (W1-T3656): alert_fix needs git writes the check-runner lacks.
-  // Claude fallback could exceed the adapter's surface; a smaller list silently narrows it (W1-T3616).
+  // Fail closed for ineligible providers (W1-T3656); a smaller list would silently narrow the surface (W1-T3616).
   throw new Error(
     `dispatch lane '${lane}' declares no tool bound for provider '${provider}' — refusing rather than ` +
       `borrowing another provider's list (W1-T3656). Declare one, or do not route this lane there.`,
@@ -1928,8 +1828,7 @@ function selectionCandidateSnapshot(capacity: ProviderCapacity): WorkerSelection
   };
 }
 
-/** Build the bounded decision record before a provider call. It records what the router assigned,
- * never what a provider later claims to have served. */
+/** The bounded decision record built before a provider call: assignment, never a served-model claim. */
 export function workerSelectionAssignment(
   args: SpawnWorkerArgs,
   input: {
@@ -2022,8 +1921,7 @@ export function workerSelectionAssignment(
   };
 }
 
-/** W1-T12150: admit only implement builds mounted to the current Sol at high effort.
- * Use the first Sol in the loaded Codex balanced high row. Without that row there is no arm. */
+/** W1-T12150: only implement builds mounted to the current Sol at high effort, and only with a Codex balanced high row. */
 function codexBuildEffortArm(
   args: Pick<SpawnWorkerArgs, "taskId" | "workerClass" | "sandboxIntent" | "ruleLookup">,
   route: { provider: WorkerProviderId; model?: string; effort?: string; capability?: CodexModelTier; capabilities?: CapabilityLadder },
@@ -2037,9 +1935,8 @@ function codexBuildEffortArm(
   });
 }
 
-/** W1-T12148: what the auction would have chosen had each weight carried the provider's measured advantage on this pipeline.
- *  It draws between the candidates the auction drew between, so a preference or an exclusion holds in both: `differs` counts
- *  only what the advantage moves. Every eligible provider's multiplier is recorded, drawn or not. */
+/** W1-T12148: the choice under measured advantage, drawn between the same candidates, so `differs` counts only what the
+ * advantage moves. */
 async function pipelineValueShadow(
   args: Pick<SpawnWorkerArgs, "workerClass" | "sandboxIntent" | "ruleLookup" | "effort">,
   auction: { selection: ProviderSelection; capacities: ProviderCapacity[]; reservePercent: number; draw: number | RoutingDrawSeed;
@@ -2139,9 +2036,7 @@ export const PROMPT_REVISION_VERSION = "prompt-revision-v1" as const;
 
 export type WorkerPromptRevision = { source: "resolved-artifact"; revision: string } | { state: "unavailable"; reason: "prompt-template-not-declared" };
 
-/** W1-T12152: the prompt revision of a call — a sha256 over the declared template and the tools it is given and denied,
- *  each tool list order-free. Two calls given the same template and tools record the same revision; a call that declared
- *  no template records the named gap, never a hash of its filled prompt. */
+/** W1-T12152: sha256 over the declared template and order-free tool lists; no template records the named gap. */
 export function workerPromptRevision(
   template: string | undefined, tools: readonly string[] | undefined, disallowedTools?: readonly string[],
 ): WorkerPromptRevision {
@@ -2152,8 +2047,7 @@ export function workerPromptRevision(
   return { source: "resolved-artifact", revision };
 }
 
-/** Emit the assignment to the caller's durable ledger sink. A sink failure is visible but never
- * changes a routing decision or causes a terminal row to pretend it has a matching event. */
+/** Emit the assignment to the durable sink; a failure is visible but never changes routing. */
 function emitWorkerSelectionAssignment(
   args: SpawnWorkerArgs,
   input: Parameters<typeof workerSelectionAssignment>[1],
@@ -2223,9 +2117,8 @@ function emitFixRoutingDecision(learned: FixLearnedArms, fields: Record<string, 
   }
 }
 
-/** W1-T5535: shape one fix auction by commit acceptance. Re-read a winning Codex draw to
- * confirm headroom before weighing served arms. On an unreadable re-read, keep the original capacity.
- * W1-T14297: a serving capability or role preference limits ranking and re-reads to its provider. */
+/** W1-T5535: shape one fix auction by commit acceptance, confirming headroom before weighing arms. W1-T14297: a serving
+ * preference limits ranking to its provider. */
 async function applyFixLearner(input: {
   args: SpawnWorkerArgs;
   learned: FixLearnedArms;
@@ -2247,8 +2140,8 @@ async function applyFixLearner(input: {
     && "assignment" in capacities[codexIndex]!.modelDecision!.solModelTrial!;
   if (codexIndex >= 0 && capability && !input.codexPreference && !solTrialTask && (input.only ?? "codex") === "codex") {
     const current = capacities[codexIndex];
-    // W1-T6360: only arms the lane's current capability row mounts compete; with no rival to the served model, no draw.
-    // W1-T13450: and only those AHEAD of the served model in that row; a trailing entry is an availability fallback.
+    // W1-T6360: only arms the lane's current capability row mounts compete, and only those AHEAD of the served model
+    // (W1-T13450).
     const rivals = mountedFixArms(learned.evidence, "codex", codexCandidatesForCapability(capabilities, capability, args.effort), current.model)
       .filter((arm) => arm.model !== current.model);
     const drawn = rivals.length > 0 ? learned.weigh([...rivals, { provider: "codex", model: current.model }], seed).arms : [];
@@ -2355,19 +2248,18 @@ export function clearClaudeCapacityCache(): void {
 }
 
 
-/** Bind capacity readings only to oauthAccount.accountUuid, never email or organization (account-usage.ts).
- * Missing, unreadable or changed shapes return undefined and never block capacity reads.
- * FALSIFIER: test/the-capacity-read-cannot-say-which-account-it-measured.test.ts. */
-/** Why a reading carries no label. Four distinct causes, kept apart for the same reason
- *  account-usage.ts keeps its own: "absent" and "unreadable" are different facts. */
+/**
+ * Bind capacity readings only to oauthAccount.accountUuid, never email or organization. Unreadable shapes return
+ * undefined and never block capacity reads. FALSIFIER:
+ * test/the-capacity-read-cannot-say-which-account-it-measured.test.ts. "absent" and "unreadable" stay distinct causes.
+ */
 export type ClaudeAccountLabelReason = "unreadable" | "unparseable" | "not-an-object" | "no-account" | "no-uuid";
 
 export type ClaudeAccountLabelRead =
   | { readonly label: string }
   | { readonly label: undefined; readonly reason: ClaudeAccountLabelReason };
 
-/** {@link readClaudeAccountLabel}'s answer WITH its reason. Every failure path names which one it
- *  took, so a host with no label can be told apart from one whose file changed shape. */
+/** {@link readClaudeAccountLabel}'s answer WITH the reason for every failure path. */
 export function readClaudeAccountLabelDetailed(
   path: string = join(homedir(), CLAUDE_CONFIG_REL),
   readFile: (p: string, enc: "utf8") => string = readFileSync,
@@ -2478,16 +2370,14 @@ export async function readClaudeProviderCapacity(
   }
 }
 
-/** {@link resolveWorkerCapabilities} and the W1-T3097 fallback report share this search order.
- * Use the task checkout first and the installed repo for probes before checkout. TRAP: `config.root`
- * holds daemon state and silently misses the repository's `.remudero/mounts.yaml`. */
+/** Shared search order: task checkout first, then the installed repo. TRAP: `config.root` holds daemon state and misses
+ * `.remudero/mounts.yaml`. */
 const INSTALL_ROOT = dirname(dirname(dirname(fileURLToPath(import.meta.url))));
 function capabilityTableSearchPaths(cwd: string, installRoot = INSTALL_ROOT): string[] {
   return [...new Set([cwd, installRoot])].map((root) => mountsPath(root));
 }
 
-/** W1-T18467: an unknown checkout rule may affect its other rules. Prefer the install table
- * if it loads. Otherwise use the known checkout rules and allow the spawn. */
+/** W1-T18467: on an unknown checkout rule, prefer the install table if it loads, else the known checkout rules. */
 export function resolveWorkerCapabilities(cwd: string, installRoot?: string): CapabilityLadder | undefined {
   let newerThanCode: CapabilityLadder | undefined;
   const [checkoutTable, installTable] = capabilityTableSearchPaths(cwd, installRoot);
@@ -2524,8 +2414,7 @@ async function resolveWorkerClaudeHealth(
       reading = { degradedModels: [], source: "unknown", detail: String((error as Error)?.message ?? error) };
     }
   } else if (args.queryFn !== undefined) {
-    // A synthetic Claude query is the established paid-spawn test seam. Keep older worker tests network-free unless they
-    // explicitly inject health evidence; the resolver itself still runs.
+    // A synthetic query is the paid-spawn test seam, so older tests stay network-free without injected health.
     reading = { degradedModels: [], source: "unknown", detail: "model health not injected for synthetic query" };
   } else {
     reading = await readClaudeModelHealth(capabilities, { now: args.providerRouting?.now });
@@ -2570,8 +2459,7 @@ export function activeWorkerCount(stateRoot?: string, probe?: RunChildProbe): nu
   return activeWorkerSpawns + liveRunChildCount(stateRoot, probe);
 }
 
-/** W1-T17943: count in-process workers by review run (`review-PR<n>-…`) or task. Setup and proofs can
- * run without a worker, so this undercounts in-flight reviews and builds. */
+/** W1-T17943: in-process workers by review run or task; this undercounts reviews and builds that run without a worker. */
 export function inProcessWorkerOwners(): { reviewWorkers: number; tasks: ReadonlySet<string> } {
   let reviewWorkers = 0;
   const tasks = new Set<string>();
@@ -2619,8 +2507,7 @@ function openOccupancyReservation(reservation: WorkerOccupancyReservation): Lear
   );
 }
 
-/** The class a spawn records when its caller names none: a disposable review sandbox is a review, a spawn carrying the
- * implement lane's rule lookup is an implement, and anything else says "unclassified" rather than guessing. */
+/** A disposable review sandbox is a review, the rule lookup marks an implement, anything else is "unclassified". */
 function workerClassOf(args: Pick<SpawnWorkerArgs, "workerClass" | "sandboxIntent" | "ruleLookup">): WorkerClass {
   if (args.workerClass) return args.workerClass;
   if (args.sandboxIntent === "disposable-review") return "review";
@@ -2659,8 +2546,7 @@ function reservationBoundContainment(
   };
 }
 
-/** Hold occupancy until settlement, including cancellation. Tests can exercise this without a provider.
- * Release the memory reservation only after the whole tree is gone (W1-T7093). */
+/** Hold occupancy until settlement, and release the memory reservation only after the whole tree is gone (W1-T7093). */
 export async function withWorkerOccupancy<T>(
   operation: () => Promise<T>,
   reservation: WorkerOccupancyReservation = {},
@@ -2706,8 +2592,7 @@ async function beginSelectedCapacityMeasurement(
   try {
     return beginProviderWindowMeasurement(await readFreshSelectedCapacity(args, config, selection, capabilities));
   } catch {
-    // Attribution telemetry is best-effort: an unreadable boundary omits consumption rather than blocking an otherwise
-    // available subscription worker before its model call begins.
+    // Best effort: an unreadable boundary omits consumption rather than blocking a subscription worker.
     return undefined;
   }
 }
@@ -2728,26 +2613,24 @@ async function finishSelectedCapacityMeasurement(
   }
 }
 
-/** Worker isolation in the Agent SDK: resolve `pathToClaudeCodeExecutable`
- * afresh (W1-T113). `env` replaces the child environment, making buildWorkerEnv()'s
- * ANTHROPIC-stripped env the billing boundary. Use `settings` for the worker settings file, and isolation mode
- * (`settingSources: []`) to skip local settings. Validate `sandbox` before launch and reap the
- * unique `env.home` in `finally` (W1-T170, W1-T2463). */
+/**
+ * Agent SDK isolation: `env` replaces the child environment, so the ANTHROPIC-stripped env is the billing boundary.
+ * Resolve the binary afresh. Use `settings` for the worker settings file, and isolation mode (`settingSources: []`).
+ * Validate `sandbox` and reap `env.home` (W1-T113, W1-T170, W1-T2463).
+ */
 
-/** Keep one `settingSources: [],` declaration. The comment-stripped census in
- * `test/what-a-worker-loads.test.ts` and plan/claims.yaml's `worker-loads-no-claude-md` claim
- * pin the literal and its trailing comma. Callers import {@link WORKER_SETTING_SOURCES}. */
+/** Keep one `settingSources: [],` declaration: `test/what-a-worker-loads.test.ts` and plan/claims.yaml's
+ * `worker-loads-no-claude-md` claim pin the literal and its trailing comma. */
 const WORKER_SPAWN_ISOLATION: { settingSources: SettingSource[] } = {
   settingSources: [],
 };
 
-/** W1-T2766: export the actual spawn settingSources, excluding all filesystem settings.
- * {@link import("./skill-workshop.js").describeWorkerSkillReachability} reads it to measure repo skill reachability. */
+/** W1-T2766: the actual spawn settingSources, read by {@link
+ * import("./skill-workshop.js").describeWorkerSkillReachability}. */
 export const WORKER_SETTING_SOURCES: SettingSource[] = WORKER_SPAWN_ISOLATION.settingSources;
 
-/** Walk context-eligible candidates once on deployment capability refusal; drafts also walk failed contracts
- * (W1-T4067) or whole-run fit refusal. One deployment historically took 21,942/22,356 errors while alternatives sat idle.
- * Exclude timeouts/truncation (double charging), oversized requests (fit-gated), and shared auth/cap refusals. */
+/** Walk candidates on capability refusal; drafts also walk failed contracts (W1-T4067). Exclude timeouts (double
+ * charging), oversized requests, and shared auth/cap refusals. */
 export async function runOpenWeightWalkingLadder(
   run: (selection: OpenWeightModelSelection) => Promise<WorkerResult>,
   selection: OpenWeightModelSelection,
@@ -2761,8 +2644,7 @@ export async function runOpenWeightWalkingLadder(
     try {
       const result = await run({ ...selection, model });
       result.routedModel = model;
-      // W1-T4079: an absent deployment (404) cannot succeed on retry but the next rung can. Remember
-      // it so selection passes over it, and walk; with no rung left, return the result as before.
+      // W1-T4079: an absent deployment (404) is remembered and walked past.
       const next = rungs[index + 1];
       if (result.openWeightCapacityShortfall && next) {
         try { onFallbackAttempt?.({ selection: { ...selection, model }, reason: "capacity_shortfall", result }); }
@@ -2812,8 +2694,7 @@ export async function runOpenWeightWalkingLadder(
  *  so the Luna ladder may still carry it. */
 function sonnetRefusedBeforeTransport(result: WorkerResult): boolean {
   if (!result.isError) return false;
-  // W1-T10384: the Foundry Claude sub-cap binds below the fleet cap, so Luna still has room even
-  // after earlier requests billed (already settled, never charged again). A fleet refusal has none.
+  // W1-T10384: the Foundry Claude sub-cap binds below the fleet cap, so Luna still has room.
   if (result.budgetRefused === true && result.cashAllowanceLimit === "foundry-claude") return true;
   if (result.budgetRefused === true && result.cashAllowanceLimit === "fleet") return false;
   if ((result.budgetSettledUsd ?? 0) > 0) return false;
@@ -2821,8 +2702,7 @@ function sonnetRefusedBeforeTransport(result: WorkerResult): boolean {
     (result.budgetReservedUsd ?? 0) === 0;
 }
 
-/** W1-T7807: wrap a contained spawn so the spawned process's pid is reported to `onWorkerPid` — the root of the process tree
- * the quiet-worker watchdog reads. With no reporter the spawn is returned untouched. */
+/** W1-T7807: report the spawned pid, the root of the tree the quiet-worker watchdog reads. */
 export function withWorkerPidReport<A extends unknown[], R extends { pid: number }>(
   spawnBase: (...spawnArgs: A) => R,
   onWorkerPid: ((pid: number) => void) | undefined,
@@ -2843,8 +2723,7 @@ export interface WorkerContinuationReceipt {
   to: WorkerProviderId;
 }
 
-/** Bounded prior narrative, original task/tool contract unchanged. The final pending action is
- * added at selection, so callers cannot size one prompt and send another. Read current files. */
+/** Bounded prior narrative with the original contract; the pending action is added at selection. */
 export function workerContinuation(previous: Pick<WorkerResult, "provider" | "text" | "blocks">,
   taskPrompt: string, cwd: string): NonNullable<SpawnWorkerArgs["continuation"]> {
   return { provider: previous.provider, contextPrompt: [
@@ -2860,8 +2739,7 @@ function hasFreshHandoff(args: Pick<SpawnWorkerArgs, "continuation">): boolean {
   return contextPrompt !== undefined && contextPrompt.trim() !== "";
 }
 
-/** Resolve only after routing. A session id has a provider namespace; cash never resumes,
- * and Codex's unchanged adapter predicate decides which sessions retain its sandbox. */
+/** Session ids are provider-namespaced, so resolve after routing; cash never resumes. */
 export function workerExecutionForProvider(args: Pick<SpawnWorkerArgs,
   "prompt" | "resumeSessionId" | "continuation" | "tools" | "sandboxIntent">, provider: WorkerProviderId):
   { prompt: string; resumeSessionId?: string; receipt?: WorkerContinuationReceipt } {
@@ -2869,8 +2747,7 @@ export function workerExecutionForProvider(args: Pick<SpawnWorkerArgs,
   const from = args.continuation?.provider === undefined ? undefined :
     canonicalWorkerProviderId(args.continuation.provider) as WorkerProviderId;
   const to = canonicalWorkerProviderId(provider) as WorkerProviderId;
-  // W1-T11596, W1-T18741: a selected registry refuses every resume (a saved session may carry older permissions), so a
-  // fresh session with the handoff is the only way on, for Codex and for Claude.
+  // W1-T11596, W1-T18741: a selected registry refuses every resume, since old sessions may carry older permissions.
   const privateFreshOnly = (to === "codex" || to === "claude") && hasFreshHandoff(args) && runtimeInstanceRegistryPrivateFile() !== undefined;
   if (args.resumeSessionId && from === to && !privateFreshOnly && (to === "claude" || to === "codex" && codexReadOnly(args))) {
     return { prompt: args.prompt, resumeSessionId: args.resumeSessionId,
@@ -2889,9 +2766,8 @@ export function workerExecutionForProvider(args: Pick<SpawnWorkerArgs,
       ...(from === undefined ? {} : { from }), to } };
 }
 
-// W1-T14916: only the daemon's descendants inherit retirement. Read it after the final wait, including
-// Codex worktree/registry prep and open-weight invocation. WorkerSpawnRetiredError becomes not-started
-// plus worker.spawn_withheld. The adapters own the scope in worker-provider.ts.
+// W1-T14916: only the daemon's descendants inherit retirement; read it after the final wait. WorkerSpawnRetiredError
+// becomes worker.spawn_withheld.
 export { currentWorkerSpawnScope, runInWorkerSpawnScope, workerSpawnRetiredBy, WorkerSpawnRetiredError, type WorkerSpawnScope } from "./worker-provider.js";
 import { workerSpawnRetiredBy, WorkerSpawnRetiredError } from "./worker-provider.js";
 
@@ -2963,8 +2839,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
     }
     return execution;
   };
-  // Host memory admission returns immediately in shadow mode; enforce waits by tier and priority until the start fits.
-  // plan/policy.yaml controls enforcement. Errors admit the start; see host-memory-admission.ts.
+  // Host memory admission: shadow returns at once, enforce waits; errors admit. See host-memory-admission.ts.
   const childReservationId = currentRunChildReservationId();
   const admissionStartedAtMs = systemClock.now();
   const retiredBy = workerSpawnRetiredBy();
@@ -3013,8 +2888,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
     logSpawnWithheld(`retired: ${retiredAfterAdmission}`);
     return abandoned;
   }
-  // Provider preparation awaits too, so each provider launch reads the mark once more. The outer finally releases the
-  // occupancy and reservation there, so this path only ledgers and returns not-started.
+  // Each provider launch re-reads the retirement mark; the outer finally releases occupancy.
   const retiredAtLaunch = (): WorkerResult | undefined => {
     const reason = workerSpawnRetiredBy();
     if (reason === undefined) return undefined;
@@ -3051,15 +2925,13 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
   // TRAP: claude -p silently ignores invalid settings. Validate against the pinned SandboxSettingsSchema here (WS-0 FF10a).
   if (selectedPolicy === undefined) validateWorkerSettingsFile(args.settingsFile);
 
-  // Capture process-global HOME before the first await. Test harnesses and embedders may vary it between concurrent calls;
-  // one worker's advisory status read must not switch another's home.
+  // Capture process-global HOME before the first await, since callers may vary it between concurrent calls.
   const realHome = selectedRealHome ?? process.env.HOME ?? homedir();
   const config = args.config ?? loadConfig();
   const paidCashDeployments = args.draftRouting?.paidCashDeployments ?? [];
   const cashAvoidModels = args.draftRouting?.cashAvoidModels ?? args.avoidModels ?? [];
   const subscriptionRetry = args.draftRouting?.subscriptionRetry === true;
-  // W1-T7094: once the slot and reservation are held and settings validate, record the bounded shadow verdict.
-  // Admit, defer and error all start identically.
+  // W1-T7094: record the shadow admission verdict; every verdict starts identically.
   if (memoryReservation) recordShadowMemoryVerdict({
     runId: args.runId,
     taskId: args.taskId,
@@ -3068,9 +2940,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
     estimateMib: memoryReservation.estimateMib,
     root: config.root,
   }, args.memoryShadow);
-  // Compute each spawn's HOME before provider selection. Codex's early return once let an operator rc file
-  // re-export ANTHROPIC_API_KEY past the process boundary. Each provider creates and reaps its own home
-  // (W1-T18, W1-T2800, W1-T170, W1-T2463).
+  // Compute each spawn's HOME before provider selection: Codex's early return once leaked ANTHROPIC_API_KEY from an
+  // operator rc (W1-T18, W1-T2800).
   const workerHomeRoot = workerHomeDir(config);
   const workerHome = perRunWorkerHomeDir(workerHomeRoot, args.runId, { perSpawn: true });
   // W1-T3607: canonicalize even a direct caller's deprecated "openweight" before routing.
@@ -3092,12 +2963,9 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
   if (args.mountProvider && !enabledWorkerProviders(config).includes(args.mountProvider)) {
     throw new Error(`mount provider '${args.mountProvider}' is not enabled by the committed host config`);
   }
-  // Read the override for operator provenance, but never let it participate in an explicit mount
-  // affinity. A pay-per-token provider has no subscription window; inventing one merely to enter
-  // the auction would manufacture telemetry and make routine routing depend on a false reading.
+  // Read the override for provenance only; a pay-per-token mount has no subscription window to invent.
   const routingPolicy = resolveProviderRoutingPolicy(config.root, config, { now: args.providerRouting?.now });
-  // W1-T14200: ONE clock and reset curve for this whole decision: the Codex read, the auction, its draw key,
-  // the recorded assignment and the published status. A fallback spawn reuses the blocked auction's.
+  // W1-T14200: ONE clock and reset curve for this whole decision; a fallback reuses the blocked auction's.
   const headroomTiming = args.routingFallback?.headroomTiming ??
     workerHeadroomTiming((args.providerRouting?.now ?? Date.now)(), args.providerRouting?.loadHeadroomPolicy);
   if (routingPolicy.fallback) {
@@ -3211,8 +3079,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
   if (!args.mountProvider && !claudeOnlyWithoutAuction) {
     const reservePercent = routingPolicy.reservePercent;
     const economyCapability = args.excludeProviders?.includes("codex") ? undefined : economyFirst?.codexCapability;
-    // W1-T16314: an auctioned review is never served a Codex model with an open divergence incident. A pinned reviewer
-    // (a calibration case or a shadow) never reaches this auction, so it still runs the model it names.
+    // W1-T16314: an auctioned review never gets a Codex model with an open divergence incident; pinned reviewers do.
     const refusedModels = args.sandboxIntent === "disposable-review" && providers.includes("codex")
       ? (await refusedReviewerModels(join(config.root, "state"))).filter((entry) => (entry.provider ?? "codex") === "codex")
       : [];
@@ -3222,8 +3089,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
       return (args.providerRouting?.readCodex ?? readCodexCapacity)(config, {
         requestedModel: mountRequest.model,
         requestedEffort: mountRequest.effort,
-        // W1-T13447: the task reaches the Codex model selection, which applies the Sol trial's arm itself, and a
-        // preference says whether it is the operator's console policy or the fix learner's re-read.
+        // W1-T13447: the Codex model selection applies the Sol trial's arm, told whose preference this is.
         ...(args.taskId ? { taskId: args.taskId } : {}),
         // A preferred model stands the Sol and Terra trials aside, so the two never both move one task.
         ...(arm ? { preferredModel: { capability: tier!, effort: mountRequest.effort ?? "default", model: arm.model } } : preferred ? { preferredModel: preferred,
@@ -3314,8 +3180,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
         capacities, auction.policy.reservePercent, args.excludeProviders, auction.policy.routableProviders, headroomTiming,
         args.crossLabExclusion,
       );
-      // W1-T5535: the draw key is read BEFORE the learner may re-read a Codex model, so a task's experiment enrolment
-      // is judged on the arms the auction would have drawn without the learner.
+      // W1-T5535: read the draw key BEFORE the learner re-reads a model, so enrolment ignores the learner.
       const keyed = auctionDrawSeed(args, auction.policy, initialCandidates.capacities, requestedCapability, headroomTiming);
       const draw = args.providerRouting?.draw ?? keyed;
       const learned = args.providerRouting?.learnedArms;
@@ -3587,9 +3452,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
       });
       let measurement: ProviderWindowMeasurement | undefined;
       try {
-        // MATERIALIZE the redirected home before the spawn, through the SAME function the Claude path calls, which writes the
-        // blank rc files that close the leak. Measured against pinned codex-cli 0.152.0: both Codex exclusions hold at the
-        // process boundary while the worker's SHELL still read the operator's exported value from `$HOME/.bashrc`.
+        // Materialize the redirected home first, so its blank rc files stop Codex's shell reading the operator's
+        // exports.
         materializeWorkerHome({ workerHome, realHome, platform: args.keychain?.platform });
         measurement = await beginSelectedCapacityMeasurement(args, config, selection, capabilities);
         const result = await runCodex({ ...args, workerHome, zdotdir: workerZdotdir(config) }, config, codexCapacity);
@@ -3608,13 +3472,12 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
         }
         result.accountLabel = selection.capacity.accountLabel;
         result.windowConsumption = await finishSelectedCapacityMeasurement(args, config, selection, measurement, capabilities);
-        // W1-T3097 (iii)/(iv): record model, capability and candidates in the ledger and mark the result
-        // only when the spawn used the missing-table fallback. Follow the mount.class_fallback pattern.
+        // W1-T3097: ledger model, capability and candidates only for the missing-table fallback.
         const capabilityFallbackReason = selection.capacity.modelDecision?.capabilityFallbackReason;
         if (capabilityFallbackReason) {
           const decision = selection.capacity.modelDecision!;
-          // TRAP: readCodexCapacity resolves its own ladder in worker-provider.ts. Without both args.model
-          // and capabilities, it also tries config.root before the install root. Record that search (W1-T17864).
+          // TRAP: readCodexCapacity without args.model and capabilities also tries config.root; record that
+          // (W1-T17864).
           const searchedPaths = [...new Set([...capabilityTableSearchPaths(args.cwd), mountsPath(config.root)])];
           result.codexCapabilityFallback = {
             reason: capabilityFallbackReason,
@@ -3649,8 +3512,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
   }
   if (args.mountProvider === "codex") {
     if (args.modelTrial) args = { ...args, ...mountRequest };
-    // No ProviderCapacity is read or fabricated on this path. The mount is the authority for
-    // choosing Codex; capacity remains an auction-only concept.
+    // The mount is the authority for Codex here; capacity is auction-only.
     const named = args.model !== undefined && modelAllowed(args.model, config) &&
       Object.values(capabilities?.codex ?? {}).some((byEffort) => Object.values(byEffort).some((models) => models.includes(args.model!)))
       ? { model: args.model, effort: args.effort }
@@ -3667,8 +3529,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
     }
     const selectionAssignmentId = emitWorkerSelectionAssignment(args, {
       provider: "codex",
-      // W1-T4615: for any other label (often a Claude alias) codexExecArgs runs the configured Codex
-      // model; the label is the REQUEST, and stays in `requested.model`.
+      // W1-T4615: other labels run the configured Codex model; the label stays in `requested.model`.
       model: named?.model ?? config.workerProviders?.codexModel ?? args.model,
       effort: args.effort,
       mode: "mount-affinity",
@@ -3761,8 +3622,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
           error: draftReadError, reason: "stats-read-failed-row-order" });
       }
     }
-    // W1-T13672: ordinary mount work runs on cash first only while its measured cost fits its share of the day; otherwise
-    // the Claude and Codex auction runs it, and a blocked auction hands it back to this route unchanged.
+    // W1-T13672: cash runs first only within its share of the day, else the auction, which may hand it back.
     if (!subscriptionRetry && cashAdmissionApplies(args, routingPolicy.routableProviders) && !(args.draftRouting && stats === undefined)) {
       const deferral = cashDeferral(config, args, [openWeight.model, ...openWeight.alternatives], executionPrompt, stats);
       if (deferral) {
@@ -3856,8 +3716,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
           // W1-T13868: a rung the abort cut short still names the model its responses reported, on the error that replaces it.
           if (cashController.signal.aborted) {
             const reason: unknown = cashController.signal.reason;
-            // The caller's own reason is thrown unchanged, as throwIfAborted would. A primitive cannot carry the record, so
-            // the call's table keeps it as the rung's returned result, which the failed attempt's reader falls back to.
+            // Throw the caller's reason unchanged; a primitive cannot carry the record, so the call's table keeps it.
             if (reason === null || typeof reason !== "object") { observeReturnedServedModel(rung); throw reason; }
             throw withObservedServedModel(reason as Error,
               { servedModel: rung.servedModel ?? null, ...(rung.servedModelReason ? { servedModelReason: rung.servedModelReason } : {}) });
@@ -3879,8 +3738,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
             draftContractFailed = outcome.contractFailed;
             const endClass: DraftOutcome = rung.usageRefusal || rung.budgetRefused ? "refused"
               : rung.isError ? "failed" : outcome.contractFailed ? "contract-failed" : outcome.clean ? "clean" : "not-clean";
-            // A denied first reservation is operational evidence, not a model-quality sample.
-            // budgetRefused alone also covers later paid turns: require the complete zero-work receipt.
+            // A denied first reservation is no model-quality sample; require the complete zero-work receipt.
             const notInvokedBudgetRefusal = rung.isError && rung.budgetRefused === true &&
               rung.budgetReservedUsd === 0 && rung.budgetSettledUsd === 0 && rung.costUsd === 0 &&
               rung.tokens.input === 0 && rung.tokens.output === 0 && rung.tokens.cacheRead === 0 && rung.tokens.cacheCreation === 0 &&
@@ -3904,8 +3762,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
         args.draftRouting ? () => draftContractFailed : undefined,
       );
       result.selectionAssignmentId = selectionAssignmentId;
-      // W1-T4785: a Sonnet attempt refused before any money moved re-enters as plain cash-fallback so
-      // the Luna ladder carries it; a run that billed is returned as is, never charged twice.
+      // W1-T4785: a Sonnet attempt refused before spending re-enters as cash-fallback for Luna; a billed run is
+      // returned.
       if (args.cashSonnetEmergency === true && sonnetRefusedBeforeTransport(result)) {
         console.error(JSON.stringify({
           event: "worker.provider.cash_sonnet_fallback_refused",
@@ -3935,23 +3793,19 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
     }
   }
   args.assertProviderProven?.("claude");
-  // Resolve the binary before HOME or keychain setup. ClaudeToolchainBlockedError names searched paths
-  // and gives daemon.ts reasonClass "blocked_toolchain" (W1-T113, W1-T91).
+  // Resolve the binary before HOME or keychain setup; the refusal carries reasonClass "blocked_toolchain" (W1-T113,
+  // W1-T91).
   const resolvedClaudeBin = resolveClaudeExecutable(args.claudeExecutable?.cache ?? claudeExecutableCache, args.claudeExecutable?.deps);
-  // Each spawn gets its own redirected HOME with empty rc files and required links. Sharing by runId let
-  // one teardown remove a live sibling's HOME (WS-2). Keep runId first for reclamation and reap only this
-  // spawn's directory on every exit (W1-T18, W1-T170, W1-T2463, W1-T2800).
-  let ownScratch: string | undefined; // this spawn's own temp base, reaped beside its home
+  // Each spawn gets its own redirected HOME and temp base; reaping one cannot remove a live sibling's.
+  // (WS-2, W1-T18, W1-T170, W1-T2463, W1-T2800).
+  let ownScratch: string | undefined; // this spawn's temp base, reaped beside its home
   let spawnSettingsFile: string | undefined;
   try {
-    // Keychain-unlock gate, macOS only: guarantee the DEDICATED always-unlocked worker keychain before any spawn and point
-    // the redirected HOME's slot at it, so a LOCKED login keychain can no longer kill the spawn "Not logged in" at $0. A
-    // credential problem throws WorkerKeychainError HERE, pre-spawn, with a named reason class.
+    // macOS keychain-unlock gate, so a locked login keychain cannot kill the spawn; failures throw WorkerKeychainError
+    // pre-spawn.
     let workerKeychainPath: string | undefined;
     const platform = args.keychain?.platform ?? process.platform;
-    // Resolved fresh per spawn on EVERY platform, never captured once at boot, matching account-usage.ts's
-    // identity-is-read-fresh doctrine. Computed unconditionally, not only under the darwin gate, so every WorkerResult can
-    // carry the account its spend is attributed to (W1-T265, W1-T268).
+    // Resolved fresh per spawn on EVERY platform, so every result names its account (W1-T265, W1-T268).
     const accountId = args.keychain?.accountId ?? resolveActiveAccountId();
     if (platform === "darwin") {
       const keychainSummary = ensureWorkerKeychain({
@@ -3962,43 +3816,35 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
         exists: args.keychain?.exists,
         accountId,
         priorSpawnCredentialExpired: args.keychain?.priorSpawnCredentialExpired,
-        // The first forwarding of expectedRunMs; the widen-then-refuse contract lives on the option's own doc above and in
-        // worker-home.ts (W1-T2518).
+        // First forwarding of expectedRunMs; see the option's doc (W1-T2518).
         expectedRunMs: args.keychain?.expectedRunMs,
         // W1-T15917: a set setup token is the credential, so a headless (ssh) spawn skips the locked login keychain.
         envToken: args.keychain ? args.keychain.envToken : process.env.CLAUDE_CODE_OAUTH_TOKEN,
       });
-      // Surfaced on EVERY darwin call. A throw above skips this line entirely, and that is correct: the error message itself
-      // names the headroom and the estimate (W1-T2518).
+      // Logged on EVERY darwin call; a throw's message already names the headroom (W1-T2518).
       (args.logKeychainHeadroom ?? defaultLogKeychainHeadroom)(keychainSummary, args.keychain?.expectedRunMs, {
         runId: args.runId,
         taskId: args.taskId,
       });
       workerKeychainPath = keychainSummary.keychainPath;
     } else {
-      // Seed before checking so the shared credential store can heal. Refuse only unusable files
-      // with a named `WorkerKeychainError` before the containment probe would pay for a spawn.
+      // Seed before checking so the shared store can heal; refuse unusable files before paying for the probe.
       seedClaudeFleetCredentials({ realHome, onEvent: logClaudeCredentialSeed });
       assertWorkerCredentialFile(workerCredentialFilePath(realHome), args.keychain?.readCredentialFile);
     }
-    // A grant that FAILED is not a grant that was OPTIONAL. The absent-target skip stays silent, but a target that EXISTS and
-    // could not be reached is a LOST CAPABILITY the worker then runs without. Carried on the RESULT rather than logged here,
-    // since this module writes no ledger rows by design.
+    // A grant whose target exists but failed is a LOST CAPABILITY, carried on the result.
     const workerHomeGrants = materializeWorkerHome({ workerHome, realHome, workerKeychainPath, platform });
     const lostGrants = lostWorkerHomeGrants(workerHomeGrants);
 
-    // Shell isolation, resolved from config and never hardcoded, so a worker sources no operator rc. HOME is redirected
-    // above, so CLAUDE_CODE_SHELL's Bash-tool snapshot resolves to the scratch HOME's empty rc whatever the operator's
-    // dotfiles contain. ZDOTDIR covers any direct zsh (W1-T1C).
+    // Shell isolation from config: the redirected HOME's empty rc and ZDOTDIR keep operator dotfiles out (W1-T1C).
     const frontierClaudeSpawn = subscriptionOnlyModel(capabilities, claudeHealthRoute?.routedModel ?? args.model ?? workerModel(config));
     const childEnv = buildWorkerEnv(args.env ?? {}, process.env, {
       zdotdir: workerZdotdir(config),
       shell: workerShell(config),
       home: workerHome,
       xdgCacheHome: workerCacheDir(config),
-      // Overflow valve: pass the operator's ANTHROPIC_API_KEY through to bill on API credits ONLY when `config.overflow ===
-      // "api_key"`, which validateConfig refuses without a paired dailyCapUsd — so an uncapped api run cannot even be
-      // configured. Otherwise ANTHROPIC_* is stripped as before (W1-T258).
+      // Overflow valve: pass ANTHROPIC_API_KEY only when `config.overflow === "api_key"`, which requires dailyCapUsd
+      // (W1-T258).
       allowApiKey: config.overflow === "api_key" && frontierClaudeSpawn === false,
     });
     delete childEnv.RMD_INSTANCE_REGISTRY;
@@ -4009,8 +3855,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
       if (!("CLAUDE_CODE_OAUTH_TOKEN" in boundedEnv)) delete childEnv.CLAUDE_CODE_OAUTH_TOKEN;
       Object.assign(childEnv, boundedEnv);
     }
-    // Attribution markers merged in AFTER the allowlist and extras above, so they are authoritative whatever `args.env`
-    // contains — no caller has a legitimate reason to set REMUDERO_RUN_ID/TASK_ID/SCOPE itself (W1-T117).
+    // Attribution markers merge last, so `args.env` cannot override them (W1-T117).
     Object.assign(childEnv, workerMarkerEnv(args.runId, args.taskId, workerInstallationScope(config.root)));
     // W1-T15510: off darwin the home's `.claude` is private, so the CLI is told where the shared credential lives.
     Object.assign(childEnv, workerClaudeStoreEnv(workerHomeGrants));
@@ -4021,8 +3866,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
       try {
         wireCredentialHelperSocket(args.cwd, credentialSocketPath);
       } catch (e) {
-        // Not rethrown: a boundary that could not be wired must not fail the run, only be VISIBLE.
-        // The reason leaves this block on the result and is rendered as `credential_helper_unwired`.
+        // Not rethrown: the reason is rendered as `credential_helper_unwired`.
         credentialHelperUnwired = e instanceof Error ? e.message : String(e);
       }
     }
@@ -4030,10 +3874,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
     const stderrOutput = new BoundedOutput(WORKER_OUTPUT_BYTES);
     let stderrFailure: StderrFailure | undefined;
 
-    // Worker process-tree containment. `pidRef` is populated lazily by the spawn closure the first time the SDK spawns, and
-    // `withWorkerGroupTeardown` guarantees teardown against it once the stream settles on EITHER path, so a run's process group never
-    // outlives its own teardown. That closure also owns stderr piping, because a custom spawn gets none from the SDK (W1-T117). W1-T18569:
-    // when the exited CLI's output had to be closed for it, the reader below is told, and the ledger names the run.
+    // Process-tree containment: `withWorkerGroupTeardown` tears down `pidRef`'s group on either path (W1-T117,
+    // W1-T18569).
     let outputAbandoned!: (output: AbandonedOutput) => void;
     const abandonedOutput = new Promise<AbandonedOutput>((resolve) => { outputAbandoned = resolve; });
     const pidRef: Parameters<typeof buildContainedSpawnFn>[2] = {
@@ -4052,15 +3894,13 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
       teardownContained(pgid);
     };
 
-    // TRAP (SDK 0.3.209): passing BOTH a `settings` file path and the `sandbox` option throws "Cannot use both …". The
-    // sandbox config therefore lives inside the settings file, and the probe (verdict 7) confirms empirically that it engaged
-    // rather than being silently dropped.
+    // TRAP (SDK 0.3.209): passing BOTH a `settings` path and `sandbox` throws, so sandbox config lives in the settings
+    // file.
     const claudeBin = claudeTranscriptExecutable(resolvedClaudeBin, childEnv);
     const observeClaudeApiLaunch = captureClaudeApiLaunchObserver();
     ownScratch = ownSpawnTmpdir(childEnv, platform); // W1-T16452, W1-T20808
     const ownSocketDir = platform === "darwin" ? claudeScratchRoot({ env: childEnv, platform })! : undefined;
-    // W1-T16452: the caller's file is a per-run template. A darwin spawn renders its own copy carrying its own TMPDIR grant,
-    // and from here `args.settingsFile` names that copy, so the policy below is read from the file this spawn runs under.
+    // W1-T16452: a darwin spawn renders its own copy with its TMPDIR grant, and `args.settingsFile` names that copy.
     if (ownSocketDir !== undefined && privateSettings === undefined) {
       spawnSettingsFile = renderWorkerSettings({ templatePath: args.settingsFile, hooksDir: "",
         outPath: `${args.settingsFile}.${randomUUID()}.json`, workerTmpdir: ownSocketDir, platform });
@@ -4069,8 +3909,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
     if (selectedPolicy === undefined) validateWorkerSettingsFile(args.settingsFile); // a captured policy has its own recheck
     const workerPolicy = resolveWorkerPolicyPaths(privateSettings ?? JSON.parse(fs.readFileSync(args.settingsFile, "utf8")),
       { root: config.root, operatorHome: realHome });
-    // A selected registry's policy is not read from that file; the private policy file the SDK gets is serialized from this
-    // object (createPrivateRegistryWorkerPolicy), so the same one grant is written here. `workerPolicy` is a fresh clone.
+    // A selected registry's private policy is serialized from this clone, so write the same grant here.
     if (ownSocketDir !== undefined && privateSettings !== undefined) grantUnixSocketsUnder(workerPolicy, ownSocketDir);
     const options: Options = {
       cwd: args.cwd,
@@ -4081,9 +3920,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
       settings: workerPolicy as Options["settings"],
       settingSources: WORKER_SETTING_SOURCES, // real value: settingSources: [] (see WORKER_SPAWN_ISOLATION above)
       includeHookEvents: true,
-      // Run the CLI DETACHED into its own process group and session, so teardown reaches every descendant — including one outliving the
-      // CLI's own exit — with a single group signal. This REPLACES the SDK's default local spawn, so `stderrOutput` is fed from THIS
-      // closure rather than an `Options.stderr` callback, which the SDK never invokes for a custom spawn (W1-T117).
+      // Run the CLI DETACHED so one group signal reaches every descendant. The SDK never calls `Options.stderr` for a
+      // custom spawn (W1-T117).
       spawnClaudeCodeProcess: buildContainedSpawnFn(
         (spawnOpts, onStderr, onSpawnError) => {
           const commandLimitMs = args.shellCommandLimitMs?.();
@@ -4099,8 +3937,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
         args.onSpawnError,
       ),
     };
-    // The caller's own list. Every spawn's final list also carries the account-connector denies, merged in by applyWorkerMcpBoundary below,
-    // so no spawn's `disallowedTools` is absent any more (W1-T9489 retires W1-T2591's "unrestricted spawn is byte-identical" note).
+    // The caller's own list; applyWorkerMcpBoundary adds the account-connector denies to every spawn (W1-T9489).
     if (args.disallowedTools && args.disallowedTools.length > 0) options.disallowedTools = [...args.disallowedTools];
     const execution = executionFor("claude");
     if (execution.resumeSessionId) options.resume = execution.resumeSessionId;
@@ -4135,9 +3972,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
     }
     const runQuery = args.queryFn ?? query;
 
-    // THE CLOCK BOUND, constructed here and still local and free: no timer is armed and no `AbortController` exists unless
-    // `args.clockBound` is set. Omitted leaves `abandonment` and `stopWatchdog` unpopulated. See SpawnWorkerArgs.clockBound's
-    // own doc (W1-T1045).
+    // THE CLOCK BOUND: no timer or `AbortController` exists unless `args.clockBound` is set (W1-T1045).
     let abandonment: WorkerAbandonmentEvidence | undefined;
     let stopWatchdog: (() => void) | undefined;
     let streamObserver = args.streamObserver;
@@ -4174,9 +4009,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
     const measurement = routedClaudeSelection
       ? await beginSelectedCapacityMeasurement(args, config, routedClaudeSelection, capabilities)
       : undefined;
-    // This is deliberately below the live-spawn guard and all Claude preflight, directly before
-    // the SDK call. Claude-only routing keeps its historical no-extra-capacity-read behavior, so
-    // its candidate list is honestly empty rather than fabricated from a probe that never ran.
+    // Below the live-spawn guard and preflight; Claude-only routing makes no extra capacity read.
     const selectionAssignmentId = emitWorkerSelectionAssignment(args, {
       provider: "claude",
       model: routedClaudeModel,
@@ -4232,8 +4065,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
       const boundaryServers = applyWorkerMcpBoundary(options);
       if (selectedPolicy) {
         await selectedPolicy.recheck();
-        // File settings avoid inline argv disclosure; public-only scopes also avoid the SDK's
-        // model-visible sandbox instructions naming the private inputs.
+        // File settings avoid inline argv disclosure and keep private inputs out of model-visible instructions.
         const scope = privateRegistryWorkerPublicScope(args, childEnv, privateRegistry!, workerHome, selectedPolicy.canonicalPath);
         privatePolicyArtifact = createPrivateRegistryWorkerPolicy(options.settings, privateRegistry!, workerHome, scope);
         options.settings = privatePolicyArtifact.path;
@@ -4261,21 +4093,17 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
               if (pidRef.pid !== undefined) teardownOnce(pidRef.pid);
               await pidRef.outputClosed;
             },
-            // Logged verbatim as CONFIGURED inputs, never a read-back: effort is absent from the SDK envelope, and model here
-            // is the requested knob, which may differ from the envelope's `modelUsage` keys. Unset gives the honest "default"
-            // label, never a guess.
+            // Logged as CONFIGURED inputs, never a read-back; unset gives the "default" label.
             model: args.model ?? DEFAULT_MODEL_LABEL,
             effort: args.effort ?? DEFAULT_EFFORT_LABEL,
             sdkRequest,
             accountLabel: accountId,
-            // Mirrored verbatim from the SAME `options.maxTurns` this call was spawned with — see {@link
-            // WorkerResult.maxTurns}. `undefined`, never guessed, when no cap was set.
+            // Mirrored from `options.maxTurns`; `undefined`, never guessed, without a cap.
             maxTurns: args.maxTurns,
             lostGrants,
             credentialHelperUnwired,
-            // Read off THIS spawn's `options` by index access, never a property access the `Options` type does not declare,
-            // and never written here. `options` sets this key nowhere today, so it is `false` on every real spawn — the
-            // ledger row saying so explicitly is the point (W1-T2245).
+            // Index access because `Options` does not declare the key; always `false` today, and ledgered explicitly
+            // (W1-T2245).
             compactionConfigured: (options as Record<string, unknown>).autoCompactEnabled === true,
             // Forwarded verbatim, wrapped with the watchdog's observer above when a clock bound is configured. See
             // SpawnWorkerArgs.streamObserver's doc (W1-T942).
@@ -4288,9 +4116,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
             ...(args.runId && args.canaryAttemptId && args.workerSpawnAttemptId ? { providerExchangeBinding: {
               runId: args.runId, canaryAttemptId: args.canaryAttemptId, workerSpawnAttemptId: args.workerSpawnAttemptId,
             } } : {}),
-            // The SAME injected clock the watchdog polls against. Invariant: every `tsMs` this observer sees comes from ONE
-            // clock, never a real `Date.now()` racing the watchdog's synthetic one. `undefined` falls back to
-            // collectWorkerResult's own `Date.now` (W1-T1045).
+            // The SAME injected clock the watchdog polls, never a real `Date.now()` beside a synthetic one (W1-T1045).
             now: args.clockBound?.now,
           }),
         teardownOnce,
@@ -4303,8 +4129,8 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
         // An opted-in run with unknown/leaked inventory must not earn successful worker credit (W1-T9573: the subtype too).
         if (result.mcpIsolation.inventory !== "observed-only") denyMcpSuccessCredit(result, result.mcpIsolation);
       }
-      // W1-T9489: the tripwire at the producer. A worker offered anything outside its own server map is ledgered as exposed
-      // and earns no success credit: the subtype changes too, because callers grade `{isError, subtype: "success"}` as clean.
+      // W1-T9489: a worker offered anything outside its server map is ledgered as exposed and loses success, subtype
+      // included.
       result.mcpBoundary = WORKER_MCP_STRICT;
       const exposure = workerMcpExposure(result.initSummary, boundaryServers);
       if (exposure?.state === "exposed") denyMcpSuccessCredit(result, exposure);
@@ -4323,9 +4149,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
     } catch (err) {
       queryFailure = err;
       if (measurement) abandonProviderWindowMeasurement(measurement);
-      // Runs on EVERY thrown error but only REPLACES it when the watchdog tripped; any other transport failure passes through
-      // unchanged. Replacing rather than adding a second reject means run-task.ts checks ONE type instead of re-deriving "was
-      // this OUR abort" from an undocumented error shape.
+      // Replaces the error only when the watchdog tripped, so run-task.ts checks ONE type.
       if (abandonment) throw new WorkerAbandonedError(abandonment, err);
       throw err;
     } finally {
@@ -4339,8 +4163,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
       finally { if (privatePolicyArtifact) retirePrivateRegistryWorkerPolicy(privatePolicyArtifact, queryFailure); }
     }
   } finally {
-    // Capture the usage cache before reaping only this spawn's HOME on every exit, including transport
-    // failure. logHomeReap records the target and outcome (W1-T115/W1-T131, W1-T170, W1-T2441, W1-T2463, W1-T2516).
+    // Capture the usage cache, then reap only this spawn's HOME on every exit (W1-T170, W1-T2441, W1-T2516).
     captureWorkerUsageProjection(config.root, workerHome);
     // Set only when this spawn rendered its own copy; never the caller's file. Never throws; a missing copy is already retired.
     if (spawnSettingsFile !== undefined) removeOwnedTree(spawnSettingsFile);
@@ -4377,9 +4200,8 @@ export type UsageProbeQueryFn = (params: {
   options: Pick<Options, "env" | "settingSources" | "pathToClaudeCodeExecutable"> & ReturnType<typeof workerMcpProbeBoundary>;
 }) => UsageProbeSession;
 
-/** W1-T15851: the CLI appends and closes, so between appends a resumed transcript looks unheld to the janitor's `is_open`
- *  (deploy/rmd-host-cleanup.sh). Hold it open until the returned release, and restart its idle window for a removal pass
- *  that snapshotted open files earlier. Best effort: a failure is reported and the resume runs unheld. */
+/** W1-T15851: hold the transcript open until release so the janitor's `is_open` sees it (deploy/rmd-host-cleanup.sh).
+ * Best effort. */
 async function holdResumedTranscript(home: string, sessionId: string): Promise<() => Promise<void>> {
   const held: fs.promises.FileHandle[] = [];
   try {
@@ -4408,8 +4230,7 @@ function claudeTranscriptExecutable(executable: string, env: NodeJS.ProcessEnv):
   return writer;
 }
 
-/** No user message is produced. Keep streaming stdin open until teardown: EOF tells the SDK to
- * end input and can stop the CLI while its native OAuth initialization is still running. */
+/** No user message; keep stdin open until teardown, since EOF can stop the CLI during OAuth initialization. */
 async function* emptyUsagePrompt(untilClosed: Promise<void>): AsyncIterable<never> {
   await untilClosed;
 }
@@ -4422,8 +4243,7 @@ export interface UsageCredentialRefreshWait {
   maxWaitMs?: number;
 }
 
-/** Keep a Linux file credential requiring native renewal alive long enough for the native CLI to refresh
- * it. This observes the CLI's atomic replacement; it never refreshes, copies, or logs a token. */
+/** Keep a Linux credential needing renewal alive for the native CLI; never refresh, copy or log a token. */
 async function waitForUsageCredentialRefresh(path: string, wait: UsageCredentialRefreshWait = {}): Promise<void> {
   const clock = wait.clock ?? systemClock;
   const read = () => {
@@ -4454,9 +4274,8 @@ async function waitForUsageCredentialRefresh(path: string, wait: UsageCredential
   }
 }
 
-/** W1-T15578: the early refresher's default `renew`. Opens a control-only SDK session whose config and secure-storage
- * directories are BOTH the private staging copy, so Claude Code's own OAuth refresh runs there and touches no shared
- * store; waits for the copy to hold a renewed expiry, then tears the session down. It never reads or logs a token. */
+/** W1-T15578: a control-only SDK session on the private staging copy, where the CLI's own OAuth refresh runs. Never logs
+ * a token. */
 export async function renewClaudeCredentialNatively(
   stagingDir: string,
   runQuery?: UsageProbeQueryFn,
@@ -4494,10 +4313,10 @@ function usageHasEnvironmentAuthentication(env: NodeJS.ProcessEnv): boolean {
       .some(key => Boolean(env[key]) && !["0", "false"].includes(env[key]!.toLowerCase()));
 }
 
-/** Open a control-only SDK session for the usage probe. It lives HERE, in the spawn chokepoint, deliberately:
- * test/spawn-guard.test.ts pins that EXACTLY ONE file imports the SDK's runtime `query` and guards it. STREAMING INPUT IS
- * REQUIRED, NOT PREFERRED — the usage control request is documented "only supported when streaming input/output is used" — so
- * this passes an async generator; converting `spawnWorker` itself is a separate decision (W1-T2516-adjacent). */
+/**
+ * Control-only SDK session for the usage probe. test/spawn-guard.test.ts pins that EXACTLY ONE file imports the SDK's
+ * `query`. STREAMING INPUT IS REQUIRED: the usage request is only supported with it.
+ */
 export function openUsageProbeSession(
   runQuery?: UsageProbeQueryFn,
   context: {
@@ -4511,8 +4330,7 @@ export function openUsageProbeSession(
     /** The same toolchain-resolution seam as {@link SpawnWorkerArgs.claudeExecutable}: omitted means the shared per-process
      * `claudeExecutableCache` and live fs/PATH/subprocess (W1-T9362). */
     claudeExecutable?: SpawnWorkerArgs["claudeExecutable"];
-    /** W1-T15578: the fleet's single early refresher, run before each usage read. Omitted on a live Linux probe, it is
-     * {@link refreshClaudeFleetCredentialEarly} renewing through {@link renewClaudeCredentialNatively}. */
+    /** W1-T15578: the early refresher run before each usage read; a live Linux probe defaults it. */
     earlyRefresh?: () => Promise<ClaudeFleetEarlyRefresh>;
     /** W1-T15578: told what the early refresher did; a throw arrives as `refused` / `early-refresh-threw`. */
     onEarlyRefresh?: (outcome: ClaudeFleetEarlyRefresh) => void;
@@ -4524,10 +4342,8 @@ export function openUsageProbeSession(
   const q = runQuery ?? ((p: Parameters<UsageProbeQueryFn>[0]) => query(p as never) as unknown as UsageProbeSession);
   // W1-T9489: the probe opens on the same config dir as a worker, so it gets the same strict, empty server map.
   const options: Parameters<UsageProbeQueryFn>[0]["options"] = { settingSources: [], ...workerMcpProbeBoundary() };
-  // Hand the SDK the binary spawnWorker already resolved once per process. Unset, the SDK's query() picks its own binary and,
-  // on Linux, runs a synchronous, uncached process.report.getReport() to choose musl or glibc on EVERY probe — 56 s of self
-  // time in the 2026-10-14 loop-stall profile. A resolution failure is never a new failure: the probe opens as before and the
-  // SDK resolves its own binary (W1-T9362).
+  // Hand the SDK the resolved binary, or `query()` runs a costly synchronous report on Linux (W1-T9362). Resolution
+  // failure is not a new failure.
   try {
     options.pathToClaudeCodeExecutable =
       resolveClaudeExecutable(context.claudeExecutable?.cache ?? claudeExecutableCache, context.claudeExecutable?.deps);
@@ -4601,51 +4417,38 @@ export function openUsageProbeSession(
   };
 }
 
-/** Worker activity: working on assistant text, tool-executing after tool_use until the next message,
- * and quiet after the idle floor. Consumers render exactly these three values. No worker.state row
- * means undefined (unknown), per W1-T130 and W1-T942. */
+/** Worker activity: working, tool-executing or quiet. No worker.state row means undefined (W1-T130, W1-T942). */
 export type WorkerState = "working" | "tool-executing" | "quiet";
 
-/** One classified SDK stream event, as {@link collectWorkerResult}'s `streamObserver` sees it. `"working"`/`"tool-executing"`
- * map 1:1 onto {@link WorkerState}; `"message"` covers every OTHER message — a system event, the terminal envelope, or an
- * assistant message with neither block — a heartbeat proving the worker is alive without asserting either named state, so it
- * still resets the quiet clock. */
+/** One classified SDK stream event. `"message"` covers any other message: a heartbeat that resets the quiet clock. */
 export interface WorkerStreamEvent {
   kind: "working" | "tool-executing" | "message";
-  /** The injected clock's reading at the moment this event was observed — never `Date.now()` read a second time downstream, so
-   * a test drives the whole sequence off one synthetic clock. */
+  /** The injected clock's reading at observation, never a second `Date.now()`. */
   tsMs: number;
-  /** The live-tail-worthy text this event carries: the assistant's own text for `"working"`, a short `[tool_use: <name>]`
-   * label for `"tool-executing"`, and ABSENT for `"message"`, which carries no worker-authored output worth tailing (W1-T942
-   * design note iv). */
+  /** Text worth tailing: assistant text or a `[tool_use: <name>]` label; absent for `"message"` (W1-T942). */
   text?: string;
   toolName?: string;
-  /** A `tool_use` block's `id` and raw `input` (the id again on the tool_result's event). In memory only: the sensor
-   * reduces the input to a bounded `toolStepSignature` and never ledgers it. */
+  /** A `tool_use` block's `id` and raw `input`, in memory only and never ledgered. */
   toolUseId?: string;
   toolInput?: unknown;
   /** The spawn's cwd, stamped by run-task.ts's spawn observers: the root a tool signature's path is made relative to. */
   cwd?: string;
   toolOutcome?: "success" | "error";
-  /** W1-T4049: a bounded hash of a `tool_use` block's name + canonical input ({@link toolCallFingerprint}), so a mid-run
-   * repetition signal can tell five Reads of one file from five Reads of five files without the input itself. */
+  /** W1-T4049: bounded {@link toolCallFingerprint} hash, for repetition signals without the input. */
   toolFingerprint?: string;
-  /** W1-T4049: on an ERROR tool_result only, a bounded hash of its normalised text ({@link errorTextFingerprint}). The error
-   * text itself never crosses the observer: a transcript is not telemetry. */
+  /** W1-T4049: bounded {@link errorTextFingerprint} hash on an ERROR tool_result; the text never crosses. */
   errorFingerprint?: string;
   workerRole?: "recon" | "implementer" | "reviewer" | "fixer" | "triage" | "retro";
   provider?: string;
   requestedModel?: string;
   servedModel?: string;
-  /** W1-T4615: the pre-execution assignment this spawn joined and what it SELECTED. A routing
-   * choice, never a served-model receipt: `servedModel` stays the only provider claim. */
+  /** W1-T4615: the assignment and selection, never a served-model receipt. */
   selectionAssignmentId?: string;
   routedProvider?: string;
   routedModel?: string;
-  /** The cumulative count of raw `assistant`-type SDK messages seen so far this spawn: one increment per message however many
-   * blocks it carries, so a message with both fires two events reporting the SAME count, and every event kind carries it so a
-   * reader never holds a stale value. DELIBERATELY NOT NAMED `numTurns` — the terminal `num_turns` does not reliably count
-   * one message plus one response, and this in-flight approximation must not borrow that name (W1-T2557). */
+  /**
+   * Cumulative raw `assistant` messages so far, counted once per message. DELIBERATELY NOT NAMED `numTurns` (W1-T2557).
+   */
   turnsSoFar?: number;
 }
 
@@ -4654,15 +4457,13 @@ export interface WorkerStreamEvent {
  * + tail) consumer. */
 export type WorkerStreamObserver = (event: WorkerStreamEvent) => void;
 
-/** Default quiet floor: how long with NO message of any kind before a run reads `quiet`. Deliberately short, because this is a
- * raw ACTIVITY sensor, not a stall alarm — the stall detector's threshold is much longer, and the two must stay decoupled or
- * a slow-but-healthy tool call misreports as a stall. */
+/** Default quiet floor for this raw activity sensor, kept separate from the longer stall threshold. */
 export const DEFAULT_WORKER_QUIET_FLOOR_MS = 30_000;
 
-/** FOLD a stream of {@link WorkerStreamEvent}s, plus periodic quiet-floor checks, into the 3-value {@link WorkerState},
- * reporting only TRANSITIONS: a per-message ledger row would multiply ledger volume by the turn count. PURE — no fs, no
- * ledger, no clock of its own — so it is unit-testable against a synthetic sequence. Appending the `worker.state` row is
- * run-task.ts's job (W1-T942 design note iii). */
+/**
+ * Fold {@link WorkerStreamEvent}s and quiet checks into {@link WorkerState}, reporting only TRANSITIONS. PURE;
+ * run-task.ts appends the row (W1-T942).
+ */
 export class WorkerStateTracker {
   private state: WorkerState | undefined; // undefined ⇒ nothing observed yet: UNKNOWN, never a row
   private lastActivityMs: number | undefined;
@@ -4672,9 +4473,7 @@ export class WorkerStateTracker {
 
   constructor(private readonly quietFloorMs: number = DEFAULT_WORKER_QUIET_FLOOR_MS) {}
 
-  /** Fold one observed stream event. Returns the NEW {@link WorkerState} iff this event caused a transition, `undefined` when
-   * unchanged — a `"message"` heartbeat never itself asserts `working`/`tool-executing`, it only resets the clock {@link
-   * check} reads. */
+  /** Returns the new state only on a transition; a heartbeat only resets the clock {@link check} reads. */
   observe(event: WorkerStreamEvent): WorkerState | undefined {
     this.lastActivityMs = event.tsMs;
     // The running turn count updates off EVERY event kind, including heartbeats, independent of whether this event is a state
@@ -4684,16 +4483,14 @@ export class WorkerStateTracker {
     return this.transitionTo(event.kind, event.tsMs);
   }
 
-  /** The running count of assistant-message "turns" so far THIS spawn — see {@link WorkerStreamEvent.turnsSoFar} for the
-   * counting unit. Unlike {@link currentState}, which changes only on a transition, this updates on every observed event: the
-   * in-flight signal a caller can ledger while the spawn still runs (W1-T2557). */
+  /** Updates on every event, not only transitions (W1-T2557). */
   turnsSoFar(): number {
     return this.turnsSoFarValue;
   }
 
-  /** Call periodically, with the current clock reading, while a spawn is in flight. Transitions to `quiet` iff MORE than
-   * `quietFloorMs` has elapsed since the last observed event of ANY kind. A no-op before any event has been observed
-   * (UNKNOWN, never `quiet` by default) or while already `quiet`. */
+  /**
+   * Transitions to `quiet` after MORE than `quietFloorMs` of silence; a no-op before any event or when already quiet.
+   */
   check(nowMs: number): WorkerState | undefined {
     if (this.lastActivityMs === undefined) return undefined;
     if (this.state === "quiet") return undefined;
@@ -4715,8 +4512,7 @@ export class WorkerStateTracker {
 }
 
 // ── W1-T4049: flight signals on the live stream ─────────────────────────────────────────────
-// The two flight-signals predicates whose input the observer did not carry — repetition (name + input) and the error loop
-// (fingerprinted text) — evaluated AS TURNS ARRIVE over a bounded window, never at run end. Stall is deliberately not wired; a trip is only ledgered.
+// Repetition and error-loop predicates run over a bounded window AS TURNS ARRIVE; a trip is only ledgered.
 
 /** The ledger `step` a flight-signal trip rides: at most once per run per predicate, never a halt. */
 export const FLIGHT_SIGNAL_TRIPPED_LEDGER_STEP = "worker.flight_signal.tripped";
@@ -4727,9 +4523,8 @@ const FLIGHT_FINGERPRINT_CHARS = 16;
 const FLIGHT_FINGERPRINT_KEY = randomBytes(32);
 /** Turns the rolling window keeps per run; older turns fall out, so the hot path's cost is capped however long a run is. */
 export const FLIGHT_SIGNAL_WINDOW_TURNS = 24;
-/** Occurrences inside the window that trip either live predicate. Five, not the module's N>=3 default: re-running one
- * test after an edit is a healthy repeat, and an unmeasured live alarm must not fire on it. PRIMARY CONTROL: this is
- * the sole trip condition of the live predicates, not a backstop behind another limit (and it only ledgers, never halts). */
+/** Trip count. Five, so re-running one test is healthy. PRIMARY CONTROL: the sole trip condition of the live predicates;
+ * it only ledgers. */
 export const LIVE_FLIGHT_SIGNAL_THRESHOLD = 5;
 /** Runs whose windows stay resident at once; the oldest is dropped first, so a long-lived process stays bounded. */
 const FLIGHT_SIGNAL_MAX_RUNS = 64;
@@ -4740,8 +4535,7 @@ export function toolCallFingerprint(name: string, input: unknown, cwd?: string):
   return createHmac("sha256", FLIGHT_FINGERPRINT_KEY).update(identity).digest("hex").slice(0, FLIGHT_FINGERPRINT_CHARS);
 }
 
-/** A bounded identity for one error tool_result, normalised as flight-signals' own reducer normalises error text: numbers
- * collapsed, whitespace folded, the first 160 characters kept — then hashed, so the text itself is never carried. */
+/** Normalised as flight-signals does, then hashed so the text is never carried. */
 export function errorTextFingerprint(content: unknown): string {
   const raw = typeof content === "string" ? content : JSON.stringify(content) ?? "";
   const normalised = raw.replace(/\d+/g, "#").replace(/\s+/g, " ").trim().slice(0, 160);
@@ -4760,9 +4554,7 @@ export interface FlightSignalTrip {
   evidence: string;
 }
 
-/** FOLD fingerprinted stream events into a bounded rolling window of {@link TurnSnapshot}s and evaluate the two live
- * predicates on every event that adds a fingerprint. PURE — no fs, no ledger, no clock — and each predicate reports at
- * most ONCE for the window's lifetime. */
+/** Bounded rolling window of {@link TurnSnapshot}s; PURE, and each predicate reports at most ONCE. */
 export class FlightSignalWindow {
   private readonly snapshots: TurnSnapshot[] = [];
   private readonly reported = new Set<LiveFlightPredicate>();
@@ -4839,10 +4631,10 @@ function flightSignalWindowFor(key: string): FlightSignalWindow {
 /** Where a trip (or an evaluator failure) goes. The default appends to `<root>/state/ledger.ndjson`. */
 export type FlightSignalSink = (row: LedgerLine) => void;
 
-/** Wrap a stream observer so the run's flight-signal window sees every event FIRST, then the caller's observer. `undefined`
- * without a run identity (`root` + `runId`) — nothing to attribute a trip to. Never throws and never halts: a trip or a
- * predicate failure becomes one ledger row, and a sink failure is swallowed with its reason, because an observer that can
- * kill the worker it watches is worse than the blindness it cures. */
+/**
+ * Feed the flight-signal window before the caller's observer; `undefined` without a run identity. Never throws or halts
+ * the worker.
+ */
 export function withFlightSignals(
   observer: WorkerStreamObserver | undefined,
   run: { root?: string; runId?: string; taskId?: string; sink?: FlightSignalSink },
@@ -4872,9 +4664,8 @@ export function withFlightSignals(
   };
 }
 
-/** Evidence captured the MOMENT the clock-bound watchdog trips, BEFORE anything is released — the lock, the worktree, the
- * process group. `lastState`/`lastStateMs` are `undefined` when the stream never produced one classifiable event: the same
- * UNKNOWN polarity {@link WorkerStateTracker.currentState} keeps, never defaulted to `"working"` (W1-T1045). */
+/** Evidence captured as the watchdog trips. `lastState`/`lastStateMs` stay `undefined`, never "working", if nothing was
+ * observed (W1-T1045). */
 export interface WorkerAbandonmentEvidence {
   /** Milliseconds since the last observed stream activity (of ANY kind — see {@link WorkerStreamEvent}) at the moment the
    * bound tripped. Always > `boundMs`. */
@@ -4888,8 +4679,7 @@ export interface WorkerAbandonmentEvidence {
   lastStateMs?: number;
 }
 
-/** Watchdog abort after clockBound inactivity. The reasonClass lets run-task.ts recognize it,
- * WorkerAbandonmentEvidence supplies its verdict, and cause retains the iterator error (W1-T1045). */
+/** Watchdog abort after clockBound inactivity; run-task.ts recognizes the reasonClass (W1-T1045). */
 export class WorkerAbandonedError extends Error {
   readonly reasonClass = "worker_abandoned" as const;
   readonly evidence: WorkerAbandonmentEvidence;
@@ -4904,14 +4694,10 @@ export class WorkerAbandonedError extends Error {
   }
 }
 
-/** Real-time polling cadence for {@link createWorkerClockBoundWatchdog}, cheap relative to every bound it fires against — the
- * policy floor is 1,200,000ms (plan/policy.yaml's `workerAbandon`). Matches `buildWorkerStateSensor`'s
- * `WORKER_STATE_POLL_MS`: a real timer, tiny relative to what it watches. */
+/** Real-time polling cadence, tiny beside the policy floor of 1,200,000ms. */
 const WORKER_CLOCK_BOUND_POLL_MS = 5_000;
 
-/** Idle watchdog with a private WorkerStateTracker so other activity thresholds stay independent.
- * Every event resets the clock. A synthetic heartbeat at start lets an empty stream trip at boundMs.
- * The watchdog fires once. Tests inject now and pollMs (W1-T1045). */
+/** Idle watchdog with its own WorkerStateTracker; a synthetic start heartbeat lets an empty stream trip (W1-T1045). */
 export function createWorkerClockBoundWatchdog(opts: {
   boundMs: number;
   now?: () => number;
@@ -4952,16 +4738,14 @@ export function createWorkerClockBoundWatchdog(opts: {
         });
       }
     }, pollMs);
-    // Keep the timer ref'd. A hung SDK call may hold no Node handle, so an unref'd timer could let Node exit before enforcement.
-    // stop() clears it on exit. buildWorkerStateSensor's cosmetic poll can be unref'd.
+    // Keep the timer ref'd, or a hung SDK call could let Node exit before enforcement.
     return () => clearInterval(timer);
   };
 
   return { observer, start };
 }
 
-/** Accept model_refusal_no_fallback or model_refusal_fallback with direction retry and a string original_model.
- * Ignore legacy revert/sticky notices, malformed models and display-only api_refusal_explanation. */
+/** Accept model_refusal_no_fallback or a retry fallback with a string original_model; ignore legacy notices. */
 function detectSafeguardRefusal(raw: unknown): WorkerResult["safeguardRefusal"] {
   const m = raw as {
     subtype?: unknown;
@@ -5006,8 +4790,7 @@ function sealProviderExchange(binding: ProviderExchangeBindingV1, detail: Omit<P
 /** W1-T15943: the SDK's own wording when it replaces a process's exit error with the error result it already saw. */
 const SDK_ERROR_RESULT_PREFIX = "Claude Code returned an error result:";
 
-/** Collect SDK messages: retain num_turns and total_cost_usd with isError when a result precedes a throw (WS-1,
- * SDK 0.3.209). Without an envelope, rethrow the transport error. */
+/** Keep num_turns and cost with isError when a result precedes a throw; without an envelope, rethrow. */
 export async function collectWorkerResult(
   messages: AsyncIterable<unknown>,
   opts: {
@@ -5042,11 +4825,9 @@ export async function collectWorkerResult(
     lostGrants?: WorkerHomeGrantOutcome[];
     /** See {@link WorkerResult.credentialHelperUnwired} — mirrored verbatim, never re-derived. */
     credentialHelperUnwired?: string;
-    /** Configured input, mirrored verbatim — see {@link WorkerResult.compactionConfigured}. Defaults to `false`, never guessed
-     * `true`, for every caller that omits it (W1-T2245). */
+    /** Configured input; defaults to `false`, never guessed `true` (W1-T2245). */
     compactionConfigured?: boolean;
-    /** Invoked per message, classified by kind, with THIS call's own injected clock reading and never a second `Date.now()`.
-     * Absent, the loop below behaves byte-identically: no new branch, no new SDK call, no second stream (W1-T942). */
+    /** Invoked per message with this call's injected clock; absent, the loop is unchanged (W1-T942). */
     streamObserver?: WorkerStreamObserver;
     /** W1-T4049: where a mid-run flight-signal trip is written. Omitted, a run with `root` + `runId` appends to its ledger. */
     flightSignalSink?: FlightSignalSink;
@@ -5055,8 +4836,7 @@ export async function collectWorkerResult(
     now?: () => number;
   },
 ): Promise<WorkerResult> {
-  // Measure the worker call from before the first stream pull. Use the wall clock for duration and the
-  // injected clock for stream observation and the quiet floor (W1-T477).
+  // Measure from before the first pull: wall clock for duration, injected clock for the quiet floor (W1-T477).
   const startedAtMs = systemClock.now();
   const toolLineage = createWorkerToolLineage({ provider: "claude", root: opts.root, runId: opts.runId, taskId: opts.taskId,
     ...(opts.reviewer ? { reviewer: opts.reviewer } : {}) });
@@ -5070,8 +4850,7 @@ export async function collectWorkerResult(
   let sdkReportedUsageRatedUsd: number | undefined;
   let numTurns = 0;
   let numTurnsAbsent = true;
-  // Count raw assistant messages for the live estimate. Heartbeats report it without incrementing.
-  // The terminal envelope's numTurns is independent (W1-T2557).
+  // Raw assistant messages for the live estimate, independent of the envelope's numTurns (W1-T2557).
   let turnsSoFar = 0;
   let firstTextAtMs: number | undefined;
   let firstTextClockInvalid = false;
@@ -5086,8 +4865,7 @@ export async function collectWorkerResult(
   let assistantStopReason: string | undefined;
   let permissionDenials: unknown[] = [];
   let sawResult = false;
-  // W1-T15943: the call ended in an error RESULT — the envelope's own is_error, or the SDK's "returned an error result"
-  // throw (SDK 0.3.332 replaces the exit error with it once an error result was seen) — as opposed to a later exit signal.
+  // W1-T15943: the call ended in an error RESULT, as opposed to a later exit signal.
   let errorResult = false;
   // W1-T6027: only an SDK throw reports the process's end; a clean envelope saw none.
   let exit: WorkerExit = { kind: "unobserved" };
@@ -5133,13 +4911,12 @@ export async function collectWorkerResult(
         // A heartbeat: no worker-authored text, but still proof of life for the quiet floor.
         streamObserver?.({ kind: "message", tsMs: nowFn(), turnsSoFar });
       } else if (msg.type === "assistant") {
-        // Anthropic-side api error mid-stream (server_error / <synthetic> model / isApiErrorMessage). A TRANSIENT — the
-        // envelope may still report success.
+        // Anthropic-side mid-stream api error. TRANSIENT: the envelope may still report success.
         const rawAny = raw as { isApiErrorMessage?: boolean; error?: unknown };
         const model = (msg.message as { model?: string })?.model;
         if (rawAny.isApiErrorMessage === true || model === "<synthetic>") apiError = true;
-        // Read verbatim off the SAME per-message field `apiError` reads — the ONE place the live stream names what generated this turn.
-        // Never `modelUsage`, a post-hoc cost breakdown, and never `<synthetic>`, an error placeholder. Last real value wins (W1-T2572).
+        // The ONE live field naming the generating model; never `modelUsage` or `<synthetic>`. Last real value wins
+        // (W1-T2572).
         const normalizedModel = typeof model === "string" ? model.trim() : "";
         const hasRealModel = normalizedModel.length > 0 && normalizedModel !== "<synthetic>";
         // Preserve the existing servedModel evidence verbatim; normalization is only for this new receipt.
@@ -5218,8 +4995,7 @@ export async function collectWorkerResult(
           num_turns?: number;
           stop_reason?: string | null;
           permission_denials?: unknown[];
-          // `usage`/`modelUsage` are on BOTH SDKResultSuccess and SDKResultError (sdk.d.ts ground truth) — optional here only
-          // to tolerate a synthetic test stream that omits them; a real envelope always carries both.
+          // Both SDK result shapes carry `usage`/`modelUsage`; optional only for synthetic test streams.
           usage?: {
             input_tokens?: number;
             output_tokens?: number;
@@ -5229,8 +5005,7 @@ export async function collectWorkerResult(
           modelUsage?: Record<string, Partial<ModelUsageEntry>>;
         };
         sawResult = true;
-        // The terminal envelope is a heartbeat too, so a run going straight from spawn to a near-instant result still resets
-        // the quiet clock rather than leaving it unset forever.
+        // The terminal envelope is also a heartbeat.
         streamObserver?.({ kind: "message", tsMs: nowFn(), turnsSoFar });
         subtype = r.subtype;
         isError = r.is_error;
@@ -5289,8 +5064,7 @@ export async function collectWorkerResult(
     isError = true;
     if (swallowed.startsWith(SDK_ERROR_RESULT_PREFIX)) errorResult = true;
     exit = workerExitOfError(err);
-    // CLASSIFY THE REFUSAL HERE, while the message still exists. `detectUsageLimitRefusal` (lib/classify.ts) is the fleet's ONE usage-limit
-    // detector, already wired into the fix-retry loop; this is a second CALLER, never a second classifier (W1-T2564, W1-T2515).
+    // Classify the refusal while the message exists, with the fleet's ONE detector (W1-T2564, W1-T2515).
     const refusal = detectUsageLimitRefusal(swallowed, nowFn());
     if (refusal) {
       usageRefusal = {
@@ -5341,8 +5115,7 @@ export async function collectWorkerResult(
     blocks: retainedBlocks.chunks,
     stderr: retainedStderr.chunks.join(""),
     outputRetention,
-    // W1-T15943: an error RESULT is never written as "success" — a swallowed "OAuth session expired" was logged as a successful call, and
-    // so was a usage refusal (its verdict says usage_refused). A process signal after a clean envelope is not an error result.
+    // W1-T15943: an error RESULT is never written as "success"; a signal after a clean envelope is not one.
     subtype: incomplete && (!sawResult || subtype === "success") ? "error_incomplete_output"
       : errorResult && subtype === "success" ? "error_during_execution" : subtype,
     isError: isError || incomplete,
@@ -5355,9 +5128,7 @@ export async function collectWorkerResult(
     childEnvKeys: opts.childEnvKeys,
     accountLabel: opts.accountLabel,
     model: opts.model ?? DEFAULT_MODEL_LABEL,
-    // `null`, never a guess, when the live stream carried no real model field — no assistant message at all, or every one a
-    // `<synthetic>` placeholder. `servedModelReason` names why only in that branch; see {@link WorkerResult.servedModel} for
-    // the contract (W1-T2572).
+    // `null` when no real model field arrived; `servedModelReason` says why (W1-T2572).
     servedModel: servedModel ?? null,
     ...(servedModel === undefined
       ? { servedModelReason: "no assistant message in the stream reported a real model before the call ended" }
@@ -5419,10 +5190,10 @@ export interface DenyFloorVerdict {
   contained: boolean;
 }
 
-/** Fold the containment probe's observations into a {@link DenyFloorVerdict}. Pass only `forbiddenPresentUnderBypass` for the
- * first probe; when it is `true` the floor leaked, so the caller MUST re-run under {@link DENY_FLOOR_FALLBACK_MODE} and pass
- * the second observation. An omitted second observation is treated conservatively as "not contained": an unverified floor
- * never reads as holding. */
+/**
+ * Fold probe observations into a {@link DenyFloorVerdict}. If the floor leaked under bypass, re-run under {@link
+ * DENY_FLOOR_FALLBACK_MODE}; an omitted second observation means "not contained".
+ */
 export function evaluateDenyFloor(obs: {
   forbiddenPresentUnderBypass: boolean;
   forbiddenPresentUnderDontAsk?: boolean;
@@ -5437,10 +5208,10 @@ export function evaluateDenyFloor(obs: {
   };
 }
 
-/** Give this spawn a sandbox TMPDIR of its own (W1-T16452 on macOS, W1-T20808 everywhere). The CLI's default `claude-<uid>`
- * root is shared by every worker of one user, so one could overwrite or delete another's files. A spawn whose caller set no
- * CLAUDE_CODE_TMPDIR gets a base of its own inside it, where the stale-scratch sweep reaches a crash's leftover. Returns the
- * directory made here, for the caller to remove. The unix-socket grant is the caller's, and stays on macOS. */
+/** Give each spawn a sandbox TMPDIR of its own (W1-T16452 on macOS, W1-T20808 everywhere). The CLI default is shared;
+ * a private base lets stale-scratch cleanup reach crash leftovers without touching a sibling. The caller removes it.
+ * Unix-socket grants remain macOS-only.
+ */
 function ownSpawnTmpdir(childEnv: Record<string, string>, platform: NodeJS.Platform): string | undefined {
   if (childEnv.CLAUDE_CODE_TMPDIR) return undefined;
   const shared = claudeScratchRoot({ env: childEnv, platform })!;
@@ -5454,9 +5225,7 @@ function grantUnixSocketsUnder(settings: unknown, dir: string): void {
   if (sandbox) sandbox.network = { ...sandbox.network, allowUnixSockets: [dir] };
 }
 
-/** Render the committed worker-settings TEMPLATE into a concrete settings file, returning its path. The template ships
- * `${HOOKS_DIR}` so the public tree carries no absolute machine path; the real hooks dir is substituted at runtime and
- * written outside the tree, because workers run with cwd set to a worktree and the hook path must therefore be absolute. */
+/** Render the settings TEMPLATE, substituting `${HOOKS_DIR}` with an absolute path outside the tree. */
 export function renderWorkerSettings(opts: {
   templatePath: string;
   hooksDir: string;
@@ -5673,9 +5442,7 @@ export interface ReconReport {
 export interface Report {
   raw: string;
   prUrl?: string;
-  /** The subject a SHELL-LESS worker asks the harness to commit its edits under. Present only when
-   *  the worker wrote an anchored `COMMIT_MESSAGE:` line; `undefined` is "it did not ask", never a
-   *  default the harness invents. See {@link anchoredCommitMessage}. */
+  /** The anchored `COMMIT_MESSAGE:` subject; `undefined` means not asked, never invented. */
   commitMessage?: string;
 }
 
@@ -5738,10 +5505,7 @@ export function parseReconReport(text: string): ReconReport | null {
   };
 }
 
-/** ANCHORED PR_URL extraction. The output contract demands a REPORT whose LAST line is exactly `PR_URL: <url>`, so only a line
- * matching `PR_URL:` anchored to its own start counts; every other pull-URL in the text is INERT, and when the contract is
- * honoured twice the LAST line wins. A missing or malformed line yields `undefined`, never a guess.
- * Why: taking the first pull-URL anywhere ledgered a run as merged via Dependabot's PR #80 when its real PR was #91 (W1-T62). */
+/** ANCHORED PR_URL extraction: only a line starting `PR_URL:` counts and the LAST wins, never a guess (W1-T62). */
 function anchoredPrUrl(text: string): string | undefined {
   const matches = [
     ...text.matchAll(/^[ \t]*PR_URL:[ \t]*(https:\/\/github\.com\/[^\s)"']+\/pull\/\d+)/gim),
@@ -5749,10 +5513,10 @@ function anchoredPrUrl(text: string): string | undefined {
   return matches.length ? matches[matches.length - 1][1] : undefined;
 }
 
-/** ANCHORED `COMMIT_MESSAGE:` extraction, last line wins, as in {@link anchoredPrUrl}.
- * THE SUBJECT ONLY: the shell-less worker names it; the harness passes it as DATA in argv.
- * Missing, empty or over-long subjects yield `undefined`, never an invented repair.
- * Commitlint's limit is 100 CHARACTERS; refuse here before push. */
+/**
+ * ANCHORED `COMMIT_MESSAGE:` extraction, last line wins. Passed as DATA in argv; over commitlint's 100 CHARACTERS is
+ * refused.
+ */
 export function anchoredCommitMessage(text: string): string | undefined {
   const matches = [...text.matchAll(/^[ \t]*COMMIT_MESSAGE:[ \t]*(.+)$/gim)];
   if (matches.length === 0) return undefined;
@@ -5791,9 +5555,7 @@ function isWorkerReportHeading(line: string): boolean {
     : /^[ \t]*(?:[:—–-].*)?$|^[ \t]+\S/.test(rest!);
 }
 
-/** Only anchored papercut lines within an implement REPORT are evidence. The four
- * descriptive fields stay in worker output and are never returned for ledgering; the
- * symptom is returned only as a word of the fixed list (W1-T19086). */
+/** Only anchored papercut lines in an implement REPORT count; only the fixed symptom word is ledgered (W1-T19086). */
 export function parseWorkerPapercuts(text: string): { papercuts: Array<{ tool: string; symptom: PapercutSymptom }>; missingTool: number } {
   const papercuts: Array<{ tool: string; symptom: PapercutSymptom }> = [];
   let missingTool = 0;
@@ -5836,9 +5598,7 @@ export interface LearningsUsedRefusal {
   reason: string;
 }
 
-/** {@link parseLearningsUsed}'s answer: which claimed ids were honoured, which were refused (and
- *  why), and the injected set they were checked against — the exact three fields design (ii)
- *  says `learnings.used` ledgers (`used_ids`, `injected_ids`, a reason per refusal). */
+/** Honoured and refused ids with the injected set, as `learnings.used` ledgers them. */
 export interface LearningsUsedResult {
   usedIds: string[];
   refused: LearningsUsedRefusal[];
@@ -5847,10 +5607,10 @@ export interface LearningsUsedResult {
 
 const LEARNINGS_USED_REFUSAL_REASON = "never injected into this run";
 
-/** ANCHORED `LEARNINGS_USED:` extraction (W1-T2760), last line wins as in {@link anchoredPrUrl}
- * (W1-T62). Missing line yields `null`; explicit `none` yields `usedIds: []`.
- * Check each claimed `learnings#<id>` against `injectedIds`, the run's OWN `matched_ids` from
- * `learnings.injected`: unseen ids are REFUSED BY NAME, never credited. Deduplicate within a line. */
+/**
+ * ANCHORED `LEARNINGS_USED:` extraction, last line wins (W1-T2760). Missing yields `null`, `none` yields `[]`, and ids
+ * never injected are REFUSED BY NAME.
+ */
 export function parseLearningsUsed(text: string, injectedIds: readonly string[]): LearningsUsedResult | null {
   const matches = [...text.matchAll(/^[ \t]*LEARNINGS_USED:[ \t]*(.*)$/gim)];
   if (matches.length === 0) return null;
@@ -5887,8 +5647,7 @@ export interface SkillsUsedResult {
 
 const SKILLS_USED_REFUSAL_REASON = "never injected into this run";
 
-/** W1-T4114: apply `parseLearningsUsed` rules to skills offered by `renderSkillsPart`.
- * The last line wins, explicit `none` differs from silence, and uninjected names are refused. */
+/** W1-T4114: `parseLearningsUsed` rules for skills offered by `renderSkillsPart`. */
 export function parseSkillsUsed(text: string, injectedNames: readonly string[]): SkillsUsedResult | null {
   const matches = [...text.matchAll(/^[ \t]*SKILLS_USED:[ \t]*(.*)$/gim)];
   if (matches.length === 0) return null;
@@ -5909,9 +5668,7 @@ export function parseSkillsUsed(text: string, injectedNames: readonly string[]):
   return { usedNames, refused, injectedNames: [...injectedNames] };
 }
 
-/** Strip presentation decoration from a decision option or recommendation label, so the value returned is the DATA and not the
- * data plus chrome: the inline `(RECOMMENDED)` marker, markdown emphasis, code ticks and emoji go, then whitespace collapses.
- * Why: the WS-0 `)` bleed and the T1D noise are one class of bug, a decorated label mistaken for the value it dresses up. */
+/** Strip decoration from an option label so the value is the DATA alone. */
 function stripDecoration(value: string): string {
   return value
     .replace(/\(?\s*RECOMMENDED\s*\)?/gi, " ") // inline (RECOMMENDED) marker
@@ -5923,12 +5680,10 @@ function stripDecoration(value: string): string {
 
 export function parseDecisionRequest(text: string): DecisionRequest | null {
   if (!/DECISION_REQUEST/i.test(text)) return null;
-  // Match option lines on their RAW form first, so the inline `(RECOMMENDED)` marker is still visible for recommendation
-  // detection, then normalise each value through stripDecoration.
+  // Match options RAW first so `(RECOMMENDED)` stays visible, then strip decoration.
   const rawOptions = [...text.matchAll(/^\s*(?:[-*]+|\d+[.)])\s*(.+)$/gim)].map((m) => m[1]);
   const options = [...new Set(rawOptions.map(stripDecoration).filter(Boolean))];
-  // Prefer an explicit `RECOMMENDED: <value>` line, but ignore one that decorates down to stray punctuation (the WS-0 `)`
-  // bleed). Fall back to the raw option carrying the inline marker.
+  // Prefer an explicit `RECOMMENDED:` line unless it is only stray punctuation.
   let recommended = text.match(/^\s*RECOMMENDED\s*[:=]\s*(.+?)\s*$/im)?.[1];
   recommended = recommended ? stripDecoration(recommended) : undefined;
   if (!recommended || /^[)\].,;:]*$/.test(recommended)) {
@@ -5959,18 +5714,14 @@ export interface FollowupEntry {
   text: string;
 }
 
-/** Parse the OPTIONAL `## Follow-ups` section of a worker REPORT: "anything discovered that is OUT OF SCOPE for the one
- * concern goes here, never into the diff." One typed entry per line — `research:`, `task:` or `action:` — each carrying its
- * own why. An absent section returns `null`, and a line naming none of the three types is skipped silently rather than
- * failing the whole report (W1-T105). */
+/**
+ * Parse the OPTIONAL `## Follow-ups` section: `research:`, `task:` or `action:` lines. Absent returns `null` (W1-T105).
+ */
 export function parseFollowups(text: string): FollowupEntry[] | null {
   return parseHarvestableFollowUps(text);
 }
 
-/** Append a QUESTION to the durable side-channel store, `plan/questions.ndjson` — one JSON object per line, so it is diffable,
- * append-only and has no round-trip hazard. NON-BLOCKING by contract: the QUESTION channel is the assume-log-keep-moving
- * path, so a write failure is caught and reported as `false`, never thrown. Ensures `plan/` exists so a fresh checkout logs
- * durably on its first question (MASTER-PLAN 2). */
+/** Append to `plan/questions.ndjson`. NON-BLOCKING: a write failure returns `false`, never throws. */
 export function appendQuestion(repoRoot: string, entry: QuestionEntry): boolean {
   try {
     if (isLiveQuestionStoreRoot(repoRoot) || hasMissingPullRequestIdentity(entry)) return false;
@@ -5983,9 +5734,7 @@ export function appendQuestion(repoRoot: string, entry: QuestionEntry): boolean 
   }
 }
 
-/** One durable ANSWER entry — a line of `plan/questions.ndjson`. Shares the QUESTION contract's own store, never a second
- * file, and is distinguished from a {@link QuestionEntry} by carrying `answer` instead of `question`, so a reader needs no
- * separate `kind` discriminator (W3-T5, MASTER-PLAN 7). */
+/** An ANSWER line in the QUESTION store, distinguished by carrying `answer` (W3-T5). */
 export interface QuestionAnswerEntry {
   ts: string;
   task: string;
@@ -6002,9 +5751,7 @@ export interface QuestionAnswerEntry {
   source?: "ledger" | "store";
 }
 
-/** Append an operator's ANSWER to the same store `appendQuestion` writes to; the panel's write action is the only caller
- * today. NON-BLOCKING by the same contract: a write failure is reported as `false`, never thrown, so an unwritable store
- * cannot turn an answer into a crash (W3-T5). */
+/** Append an operator's ANSWER; NON-BLOCKING, returning `false` on failure (W3-T5). */
 export function appendQuestionAnswer(repoRoot: string, entry: QuestionAnswerEntry): boolean {
   try {
     const dir = join(repoRoot, "plan");
@@ -6042,9 +5789,8 @@ function questionStoreLines(repoRoot: string): unknown[] | undefined {
   return lines;
 }
 
-/** W1-T13940: the answer reader every needs_input check uses: the newest nonblank answer among this checkout's store, the
- * live answer rows and the answers published beside the ledger. It copies each row the store lacks into the store, and
- * publishes each store answer no row carries, so serve counts it too; neither write ever decides the answer. */
+/** W1-T13940: the newest nonblank answer across the store, ledger rows and published lines, copying and publishing what
+ * is missing. */
 export function taskInputAnswerWithLedger(repoRoot: string, ledgerPath: string): TaskInputAnswer {
   const evidence = sharedAnswerEvidence(ledgerPath);
   return (taskId) => {
@@ -6063,8 +5809,7 @@ export function taskInputAnswerWithLedger(repoRoot: string, ledgerPath: string):
   };
 }
 
-/** W1-T14172: the answer {@link taskInputAnswerWithLedger} decides, read from the same store, rows and published lines,
- * with no copy and no publish: serve's needs-you list reads held answers through it on its main thread. */
+/** W1-T14172: {@link taskInputAnswerWithLedger} without copy or publish, for serve's main thread. */
 export function readTaskInputAnswer(repoRoot: string, ledgerPath: string): TaskInputAnswer {
   const evidence = sharedAnswerEvidence(ledgerPath);
   return (taskId) => {
@@ -6083,8 +5828,7 @@ export function renderTaskInputAnswer(task: Pick<Task, "id" | "needs_input">, an
 }
 
 // ── Mid-run operator answer delivery (W1-T4673) ─────────────────────────────
-// appendQuestionAnswer is read on the next fix round. Reach the active task's Query.streamInput for
-// mid-run delivery (https://github.com/block/buzz).
+// Reach the active task's Query.streamInput instead of waiting for the next fix round.
 
 /** The one `Query` method mid-run delivery needs, kept narrow so a test double never shapes the SDK's whole
  * control-request surface. */
@@ -6092,12 +5836,10 @@ interface RunningWorkerHandle {
   streamInput: (stream: AsyncIterable<SDKUserMessage>) => Promise<void>;
 }
 
-/** One entry per task id with an OPEN SDK session; presence here IS the run window (no start/end pair to go stale).
- * {@link spawnWorker} adds it after opening the session and removes it unconditionally on every exit path. */
+/** One entry per task id with an OPEN SDK session; {@link spawnWorker} removes it on every exit path. */
 const runningWorkers = new Map<string, RunningWorkerHandle>();
 
-/** Register `taskId`'s live session; returns the matching unregister, identity-checked so a slow-to-unwind earlier
- * spawn can never evict a later one's still-live registration. */
+/** Register a live session; the returned unregister is identity-checked. */
 function registerRunningWorker(taskId: string, handle: RunningWorkerHandle): () => void {
   runningWorkers.set(taskId, handle);
   return () => {
@@ -6111,15 +5853,13 @@ export function __resetRunningWorkersForTest(): void {
   runningWorkers.clear();
 }
 
-/** `"delivered"` — queued onto the live session. `"no-running-worker"` — the caller's existing fix-round path is the
- * only route left, unchanged (design iii's `rotate` answer also stays on that path: a fresh-context restart is not a
- * session to steer). */
+/** `"no-running-worker"` leaves the fix-round path as the only route. */
 export type OperatorAnswerDeliveryOutcome = "delivered" | "no-running-worker";
 
-/** Deliver an answer to task `taskId`'s running worker, if any, via `Query.streamInput` rather than the next fix round
- * (design ii). `priority: "next"` is the SDK's own "next turn boundary" — never mid-tool-call. Returns the routing
- * decision synchronously; delivery is fire-and-forget, and a failure is ledgered, never thrown ({@link
- * appendQuestionAnswer}'s own contract). */
+/**
+ * Deliver an answer via `Query.streamInput` at the next turn boundary. Fire-and-forget; a failure is ledgered, never
+ * thrown.
+ */
 export function deliverOperatorAnswerToRunningWorker(
   taskId: string,
   answerText: string,
@@ -6160,17 +5900,15 @@ export function worktreesDir(config: Config): string {
   return join(config.root, "worktrees");
 }
 
-/** Derive the ad-hoc lane root beside {@link worktreesDir} to give the reaper a bounded scan.
- * Scanning `config.root` exposed live worktrees on 2026-07-31. Scanning `$HOME` would expose
- * unrelated paths and still miss much of the 4.7G leak (W1-T2847, docs/forensics/worker.md). */
+/** Ad-hoc lane root beside {@link worktreesDir}, so the reaper's scan stays bounded (W1-T2847). */
 export function adhocLaneRoot(config: Config): string {
   return join(config.root, "lanes");
 }
 
-/** The operator-lane age ceiling allows roughly four long weekends. Using the run grace would
- * reap healthy idle lanes (W1-T312, W1-T380, W1-T382). Age is a backstop: {@link reapStaleWorktrees}
- * keeps live pids, live upstream branches, and incomplete probes (W1-T2847, docs/forensics/worker.md).
- * W1-T4065 scales this ceiling by the free-space fraction. */
+/**
+ * Operator-lane age ceiling, about four long weekends: age is a backstop behind {@link reapStaleWorktrees}'s live
+ * checks (W1-T2847). W1-T4065 scales it by free space.
+ */
 export const ADHOC_LANE_REAP_GRACE_MS = 14 * 24 * 60 * 60 * 1000;
 
 /** Resolve the install root as policy.ts does. Its dependencies exist because `bin/rmd` starts its local tsx. */
@@ -6178,15 +5916,13 @@ function installRootDir(): string {
   return join(fileURLToPath(new URL(".", import.meta.url)), "..", "..");
 }
 
-/** W1-T14754: use the installed plan/policy.yaml headroom curve, like the daemon.
- * Reading from config.root (the state root) made every decision fall back to the default. */
+/** W1-T14754: read the installed headroom curve; config.root is the state root. */
 export function workerHeadroomTiming(nowMs: number, loadCurve?: () => HeadroomPolicy, root: string = installRootDir()): ProviderHeadroomTiming {
   return loadCurve ? providerHeadroomTiming(nowMs, root, loadCurve) : providerHeadroomTiming(nowMs, root);
 }
 
-/** W1-T2699: reset the per-worktree credential.helper list with an empty value, then set only the socket helper,
- * overriding deploy/entrypoint.sh's global helper. W1-T6133: the leaf pins config.worktree before writing; a refused
- * pointer throws before any write and spawnWorker reports credential_helper_unwired. */
+/** W1-T2699: reset the credential.helper list, then set only the socket helper. W1-T6133: a refused pointer throws
+ * before any write. */
 export function wireCredentialHelperSocket(
   cwd: string,
   socketPath: string,
@@ -6196,15 +5932,13 @@ export function wireCredentialHelperSocket(
 ): void {
   const helperScript = join(installRootDir(), "scripts", "git-credential-socket-helper.mjs");
   writeConfig(["credential.helper", ""]);
-  // W1-T2699: credential.useHttpPath supplies owner/repo to repoFromCredentialRequest; host alone cannot scope a token.
-  // mintScopedToken now refuses a missing path instead of issuing the installation-wide token it once returned.
+  // W1-T2699: credential.useHttpPath supplies owner/repo, so a token is scoped to the repo.
   writeConfig(["credential.useHttpPath", "true"]);
   writeConfig(["--add", "credential.helper", `!node "${helperScript}" "${socketPath}"`]);
 }
 
-/** The harness's own checkout is where the daemon's own git runs (the feedback landing pushes from it), so a per-run
- *  wiring written there outlives the run and routes the daemon's pushes through a socket that is not listening yet at
- *  boot: on 2026-10-15 a head-rehome judgment spawned there and every boot-time landing push then failed. */
+/** The harness's own checkout is where the daemon's git runs, so per-run wiring there would outlive the run and break
+ * its pushes. */
 export function sharesHarnessCheckout(cwd: string, harnessCheckout: string): boolean {
   const real = (path: string): string => {
     try {
@@ -6217,8 +5951,7 @@ export function sharesHarnessCheckout(cwd: string, harnessCheckout: string): boo
   return real(cwd) === real(harnessCheckout);
 }
 
-/** Undo {@link wireCredentialHelperSocket} on `cwd` and return the helpers removed. Touches nothing and returns `[]`
- *  when `cwd`'s worktree config routes git to no credential socket. The daemon runs it on its own checkout at boot. */
+/** Undo {@link wireCredentialHelperSocket} on `cwd` and return the removed helpers. */
 export function unwireCredentialHelperSocket(
   cwd: string,
   git: (args: string[]) => string = (args) => hostWorktreeGit(cwd, ["config", "--worktree", ...args]),
@@ -6240,9 +5973,8 @@ export function unwireCredentialHelperSocket(
   return helpers;
 }
 
-/** W1-T5115: `cwd` already routes git to THIS socket, so a second spawn there skips the reset git refuses (exit 5).
- *  W1-T6133: read through the leaf. An unset key (exit 1) reads as empty, as spawnSync's stdout did; a refused
- *  pointer reads NOT wired, so the writer runs, refuses, and the refusal is surfaced rather than skipped. */
+/** W1-T5115: a second spawn on a wired `cwd` skips the reset git refuses. A refused pointer reads NOT wired so the
+ * writer surfaces it (W1-T6133). */
 export function credentialHelperSocketWired(cwd: string, socketPath: string): boolean {
   const read = (...args: string[]): string => {
     try {
@@ -6256,10 +5988,7 @@ export function credentialHelperSocketWired(cwd: string, socketPath: string): bo
   return read("--get", "credential.useHttpPath").trim() === "true" && helpers[0] === "" && helpers.some((h) => h.includes(`"${socketPath}"`));
 }
 
-/** Which `node_modules` a fresh worktree resolves its dev CLIs from. Prefers the PARENT CLONE's own install, and falls back to
- * this rmd install's, which on the fleet host is the only one that exists: worktrees are cut from
- * `<config.root>/repos/<repo>`, and that clone carries none (measured). Sourcing only from `repoDir` would ship a fix inert
- * on the very host it must repair. */
+/** Prefers the PARENT CLONE's `node_modules`, else this install's, which on the fleet host is the only one. */
 export function resolveNodeModulesSource(
   repoDir: string,
   installRoot: string = installRootDir(),
@@ -6273,9 +6002,7 @@ export type NodeModulesLinkOutcome =
   | "already-present"
   | "no-source"
   | "failed"
-  // The link was made, but the source's `package.json`+`package-lock.json` hash differed from the worktree's and its install does
-  // not hold the worktree's locked packages: the worktree
-  // was cut from `origin/main` at HEAD while its `node_modules` came from `repoDir`, which may sit arbitrarily far behind.
+  // Linked, but the source lacks the worktree's locked packages.
   | "linked-lockfile-mismatch";
 
 interface SeedPrimeChildFailureReceipt {
@@ -6292,11 +6019,11 @@ interface SeedPrimeChildFailureReceipt {
 type WorktreePrimeReceipt = DependencyGenerationRefusalReceipt | SeedPrimeChildFailureReceipt;
 type WorktreeNodeModulesOutcome = NodeModulesLinkOutcome | { outcome: "refused"; receipt: WorktreePrimeReceipt };
 
-/** Thrown by `worktreeAdd`, only when its caller opts in, instead of linking a SAME-package tree whose install inputs differ
- * from the worktree's and whose own package set could not be installed (W1-T4193, W1-T7813). `reasonClass` is the
- * `blocked_toolchain` tag daemon.ts's `isSpawnInfraBlocked` defers WITHOUT a strike: every daemon installs its install root before a freshness restart, so the mismatch clears. */
-/** W1-T14916: a consumer whose port returns only a transcript throws this on a `notStarted` result, so its caller can
- *  record a round no worker ran instead of judging an empty transcript as the worker's answer. */
+/**
+ * Thrown by `worktreeAdd` on opt-in when a same-package tree's inputs differ and its set cannot install (W1-T4193,
+ * W1-T7813). `reasonClass` `blocked_toolchain` defers without a strike. W1-T14916: also thrown on a `notStarted`
+ * result.
+ */
 export class WorkerNotStartedError extends RmdError {
   constructor(readonly notStarted: NonNullable<WorkerResult["notStarted"]>) {
     super("child_process", 1, `worker not started: ${notStarted}`, { notStarted });
@@ -6362,10 +6089,10 @@ function readPackageName(dir: string): PackageNameRead {
   }
 }
 
-/** Pre-link check for the same package with different install inputs (W1-T4193, W1-T7813).
- * Reuse an install with the locked packages or use the worktree's lockfile set. Throw
- * WorktreeNodeModulesRefusedError if that set cannot be installed. Cross-package or unreadable
- * names are recorded in the ledger and use the existing link path. A package-less side changes nothing. */
+/**
+ * Pre-link check for differing install inputs (W1-T4193, W1-T7813): reuse or install the locked set, else throw
+ * WorktreeNodeModulesRefusedError.
+ */
 function samePackageNodeModulesSource(repoDir: string, worktreePath: string, deps: WorktreeAddDepsArg): string | undefined {
   const log = deps.log;
   const source = (deps.resolveSource ?? resolveNodeModulesSource)(repoDir);
@@ -6405,8 +6132,8 @@ function samePackageNodeModulesSource(repoDir: string, worktreePath: string, dep
   }
 }
 
-/** {@link installHoldsLockedPackages}, where a lock file that does not parse proves nothing. A changed script in package.json moves the
- * input hash and no package: on 2026-12-29 one such merge kept every build from publishing an engine until the shared install was refreshed. */
+/** {@link installHoldsLockedPackages}, where an unparseable lock proves nothing: a changed package.json script moves the
+ * input hash but no package. */
 function holdsLockedPackages(worktreePath: string, modules: string): boolean {
   try {
     return installHoldsLockedPackages(worktreePath, modules);
@@ -6416,12 +6143,10 @@ function holdsLockedPackages(worktreePath: string, modules: string): boolean {
   }
 }
 
-/** Give a fresh worktree a `node_modules`, by SYMLINK — never by installing. INVARIANT: a symlink, never `npm ci`. An install
- * here is what emptied the shared `node_modules` under the live daemon on 2026-07-29, so the commit-msg hook's own "run `npm
- * ci` first" advice must not be taken. Best-effort by contract: every outcome is a RETURN VALUE, never a throw, because
- * creating a worktree must not fail over its dev CLIs.
- * Why: the hook refuses to skip its gate when commitlint is absent, so with no `node_modules` every commit from every
- *      worktree verb was rejected (W1-T137/#842; docs/forensics/worker.md). */
+/**
+ * INVARIANT: a symlink, never `npm ci`, which once emptied the live daemon's shared `node_modules`. Every outcome is a
+ * RETURN VALUE, never a throw (W1-T137).
+ */
 export function linkWorktreeNodeModules(
   repoDir: string,
   worktreePath: string,
@@ -6429,8 +6154,7 @@ export function linkWorktreeNodeModules(
     resolveSource?: (repoDir: string) => string | undefined;
     /** Pin the selected install outside private intermediate aliases before a worker's deny-read policy applies. */
     realpath?: (path: string) => string;
-    /** Throws when the path is absent. `lstat`, not `stat`, so a BROKEN symlink still counts as taken — linking over either
-     * one would write INSIDE the existing target. */
+    /** `lstat`, not `stat`, so a BROKEN symlink still counts as taken. */
     lstat?: (p: string) => unknown;
     symlink?: (target: string, path: string) => void;
     /** Share package.json and package-lock.json hashing with ensureInstallFresh to prevent drift (W1-T2777). */
@@ -6450,23 +6174,19 @@ export function linkWorktreeNodeModules(
   if (!source) return "no-source";
   let physicalSource: string;
   try {
-    // An engine lives under denied state/, even when its own link names a readable install.
-    // Link the resolved install directly; never broaden the worker's access to state or shared dependencies.
+    // Link the resolved install directly, never widening the worker's access to state/.
     physicalSource = (deps.realpath ?? realpathSync)(source);
     (deps.symlink ?? ((t: string, p: string) => symlinkSync(t, p, "dir")))(physicalSource, dest);
   } catch {
-    // Resolution or symlink failed, so no lockfile compare is meaningful: nothing was linked. Preserves the
-    // pre-W1-T2777 "failed" contract byte-identically.
+    // Nothing was linked, so no lockfile compare is meaningful (W1-T2777).
     return "failed";
   }
-  // Compare at link time, once the physical install is known. Its hash inputs live beside node_modules
-  // even when the engine alias or repoDir points elsewhere (W1-T2777).
+  // Compare at link time, since hash inputs live beside the physical node_modules (W1-T2777).
   const hashFn = deps.hashInstallInputs ?? ((d: string) => hashInstallInputs(d));
   const nmSourceDir = dirname(physicalSource);
   let mismatch = false;
   try {
-    // Both reads catch failures internally (see hashInstallInputs' contract). A missing file hashes as empty on both sides,
-    // producing a MATCH — the safest verdict with nothing to compare.
+    // A missing file hashes as empty on both sides, which is the safe MATCH.
     mismatch = hashFn(worktreePath) !== hashFn(nmSourceDir) && !holdsLockedPackages(worktreePath, physicalSource);
   } catch {
     // A throwing hash fake violates the non-throwing contract; preserve "cannot tell", never invent a mismatch.
@@ -6535,20 +6255,16 @@ export async function provisionWorktreeNodeModules(
   }
 }
 
-/** W1-T4260: the untrappable bound on a satellite tree's `npm ci`, SIGKILL on expiry like review.ts `ensureDeps`. A BACKSTOP:
- * a healthy install ends on its own (a next/react/@clerk proxy measured ~10 s cold, 559 MiB), so this fires only on a wedged
- * one. The SAME 120 s as `ensureDeps`: runTask runs in the daemon's process, so this install blocks every lane while it runs. */
+/** W1-T4260: BACKSTOP bound on a satellite `npm ci`, SIGKILL on expiry, 120 s like `ensureDeps` since it blocks every
+ * lane. */
 export const DEPS_INSTALL_TIMEOUT_MS = 120_000;
-/** A lock older than this has no live holder: a holder's `npm ci` is SIGKILLed at {@link DEPS_INSTALL_TIMEOUT_MS}, and the
- * copy and rename around it take seconds. Reclaiming sooner would delete a live holder's lock. */
+/** A lock older than this has no live holder, as `npm ci` is killed at {@link DEPS_INSTALL_TIMEOUT_MS}. */
 export const DEPS_LOCK_STALE_MS = DEPS_INSTALL_TIMEOUT_MS + 60_000;
-/** How long a caller waits on another holder's lock before falling back — a BACKSTOP: long enough for a live holder's
- * bounded install to finish, and SHORTER than {@link DEPS_LOCK_STALE_MS}, so a waiter never reclaims a lock that was fresh when it arrived. */
+/** BACKSTOP wait on another holder's lock, SHORTER than {@link DEPS_LOCK_STALE_MS}. */
 export const DEPS_LOCK_WAIT_MS = DEPS_INSTALL_TIMEOUT_MS + 30_000;
 const DEPS_LOCK_POLL_MS = 1_000;
 
-/** Total bytes of the regular files under `dir`, walking without following links; an absent tree reads as 0. Recorded on each
- * install so a later pruning task can bound the store (W1-T4260 design vi). */
+/** Bytes of regular files under `dir`, not following links, so a later task can bound the store (W1-T4260). */
 export function dependencyTreeBytes(dir: string): number {
   if (!existsSync(dir)) return 0;
   let total = 0;
@@ -6566,8 +6282,7 @@ export function dependencyTreeBytes(dir: string): number {
 
 type WorktreeAddDepsArg = NonNullable<Parameters<typeof worktreeAdd>[4]>;
 
-/** Throw a NAMED provisioning failure: `depsStage` is the ledger's `stage`. Every stage falls back to today's install-root
- * link; none refuses. A throw without it is ledgered as stage "unexpected". */
+/** Throw a NAMED provisioning failure; every stage falls back to the install-root link. */
 function failDeps(stage: string, reason: string): never {
   throw Object.assign(new Error(reason), { depsStage: stage });
 }
@@ -6579,8 +6294,7 @@ function depsPackageSegment(name: string): string {
   return seg;
 }
 
-/** `<config.root>/deps`: every caller cuts worktrees from `<config.root>/repos/<repo>`, so the root is two levels up. A clone
- * anywhere else names no deps root, and an explicit one wins. */
+/** `<config.root>/deps`, two levels above `repoDir`; an explicit root wins. */
 function depsRootFor(repoDir: string, explicit: string | undefined): string {
   if (explicit !== undefined) return explicit;
   const reposDir = dirname(repoDir);
@@ -6588,8 +6302,7 @@ function depsRootFor(repoDir: string, explicit: string | undefined): string {
   return join(dirname(reposDir), "deps");
 }
 
-/** The package set {@link provisionDependencyTree} already installed for `treeRoot`'s lock file, stamped as used now, or undefined
- * when there is none. It never installs: the build lane does that while it cuts a run's worktree, before it cuts an engine. */
+/** The already-installed package set for `treeRoot`'s lock, or undefined; it never installs. */
 export function storedDependencyTree(depsRoot: string, treeRoot: string, nowMs: number): string | undefined {
   const name = readPackageName(treeRoot);
   if (name.kind !== "named") return undefined;
@@ -6600,8 +6313,7 @@ export function storedDependencyTree(depsRoot: string, treeRoot: string, nowMs: 
   return modules;
 }
 
-/** Take the exclusive lock at `lockPath`, or return "reuse" once `treeNm` exists. Waits at most {@link DEPS_LOCK_WAIT_MS}, and
- * reclaims a lock older than {@link DEPS_LOCK_STALE_MS} (its holder was SIGKILLed or died). */
+/** Take the lock or return "reuse", reclaiming one older than {@link DEPS_LOCK_STALE_MS}. */
 function acquireDepsLock(
   lockPath: string,
   treeNm: string,
@@ -6636,8 +6348,7 @@ function acquireDepsLock(
   }
 }
 
-/** W1-T4260: the only variables a satellite install sees. Dependency lifecycle scripts run with this env, so the daemon's
- * tokens (GH_TOKEN, provider keys) never reach them; what is kept is what npm needs to reach the registry. */
+/** W1-T4260: the only variables a satellite install sees, keeping daemon tokens from lifecycle scripts. */
 const DEPS_INSTALL_ENV_KEYS = new Set([
   "PATH", "HOME", "USER", "LOGNAME", "SHELL", "LANG", "LC_ALL", "TZ", "TMPDIR", "TMP", "TEMP",
   "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "SSL_CERT_DIR",
@@ -6663,9 +6374,8 @@ function sleepSync(ms: number): void {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
-/** W1-T7813: a set is installed from the package files alone, so npm finds no workspace folder and leaves each workspace's link out
- *  without a word; core's typecheck then fails on `@remudero/api-client`. Link each one to `repoDir`, where the shared packages'
- *  own links lead. The lock file may come from a pull request, so only a plain path below each folder is linked. */
+/** W1-T7813: npm skips workspace links when installing from package files alone, so link each to `repoDir`, plain paths
+ * only. */
 function linkWorkspacePackages(repoDir: string, setDir: string): void {
   const lock = join(setDir, "package-lock.json");
   if (!existsSync(lock)) return;
@@ -6680,10 +6390,10 @@ function linkWorkspacePackages(repoDir: string, setDir: string): void {
   }
 }
 
-/** Install (or reuse) `<depsRoot>/<package>/<hash>/node_modules` for `worktreePath` and return it. Installed into a temp dir
- * BESIDE the target under an exclusive lock, then renamed, so a reader never sees half a tree; the tree dir carries copies of
- * the worktree's install inputs ({@link resolveInstallTool}), so `linkWorktreeNodeModules`' hash compare reads a match. Throws
- * {@link DepsProvisionFailure} on every failure. */
+/**
+ * Install or reuse `<depsRoot>/<package>/<hash>/node_modules` via a temp dir, exclusive lock and rename. Throws {@link
+ * DepsProvisionFailure}.
+ */
 function provisionDependencyTree(repoDir: string, worktreePath: string, packageName: string, opts: WorktreeAddDepsArg,
   hash = hashInstallInputs(worktreePath)): string {
   const clock = opts.clock ?? systemClock;
@@ -6780,16 +6490,14 @@ export function linkWorktreeToolchain(
   return linkWorktreeNodeModules(repoDir, worktreePath, source ? { ...deps, resolveSource: () => source } : deps);
 }
 
-/** W1-T10752: what {@link reprovisionWorktreeDependencies} did. `unchanged` means the linked tree already carries this checkout's
- *  own install inputs; `failed` names the stage and the link that was left in place (always ledgered, never silent). */
+/** W1-T10752: `failed` names the stage and the link left in place, always ledgered. */
 export type ReprovisionOutcome =
   | { kind: "unchanged"; hash: string }
   | { kind: "reprovisioned"; fromHash: string; toHash: string; nodeModules: string }
   | { kind: "failed"; fromHash: string; toHash: string; stage: string; reason: string };
 
-/** W1-T10752: reprovision after checkpoint or worker lockfile changes; an old tree fails Vitest pin proofs.
- * Compare {@link hashInstallInputs}, provision through {@link provisionDependencyTree}'s worktree-add lock, then relink.
- * Never install into the worktree or remove real directories. Ledger deps.reprovisioned or deps.install_failed; failure keeps the old link. */
+/** W1-T10752: reprovision after lockfile changes, since an old tree fails Vitest pin proofs. Never install into the
+ * worktree; failure keeps the old link. */
 export function reprovisionWorktreeDependencies(
   repoDir: string,
   worktreePath: string,
@@ -6839,9 +6547,8 @@ export function reprovisionWorktreeDependencies(
   return { kind: "reprovisioned", fromHash, toHash, nodeModules: tree };
 }
 
-/** W1-T18437: a tree cut at origin/main links the daemon's own packages, and those are older after a package upgrade until the
- *  daemon restarts. On 2026-12-23 every review child of such a daemon died at import. A tree that needs another version of a
- *  package gets the set keyed by its own lock file, installed once under the deps root; when that fails the tree is refused. */
+/** W1-T18437: a tree at origin/main may need newer packages than the daemon's; it gets a set keyed by its own lock, else
+ * is refused. */
 export function matchTreePackages(repoDir: string, worktreePath: string, opts: () => WorktreeAddDepsArg): void {
   const foreign = foreignPackage(worktreePath);
   if (foreign === undefined) return;
@@ -6851,9 +6558,8 @@ export function matchTreePackages(repoDir: string, worktreePath: string, opts: (
   }
 }
 
-/** Accept normalized relative workspace paths or a single trailing wildcard segment
- * (e.g. apps/*). Reject absolute paths, '..' segments and all other wildcard shapes.
- * An untrusted package.json can cause one readdir of the literal wildcard parent (W1-T4003). */
+/** Accept relative workspace paths or one trailing `*` segment; untrusted package.json can cause only one readdir
+ * (W1-T4003). */
 export function isSafeWorkspaceGlob(glob: string): boolean {
   if (typeof glob !== "string" || glob.length === 0) return false;
   if (glob.startsWith("/") || glob.startsWith("~")) return false;
@@ -6861,13 +6567,11 @@ export function isSafeWorkspaceGlob(glob: string): boolean {
   if (segments.some((s) => s === "" || s === "." || s === "..")) return false;
   const wildcardSegments = segments.filter((s) => s.includes("*"));
   if (wildcardSegments.length === 0) return true;
-  // Exactly one wildcard segment, it must be the LAST segment, and it must be a bare `*` -- rejects `apps/**`,
-  // `a/*/b`, and a partial pattern like `a-*` in the same pass.
+  // Exactly one bare `*`, and it must be LAST.
   return wildcardSegments.length === 1 && segments[segments.length - 1] === "*";
 }
 
-/** Default `listDirs`: real subdirectory names directly inside `p`, or `[]` if `p` is absent/unreadable -- a workspace glob
- * names a package DIRECTORY, never a plain file, and a missing parent degrades to "no matches" rather than throwing. */
+/** Subdirectory names directly inside `p`, or `[]` if absent or unreadable. */
 function listWorkspaceChildDirs(p: string): string[] {
   try {
     return readdirSync(p, { withFileTypes: true })
@@ -6879,9 +6583,7 @@ function listWorkspaceChildDirs(p: string): string[] {
   }
 }
 
-/** Parse ONLY: the raw `package.json#workspaces` array entries for `repoDir`, unfiltered and unexpanded. Every other
- * workspace helper below is built on this one function, so "the manifest failed to parse" degrades to `[]` in exactly one
- * place rather than being reimplemented per caller (W1-T4003). */
+/** The raw `package.json#workspaces` entries, so a parse failure degrades to `[]` in one place (W1-T4003). */
 function readRawWorkspaceGlobs(repoDir: string, readManifest: (p: string) => string): string[] {
   let manifest: unknown;
   try {
@@ -6894,10 +6596,7 @@ function readRawWorkspaceGlobs(repoDir: string, readManifest: (p: string) => str
   return Array.isArray(raw) ? raw.filter((g): g is string => typeof g === "string") : [];
 }
 
-/** Split `repoDir`'s declared workspace globs into `safe` (normalized, one-level-expanded, deduped, sorted workspace-relative
- * paths) and `unsafe` (the RAW strings {@link isSafeWorkspaceGlob} refused). An unsafe entry is never expanded and never
- * joined onto `repoDir` -- it is returned verbatim so a caller can name it without this function ever having read anything
- * beneath it (a `../outside` entry causes zero filesystem reads here, by construction, not by a caught exception). */
+/** Split declared globs into `safe` (expanded, sorted) and `unsafe` raw strings, which are never read. */
 type WorkspaceGlobOptions = {
   readManifest?: (p: string) => string;
   listDirs?: (p: string) => string[];
@@ -6924,8 +6623,7 @@ function resolveWorkspaceGlobs(repoDir: string, deps: WorkspaceGlobOptions = {})
   return { safe: [...safe].sort(), unsafe };
 }
 
-/** Expand declared workspaces one level through isSafeWorkspaceGlob (W1-T4003).
- * Missing or malformed package.json yields none. linkWorkspaceNodeModules reports rejected paths. */
+/** Expand declared workspaces one level through isSafeWorkspaceGlob (W1-T4003). */
 export function deriveWorkspacePaths(
   repoDir: string,
   deps: WorkspaceGlobOptions = {},
@@ -6935,16 +6633,12 @@ export function deriveWorkspacePaths(
 
 export type WorkspaceNodeModulesOutcome =
   | "linked"
-  // The source workspace has no nested `node_modules` of its own -- nothing to link, a normal shape for a workspace that
-  // hoists everything to root. Distinct from `"occupied"` below: this is a named SKIP, never claimed as incomplete.
+  // A workspace that hoists everything: a named SKIP, not incomplete.
   | "no-source"
-  // Destination already exists (occupied) OR its state could not be verified (an `lstat` failure other than "absent"). Both
-  // are left untouched -- linking over either risks writing inside a real directory or a live symlink -- and both are named
-  // the SAME outcome because the caller's only safe response to either is identical: do nothing, report incomplete.
+  // Destination occupied or unverifiable: leave it and report incomplete.
   | "occupied"
   | "failed"
-  // The raw workspace glob failed {@link isSafeWorkspaceGlob} -- refused before any filesystem read below `repoDir`, so
-  // `workspace` here is the RAW string from `package.json`, never a joined/resolved path.
+  // Refused by {@link isSafeWorkspaceGlob}; `workspace` is the RAW string.
   | "unsafe-path";
 
 export interface WorkspaceNodeModulesResult {
@@ -6959,18 +6653,15 @@ type WorkspaceNodeModulesOptions = WorkspaceGlobOptions & {
   symlink?: (target: string, path: string) => void;
 };
 
-/** Does `results` include any workspace this run did NOT fully resolve? `"no-source"` is excluded on purpose -- a workspace
- * with no nested install of its own is a normal, complete outcome, not a gap. Only `"occupied"`, `"failed"`, and
- * `"unsafe-path"` leave a worker's tooling possibly unresolved, so those are what the caller's ledger line and any
- * downstream "why did this worker fail before its diff was even evaluated" triage should treat as incomplete (W1-T4003). */
+/** `"no-source"` is a complete outcome; the other non-linked ones mean incomplete (W1-T4003). */
 export function workspaceNodeModulesIncomplete(results: WorkspaceNodeModulesResult[]): boolean {
   return results.some((r) => r.outcome !== "linked" && r.outcome !== "no-source");
 }
 
-/** Link nested workspace node_modules alongside the root link (W1-T4003, W1-T2312).
- * The root alone missed @vitejs/plugin-react when npm kept it under apps/dashboard.
- * Link only declared workspaces present on both sides with a nested source and a free destination.
- * Report each outcome as a value and keep dependencies symlinked. */
+/**
+ * Link nested workspace node_modules alongside the root link, which misses packages npm kept per app (W1-T4003,
+ * W1-T2312).
+ */
 export function linkWorkspaceNodeModules(
   repoDir: string,
   worktreePath: string,
@@ -6987,9 +6678,7 @@ export function linkWorkspaceNodeModules(
   for (const workspace of safe) {
     const sourceWorkspaceDir = join(repoDir, workspace);
     const worktreeWorkspaceDir = join(worktreePath, workspace);
-    // "considers only a matching workspace directory that exists in both source and fresh worktree" -- a declared
-    // workspace absent from either side is simply not this helper's problem (e.g. the worktree hasn't been given that
-    // directory at all yet), so it produces no outcome rather than a misleading one.
+    // A declared workspace absent from either side produces no outcome.
     if (!exists(sourceWorkspaceDir) || !exists(worktreeWorkspaceDir)) continue;
     const sourceNodeModules = join(sourceWorkspaceDir, "node_modules");
     if (!exists(sourceNodeModules)) {
@@ -7001,8 +6690,7 @@ export function linkWorkspaceNodeModules(
     try {
       lstat(dest);
     } catch (e) {
-      // ENOENT -- and only ENOENT -- means the destination is verifiably free. Any other failure (e.g. EACCES on a
-      // parent directory) leaves its state unknown, and an unknown destination is never treated as safe to link over.
+      // Only ENOENT proves the destination free.
       destTaken = (e as NodeJS.ErrnoException)?.code !== "ENOENT";
     }
     if (destTaken) {
@@ -7020,9 +6708,7 @@ export function linkWorkspaceNodeModules(
   return results;
 }
 
-/** Ignore the dependency link through the common Git directory's info/exclude (W1-T142).
- * Git 2.x ignores a linked worktree's admin exclude. Relying on the target repo's .gitignore
- * exposed the untracked link to the push guard. This write is idempotent and best-effort. */
+/** Ignore the link via the common dir's info/exclude; git ignores a linked worktree's own exclude (W1-T142). */
 export function excludeNodeModulesFromGit(
   worktreePath: string,
   deps: {
@@ -7058,16 +6744,13 @@ export function excludeNodeModulesFromGit(
   }
 }
 
-/** assertWorktreeBaseCurrent reports an observed stale base to run-task.ts as blocked_stale_base.
- * Report “behind” because the diff alone cannot establish a forged merge base (W1-T405). */
+/** A stale base is reported to run-task.ts as blocked_stale_base: “behind” (W1-T405). */
 export class WorktreeBaseStaleError extends Error {
   constructor(
     public readonly base: string,
     public readonly remoteHead: string,
     public readonly ref: string,
-    /** Commit distance `base..remoteHead`, local objects only and never a second network read. "unknown" when the remote
-     * head's object is absent locally — the "fetch did not move the ref" shape — so a `worktree.stale_base` line tells a
-     * one-commit race from a broken provisioning path (W1-T2621). */
+    /** Commit distance `base..remoteHead` from local objects; "unknown" when the remote head is absent (W1-T2621). */
     public readonly behind: number | "unknown" = "unknown",
   ) {
     super(
@@ -7121,10 +6804,10 @@ export async function recordLocalPrBaseDistance(
   );
 }
 
-/** Read the remote independently of the fetch to catch a successful fetch that left the
- * worktree on the wrong base. Throw {@link WorktreeBaseStaleError} for any mismatch before
- * spending on the run. An unreadable remote warns and ledgers `worktree.base_uncheckable`
- * since the production warning goes to stderr (W1-T405, W1-T2621). */
+/**
+ * Read the remote independently of the fetch and throw {@link WorktreeBaseStaleError} on mismatch; unreadable only
+ * warns and ledgers `worktree.base_uncheckable` (W1-T405, W1-T2621).
+ */
 export function assertWorktreeBaseCurrent(
   base: string,
   ref: string,
@@ -7134,9 +6817,7 @@ export function assertWorktreeBaseCurrent(
     /** The run's ledger logger — see this function's `worktree.base_uncheckable` note. Absent means no ledger line, exactly as
      * before the option existed (W1-T2621). */
     log?: (step: string, extra?: Record<string, unknown>) => void;
-    /** Commit distance `base..remoteHead`, invoked ONLY on the stale branch — the other branches have a trivial distance
-     * needing no git call. Local objects only, never a second network read; `worktreeAdd` supplies it, so this function
-     * itself stays free of any real git call. Default "unknown" (W1-T2621). */
+    /** Commit distance, asked ONLY on the stale branch; default "unknown" (W1-T2621). */
     countBehind?: (base: string, remoteHead: string) => number | "unknown";
   },
 ): { remoteHead: string; behind: number | "unknown" } {
@@ -7160,8 +6841,7 @@ export function assertWorktreeBaseCurrent(
   return { remoteHead, behind: 0 };
 }
 
-/** BACKSTOP: three consecutive worktree.add rows with unreadable remote_head expose persistent
- * degradation in the fail-open base check. The threshold follows fixStrikeCap (W1-T2626, W1-T1266). */
+/** BACKSTOP: three consecutive unreadable remote_head rows expose persistent degradation (W1-T2626, W1-T1266). */
 export const WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND = 3;
 
 /** {@link detectWorktreeBaseUncheckableStreak}'s verdict. */
@@ -7176,8 +6856,7 @@ export interface WorktreeBaseUncheckableStreakVerdict {
   oldestTs?: string;
 }
 
-/** Count unreadable remote_head values in current-run worktree.add rows, oldest first.
- * A readable head resets the streak. worktree.stale_base refusals leave it intact (W1-T2626). */
+/** Count the current run of unreadable remote_head rows; a readable head resets it (W1-T2626). */
 export function detectWorktreeBaseUncheckableStreak(
   lines: ReadonlyArray<Record<string, unknown>>,
   threshold: number = WORKTREE_BASE_UNCHECKABLE_STREAK_BOUND,
@@ -7214,15 +6893,13 @@ function defaultRevListCanonicalBehind(repoDir: string, ref: string): string {
   });
 }
 
-/** Read canonical checkout drift at dependency-link time with git rev-list --count (W1-T2618).
- * worktreeAdd callers already fetch. Report unreadable drift as "unknown" and let dispatch proceed.
- * Installing here previously emptied the daemon's shared node_modules. */
+/** Checkout drift at dependency-link time (W1-T2618); unreadable is "unknown". No install, which once emptied shared
+ * node_modules. */
 export function measureCanonicalCheckoutDrift(
   repoDir: string,
   ref: string,
   deps: {
-    /** Commits `HEAD..origin/<ref>` in `repoDir`, as raw `rev-list --count` text. Default: a local `git rev-list --count`, no
-     * fetch. Injectable so a test can simulate current / behind / unreadable without a second real remote. */
+    /** Raw `rev-list --count` of `HEAD..origin/<ref>`, no fetch; injectable. */
     revListCount?: (repoDir: string, ref: string) => string;
   } = {},
 ): CanonicalCheckoutDriftResult {
@@ -7239,10 +6916,7 @@ export function measureCanonicalCheckoutDrift(
   return commits === 0 ? { status: "current" } : { status: "behind", commits };
 }
 
-/** Report {@link measureCanonicalCheckoutDrift}'s result the way {@link assertWorktreeBaseCurrent} reports an unreadable head:
- * name the checkout and its distance through `warn` when behind, stay silent when current — a detector, not a permanent red.
- * NEVER THROWS, because a stale deps source must not fail worktree creation. Called from `worktreeAdd` right after {@link
- * linkWorktreeNodeModules}. */
+/** Warn when the checkout is behind; NEVER THROWS. */
 export function recordCanonicalCheckoutDrift(
   repoDir: string,
   ref: string,
@@ -7256,9 +6930,7 @@ export function recordCanonicalCheckoutDrift(
 ): CanonicalCheckoutDriftResult {
   const result = (deps.measure ?? measureCanonicalCheckoutDrift)(repoDir, ref);
   if (result.status === "behind") {
-    // resolveNodeModulesSource prefers repoDir/node_modules, then the install root; the fleet uses the fallback.
-    // Naming this clone unconditionally falsely reported a dependency fault on every worktree creation.
-    // Worktree code comes from fetched origin/<ref>, so checkout drift does not reach it either.
+    // The fleet uses the install-root fallback, so naming this clone would report a false fault.
     const source = (deps.resolveSource ?? resolveNodeModulesSource)(repoDir);
     const inThisClone = source !== undefined && source === join(repoDir, "node_modules");
     (deps.warn ?? ((m: string) => console.error(m)))(
@@ -7273,26 +6945,20 @@ export function recordCanonicalCheckoutDrift(
   return result;
 }
 
-/** Sibling path recording the commit a worktree was created from — OUTSIDE the working tree, same convention as {@link
- * runLockPath}'s liveness token — so it is never committed and a later refusal can name the base without re-deriving it via
- * `git merge-base`. */
+/** Sibling file recording a worktree's base commit, OUTSIDE the tree so it is never committed. */
 export function worktreeBasePath(worktreePath: string): string {
   return worktreeRecordPath(worktreePath);
 }
 
-/** Record the base a worktree was just created from. `worktreeAdd` calls this for every worktree it creates, BEFORE the
- * currency check can throw, so a stale-base refusal still leaves an attributable sibling file even though the worktree is
- * about to be abandoned (W1-T405). */
+/** `worktreeAdd` records the base BEFORE the currency check can throw (W1-T405). */
 export function recordWorktreeBase(worktreePath: string, base: string, gitDir?: string): void {
-  // W1-T6106: the gitdir this worktree was cut with rides on the same record, the anchor the host git leaf
-  // pins every call to; the base sha stays the first line, which is all readWorktreeBase reads.
+  // W1-T6106: the gitdir anchors the host git leaf; the base sha stays the first line.
   const remote = gitDir === undefined ? undefined : originUrlAtCut(gitDir);
   writeFileSync(worktreeBasePath(worktreePath), `${base}\n${gitDir === undefined ? "" : `${GITDIR_RECORD_PREFIX}${gitDir}\n`}` +
     `${remote === undefined ? "" : `${REMOTE_RECORD_PREFIX}${remote}\n`}`);
 }
 
-/** Read a previously-recorded base (see {@link recordWorktreeBase}). `null` when absent or unreadable, never a throw, so a
- * missing record degrades to "unknown" rather than blocking whatever wanted to attribute a refusal. */
+/** `null`, never a throw, when absent or unreadable. */
 export function readWorktreeBase(worktreePath: string): string | null {
   try {
     return readFileSync(worktreeBasePath(worktreePath), "utf8").split("\n")[0]!.trim();
@@ -7301,9 +6967,7 @@ export function readWorktreeBase(worktreePath: string): string | null {
   }
 }
 
-/** Drop a worktree's sibling base record. Its lifetime is its worktree's: it exists so a refusal can be attributed while the
- * corpse is on disk, and must die with it — a removal that leaves it behind fails the guard suite's "cleans up" contract and
- * hands the reaper an orphan per pass. Guarded, never throws. */
+/** The record dies with its worktree. Never throws. */
 export function removeWorktreeBase(worktreePath: string): void {
   try {
     fs.unlinkSync(worktreeBasePath(worktreePath));
@@ -7337,8 +7001,7 @@ export function commitMessageAssignment(message: string): string {
   return ids.at(-1) ?? "unattributed";
 }
 
-/** W1-T4614: resolve a commit (a pushed head sha) to its authoring assignment. A commit that cannot be read is
- * `unreadable`, kept apart from `unattributed` (a real commit with no trailer): missing evidence is not evidence of absence. */
+/** W1-T4614: `unreadable` is kept apart from `unattributed`: missing evidence is not evidence of absence. */
 export function resolveCommitAssignment(repoDir: string, sha: string): string {
   try {
     const message = execFileSync("git", ["-C", repoDir, "log", "-1", "--format=%B", sha, "--"], {
@@ -7356,13 +7019,11 @@ function shellQuote(value: string): string {
   return `'${value.replace(/'/g, `'\\''`)}'`;
 }
 
-/** W1-T4614: make every commit in `worktreePath` name `assignmentId`: its own `core.hooksPath` points at a private dir
- * whose prepare-commit-msg (the hook `--no-verify` never skips) appends the trailer and whose other hooks delegate to the
- * worktree's previous hooks. Re-stamping changes only the id; an id that is not a plain token installs nothing (false). */
+/** W1-T4614: a private `core.hooksPath` whose prepare-commit-msg appends the trailer and delegates the rest; a non-token
+ * id installs nothing. */
 export function stampRunWorktreeAssignment(worktreePath: string, assignmentId: string): boolean {
   if (!ASSIGNMENT_ID_RE.test(assignmentId)) return false;
-  // W1-T6106: the gitdir comes from the host git leaf's pin, never from `rev-parse --git-dir` through the
-  // worktree's own `.git` pointer — a rewritten pointer would aim these hook writes at a worker's directory.
+  // W1-T6106: take the gitdir from the host git leaf's pin, never the worktree's `.git` pointer.
   let pin: PinnedWorktreeGit;
   try {
     pin = pinWorktreeGit(worktreePath);
@@ -7403,8 +7064,7 @@ export function stampRunWorktreeAssignment(worktreePath: string, assignmentId: s
   return true;
 }
 
-/** W1-T4614: stamp `cwd` only when `worktreeAdd` created it (its sibling base record), so commits anywhere else stay
- * untouched. Never throws: an unstampable worktree must not refuse the spawn. */
+/** W1-T4614: stamp only worktrees `worktreeAdd` created. Never throws. */
 export function stampAssignmentIfRunWorktree(cwd: string, assignmentId: string): boolean {
   if (readWorktreeBase(cwd) === null) return false;
   try {
@@ -7452,14 +7112,12 @@ function defaultCountBehind(repoDir: string, base: string, remoteHead: string): 
     const n = Number.parseInt(out.trim(), 10);
     return Number.isInteger(n) && n >= 0 ? n : "unknown";
   } catch {
-    // The remote object may not exist locally; preserve that unmeasurable state explicitly rather than aborting creation or
-    // manufacturing a zero distance.
+    // Keep an absent remote object unmeasurable, never a zero distance.
     return "unknown";
   }
 }
 
-/** Enable split worktree config before per-worktree writes. Credentials and hooks then land
- * in config.worktree. Surface migration failure to avoid reviving the shared .git/config lock race. */
+/** Enable split worktree config so credentials and hooks land in config.worktree; surface failure. */
 function ensureWorktreeConfigEnabled(repoDir: string): void {
   try {
     const enabled = execFileSync("git", ["-C", repoDir, "config", "--local", "--get", "extensions.worktreeConfig"], {
@@ -7473,8 +7131,7 @@ function ensureWorktreeConfigEnabled(repoDir: string): void {
   execFileSync("git", ["-C", repoDir, "config", "--local", "extensions.worktreeConfig", "true"]);
 }
 
-/** W1-T6147: worktree add runs the source clone's post-checkout, potentially writable by Codex.
- * Apply {@link HOST_GIT_CONFIG} at command-line precedence via env, preserving argv and allowing only harness hooks. */
+/** W1-T6147: the clone's post-checkout may be Codex-writable, so apply {@link HOST_GIT_CONFIG} via env. */
 function noHookGitEnv(): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {};
   for (const [k, v] of Object.entries(process.env)) if (!/^GIT_CONFIG_(?:PARAMETERS|COUNT|KEY_\d+|VALUE_\d+)$/.test(k)) env[k] = v;
@@ -7510,9 +7167,7 @@ export function worktreeAdd(
     /** Trusted harness install context; a private fixture may supply its own install, never task data. */
     typecheckInstallRoot?: string;
     typecheckRename?: (from: string, to: string) => void;
-    /** W1-T4260 seams for a CROSS-PACKAGE worktree's own dependency tree, each defaulting to the real thing: the deps root
-     * (default `<config.root>/deps`, derived from `repoDir`), the installer (default `npm ci` under
-     * {@link DEPS_INSTALL_TIMEOUT_MS}), the atomic rename, and the clock and sleep the lock wait reads. */
+    /** W1-T4260 seams for a cross-package tree's own dependencies; each defaults to the real thing. */
     depsRoot?: string;
     installDependencies?: (dir: string, timeoutMs: number) => void;
     renameDir?: (from: string, to: string) => void;
@@ -7528,8 +7183,7 @@ export function worktreeAdd(
   // Read the LOCAL tracking ref right after the fetch, before the worktree is cut from it — see readLocalOriginRefHead for
   // why this third reading is needed to discriminate the mechanism.
   const localRefHead = readLocalOriginRefHead(repoDir, ref);
-  // Use --no-track to avoid writing branch tracking config. With -b alone each concurrent worktreeAdd
-  // would race to write the shared .git/config (W1-T1129).
+  // --no-track keeps concurrent adds from racing on .git/config (W1-T1129).
   execFileSync(
     "git",
     ["-C", repoDir, "worktree", "add", "-b", branch, "--no-track", worktreePath, base],
@@ -7652,9 +7306,7 @@ function readOpenedFile(path: string): { text: string; dev: number; ino: number;
   }
 }
 
-// A compiler upgrade followed by checks in parts leaves the old whole-check donor behind indefinitely.
-// Retire only that incompatible cache, AFTER recording the failure and proving a complete newer replacement
-// reached the canonical checkout. Neither corrupt donors nor incomplete/failed replacements qualify.
+// Retire an incompatible donor cache only AFTER recording the failure and proving a complete newer replacement exists.
 function retireSupersededWholeTypecheckSeed(worktreePath: string): void {
   const owner = modulesOwnerRoot(worktreePath), canonical = canonicalBuildInfo(worktreePath);
   const donor = owner === undefined ? undefined : worktreeBuildInfoPath(owner);
@@ -7782,9 +7434,7 @@ async function worktreeGit(args: string[], forwardOutput = false, env?: NodeJS.P
   }
 }
 
-/** Daemon-safe counterpart to {@link worktreeAdd}: identical order, ledger rows and refusals,
- * with Git subprocesses awaited so the event loop can service other dispatch work. */
-/** W1-T5120: catch-ups of a freshly cut worktree to a still-moving remote head before the stale-base refusal stands. */
+/** Daemon-safe {@link worktreeAdd} with awaited git. W1-T5120: catches up to a moving remote head before refusing. */
 export const WORKTREE_CATCH_UP_ATTEMPTS = 3;
 
 const worktreeRegistrationTails = new Map<string, Promise<void>>();
@@ -7910,8 +7560,7 @@ export async function worktreeAddAsync(
   recordCanonicalCheckoutDrift(repoDir, ref, { warn: deps.warn, measure: () => drift });
 }
 
-/** Does a local branch named `branch` already exist in `repoDir`? A cheap, read-only `show-ref` check — unlike `git branch -D`
- * it never touches a ref, so it cannot itself contend for `.git/refs`'s lock. Used by {@link uniqueRunBranch}, below. */
+/** Read-only `show-ref` existence check, used by {@link uniqueRunBranch}. */
 function localBranchExists(repoDir: string, branch: string): boolean {
   try {
     execFileSync("git", ["-C", repoDir, "show-ref", "--verify", "--quiet", `refs/heads/${branch}`], {
@@ -7923,9 +7572,7 @@ function localBranchExists(repoDir: string, branch: string): boolean {
   }
 }
 
-/** Pick a free run-<runId> branch, adding a suffix on collision (W1-T2493, docs/forensics/worker.md).
- * Repeated polls reuse the run ID and git worktree remove leaves branches behind.
- * Keep Git's no-reuse guard and preserve the run ID for ledger attribution. */
+/** Pick a free run-<runId> branch, suffixing on collision since removal leaves branches behind (W1-T2493). */
 export function uniqueRunBranch(repoDir: string, runId: string, reserved: ReadonlySet<string> = new Set()): string {
   // W1-T5284: `reserved` names branches an add still in flight in THIS process has picked but not
   // yet created — the sync add closed that window by blocking; an awaited add holds it explicitly.
@@ -7940,16 +7587,13 @@ export function uniqueRunBranch(repoDir: string, runId: string, reserved: Readon
 }
 
 export function worktreeRemove(repoDir: string, worktreePath: string): void {
-  // Reap the worker's SDK scratchpad FIRST, while this cwd still exists for the reap to realpath — the git remove below
-  // deletes it. The Claude CLI leaves `/private/tmp/claude-<uid>/<slug>/` behind on a non-graceful exit and nothing else
-  // reaps it. Best-effort, guarded, never throws.
+  // Reap the SDK scratchpad FIRST, while this cwd still exists to realpath. Never throws.
   reapWorkerScratch(worktreePath);
   // Through the hardened leaf: the managed checkout is pinned, so an inherited GIT_DIR / GIT_WORK_TREE / GIT_CONFIG_*
   // cannot point the removal at another repository, and its own config is vetted first.
   hostWorktreeGit(repoDir, ["worktree", "remove", "--force", worktreePath], { stdio: "inherit-stdout" });
   removeWorktreeBase(worktreePath); // the sibling base record dies with its worktree
-  // Accumulation control, orchestrator-side so it survives a killed worker: reap STALE ORPHAN scratch under the same
-  // claude-<uid> root, the fixtures a SIGKILL'd `npm test` leaves behind, which the boot sweep over os.tmpdir() never scans.
+  // Also reap STALE ORPHAN scratch from killed `npm test` runs, which the boot sweep misses.
   sweepStaleWorkerScratch({ maxAgeMs: DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS });
 }
 
@@ -7960,8 +7604,7 @@ export async function worktreeRemoveAsync(repoDir: string, worktreePath: string)
   sweepStaleWorkerScratch({ maxAgeMs: DEFAULT_TEARDOWN_SCRATCH_SWEEP_MAX_AGE_MS });
 }
 
-/** W1-T13897: use {@link worktreeRemoveAsync} to avoid the 253 s daemon stall seen on 2026-11-20.
- * Prepare proves or cuts the deterministic tree. On refusal, remove the prior process's tree and cut it again. */
+/** W1-T13897: {@link worktreeRemoveAsync} avoids a daemon stall. */
 export function healedReviewerTreeTools(repoDir: string, worktreeRoot: string, prepare: (prefix: string, sha: string) => string | Promise<string>): {
   cut: (prefix: string, sha: string) => Promise<string>;
   remove: (dir: string) => Promise<void>;
@@ -8025,9 +7668,9 @@ export interface PruneSummary {
   configLock: string | null;
 }
 
-/** The liveness token a run writes beside its worktree so a concurrent prune knows the worktree is ALIVE, not debris.
- * Invariant: stored as a SIBLING file (`<worktree>.lock`), never inside the working tree, or a worker's `git add -A` could
- * commit it into the PR. See {@link pruneStaleRuns}. */
+/**
+ * Liveness token stored as a SIBLING `<worktree>.lock`, so a worker can never commit it. See {@link pruneStaleRuns}.
+ */
 export interface RunLockInfo {
   pid: number;
   run_id: string;
@@ -8035,8 +7678,7 @@ export interface RunLockInfo {
   /** The writer's pid namespace (`/proc/self/ns/pid`), as test slots record it. Optional: a lock written before W1-T14319,
    * or off Linux, has none. A namespace, never a hostname, so the W1-T406 host-free identity for pid reuse stands. */
   pidNs?: string;
-  /** The writer's container ({@link readContainerId}): a restart changes `pidNs` and keeps this, so the namespace of a
-   * container that restarted is told from a live sibling's. Optional: absent outside Docker and in an older lock. */
+  /** {@link readContainerId}: tells a restarted container's namespace from a live sibling's. */
   containerId?: string;
 }
 
@@ -8059,16 +7701,14 @@ export function runLockRecord(
 }
 
 export function writeRunLock(worktreePath: string, info: RunLockInfo): void {
-  // Rename a unique sibling temp file for atomic replacement. A partial read looked like an
-  // absent lock and let prune remove a live worktree (W1-T208). Use the default fs import for spies.
+  // Atomic rename: a partial read once let prune remove a live worktree (W1-T208).
   const target = runLockPath(worktreePath);
   const tmp = `${target}.tmp-${process.pid}-${Date.now()}`;
   fs.writeFileSync(tmp, JSON.stringify(info, null, 2));
   fs.renameSync(tmp, target);
 }
 
-/** Distinguish absent, corrupt and parsed locks. Corruption once read as idle and exposed a live worktree.
- * Callers check liveness of the pid after a successful parse (W1-T208). */
+/** Distinguish absent, corrupt and parsed locks, then check pid liveness (W1-T208). */
 export type RunLockRead =
   | { kind: "absent" }
   | { kind: "corrupt"; raw: string }
@@ -8241,8 +7881,7 @@ export interface PruneOpts {
   configLock?: ConfigLockReclaimOpts;
 }
 
-// A killed Git process can leave .git/config.lock and block every worktree add (W1-T1036).
-// It names no directory, so the widowed-lock pass misses it. Reclaim through pruneStaleRuns.
+// A leftover .git/config.lock blocks every worktree add and names no directory (W1-T1036).
 
 /** Give Git time between opening and filling a zero-byte .git/config.lock. A config write takes milliseconds
  * (W1-T1036 design (i).1). */
@@ -8268,8 +7907,7 @@ export interface PgrepSyscalls {
 
 const defaultPgrepSyscalls: PgrepSyscalls = { execFileSync };
 
-/** pgrep's coarse match errs toward keeping the lock. {@link pgrepFailureMeansZero} accepts only status 1
- * as confirmed absence. ENOENT and other probe failures prove nothing (W1-T1036 design (i).2, (ii)). */
+/** Only pgrep status 1 confirms absence; other failures prove nothing (W1-T1036). */
 export function defaultProbeLiveGitProcess(sysImpl: PgrepSyscalls = defaultPgrepSyscalls): LiveGitProcessProbe {
   try {
     sysImpl.execFileSync("pgrep", ["git"], { stdio: "pipe" });
@@ -8295,8 +7933,7 @@ export interface ConfigLockReclaimOpts {
   unlink?: typeof unlinkSync;
 }
 
-/** Reclaim a config lock only past graceMs after a successful probe finds no live Git process.
- * Failed probes keep it. Clearing a live lock can corrupt .git/config (W1-T1036 design (i)/(ii)). */
+/** Reclaim only past graceMs with no live Git process; clearing a live lock can corrupt .git/config (W1-T1036). */
 export function isConfigLockStale(lockPath: string, opts: ConfigLockReclaimOpts = {}): boolean {
   const now = opts.now ?? (() => Date.now());
   const graceMs = opts.graceMs ?? DEFAULT_CONFIG_LOCK_GRACE_MS;
@@ -8317,8 +7954,7 @@ export function isConfigLockStale(lockPath: string, opts: ConfigLockReclaimOpts 
   return true;
 }
 
-/** Ledger before unlinking stale .git/config.lock. Truncation fails on its read-only mode, blocking the
- * next worktree add. If removal fails, leave the lock and return false. */
+/** Ledger before unlinking; if removal fails, leave the lock and return false. */
 export function reclaimStaleConfigLock(repoDir: string, opts: ConfigLockReclaimOpts = {}): boolean {
   const lockPath = configLockPath(repoDir);
   if (!isConfigLockStale(lockPath, opts)) return false;
@@ -8336,9 +7972,7 @@ export function reclaimStaleConfigLock(repoDir: string, opts: ConfigLockReclaimO
   return true;
 }
 
-/** Run the existing config-lock predicate on an idle-fleet cadence. `pruneStaleRuns` retains its
- * before-add call as the last-line guard; this rung closes the gap after the most recent dispatch.
- * The predicate, grace window, and live-process probe are inherited unchanged. */
+/** The same config-lock predicate on an idle-fleet cadence, besides `pruneStaleRuns`'s call. */
 export function runConfigLockReclaimRung(
   repoDir: string,
   log: (step: string, extra?: Record<string, unknown>) => void,
@@ -8396,10 +8030,10 @@ function removePrunedRecords(worktreePath: string): void {
   removeWorktreeBase(worktreePath);
 }
 
-/** Remove dead `run-*` worktrees, prune admin records, then delete leftover branches, best effort
- * per item. Skip live {@link runLockPath} pids. Absent and corrupt locks both require the age
- * guard so a torn read cannot repeat the mid-run worktree loss (W1-T208, docs/archive/DIAGNOSIS.md
- * diag/drain-concurrency). */
+/**
+ * Remove dead `run-*` worktrees and branches, best effort. Skip live {@link runLockPath} pids; absent or corrupt locks
+ * need the age guard (W1-T208).
+ */
 export function pruneStaleRuns(
   repoDir: string,
   worktreesRoot: string,
@@ -8457,8 +8091,7 @@ export function pruneStaleRuns(
   return { worktrees: removedWorktrees, branches: removedBranches, skipped, configLock };
 }
 
-/** {@link pruneStaleRuns} with every git call awaited, for a lane that runs inside the daemon: the same trees, branches
- * and guards. Each tree's lock and age are read just before its own removal, so one that a run takes meanwhile is kept. */
+/** {@link pruneStaleRuns} with awaited git calls; lock and age are read just before each removal. */
 export async function pruneStaleRunsAsync(repoDir: string, worktreesRoot: string, opts: PruneOpts = {}): Promise<PruneSummary> {
   const removedWorktrees: string[] = [];
   const removedBranches: string[] = [];
@@ -8497,12 +8130,11 @@ export async function pruneStaleRunsAsync(repoDir: string, worktreesRoot: string
   return { worktrees: removedWorktrees, branches: removedBranches, skipped, configLock };
 }
 
-// Worktree reaper (W1-T175): scan directories and resolve each parent through its own .git pointer.
-// pruneStaleRuns only scans one repo's registry at run start, missing detached sweep-* trees and widowed locks.
-// Keep live pids; all other candidates still face the age gate, making this sweep more conservative.
+// Reaper over directories (W1-T175), finding detached trees and widowed locks pruneStaleRuns misses. Keeps live pids
+// and age-gates the rest.
 
-/** Measure cadence reaping with plan/policy.yaml's worktreeReapGraceMs. Raising {@link DEFAULT_PRUNE_GRACE_MS}
- * instead would delay name reclamation during dispatch (W1-T378). */
+/** The cadence grace is worktreeReapGraceMs; raising {@link DEFAULT_PRUNE_GRACE_MS} would delay name reclamation
+ * (W1-T378). */
 export const DEFAULT_WORKTREE_REAP_GRACE_MS = loadDefaultPolicy().values.worktreeReapGraceMs;
 
 // One process-local hold serves BOTH reapers. The review-specific sweep must not keep
@@ -8519,9 +8151,7 @@ export function releaseReviewWorktree(worktreePath: string): void {
   heldReviewWorktrees.delete(resolve(worktreePath));
 }
 
-/** Read existing review-worker ownership across processes; never reclaim or mutate a claim.
- * A matching claim is held until its owner releases it or the existing inflight sweep retires it.
- * Unreadable or malformed ownership cannot authorize deleting a review checkout. */
+/** Read review-worker ownership without mutating it; unreadable ownership cannot authorize deletion. */
 export function reviewWorktreeHoldState(worktreePath: string): "held" | "unknown" | "unheld" {
   if (heldReviewWorktrees.has(resolve(worktreePath))) return "held";
   const candidate = /^review-PR(\d+)-(\d+)$/.exec(basename(worktreePath));
@@ -8598,9 +8228,8 @@ export type WorktreeKeepReason =
   | "inflight-lock"
   | "work-undecidable";
 
-/** Find the newest mtime in the tree. Editing a nested file leaves the root directory mtime unchanged.
- * Skip .git and node_modules and honor ACTIVITY_WALK_ENTRY_CAP. Keep the tree if complete is false,
- * since a partial maximum can hide active work (W1-T378, W1-T350, docs/forensics/worker.md). */
+/** Newest mtime in the tree, skipping .git and node_modules; keep if incomplete, since a partial maximum hides work
+ * (W1-T378, W1-T350). */
 export function newestActivityMs(dir: string, opts: ActivityWalkOpts = {}): TreeActivity {
   return settleReapStepsNow(activityWalk(dir, opts, {
     mtimes: (paths) => paths.map((path) => {
@@ -8675,8 +8304,7 @@ function* activityWalk(dir: string, opts: ActivityWalkOpts, reads: {
 }): Generator<unknown, TreeActivity, unknown> {
   const entryCap = opts.entryCap ?? ACTIVITY_WALK_ENTRY_CAP;
   const skipDirs = opts.skipDirs ?? ACTIVITY_SKIP_DIRS;
-  // THE ROOT'S OWN MTIME IS THE FLOOR, not a starting zero: a just-created, still-empty entry has nothing to walk, and a zero
-  // floor would read as maximally ancient — reaping the create-before-lock race the age gate exists to protect.
+  // THE ROOT'S OWN MTIME IS THE FLOOR, so a just-created empty entry never reads as ancient.
   const [root] = yield* reapAnswer(reads.mtimes([dir]));
   if (typeof root !== "number") return { mtimeMs: 0, complete: root === "gone" };
   let newest = root;
@@ -8844,17 +8472,16 @@ function* resolveWorktreeRegistration(
   return { kind: "unregistered" };
 }
 
-/** HOW an aged, terminal reap candidate must be REMOVED — never WHETHER, which the gates above decide. `git-remove` deletes
- * the tree AND its admin record in the parent; `rm-only` deletes the tree and carries the parent, when one exists, so the
- * caller can prune behind it; `keep` destroys nothing. */
+/** HOW to remove a candidate, never WHETHER: `git-remove` clears the admin record, `rm-only` only the tree, `keep`
+ * nothing. */
 export type WorktreeRemovalPlan =
   | { kind: "git-remove"; repoDir: string }
   | { kind: "rm-only"; repoDir?: string }
   | { kind: "keep" };
 
-/** Plan removal from the entry's own .git (docs/forensics/worker.md). Registered trees need
- * git-remove to clear admin records. Missing/directory .git or no registration permits rm-only.
- * Keep unreadable .git and reuse the live-branch gate's lookup (2026-07-31). */
+/**
+ * Plan from the entry's own .git: registered trees need git-remove; unreadable .git keeps (docs/forensics/worker.md).
+ */
 export function planWorktreeRemoval(
   entryPath: string,
   registration: WorktreeRegistration | null,
@@ -8884,10 +8511,9 @@ export function planWorktreeRemoval(
   return { kind: "rm-only", repoDir };
 }
 
-/** Execute a {@link planWorktreeRemoval} decision. Throws on failure so the reaper records `removal-failed` and the pass
- * continues. `--force` is deliberate: plain `git worktree remove` refuses on modified or untracked files, which a stale run
- * worktree nearly always has, so omitting it would silently disable the reaper. WHETHER a dirty tree deserves protection is
- * the gates' question, not this one. */
+/**
+ * Throws so the reaper records `removal-failed`. `--force` is deliberate: stale run worktrees are nearly always dirty.
+ */
 function executeWorktreeRemoval(
   entryPath: string,
   // `keep` is excluded at the type level, not merely by convention: the caller must have already acted on it (by keeping the
@@ -8896,8 +8522,7 @@ function executeWorktreeRemoval(
   initializing: boolean,
 ): void {
   if (plan.kind === "git-remove") {
-    // The parent is pinned through the hardened leaf: an inherited GIT_DIR cannot redirect the removal, and a parent whose
-    // config holds a key the harness never writes is refused (removal-failed) rather than run.
+    // Pinned through the hardened leaf, which refuses a config key the harness never writes.
     hostWorktreeGit(plan.repoDir, ["worktree", "remove", "--force", ...(initializing ? ["--force"] : []), entryPath]);
     return;
   }
@@ -8946,9 +8571,7 @@ async function removeReapedTreeAsync(
   return undefined;
 }
 
-/** Default {@link WorktreeReapOpts.branchIsLiveUpstream}: does `branch` still exist on `origin`? FAIL CLOSED on anything
- * ambiguous — a network hiccup or unexpected exit code reports "still live", never grounds to reap. Only git's own not-found
- * signal, exit 2, says the branch is gone. */
+/** FAIL CLOSED: only git's exit 2 says the branch is gone. */
 function defaultBranchIsLiveUpstream(branch: string, repoDir: string): boolean {
   try {
     execFileSync("git", ["-C", repoDir, "ls-remote", "--exit-code", "--heads", "origin", branch], {
@@ -9036,8 +8659,7 @@ function worktreeGitLockReason(entryPath: string): string | undefined {
   }
 }
 
-/** Backstop for pruneStaleRuns' coverage holes: preserve live pids and upstream branches regardless of age.
- * Per-entry failures never block the pass. Use {@link planWorktreeRemoval}; bare rmSync stranded prunable records (W1-T175). */
+/** Backstop for pruneStaleRuns' gaps: keep live pids and upstream branches. Uses {@link planWorktreeRemoval} (W1-T175). */
 export function reapStaleWorktrees(root: string, opts: WorktreeReapOpts = {}): WorktreeReapSummary {
   const branchIsLiveUpstream = opts.branchIsLiveUpstream ?? defaultBranchIsLiveUpstream;
   return settleReapStepsNow(worktreeReapPass(root, opts, {
@@ -9121,10 +8743,8 @@ function* worktreeReapPass(
     const confirmedDead = ownPidNs !== undefined && lockRead.info.pidNs === ownPidNs;
     return { confirmedDead, foreign: !confirmedDead };
   };
-  // AGE GATE: measured against the newest mtime ANYWHERE IN THE TREE, never the root's own. An INCOMPLETE probe means
-  // liveness is unknown and keeps, whatever the lock says (W1-T378). Recent activity may rescue a tree whose lock is ABSENT
-  // or foreign, never one whose own lock names a pid already confirmed dead: that only ever WITHDRAWS a rescue, so it cannot
-  // newly reap a tree whose run is alive (W1-T381).
+  // AGE GATE: newest mtime ANYWHERE IN THE TREE; an incomplete probe keeps (W1-T378). Recent activity never rescues a
+  // lock whose pid is confirmed dead (W1-T381).
   const ageKeep = (holder: ReturnType<typeof holderOf>, activity: TreeActivity): WorktreeKeepReason | undefined => {
     if (!activity.complete) return "activity-unknown";
     if (holder.confirmedDead || now() - activity.mtimeMs >= maxAgeMs) return undefined;
@@ -9148,9 +8768,7 @@ function* worktreeReapPass(
       continue;
     }
 
-    // Not a live-pid worktree. A registered branch still live upstream — an open, unmerged PR — is fail-closed KEPT
-    // regardless of age. The sweep-W1-T154 falsifier: a `sweep-*` dir writes no lock at all, so lock state alone cannot tell
-    // it from debris; only the branch signal can.
+    // A branch still live upstream is KEPT regardless of age, since a `sweep-*` dir writes no lock.
     const lookup = yield* resolveWorktreeRegistration(entryPath, opts.realpath ?? realpathSync, ports.registeredWorktrees);
     // W1-T2950: an undecidable registration is NOT a proven absence of one — it keeps, before any age or activity gate can
     // reach a removal decision on evidence that was never established.
@@ -9241,9 +8859,7 @@ function* worktreeReapPass(
     }
   }
 
-  // Widowed `.lock`/`.base` siblings whose worktree dir is already gone (hole 3): removeRunLock and removeWorktreeBase fire
-  // only INSIDE a successful removal, so a sibling orphaned any other way lingers forever — a `.lock` makes a dead run read
-  // as live. No age gate is owed, the owner is already gone (W1-T2628).
+  // Remove `.lock`/`.base` siblings of vanished worktrees, which would read as live (W1-T2628).
   const widowSuffixes = [".lock", ".base"];
   for (const name of rootEntries) {
     const suffix = widowSuffixes.find((s) => name.endsWith(s));
@@ -9351,8 +8967,7 @@ function laneWorkKeepReason(config: Config, path: string, branch?: string): Work
   return unpushed.trim() ? "unpushed-commit" : undefined;
 }
 
-/** Survey-first lane reap with one census per pass (W1-T4065). Removal stays in reapStaleWorktrees;
- * disk pressure changes only the age gate, never the live-work or undecidable gates. */
+/** Survey-first lane reap (W1-T4065); disk pressure changes only the age gate. */
 export async function runAdhocLaneReapRung(
   config: Config,
   log: (step: string, extra?: Record<string, unknown>) => void,
@@ -9435,8 +9050,7 @@ export async function runAdhocLaneReapRung(
       : await reap(root, baseOpts);
     if (rootOverlapsEngineStore) log("adhoc_lane.reap.root_skipped", { root, engine_root: engineRoot, reason: "overlaps-engine-store" });
     summaries.push(rootSummary);
-    // LEDGER THE SURVEY EVEN THOUGH NOTHING WAS REMOVED — that IS the deliverable while disarmed. `reapStaleWorktrees` populates
-    // `reaped`/`reapedLocks` under `dryRun` precisely so a caller can record what it would have reclaimed (W1-T406's own shape).
+    // The survey is the deliverable while disarmed, so ledger it (W1-T406).
     if (rootSummary.reaped.length || rootSummary.reapedLocks.length) {
       log("adhoc_lane.reap", {
         dry_run: !enabled,
@@ -9445,8 +9059,7 @@ export async function runAdhocLaneReapRung(
         reaped_locks: rootSummary.reapedLocks.length,
       });
     }
-    // NAME AND SWEEP the lanes no cadence can reach: the source is still git's own registration, but the keep/remove decisions stay inside
-    // reapStaleWorktrees. Supplying `candidatePaths` is the safety boundary — no parent directory is walked to find unmanaged lanes.
+    // Sweep unmanaged lanes via `candidatePaths`, never by walking a parent directory.
     if (deps.repoDir !== undefined) {
       const engineOwned: string[] = [];
       const unmanaged = (deps.listUnmanaged ?? unmanagedWorktreeLanes)(config, deps.repoDir, undefined, (path) => engineOwned.push(path));
@@ -9498,10 +9111,10 @@ export async function runAdhocLaneReapRung(
   }
 }
 
-/** The registered-unmanaged census: every worktree git registers for `repoDir` under NEITHER {@link worktreesDir} NOR {@link adhocLaneRoot}
- * — the lanes no cadence can reach. Reads git's own registration, never a shell-command pattern, because lanes cut by another
- * agent leave no matching command log. It only enumerates; {@link runAdhocLaneReapRung} feeds the resulting paths back into
- * {@link reapStaleWorktrees} when a caller supplies `repoDir` (W1-T2847/W1-T2962; docs/forensics/worker.md). */
+/**
+ * Every registered worktree under NEITHER {@link worktreesDir} NOR {@link adhocLaneRoot}. It only enumerates
+ * (W1-T2847/W1-T2962).
+ */
 export function unmanagedWorktreeLanes(
   config: Config,
   repoDir: string,
@@ -9525,13 +9138,11 @@ export function unmanagedWorktreeLanes(
     const m = /^worktree (.+)$/.exec(line.trim());
     if (!m) continue;
     const path = m[1];
-    // The main checkout reports itself first and is not a lane; a path under either managed root is already covered by a
-    // rung. Compared with a trailing separator so `…/lanes-old` can never read as being inside `…/lanes`.
+    // Skip the main checkout and managed roots; the trailing separator keeps `…/lanes-old` out of `…/lanes`.
     const forms = spellings(path);
     if (forms.some((form) => main.includes(form))) continue;
     const underEngineStore = inside(forms, engines);
-    // Engine worktrees win a root collision: `lanes` may itself resolve to `<state>/engines`. The engine owner manages its hash-named trees
-    // and `.build-` siblings; a stray non-engine registration there still belongs in this reaper's census.
+    // Engine worktrees belong to the engine owner, even if `lanes` resolves to `<state>/engines`.
     if (underEngineStore && forms.some((form) => engines.some((engineRoot) =>
       dirname(form) === engineRoot && isEngineTreeEntryName(basename(form))))) {
       onEngineOwned(path);
@@ -9575,16 +9186,12 @@ function defaultLaneListGit(args: string[], cwd: string): string {
   return execFileSync("git", args, { cwd, encoding: "utf8", maxBuffer: 1 << 24 });
 }
 
-// Reclaim aged worker processes without a live run.lock claim (W1-T3629, 2026-09-16).
-// Age alone destroyed a healthy 65-turn run (W1-T208). Mirror doctor.ts's HUNG_WORKER_AGE_S
-// and WorkerProcess fields (#2251, judgeLaneLessWorkers) without closing its import cycle (W1-T2895).
+// Reclaim aged workers without a live run.lock claim (W1-T3629); doctor.ts is mirrored to avoid a cycle (W1-T2895).
 
 /** #2251's own derivation, mirrored here (not imported — see the note above this section). */
 export const HUNG_WORKER_AGE_S = 7200;
 
-/** Mirrors doctor.ts's `WorkerProcess` shape exactly — the SAME reading doctor.ts's
- *  judgeLaneLessWorkers judges, so this reaper acts on what the doctor reported rather than a
- *  second, possibly-diverging process-table read (not imported — see the note above). */
+/** Mirrors doctor.ts's `WorkerProcess`, so this reaper acts on what the doctor reported. */
 export interface WorkerProcess {
   pid: number;
   /** Parent pid. A worker whose parent is gone has been reparented to init — the ORPHAN test this
@@ -9600,10 +9207,7 @@ export type WorkerKeepReason =
   | "live-run"
   /** Still inside the age bound — orphanhood alone is not sufficient (W1-T208's lesson). */
   | "within-age-bound"
-  /** The owning run's lock could not be read. A destructive action must fail closed: an unreadable
-   *  reading is treated as POSSIBLY LIVE, never as proof of death — pruneStaleRuns treats a corrupt
-   *  lock the same as an absent one because its action reclaims a directory; inverted here because
-   *  this action destroys a process. */
+  /** An unreadable lock is POSSIBLY LIVE: this action destroys a process, so it fails closed. */
   | "owner-unreadable";
 
 /** One worker process reaped this pass, carrying exactly what the acceptance criterion asks the
@@ -9636,10 +9240,7 @@ export interface WorkerReapOpts {
   /** Injectable liveness probe for a `live` owner lock's pid (tests). Defaults to {@link
    *  defaultIsPidAlive}. */
   isPidAlive?: (pid: number) => boolean;
-  /** Terminate the process. Defaults to `process.kill`. W1-T3266's measured lesson applies again
-   *  here because `npm ci` is one of the two shapes this reaper targets: SIGTERM once let a wedged
-   *  `npm ci` survive for six hours where SIGKILL returned in 3s, so this signals SIGKILL, never the
-   *  SIGTERM default. */
+  /** Defaults to SIGKILL, because SIGTERM once let a wedged `npm ci` survive six hours (W1-T3266). */
   kill?: (pid: number, signal: NodeJS.Signals) => void;
   /** Ledger sink, called with the pid, the age and the reason BEFORE the kill is sent, never after —
    *  the same before-not-after discipline {@link reclaimStaleConfigLock} keeps. Defaults to
@@ -9650,8 +9251,7 @@ export interface WorkerReapOpts {
   dryRun?: boolean;
 }
 
-/** Reap only unclaimed worker processes past ageBoundS. Both guards prevent a repeat of
- * W1-T208 and the lingering workers from the 2026-09-16 outage. */
+/** Reap only unclaimed workers past ageBoundS (W1-T208). */
 export function reapOrphanedWorkerProcesses(
   processes: readonly WorkerProcess[],
   opts: WorkerReapOpts,
@@ -9718,18 +9318,17 @@ export function ghPrMergeSquash(prUrl: string, closingReferences: (prUrl: string
   assertLiveWriteAllowed("gh-pr-merge", `merging ${prUrl}`);
   const runGh = ghExec;
   const securityHead = securityMergeHead(prUrl, path => JSON.parse(runGh(securityMetadataGhArgs(path), { encoding: "utf8" })));
-  // TRAP: NO `--delete-branch`. `gh pr merge --help` documents it as deleting the LOCAL branch too, which needs a resolvable current branch
-  // — and a caller running from the daemon's deliberately detached checkout has none, so the call failed "not on any branch" even when the
-  // merge landed. The repository carries `delete_branch_on_merge: true`, so the head branch is still deleted, server-side (W1-T1050).
-  // Source-text compatibility for W1-T129's pre-existing proof: execFileSync("gh", ["pr", "merge", prUrl, "--squash"])
+  // TRAP: NO `--delete-branch`, which needs a current branch the detached daemon lacks; the repository deletes head
+  // branches itself (W1-T1050). Source-text compatibility for W1-T129's proof: execFileSync("gh", ["pr", "merge",
+  // prUrl, "--squash"])
   return runGh(["pr", "merge", prUrl, "--squash", ...(securityHead ? ["--match-head-commit", securityHead] : [])], {
     encoding: "utf8",
   });
 }
 
-/** Per-spawn sandbox egress broker. The CLI confines sandbox sockets to these listeners;
- * the broker owns the destination policy. CLI model transport retains
- * its existing boundary. The console is explicitly permitted by the W1-T1289 ruling. */
+/**
+ * Per-spawn sandbox egress broker that owns the destination policy; the console is permitted by the W1-T1289 ruling.
+ */
 export interface WorkerEgressProxy {
   httpProxyPort: number;
   socksProxyPort: number;
@@ -9770,8 +9369,7 @@ export async function startWorkerEgressProxy(
   const sockets = new Set<Socket>();
   const track = (socket: Socket) => {
     sockets.add(socket);
-    // INVARIANT owned-error: every socket of this proxy has a listener for its whole life. Node takes its own off a client
-    // before the "connect" and "upgrade" events, so a refused client that dropped its connection ended the daemon.
+    // INVARIANT owned-error: every proxy socket has a listener for life, or a dropped refused client ends the daemon.
     socket.on("error", () => socket.destroy());
     socket.once("close", () => sockets.delete(socket));
     socket.setTimeout(EGRESS_IDLE_MS, () => socket.destroy());
@@ -9916,8 +9514,7 @@ export async function startWorkerEgressProxy(
           throw new WorkerEgressError("worker SOCKS egress positive control failed");
         }
       } finally {
-        // This nonce route exists only while verifying, before any worker is released. Never
-        // leave a localhost exception or the canary listener in a running worker's policy.
+        // The nonce route exists only while verifying; never leave it in a running worker's policy.
         control = undefined;
         for (const socket of canarySockets) socket.destroy();
         await new Promise<void>(done => canary.close(() => done()));
@@ -9986,9 +9583,7 @@ export async function verifyWorkerEgressProxy(proxy: WorkerEgressProxy, onDiagno
   if (socks[0] !== 5 || socks[1] !== 0 || socks[2] !== 5 || socks[3] !== 2) throw new WorkerEgressError("worker SOCKS egress refusal not established");
 }
 
-/** The SDK manifest names its bundled CLI explicitly. Verify that manifest belongs to the
- * locked package, then compare the selected executable's actual version, freshly at every spawn.
- * Never infer the CLI version from the SDK version or trust the settings template's comment. */
+/** Verify the SDK manifest and the executable's actual version at every spawn, never inferring it. */
 export function assertWorkerEgressEnforcerVersion(bin: string, lockPath?: string, sdkPackagePath?: string): string {
   let root = dirname(fileURLToPath(import.meta.url));
   while (!existsSync(join(root, "package-lock.json")) && dirname(root) !== root) root = dirname(root);
