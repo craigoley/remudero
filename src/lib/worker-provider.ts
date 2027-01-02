@@ -3819,7 +3819,7 @@ export class CodexJsonlAccumulator {
 }
 
 /** W1-T10763: the wrapper codex runs every command in, `<shell> -lc <script>`. */
-export const CODEX_SHELL_WRAPPER_RE = /^(?:\/(?:[^/]+\/)*|)(?:bash|sh|zsh|dash) +-l?c +([\s\S]+)$/;
+export const CODEX_SHELL_WRAPPER_RE = /^(?:\/(?:[^/]+\/)*|)(?:bash|sh|zsh|dash) +(?:-l +-c|-[ile]*c) +([\s\S]+)$/;
 /** One character a shell word may hold unquoted and still mean only itself. */
 export const UNQUOTED_LITERAL_RE = /[A-Za-z0-9_./:@%+,=-]/;
 /** The characters a backslash escapes inside double quotes; before any other, the backslash is literal. */
