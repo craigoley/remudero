@@ -2,11 +2,13 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { scanUnpublishedCommits } from "#src/lib/git-push.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { readAddedCredentialChange, withAddedCredentialCheck } from "#src/lib/preopen-credential-check.js";
 import type { PreopenGateResult } from "#src/lib/preopen-gate.js";
 import { runRiskJudge, scanAddedLinesForCredentials, type RiskJudgeChangeView } from "#src/lib/risk-judge.js";
 import type { WorkerResult } from "#src/lib/worker.js";
+import { hostWorktreeGitAsync } from "#src/lib/worktree-git.js";
 import { gitRepo, GIT_REPO_FIXTURE_IDENTITY } from "#test/helpers/git-repo.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
@@ -39,6 +41,7 @@ async function build(t: TestContext, repairs: boolean, base: PreopenGateResult) 
   writeFileSync(join(root, "tasks.yaml"), "- id: D\n  title: render a value\n  repo: remudero\n  type: implement\n  verify: auto\n  risk: medium\n  origin: test\n  status: queued\n  files: [src/value.ts]\n");
   const prompts: string[] = [];
   let worktree = "", pushes = 0, creates = 0;
+  let sent: { head: string; commits: string; refused: string[] } | undefined;
   const result = await withLiveWritesAllowed(() => runTask("D", {
     owner: "acme", skipGitSync: true, planPath: join(root, "tasks.yaml"), handOffAtPrOpen: true,
     config: { claudeBin: "/bin/true", root, installRoot: REPO_ROOT, workerProviders: { harnessCommitsImplement: true } },
@@ -50,7 +53,13 @@ async function build(t: TestContext, repairs: boolean, base: PreopenGateResult) 
     coveragePrecheckPorts: { changedFiles: () => [] },
     otherOpenPrReader: async () => [],
     prOpenProofRunner: async () => ({ status: 0, stdout: "verdict:    pass" }),
-    implementPush: async () => { pushes++; throw new Error("fixture stops at the push boundary"); },
+    implementPush: async (path) => {
+      pushes++;
+      const git = async (...args: string[]) => (await hostWorktreeGitAsync(path, args)).trim();
+      const head = await git("rev-parse", "HEAD");
+      sent = { head, commits: await git("rev-list", "--count", "origin/main..HEAD"), refused: await scanUnpublishedCommits(path, head) };
+      throw new Error("fixture stops at the push boundary");
+    },
     prCreateExec: () => { creates++; return ""; },
     preopenGate: async () => base,
     spawn: async args => {
@@ -68,7 +77,7 @@ async function build(t: TestContext, repairs: boolean, base: PreopenGateResult) 
   const rows = readFileSync(join(root, "state", "ledger.ndjson"), "utf8").trim().split("\n").map(line => JSON.parse(line) as Record<string, unknown>);
   const verdict = rows.findLast(row => row.step === "verdict")!;
   const kept = seed.git("-C", repo, "for-each-ref", "--format=%(objectname)", `refs/rmd-kept/${String(verdict.branch)}`);
-  return { result, prompts, rows, verdict, pushes, creates, kept,
+  return { result, prompts, rows, verdict, pushes, creates, kept, sent,
     head: existsSync(worktree) ? seed.git("-C", worktree, "rev-parse", "HEAD") : "",
     remoteBranches: origin.git("for-each-ref", "--format=%(refname)", "refs/heads"),
     gates: rows.filter(row => row.step === "implement.preopen_gate") };
@@ -91,6 +100,15 @@ test("W1-T19888 criterion 1: a credential-shaped value goes back to the builder 
     assert.equal(seen.pushes, 1, "a repaired build reaches its push boundary");
     assert.ok(!JSON.stringify(seen.rows).includes(MADE_UP));
   });
+});
+
+test("W1-T20718 criterion 2: a build that took the value out in its repair sends one commit that the push scan accepts", async t => {
+  const seen = await build(t, true, pass);
+  assert.equal(seen.pushes, 1);
+  assert.deepEqual([seen.sent?.commits, seen.sent?.refused], ["1", []], "the commit that held the value is not below the repair");
+  const row = seen.rows.find(r => r.step === "implement.unpublished_commits_joined");
+  assert.deepEqual([row?.outcome, row?.commits, row?.head], ["joined", 2, seen.sent?.head]);
+  assert.ok(!JSON.stringify(seen.rows).includes(MADE_UP));
 });
 
 test("W1-T19888 criterion 2: a value still there after the repair ends the run unpushed and is reported by place only", async t => {
