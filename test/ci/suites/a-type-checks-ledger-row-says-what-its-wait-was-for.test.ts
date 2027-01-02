@@ -1,15 +1,19 @@
 // A build's type check waited 23 minutes on 2027-01-01 while the published room looked large enough, and its ledger row held the
 // length of the wait alone. Each cause needs another remedy, so the row now splits the wait by cause.
 import assert from "node:assert/strict";
-import { writeFileSync, rmSync } from "node:fs";
+import { EventEmitter } from "node:events";
+import { mkdirSync, readFileSync, writeFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import { test, type TestContext } from "node:test";
 
 import { clockFromMillisFn } from "#src/lib/clock.js";
+import { ledgerPathFor } from "#src/lib/ledger-path.js";
 import { admitStaticWork, publishStaticWorkProjection, StaticPlace, type StaticAdmission, type TestSlotOptions } from "#src/lib/test-slot.js";
 import { recordTypecheckPeak, type TypecheckPeakRow } from "#src/lib/typecheck-buildinfo.js";
-import { readRelayedTypecheckPeaks } from "#src/lib/worker-provider.js";
+import { readRelayedTypecheckPeaks, spawnCodexWorker } from "#src/lib/worker-provider.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
+import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const MiB = 1024 ** 2;
 // Real time: a record older than the container running this test counts as dead.
@@ -83,4 +87,35 @@ test("a sandboxed type check's relayed row keeps the known causes of its wait an
     `rmd-typecheck-peak:${JSON.stringify({ step: "typecheck.peak", entry: "npm", warm: true, peak_rss_bytes: 7, waited_on })}\n`).map((r) => r.waited_on);
   assert.deepEqual(relay({ memory: 3, other: 9, suites: "4", checks: -1, cpu: 1.5 }), [{ memory: 3 }]);
   for (const bad of [null, "memory", [1], {}]) assert.deepEqual(relay(bad), [undefined]);
+});
+
+test("a build worker's own type check reaches the ledger with the causes of its wait", async (t) => {
+  const root = ownedFixtureDir(t, "codex-wait-causes").dir, cwd = join(root, "tree"), workerHome = join(root, "home");
+  mkdirSync(cwd);
+  mkdirSync(workerHome);
+  const stdout = new PassThrough();
+  const proc = Object.assign(new EventEmitter(), { stdin: new PassThrough().resume(), stdout, stderr: new PassThrough() });
+  const peak = { step: "typecheck.peak", entry: "preflight", warm: true, peak_rss_bytes: 7, waited_ms: 9, waited_on: { suites: 9 } };
+  await spawnCodexWorker({
+    workerHome, cwd, prompt: "build", settingsFile: join(REPO_ROOT, "settings", "worker.json"), tools: ["Bash"], runId: "run-1", taskId: "W1-T1",
+    containment: {
+      spawn: () => {
+        for (const event of [{ type: "thread.started", thread_id: "waits" }, { type: "turn.started" },
+          { type: "item.completed", item: { type: "command_execution", aggregated_output: `rmd-typecheck-peak:${JSON.stringify(peak)}\n` } },
+          { type: "item.completed", item: { type: "agent_message", text: "done" } }, { type: "turn.completed", usage: {} }]) {
+          stdout.write(`${JSON.stringify(event)}\n`);
+        }
+        stdout.once("end", () => proc.emit("exit", 0));
+        stdout.end();
+        return { process: proc as never, pid: 17_090 };
+      },
+      teardown: () => {},
+    },
+  } as Parameters<typeof spawnCodexWorker>[0], {
+    claudeBin: "/unused", root,
+    workerProviders: { enabled: ["codex"], codexBin: "/bin/sh", codexModel: "gpt-6-luna", codexHome: join(root, "codex-home") },
+  } as never);
+  const rows = readFileSync(ledgerPathFor({ root }), "utf8").trim().split("\n").map((line) => JSON.parse(line) as Record<string, unknown>)
+    .filter((row) => row.step === "typecheck.peak");
+  assert.deepEqual(rows.map((row) => [row.run_id, row.source, row.waited_ms, row.waited_on]), [["run-1", "codex_command", 9, { suites: 9 }]]);
 });
