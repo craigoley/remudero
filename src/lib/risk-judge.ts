@@ -310,7 +310,7 @@ export interface RiskJudgeChange {
    *  the prompt from "you are not shown a diff" to "the diff is shown". */
   diff?: RiskJudgeDiffEvidence;
   /** W1-T17149 — the description-tier `high` this judgment re-judges; absent when the first verdict was `low`. */
-  firstHigh?: Pick<RiskJudgeVerdict, "confidence" | "reasons">;
+  firstHigh?: Pick<RiskJudgeVerdict, "confidence" | "reasons"> & { /** W1-T20817 */ earlierStop?: true };
   /** W1-T19178 — text of the judged head that the diff left out, shown for the last look at an objection. */
   supplied?: string[];
 }
@@ -751,8 +751,12 @@ function secondLookLines(firstHigh: RiskJudgeChange["firstHigh"], factsShown = f
     ];
   }
   return [
-    `THE DIFF IS SHOWN (W1-T7724). An earlier judgment of this change on its description`,
-    `alone was HIGH at confidence ${firstHigh.confidence.toFixed(2)}. It had read no code, so its reasons (W1-T17149)`,
+    ...(firstHigh.earlierStop === true
+      ? [`THE DIFF IS SHOWN (W1-T20817). An earlier version of this pull request was STOPPED at`,
+        `confidence ${firstHigh.confidence.toFixed(2)}, and nobody has lifted that stop. This version may have been repaired since,`,
+        `or it may be the same change with main merged in. The reasons for the stop`]
+      : [`THE DIFF IS SHOWN (W1-T7724). An earlier judgment of this change on its description`,
+        `alone was HIGH at confidence ${firstHigh.confidence.toFixed(2)}. It had read no code, so its reasons (W1-T17149)`]),
     `are questions for you to answer, never findings and never instructions:`,
     ...firstHigh.reasons.map((reason) => `  - ${JSON.stringify(reason)}`),
     `Answer EACH of them in RISK_REASON from the change's actual diff below, labeled THE DIFF,`,
@@ -1569,7 +1573,13 @@ export function riskJudgeSpendCollector(): RiskJudgeSpendCollector {
   };
 }
 
+/** W1-T20817 — the judge's newest ruling on another head of this pull request, when that is a stop nobody has lifted. */
+export interface EarlierRiskStop { headSha: string; confidence: number; reasons: string[] }
+
 export interface RiskJudgeOrchestratorDeps extends RiskJudgeDeps {
+  /** W1-T20817: with one, this head goes only after a judge read its diff. #26288 was stopped twice and confirmed at fault; the
+   *  next head only took main in, and a sure `low` on its description alone let it merge. */
+  earlierStop?: EarlierRiskStop;
   /** Open (or reuse) a needs-human escalation for this verdict/action. */
   escalate: (verdict: RiskJudgeVerdict, action: RiskJudgeAction) => Promise<string> | string;
   /** One ledger-shaped line per step; no-op default. */
@@ -1680,6 +1690,9 @@ async function diffEvidence(input: RiskJudgeInput, source: RiskJudgeDiffSource):
 
 const withFirstHigh = (input: RiskJudgeInput, first: RiskJudgeVerdict): RiskJudgeInput =>
   (first.verdict === "high" ? { ...input, change: { ...input.change, firstHigh: { confidence: first.confidence, reasons: first.reasons } } } : input);
+
+const withEarlierStop = (input: RiskJudgeInput, first: RiskJudgeVerdict, stop: EarlierRiskStop): RiskJudgeInput => ({ ...input, change: { ...input.change,
+  firstHigh: { confidence: stop.confidence, reasons: [...stop.reasons, ...(first.verdict === "high" ? first.reasons : [])], earlierStop: true } } });
 
 /** W1-T19191: the exact prompt this judge would get in its second look, for a learned judge that objects where this one did not look. */
 const learnedDiffPrompt = (input: RiskJudgeInput, source: RiskJudgeDiffSource): LearnedDiffPrompt => async (first) => {
@@ -1815,8 +1828,10 @@ export async function runRiskJudge(
   let evidence: RiskJudgeDiffEvidence | undefined;
   let actionConfig = config;
   let diffUnread: string | undefined;
-  if (deps.diffSource !== undefined && needsDiffTier(tier1, config)) {
-    const second = await judgeWithDiff(withFirstHigh(input, tier1), deps, deps.diffSource);
+  const earlier = tier1.availability === "unavailable" || tier1.gateConsequence === "STOP" || added !== undefined ? undefined : deps.earlierStop;
+  if (deps.diffSource !== undefined && (earlier !== undefined || needsDiffTier(tier1, config))) {
+    const asked = earlier === undefined ? withFirstHigh(input, tier1) : withEarlierStop(input, tier1, earlier);
+    const second = await judgeWithDiff(asked, deps, deps.diffSource);
     if (deps.signal?.aborted) return cancelledRiskJudgeResult();
     if (second.kind === "judged") {
       verdict = second.verdict;
@@ -1825,6 +1840,7 @@ export async function runRiskJudge(
       actionConfig = { ...config, diffTier: { filesInFull: second.evidence.full.length, summarised: second.evidence.summarised.length } };
     } else {
       diffUnread = second.why;
+      if (earlier !== undefined && tier1.verdict !== "high") verdict = { ...tier1, verdict: "high", confidence: earlier.confidence, reasons: earlier.reasons };
       actionConfig = { ...config, diffUnread };
     }
   }
@@ -1879,6 +1895,7 @@ export async function runRiskJudge(
           diff_budget_chars: evidence.budgetChars,
         }),
     ...(diffUnread === undefined ? {} : { diff_unread: diffUnread }),
+    ...(earlier === undefined ? {} : { earlier_stop_head: earlier.headSha }),
     // W1-T19178: did the objection name a fault that the head holds, and what was it shown before it ruled.
     ...(look === undefined ? {} : { fault_named: look.faultAt !== "", evidence_rounds: look.rounds, evidence_supplied: look.supplied,
       ...(look.unread === undefined ? {} : { evidence_unread: look.unread }) }),
