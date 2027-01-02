@@ -7163,8 +7163,9 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
     const harnessCommitRefusedNow = () => harnessCommitRefusalState.reason !== undefined && commitCount === 0;
     // W1-T9741: edits a worker makes after the build commit become one more commit via the same call, under the turn's
     // COMMIT_MESSAGE or else the first commit's. A turn with no new changes commits nothing.
-    const commitShellLessEditsAgain = async (): Promise<void> => {
-      if (statusAfterCommit === undefined || await worktreeStatus() === statusAfterCommit) return;
+    // Returns whether the turn made edits and every one of them was refused.
+    const commitShellLessEditsAgain = async (): Promise<boolean> => {
+      if (statusAfterCommit === undefined || await worktreeStatus() === statusAfterCommit) return false;
       const latest = fullText(impl);
       const committed = await harnessCommitForShellLessWorker({
         harnessOwnsGit,
@@ -7184,6 +7185,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       // A refused re-commit leaves the first commit standing; its own row names why.
       if (committed > 0) commitCount = committed;
       statusAfterCommit = await worktreeStatus();
+      return committed === 0;
     };
     // W1-T18788: checks between the commit and the PR read exactly the commit; uncommitted work is set aside and restored, and
     // named to the worker and the ledger. A build with no commit of its own is checked as it stands.
@@ -7385,11 +7387,11 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         log("implement.preopen_continued", { session_id: impl.sessionId, cost_usd: impl.costUsd, num_turns: impl.numTurns, subtype: impl.subtype, ...workerLedgerFields(impl) });
         const gateFail = failOnWorkerError(impl, "implement.preopen_continued");
         if (gateFail) return gateFail;
-        await commitShellLessEditsAgain();
+        const editsRefused = await commitShellLessEditsAgain();
         let repairedGate: typeof gated.result = gate;
         // W1-T20830: a turn whose edits were all refused leaves the commit that failed, so its answer stands. The row is not
         // a gate row: health and the alert count gate rows, and nothing was measured here.
-        if (failedCommit !== undefined && await judgedCommit() === failedCommit) {
+        if (editsRefused && failedCommit !== undefined && await judgedCommit() === failedCommit) {
           log("implement.preopen_gate_kept", { result: gate.kind, failed: gate.failedSteps, head_sha: failedCommit, ...leftOutLedgerFields(leftOut) });
         } else {
           const regated = await gateOrYield(preopenGate);

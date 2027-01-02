@@ -233,6 +233,13 @@ test("W1-T20830 criterion 2: a repair that changed the commit is measured again"
   assert.equal(steps(h.rows, "implement.preopen_gate_kept").length, 0);
 });
 
+test("W1-T20830: a repair turn that made no edit is measured again", async t => {
+  const h = await build(t, { files: ["src/D.ts"], turns: [edit(1, "feat(d): add the value"), () => "REPORT\nnothing to change\n"], gate: failsOnce });
+  assert.equal(h.gates.length, 2);
+  assert.equal(h.gates[1]!.head, h.gates[0]!.head);
+  assert.equal(steps(h.rows, "implement.preopen_gate_kept").length, 0);
+});
+
 test("W1-T20830: a commit that could not be read after the failed gate is not a known one, so the gate runs again", async t => {
   // History still reads with a broken index, and the worktree's status does not.
   const indexOf = (cwd: string) => git(cwd, "rev-parse", "--path-format=absolute", "--git-path", "index");
