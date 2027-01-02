@@ -53,8 +53,8 @@ test("W1-T20797: fix-lane.garden_refused_actions_dropped no longer recurs", (t) 
   const first = f.pass();
   assert.equal(first.ran, true);
   const repeats = [f.pass(), f.pass(), f.pass()];
-  assert.deepEqual(repeats.map((r) => r.ran), [false, false, false], "a pass that would only drop the same refusals again does not re-draft");
-  assert.equal(f.dropped.length, 1, "no pass ran, so no drop happened to record");
+  assert.deepEqual(repeats.map((r) => r.prUrl), [undefined, undefined, undefined], "a repeat pass drafts and opens nothing");
+  assert.equal(f.dropped.length, 1, "the unchanged held refusal was recorded once, by the pass that first dropped it");
 });
 
 test("W1-T20797: the symptom is still recorded when its failure occurs", (t) => {

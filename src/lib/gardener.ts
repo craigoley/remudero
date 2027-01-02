@@ -76,7 +76,7 @@ export interface GardenState<C extends string> {
   refusedActions?: Record<string, RefusedGardenAction>;
   /** W1-T14640: the actions of a refused landing of several, not yet told apart: the next drafts bisect them. */
   refusedSuspects?: { keys: string[]; at: string };
-  /** W1-T20797: the dropped actions the last pass logged, so a pass that would only drop them again ends without re-drafting. */
+  /** W1-T20797: the dropped actions the last pass saw, so the same held set is logged once, and a changed one again. */
   lastDropped?: string[];
   /** W1-T20367: since when each class has had something to do and landed nothing ({@link gardenTrialDue}). */
   idleSince?: Partial<Record<C, string>>;
@@ -1865,17 +1865,14 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   const draft = gardenDraft(plan, state, deps.repoRoot, clock.now());
   const drafted = draft.plan;
   const dropped = [...skippedRefusals, ...draft.dropped];
-  // W1-T20797: a pass whose every action is refused, and whose refusals are those the last pass already dropped and logged,
-  // has nothing to draft and nothing new to say: the same refusal cannot change until its shard does, so the pass ends here
-  // instead of re-drafting and re-dropping it. Any other pass that drops something still logs it.
-  const sameDrop = dropped.length > 0 && drafted.actions.length === 0 && state.lastDropped !== undefined &&
-    JSON.stringify([...state.lastDropped].sort()) === JSON.stringify([...dropped].sort());
-  if (sameDrop) {
-    writeAtomic(statePath, JSON.stringify({ ...state, lastCheap: cheap }, null, 2) + "\n");
-    return { ran: false };
-  }
-  if (dropped.length > 0) deps.log(`${spec.name}.garden_refused_actions_dropped`, { actions: dropped });
-  if (JSON.stringify(state.lastDropped ?? []) !== JSON.stringify(dropped)) {
+  // W1-T20797: the drop is a change of state to record, not a heartbeat. A pass that drafts nothing because the very set the last pass
+  // logged is still held refused has nothing new to say (its shard's bytes, which end a refusal, are judged in gardenOffered), so it
+  // goes on as before (scorecard, idle clock, cheap fingerprint) without writing the same row again. A first or changed set is logged.
+  const lastDropped = state.lastDropped;
+  const sameDrop = drafted.actions.length === 0 && lastDropped !== undefined &&
+    JSON.stringify([...lastDropped].sort()) === JSON.stringify([...dropped].sort());
+  if (dropped.length > 0 && !sameDrop) deps.log(`${spec.name}.garden_refused_actions_dropped`, { actions: dropped });
+  if (JSON.stringify(lastDropped ?? []) !== JSON.stringify(dropped)) {
     state = { ...state, lastDropped: dropped.length > 0 ? dropped : undefined };
     writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");
   }
