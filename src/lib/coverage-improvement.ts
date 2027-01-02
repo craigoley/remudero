@@ -406,6 +406,17 @@ function defaultCoverageArtifactGhBuffer(args: string[]): Buffer {
   return ghExec(args, { maxBuffer: 1 << 28 });
 }
 
+/** Run one GitHub read, repeating it once if `gh` reports a gateway failure; anything else throws at once. */
+function retryGatewayOnce<T>(read: () => T): T {
+  try {
+    return read();
+  } catch (error) {
+    const stderr = String((error as { stderr?: string | Buffer } | null)?.stderr ?? "");
+    if (!/^gh: .* \(HTTP 50[234]\)$/m.test(stderr)) throw error;
+    return read();
+  }
+}
+
 function isLcovText(text: string): boolean {
   return /^SF:/m.test(text) && /^end_of_record$/m.test(text);
 }
@@ -551,8 +562,10 @@ function artifactIdByName(artifactsPayload: unknown, artifactName: string): numb
  * miss is a named refusal so the daemon never turns "not readable" into an empty report.
  */
 export function fetchMergedCoverageArtifact(deps: FetchMergedCoverageArtifactDeps): FetchMergedCoverageArtifactResult {
-  const ghJson = deps.ghJson ?? defaultCoverageArtifactGhJson;
-  const ghBuffer = deps.ghBuffer ?? defaultCoverageArtifactGhBuffer;
+  const readJson = deps.ghJson ?? defaultCoverageArtifactGhJson;
+  const readBuffer = deps.ghBuffer ?? defaultCoverageArtifactGhBuffer;
+  const ghJson = (args: string[]): unknown => retryGatewayOnce(() => readJson(args));
+  const ghBuffer = (args: string[]): Buffer => retryGatewayOnce(() => readBuffer(args));
   const extract = deps.extractLcovFromZip ?? extractLcovFromArtifactZip;
   const artifactName = deps.artifactName ?? COVERAGE_MERGED_ARTIFACT_NAME;
   const aggregatorJobName = deps.aggregatorJobName ?? COVERAGE_AGGREGATOR_JOB_NAME;
@@ -583,20 +596,7 @@ export function fetchMergedCoverageArtifact(deps: FetchMergedCoverageArtifactDep
       const runs = ghJson(workflowRunsForHeadRestArgs(deps.owner, deps.repo, pr.headSha));
       const workflowRunId = completedAggregatorRunId(
         runs,
-        (runId) => {
-          const args = workflowJobsForRunRestArgs(deps.owner, deps.repo, runId);
-          let retried = false;
-          for (;;) {
-            try {
-              return ghJson(args);
-            } catch (error) {
-              const stderr = String((error as { stderr?: string | Buffer } | null)?.stderr ?? "");
-              if (retried || !/^gh: .* \(HTTP 502\)$/m.test(stderr)) throw error;
-              // A gateway error on this GET may clear on the next paced read.
-              retried = true;
-            }
-          }
-        },
+        (runId) => ghJson(workflowJobsForRunRestArgs(deps.owner, deps.repo, runId)),
         aggregatorJobName,
       );
       if (workflowRunId === undefined) continue;
