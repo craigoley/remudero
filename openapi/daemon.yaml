@@ -2472,6 +2472,19 @@ components:
           type: boolean
           enum: [true]
           description: A dispatched run has neither a terminal verdict nor current PR or activity evidence.
+        independentFailureBlocked:
+          type: boolean
+          enum: [true]
+          description: The fleet stopped this task after a failed or refused run and is not starting it now.
+        independentFailureRetryAtMs:
+          type: number
+          description: >
+            When the fleet tries the stopped task again, as Unix time in milliseconds. Absent when only
+            new evidence lifts the stop.
+        independentFailureHold:
+          type: string
+          enum: [identical-refusal]
+          description: Why only new evidence lifts the stop; the same refusal was met twice on an unchanged task.
         reviewState:
           type: string
           enum: [success, failure, pending, none, unreadable, not-applicable]
