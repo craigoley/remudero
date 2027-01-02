@@ -1,0 +1,28 @@
+# P120 — minted by R178 (RETRO-1798897795576). Highest prior id was P119 across the records and the MASTER-PLAN index.
+# The gate gardener files one priority-1 task per pass to shorten the comments of a file. `nextCommentCompression` (src/lib/comment-compression.ts) picks the file with
+# the most comment lines among those above 250. `commentCompressionCandidates` (src/lib/gate-gardener.ts) holds a file only while a task or PR for it is open, and a
+# merged task holds nothing. So the same large file is filed again right after each merge. Its comment says this is for `a file that grew again`, but growth is not checked.
+# The task's own criterion asks only that the volume is `measurably reduced`, so a pass that takes five lines counts as done.
+# R178 evidence:
+#   - run at 2e6f79ff4f with the real function: it names src/run-task.ts (7,218 comment lines), and names it again when 20 lines are taken off. 102 of 1,448 files are
+#     above 250, so the lane has no end in sight;
+#   - read in git: 76 such PRs merged from 26 December to 13:36Z on 2 January. The first 46 took 177 lines each on average and the last 30 took 79. src/run-task.ts
+#     has had 15 passes since 15 December, and its last five took 14 to 24 lines each. src/lib/sweep.ts has had 12;
+#   - five of this window's 25 merged builds are such tasks: W1-T20626 (#26156), W1-T20633 (#26157), W1-T20646 (#26152), W1-T20671 (#26159) and W1-T20683 (#26179).
+#     They cost $22.681 of $48.980 notional, 46%, and took 384 lines. Reviews are not in that price. Three of the five files were filed and merged again within
+#     13 hours: sweep.ts (#26269), review.ts (#26264) and run-task.ts (#26239).
+# The price follows the size of the file, not the lines removed, because the worker must read the whole file.
+# Not known: what the removed lines save. Shorter files make later reads cheaper, and nobody has measured by how much. It is also not measured how often such a task
+# holds up other work on the same file.
+# Remedy: remember the count that the last merged pass left, and file the file again only when it has grown by a set amount since. Ask for a minimum reduction in the
+# criterion. Keep the operator's ruling of 2026-10-24: comment volume stays high-priority work and never blocks a change. Whether a file that no longer shrinks is
+# finished is the operator's choice.
+# Distinct from P96 (a task the operator declined is filed again): here the last task merged. Distinct from P83 (one edge is filed again per head) and P118 (one
+# remark gets many ids): there the repeats are copies of one request, here each is a new request with less to gain.
+# The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its identifier is a proposed name, so a remedy
+# shipped under another name must update this record.
+id: P120
+title: 'A comment-shortening task is filed again for the same file as soon as the last one merges, whatever that one achieved'
+status: open
+falsifier: 'grep: commentsAfterLastCompression in src/lib/comment-compression.ts'
+source: 'R178 mint; W1-T20626 #26156 and W1-T20751 #26269'

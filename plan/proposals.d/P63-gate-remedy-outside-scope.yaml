@@ -12,6 +12,7 @@
 # repair ask for every refused source file at once, which saves rounds but not the first refusal. Git holds the tasks:
 # `git show ba0dc522c7:plan/proposals.d/P63-gate-remedy-outside-scope.yaml`.
 # R177: W1-T18377 (#26230) waited for a scope amendment for one test file, and merged once it landed.
+# W1-T11755 (#26178)'s two declared test files import test/helpers/triage-proof-needle.ts.
 id: P63
 title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open
