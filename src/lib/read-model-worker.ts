@@ -2794,6 +2794,7 @@ export interface ReadModelViewsData {
   tickMs: number;
   /** The projector's lease holder: bodies are written under it, so a write still fences on the lease. */
   holder: string;
+  /** The projector's escalation destination for comparisons that stop counting. */
   escalationRepository?: string;
   registry?: ReadModelWorkerData["registry"];
   /** A module URL whose default export lists views built beside the built-in ones. */
@@ -2839,7 +2840,7 @@ export function runReadModelViewWorker(
   const post = (m: ReadModelWorkerMessage): void => port.postMessage(m);
   const log = readModelWorkerLog(post, true, data.lane);
   const [owner, repo] = data.escalationRepository?.split("/") ?? [];
-  const escalation = owner && repo ? { issues: ghIssueGateway(owner, repo), ledgerPath: join(data.stateDir, LEDGER_FILENAME), runId: READ_MODEL_WORKER_KIND } : undefined;
+  const escalation = owner && repo ? { issues: ghIssueGateway(owner, repo), ledgerPath: join(data.stateDir, LEDGER_FILENAME), runId: READ_MODEL_WORKER_KIND, clock } : undefined;
   setLedgerMemoRetentionContext({ thread: "views", ...(data.lane ? { lane: data.lane } : {}), log, instances: data.instances });
   let ticker: ReadModelTicker | undefined;
   let timer: NodeJS.Timeout | undefined;

@@ -1157,10 +1157,12 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
         const episode = state.held ??= { sinceMs: now, skipped: 0, reported: false };
         episode.skipped++;
         summarize(view, state, now, { skipped: true });
-        const report = !episode.reported && now - episode.sinceMs >= VIEW_SHADOW_HELD_MS;
-        const saved = report ? { ...state, held: { ...episode, reported: true } } : state;
-        persist(stateKey, saved, { reset: false });
-        if (report) {
+        if (episode.reported || now - episode.sinceMs < VIEW_SHADOW_HELD_MS) {
+          persist(stateKey, state, { reset: false });
+        } else {
+          // Leave the live episode eligible to report if the counter transaction fails.
+          const saved = { ...state, held: { ...episode, reported: true } };
+          persist(stateKey, saved, { reset: false });
           states.set(stateKey, saved);
           const alert = { view, sinceMs: episode.sinceMs, skipped: episode.skipped, reason: unready };
           opts.log("view.shadow_held", alert);
@@ -1171,13 +1173,14 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
       let populationChanged = false;
       if (population && (!state.population || !samePopulation(state.population, population))) {
         const previous = state.population;
-        retireKeys(qualifiedStateKey(view, required), state, now, true);
+        retireKeys(stateKey, state, now, true);
         if (previous || state.samples > 0 || (state.streakKeys?.length ?? 0) > 0) {
           const digest = createHash("sha256").update(JSON.stringify([previous, state.streakSamples, state.streakKeys])).digest("hex");
           const archiveGeneration = `${required}:retired:${digest}`, archiveKey = qualifiedStateKey(view, archiveGeneration);
-          const archive = structuredClone({ ...state, view, qualificationGeneration: archiveGeneration });
+          const { held: _held, ...evidence } = state;
+          const archive = structuredClone({ ...evidence, view, qualificationGeneration: archiveGeneration });
           try { persist(archiveKey, archive, { reset: true, replace: archive.streakKeys ?? [] }); }
-          catch (error) { persistenceFailed.add(qualifiedStateKey(view, required)); throw error; }
+          catch (error) { persistenceFailed.add(stateKey); throw error; }
           states.set(archiveKey, archive);
         }
         const old = new Map(previous?.pages.map(page => [page.logicalKey, page]) ?? []);
