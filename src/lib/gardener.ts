@@ -76,8 +76,9 @@ export interface GardenState<C extends string> {
   refusedActions?: Record<string, RefusedGardenAction>;
   /** W1-T14640: the actions of a refused landing of several, not yet told apart: the next drafts bisect them. */
   refusedSuspects?: { keys: string[]; at: string };
-  /** W1-T20797: the last dropped set, used to fingerprint held refusals and stop unchanged passes from drafting again. */
-  lastDropped?: string[];
+  /** W1-T20797: the last pass found only refused `actions`. While they stay refused and the inventory is the same, a pass
+   *  could only drop them again, so it is not run. `lastPass` stays unset: that work is not done. */
+  heldRefusals?: { fingerprint: string; actions: string[] };
   /** W1-T20367: since when each class has had something to do and landed nothing ({@link gardenTrialDue}). */
   idleSince?: Partial<Record<C, string>>;
   /** W1-T12221: the last land's files wait for the shared landing PR of task files. No class acts while they
@@ -1173,6 +1174,8 @@ function gardenStateFault(parsed: unknown): string | undefined {
     (r.path !== undefined && typeof r.path !== "string") || (r.digest !== undefined && typeof r.digest !== "string")))) return "`refusedActions` is malformed";
   const suspects = parsed.refusedSuspects;
   if (suspects !== undefined && (!isRecord(suspects) || !Array.isArray(suspects.keys) || suspects.keys.some((k) => typeof k !== "string") || typeof suspects.at !== "string")) return "`refusedSuspects` is malformed";
+  const held = parsed.heldRefusals;
+  if (held !== undefined && (!isRecord(held) || typeof held.fingerprint !== "string" || !Array.isArray(held.actions) || held.actions.some((k) => typeof k !== "string"))) return "`heldRefusals` is malformed";
   if (foldedEffects !== undefined && (!Array.isArray(foldedEffects) || foldedEffects.some((id) => typeof id !== "string"))) return "`foldedEffects` is not a list of ids";
   if (foldedLegacyEffects !== undefined && (!Array.isArray(foldedLegacyEffects) || foldedLegacyEffects.some((id) => typeof id !== "string"))) return "`foldedLegacyEffects` is not a list of ids";
   if (foldedEffectThrough !== undefined && (!Number.isSafeInteger(foldedEffectThrough) || (foldedEffectThrough as number) < 0)) return "`foldedEffectThrough` is not a sequence";
@@ -1778,10 +1781,9 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   }
   if (failure !== undefined) rmSync(failurePath, { force: true });
   const fingerprint = spec.fingerprint(inventory);
-  // A refusal can leave this garden with no action to draft. Its task-specific fingerprint may
-  // intentionally omit record fields, so include the parsed inventory shape for this held set.
-  // This lets a refiled record invalidate the quiet pass even when its id and count are unchanged.
-  const heldRefusalFingerprint = (base: string) => `${base}:held:${JSON.stringify(inventory)}`;
+  // W1-T20797: a spec's fingerprint may leave out record fields, so a held set is matched on the whole inventory: a record
+  // refiled under its old id then ends the quiet.
+  const heldRefusalFingerprint = () => `${fingerprint}:held:${createHash("sha256").update(JSON.stringify(inventory)).digest("hex")}`;
   if (state.pending) {
     const held = state.pending;
     const recordedAt = state.pendingRecordedAt;
@@ -1815,10 +1817,15 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
       }
     }
   }
-  const trusted = state.pending !== undefined || state.waiting !== undefined || state.lastPass?.landed !== undefined ||
-    (state.lastDropped?.length ?? 0) > 0 || !spec.unfinished?.(inventory);
-  const repeatFingerprint = (state.lastDropped?.length ?? 0) > 0 ? heldRefusalFingerprint(fingerprint) : fingerprint;
-  if (state.lastPass?.fingerprint === repeatFingerprint && trusted && trial === undefined) {
+  const trusted = state.pending !== undefined || state.waiting !== undefined || state.lastPass?.landed !== undefined || !spec.unfinished?.(inventory);
+  // W1-T20797: a refusal ends when its shard's bytes change or its retry falls due, which the inventory need not show. One
+  // with no shard is matched on its action, which the inventory does show.
+  const stillRefused = (key: string): boolean => {
+    const r = state.refusedActions?.[key];
+    return r !== undefined && (r.path === undefined || refusalHolds(r, undefined, deps.repoRoot, clock.now()));
+  };
+  const heldBack = state.heldRefusals !== undefined && state.heldRefusals.actions.every(stillRefused) && state.heldRefusals.fingerprint === heldRefusalFingerprint();
+  if (((state.lastPass?.fingerprint === fingerprint && trusted) || heldBack) && trial === undefined) {
     writeAtomic(statePath, JSON.stringify({ ...state, lastCheap: cheap }, null, 2) + "\n");
     return { ran: false };
   }
@@ -1871,14 +1878,7 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   const draft = gardenDraft(plan, state, deps.repoRoot, clock.now());
   const drafted = draft.plan;
   const dropped = [...skippedRefusals, ...draft.dropped];
-  // W1-T20797: record every real drop. When refusals leave no draft to act on, remember this inventory fingerprint so
-  // the same refused set is not re-dropped on every poll; changed inventory takes the normal draft path again.
-  const lastDropped = state.lastDropped;
   if (dropped.length > 0) deps.log(`${spec.name}.garden_refused_actions_dropped`, { actions: dropped });
-  if (JSON.stringify(lastDropped ?? []) !== JSON.stringify(dropped)) {
-    state = { ...state, lastDropped: dropped.length > 0 ? dropped : undefined };
-    writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");
-  }
   if (draft.bisecting) deps.log(`${spec.name}.garden_refusal_bisected`, { suspects: state.refusedSuspects!.keys, drafted: drafted.actions.map(gardenActionKey) });
   const scorecard = spec.scorecard(inventory, drafted);
   const acting = drafted.acting[0];
@@ -2032,11 +2032,12 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   const pending = prUrl && acting !== undefined ? { prUrl, actionClass: acting, baseline: baseline(acting), ...(targets.length ? { targets } : {}) } : state.pending;
   const pendingRecordedAt = prUrl && acting !== undefined ? (judgedByDecision(spec, acting) ? clock.iso() : undefined) : state.pendingRecordedAt;
   // W1-T14640: a pass that left a refused action out has not done its work: a change to that shard is read again.
-  const lastPass = prUrl ? { fingerprint, landed: prUrl } :
-    (dropped.length > 0 && drafted.actions.length > 0) || preflightRefused.length > 0 ? undefined :
-      { fingerprint: dropped.length > 0 ? heldRefusalFingerprint(fingerprint) : fingerprint };
+  const lastPass = prUrl ? { fingerprint, landed: prUrl } : dropped.length > 0 || preflightRefused.length > 0 ? undefined : { fingerprint };
+  // W1-T20797: only when every candidate was dropped; one that merely lost its draw, or is switched off, may act next time.
+  const allDropped = dropped.length > 0 && seen !== undefined && seen.every((a) => dropped.includes(gardenActionKey(a)));
+  const heldRefusals = allDropped ? { fingerprint: heldRefusalFingerprint(), actions: dropped } : undefined;
   const idleSince = seen === undefined ? state.idleSince : idleAfter(state, seen, prUrl || waiting ? acting : undefined, trial, clock.iso());
-  writeAtomic(statePath, JSON.stringify({ ...state, idleSince, pending, pendingRecordedAt, waiting: waitingNow, lastCheap: cheap, lastPass, filingFailures: undefined }, null, 2) + "\n");
+  writeAtomic(statePath, JSON.stringify({ ...state, idleSince, pending, pendingRecordedAt, waiting: waitingNow, lastCheap: cheap, lastPass, heldRefusals, filingFailures: undefined }, null, 2) + "\n");
   return { ran: true, plan: drafted, prUrl, scorecard };
 }
 
