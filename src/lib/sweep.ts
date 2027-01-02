@@ -201,8 +201,8 @@ import {
   type IncrementalUnionPass, type LedgerCorpusEntry, type LedgerGrepFsDeps, type LedgerRotationMemo, type LedgerRotationRecords, type LedgerUnionRecordRead,
 } from "./ledger-union.js";
 import {
-  isMergedLedgerRow, isOutsideRunStop, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, REVIEW_PROVIDER_SEED_STEP, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_OUTCOME_STEP, RISK_STOP_OVERDUE_STEP,
-  riskStopFindings,
+  isMergedLedgerRow, isOutsideRunStop, mergedPrListKeys, OPENED_OUTSIDE_A_RUN, PR_TERMINAL_STEP, prUrlKey, REVIEW_PROVIDER_SEED_STEP, RISK_RECORD_WINDOW_MS, RISK_RECORDED_STEP, RISK_STOP_CHECKED_STEP, RISK_STOP_DROP_STEP, RISK_STOP_OUTCOME_STEP, RISK_STOP_OVERDUE_STEP,
+  riskStopFindings, stepEndsAtMerge, SWEEP_MERGED_PRS_STEP,
 } from "./ledger-carry.js";
 import type { SecondOpinionPorts, StandingRiskStop } from "./risk-stop-second-opinion.js";
 import type { MergedRiskStop } from "./risk-stop-check.js";
@@ -32312,6 +32312,7 @@ async function runSweepPinned(
   // W1-T7734: entries acting on a view read DURING this pass, and when each read happened.
   const rederivedIndices = new Set<number>();
   const freshReadAtMs = new Map<number, number>();
+  const staleSnapshotReasons = new Map<number, string>();
   const snapshotBaseMs = deps.snapshotPublishedAtMs ?? now;
   const passClockMs = (): number => (deps.now ? deps.now() : systemClock.now());
   const snapshotAgeMs = (index: number): number => Math.max(0, passClockMs() - (freshReadAtMs.get(index) ?? snapshotBaseMs));
@@ -32418,7 +32419,7 @@ async function runSweepPinned(
         : reason) + (policyCause ? `; ${policyCause}` : "") + (refusedMergeState && mainTipSha !== undefined
           ? ` — mergeability unread this pass; last known "${refusedMergeState.state}" for head ${pr.headSha.slice(0, 7)} ` +
             `was read against main ${refusedMergeState.mainSha?.slice(0, 7) ?? "(unrecorded)"}, and main is now ${mainTipSha.slice(0, 7)}, so it is not inherited (W1-T11166)`
-          : "");
+          : "") + (staleSnapshotReasons.has(index) ? ` — ${staleSnapshotReasons.get(index)}` : "");
     if (dispatchHold !== undefined) extraDisposedFields = { ...extraDisposedFields, ...dispatchHold.fields };
     const blocker: PrBlocker = incidentHeldPrs.has(pr.prNumber) ? "awaiting-ci" : infrastructureBlockerByPr.get(pr.prNumber) ??
       finalBlocker(ruleBlockerByIndex.get(index)!, {
@@ -32682,6 +32683,13 @@ async function runSweepPinned(
   let lightConflictActed = 0;
   let lightConflictDeferred = 0;
   const rederivedPrs = new Set<number>();
+  const requeueFreshView = (index: number, fresh: OpenPrView, disposition: Disposition, walkStep: number): void => {
+    byDisposition[disposition]--;
+    openPrs[index] = fresh;
+    rederivedIndices.add(index);
+    freshReadAtMs.set(index, passClockMs());
+    walkOrder.splice(walkStep + 1, 0, index);
+  };
   const admissionFinalizations: Array<() => Promise<void>> = [];
   let walkEndedAt: number | undefined;
   /** W1-T19179 — the stops an operator's own arm released during this pass, which `ledgerLines` does not show yet. */
@@ -34731,6 +34739,29 @@ async function runSweepPinned(
         // pass. Forcing `alreadyDone` true, rather than adding a no-op case to the action switch,
         // keeps `acted` false unconditionally, so a wait is re-derived and re-ledgered every pass.
         alreadyDone = true;
+        if (ruleBlockerByIndex.get(prIndex) === "security-unknown-hold" && codeqlConfigurationWarningWait(pr) &&
+            !deps.dryRun && deps.rereadPrAtAct && !rederivedPrs.has(pr.prNumber) && !rederivedIndices.has(prIndex)) {
+          rederivedPrs.add(pr.prNumber);
+          let fresh: OpenPrView | undefined;
+          try {
+            const reread = await deps.rereadPrAtAct(pr);
+            if (reread === undefined) {
+              reason += " — the single-PR re-read found the PR no longer open; holding on the snapshot";
+            } else if (reread.headSha !== pr.headSha) {
+              reason += ` — the single-PR re-read answered head ${reread.headSha.slice(0, 8)}, not ${pr.headSha.slice(0, 8)}; holding on the snapshot`;
+            } else if (!codeqlConfigurationWarningWait(reread)) {
+              fresh = reread;
+            }
+          } catch (caught) {
+            const error = String((caught as Error)?.message ?? caught);
+            reason += ` — the single-PR re-read failed (${error}); holding on the snapshot`;
+          }
+          if (fresh !== undefined) {
+            staleSnapshotReasons.set(prIndex, "stale snapshot read security-merge-policy unknown: codeql-configuration-not-found; the same-head re-read cleared that wait");
+            requeueFreshView(prIndex, fresh, disposition, walkStep);
+            continue;
+          }
+        }
         // W1-T1116 — the fourth silent guard. Forcing `alreadyDone` true is BY DESIGN, since there
         // is no refusal to distinguish, but the row still read `acted:false` with nothing saying why. `reason` already narrates what is being waited on, reused verbatim.
         // W1-T13470: a full pass observes a configuration-not-found wait; it still acts on nothing the arms own.
@@ -34988,11 +35019,7 @@ async function runSweepPinned(
             }
             if (fresh !== undefined) {
               appendLine(deps.ledgerPath, { ...movedRow, rederived: true, reread_head_sha: fresh.headSha });
-              byDisposition[disposition]--;
-              openPrs[prIndex] = fresh;
-              rederivedIndices.add(prIndex);
-              freshReadAtMs.set(prIndex, passClockMs());
-              walkOrder.splice(walkStep + 1, 0, prIndex);
+              requeueFreshView(prIndex, fresh, disposition, walkStep);
               continue;
             }
             acted = false;
@@ -43469,6 +43496,10 @@ interface PrTerminalLiveCursor {
   /** W1-T19073 — the newest stop per PR, whoever opened it, and the PRs whose stop has its label. */
   riskFindings: Map<string, Pick<MergedRiskStop, "headSha" | "findings" | "inputDigest">>;
   riskChecked: Set<string>;
+  /** W1-T20684 — the PRs (key, or number for a row with no url) named by a row that a merge ends, and those the newest list
+   *  per repository says have merged. */
+  spentNamed: Set<string | number>;
+  listedMerged: Map<string, ReadonlySet<string>>;
 }
 
 const terminalLiveCursors = new Map<string, PrTerminalLiveCursor>();
@@ -43476,7 +43507,7 @@ const terminalLiveCursors = new Map<string, PrTerminalLiveCursor>();
 function newPrTerminalLiveCursor(identity = ""): PrTerminalLiveCursor {
   return { identity, offset: 0, pending: Buffer.alloc(0), named: new Map(), seq: 0, namedSeq: new Map(), namedTs: new Map(), terminalSeq: new Map(), terminalState: new Map(),
     riskStops: new Map(), riskStopSettled: new Set(), riskRuled: new Set(),
-    riskFindings: new Map(), riskChecked: new Set() };
+    riskFindings: new Map(), riskChecked: new Set(), spentNamed: new Set(), listedMerged: new Map() };
 }
 
 function collectPrTerminalKeys(cursor: PrTerminalLiveCursor, rows: Iterable<Record<string, unknown>>): void {
@@ -43484,7 +43515,9 @@ function collectPrTerminalKeys(cursor: PrTerminalLiveCursor, rows: Iterable<Reco
     if (row.step === RISK_STOP_OUTCOME_STEP) cursor.riskStopSettled.add(String(row.pull_request));
     // W1-T19179: a stop the second model lifted is checked on main too, so a wrong lift shows up as a disagreement of two labels.
     if (row.step === RISK_STOP_CHECKED_STEP && row.decided_by !== "second_opinion") cursor.riskChecked.add(String(row.pull_request));
+    if (row.step === SWEEP_MERGED_PRS_STEP) cursor.listedMerged.set(String(row.repo), new Set(mergedPrListKeys(row)));
     const key = prUrlKey(row.pr_url);
+    if (stepEndsAtMerge(String(row.step))) cursor.spentNamed.add(key ?? Number(row.pr_number));
     if (key === undefined) continue;
     if (row.step === "risk_judge.decision" || row.step === RISK_RECORDED_STEP) cursor.riskRuled.add(`${key}@${String(row.head_sha)}`);
     const findings = riskStopFindings(row);
@@ -43675,6 +43708,25 @@ export function mergedRiskStops(closed: Iterable<ClosedPrFact>, ledgerPath: stri
 const recordedRulingPool = handedOffHeadJudgmentPool({ limit: 1 });
 const authorsRead = new Map<string, string>();
 
+/** W1-T20684 — a PR's end row leaves the live file by its step's count, within a day. A row about the merged PR that is carried
+ *  longer, or whose step joined `MERGED_PR_SPENT_STEPS` later, then had nothing left to end it. Name those PRs in one row per
+ *  repository, and only when the newest such row misses one: the next rotation ends their rows, and the list is not needed again. */
+function logMergedPrsStillNamed(cursor: PrTerminalLiveCursor, merged: Iterable<string>, deps: Pick<SweepDeps, "ledgerPath" | "runId" | "appendLine">): void {
+  const byRepo = new Map<string, string[]>();
+  for (const key of merged) {
+    const repo = key.slice(0, key.lastIndexOf("#"));
+    if (!cursor.spentNamed.has(key) && !cursor.spentNamed.has(Number(key.slice(repo.length + 1)))) continue;
+    byRepo.set(repo, [...(byRepo.get(repo) ?? []), key]);
+  }
+  for (const [repo, keys] of byRepo) {
+    const listed = cursor.listedMerged.get(repo);
+    if (listed !== undefined && keys.every((key) => listed.has(key))) continue;
+    (deps.appendLine ?? appendLedger)(deps.ledgerPath, { run_id: deps.runId, task_id: "SWEEP", step: SWEEP_MERGED_PRS_STEP, repo,
+      merged: keys.map((key) => Number(key.slice(repo.length + 1))).sort((a, b) => a - b) });
+    cursor.listedMerged.set(repo, new Set(keys));
+  }
+}
+
 /** THE TERMINAL-ROW RUNG: each PR the live file names that `lookup` reports closed and with no `pr.terminal` row gets exactly one. Dedup reads the live file then
  * archives, comparing POSITIONS not presence (W1-T5759): a CLOSED row is superseded by a later named row, so a reopen-then-close gets a new one. A fact naming another
  * PR is ignored; an unopened archive is counted as `union_unread`. */
@@ -43706,6 +43758,7 @@ export function runPrTerminalReconcile(
   }
   const archived = needsArchives ? terminalKeysInArchives(deps.ledgerPath, actionable) : undefined;
   let appended = 0;
+  const mergedBefore: string[] = [];
   for (const fact of pending) {
     const key = prUrlKey(fact.prUrl)!;
     if (deps.dryRun) continue;
@@ -43715,6 +43768,7 @@ export function runPrTerminalReconcile(
       const archivedFact = archived?.keys.get(key);
       if (archivedFact && (archivedFact.state === "merged" || !((cursor.namedTs.get(key) ?? "") > archivedFact.ts))) {
         terminalUnionScans.delete(terminalMemoKey(deps.ledgerPath, key));
+        if (archivedFact.state === "merged") mergedBefore.push(key);
         continue;
       }
     }
@@ -43734,6 +43788,7 @@ export function runPrTerminalReconcile(
     terminalUnionScans.delete(terminalMemoKey(deps.ledgerPath, key));
     appended++;
   }
+  logMergedPrsStillNamed(cursor, mergedBefore, deps);
   return { named: named.size, appended, unionRead: archived !== undefined };
 }
 

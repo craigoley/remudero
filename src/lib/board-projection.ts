@@ -952,7 +952,7 @@ interface BoardFold {
 export function boardFoldCode(): string {
   const parts: unknown[] = [
     createBoardProjection, boardDirtForRow, withoutUnreadFields, readerRow, boardRowFields, internRowStrings, ordCompare, taskKey, prKey, runKey, isHold, isMerge, actedHold, liveRunSpend,
-    windowRules, windowStartOf, currentWindowStart, digestWith, workerEntry, activityEntry, runWorkerRow, utcDayWindowMs, utcWeekWindowMs, setOwnProperty,
+    windowRules, windowStartOf, currentWindowStart, digestWith, workerEntry, activityEntry, runWorkerRow, utcDayWindowMs, utcWeekWindowMs, watchBoardFacts, setOwnProperty,
     HOLD_ENGAGED, HOLD_RELEASED, BOARD_RUN_ACTIVITY_STEP, WORKER_ACTIVITY_STAND_IN_STEP, BOARD_INTERN_MAX_CHARS, BOARD_PROJECTION_VERSION, ALL_RULES, DIGEST_MOD, PLAN_ONLY_REVIEW_MARKER_STEP,
     [...RUN_SPEND_STEPS], [...PLAN_ONLY_STEPS], [...BOARD_CROSS_TASK_STEPS], [...BOARD_UNREAD_STEPS], [...BOARD_ROW_UNREAD_FIELDS], [...BOARD_ROW_PROBE_FIELDS], FIELDS_OF_EVERY_STEP, BOARD_ROW_PASSING_READS,
     ...BOARD_ROW_RETENTION.flatMap((rule) => [rule.reader, rule.steps, rule.fields, rule.kind, rule.window ?? "", rule.key]),
@@ -1678,13 +1678,26 @@ export function createBoardProjection(opts: BoardProjectionOptions): BoardProjec
     touched();
   }
 
-  function ingestCurrent(limit: number, deadline = Number.POSITIVE_INFINITY): { fresh: number; caughtUp: boolean } {
-    const result = ingest(limit, deadline);
+  let rebuildReplay: { feedThrough: number; revision: number } | undefined;
+
+  function ingestCurrent(limit: number, deadline?: number): { fresh: number; caughtUp: boolean } {
+    const result = ingest(limit, deadline, rebuildReplay?.feedThrough);
     if (!result.caughtUp) return result;
     const { count, high } = factState();
-    if (!resetNeeded && count === factCount && high >= lastSeq) return result;
+    if (!resetNeeded && count === factCount && high >= lastSeq
+      && (!rebuildReplay || watchBoardFacts(db, lease!) === rebuildReplay.revision)) {
+      rebuildReplay = undefined;
+      return result;
+    }
     if (!resetNeeded) stepReads.resets[high < lastSeq ? "behind" : "deleted"]++;
-    let feedThrough = lastSeq;
+    let feedThrough = Math.max(rebuildReplay?.feedThrough ?? 0, lastSeq);
+    if (rowsDuringRebuild !== undefined && deadline !== undefined) {
+      // The detecting scan used this update's budget. Keep the published board and restart from zero next time.
+      rebuildReplay = { feedThrough, revision: watchBoardFacts(db, lease!) };
+      resetFold();
+      return { fresh: result.fresh, caughtUp: false };
+    }
+    rebuildReplay = undefined;
     for (let attempt = 0; attempt < 2; attempt++) {
       const generation = db.meta("generation");
       resetFold();

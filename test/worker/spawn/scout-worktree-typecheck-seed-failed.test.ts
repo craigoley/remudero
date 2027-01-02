@@ -172,3 +172,145 @@ test("W1-T20157: the symptom is still recorded when its failure occurs", async (
     });
   }
 });
+
+function seedRetirementFixture(t: TestContext, whole: string | undefined) {
+  const install = gitRepo({ scope: t, kind: "seed-retirement-install" });
+  const managed = gitRepo({ scope: t, cloneFrom: install.dir, kind: "seed-retirement-managed" });
+  mkdirSync(join(install.dir, "node_modules"));
+  symlinkSync(join(REPO_ROOT, "node_modules", "typescript"), join(install.dir, "node_modules", "typescript"));
+  symlinkSync(join(install.dir, "node_modules"), join(managed.dir, "node_modules"));
+  const version = installedTypescriptVersion(install.dir);
+  assert.ok(version);
+  const donor = join(install.dir, ".git", TYPECHECK_BUILDINFO_NAME);
+  if (whole === undefined) mkdirSync(donor);
+  else writeFileSync(donor, whole);
+  utimesSync(donor, 1, 1);
+  const parts = ["rmd-typecheck.1of2.tsbuildinfo", "rmd-typecheck.2of2.tsbuildinfo"].map((name, i) => {
+    const source = join(install.dir, ".git", name);
+    writeFileSync(source, JSON.stringify({ version, fileNames: [`../src/part${i}.ts`], fileInfos: ["hash"] }));
+    utimesSync(source, 2, 2);
+    return { source, target: join(managed.dir, ".git", name) };
+  });
+
+  function cut(lane = "lane") {
+    const failures: Array<Record<string, unknown>> = [];
+    worktreeAdd(managed.dir, join(managed.dir, lane), `run-seed-retirement-${lane}`, "origin/main", {
+      warn: () => {},
+      log: (step, extra) => { if (step === "worktree.typecheck_seed_failed" && extra) failures.push(extra); },
+    });
+    return failures;
+  }
+  return { donor, donorRoot: install.dir, parts, version, cut };
+}
+
+function denySeedRetirement(t: TestContext, donor: string, onAttempt?: () => void) {
+  const rename = fs.renameSync;
+  const mock = t.mock.method(fs, "renameSync", (from: fs.PathLike, to: fs.PathLike) => {
+    if (from === donor) {
+      onAttempt?.();
+      throw Object.assign(new Error("retirement denied"), { code: "EACCES" });
+    }
+    return rename(from, to);
+  });
+  syncBuiltinESMExports();
+  t.after(() => { mock.mock.restore(); syncBuiltinESMExports(); });
+}
+
+const staleWhole = JSON.stringify({ version: "0.0.1", fileNames: ["../src/a.ts"], fileInfos: ["old-hash"] });
+
+test("W1-T20659 criterion 1: an unwritable retirement row carries the donor observation", (t) => {
+  const { cut, donor, donorRoot, parts, version } = seedRetirementFixture(t, staleWhole);
+  denySeedRetirement(t, donor, () => {
+    // A part can be replaced after refresh. The row must keep the earlier diagnostic.
+    writeFileSync(parts[0]!.source, staleWhole);
+  });
+
+  const failures = cut();
+  assert.equal(failures.length, 2);
+  const [observed, retirement] = failures;
+  assert.equal(observed?.outcome, "mismatch");
+  assert.equal(retirement?.outcome, "unwritable");
+  assert.equal(retirement?.operation, "retire-superseded-whole");
+  assert.match(String(retirement?.error), /retirement denied/);
+  const donors = [
+    { path: donor, donorVersion: "0.0.1", reason: "version-mismatch" },
+    ...parts.map(({ source }) => ({ path: source, donorVersion: version, reason: "compatible" })),
+  ];
+  for (const row of failures) {
+    assert.equal(row.compilerVersion, version);
+    assert.equal(row.donorRoot, donorRoot);
+    assert.deepEqual(row.donors, donors);
+  }
+});
+
+test("W1-T20659 criterion 2: only a superseded whole-check donor is retired", async (t) => {
+  for (const condition of [
+    "complete", "current-whole", "missing-part", "older-parts", "failed-publication", "failed-retirement",
+  ] as const) {
+    await t.test(condition, (t) => {
+      const whole = condition === "current-whole"
+        ? JSON.stringify({ ...JSON.parse(staleWhole), version: installedTypescriptVersion(REPO_ROOT) })
+        : staleWhole;
+      const { cut, donor, parts, version } = seedRetirementFixture(t, whole);
+      if (condition === "missing-part") rmSync(parts[1]!.source);
+      if (condition === "older-parts") utimesSync(donor, 3, 3);
+      if (condition === "failed-publication") mkdirSync(parts[0]!.target);
+      if (condition === "failed-retirement") denySeedRetirement(t, donor);
+
+      const failures = cut();
+      const outcomes = failures.map((row) => row.outcome);
+      if (condition === "failed-retirement") {
+        assert.deepEqual(outcomes, ["mismatch", "unwritable"]);
+        assert.equal(failures[1]?.operation, "retire-superseded-whole");
+        assert.deepEqual(failures[1]?.donors, failures[0]?.donors, "the failed retirement identifies the retained donor");
+      } else {
+        assert.deepEqual(outcomes, condition === "current-whole" ? [] : ["mismatch"]);
+      }
+      if (condition === "complete") {
+        assert.equal(existsSync(donor), false);
+        for (const { source, target } of parts) {
+          assert.ok(hasUsableTypecheckBuildInfo(source, version));
+          assert.ok(hasUsableTypecheckBuildInfo(target, version));
+        }
+      } else {
+        assert.equal(readFileSync(donor, "utf8"), whole);
+      }
+    });
+  }
+});
+
+test("W1-T20659 criterion 3: unwritable and invalid donors keep their recorded rows and stay on disk", async (t) => {
+  for (const [reason, whole] of [
+    ["version-mismatch", staleWhole], ["invalid-json", "{"], ["invalid-object", "null"],
+    ["missing-version", "{}"], ["unreadable", undefined],
+  ] as const) {
+    await t.test(reason, (t) => {
+      const { cut, donor, donorRoot, parts, version } = seedRetirementFixture(t, whole);
+      const denied = reason === "version-mismatch";
+      if (denied) denySeedRetirement(t, donor);
+
+      for (const lane of ["first", "second"]) {
+        const failures = cut(lane);
+        assert.deepEqual(failures.map((row) => row.outcome),
+          denied ? ["mismatch", "unwritable"] : [reason === "unreadable" ? "unwritable" : "mismatch"]);
+        if (denied) assert.equal(failures[1]?.operation, "retire-superseded-whole");
+        const donors = [
+          { path: donor, donorVersion: denied ? "0.0.1" : null, reason },
+          ...parts.map(({ source }) => ({ path: source, donorVersion: version, reason: "compatible" })),
+        ];
+        for (const row of failures) {
+          assert.equal(row.compilerVersion, version);
+          assert.equal(row.donorRoot, donorRoot);
+          const observed = row.donors as Array<Record<string, unknown>>;
+          assert.ok(Array.isArray(observed));
+          assert.deepEqual(observed.map(({ path, donorVersion, reason }) => ({ path, donorVersion, reason })), donors);
+          if (reason === "invalid-json") assert.match(String(observed[0]?.error), /SyntaxError/);
+          if (reason === "unreadable") assert.match(String(observed[0]?.error), /EISDIR/);
+        }
+        if (whole === undefined) assert.ok(fs.statSync(donor).isDirectory());
+        else assert.equal(readFileSync(donor, "utf8"), whole);
+        for (const { target } of parts) assert.ok(hasUsableTypecheckBuildInfo(target, version));
+      }
+    });
+  }
+});

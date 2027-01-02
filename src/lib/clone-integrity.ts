@@ -237,17 +237,24 @@ export async function cloneIntegrityPreflight(dir: string, deps: IntegrityScanOp
   const git = deps.runGit ?? runGit;
   const scan = await git(dir, FSCK, FSCK_BUDGET_MS);
   const objects = missingObjects(scan);
-  if (scan.code === 0 && !scan.stderr.trim() && !scan.stdout.trim()) return { kind: "clean" };
-  if (scan.code >= 0 && await arrivedDuringScan(git, dir, scan, objects)) return { kind: "clean" };
-  if (scan.code < 0 || objects.length === 0) return { kind: "unreadable", reason: gitWords(scan) };
+  const clean = (scan.code === 0 && !scan.stderr.trim() && !scan.stdout.trim())
+    || (scan.code >= 0 && await arrivedDuringScan(git, dir, scan, objects));
+  if (clean && escalations.size === 0) return { kind: "clean" };
+  if (!clean && (scan.code < 0 || objects.length === 0)) return { kind: "unreadable", reason: gitWords(scan) };
 
   const common = await git(dir, ["rev-parse", "--path-format=absolute", "--git-common-dir"], 10_000);
-  if (common.code !== 0) return { kind: "unreadable", reason: gitWords(common) };
+  if (common.code !== 0) return clean ? { kind: "clean" } : { kind: "unreadable", reason: gitWords(common) };
   let store: string;
   try {
     store = await realpath(common.stdout.trim());
   } catch (error) {
+    // A clean scan still stands, but an unresolved store keeps its escalation latch.
+    if (clean) return { kind: "clean" };
     return { kind: "unreadable", reason: `${gitWords(scan)}\n${(error as Error).message}` };
+  }
+  if (clean) {
+    escalations.delete(store);
+    return { kind: "clean" };
   }
   const [refs, registered, claims] = await Promise.all([
     git(dir, ["for-each-ref", "--format=%(objectname) %(refname) %(symref)"], 10_000),
