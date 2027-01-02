@@ -3,9 +3,10 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { INSTANCE_REGISTRY_FIXTURE } from "#test/helpers/registry-fixtures.js";
 
 test("W1-T16422 criterion 1: the registry header and operator guide name the overlay", () => {
-  const registry = readFileSync(join(REPO_ROOT, ".remudero/daemon-instances.yaml"), "utf8");
+  const registry = INSTANCE_REGISTRY_FIXTURE;
   const header = registry.slice(0, registry.indexOf("\ninstances:"));
   assert.ok(header.includes("RMD_INSTANCE_REGISTRY=/etc/remudero/daemon-instances.yaml"));
   for (const field of ["service_user", "max_old_space_mb", "service_name", "watchdog_service_name",

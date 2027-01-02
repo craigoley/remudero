@@ -7,6 +7,7 @@ import { ciDeclarationGaps, resolveProjectPreflight } from "#src/lib/ci-project-
 import { parseTargetProfiles, targetProfileFor } from "#src/lib/target-profiles.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { INSTANCE_REGISTRY_FIXTURE } from "#test/helpers/registry-fixtures.js";
 
 /** Registered instances whose checks do not come from a consumer profile, each with its reason. */
 const NO_CONSUMER_PROFILE: Record<string, string> = {
@@ -74,7 +75,7 @@ function checkout(t: TestContext, repo: string, ci: Record<string, string[]>, sc
 }
 
 test("W1-T18748: every registered product instance has a quality profile", () => {
-  const registry = parse(readFileSync(join(REPO_ROOT, ".remudero/daemon-instances.yaml"), "utf8")) as {
+  const registry = parse(INSTANCE_REGISTRY_FIXTURE) as {
     instances: Record<string, { github_repo: string }>;
   };
   const repos = Object.values(registry.instances).map((row) => row.github_repo);

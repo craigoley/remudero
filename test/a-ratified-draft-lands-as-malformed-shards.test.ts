@@ -3,8 +3,9 @@ import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
+import { registryFixture } from "#test/helpers/registry-fixtures.js";
 
 import {
   fileRatificationDraft,
@@ -65,9 +66,15 @@ function shapeMessages(violations: readonly { check: string; message: string }[]
   return violations.filter((v) => v.check === "shard-shape").map((v) => v.message);
 }
 
-test("#7608's shard is refused by lintDraftedFragment, naming the verify object, the unknown repo and the missing acceptance", () => {
-  // No fourth argument: the default names the repositories from the fleet registry itself.
-  const violations = lintDraftedFragment(MALFORMED, PROPOSAL);
+function knownFixtureNames(t: TestContext): ReadonlySet<string> {
+  const { root } = registryFixture(t);
+  const known = knownPlanRepos(root);
+  assert.ok(known, "the fixture registry and managed list must be readable");
+  return known;
+}
+
+test("#7608's shard is refused by lintDraftedFragment, naming the verify object, the unknown repo and the missing acceptance", (t) => {
+  const violations = lintDraftedFragment(MALFORMED, PROPOSAL, undefined, knownFixtureNames(t));
   const shape = violations.filter((v) => v.check === "shard-shape");
   assert.equal(shape.length, 3, `expected three shard-shape defects, got ${JSON.stringify(violations)}`);
   assert.ok(shape.every((v) => v.severity === "block"), "a drafted shard is new, so every defect must block");
@@ -77,14 +84,15 @@ test("#7608's shard is refused by lintDraftedFragment, naming the verify object,
   assert.match(text, /implement task not at verify: human needs at least one acceptance criterion/);
 });
 
-test("the repositories the plan knows come from the fleet registry and the managed set, never from the plan's own repo values", () => {
-  const known = knownPlanRepos(REPO_ROOT);
-  assert.ok(known, "the checkout's .remudero/daemon-instances.yaml must be readable");
+test("the repositories the plan knows come from the fleet registry and the managed set, never from the plan's own repo values", (t) => {
+  const known = knownFixtureNames(t);
   assert.ok(known.has("remudero"), "the self repo is a registry instance");
   assert.ok(known.has("none"), "`none` is status.ts's no-repo sentinel");
   assert.equal(known.has("master-plan"), false);
   assert.equal(known.has("remudero/master-plan"), false);
-  assert.equal(knownPlanRepos(mkdtempSync(join(tmpdir(), "rmd-no-registry-"))), undefined, "no registry names nothing, so the rule is silent");
+  const empty = mkdtempSync(join(tmpdir(), "rmd-no-registry-"));
+  t.after(() => rmSync(empty, { recursive: true, force: true }));
+  assert.equal(knownPlanRepos(empty), undefined, "no registry names nothing, so the rule is silent");
   const malformedRoot = mkdtempSync(join(tmpdir(), "rmd-bad-registry-"));
   try {
     mkdirSync(join(malformedRoot, ".remudero"));
@@ -95,9 +103,10 @@ test("the repositories the plan knows come from the fleet registry and the manag
   }
 });
 
-test("the canonical draft example still lints clean, with and without a stamp naming its one id", () => {
-  assert.deepEqual(lintDraftedFragment(inboxDraftExampleFragmentYaml(), "P1"), []);
-  assert.deepEqual(lintDraftedFragment(inboxDraftExampleFragmentYaml(), "P1", "- P1 (widget guard) — RATIFIED 2026-09-28 -> NEW-1"), []);
+test("the canonical draft example still lints clean, with and without a stamp naming its one id", (t) => {
+  const known = knownFixtureNames(t);
+  assert.deepEqual(lintDraftedFragment(inboxDraftExampleFragmentYaml(), "P1", undefined, known), []);
+  assert.deepEqual(lintDraftedFragment(inboxDraftExampleFragmentYaml(), "P1", "- P1 (widget guard) — RATIFIED 2026-09-28 -> NEW-1", known), []);
 });
 
 test("a legacy shard already on main keeps its shape defects at WARN — only a new or newly-violating shard blocks", () => {

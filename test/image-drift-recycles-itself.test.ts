@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { deterministicDeployWorth } from "../src/lib/deploy-judge.js";
+import { INSTANCE_REGISTRY_FIXTURE } from "#test/helpers/registry-fixtures.js";
 import {
   decideDeployTrigger,
   IMAGE_BAKED_PATHS,
@@ -114,7 +115,7 @@ test("drift detection and the image build trigger watch at least the same paths"
 });
 
 test("each instance's image comes from its own registry row", () => {
-  const registry = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+  const registry = INSTANCE_REGISTRY_FIXTURE;
   assert.equal(imageRefFor(registry, "/home/craigoleyagent/rmd-state2"), "synthwatcholey0620.azurecr.io/remudero:latest");
   assert.equal(imageRefFor(registry, "/nowhere"), undefined);
 });
@@ -185,7 +186,7 @@ test("real deploy dependency probes recover expired ACR auth without conflating 
   try {
     mkdirSync(join(install, ".remudero"), { recursive: true });
     mkdirSync(join(state, "state"), { recursive: true });
-    const registry = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8")
+    const registry = INSTANCE_REGISTRY_FIXTURE
       .replace("state_dir: /home/craigoleyagent/rmd-state2", `state_dir: ${state}`);
     writeFileSync(join(install, ".remudero", "daemon-instances.yaml"), registry);
     const inspected: string[] = [];

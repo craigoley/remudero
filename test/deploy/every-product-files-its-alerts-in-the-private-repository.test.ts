@@ -1,6 +1,6 @@
 /** W1-T18240 — the shipped registry sends every product's alerts to the private repository, and a product's garden judges only its own. */
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -9,14 +9,16 @@ import {
   escalateAsync, escalationIssueRepositories, ghIssueGatewayAsync, type EscalationDestinationRead,
 } from "#src/lib/escalate.js";
 import { parseInstanceRegistry } from "#src/lib/instance-registry.js";
+import { withInstanceRegistryRuntime } from "#src/lib/instance-registry-selection.js";
 import { productionIssueRevalidationPorts } from "#src/lib/issue-revalidation-garden.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { INSTANCE_REGISTRY_FIXTURE, writeRegistryFixtures } from "#test/helpers/registry-fixtures.js";
 
 const OPS = "craigoley/remudero-ops";
 /** A host whose state directory names no plan destination, as every product's does. */
 const unrouted: EscalationDestinationRead = () => ({ outcome: "unfiled", reason: "none", unrouted: true });
-const shipped = readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8");
+const shipped = INSTANCE_REGISTRY_FIXTURE;
 const products = parseInstanceRegistry(shipped).instances
   .filter((i) => i.live && !["craigoley/remudero", OPS].includes(i.repo));
 
@@ -54,7 +56,7 @@ test("every live product in the shipped registry opens its alert in the private 
 test("the Console and the Inbox read a product's alerts from the private repository and then its own older ones", () => {
   for (const { repo } of products) {
     const [owner, code] = repo.split("/") as [string, string];
-    assert.deepEqual(escalationIssueRepositories(owner, code, unrouted), [OPS, repo]);
+    assert.deepEqual(escalationIssueRepositories(owner, code, unrouted, () => shipped), [OPS, repo]);
   }
 });
 
@@ -69,7 +71,8 @@ test("a product's garden judges only its own alerts in the shared private reposi
   const issue = (number: number, body: string) => ({ number, html_url: `https://github.com/${OPS}/issues/${number}`, title: `alert ${number}`,
     body: `**Task:** TST-${number}\n**Class:** BLOCKED\n${body}`, labels: [], created_at: "2026-12-01T00:00:00Z", updated_at: "2026-12-01T00:00:00Z" });
   const reads: string[] = [];
-  const ports = productionIssueRevalidationPorts({
+  const registry = writeRegistryFixtures(scratch(t));
+  const ports = await withInstanceRegistryRuntime(() => productionIssueRevalidationPorts({
     owner: "craigoley", repo: "wreckterra", stateDir: scratch(t), repoRoot: REPO_ROOT, log: () => {}, managedTarget: true,
     clock: fixedClock(Date.parse("2026-12-23T00:00:00Z")),
     referentVerdicts: async () => new Map(), hasReferent: () => false, judgeText: async () => assert.fail("nothing is judged here"),
@@ -80,7 +83,7 @@ test("a product's garden judges only its own alerts in the shared private reposi
         issue(1, "**Code-Repository:** craigoley/wreckterra"), issue(2, "**Code-Repository:** craigoley/oley-arcade"), issue(3, ""),
       ]);
     },
-  });
+  }), { envPath: registry, instanceName: "wreckterra" });
   assert.deepEqual((await ports.listOpenIssues()).map((i) => i.number), [1], "neither another product's nor the private repository's own");
   assert.ok(reads[0]!.startsWith(`repos/${OPS}/issues?`), reads[0]);
 });
