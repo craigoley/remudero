@@ -14,7 +14,7 @@ import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { age, fixture, git, SCRIPT, type Fixture } from "#test/helpers/host-cleanup-fixture.js";
 
 const GITHUB = "https://github.com/craigoley/remudero.git";
-const SECRET = "ghp_secretvalue0123456789";
+const SECRET = "fixture-not-a-real-value";
 
 interface Rig { fx: Fixture; shim: GhShim; clone: string; origin: string; installed: string }
 
