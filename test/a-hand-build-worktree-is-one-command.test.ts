@@ -310,7 +310,7 @@ test("each donor and link failure is named, never read as a clean miss", () => {
 // listing, and a real bare origin; the origin's own server hooks stage a race, a refused push and a lost origin.
 //
 // INVARIANT a-hand-build-is-published-before-it-is-built: a filed hand worktree exists only with its run branch on
-// origin, or with the operator's explicit --no-claim.
+// origin (a filed id refuses --no-claim, W1-T20538; only `unfiled` stays local).
 
 test("W1-T14307 criterion 1: for a filed id, rmd hand-worktree leaves run-<id>-<epochMs> at the worktree's base sha and refs/rmd-dispatch/<id> on a bare origin", () => {
   const f = fleet();
@@ -380,15 +380,8 @@ test("W1-T14307 criterion 2: a dispatch claim on origin for the id, a second run
   nothingLeft(late, branch);
 });
 
-test("W1-T14307 criterion 3: --no-claim and unfiled cut the worktree with no push, a refused dispatch-claim push keeps the run branch as the claim, and the output says which claim it holds", () => {
+test("W1-T14307 criterion 3: unfiled cuts the worktree with no push, a refused dispatch-claim push keeps the run branch as the claim, and the output says which claim it holds", () => {
   const f = fleet();
-  const skipped = command(["W1-T9", "--parent", f.parent, "--no-claim"], { repoDir: f.core.dir, clock: fixedClock(NOW) });
-  assert.equal(skipped.code, 0, skipped.err);
-  assert.ok(existsSync(join(f.parent, `run-W1-T9-${NOW}`)), "--no-claim still cuts the worktree");
-  assert.match(skipped.out, /claim:  skipped \(--no-claim\) — nothing on origin says this task is held, so the fleet may dispatch it/);
-  assert.equal(originRef(f, `refs/heads/run-W1-T9-${NOW}`), "", "--no-claim pushes no run branch");
-  assert.equal(originRef(f, dispatchClaimRef("W1-T9")), "", "--no-claim takes no dispatch claim");
-
   const unfiled = command(["unfiled", "--parent", f.parent], { repoDir: f.core.dir, clock: fixedClock(NOW + 1) });
   assert.equal(unfiled.code, 0, unfiled.err);
   assert.match(unfiled.out, /claim:  not applicable \(unfiled\)/);
@@ -407,4 +400,29 @@ test("W1-T14307 criterion 3: --no-claim and unfiled cut the worktree with no pus
   const bare = created(createHandWorktree({ repoDir: f.core.dir, taskId: "W1-T6", parent: f.parent, clock: fixedClock(NOW + 4) }));
   assert.match(renderHandWorktree(bare), /dispatch claim not taken \(no dispatch-claim reserver was given\); the run branch alone is the claim/);
   assert.match(originRef(f, `refs/heads/run-W1-T6-${NOW + 4}`), /^[0-9a-f]{40}$/);
+});
+
+test("W1-T20538 criterion 1: a filed hand-worktree refuses --no-claim before creating a worktree", () => {
+  // INVARIANT filed-hand-worktree-requires-claim: a filed id can only be hand-built with its dispatch claim taken.
+  const f = fleet();
+  const r = command(["W1-T9", "--parent", f.parent, "--no-claim"], { repoDir: f.core.dir, clock: fixedClock(NOW) });
+  assert.equal(r.code, 2, r.out);
+  assert.match(r.err, /--no-claim is not allowed for filed task W1-T9/);
+  assert.equal(existsSync(join(f.parent, `run-W1-T9-${NOW}`)), false, "no worktree is cut");
+  assert.equal(f.core.git("branch", "--list", `run-W1-T9-${NOW}`), "", "no local branch is created");
+  assert.equal(originRef(f, `refs/heads/run-W1-T9-${NOW}`), "", "no run branch is pushed");
+  assert.equal(originRef(f, dispatchClaimRef("W1-T9")), "", "no dispatch claim is taken");
+  // POSITIVE CONTROL: without the flag the same call succeeds, so the refusal is the flag's, not the fixture's.
+  const ok = command(["W1-T9", "--parent", f.parent], { repoDir: f.core.dir, clock: fixedClock(NOW) });
+  assert.equal(ok.code, 0, ok.err);
+  assert.match(originRef(f, dispatchClaimRef("W1-T9")), /^[0-9a-f]{40}$/);
+});
+
+test("W1-T20538 criterion 2: an unfiled hand-worktree remains local", () => {
+  const f = fleet();
+  const r = command(["unfiled", "--parent", f.parent, "--no-claim"], { repoDir: f.core.dir, clock: fixedClock(NOW) });
+  assert.equal(r.code, 0, r.err);
+  assert.ok(existsSync(join(f.parent, `run-unfiled-${NOW}`)), "the unfiled worktree is cut");
+  assert.equal(originRef(f, `refs/heads/run-unfiled-${NOW}`), "", "nothing is pushed");
+  assert.equal(spawnSync("git", ["-C", f.origin.dir, "for-each-ref", "refs/rmd-dispatch"], { encoding: "utf8" }).stdout.trim(), "", "no dispatch claim exists");
 });
