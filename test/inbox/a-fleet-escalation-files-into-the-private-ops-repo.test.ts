@@ -8,7 +8,9 @@
  */
 import { confirmPrivateRepositories } from "#test/helpers/private-escalation-route.js";
 import assert from "node:assert/strict";
+import childProcess from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { syncBuiltinESMExports } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -140,6 +142,35 @@ function withHostHome<T>(t: TestContext, destination: Record<string, unknown> | 
     if (explicit !== undefined) process.env[ESCALATION_REPOSITORY_ENV] = explicit;
   }
 }
+
+test("W1-T20785 criterion 1: unexpected engine origin errors leave escalation issue readers on the code repository", (t) => {
+  const failure = new Error("unexpected engine origin failure");
+  const execFileSync = childProcess.execFileSync;
+  const originRead = t.mock.method(childProcess, "execFileSync", (file: string, args: string[], options: childProcess.ExecFileSyncOptionsWithStringEncoding) => {
+    if (file === "git" && args[2] === "config" && args[4] === "remote.origin.url") {
+      // Fail while the origin resolver inspects the command error, before it can wrap it.
+      throw { get stderr() { throw failure; } };
+    }
+    return execFileSync(file, args, options);
+  });
+  syncBuiltinESMExports();
+  t.after(() => {
+    originRead.mock.restore();
+    syncBuiltinESMExports();
+  });
+
+  const registryText = () => undefined;
+  assert.throws(() => ghIssueGateway(CODE.owner, CODE.repo, { destination: nowhere, registryText }), failure);
+  assert.deepEqual(escalationIssueRepository(CODE.owner, CODE.repo, nowhere, registryText), [CODE.owner, CODE.repo]);
+  assert.deepEqual(escalationIssueRepositories(CODE.owner, CODE.repo, nowhere, registryText), [`${CODE.owner}/${CODE.repo}`]);
+});
+
+test("W1-T20785 criterion 2: named destinations continue to route escalation issue readers", (t) => {
+  withHostHome(t, { repository: OPS, kinds: ["decision"] }, () => {
+    assert.deepEqual(escalationIssueRepository(CODE.owner, CODE.repo), OPS.split("/"));
+    assert.deepEqual(escalationIssueRepositories(CODE.owner, CODE.repo), [OPS, `${CODE.owner}/${CODE.repo}`]);
+  });
+});
 
 test("W1-T14998: an unreadable engine origin leaves unrouted gateways ledger-only", (t) => {
   const { path, rows } = ledger(t);
