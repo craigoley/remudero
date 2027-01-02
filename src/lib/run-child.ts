@@ -46,6 +46,7 @@ import { PROBE_VERDICTS_FD, PROCESS_PROBE_VERDICTS, serveProbeVerdicts, type Pro
 import type { RunResult } from "./run-result.js";
 import { isWorkerProviderId, type WorkerProviderId } from "./config.js";
 import { hostWorktreeGitAsync } from "./worktree-git.js";
+import { isNetworkRemoteUrl } from "./live-write-guard.js";
 import { INSTALLATION_SHARE_DIVISOR_ENV, runChildInstallationEnv } from "./installation-budget-start.js";
 import { killProcessGroup } from "./worker-containment.js";
 import { execFileRouted } from "./spawn-helper.js";
@@ -55,6 +56,7 @@ import { withRunChildAllocator } from "./run-child-allocator.js";
 import { workerSpawnRetiredBy } from "./worker.js";
 import { reviewLanePr } from "./review.js";
 import { withoutTestRunnerGuard } from "./node-test-environment.js";
+import { resolveOwnerRepoAtAsync } from "./owner-repo.js";
 
 export const RUN_CHILD_SHADOW_STEP = "run_child.shadow";
 export const RUN_CHILD_SHADOW_SKIPPED_STEP = "run_child.shadow_skipped";
@@ -284,6 +286,21 @@ export function pruneTerminalRunDirs(stateRoot: string, prefix: string, keep: nu
 export type EngineRefresh = (input: { stateRoot: string; root: string }, lag: EngineRefreshLag, log: Log) => Promise<void> | undefined;
 /** This package's root, from src/lib or the dist/child-entries bundle alike (child-entry-argv.ts's OWN_TREE). */
 const OWN_TREE = fileURLToPath(new URL("../../", import.meta.url));
+/** Engines contain core code even when the daemon builds a different repository. */
+async function engineRepoDir(repoDir: string): Promise<string> {
+  try {
+    const [target, core] = await Promise.all([resolveOwnerRepoAtAsync(repoDir), resolveOwnerRepoAtAsync(OWN_TREE)]);
+    if (target.owner.toLowerCase() === core.owner.toLowerCase() && target.repo.toLowerCase() === core.repo.toLowerCase()) return repoDir;
+    // An origin on local disk names no hosted repository: its last two folders are not an owner and a repository.
+    const origins = await Promise.all([repoDir, OWN_TREE].map((dir) => hostWorktreeGitAsync(dir, ["config", "--get", "remote.origin.url"])));
+    return origins.every(isNetworkRemoteUrl) ? OWN_TREE : repoDir;
+  } catch (error) {
+    // An unreadable origin cannot establish another repository. Retain the old judgement directory;
+    // mainTipSha and newestCurrentEngine still enforce eligibility and report their read failures.
+    void error;
+    return repoDir;
+  }
+}
 /** Refreshes only in a daemon-owned process, as child-entry-argv's store fill does: a test or a shell never builds. */
 export function refreshEngineWhen(daemonOwned: () => boolean): EngineRefresh {
   return (input, lag, log) => (daemonOwned() ? refreshEngineFromCodeTree(OWN_TREE, input.stateRoot, childEntryStoreRoot(input.root), lag, log) : undefined);
@@ -300,7 +317,7 @@ export interface RunChildProbeInput {
   taskId: string;
   /** The `<root>/state` directory: engines, runs and plan snapshots live under it. */
   stateRoot: string;
-  /** The managed checkout the engine trees are cut from. */
+  /** The managed checkout of the repository the daemon builds. */
   repoDir: string;
   /** The instance root a reservation is written under. */
   root: string;
@@ -372,7 +389,7 @@ async function askForFirstEngine(
 ): Promise<void> {
   let mainSha: string;
   try {
-    mainSha = (await (ports.mainSha ?? mainTipSha)(input.repoDir)).trim();
+    mainSha = (await (ports.mainSha ?? mainTipSha)(await engineRepoDir(input.repoDir))).trim();
   } catch (error) {
     void error; // Without main's tip there is no refresh to request, and the empty-engine reason still applies.
     return;
@@ -471,13 +488,14 @@ export async function startRunChildProbe(input: RunChildProbeInput, seams: RunCh
       return skip("no engine tree has been built yet");
     }
     let mainSha: string;
+    const repoDir = await engineRepoDir(input.repoDir);
     try {
-      mainSha = (await (seams.mainSha ?? mainTipSha)(input.repoDir)).trim();
+      mainSha = (await (seams.mainSha ?? mainTipSha)(repoDir)).trim();
     } catch (error) {
       // Not erased: the skip row carries the reason. A tip that cannot be read is never answered with HEAD.
       return skip(reasonOf(error));
     }
-    let engine = await newestCurrentEngine(input.stateRoot, mainSha, { repoDir: input.repoDir, log, ...seams.engine });
+    let engine = await newestCurrentEngine(input.stateRoot, mainSha, { repoDir, log, ...seams.engine });
     askForCurrentEngine(seams.refreshEngine, input, engine, mainSha, log);
     if (!engine) return skip("no current engine tree for main");
     const entry = (seams.launch ?? ((tree, args) => engineChildEntryArgv(tree.root, RUN_CHILD_ENTRY.name, RUN_CHILD_ENTRY.source, args, undefined, { log })))(engine, [], log);
@@ -1065,8 +1083,9 @@ export async function spawnRunChild(input: SpawnRunChildInput, ports: SpawnRunCh
       return unavailable("no engine tree has been built yet");
     }
     const chooseEngine = async (): Promise<EngineRef | undefined> => {
-      const mainSha = (await (ports.mainSha ?? mainTipSha)(input.repoDir)).trim();
-      const newest = await newestCurrentEngine(input.stateRoot, mainSha, { repoDir: input.repoDir, log, ...ports.engine });
+      const repoDir = await engineRepoDir(input.repoDir);
+      const mainSha = (await (ports.mainSha ?? mainTipSha)(repoDir)).trim();
+      const newest = await newestCurrentEngine(input.stateRoot, mainSha, { repoDir, log, ...ports.engine });
       askForCurrentEngine(ports.refreshEngine, input, newest, mainSha, log);
       return newest;
     };

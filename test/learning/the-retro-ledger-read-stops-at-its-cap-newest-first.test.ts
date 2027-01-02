@@ -4,7 +4,8 @@ import { basename, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { openLedgerUnion, type LedgerUnionStreamIO } from "#src/lib/ledger-union.js";
 import {
-  buildGather, readRetroLedgerNdjson, renderGather, reportRetroLedgerTruncation, retroLedgerScopeNote,
+  buildGather, gatherRuns, parseLedger, readRetroLedgerNdjson, renderGather, reportRetroLedgerTruncation,
+  retroLedgerScopeNote, retroLedgerWindowSince, retroRunWindow,
 } from "#src/lib/retro.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 
@@ -169,4 +170,132 @@ test("retro restarts in oldest-first order when an archive moves during the newe
   assert.equal(read.order, "oldest-first-fallback");
   assert.equal(read.fallbackRotation, plain);
   assert.equal(read.rotationsOpened, 3);
+});
+
+// W1-T20556: the marker passed runs whose rows the budget had cut off. Each archive below holds one hour.
+const marker = "2026-09-10T00:00:00.000Z";
+const hour = (n: number, minute = 0) => new Date(Date.parse(marker) + (n * 60 + minute) * 60_000).toISOString();
+const pad = (n: number) => "x".repeat(n);
+
+/** One run: its start, its work, its verdict, and the review of its pull request under the reviewer's own run id. */
+function runRows(n: number, task = `W1-T${n}`) {
+  const own = { run_id: `R${n}`, task_id: task };
+  const pr = `https://github.com/o/r/pull/${n}`;
+  return [
+    { ts: hour(n), step: "run.start", ...own },
+    { ts: hour(n, 10), step: "implement.done", num_turns: 7, cost_usd: 1, pad: pad(300), ...own },
+    { ts: hour(n, 20), step: "verdict", verdict: "failed", pr_url: pr, ...own },
+    { ts: hour(n, 30), step: "review.posted", state: "failure", reasons: [`reason ${n}`], pr_url: pr, head_sha: "a", run_id: `review-PR${n}`, task_id: task },
+  ];
+}
+/** The fleet's other rows, which are what fills the budget. */
+const noise = (n: number, size = 2_000) => ({ ts: hour(n, 40), step: "sweep.disposed", task_id: `W1-T${n}`, run_id: "DAEMON", pad: pad(size) });
+
+function history(t: TestContext, count: number, tasks: Record<number, string> = {}, live: Array<Record<string, unknown>> = [
+  { ts: hour(count + 1), step: "live", pad: pad(500) },
+]) {
+  const at = Array.from({ length: count }, (_, i) => i + 1);
+  return writeLedger(live, {
+    scope: t,
+    rotations: [
+      { at: hour(-1), rows: [{ ts: hour(-1), step: "before-the-marker", pad: pad(2_000) }] },
+      ...at.map((n) => ({ at: hour(n, 59), gz: n % 2 === 0, rows: [...runRows(n, tasks[n]), noise(n)] })),
+    ],
+  });
+}
+const windowed = { sinceTs: retroLedgerWindowSince(marker, 0), markerTs: marker };
+const runIds = (ndjson: string) => gatherRuns(parseLedger(ndjson)).map((run) => run.runId);
+
+test("W1-T20556 criterion 1: a truncated marker-scoped read pages oldest unread runs and defers the rest", async (t) => {
+  const { dir } = history(t, 8);
+  const maxBytes = 3_500;
+  // CONTROL: the budget alone keeps the newest rows, so the runs the next pass consumes first are not among them.
+  const newest = await readRetroLedgerNdjson(dir, { sinceTs: windowed.sinceTs, maxBytes });
+  assert.equal(runIds(newest.ndjson).includes("R1"), false);
+  assert.equal(newest.unreadRuns, undefined);
+
+  const consumed: string[] = [];
+  let markerTs = marker;
+  for (let pass = 1; consumed.length < 8; pass++) {
+    assert.ok(pass <= 8, `the marker stopped moving after ${consumed.join(", ")}`);
+    const read = await readRetroLedgerNdjson(dir, { ...windowed, markerTs, maxBytes });
+    const page = runIds(read.ndjson);
+    assert.deepEqual(page, [1, 2, 3, 4, 5, 6, 7, 8].map((n) => `R${n}`).slice(consumed.length, consumed.length + page.length), "the page is the oldest unread runs");
+    assert.equal(read.unreadRuns?.kept, page.length);
+    assert.equal(read.unreadRuns?.deferred, 8 - consumed.length - page.length);
+    assert.ok(Buffer.byteLength(read.ndjson, "utf8") <= maxBytes);
+    const gather = buildGather({ ledgerNdjson: read.ndjson, learningsMd: "", sinceTs: markerTs });
+    assert.equal(gather.byType.reduce((sum, row) => sum + row.runs * row.avgTurns, 0), 7 * page.length, "no consumed run lost its work rows");
+    assert.deepEqual(gather.failedReviewFeedback.map((one) => one.runId), page, "each run keeps the review written under another run id");
+    assert.equal(gather.consumedThroughTs, hour(consumed.length + page.length), "the marker stops at the page's last run");
+    consumed.push(...page);
+    markerTs = gather.consumedThroughTs!;
+  }
+  assert.deepEqual(consumed, ["R1", "R2", "R3", "R4", "R5", "R6", "R7", "R8"], "later passes consumed every deferred run once");
+});
+
+test("W1-T20556: a deferred run never counts as read because an earlier run has its task", async (t) => {
+  const { dir } = history(t, 8, { 8: "W1-T1" });
+  const read = await readRetroLedgerNdjson(dir, { ...windowed, maxBytes: 3_500 });
+  const page = runIds(read.ndjson);
+  assert.equal(page[0], "R1");
+  assert.equal(page.includes("R8"), false);
+  assert.equal(retroRunWindow(gatherRuns(parseLedger(read.ndjson)), marker).consumedThroughTs, hour(page.length));
+});
+
+test("W1-T20556: a deferred run's start row leaves with it, though it is among the newest rows", async (t) => {
+  const { dir } = history(t, 8, {}, [runRows(9)[0]!, { ts: hour(9, 1), step: "newest" }]);
+  const pageBytes = (await readRetroLedgerNdjson(dir, { ...windowed, maxBytes: 3_500 })).unreadRuns!.bytes;
+  const read = await readRetroLedgerNdjson(dir, { ...windowed, maxBytes: pageBytes + 300 });
+  assert.match(read.ndjson, /"step":"newest"/, "control: the budget had room for the newest rows");
+  const page = runIds(read.ndjson);
+  assert.equal(page.includes("R9"), false);
+  assert.equal(read.unreadRuns?.deferred, 9 - page.length);
+});
+
+test("W1-T20556: unread runs leave room for the newest other rows, in time order, and the report says both", async (t) => {
+  const { dir, path } = history(t, 4);
+  const read = await readRetroLedgerNdjson(dir, { ...windowed, maxBytes: 7_500 });
+  assert.deepEqual(read.unreadRuns && { ...read.unreadRuns, bytes: 0 }, { kept: 4, deferred: 0, rows: 16, bytes: 0 });
+  const rows = parseLedger(read.ndjson);
+  assert.deepEqual(rows.filter((one) => one.step === "sweep.disposed").map((one) => one.ts), [hour(4, 40)], "only the newest noise fits");
+  assert.deepEqual(rows.map((one) => one.ts), rows.map((one) => one.ts).sort(), "rows stay oldest first");
+  assert.equal(read.oldestKeptTs, hour(1));
+  const logged: Array<Record<string, unknown>> = [];
+  const warnings: string[] = [];
+  reportRetroLedgerTruncation(read, { ledgerPath: path, runId: "RETRO-1", append: (_path, entry) => logged.push(entry), warn: (text) => warnings.push(text) });
+  assert.equal(logged[0]!.unread_runs_kept, 4);
+  assert.equal(logged[0]!.unread_runs_deferred, 0);
+  assert.equal(logged[0]!.unread_run_rows, 16);
+  assert.match(warnings[0]!, /Every row of the oldest 4 run\(s\) started after the marker was kept\./);
+  assert.match(retroLedgerScopeNote({ ...read, unreadRuns: { kept: 4, deferred: 2, rows: 16, bytes: 1 } }), /2 newer run\(s\) wait for a later pass/);
+});
+
+test("W1-T20556: only the runs one pass consumes are kept whole, and the rest still count as waiting", async (t) => {
+  const { dir } = history(t, 8);
+  const read = await readRetroLedgerNdjson(dir, { ...windowed, maxBytes: 7_500, maxRuns: 2 });
+  assert.deepEqual([read.unreadRuns?.kept, read.unreadRuns?.deferred, read.unreadRuns?.rows], [2, 0, 8]);
+  const page = runIds(read.ndjson);
+  assert.deepEqual(page.slice(0, 2), ["R1", "R2"]);
+  assert.equal(page.at(-1), "R8", "the newest rows kept their room");
+  const window = retroRunWindow(gatherRuns(parseLedger(read.ndjson)), marker, 2);
+  assert.equal(window.consumedThroughTs, hour(2));
+  assert.equal(window.runsDeferred, page.length - 2);
+});
+
+test("W1-T20556: a run larger than the whole budget is still kept, so the marker can move", async (t) => {
+  const { dir } = history(t, 3);
+  const read = await readRetroLedgerNdjson(dir, { ...windowed, maxRows: 2 });
+  assert.deepEqual(runIds(read.ndjson), ["R1"]);
+  assert.equal(read.unreadRuns?.deferred, 2);
+});
+
+test("W1-T20556: a read that fits, or has no usable marker, is the read it was", async (t) => {
+  const { dir } = history(t, 4);
+  const { ms: _whole, ...whole } = await readRetroLedgerNdjson(dir, windowed);
+  const { ms: _plain, ...plainRead } = await readRetroLedgerNdjson(dir, { sinceTs: windowed.sinceTs });
+  assert.deepEqual(whole, plainRead);
+  const { ms: _cut, ...cut } = await readRetroLedgerNdjson(dir, { sinceTs: windowed.sinceTs, maxBytes: 3_500 });
+  const { ms: _bad, ...bad } = await readRetroLedgerNdjson(dir, { sinceTs: windowed.sinceTs, markerTs: "not a time", maxBytes: 3_500 });
+  assert.deepEqual(bad, cut);
 });

@@ -69,9 +69,9 @@ function recycle(root: string, readDrainRows: () => Row[]): { waits: string[]; d
     installPath: root, stateRoot: root, daemonLabel: "com.remudero.daemon", serveLabel: "com.remudero.serve", servePort: 4317, uid: 501,
     ledgerPath: join(root, "state", "ledger.ndjson"), readDrainRows, sleep: () => {},
     log: (step, data) => rows.push({ step, data: data ?? {} }),
-    execFile: (cmd, args) => {
+    execFile: (cmd, args, options) => {
       if (cmd === "launchctl") throw Object.assign(new Error("spawnSync launchctl ENOENT"), { code: "ENOENT" });
-      if (cmd === "bash") waits.push(args.find((arg) => /^\d+$/.test(arg)) ?? "none");
+      if (cmd === "bash") waits.push(options?.env.RMD_RECYCLE_WAIT_S ?? "none");
       return "";
     },
   });

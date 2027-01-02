@@ -40,9 +40,10 @@ export const ACCEPTANCE_PROOF_GRAMMAR: readonly string[] = [
   '    proof: "unit test: test/<name>.test.ts"   — runs that whole test file',
   '    proof: "grep: <pattern> in <path>"        — greps <pattern> in ONE real file or directory',
   '    proof: "grep: GREP_PROOF_DIALECT_RULES in src/lib/proof-grammar.ts >= 2"  — a minimum match count: passes only at 2 or more matched lines',
-  "  DEFAULT TO THE WHOLE-FILE `unit test:` FORM. You are FILING work, so its test does not exist",
-  "  yet: the path form parses NOW and executes that file once someone implements it, while a test",
-  "  title you invent would match zero tests forever. The path need not exist yet.",
+  "  Use the whole-file `unit test:` form only for a NEW test file the task creates; the path need not exist yet.",
+  "  When the test goes into a file main already has, use `unit test: <task id> criterion <n>` and give the new test that title.",
+  "  For a task that changes only tests, use `grep: <task id> criterion <n> in <test path>` for the new title instead:",
+  "  the base run copies test files, so a unit-test proof would pass on both trees.",
   ...GREP_PROOF_DIALECT_RULES,
   ...TRACKED_PROOF_DIALECT_RULES,
 ];

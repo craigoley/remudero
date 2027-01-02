@@ -72,8 +72,8 @@ function host(t: TestContext, world: World) {
       return "";
     }
     if (cmd === "git" && args.includes("show")) return "{}";
-    if (cmd === "docker" && args.includes("ask-handoff")) {
-      const ask = JSON.parse(args[args.indexOf("ask-handoff") + 1]!) as { id: string };
+    if (cmd === "docker" && args.some((arg) => arg.startsWith("rmd_ask_json="))) {
+      const ask = JSON.parse(args.find((arg) => arg.startsWith("rmd_ask_json="))!.slice("rmd_ask_json=".length)) as { id: string };
       asked.push(ask.id);
       if (world.supervisor !== "silent") {
         appendFileSync(ledgerPath, row(clock.now + 1000, "serve.handoff_ask_acked", world.supervisor === "accepts"
@@ -251,7 +251,7 @@ test("W1-T11143 criterion 2: a supervisor too old to acknowledge the ask keeps t
   assert.equal(out.out.deliveredBy, "replace");
   assert.match(out.out.reason, /did not take the handoff \(no answer within 15 s/);
   assert.deepEqual(out.rows.map((r) => r.step), ["deploy.serve_policy_handoff", "deploy.serve_policy_replace", "deploy.serve_policy_replaced"]);
-  assert.ok(h.commands.some((c) => c.includes("withdraw-ask")), "an ask no supervisor read is removed");
+  assert.ok(h.commands.some((c) => /^docker exec -e rmd_ask_file=handoff\.ask remudero-serve sh -c .*RMD_SERVE_GENS_DIR.*rm -f /.test(c)), "an ask no supervisor read is removed");
   assert.equal(existsSync(h.record()), false, "an unanswered ask leaves no record");
 });
 
@@ -358,8 +358,8 @@ test("W1-T11143 criterion 2: a replaced image's newer build sha is not held by a
 test("W1-T11143 criterion 2: the ask is a file placed whole in the supervisor's generations directory", (t) => {
   const h = host(t, { source: 3, other: 0, supervisor: "accepts", published: true });
   h.tick(NOW);
-  const place = h.commands.find((c) => c.includes("ask-handoff"))!;
-  assert.match(place, /^docker exec remudero-serve sh -c .*RMD_SERVE_GENS_DIR.*mv .* ask-handoff \{"id":"\d+-ccccccccc","targetSha":"c{40}"\} handoff\.ask$/);
+  const place = h.commands.find((c) => c.includes("rmd_ask_json="))!;
+  assert.match(place, /^docker exec -e rmd_ask_file=handoff\.ask -e rmd_ask_json=\{"id":"\d+-ccccccccc","targetSha":"c{40}"\} remudero-serve sh -c .*RMD_SERVE_GENS_DIR.*mv "\$f\.tmp" "\$f"$/);
   assert.equal((JSON.parse(readFileSync(h.record(), "utf8")) as { buildSha: string }).buildSha, BUILD);
 });
 

@@ -12,7 +12,7 @@ import { isAbsolute, join, relative } from "node:path";
 import { test, type TestContext } from "node:test";
 import { selectedRegistryShadowMain } from "#src/selected-registry-shadow-main.js";
 import { selectedRegistryShadowChild } from "#src/lib/child-entry-argv.js";
-import { SELECTED_REGISTRY_LAUNCH_WRAPPER, selectedRegistryLifecycleExec } from "#src/lib/selected-registry-consumers.js";
+import { selectedRegistryLaunchEnv, selectedRegistryLifecycleExec } from "#src/lib/selected-registry-consumers.js";
 import { ghShim } from "#test/helpers/gh-shim.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 import { hermeticToolPath, mountSources, registryShellFixture, within } from "#test/helpers/registry-shell-fixture.js";
@@ -170,7 +170,7 @@ test("selected shell capability probe reads the whole trusted child script", t =
   assert.equal(supports(join(root, "absent.sh")), 1);
 });
 
-test("selected shell defaults and failures remain shadow only without live effects: supervisor transports under the active selection wrapper", t => {
+test("selected shell defaults and failures remain shadow only without live effects: supervisor transports under an active selection", t => {
   const f = fixture(t), deploy = join(f.root, "deploy"); mkdirSync(deploy);
   const recycler = join(deploy, "recycle-container.sh"), serve = join(deploy, "serve-container.sh");
   // The maintained recycler's option cases sit past line 256 and 16 KiB since #15532; place the stub's deeper still.
@@ -183,22 +183,21 @@ test("selected shell defaults and failures remain shadow only without live effec
   const captured = { session: binding.session, pin: binding.pin };
   binding.session = "changed after capture"; binding.pin = "c".repeat(64);
   const shadow = ["--selected-registry-shadow", captured.session, "--selected-registry-pin", captured.pin];
-  const packet = ["/private/selected.yaml", "d".repeat(64), "binding-fixture"];
+  const env = { ...process.env, ...selectedRegistryLaunchEnv("/private/selected.yaml", "d".repeat(64), "binding-fixture") };
   const lines = (out: string) => out.trim().split("\n");
   assert.deepEqual(lines(exec("bash", [recycler, "--instance", "core"])), ["--instance", "core", ...shadow],
     "a deep option case is still recognized");
-  assert.deepEqual(lines(exec("bash", ["-c", SELECTED_REGISTRY_LAUNCH_WRAPPER, "selected-registry-launch", ...packet,
-    recycler, "--instance", "core"])), ["--instance", "core", ...shadow], "the exact active-selection wrapper forwards the captured binding");
-  assert.deepEqual(lines(exec("bash", ["-c", SELECTED_REGISTRY_LAUNCH_WRAPPER, "selected-registry-launch", ...packet,
-    "-c", 'export RMD_RECYCLE_WAIT_S="${RMD_RECYCLE_WAIT_S:-$1}"; shift; exec bash "$@"', "recycle-wait", "15", recycler, "--instance", "core"])),
-  ["--instance", "core", ...shadow], "the wrapper around the derived-wait wrapper forwards too");
-  assert.deepEqual(lines(exec("bash", ["-c", 'printf "%s\\n" "$@"; exit 0', "selected-registry-launch", ...packet, recycler])),
-    ["selected-registry-launch", ...packet, recycler].slice(1), "any other -c text under the same label is not the maintained wrapper");
+  assert.deepEqual(lines(exec("bash", [recycler, "--instance", "core"], { env })),
+    ["--instance", "core", ...shadow], "the direct launch forwards the captured binding");
+  assert.deepEqual(lines(exec("bash", [recycler, "--instance", "core"], { env: { ...env, RMD_RECYCLE_WAIT_S: "15" } })),
+    ["--instance", "core", ...shadow], "a wait override in the environment still forwards the binding");
+  assert.deepEqual(lines(exec("bash", ["-c", 'printf "%s\\n" "$@"', "fixture", recycler], { env })),
+    [recycler], "a recycler path passed as a shell argument does not admit the transport");
   const old = join(f.root, "old/deploy"); mkdirSync(old, { recursive: true });
   writeFileSync(join(old, "recycle-container.sh"), "#!/usr/bin/env bash\n" + filler + "printf '%s\\n' \"$@\"\n");
   const olderExec = selectedRegistryLifecycleExec(join(f.root, "old"), { session: f.session, pin: "b".repeat(64) });
-  assert.deepEqual(lines(olderExec("bash", ["-c", SELECTED_REGISTRY_LAUNCH_WRAPPER, "selected-registry-launch", ...packet,
-    join(old, "recycle-container.sh"), "--instance", "core"])), ["--instance", "core"], "an older child without the grammar keeps its arguments");
+  assert.deepEqual(lines(olderExec("bash", [join(old, "recycle-container.sh"), "--instance", "core"], { env })),
+    ["--instance", "core"], "an older child without the grammar keeps its arguments");
 });
 
 test("selected shell defaults and failures remain shadow only without live effects: supervisor transports", t => {
@@ -212,7 +211,6 @@ test("selected shell defaults and failures remain shadow only without live effec
   binding.session = "changed after capture";
   const expected = ["--selected-registry-shadow", f.session, "--selected-registry-pin", binding.pin];
   assert.deepEqual(exec("bash", [recycler, "--instance", "core"]).trim().split("\n"), ["--instance", "core", ...expected]);
-  assert.deepEqual(exec("bash", ["-c", 'shift; exec bash "$@"', "recycle-wait", "15", recycler]).trim().split("\n"), expected);
   assert.deepEqual(exec("env", ["RMD_STATE_DIR=fixture", "bash", serve, "--replace"]).trim().split("\n"), ["--replace", ...expected]);
   const legacy = selectedRegistryLifecycleExec(f.root, {});
   assert.equal(legacy("bash", [recycler, "--instance", "core"]), "--instance\ncore\n");

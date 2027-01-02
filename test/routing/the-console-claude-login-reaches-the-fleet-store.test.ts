@@ -147,7 +147,7 @@ test("W1-T10511: a serve container without the fleet-auth bind is mount drift", 
   let mounted = false;
   let inspect = true;
   const exec = (cmd: string, args: string[]): string => {
-    if (cmd === "bash") return execFileSync(cmd, args, { env: f.env, encoding: "utf8", stdio: "pipe" });
+    if (cmd === "bash" || cmd === "env") return execFileSync(cmd, args, { env: f.env, encoding: "utf8", stdio: "pipe" });
     assert.equal(cmd, "docker");
     assert.equal(args[1], "remudero-serve");
     if (!inspect) throw new Error("inspect unavailable");

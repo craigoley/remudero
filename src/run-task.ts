@@ -1214,7 +1214,7 @@ import {
   renderPlanStateTruth,
   resolveMarkerForGather,
   readRetroLedgerNdjson,
-  retroLedgerWindowSince,
+  retroLedgerWindow,
   retroLedgerScopeNote,
   retroCreditsForPass,
   retroRunWindow,
@@ -22678,9 +22678,7 @@ async function retroCommand(
   // resolution above was moved ABOVE this read to supply the window — it is a pure file read, and
   // failing a corrupt marker before ~60s of decompression is strictly better ordering besides.
   const retroReadStartedMs = Date.now();
-  const retroLedgerRead = await readRetroLedgerNdjson(dirname(ledgerPath), {
-    sinceTs: retroLedgerWindowSince(marker?.ts, retroReadStartedMs),
-  });
+  const retroLedgerRead = await readRetroLedgerNdjson(dirname(ledgerPath), retroLedgerWindow(marker?.ts, retroReadStartedMs));
   const ledgerNdjson = retroLedgerRead.ndjson;
   // NEVER SILENT, and UNCONDITIONAL on purpose: the no-op arm lives inside
   // `reportRetroLedgerTruncation`, so this line runs on every retro and both arms stay reachable

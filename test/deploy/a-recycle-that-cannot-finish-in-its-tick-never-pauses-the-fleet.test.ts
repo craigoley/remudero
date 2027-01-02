@@ -173,11 +173,8 @@ test("W1-T12247 criterion 3: a recycle that fits runs the script with the derive
   assert.equal(result.deployed, true);
   assert.equal(f.fitRow()?.fits, true);
   assert.equal(f.scripts.length, 1);
-  const args = f.scripts[0]!.args;
-  assert.equal(args[0], "-c");
-  assert.match(args[1]!, /RMD_RECYCLE_WAIT_S:-\$1/);
-  assert.equal(args[3], String(DERIVED_WAIT_S));
-  assert.equal(args[4], join(f.root, "deploy", "recycle-container.sh"));
+  assert.deepEqual(f.scripts[0]!.args, [join(f.root, "deploy", "recycle-container.sh")]);
+  assert.equal(f.scripts[0]!.env?.RMD_RECYCLE_WAIT_S, String(DERIVED_WAIT_S));
   assert.equal(f.scripts[0]!.env?.RMD_RECYCLE_CALLER, "deploy-tick");
   assert.equal(existsSync(f.pause), true, "control: the fake script runner writes the pause file when it runs");
 });
@@ -193,11 +190,8 @@ test("W1-T12247 criterion 4: with no limit from the tick, or an unreadable one, 
     assert.equal(row.step_ends_at_s, null);
     assert.equal(row.fits, true);
     assert.equal(row.wait_s, DERIVED_WAIT_S);
-    assert.deepEqual(
-      f.scripts.map((s) => s.args),
-      [["-c", 'export RMD_RECYCLE_WAIT_S="${RMD_RECYCLE_WAIT_S:-$1}"; shift; exec bash "$@"', "recycle-wait", String(DERIVED_WAIT_S),
-        join(f.root, "deploy", "recycle-container.sh")]],
-    );
+    assert.deepEqual(f.scripts.map(s => s.args), [[join(f.root, "deploy", "recycle-container.sh")]]);
+    assert.equal(f.scripts[0]!.env?.RMD_RECYCLE_WAIT_S, String(DERIVED_WAIT_S));
   }
   // A wait far longer than any tick still runs when the tick gave no limit.
   const f = fixture(t);
@@ -238,7 +232,7 @@ test("W1-T12247 criterion 7: with no run in flight the recycle runs although the
   assert.equal(row.counted_wait_s, 0);
   assert.equal(row.fits, true);
   assert.equal(f.scripts.length, 1);
-  assert.equal(f.scripts[0]!.args[3], String(38 * 60), "the script still gets the whole derived wait");
+  assert.equal(f.scripts[0]!.env?.RMD_RECYCLE_WAIT_S, String(38 * 60), "the script still gets the whole derived wait");
   // The time outside the wait still counts: a step with less time left than that is not started.
   const late = fixture(t, { idle: true });
   process.env.RMD_DEPLOY_STEP_ENDS_AT = endsIn(REST_FALLBACK_S - 100);

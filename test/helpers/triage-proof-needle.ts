@@ -15,12 +15,12 @@
  * the mutation-testing dry run with `ConfigError: There were failed tests in the initial test run`.
  *
  * THE FIX: search for the CONTRACT the statement stands in for — the template literal EXPRESSION
- * itself, `` `grep: status: ${status} in ${feedbackEntryRepoPath(feedbackId)}` `` — not the
+ * itself, `` `grep: ^status: ${status}$ in ${feedbackEntryRepoPath(feedbackId)}` `` — not the
  * `return` statement that wraps it. An instrumenter rewrites the STATEMENT around a mutable
  * expression; it does not need to (and Stryker does not) reformat the untouched expression's own
  * text, so the expression still appears exactly once, whatever wraps it.
  */
-export const TRIAGE_PROOF_NEEDLE = "`grep: status: ${status} in ${feedbackEntryRepoPath(feedbackId)}`";
+export const TRIAGE_PROOF_NEEDLE = "`grep: ^status: ${status}$ in ${feedbackEntryRepoPath(feedbackId)}`";
 
 /** The same expression with the ONE thing that makes it destination-specific removed. */
 export const TRIAGE_PROOF_MUTATED_NEEDLE =

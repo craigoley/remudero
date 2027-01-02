@@ -157,6 +157,17 @@ test("both filing prompts carry the acceptance-proof grammar verbatim", () => {
   }
 });
 
+test("W1-T20698 criterion 2: the guidance asks for a title when the file exists", () => {
+  const guidance = ACCEPTANCE_PROOF_GRAMMAR.join("\n");
+  assert.match(guidance, /whole-file `unit test:` form only for a NEW test file the task creates/);
+  assert.match(guidance, /file main already has, use `unit test: <task id> criterion <n>` and give the new test that title/);
+  assert.match(guidance, /changes only tests, use `grep: <task id> criterion <n> in <test path>` for the new title/);
+  assert.match(guidance, /base run copies test files/);
+  const titleForm = guidance.match(/`(unit test: <task id> criterion <n>)`/)![1]!;
+  const parsed = parseWhitelistedProof(titleForm.replace("<task id>", "W1-T20698").replace("<n>", "2"));
+  assert.equal(parsed?.nameFiltered, true);
+});
+
 test("tracked-file proofs do not inherit the regular-expression target rules", () => {
   const task = {
     files: ["src/example.ts"],

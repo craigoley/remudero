@@ -427,7 +427,7 @@ export function harnessTypecheck(
         if (res.status === null || res.timedOut) break;
       }
       recordTypecheckPeak(writePeak, "merge-probe", warm, combinedObservation(observations),
-        parts.length > 1 ? "" : run.output, slot.waitedMs, parts.length);
+        parts.length > 1 ? "" : run.output, slot.waitedMs, parts.length, slot.waitedOn);
       if (run.status !== null && !run.timedOut) {
         previous = self;
         if (!published && state.canonical !== undefined && state.publish !== false) {

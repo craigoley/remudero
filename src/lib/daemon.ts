@@ -144,6 +144,9 @@ import { recycleLetsBuildsStay } from "./recycle-yield.js";
 import { isRecyclePauseDetail } from "./fleet-control.js";
 import { buildDefaultHeadroomPolicy, resolveHeadroomLimitPct, RESET_UNKNOWN, UNREADABLE_DEGRADED_LIMIT, UnreadableUsageEpisode } from "./headroom.js";
 import type { HeadroomPolicy, UsageSnapshot } from "./headroom.js";
+import { resolveProviderRoutingPolicy } from "./provider-routing-policy.js";
+import { capacityReadingMaxAge, rememberCapacityReading, type CapacityReading } from "./worker.js";
+import { claudeCapacityFromUsage } from "./worker-provider.js";
 // Type-only: daemon-health.ts imports a value from here; a value edge would cycle (W1-T372). This module never shells GitHub itself.
 import type { GhRateLimitBuckets } from "./daemon-health.js";
 import type {
@@ -3658,7 +3661,7 @@ interface InFlightTickerOwner {
   active: boolean;
   generation: number;
   phase: "dispatch" | "retro" | "sweep";
-  headroomSampler?: { lastSampleMs: number; clock: Clock; policy: HeadroomPolicy; enforced: boolean; unreadable: UnreadableUsageEpisode };
+  headroomSampler?: HeadroomSampler;
   /** Read per tick, so a dispatch taking over a background sweep's runner also takes its retrigger (W1-T4998). */
   sweepRetrigger?: SweepRetrigger;
   onTick?: SweepRetrigger["onDispatchTick"];
@@ -3771,6 +3774,16 @@ function heldLightPassFields(passes: readonly RunningLightPass[], nowMs: number)
 /** BACKSTOP: refresh account headroom after 300s; policy data (rule 2). Sampling only after dispatch coupled staleness to spend: one 58-minute gap exhausted
  * an account from 30% used (2026-09-01). Reuses the disk-headroom ticker. Forensics: docs/forensics/daemon.md. */
 export const HEADROOM_SAMPLE_MAX_AGE_MS = 300_000;
+
+interface HeadroomSampler {
+  lastSampleMs: number;
+  clock: Clock;
+  policy: HeadroomPolicy;
+  enforced: boolean;
+  unreadable: UnreadableUsageEpisode;
+  due(nowMs: number): boolean;
+  record(snap: UsageSnapshot | undefined, at: number): void;
+}
 
 const nearLimitHeapObservers = new WeakMap<DaemonDeps, (surface: string) => NearLimitSample | undefined>();
 
@@ -3906,7 +3919,7 @@ function startInFlightTicker(
   diskHeadroomLatch: { escalated: boolean },
   sweepRetrigger?: SweepRetrigger,
   // Last account-headroom sample's wall clock, shared with the main loop to avoid double reads. Optional, trailing (W1-T2565).
-  headroomSampler?: { lastSampleMs: number; clock: Clock; policy: HeadroomPolicy; enforced: boolean; unreadable: UnreadableUsageEpisode },
+  headroomSampler?: HeadroomSampler,
 ): { stop: () => Promise<void> } {
   const onTick = phase === "dispatch" ? sweepRetrigger?.onDispatchTick : undefined;
   const lanesInFlight = phase === "dispatch" ? sweepRetrigger?.lanesInFlight : undefined;
@@ -4060,7 +4073,7 @@ function startInFlightTicker(
           // W1-T2565: sample stale headroom after liveness. Only the main loop can decide to idle.
           if (owner.headroomSampler && deps.readUsage) {
             const nowMs = owner.headroomSampler.clock.now();
-            if (nowMs - owner.headroomSampler.lastSampleMs >= HEADROOM_SAMPLE_MAX_AGE_MS) {
+            if (owner.headroomSampler.due(nowMs)) {
               owner.headroomSampler.lastSampleMs = nowMs;
               const sampler = owner.headroomSampler;
               const readUsage = deps.readUsage;
@@ -4072,6 +4085,7 @@ function startInFlightTicker(
               await turn(steps.start("usage_read", sampler, async () => {
                 try {
                   const snap = await readUsage((stage, reason) => { reports.push(`${stage}: ${reason}`); });
+                  sampler.record(snap, nowMs);
                   if (snap) sampler.unreadable.readable(nowMs);
                   else unavailable();
                   const reading = snap ? resolveHeadroomWindows(snap, new Date(nowMs), sampler.policy)[0] : undefined;
@@ -4089,6 +4103,7 @@ function startInFlightTicker(
                     });
                   }
                 } catch (e) {
+                  sampler.record(undefined, nowMs);
                   reports.push(`read threw: ${String((e as Error)?.message ?? e)}`);
                   unavailable();
                   // Skip unreadable samples here. Only main-loop reads can trigger degraded mode.
@@ -4278,7 +4293,7 @@ async function runGatedSweep(
   log: (step: string, extra?: Record<string, unknown>) => void,
   diskHeadroomLatch: { escalated: boolean },
   // W1-T2565: share the sampler with long passes, which can exhaust account headroom before the next tick.
-  headroomSampler: { lastSampleMs: number; clock: Clock; policy: HeadroomPolicy; enforced: boolean; unreadable: UnreadableUsageEpisode } | undefined,
+  headroomSampler: HeadroomSampler | undefined,
   liveness: SweepLiveness | undefined,
   exitPrepared: () => boolean,
   // W1-T5804: a pass run for a recycle PAUSE holds worker admission on the live STOP/PAUSE read even with `deps.workerAdmissionHold` unwired.
@@ -6374,8 +6389,29 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   } });
   if (sreFallbackRoot) sweepLiveness.conflictGarden = (stateDir, ports) =>
     conflictGardenPass(stateDir, { ...ports, stopped: tier => conflictGovernorState.stopped.has(tier) });
-  // W1-T2565: the loop and tickers share the last sample time to avoid duplicate reads. Zero makes the first sample immediate.
-  const headroomSampler = { lastSampleMs: 0, clock: daemonClock, policy: headroomPolicy, enforced: headroomEnabled, unreadable: new UnreadableUsageEpisode() };
+  // The loop and tickers share sample state to avoid duplicate reads. Zero makes the first sample immediate.
+  const headroomReadings: CapacityReading[] = [];
+  const routingConfig = !headroomEnabled && deps.readUsage && deps.fleetLane ? loadConfig() : undefined;
+  const headroomSampler: HeadroomSampler = {
+    lastSampleMs: 0, clock: daemonClock, policy: headroomPolicy, enforced: headroomEnabled, unreadable: new UnreadableUsageEpisode(),
+    due(nowMs) {
+      const maxAgeMs = headroomEnabled || headroomReadings.length < 2 ? HEADROOM_SAMPLE_MAX_AGE_MS
+        : capacityReadingMaxAge(headroomReadings, routingConfig
+          ? resolveProviderRoutingPolicy(routingConfig.root, routingConfig, { now: () => nowMs }).reservePercent
+          : 5, HEADROOM_SAMPLE_MAX_AGE_MS).maxAgeMs;
+      return nowMs - this.lastSampleMs >= maxAgeMs;
+    },
+    record(snap, at) {
+      if (headroomEnabled) return;
+      const value = claudeCapacityFromUsage(snap);
+      for (const window of value.windows) {
+        if (typeof window.resetsAt !== "string") continue;
+        const instant = parseResetInstant(window.resetsAt, fixedClock(at).date());
+        if (instant) window.resetsAt = formatResetInstant(instant);
+      }
+      rememberCapacityReading(headroomReadings, { at, value });
+    },
+  };
   const unreadableDegradedLimit = opts.unreadableDegradedLimit ?? DEFAULT_UNREADABLE_DEGRADED_LIMIT;
   const parkCeilingMs = opts.headroomParkCeilingMs ?? HEADROOM_PARK_CEILING_MS;
   // Only waits that can run the gated full pass consume wake events (W1-T2568). Idle sleeps label the liveness cursor (W1-T15983).
@@ -10137,12 +10173,13 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     };
 
     // Headroom holds spawns in process to avoid a supervisor loop. Per-tick reads see resets. With enforcement off, use the sampler cadence (W1-T13837).
-    if (deps.readUsage && (headroomEnabled || daemonClock.now() - headroomSampler.lastSampleMs >= HEADROOM_SAMPLE_MAX_AGE_MS)) {
-      // W1-T2565: stamp the sampler even on an unreadable attempt so the next ticker waits the full interval.
-      headroomSampler.lastSampleMs = daemonClock.now();
+    if (deps.readUsage && (headroomEnabled || headroomSampler.due(daemonClock.now()))) {
+      // Stamp unreadable attempts too, so the next ticker waits out the full sampling bound (W1-T2565).
+      const sampledAt = headroomSampler.lastSampleMs = daemonClock.now();
       cycleStage("read_usage");
       const usageReports: string[] = [];
       const snap = await held("read_usage", deps.readUsage((stage, reason) => { usageReports.push(`${stage}: ${reason}`); }));
+      headroomSampler.record(snap, sampledAt);
       cycleStage("headroom");
       if (snap) {
         headroomSampler.unreadable.readable(daemonClock.now());
