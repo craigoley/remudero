@@ -11689,9 +11689,10 @@ export async function requeueCheckJobs(
   deps: SweepDeps,
   pr: OpenPrView,
   targets: readonly CheckRequeueTarget[],
-  rollup: RollupCheckEntry[] | undefined,
+  passRollup: RollupCheckEntry[] | undefined,
   restarted: Set<string>,
 ): Promise<CheckJobRequeue[]> {
+  const rollup = passRollup ?? (targets.length > 0 ? await deps.readRunsToRequeue?.(pr) : undefined);
   const results: CheckJobRequeue[] = [];
   const groups = new Map<string, { index: number; check: RequeueCheck; fields: Record<string, unknown>; runId?: number;
     attempt?: number }[]>();
@@ -21125,6 +21126,9 @@ export interface SweepDeps {
    *  field on `OpenPrView`, whose producer literal would be wrong for a freshly-read value. */
   readCiGateRollup?: (pr: OpenPrView, opts?: CiGateRollupReadOptions) =>
     (RollupCheckEntry[] | undefined) | Promise<RollupCheckEntry[] | undefined>;
+  /** The same read, for a pass without {@link readCiGateRollup}: it only tells {@link requeueCheckJobs} which checks share a run
+   *  and whether that run is over. The re-queue-only light pass lacked it, and sent one run 46 job re-runs on 2027-01-02. */
+  readRunsToRequeue?: (pr: OpenPrView) => (RollupCheckEntry[] | undefined) | Promise<RollupCheckEntry[] | undefined>;
   /** W1-T19416: a fresh read of every attempt of every check on the PR's head, which a second-cancellation alarm is
    *  confirmed against ({@link secondCancellationFinding}). Omitted, the alarm opens unconfirmed, as before. */
   readCheckAttempts?: (pr: OpenPrView) => Promise<RollupCheckEntry[] | undefined>;
