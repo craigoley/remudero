@@ -1,0 +1,463 @@
+beat_ts=2027-01-02T20:40:02Z
+beat_host=Remudero
+daemon_verdict=live
+drain_verdict=not-paused
+daemon_last_ts=2027-01-02T20:40:03.050Z
+daemon_last_step=daemon.freshness_decision
+daemon_last_age_s=-1
+daemon_boot_ts=2027-01-02T19:56:51.191Z
+daemon_boot_age_s=2591
+daemon_boot_head_sha=be561d1638e9aadafefaaec3db9ad5d45492fffc
+daemon_host_pid=null
+stale_pin_verdict=ok
+stale_pin_sha=none
+stale_pin_new_sha=none
+stale_pin_ts=none
+tree_dirty=no
+dispatch_verdict=building
+dispatch_last_ts=2027-01-02T20:09:07.795Z
+dispatch_last_age_s=1855
+dispatch_block_reason=none
+dispatch_last_block=daemon_selfrestart_for_freshness
+dispatch_last_block_ts=2027-01-02T19:55:31.847Z
+dispatch_stall_bound_s=4473
+dispatch_stall_bound_source=derived:p90x3(gaps=50,p90=1491s)
+supervisor_verdict=live
+supervisor_last_ts=2027-01-02T20:36:39.761Z
+supervisor_last_step=deploy.serve_policy_held
+supervisor_source=ledger
+rmd_verdict=ok
+tsx_present=yes
+node_modules_entries=287
+install_dir=/home/craigoleyagent/rmd-state2/daemon-install
+host_install_dir=/home/craigoleyagent/rmd-state2/daemon-install
+host_install_tsx=yes
+rmd_remudero-daemon_tree=/mnt/scratch/rmd/rmd-state2/remudero
+rmd_remudero-daemon_tsx=yes
+rmd_remudero-daemon_node_modules_entries=287
+rmd_remudero-askthebot-daemon_tree=/mnt/scratch/rmd/remudero-askthebot-state/remudero
+rmd_remudero-askthebot-daemon_tsx=yes
+rmd_remudero-askthebot-daemon_node_modules_entries=287
+rmd_remudero-wildtrails-daemon_tree=/mnt/scratch/rmd/remudero-wildtrails-state/remudero
+rmd_remudero-wildtrails-daemon_tsx=yes
+rmd_remudero-wildtrails-daemon_node_modules_entries=287
+rmd_remudero-oleyarcade-daemon_tree=/mnt/scratch/rmd/remudero-oleyarcade-state/remudero
+rmd_remudero-oleyarcade-daemon_tsx=yes
+rmd_remudero-oleyarcade-daemon_node_modules_entries=287
+rmd_remudero-console-daemon_tree=/mnt/scratch/rmd/remudero-console-state/remudero
+rmd_remudero-console-daemon_tsx=yes
+rmd_remudero-console-daemon_node_modules_entries=287
+rmd_remudero-wreckterra-daemon_tree=/mnt/scratch/rmd/remudero-wreckterra-state/remudero
+rmd_remudero-wreckterra-daemon_tsx=yes
+rmd_remudero-wreckterra-daemon_node_modules_entries=287
+rmd_remudero-ops-daemon_tree=/mnt/scratch/rmd/remudero-ops-state/remudero
+rmd_remudero-ops-daemon_tsx=yes
+rmd_remudero-ops-daemon_node_modules_entries=287
+rmd_remudero-neondrift-daemon_tree=/mnt/scratch/rmd/remudero-neondrift-state/remudero
+rmd_remudero-neondrift-daemon_tsx=yes
+rmd_remudero-neondrift-daemon_node_modules_entries=287
+rmd_remudero-roguedescent-daemon_tree=/mnt/scratch/rmd/remudero-roguedescent-state/remudero
+rmd_remudero-roguedescent-daemon_tsx=yes
+rmd_remudero-roguedescent-daemon_node_modules_entries=287
+rmd_remudero-wordisles-daemon_tree=/mnt/scratch/rmd/remudero-wordisles-state/remudero
+rmd_remudero-wordisles-daemon_tsx=yes
+rmd_remudero-wordisles-daemon_node_modules_entries=287
+rmd_remudero-site-daemon_tree=/mnt/scratch/rmd/rmd-site-state/remudero
+rmd_remudero-site-daemon_tsx=yes
+rmd_remudero-site-daemon_node_modules_entries=287
+install_head_sha=ce7f976dd1
+runtime_contract_verdict=healthy
+gc_repaired=none
+gc_verdict=UNHEALTHY — /mnt/scratch/rmd/remudero-wordisles-state/remudero
+gc_disabled_reason=warning: There are too many unreachable loose objects; run 'git prune' to remove them.
+gc_tree_6405442303217166045=/mnt/scratch/rmd/remudero-askthebot-state/remudero mounters=remudero-askthebot-daemon verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=2684 loose_bytes=131789597 loose_count_delta=0 loose_bytes_delta=0
+gc_tree_2693575636854565356=/mnt/scratch/rmd/remudero-askthebot-state/repos/askthebot mounters=remudero-askthebot-daemon,remudero-serve verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=13 loose_bytes=84970 loose_count_delta=0 loose_bytes_delta=0
+gc_tree_8852546864735324693=/mnt/scratch/rmd/remudero-console-state/remudero mounters=remudero-console-daemon verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=3459 loose_bytes=164222253 loose_count_delta=7 loose_bytes_delta=210916
+gc_tree_516520889818271885=/mnt/scratch/rmd/remudero-console-state/repos/remudero mounters=remudero-console-daemon,remudero-serve verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=0 loose_bytes=0 loose_count_delta=0 loose_bytes_delta=0
+gc_tree_10032619623246766351=/mnt/scratch/rmd/remudero-console-state/repos/remudero-console mounters=remudero-console-daemon,remudero-serve verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=2299 loose_bytes=8902144 loose_count_delta=8 loose_bytes_delta=28952
+gc_tree_4811327258067175855=/mnt/scratch/rmd/remudero-neondrift-state/remudero mounters=remudero-neondrift-daemon verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=3482 loose_bytes=168721680 loose_count_delta=18 loose_bytes_delta=473775
+gc_tree_14206917556165110498=/mnt/scratch/rmd/remudero-neondrift-state/repos/neon-drift mounters=remudero-neondrift-daemon,remudero-serve verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=1167 loose_bytes=271353401 loose_count_delta=0 loose_bytes_delta=0
+gc_tree_3009694473496622830=/mnt/scratch/rmd/remudero-oleyarcade-state/remudero mounters=remudero-oleyarcade-daemon verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=1281 loose_bytes=62048070 loose_count_delta=-1042 loose_bytes_delta=-45557744
+gc_tree_13392040688414949059=/mnt/scratch/rmd/remudero-oleyarcade-state/repos/oley-arcade mounters=remudero-oleyarcade-daemon,remudero-serve verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=48 loose_bytes=147451 loose_count_delta=0 loose_bytes_delta=0
+gc_tree_16713850383764843928=/mnt/scratch/rmd/remudero-ops-state/remudero mounters=remudero-ops-daemon verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=1876 loose_bytes=86580639 loose_count_delta=8 loose_bytes_delta=384233
+gc_tree_1558396919072066044=/mnt/scratch/rmd/remudero-ops-state/repos/remudero-ops mounters=remudero-ops-daemon,remudero-serve verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=4423 loose_bytes=217350225 loose_count_delta=52 loose_bytes_delta=2202954
+gc_tree_3705315233927823913=/mnt/scratch/rmd/remudero-roguedescent-state/remudero mounters=remudero-roguedescent-daemon verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=2374 loose_bytes=109431766 loose_count_delta=13 loose_bytes_delta=464484
+gc_tree_17221224767518737138=/mnt/scratch/rmd/remudero-roguedescent-state/repos/rogue-descent mounters=remudero-roguedescent-daemon,remudero-serve verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=982 loose_bytes=2019567 loose_count_delta=8 loose_bytes_delta=15871
+gc_tree_627853305320861192=/mnt/scratch/rmd/remudero-wildtrails-state/remudero mounters=remudero-wildtrails-daemon verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=3039 loose_bytes=142970092 loose_count_delta=13 loose_bytes_delta=464484
+gc_tree_6814228965394965182=/mnt/scratch/rmd/remudero-wildtrails-state/repos/wild-trails mounters=remudero-serve,remudero-wildtrails-daemon verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=520 loose_bytes=1894856 loose_count_delta=1 loose_bytes_delta=234
+gc_tree_17353010994877585858=/mnt/scratch/rmd/remudero-wordisles-state/remudero mounters=remudero-wordisles-daemon verdict=UNHEALTHY source=docker gc_log=absent leftovers=objects/pack/tmp_pack_4ErYhp@1798794691287445323,objects/pack/tmp_pack_EmCkcc@1798818110669713129,objects/pack/tmp_pack_QhraFj@1798825917445356952,objects/pack/tmp_pack_VQLX7J@1798798605525618405,objects/pack/tmp_pack_crE05w@1798837643362622604,objects/pack/tmp_pack_d6wSwg@1798802506408273131,objects/pack/tmp_pack_lHgicV@1798833729929186787 persistent=objects/pack/tmp_pack_4ErYhp,objects/pack/tmp_pack_EmCkcc,objects/pack/tmp_pack_QhraFj,objects/pack/tmp_pack_VQLX7J,objects/pack/tmp_pack_crE05w,objects/pack/tmp_pack_d6wSwg,objects/pack/tmp_pack_lHgicV loose_count=1611 loose_bytes=80059628 loose_count_delta=17 loose_bytes_delta=643974
+gc_tree_13605110648111883506=/mnt/scratch/rmd/remudero-wordisles-state/repos/v0-word-archipelago mounters=remudero-serve,remudero-wordisles-daemon verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=342 loose_bytes=439763 loose_count_delta=1 loose_bytes_delta=237
+gc_tree_17410642170934007433=/mnt/scratch/rmd/remudero-wreckterra-state/remudero mounters=remudero-wreckterra-daemon verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=2813 loose_bytes=133806031 loose_count_delta=17 loose_bytes_delta=643974
+gc_tree_8356708350155766127=/mnt/scratch/rmd/remudero-wreckterra-state/repos/wreckterra mounters=remudero-serve,remudero-wreckterra-daemon verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=131 loose_bytes=161264 loose_count_delta=10 loose_bytes_delta=20603
+gc_tree_3081294825775969459=/mnt/scratch/rmd/rmd-site-state/remudero mounters=remudero-site-daemon verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=2195 loose_bytes=107110468 loose_count_delta=0 loose_bytes_delta=0
+gc_tree_2094840077314188687=/mnt/scratch/rmd/rmd-site-state/repos/remudero-site mounters=remudero-serve,remudero-site-daemon verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=61 loose_bytes=82440 loose_count_delta=0 loose_bytes_delta=0
+gc_tree_987504166697665226=/mnt/scratch/rmd/rmd-state2/remudero mounters=remudero-daemon verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=434 loose_bytes=17189539 loose_count_delta=13 loose_bytes_delta=392020
+gc_tree_3099955914556562784=/mnt/scratch/rmd/rmd-state2/repos/remudero mounters=remudero-daemon,remudero-serve verdict=UNHEALTHY source=docker gc_log=present leftovers=none persistent=gc.log loose_count=8025 loose_bytes=257949165 loose_count_delta=17 loose_bytes_delta=591995 gc_log_reason=warning: There are too many unreachable loose objects; run 'git prune' to remove them.
+gc_tree_17587440508476899751=/mnt/scratch/rmd/rmd-state2/repos/remudero-ops mounters=remudero-daemon,remudero-serve verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=5494 loose_bytes=258420117 loose_count_delta=36 loose_bytes_delta=1703814
+gc_tree_17811501495837245560=/mnt/scratch/rmd/rmd-state2/repos/remudero-sandbox mounters=remudero-daemon,remudero-serve verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=70 loose_bytes=13408 loose_count_delta=0 loose_bytes_delta=0
+gc_tree_15372978870191414508=/mnt/scratch/rmd/rmd-state2/repos/wreckterra mounters=remudero-daemon,remudero-serve verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=0 loose_bytes=0 loose_count_delta=0 loose_bytes_delta=0
+gc_tree_9682758472681120962=/mnt/scratch/rmd/rmd-state2/serve-repo mounters=remudero-serve verdict=ok source=docker gc_log=absent leftovers=none persistent=none loose_count=5776 loose_bytes=225105310 loose_count_delta=41 loose_bytes_delta=1210893
+unresolvable_refs=0
+unresolvable_ref_first=none
+config_root=/home/craigoleyagent/rmd-state2
+config_root_source=env
+ledger_state=ok
+ledger_bytes=16739870
+disk_free_kb=16588616
+state_fs_device=/dev/nvme0n2p1
+state_fs_free_kb=16588616
+state_fs_reserve_kb=19719015
+root_fs_device=/dev/root
+root_fs_free_kb=25661072
+root_fs_reserve_kb=9586789
+scratch_fs_device=/dev/nvme1n1
+scratch_fs_free_kb=254965708
+disk_min_free_kb=16588616
+root_fs_total_kb=63911928
+root_fs_inodes_free=7499392
+swap_used_kb=15173840
+swap_total_kb=29360120
+janitor_log=/home/craigoleyagent/host-cleanup.log
+janitor_last_ts=2027-01-02T20:07:01Z
+janitor_last_before=60%
+janitor_last_after=60%
+janitor_last_freed=51MB
+janitor_last_removed=1
+janitor_last_freed_bytes=56639488
+
+janitor_phase_1=tsx|/mnt/scratch/tmp/tsx-1000|1|56639488
+prev_beat_ts=2027-01-02T20:35:02Z
+since_prev_beat_s=300
+restart_source=docker inspect remudero-daemon
+restart_verdict=ok
+image_build_sha_source=docker exec remudero-daemon cat /etc/rmd-build-sha
+acr_login_result=ok
+acr_login_ts=2027-01-02T20:36:47Z
+acr_login_reason=
+acr_login_registry=synthwatcholey0620
+backup_verdict=ok
+backup_ts=2027-01-02T04:39:58Z
+backup_offhost=ok
+disk_relief_verdict=FAILED: a disk has been short for 19h10m although the cleanup runs
+escalation_spool_verdict=ok
+escalation_spool_pending=0
+escalation_spool_drain_ts=2027-01-02T20:40:36.073Z
+draft_last_batch_ts=2027-01-02T20:04:11.228Z
+draft_last_outcome_ts=2027-01-02T19:46:26.326Z
+draft_last_outcome=skipped: the previous draft batch is still running
+draft_stall_verdict=ok
+draft_recall_verdict=collecting — 50 of 100 measurable rows
+draft_recall_since=2026-11-30T00:27:58.306Z
+draft_recall_rows=1483
+draft_recall_measurable=50
+draft_recall_cited=53
+draft_recall_in_shortlist=48
+draft_recall_pct=90.6
+draft_quality_verdict=collecting — 0 of 100 drafted proposals
+draft_quality_proposals=0
+draft_quality_since=none
+draft_quality_boot_proposals=0
+draft_last_batch_age_s=2151
+crash_loop_verdict=ok
+session_reaper_verdict=ok — sessions 0 (closing 0, orphans 0); logind not restarted (no proven orphan); processes stopped 0, kept 13; last Removed session 0m ago
+beat_script_path=/home/craigoleyagent/rmd-state2/daemon-install/scripts/fleet-heartbeat.sh
+beat_script_blob=9f05ca1223522e1cd4686bdf423e820a32bd1140
+install_root=/home/craigoleyagent/rmd-state2/daemon-install
+install_root_head_sha=ce7f976dd1
+install_script_blob=9f05ca1223522e1cd4686bdf423e820a32bd1140
+beat_code_verdict=current
+supervisor_last_age_s=203
+restart_container=remudero-daemon
+restart_count=0
+restart_max=5
+restart_policy=on-failure
+container_state=running
+container_exit_code=0
+image_build_sha=2663e752084e334835f1a763b97a0d72e02e0f52
+io_nvme0n2_roles=state,daemon
+io_nvme0n2_util_pct=31
+io_nvme0n2_await_ms=1.1
+io_nvme0n2_tps=830.4
+io_nvme0n1_roles=root,daemon
+io_nvme0n1_util_pct=5
+io_nvme0n1_await_ms=11.3
+io_nvme0n1_tps=279.5
+io_nvme1n1_roles=scratch,daemon
+io_nvme1n1_util_pct=61
+io_nvme1n1_await_ms=1.6
+io_nvme1n1_tps=12360.1
+io_cg_remudero-daemon_nvme0n2=rbps=8314662 wbps=807335 riops=293.6 wiops=34.8
+io_cg_remudero-daemon_nvme0n1=rbps=6813 wbps=21627 riops=0.4 wiops=0.1
+io_cg_remudero-daemon_nvme1n1=rbps=46097285 wbps=16363015 riops=3704.8 wiops=2020.8
+io_cg_remudero-wreckterra-daemon_nvme0n1=rbps=0 wbps=0 riops=0.0 wiops=0.0
+io_cg_remudero-wreckterra-daemon_nvme0n2=rbps=2572998 wbps=13230 riops=106.9 wiops=0.5
+io_cg_remudero-wreckterra-daemon_nvme1n1=rbps=2064657 wbps=887112 riops=176.1 wiops=189.9
+io_cg_remudero-oleyarcade-daemon_nvme0n2=rbps=729334 wbps=6021 riops=21.9 wiops=0.4
+io_cg_remudero-oleyarcade-daemon_nvme0n1=rbps=0 wbps=0 riops=0.0 wiops=0.0
+io_cg_remudero-oleyarcade-daemon_nvme1n1=rbps=2009593 wbps=457155 riops=153.9 wiops=80.6
+io_cg_remudero-ops-daemon_nvme0n1=rbps=0 wbps=0 riops=0.0 wiops=0.0
+io_cg_remudero-ops-daemon_nvme0n2=rbps=534050 wbps=104189 riops=51.2 wiops=0.8
+io_cg_remudero-ops-daemon_nvme1n1=rbps=3580710 wbps=458711 riops=287.5 wiops=107.8
+io_cg_remudero-askthebot-daemon_nvme0n2=rbps=2185 wbps=14 riops=0.5 wiops=0.0
+io_cg_remudero-askthebot-daemon_nvme0n1=rbps=0 wbps=0 riops=0.0 wiops=0.0
+io_cg_remudero-askthebot-daemon_nvme1n1=rbps=949849 wbps=23497 riops=58.8 wiops=0.2
+io_cg_remudero-site-daemon_nvme0n1=rbps=0 wbps=0 riops=0.0 wiops=0.0
+io_cg_remudero-site-daemon_nvme0n2=rbps=32536 wbps=3140 riops=1.8 wiops=0.0
+io_cg_remudero-site-daemon_nvme1n1=rbps=571324 wbps=27 riops=23.8 wiops=0.0
+io_cg_remudero-neondrift-daemon_nvme0n1=rbps=82 wbps=0 riops=0.0 wiops=0.0
+io_cg_remudero-neondrift-daemon_nvme0n2=rbps=2433830 wbps=2117864 riops=96.9 wiops=85.9
+io_cg_remudero-neondrift-daemon_nvme1n1=rbps=3760838 wbps=1061519 riops=238.8 wiops=191.2
+io_cg_remudero-roguedescent-daemon_nvme0n1=rbps=0 wbps=0 riops=0.0 wiops=0.0
+io_cg_remudero-roguedescent-daemon_nvme0n2=rbps=974889 wbps=619424 riops=52.7 wiops=2.9
+io_cg_remudero-roguedescent-daemon_nvme1n1=rbps=3410562 wbps=1586121 riops=231.4 wiops=216.6
+io_cg_remudero-wordisles-daemon_nvme0n2=rbps=624435 wbps=6950 riops=47.5 wiops=0.4
+io_cg_remudero-wordisles-daemon_nvme0n1=rbps=41 wbps=0 riops=0.0 wiops=0.0
+io_cg_remudero-wordisles-daemon_nvme1n1=rbps=5034052 wbps=3412077 riops=406.1 wiops=370.3
+io_cg_remudero-console-daemon_nvme0n1=rbps=6362 wbps=10813 riops=0.3 wiops=0.0
+io_cg_remudero-console-daemon_nvme0n2=rbps=496845 wbps=22050 riops=80.0 wiops=3.4
+io_cg_remudero-console-daemon_nvme1n1=rbps=5222318 wbps=3968942 riops=494.8 wiops=440.0
+io_cg_remudero-wildtrails-daemon_nvme0n1=rbps=0 wbps=0 riops=0.0 wiops=0.0
+io_cg_remudero-wildtrails-daemon_nvme0n2=rbps=690408 wbps=19934 riops=48.2 wiops=0.5
+io_cg_remudero-wildtrails-daemon_nvme1n1=rbps=1387711 wbps=572293 riops=144.9 wiops=138.4
+io_devices=nvme0n2,nvme0n1,nvme1n1
+io_interval_s=300
+io_nvme0n1_readers=docker.service:2331744:63.4,azureotelcollector.service:1582367:10.0,containerd.service:1492733:26.6,cron.service:1453315:17.5,systemd-journald.service:682612:49.0
+io_nvme0n2_readers=remudero-daemon:8314662:293.6,remudero-serve:5279771:211.5,remudero-wreckterra-daemon:2572998:106.9,remudero-neondrift-daemon:2433830:96.9,remudero-roguedescent-daemon:974889:52.7
+io_nvme1n1_readers=remudero-daemon:46097285:3704.8,remudero-serve:32740748:6529.9,remudero-console-daemon:5222318:494.8,remudero-wordisles-daemon:5034052:406.1,remudero-neondrift-daemon:3760838:238.8
+mem_containers=remudero-daemon,remudero-askthebot-daemon,remudero-wildtrails-daemon,remudero-oleyarcade-daemon,remudero-console-daemon,remudero-wreckterra-daemon,remudero-ops-daemon,remudero-neondrift-daemon,remudero-roguedescent-daemon,remudero-wordisles-daemon,remudero-site-daemon
+mem_interval_s=300
+mem_remudero-daemon_high_mib=24930
+mem_remudero-daemon_max_mib=26243
+mem_remudero-daemon_current_mib=13796
+mem_remudero-daemon_anon_mib=9907
+mem_remudero-daemon_file_mib=868
+mem_remudero-daemon_swap_mib=8191
+mem_remudero-daemon_swap_max_mib=8192
+mem_remudero-daemon_policy_high_mib=15503
+mem_remudero-daemon_policy_source=tuned_state
+mem_remudero-daemon_high_events_delta=0
+mem_remudero-daemon_refault_file_pages_delta=3605378
+mem_remudero-daemon_tuner_action=grow
+mem_remudero-daemon_tuner_ts=2026-12-28T07:29:35Z
+mem_remudero-daemon_tuner_reason=443 high events and 18722 MiB of file refaults per 5 min; step bounded by half the 5271 MiB headroom above two reserves
+mem_remudero-askthebot-daemon_high_mib=4890
+mem_remudero-askthebot-daemon_max_mib=5148
+mem_remudero-askthebot-daemon_current_mib=1168
+mem_remudero-askthebot-daemon_anon_mib=1115
+mem_remudero-askthebot-daemon_file_mib=7
+mem_remudero-askthebot-daemon_swap_mib=40
+mem_remudero-askthebot-daemon_swap_max_mib=4096
+mem_remudero-askthebot-daemon_policy_high_mib=1820
+mem_remudero-askthebot-daemon_policy_source=tuned_state
+mem_remudero-askthebot-daemon_high_events_delta=0
+mem_remudero-askthebot-daemon_refault_file_pages_delta=37565
+mem_remudero-askthebot-daemon_tuner_action=grow
+mem_remudero-askthebot-daemon_tuner_ts=2026-12-21T19:40:00Z
+mem_remudero-askthebot-daemon_tuner_reason=111 high events and 1310 MiB of file refaults per 5 min; step bounded by half the 5302 MiB headroom above two reserves
+mem_remudero-wildtrails-daemon_high_mib=5916
+mem_remudero-wildtrails-daemon_max_mib=12288
+mem_remudero-wildtrails-daemon_current_mib=643
+mem_remudero-wildtrails-daemon_anon_mib=384
+mem_remudero-wildtrails-daemon_file_mib=126
+mem_remudero-wildtrails-daemon_swap_mib=620
+mem_remudero-wildtrails-daemon_swap_max_mib=4096
+mem_remudero-wildtrails-daemon_policy_high_mib=1820
+mem_remudero-wildtrails-daemon_policy_source=tuned_state
+mem_remudero-wildtrails-daemon_high_events_delta=0
+mem_remudero-wildtrails-daemon_refault_file_pages_delta=99363
+mem_remudero-wildtrails-daemon_tuner_action=grow
+mem_remudero-wildtrails-daemon_tuner_ts=2026-12-25T17:36:18Z
+mem_remudero-wildtrails-daemon_tuner_reason=98 high events and 631 MiB of file refaults per 5 min; step bounded by half the 3824 MiB headroom above two reserves
+mem_remudero-oleyarcade-daemon_high_mib=7322
+mem_remudero-oleyarcade-daemon_max_mib=7708
+mem_remudero-oleyarcade-daemon_current_mib=482
+mem_remudero-oleyarcade-daemon_anon_mib=347
+mem_remudero-oleyarcade-daemon_file_mib=23
+mem_remudero-oleyarcade-daemon_swap_mib=406
+mem_remudero-oleyarcade-daemon_swap_max_mib=4096
+mem_remudero-oleyarcade-daemon_policy_high_mib=1820
+mem_remudero-oleyarcade-daemon_policy_source=tuned_state
+mem_remudero-oleyarcade-daemon_high_events_delta=0
+mem_remudero-oleyarcade-daemon_refault_file_pages_delta=114009
+mem_remudero-oleyarcade-daemon_tuner_action=grow
+mem_remudero-oleyarcade-daemon_tuner_ts=2026-12-16T03:06:11Z
+mem_remudero-oleyarcade-daemon_tuner_reason=2781 high events and 1911 MiB of file refaults per 5 min; step bounded by half the 7231 MiB headroom above two reserves
+mem_remudero-console-daemon_high_mib=3867
+mem_remudero-console-daemon_max_mib=4071
+mem_remudero-console-daemon_current_mib=893
+mem_remudero-console-daemon_anon_mib=667
+mem_remudero-console-daemon_file_mib=79
+mem_remudero-console-daemon_swap_mib=238
+mem_remudero-console-daemon_swap_max_mib=4096
+mem_remudero-console-daemon_policy_high_mib=2906
+mem_remudero-console-daemon_policy_source=tuned_state
+mem_remudero-console-daemon_high_events_delta=0
+mem_remudero-console-daemon_refault_file_pages_delta=178463
+mem_remudero-console-daemon_tuner_action=grow
+mem_remudero-console-daemon_tuner_ts=2026-12-09T18:48:32Z
+mem_remudero-console-daemon_tuner_reason=38 high events and 682 MiB of file refaults per 5 min; step bounded by half the 6847 MiB headroom above two reserves
+mem_remudero-wreckterra-daemon_high_mib=3952
+mem_remudero-wreckterra-daemon_max_mib=4161
+mem_remudero-wreckterra-daemon_current_mib=899
+mem_remudero-wreckterra-daemon_anon_mib=525
+mem_remudero-wreckterra-daemon_file_mib=126
+mem_remudero-wreckterra-daemon_swap_mib=788
+mem_remudero-wreckterra-daemon_swap_max_mib=4096
+mem_remudero-wreckterra-daemon_policy_high_mib=1820
+mem_remudero-wreckterra-daemon_policy_source=tuned_state
+mem_remudero-wreckterra-daemon_high_events_delta=0
+mem_remudero-wreckterra-daemon_refault_file_pages_delta=210335
+mem_remudero-wreckterra-daemon_tuner_action=grow
+mem_remudero-wreckterra-daemon_tuner_ts=2026-12-22T00:54:45Z
+mem_remudero-wreckterra-daemon_tuner_reason=302 high events and 693 MiB of file refaults per 5 min; step bounded by half the 8215 MiB headroom above two reserves
+mem_remudero-ops-daemon_high_mib=2794
+mem_remudero-ops-daemon_max_mib=2942
+mem_remudero-ops-daemon_current_mib=1511
+mem_remudero-ops-daemon_anon_mib=1259
+mem_remudero-ops-daemon_file_mib=114
+mem_remudero-ops-daemon_swap_mib=298
+mem_remudero-ops-daemon_swap_max_mib=4096
+mem_remudero-ops-daemon_policy_high_mib=1820
+mem_remudero-ops-daemon_policy_source=tuned_state
+mem_remudero-ops-daemon_high_events_delta=0
+mem_remudero-ops-daemon_refault_file_pages_delta=193691
+mem_remudero-ops-daemon_tuner_action=grow
+mem_remudero-ops-daemon_tuner_ts=2026-12-17T14:31:12Z
+mem_remudero-ops-daemon_tuner_reason=228 high events and 392 MiB of file refaults per 5 min; step bounded by half the 7928 MiB headroom above two reserves
+mem_remudero-neondrift-daemon_high_mib=5148
+mem_remudero-neondrift-daemon_max_mib=12288
+mem_remudero-neondrift-daemon_current_mib=395
+mem_remudero-neondrift-daemon_anon_mib=251
+mem_remudero-neondrift-daemon_file_mib=15
+mem_remudero-neondrift-daemon_swap_mib=288
+mem_remudero-neondrift-daemon_swap_max_mib=4096
+mem_remudero-neondrift-daemon_policy_high_mib=1820
+mem_remudero-neondrift-daemon_policy_source=tuned_state
+mem_remudero-neondrift-daemon_high_events_delta=0
+mem_remudero-neondrift-daemon_refault_file_pages_delta=375959
+mem_remudero-neondrift-daemon_tuner_action=grow
+mem_remudero-neondrift-daemon_tuner_ts=2026-12-27T17:54:21Z
+mem_remudero-neondrift-daemon_tuner_reason=293 high events and 79 MiB of file refaults per 5 min; step bounded by half the 12116 MiB headroom above two reserves
+mem_remudero-roguedescent-daemon_high_mib=4606
+mem_remudero-roguedescent-daemon_max_mib=12288
+mem_remudero-roguedescent-daemon_current_mib=669
+mem_remudero-roguedescent-daemon_anon_mib=377
+mem_remudero-roguedescent-daemon_file_mib=73
+mem_remudero-roguedescent-daemon_swap_mib=570
+mem_remudero-roguedescent-daemon_swap_max_mib=4096
+mem_remudero-roguedescent-daemon_policy_high_mib=1278
+mem_remudero-roguedescent-daemon_policy_source=tuned_state
+mem_remudero-roguedescent-daemon_high_events_delta=0
+mem_remudero-roguedescent-daemon_refault_file_pages_delta=209245
+mem_remudero-roguedescent-daemon_tuner_action=grow
+mem_remudero-roguedescent-daemon_tuner_ts=2026-12-31T03:52:50Z
+mem_remudero-roguedescent-daemon_tuner_reason=26 high events and 331 MiB of file refaults per 5 min; step bounded by half the 15989 MiB headroom above two reserves
+mem_remudero-wordisles-daemon_high_mib=8538
+mem_remudero-wordisles-daemon_max_mib=8988
+mem_remudero-wordisles-daemon_current_mib=1027
+mem_remudero-wordisles-daemon_anon_mib=705
+mem_remudero-wordisles-daemon_file_mib=105
+mem_remudero-wordisles-daemon_swap_mib=934
+mem_remudero-wordisles-daemon_swap_max_mib=4096
+mem_remudero-wordisles-daemon_policy_high_mib=1820
+mem_remudero-wordisles-daemon_policy_source=tuned_state
+mem_remudero-wordisles-daemon_high_events_delta=0
+mem_remudero-wordisles-daemon_refault_file_pages_delta=274621
+mem_remudero-wordisles-daemon_tuner_action=grow
+mem_remudero-wordisles-daemon_tuner_ts=2026-12-23T21:48:19Z
+mem_remudero-wordisles-daemon_tuner_reason=154 high events and 1663 MiB of file refaults per 5 min; step bounded by half the 10810 MiB headroom above two reserves
+mem_remudero-site-daemon_high_mib=3240
+mem_remudero-site-daemon_max_mib=3411
+mem_remudero-site-daemon_current_mib=20
+mem_remudero-site-daemon_anon_mib=0
+mem_remudero-site-daemon_file_mib=13
+mem_remudero-site-daemon_swap_mib=1
+mem_remudero-site-daemon_swap_max_mib=4096
+mem_remudero-site-daemon_policy_high_mib=2304
+mem_remudero-site-daemon_policy_source=tuned_state
+mem_remudero-site-daemon_high_events_delta=0
+mem_remudero-site-daemon_refault_file_pages_delta=20836
+mem_remudero-site-daemon_tuner_action=grow
+mem_remudero-site-daemon_tuner_ts=2026-12-23T02:47:29Z
+mem_remudero-site-daemon_tuner_reason=388 high events and 593 MiB of file refaults per 5 min; step bounded by half the 7055 MiB headroom above two reserves
+fleet_memory_high_containers=remudero-daemon,remudero-askthebot-daemon,remudero-wildtrails-daemon,remudero-oleyarcade-daemon,remudero-console-daemon,remudero-wreckterra-daemon,remudero-ops-daemon,remudero-neondrift-daemon,remudero-roguedescent-daemon,remudero-wordisles-daemon,remudero-site-daemon,remudero-serve
+fleet_memory_high_sample=complete
+fleet_memory_high_finite_sum_mib=82758
+fleet_memory_high_finite_count=12
+fleet_memory_high_unlimited_count=0
+fleet_memory_high_unreadable_count=0
+host_memory_total_mib=32086
+host_memory_reserve_mib=2048
+host_memory_available_mib=6267
+host_swapin_pages_per_s=15004
+host_swapout_pages_per_s=4358
+host_swap_rate_interval_s=300
+host_psi_memory_some_avg10=21.92
+host_psi_memory_full_avg10=10.57
+cpu_containers=remudero-daemon,remudero-askthebot-daemon,remudero-wildtrails-daemon,remudero-oleyarcade-daemon,remudero-console-daemon,remudero-wreckterra-daemon,remudero-ops-daemon,remudero-neondrift-daemon,remudero-roguedescent-daemon,remudero-wordisles-daemon,remudero-site-daemon,remudero-serve
+cpu_sample=complete
+cpu_interval_s=300
+cpu_remudero-daemon_pct=367
+cpu_remudero-askthebot-daemon_pct=6
+cpu_remudero-wildtrails-daemon_pct=21
+cpu_remudero-oleyarcade-daemon_pct=19
+cpu_remudero-console-daemon_pct=28
+cpu_remudero-wreckterra-daemon_pct=22
+cpu_remudero-ops-daemon_pct=32
+cpu_remudero-neondrift-daemon_pct=19
+cpu_remudero-roguedescent-daemon_pct=28
+cpu_remudero-wordisles-daemon_pct=24
+cpu_remudero-site-daemon_pct=2
+cpu_remudero-serve_pct=116
+fleet_cpu_pct=684
+host_cpu_count=8
+host_cpu_capacity_pct=800
+host_cpu_pct=799
+outside_fleet_cpu_pct=115
+host_load_1m=79.40
+host_load_5m=82.55
+host_load_15m=81.63
+host_psi_cpu_some_avg10=90.58
+host_psi_cpu_some_avg60=91.22
+host_psi_cpu_some_avg300=90.95
+consumer_compiled_builds_kb=4241848
+consumer_compiled_builds_device=/dev/nvme0n2p1
+consumer_codex_home_kb=14759560
+consumer_codex_home_device=/dev/nvme0n2p1
+consumer_state_backups_kb=18781108
+consumer_state_backups_device=/dev/nvme0n2p1
+consumer_review_trees_kb=8
+consumer_review_trees_device=/dev/nvme0n2p1
+consumer_state_cache_kb=4932120
+consumer_state_cache_device=/dev/nvme0n2p1
+consumer_worktrees_kb=3970080
+consumer_worktrees_device=/dev/nvme1n1
+consumer_state_kb=15381256
+consumer_state_device=/dev/nvme0n2p1
+consumer_docker_kb=unknown
+consumer_docker_device=/dev/nvme1n1
+consumer_docker_unread=denied
+consumer_containerd_kb=unknown
+consumer_containerd_device=/dev/nvme1n1
+consumer_containerd_unread=denied
+consumer_rmd_tmp_kb=462888
+consumer_rmd_tmp_device=/dev/nvme0n2p1
+consumer_rmd_kb=103293580
+consumer_rmd_device=/dev/nvme0n2p1
+consumer_scratch_kb=4856420
+consumer_scratch_device=/dev/nvme1n1
+consumer_coverage_kb=8
+consumer_coverage_device=/dev/nvme1n1
+consumer_transcripts_kb=14760660
+consumer_transcripts_device=/dev/nvme0n2p1
+consumer_npm_cache_kb=2554316
+consumer_npm_cache_device=/dev/root
+consumer_tsx_cache_kb=157116
+consumer_tsx_cache_device=/dev/nvme0n2p1,/dev/nvme1n1,/dev/root
+consumer_tmp_leftovers_kb=88
+consumer_tmp_leftovers_device=/dev/nvme1n1,/dev/root
+consumer_hand_worktrees_kb=5785248
+consumer_hand_worktrees_device=/dev/root
+consumer_measured_ts=2027-01-02T17:40:01Z
+consumer_walk_state=unchanged
+consumer_walk_signature=344428332
