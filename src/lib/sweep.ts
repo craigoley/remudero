@@ -25809,6 +25809,30 @@ export function trackInboxDraftBatch<T>(work: () => Promise<T>): Promise<T> {
   return result;
 }
 
+/** The drafts of this process that still wait for memory, each with the start of its wait. */
+const waitingInboxDrafts = new Map<AbortController, number>();
+
+/** Runs a draft's memory wait so that {@link giveUpWaitingInboxDrafts} can end it. Only a draft that has done no work yet
+ *  waits through here, so giving up its place loses nothing: its worker never started, and the proposal stays due. */
+export async function waitAsInboxDraft<T>(signal: AbortSignal | undefined, wait: (signal: AbortSignal) => Promise<T>): Promise<T> {
+  const giveUp = new AbortController();
+  waitingInboxDrafts.set(giveUp, systemClock.now());
+  try {
+    return await wait(signal ? AbortSignal.any([signal, giveUp.signal]) : giveUp.signal);
+  } finally {
+    waitingInboxDrafts.delete(giveUp);
+  }
+}
+
+/** Ends the memory wait of each draft that began to wait before `sinceMs`, when the restart became due. Returns how many.
+ *  On 2027-01-02 one batch held a due restart for over an hour while its drafts waited for memory. A batch let in after
+ *  that moment had already been held for its whole gap (W1-T18194), so it keeps its place. */
+export function giveUpWaitingInboxDrafts(sinceMs: number): number {
+  const ending = [...waitingInboxDrafts].filter(([, startedMs]) => startedMs < sinceMs);
+  for (const [giveUp] of ending) giveUp.abort();
+  return ending.length;
+}
+
 function inboxDraftRestartItems(): RestartDrainInventoryEntry[] {
   return [...inboxDraftBatches].map(([settled, admitted_at_ms]) => ({
     what: "inbox-draft", kind: "inbox-draft", phase: "draft", admitted_at_ms, settled,

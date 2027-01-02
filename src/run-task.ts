@@ -217,7 +217,7 @@ import { inspectCapabilityDecision, replayCapabilityDecisions, compareCapability
   loadCapabilityInspectionSource, readInspectionJson } from "./lib/capability-inspection.js";
 import { revisionedRead, type ReadGeneration } from "./lib/read-plane.js";
 import { fixRoundClaimId, mergedRiskStops, commandVerbsAddedByDiff, isVerbRegistrationPath, type ClosedPrFact } from "./lib/sweep.js";
-import { reportReviewPhase, trackInboxDraftBatch } from "./lib/sweep.js";
+import { reportReviewPhase, trackInboxDraftBatch, waitAsInboxDraft } from "./lib/sweep.js";
 import { LANDING_REVIEW_KIND, trackInFlightReview } from "./lib/sweep.js";
 import {
   applyStaleFixDispatchRecovery,
@@ -3339,7 +3339,7 @@ import { captureHeavyNewBuildStartupGate } from "./lib/heavy-ready-startup.js";
 import { daemonOwnedProcess } from "./lib/host-memory-learning.js";
 import { runCheckProofAdmitted } from "./lib/check-proof-admission.js";
 import { installShadowMemorySink, ownContainerWorkLive, readContainerMemoryHeadroom, type ContainerMemoryHeadroom } from "./lib/host-memory-shadow.js";
-import { installStarvationAlertSink } from "./lib/host-memory-admission.js";
+import { awaitMemoryAdmission, installStarvationAlertSink } from "./lib/host-memory-admission.js";
 import { buildYieldsToRepair } from "./lib/repair-memory-demand.js";
 // W1-T2557: reuses cost-anomaly's ALREADY-COMMITTED multiplier/minSamples policy data for the
 // runaway-turns bound below — see `deriveRunawayTurnBound`'s own doc for why this borrows that
@@ -35631,6 +35631,10 @@ export async function draftProposalBatch(
           return { ...await benchmarkNonDispatchSpawn("inbox-draft", rawSpawn)({
             ...spawnArgs,
             providerRouting,
+            // A first draft that still waits for memory gives up its place to a due restart. A redraft keeps its place: its
+            // earlier answer is already paid for.
+            ...(ctx === undefined || ctx.attempt === 1 ? { admitWorkerMemory: (request, ports) =>
+              waitAsInboxDraft(request.signal, signal => awaitMemoryAdmission({ ...request, signal }, ports)) } : {}),
             ...(inboxDraftMount.provider === "cash" && spawnArgs.draftRouting && subscriptionRetryIds?.has(proposal.id) ? {
               draftRouting: { ...spawnArgs.draftRouting, subscriptionRetry: true },
             } : {}),
