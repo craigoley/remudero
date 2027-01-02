@@ -7321,6 +7321,16 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         settled.abort();
       }
     };
+    // W1-T20830: the commit a gate judged whole, or undefined when it read anything besides that commit.
+    const judgedCommit = async (): Promise<string | undefined> => {
+      try {
+        if (commitsAhead(worktreePath, "origin/main") === 0) return undefined;
+        return await onPushedTree(async () => leftOut.keptReason !== undefined ? undefined
+          : (await hostWorktreeGitAsync(worktreePath, ["rev-parse", "HEAD"])).trim());
+      } catch {
+        return undefined; // An unread commit is not a known one: the gate runs again.
+      }
+    };
     const gateDue = preopenGate !== undefined && !parseReport(fullText(impl))?.prUrl;
     if (gateDue) {
       const workerYield = await yieldAtWorkerBoundary("worker", "preopen_gate");
@@ -7347,6 +7357,7 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
       updatePreopenGateAlert({ ...gateHistory, log });
       if (gate.kind === "fail") {
         brokenTests = brokenOlderTests(gate.failedSteps);
+        const failedCommit = await judgedCommit();
         const preopenYield = await yieldAtWorkerBoundary("preopen_gate", "implementing");
         if (preopenYield) return preopenYield;
         noteRestartPhase("implementing");
@@ -7375,16 +7386,23 @@ export async function runTaskBody(ctx: RunTaskContext, host: RunTaskCommandHost)
         const gateFail = failOnWorkerError(impl, "implement.preopen_continued");
         if (gateFail) return gateFail;
         await commitShellLessEditsAgain();
-        const regated = await gateOrYield(preopenGate);
-        if ("yielded" in regated) return regated.yielded;
-        const repairedGate = regated.result;
-        const { failed_detail: repairedFailedDetail, ...repairedGateFields } = preopenGateLedgerFields(repairedGate);
-        log(PREOPEN_GATE_STEP, { after_repair: true, result: repairedGate.kind, ...await treeCommittedField(), ...leftOutLedgerFields(leftOut),
-          ...(repairedGate.credentialCheck ? { credential_check: repairedGate.credentialCheck } : {}),
-          failed: repairedGate.kind === "fail" ? repairedGate.failedSteps : [], duration_ms: repairedGate.durationMs,
-          ...(repairedFailedDetail ? { failed_detail: repairedFailedDetail } : {}),
-          ...(repairedGate.kind === "unmeasured" || repairedGate.kind === "skipped" ? { reason: repairedGate.reason } : {}), ...repairedGateFields });
-        updatePreopenGateAlert({ ...gateHistory, log });
+        let repairedGate: typeof gated.result = gate;
+        // W1-T20830: a turn whose edits were all refused leaves the commit that failed, so its answer stands. The row is not
+        // a gate row: health and the alert count gate rows, and nothing was measured here.
+        if (failedCommit !== undefined && await judgedCommit() === failedCommit) {
+          log("implement.preopen_gate_kept", { result: gate.kind, failed: gate.failedSteps, head_sha: failedCommit, ...leftOutLedgerFields(leftOut) });
+        } else {
+          const regated = await gateOrYield(preopenGate);
+          if ("yielded" in regated) return regated.yielded;
+          repairedGate = regated.result;
+          const { failed_detail: repairedFailedDetail, ...repairedGateFields } = preopenGateLedgerFields(repairedGate);
+          log(PREOPEN_GATE_STEP, { after_repair: true, result: repairedGate.kind, ...await treeCommittedField(), ...leftOutLedgerFields(leftOut),
+            ...(repairedGate.credentialCheck ? { credential_check: repairedGate.credentialCheck } : {}),
+            failed: repairedGate.kind === "fail" ? repairedGate.failedSteps : [], duration_ms: repairedGate.durationMs,
+            ...(repairedFailedDetail ? { failed_detail: repairedFailedDetail } : {}),
+            ...(repairedGate.kind === "unmeasured" || repairedGate.kind === "skipped" ? { reason: repairedGate.reason } : {}), ...repairedGateFields });
+          updatePreopenGateAlert({ ...gateHistory, log });
+        }
         const remainingCredentials = repairedGate.credentialCheck?.places ?? [];
         if (remainingCredentials.length > 0) {
           const reason = `${taskId}: credential-shaped value remains at ${remainingCredentials.join(", ")}`;
