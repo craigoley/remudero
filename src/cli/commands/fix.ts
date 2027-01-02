@@ -4339,7 +4339,9 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       if (pins === undefined) return undefined;
       const paths = [...new Set(pins.map((pin) => pin.path))].sort();
       const key = pinRequestKey(pins);
+      // The ruling's row says which assertions keep their text; the task record holds only a path and a value.
       const asked = { ...row, request_key: key, paths, replaces_pinned: pins };
+      const entries = pins.map(({ path, value }) => ({ path, value }));
       if (pinRequestRefusedBefore(round.ledger, { taskId: opts.taskId, prNumber: prNumber!, headSha: round.headSha, key })) return undefined;
       const failing = baseReproductionFiles(round.evidence.ciFailures ?? []);
       const ineligible = (reason: string) => { deps.log(PIN_REQUEST_STEP, { ...asked, outcome: "ineligible", reason }); return undefined; };
@@ -4362,7 +4364,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
       deps.log(PIN_REQUEST_STEP, { ...asked, ...ruling });
       if (ruling.outcome !== "approved") return undefined;
       const changed = host.workerChangedPaths(await git(["status", "--porcelain", "-z", "--no-renames", host.GIT_UNTRACKED_FILES_ALL]));
-      const amendment = await amendScope(paths, changed, round.headSha, true, { replaces_pinned: pins, saved_paths: changed }, undefined, paths);
+      const amendment = await amendScope(paths, changed, round.headSha, true, { replaces_pinned: entries, saved_paths: changed }, undefined, paths);
       return amendment.kind === "refused" ? undefined : amendment;
     } catch (error) {
       deps.log(PIN_REQUEST_STEP, { ...row, outcome: "failed", reason: String(error).slice(0, 500) });

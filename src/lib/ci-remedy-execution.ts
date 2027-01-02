@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { stripTypeScriptTypes } from "node:module";
 import { basename, join as joinPath } from "node:path";
 import { parse, type AnyNode } from "acorn";
-import { ASSERTION_TEST_FILE, replacedPinHeld, type ReplacedPin } from "./fix-round-assertion-drop.js";
+import { ASSERTION_TEST_FILE, replacedPinHeld, type RefusedPin, type ReplacedPin } from "./fix-round-assertion-drop.js";
 import { systemClock } from "./clock.js";
 import { captureImportedModule, importedModuleOf, type ImportedModuleEvidence } from "./prevention-source-evidence.js";
 import { fileURLToPath } from "node:url";
@@ -426,7 +426,7 @@ export interface UnreadExpectation { cause: unknown; path?: string; side?: "star
  */
 export async function readExpectationRewriteRefusal(
   git: (args: string[]) => Promise<string>, worktree: string, base: string, head: "HEAD" | undefined, answered: unknown,
-  unread: (error: string, detail: UnreadExpectation) => void, replaced: readonly ReplacedPin[] = [], pins: ReplacedPin[] = [],
+  unread: (error: string, detail: UnreadExpectation) => void, replaced: readonly ReplacedPin[] = [], pins: RefusedPin[] = [],
 ): Promise<string | undefined> {
   const finding = stringsIn(answered);
   try {
@@ -474,7 +474,10 @@ export async function readExpectationRewriteRefusal(
           // W1-T17631: a pinned value the task's replaces_pinned names in this file counts as named.
           .filter((one) => !replaced.some((pin) => replacedPinHeld(from, one.text, pin) || replacedPinHeld(path, one.text, pin)));
         refused.push(...gone.map((one) => `${from}: "${one.text}"`));
-        pins.push(...gone.map((one) => ({ path: from, value: one.text })));
+        // Counted by copies: a test that holds an assertion twice and keeps one of them replaced the other.
+        const copies = (side: readonly Expectation[], one: Expectation) => side.filter((other) => other.title === one.title && other.text === one.text).length;
+        pins.push(...gone.map((one) => ({ path: from, value: one.text,
+          ...(copies(after, one) >= copies(before, one) ? { textStays: true as const } : {}) })));
       } catch (cause) {
         // Report each unreadable file so the caller can refuse the round with its read errors.
         unread(`${path}: ${String(cause)}`, { cause, path });
