@@ -2722,10 +2722,8 @@ export function productionFixProgressJudge(opts: {
     const spawn = opts.spawn ?? benchmarkNonDispatchSpawn("risk-judge");
     const primaryArgs: SpawnWorkerArgs = { ...args, prompt, memoryShadow: { ...args.memoryShadow, ...lightPassMemoryWaitPorts() },
       ...(mount.provider === undefined ? {} : { mountProvider: mount.provider }) };
-    // W1-T15163: a worker that ended without a result (a non-success subtype, or a throw before one) is asked once
-    // more at once with its provider excluded. A worker that returned a success subtype is never re-asked here.
-    // The round this verdict lets start waits for memory as a fix, so the judgment does too; as advisory work it waited behind every
-    // new build. Only its place in the queue: it is still reserved and measured as the small start it is, and a shadow copy keeps its own.
+    // W1-T15163: retry a missing or unsuccessful result once and exclude its provider. A successful subtype ends the attempt.
+    // Queue the judgment with fixes for memory admission. Its reservation and measurement still reflect its own size, as do the shadow's.
     const attempt = await askFixProgressJudgeOnce(spawn, { ...primaryArgs, memoryRankAs: "fix" });
     if (attempt === undefined) return undefined;
     const { result, reaskedFrom } = attempt;
@@ -3938,8 +3936,7 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
   // W1-T516: an `armImpl` WRAPPER, not a change to the `arm` dep's `pr.taskId` argument below, which test/arm-outcome-five-sites.test.ts source-locks as an expression
   // body. It re-derives the PR number from `prUrl`, as `logArmAttribution` does, and passes `taskId` through unchanged when that cannot be parsed (fail closed).
   // W1-T6595: `checksGreenReviewed` carries what the `mergeable` disposition observed, so a green, reviewed plan PR GitHub reads `blocked` still direct-merges.
-  // W1-T15506: the pass's open-PR list carries every head and review state, so the shared-commits guard reads no GitHub list for the sweep's arm; with no list the
-  // default reader stays.
+  // W1-T15506: the shared-commits guard uses the pass's complete head and review list when supplied.
   const passSharedCommits = (openPrs: readonly OpenPrView[] | undefined) => openPrs === undefined ? {} : {
     sharedCommits: (prUrl: string) => readSharedCommitsAsync(prUrl, () => config, sweepOpenHeads(openPrs), (row) => log(SHARED_COMMITS_REFUSED_STEP, row)) };
   const sweepArmImpl = (
@@ -4517,10 +4514,8 @@ export function buildSweepEffects(deps: BuildSweepEffectsDeps): Pick<
       return typeof folded === "object" ? { ...folded, error: attemptError } : folded;
     }, pr.prUrl),
 
-    // W1-T1000002 — THE CONVERGING WITHDRAWAL: sweep.ts calls this ONLY when an operator hold
-    // stands over a PR GitHub already reports armed (`disarmAutoMerge(` — the grep proof that
-    // the sweep now owns a withdrawal call site of its own). `disarmImpl` never throws, so no
-    // try/catch is needed here; the ledger line naming who held it and why is written by the caller (sweep.ts's own `automerge.hold_withdrawal`), never duplicated here.
+    // W1-T1000002 — THE CONVERGING WITHDRAWAL: only an operator hold over an already armed PR triggers `disarmAutoMerge(`.
+    // `disarmImpl` never throws. The caller owns the `automerge.hold_withdrawal` row with the holder and reason.
     readArmFacts: async (pr) => {
       try {
         const target = `repos/${owner}/${repo}`;
@@ -13772,11 +13767,9 @@ const OPS_AMENDMENT_REPAIR_WAIT_MS = 30 * 60_000;
 /** The time the round of a `fix.dispatch` row began, which its round id ends in. The row itself is written when the worker is done. */
 const FIX_DISPATCH_ROUND_START = /:(\d{13})$/;
 
-/** W1-T19765: whether the repair itself is owed the approved files at this head. A red that merging main alone cannot cure
- *  is repaired in the push that takes main in (the fix rung merges it), so CI runs once and not twice. Only the round that
- *  follows the ask: a later one at this head already had its turn, and a row with no readable time proves no recent ask.
- *  W1-T20393: a failed review is such a red too, unless it refuses only the scope that main now declares. And the round that
- *  asked had no turn yet: its own `fix.dispatch` row can follow its ask, because that row is written when the round ends. */
+/** W1-T19765: hold the branch for the first repair after a dated scope approval when merging main alone leaves it red.
+ * The repair merges main in its own push, avoiding a second CI run.
+ * W1-T20393: a failed review qualifies unless main's scope cures it. The asking round's `fix.dispatch` may follow the ask because it is written at completion. */
 function opsAmendmentRepairOwed(lines: readonly Record<string, unknown>[], pr: OpenPrView, nowMs: number): boolean {
   const reviewRed = pr.reviewState === "failure" && pr.unmetCriteria.some(criterion => !criterion.met &&
     !String(criterion.reason).startsWith(`${SCOPE_EXCEEDED_GATE_REFUSAL}:`));
@@ -22895,11 +22888,8 @@ export function codeScanningFixCiFailures(alerts: readonly CodeqlHeadAlert[], re
   }));
 }
 
-/** W1-T10066 — a fix round whose red includes a failed `CodeQL` check carries the head's alerts. The results check
- *  has no job log, so its entry would be blank; it is replaced by one entry per alert read at THIS head, and when
- *  none was read at this head a blank entry SAYS so rather than carrying a null tail; an entry that already has
- *  text keeps it. #14202: a failed `security-merge-policy` status is the same red and is treated alike; beside a
- *  failed CodeQL check the alerts are carried once. Other failures pass through. */
+/** W1-T10066: emit one entry per alert at this head. Without alerts, keep existing log text or explain the blank.
+ * #14202: CodeQL and `security-merge-policy` share one alert set. Pass unrelated failures through. */
 export function withCodeqlAlertEvidence(pr: Pick<OpenPrView, "headSha" | "codeqlHeadAlerts" | "securityMergePolicy">,
   failures: readonly CiFailure[]): CiFailure[] {
   const observed = pr.codeqlHeadAlerts;
@@ -23094,11 +23084,8 @@ async function observeCodeqlSummaryWording(deps: SweepDeps, pr: OpenPrView, wait
   }
 }
 
-/** W1-T13663 — this head's CodeQL runs read whole, none open now and none whose attempt BEGAN (created_at, or a re-run's
- *  run_started_at) after GitHub's standing check: nothing at this head will re-judge it, and no finished re-run is
- *  waiting on a check not yet visible. The run that produced the warning began before it and finishes after uploading
- *  it, so its later updated_at alone is no new judgement (#15133, #17217). An unread or truncated listing, or an
- *  unparseable time, never matches. */
+/** W1-T13663: require a complete listing with parseable times and no open run or attempt begun after the standing check.
+ * Use `created_at` or the rerun's `run_started_at`. A run can finish after uploading its warning, so its later `updated_at` alone proves no new judgment (#15133, #17217). */
 function codeqlNeverRejudged(body: unknown, headSha: string, standing: number): number | undefined {
   const listing = body as { total_count?: unknown; workflow_runs?: unknown } | null;
   const runs = listing?.workflow_runs;
@@ -23112,11 +23099,9 @@ function codeqlNeverRejudged(body: unknown, headSha: string, standing: number): 
   return atHead.some((run) => run.status !== "completed" || !(began(run) <= standing)) ? undefined : atHead.length;
 }
 
-/** W1-T13787 / W1-T14772 — dispatch the trusted producer once per PR head. Its receipt is written under the ledger lock
- *  BEFORE the dispatch, so a failed send is never repeated at this head. `unrecorded` names a receipt that could not be
- *  written (nothing was dispatched; the next pass tries again); otherwise `note` says what this pass did. It never writes
- *  a status, grants or merges. `posted` is the receipt's reading of the standing status (W1-T17505: a pending one carries
- *  no refusal on the view). */
+/** W1-T13787 / W1-T14772: write the receipt under the ledger lock before dispatch, so even a failed send spends this head's attempt.
+ * An `unrecorded` receipt leaves dispatch for the next pass. The receipt observes the standing status and leaves status, grants and merges to their owners.
+ * W1-T17505: pending contributes no refusal to the view. */
 async function redispatchSecurityProducerOnce(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>, pr: OpenPrView,
   row: { run_id: string; task_id: string; pr_number: number; pr_url: string; head_sha: string }, fresh: string,
   posted = `${pr.securityMergePolicy?.state}: ${pr.securityMergePolicy?.reason}`): Promise<{ unrecorded?: string; note: string }> {
@@ -23200,11 +23185,9 @@ async function redispatchOnSettledRead(deps: SweepDeps, lines: ReadonlyArray<Rec
   return `${waitReason} — ${dispatched.unrecorded ?? dispatched.note}`;
 }
 
-/** W1-T17505 — the producer posts security-merge-policy PENDING only while this head's CodeQL run is in flight, and that
- *  run's completion re-runs it. A re-run that dies on a GitHub transient leaves the pending standing with nothing to
- *  re-run it. The snapshot never carries a pending status's description (the tick reader's refusal reader reads only error
- *  and failure) and ci-gate's contract does not list the policy, so this is the snapshot's whole share of the shape:
- *  checks pending, nothing red, cancelled or failing review, and no ci-gate child pending. */
+/** W1-T17505: a transient can kill the policy rerun after CodeQL finishes and strand security-merge-policy PENDING.
+ * The snapshot lacks the pending description and ci-gate omits this policy. Look for pending checks with no red or cancelled check,
+ * failed review or pending ci-gate child. */
 export function securityPolicyPendingAfterCodeqlWait(pr: OpenPrView): boolean {
   if (pr.checksState !== "pending" || pr.reviewState === "failure" || (pr.redRequiredChecks?.length ?? 0) > 0 ||
     (pr.ciFailures?.length ?? 0) > 0 || (pr.cancelledRequiredChecks?.length ?? 0) > 0) return false;
@@ -23233,10 +23216,8 @@ function onlySecurityPolicyPending(rollup: RollupCheckEntry[] | undefined): bool
     policy.description === CODEQL_RESULT_MISSING_STATUS;
 }
 
-/** W1-T17505 — one full pass over a pending security-merge-policy. Once this head's CodeQL run completed, a fresh rollup
- *  still shows the producer's pending wait as the only running context, and a fresh decision answers this head, the trusted
- *  producer is re-run once for the head. CodeQL still running, a status that moved, or a read at another head returns the
- *  rows' own reason unchanged; a read that throws is named and dispatches nothing. It never writes a status itself. */
+/** W1-T17505: rerun the producer once after CodeQL completes, only if a fresh rollup shows its pending wait alone and the decision answers this head.
+ * Keep the existing reason when those facts change. Report read errors and leave status writes to the producer. */
 export async function observeSecurityPolicyPendingAfterCodeql(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>,
   pr: OpenPrView, reason: string): Promise<string> {
   if (!deps.readCodeqlWorkflowRuns || !deps.readCiGateRollup || !deps.readSecurityMergeObservation ||
@@ -23354,9 +23335,7 @@ export async function observeCodeqlConfigurationWarning(deps: SweepDeps, lines: 
         { label: "file the recovery rule", detail: "Read the captured receipt and file the operator-reviewed recovery task it supports." },
       ], `CodeQL run ${run.id} completed again with the warning standing`);
     } else if (quietRuns !== undefined) {
-      // W1-T13663 — GitHub does not re-judge an unchanged head on its own (all 4 real heads read 2026-11-18), so a warning
-      // captured on an earlier pass with no CodeQL run here open or begun (created or re-run) after it waits on nothing. The remedy is the
-      // owner's: the sweep pushes nothing, re-runs nothing and writes no status.
+      // W1-T13663: an earlier capture with no open or newer CodeQL attempt needs the owner's intervention (four heads observed 2026-11-18).
       const reason = `CodeQL configuration-not-found stands at head ${pr.headSha.slice(0, 7)} of #${pr.prNumber}: GitHub's trusted ` +
         `CodeQL check ${warning.checkId} completed at ${warning.completedAt} still reads "${warning.title}", first captured on an ` +
         `earlier pass from check ${String(first.check_id)}, and GitHub has not re-judged it at this head: of ${quietRuns} CodeQL ` +
@@ -23378,9 +23357,8 @@ type CodeScanningGate =
   | { kind: "hold"; reason: string; fixOwnsHold?: true }
   | { kind: "fix" | "escalate"; reason: string; alerts: readonly CodeqlHeadAlert[] };
 
-/** W1-T5633 — decide the `mergeable` arm's code-scanning question for one head. See the block comment
- *  above. The ruling is read back from its ledger row, so a judgment that lands after the pass that
- *  started it still decides the next one; only a judgment IN FLIGHT holds, and the pool's bound ends it. */
+/** W1-T5633: the next pass reads late code-scanning rulings from the ledger.
+ * A judgment holds the mergeable arm while in flight, up to the pool's bound. */
 async function codeScanningGateForHead(
   pr: OpenPrView,
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -33952,10 +33930,8 @@ async function runSweepPinned(
         reason = `parked-pr remedy ${parked.remedy} (W1-T13047): ${parked.reason}; it replaces: ${reason.replace(/ — escalating$/, "")}`;
       }
     }
-    // W1-T3306: capped proof grades live only on `review.posted`, so the capped-green arm refusal
-    // routes through the EXISTING fix rung here. #10298: it reads the #5960 escalation row's head too,
-    // which claims every capped head first; that escalation now stands only with nothing to repair.
-    // An operator override keeps `arm` true and therefore retains the ordinary mergeable arm route.
+    // W1-T3306: read capped proof grades from `review.posted` and route the capped-green arm refusal through the fix rung.
+    // #10298: read the #5960 escalation head too, and escalate only when repair is unavailable. An operator override keeps the mergeable arm route.
     const proofDiscrimination =
       cappedRouteReadsDisposition(pr, disposition) && automergeHoldFromLedger(ledgerLines, pr.prNumber) === undefined
         ? cappedProofDiscriminationFromLedger(pr, ledgerLines)
@@ -34066,10 +34042,8 @@ async function runSweepPinned(
         }
       }
     }
-    // W1-T5544 — LADDER RUNG TWO IS NOT STRIKE EXHAUSTION. Two identical refused proof-repair rounds at one head read
-    // as `repeatedFixRefusal`, which `isFixStrikeExhausted` turns into the strike ladder's blocked-ambiguous. For a
-    // fleet stale-proof red that still owes W1-T4943's plan-shard flag, that skips a rung: route it back to
-    // blocked-fixable, where the metadata arm hands it to the flag (and, once the flag is spent, to the exhausted state).
+    // W1-T5544 — LADDER RUNG TWO IS NOT STRIKE EXHAUSTION. Two matching proof refusals look like strike exhaustion.
+    // Route a fleet stale-proof red back to blocked-fixable until the metadata arm spends W1-T4943's plan-shard flag.
     if (
       disposition === "blocked-ambiguous" && pr.repeatedFixRefusal !== undefined && pr.priorStrikes < policy.strikeCap &&
       typeof deps.dispatchPlanOnlyRepair === "function" && metadataOnlyRed(pr) !== undefined &&
@@ -34318,10 +34292,8 @@ async function runSweepPinned(
         }
       }
     }
-    // The W1-T10339 held stand-down is what production reaches after the fix lane stood down on an open needs-human escalation (`fix.stood_down` at `rung.strike`), so
-    // it takes the remedy too, but a fix-on-pr already taken at this head for this cause is not repeated. A hold not about an open escalation is the lane's
-    // unchanged-input stand-down, which a fix round would repeat (R4). W1-T13045: it keeps its refused-escalate disposition, blocker and dedup, and writes its remedy
-    // row (standDownHoldRemedy) instead of the issue.
+    // W1-T10339: the open needs-human escalation hold (`fix.stood_down` at `rung.strike`) takes the remedy once per head and cause.
+    // An unchanged-input hold would recur (R4). W1-T13045 keeps the disposition, blocker and dedup, and records `standDownHoldRemedy` in place of the issue.
     const ownStandDownHold = standDownHold !== undefined && !standDownHold.reason.includes("ALREADY OPEN");
     if (deps.parkedPr && !deps.dryRun && !strikeLadderDue && !sloLadderDue && !ownStandDownHold && !designAdoptionDeferred &&
         !conflictAskExpired && (disposition === "refused-escalate" ||
@@ -34354,10 +34326,8 @@ async function runSweepPinned(
       const designRound = designQuestion === undefined ? undefined : terminalDesignHold;
       const repeatsDesignRound = designRound !== undefined && decision.remedy === "fix-on-pr" &&
         facts.unmetCriteria.length + facts.redChecks.length > 0;
-      // W1-T13361: the remedy's row records this head's body and red checks, so a fix-on-pr that dispatches nothing is not
-      // taken again while they stand; with no remedy left one needs-human issue is opened. A pass that may not escalate
-      // (a light pass) records and compares too, and leaves the issue to a full pass.
-      // A person's filing gets its blocker's learned deadline for their own push before anyone is asked; unlearned is no wait.
+      // W1-T13361: record the body and red checks to dedup a fix-on-pr that dispatches nothing. Light passes record and compare too.
+      // A full pass opens one needs-human issue once remedies run out. A human author gets the learned deadline to push, when available.
       const observed: ParkedPrObserved = { ...observeParkedPr(pr, facts.redChecks, disposition, deps, readOpenEscalations),
         authorWait: { ms: Math.min(sloContext.deadlineMs ?? 0, HELD_ESCALATION_SLO_MS), writtenByPerson: async () => {
           if (!deps.readPlanRepairFacts) return false;
@@ -34855,11 +34825,9 @@ async function runSweepPinned(
             continue;
           }
         }
-        // W1-T1116 — the fourth silent guard. Forcing `alreadyDone` true is BY DESIGN, since there
-        // is no refusal to distinguish, but the row still read `acted:false` with nothing saying why. `reason` already narrates what is being waited on, reused verbatim.
-        // W1-T13470: a full pass observes a configuration-not-found wait; it still acts on nothing the arms own.
-        // W1-T14772: the same full-pass gate re-reads a security-api-unavailable wait.
-        // W1-T11776: and a missing or unfinished CodeQL result, settled only once the decision allows the merge or blocks it.
+        // W1-T1116 — the fourth silent guard. Keep `alreadyDone` true and reuse `reason` verbatim on the `acted:false` row.
+        // On a full pass re-read configuration-not-found (W1-T13470), security-api-unavailable (W1-T14772) and missing or unfinished CodeQL (W1-T11776).
+        // The arms retain ownership. CodeQL settles when the decision allows or blocks merge.
         if (ruleBlockerByIndex.get(prIndex) === "security-unknown-hold" && !deps.dryRun && deps.repairAdmissionSurface !== "light") {
           if (codeqlConfigurationWarningWait(pr)) reason = await observeCodeqlConfigurationWarning(deps, ledgerLines, pr, reason);
           else if (codeqlSummaryWordingWait(pr)) reason = await observeCodeqlSummaryWording(deps, pr, reason);
@@ -34905,10 +34873,8 @@ async function runSweepPinned(
     deps.observeRepairTurn?.({ prNumber: pr.prNumber, headSha: pr.headSha, disposition, due: acted });
     // The dep-review lane's decision for THIS pass (dep-review disposition only) — ledgered so priorActionsFromLedger can tell terminal from hold.
     let depReviewOutcome: string | undefined;
-    // W1-T177: set ONLY when the terminal-state check stood the dispatch down — distinct from
-    // `alreadyDone` (dedup) and `deps.dryRun` (preview), so the disposed line can name WHY `acted`
-    // is false without conflating the three. W1-T1110 seeds it from `dedupStandDownReason` so a
-    // still-deduped fix dispatch NAMES ITSELF on this same field rather than standing down silently.
+    // W1-T177: distinguish terminal stand-down, dedup and preview on the disposed row when `acted` is false.
+    // W1-T1110: seed from `dedupStandDownReason` to name a fix dispatch still held by dedup.
     let standDownReason: string | undefined = dedupStandDownReason;
     let passHold: { reason: string; holdClass: ReviewHoldClass } | undefined;
     const standDownFor = (d: Disposition, fallback = "deferred to full sweep (light pass)"): string => {
@@ -36639,10 +36605,8 @@ async function runSweepPinned(
               // W1-T100: the evidence shape follows the SAME `isBlockedCi` predicate the table routed on — a failing review carries the unmet set, a blocked_ci PR carries ci-log
               // evidence, never a mix. W1-T2236: the review branch also carries `actionableGateFailures`. W1-T2231: the dedup gate reads `acted`, never `spent`.
               const staleProofs = carriesTaskTrailer(pr) ? proofDiscriminationEvidenceFromCheckLog(ciFailuresForFix) : undefined;
-              // W1-T5544 — THE LADDER, RUNG ONE. A routed stale-proof red gets a proof-repair round until it has
-              // been refused MAX_PROOF_REPAIR_REFUSALS_PER_HEAD times at this head (refusals are never strikes,
-              // W1-T5542); rung two is W1-T4943's plan-shard flag just below, rung three the exhausted state.
-              // A proof amendment already filed for this exact head stands the PR down: no round, no strike.
+              // W1-T5544 — THE LADDER, RUNG ONE. Repair a stale proof up to MAX_PROOF_REPAIR_REFUSALS_PER_HEAD, then try W1-T4943's flag before exhaustion.
+              // Refusals cost no strikes (W1-T5542). An amendment filed for this head stands the PR down without a round or strike.
               const proofRepairState = proofRepairRoute ? proofRepairLadder(pr, ledgerLines) : undefined;
               if (proofRepairState?.amendmentUrl !== undefined) {
                 const amendment = ledgerLines.findLast(row => row.step === PR_TERMINAL_STEP &&
@@ -36723,10 +36687,9 @@ async function runSweepPinned(
                 standDownReason = terminalStandDown;
                 break;
               }
-              // W1-T4004: the deterministic repair is tried first, only when the operator enabled it, an executor exists and every red required check is in the
-              // two-member baseline-recording authority. ORDER IS LOAD-BEARING: after the terminal-state pre-flight and BEFORE `claimFixDispatch`, since a break after
-              // the claim leaks it (only `fixClaim.run` releases it; five tests saw zero dispatches).
-              // ⚠ Any falsy answer falls through to the ordinary dispatch: a refusal costs only this pass, never a stand-down.
+              // W1-T4004: try deterministic repair when enabled, wired, and all red required checks are in the baseline-recording authority.
+              // ORDER IS LOAD-BEARING: after terminal preflight and before `claimFixDispatch`. Breaking after the claim leaks it because only `fixClaim.run` releases it.
+              // A falsy result falls through to ordinary dispatch.
               const workerHold = workerAdmissionHoldReason(deps);
               if (workerHold) {
                 acted = false;
@@ -37245,10 +37208,8 @@ async function runSweepPinned(
                   break;
                 }
               }
-              // W1-T2947 — A TERMINAL RUN PINNING ONE JOB is the shape the single-job requeue (W1-T1223)
-              // already fixes: POST actions/jobs/{job_id}/rerun, NEVER a run-level rerun. Bounded by the
-              // SAME head+check ledger row, written BEFORE the POST; a second observation escalates naming
-              // the job. No job name or id, or no wired effect, leaves the escalation below untouched.
+              // W1-T2947: a terminal run pinning one job uses W1-T1223's job-only POST actions/jobs/{job_id}/rerun.
+              // Write the head+check row before posting. A repeat escalates by job. Missing job identity or effect preserves ordinary escalation.
               const pinnedJob = pr.checksState === "pending" && reason.startsWith(STALLED_RUN_REASON_PREFIX) && deps.requeueCheck
                 ? stalledRunPinnedJob(pr.workflowRuns) : undefined;
               if (pinnedJob) {
@@ -37808,9 +37769,7 @@ async function runSweepPinned(
   await refreshAdmission.run((row) => appendLine(deps.ledgerPath, row), deps.runId);
   for (const finalize of admissionFinalizations) await finalize();
 
-  // ── W1-T1049 — REVIEW CONCURRENCY BUDGET, NOW ITS OWN ─────────────────────── Reviews get their OWN ceiling (`policy.reviewLanes`), no longer a SECOND consultation of
-  // `policy.dispatchLanes`. That coupling pinned drainage's budget to a dispatch-only ruling and let
-  // the two ceilings ADD with nothing naming their sum. Floored at 1. A CEILING, NOT A TARGET.
+  // W1-T1049: `policy.reviewLanes` sets a separate review concurrency ceiling, floored at one.
   // W1-T1218/W1-T2584: ORDER BEFORE THE PULL — GitHub answers newest-first, so slicing by position deferred the same oldest tail every pass.
   // W1-T17913: a verdict already posted for the exact input is adopted before any review slot is asked for: it runs no reviewer, so a pass with no free slot still takes it.
   for (const job of [...pendingReviews]) {
@@ -37894,10 +37853,7 @@ async function runSweepPinned(
           return undefined;
         }
       } catch (e) {
-        // NOT AN ERASING CATCH: the failure text is carried INTO `closeAdmissions` inside a TEMPLATE
-        // STRING, which `test/catch-erasure-ratchet.test.ts` has no route to recognise — its routes
-        // are a rethrow, a logger call, a `reason:` key, or a comment like this one. The error is
-        // preserved verbatim in the stop reason an operator reads, and the gate FAILS CLOSED.
+        // NOT AN ERASING CATCH: `closeAdmissions` preserves the failure text verbatim in the operator's stop reason and fails closed.
         closeAdmissions(
           `review admission continuation gate failed closed (${String((e as Error)?.message ?? e)}) — re-derived next pass`,
         );
@@ -39035,9 +38991,7 @@ export function refreshAdmissionWaiters(lines: ReadonlyArray<Record<string, unkn
       ? [`${entry.pr_number}@${entry.head_sha}`] : []));
 }
 
-/** W1-T11510 — the select half of {@link runLightPassReadyRefresh}, for a pass that may arm but never refresh:
- *  every head the ordinary pass's refresh could pick, and the refresh admission's waiters, from ONE ledger read.
- *  It calls no update-branch. */
+/** W1-T11510: use one ledger read to select {@link runLightPassReadyRefresh}'s candidates and waiters for an arm-only pass. */
 export async function selectLightPassReadyOverlap(
   openPrs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "behindMainByPr" | "baseChangedFilesByPr" | "readPrFileSource" | "now">,
@@ -39051,11 +39005,9 @@ export async function selectLightPassReadyOverlap(
 /** W1-T16666 — the row a refresh the sweep chose writes when a live fix round holds that pull request's branch. */
 export const FIX_ROUND_REFRESH_HOLD_STEP = "sweep.update_branch.skipped_fix_round";
 
-/** W1-T16666: a live fix round's branch is not updated under it. True when {@link fixRoundHoldsBranch} reads a live round: no update-branch call and no
- * `sweep.update_branch.attempted` row, since moving the head wastes the round (core 22018, 22088). One {@link FIX_ROUND_REFRESH_HOLD_STEP} row per PR and head names
- * the round. A dead or unprobeable claim refreshes as before.
- * W1-T20393: a repair that is owed files its task was just granted holds the branch as well ({@link opsAmendmentRepairOwed}, for at most half an hour). It takes main in
- * itself, and a head moved before it starts refuses it and costs a CI run (core 25721, 2026-12-31: 34 minutes). */
+/** W1-T16666: {@link fixRoundHoldsBranch} suppresses refresh and its attempted row for live claims (core 22018, 22088).
+ * One {@link FIX_ROUND_REFRESH_HOLD_STEP} row per PR and head names the round. Dead or unprobeable claims permit refresh.
+ * W1-T20393: {@link opsAmendmentRepairOwed} holds for up to half an hour so the repair can merge main itself (core 25721, 2026-12-31: 34 minutes). */
 function refreshHeldByFixRound(
   deps: Pick<SweepDeps, "fixRoundHoldsBranch" | "ledgerPath" | "runId" | "readLedger" | "now">,
   pr: OpenPrView,
