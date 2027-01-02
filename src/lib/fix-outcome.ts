@@ -117,12 +117,15 @@ export function decideFixOutcomeAction(outcome: FixOutcome | undefined, facts: {
   hasWorktreeEdits?: boolean;
   /** W1-T19460: this round merges main into a conflicted head. A red that is not the round's own never answers the conflict. */
   mergesMain?: boolean;
+  /** W1-T20798: the worker saved only edits the harness may commit and named their commit. The push runs every check anew,
+   *  so a FLAKE loses no rerun; without this, three rounds on #26275 made the right edit and lost it. */
+  savedRepair?: boolean;
 }): FixOutcomeAction {
   if (!outcome) return { kind: "legacy" };
   switch (outcome.kind) {
     case "FIXED": return { kind: "commit" };
     case "BASE_RED": return { kind: facts.mergesMain ? "commit" : "verify-base" };
-    case "FLAKE": return { kind: facts.mergesMain ? "commit" : "rerun-once" };
+    case "FLAKE": return { kind: facts.mergesMain || facts.savedRepair ? "commit" : "rerun-once" };
     case "NEEDS_DESIGN": return { kind: "hand-off", reason: outcome.reason };
     case "NEEDS_SCOPE": {
       const testPaths = facts.admitTests ? outcome.paths.filter((path) => path.startsWith("test/") && facts.refusedTests?.includes(path) !== true) : [];

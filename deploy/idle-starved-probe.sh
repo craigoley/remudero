@@ -17,7 +17,7 @@ mode="${8:-full}"
 [[ "$since" =~ ^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}\.000Z$ ]] || exit 2
 [[ "$mode" = full || "$mode" = pr-board || "$mode" = local ]] || exit 2
 [[ -d "$state" && -f "$marker" ]] || exit 2
-[[ -d "$engine" ]] || exit 2
+[[ -d "$engine" ]] || { echo "idle-starved-probe: engine checkout unavailable at $engine" >&2; exit 2; }
 
 run_bounded() {
   if command -v timeout >/dev/null 2>&1; then timeout 45 "$@"; else "$@"; fi
@@ -101,16 +101,16 @@ new_approvals="$(printf '%s' "$approvals" | jq -ser --arg since "$since" \
   'map(select((.step == "ratify.approved" or .step == "dispatch.breaker_released") and .ts >= $since)) | length')" || exit 2
 [ "$new_approvals" = 0 ] || exit 10
 
-# App auth is minted inside the ordinary Node daemon, so its process-local GH_TOKEN dies
-# with that process. A short-lived, no-model Node process reuses the same signer/exchange here.
-# Never print the token or pass it as a process argument; gh reads it from the environment.
-if [ -n "${GH_APP_ID:-}" ] && [ -n "${GH_APP_INSTALLATION_ID:-}" ] && [ -n "${GH_APP_PRIVATE_KEY_PATH:-}" ]; then
-  GH_TOKEN="$(cd "$engine" && run_bounded node --import tsx --input-type=module -e \
-    'import {refreshInstallationToken} from "./src/lib/github-app.ts"; const r=await refreshInstallationToken(); if (!r.ok || !process.env.GH_TOKEN) process.exit(2); process.stdout.write(process.env.GH_TOKEN);')" || exit 2
-  export GH_TOKEN
+if [ ! -x "$engine/bin/rmd" ]; then
+  echo "idle-starved-probe: credential command unavailable in engine checkout $engine" >&2
+  exit 2
 fi
-[ -n "${GH_TOKEN:-}" ] || exit 2
-prs="$(GH_TOKEN="$GH_TOKEN" run_bounded gh api "repos/$repo/pulls?state=open&per_page=10")" || exit 2
+# Optional reads can each find that a credential disappeared mid-probe. Report that once.
+exec 5> >(awk '/^rmd gh with-credential: no GitHub credential;/ && missing++ { next } { print; fflush() }' >&2)
+probe_github() {
+  run_bounded "$engine/bin/rmd" gh with-credential "$repo" --read --state-dir="$state" -- "$@" 2>&5
+}
+prs="$(probe_github gh api "repos/$repo/pulls?state=open&per_page=10")" || exit 2
 
 # A plan-only pull request usually merges itself within a minute, before a daemon could finish booting. Let one go by until it is
 # PLAN_PR_SETTLE_S old, and book a look for that moment. One that changes anything else, or has a failed check, is work now.
@@ -125,14 +125,14 @@ if [ "$young" != none ]; then
   first=""
   while read -r number head created; do
     [[ "$number" =~ ^[0-9]+$ && "$head" =~ ^[0-9a-f]{40}$ && "$created" =~ ^[0-9]+$ ]] || exit 10
-    files="$(run_bounded gh api "repos/$repo/pulls/$number/files?per_page=100")" || exit 2
+    files="$(probe_github gh api "repos/$repo/pulls/$number/files?per_page=100")" || exit 2
     printf '%s' "$files" | jq -e 'type == "array" and length > 0 and length < 100
       and all(.[] | .filename, (.previous_filename // empty); startswith("plan/"))' >/dev/null 2>&1 || exit 10
-    checks="$(run_bounded gh api "repos/$repo/commits/$head/check-runs?per_page=100")" || exit 2
+    checks="$(probe_github gh api "repos/$repo/commits/$head/check-runs?per_page=100")" || exit 2
     printf '%s' "$checks" | jq -e '(.check_runs | length) < 100 and ([.check_runs[].conclusion | select(. != null)]
       | all(. != "failure" and . != "timed_out" and . != "action_required" and . != "startup_failure"))' >/dev/null 2>&1 || exit 10
     # A review verdict is a commit status, not a check run. GitHub's combined state is "failure" when any status failed.
-    statuses="$(run_bounded gh api "repos/$repo/commits/$head/status?per_page=1")" || exit 2
+    statuses="$(probe_github gh api "repos/$repo/commits/$head/status?per_page=1")" || exit 2
     printf '%s' "$statuses" | jq -e '.state == "success" or .state == "pending"' >/dev/null 2>&1 || exit 10
     if [ -z "$first" ] || [ "$created" -lt "$first" ]; then first="$created"; fi
   done <<< "$young"
@@ -144,7 +144,7 @@ fi
 # is off) is no wake; the daily upkeep wake still covers it.
 newer_than_park() {
   local field="$1" margin_s="$2" answer
-  answer="$(run_bounded gh api "$3" 2>/dev/null)" || return 1
+  answer="$(probe_github bash -c 'exec "$@" 2>/dev/null' _ gh api "$3")" || return 1
   printf '%s' "$answer" | jq -e --argjson from "$((since_s - margin_s))" --arg field "$field" \
     '[(if type == "array" then . else .workflow_runs end)[][$field] | select(fromdateiso8601 >= $from)] | length > 0' >/dev/null 2>&1
 }
