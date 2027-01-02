@@ -63,6 +63,8 @@ const result = await buildCaseFiles(
     }
     let printed = "";
     const code = await runCaseFileCommand(["--tasks", selected.join(","), "--json"], {
+      // W1-T20777: every GitHub read is done before this command starts, and its log read alone takes many minutes.
+      githubDeadlineMs: Number.POSITIVE_INFINITY,
       repoRoot, stateDir, resolveOwnerRepo: () => ({ owner: "craigoley", repo: "remudero" }), readTask: catalog.readTask,
       // The ledger read reaches back to the oldest selected call, so no called run falls outside its case file.
       readLedgers: async (dir, taskIds, asOf) => {
@@ -87,14 +89,23 @@ if (result === undefined) return 1;
 
 // W1-T19872: one archive that cannot be read leaves every task without its log, and such files give no call an outcome. They
 // never replace the last good snapshot, which keeps its own date; what was learned from GitHub is kept either way.
-const blind = result.files.length > 0 && result.files.every((file) => file.ledger?.state !== "observed");
+const noLog = result.files.length > 0 && result.files.every((file) => file.ledger?.state !== "observed");
+// W1-T20777: the same holds when the build read pull requests and no case file shows one.
+const noPr = !noLog && result.summary.selected > result.summary.selectedWithoutPr
+  && result.files.every((file) => file.pr?.state !== "observed");
+const blind = noLog || noPr;
 mkdirSync(dirname(out), { recursive: true, mode: 0o700 });
 for (const [path, body] of blind ? [[carryPath, result.carry]] : [[carryPath, result.carry], [out, result.files]]) {
   const temporary = `${path}.${process.pid}.tmp`;
   writeFileSync(temporary, JSON.stringify(body), { mode: 0o600 });
   renameSync(temporary, path);
 }
-if (blind) {
+if (noPr) {
+  const lost = result.files.find((file) => file.pr?.reason !== "no-pr-in-current-projection");
+  error(`field-trials case-files: stopped: no case file shows a pull request (${lost?.pr?.reason ?? "no reason given"}); the last good snapshot stays`);
+  return 1;
+}
+if (noLog) {
   error(`field-trials case-files: stopped: no task's log could be read (${result.files[0].ledger?.reason ?? "no reason given"}`
     + `${unread.length > 0 ? `: ${unread.map((path) => basename(path)).join(", ")}` : ""}); the last good snapshot stays`);
   return 1;

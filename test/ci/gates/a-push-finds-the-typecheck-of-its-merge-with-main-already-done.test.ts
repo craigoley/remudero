@@ -4,9 +4,9 @@ import { mkdirSync, readdirSync, readFileSync, rmSync, symlinkSync, writeFileSyn
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { EARLY_MERGED_TYPECHECK_MAX_AGE_MS, fixPushTypecheckVerdict, mergedHeadTypechecks, RepairPlace, startEarlyMergedTypecheck,
+import { defaultMergeProbeGit, EARLY_MERGED_TYPECHECK_MAX_AGE_MS, fixPushTypecheckVerdict, mergedHeadTypechecks, RepairPlace, startEarlyMergedTypecheck,
   typecheckPartialRepair, type MergedTypecheckPorts, type TypecheckRun } from "#src/lib/merge-probe.js";
-import { fixedClock } from "#src/lib/clock.js";
+import { fixedClock, type Clock } from "#src/lib/clock.js";
 import { installedTypescriptVersion, TYPECHECK_BUILDINFO_NAME } from "#src/lib/typecheck-buildinfo.js";
 import { runRound } from "#test/helpers/fix-preflight-round.js";
 import { gitRepo } from "#test/helpers/git-repo.js";
@@ -51,8 +51,46 @@ test("W1-T20609 criterion 1: a push finds the early pass of its merge with main 
   const push = await pushAfter(fx, async () => passes, fails, 60_000);
   const { answer, compiles } = await push();
   assert.deepEqual([answer.outcome, compiles], ["passes", 0]);
-  assert.deepEqual(fixPushTypecheckVerdict(answer), { row: { outcome: "passes", main_age_ms: 60_000 } });
+  assert.deepEqual(fixPushTypecheckVerdict(answer), { row: { outcome: "passes", main_age_ms: 60_000, main_read_ms: 0 } });
   assert.equal((await push()).compiles > 0, true, "an answer is used once");
+});
+
+test("W1-T20780 criterion 1: the early pass row reports the read's latency beside its age", async t => {
+  const fx = lane(t);
+  let now = NOW;
+  const clock: Clock = { ...fixedClock(NOW), now: () => now };
+  const git = defaultMergeProbeGit(fx.wt.dir);
+  startEarlyMergedTypecheck(fx.wt.dir, fx.head, { mainRef: "main", place: new RepairPlace(), clock,
+    git: args => {
+      if (args.length === 2 && args[0] === "rev-parse" && args[1] === "main") now += 12_000;
+      return git(args);
+    }, typecheck: async () => { now += 60_000; return passes; } });
+  let compiles = 0;
+  const answer = await mergedHeadTypechecks(fx.wt.dir, { mainRef: "main", clock, fixRound: { startSha: fx.head },
+    typecheck: async () => { compiles++; return fails; } });
+  assert.deepEqual(fixPushTypecheckVerdict(answer), { row: { outcome: "passes", main_age_ms: 72_000, main_read_ms: 12_000 } });
+  assert.equal(compiles, 0);
+});
+
+test("W1-T20780 criterion 2: a slow read of main counts from its issue, so the backstop refuses a push 46 minutes after the early check started", async t => {
+  const fx = lane(t);
+  const startSha = fx.wt.git("rev-parse", "HEAD^");
+  let now = NOW;
+  const clock: Clock = { ...fixedClock(NOW), now: () => now };
+  const git = defaultMergeProbeGit(fx.wt.dir);
+  startEarlyMergedTypecheck(fx.wt.dir, fx.head, { mainRef: "main", place: new RepairPlace(), clock,
+    git: args => {
+      if (args.length === 2 && args[0] === "rev-parse" && args[1] === "main") now += 46 * 60_000;
+      return git(args);
+    }, typecheck: async () => passes });
+  let compiles = 0;
+  const answer = await mergedHeadTypechecks(fx.wt.dir, { mainRef: "main", clock, fixRound: { startSha },
+    typecheck: async dir => { compiles++; return readdirSync(dir).includes("b.ts") ? fails : passes; } });
+  assert.equal(answer.outcome, "head_fails");
+  assert.ok(compiles > 0);
+  const verdict = fixPushTypecheckVerdict(answer);
+  assert.ok(verdict !== undefined && "refuse" in verdict);
+  assert.equal(verdict.refuse.check, "head-typecheck");
 });
 
 test("W1-T20609 criterion 1: a repair starts that check once its own typecheck passed, beside its suites", { timeout: 120_000 }, async t => {

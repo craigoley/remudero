@@ -41,6 +41,8 @@ function parked(t: TestContext) {
   const engine = gitRepo();
   t.after(() => rmSync(engine.dir, { recursive: true, force: true }));
   engine.git("remote", "add", "origin", "https://github.com/fake/core.git");
+  mkdirSync(join(engine.dir, "bin"), { recursive: true });
+  writeFileSync(join(engine.dir, "bin", "rmd"), '#!/bin/sh\n[ "$1" = gh ] && [ "$2" = with-credential ] || exit 2\nshift 2\nwhile [ "$#" -gt 0 ] && [ "$1" != -- ]; do shift; done\n[ "$#" -gt 0 ] || exit 2\nshift\nexec "$@"\n', { mode: 0o755 });
   const clone = gitRepo({ cloneFrom: origin.dir });
   t.after(() => rmSync(clone.dir, { recursive: true, force: true }));
   const base = clone.git("rev-parse", "HEAD"), tracked = clone.git("rev-parse", "origin/main");

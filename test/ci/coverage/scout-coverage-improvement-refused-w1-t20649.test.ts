@@ -102,6 +102,42 @@ esac
   }
 }
 
+type ReadName = "pulls" | "runs" | "jobs" | "artifacts" | "zip";
+
+const recovered = { status: "read", lcovText, workflowRunId: 203, headSha: "abc", artifactId: 103, prNumber: 13 };
+
+// The `failing` read throws what `ghExec` throws, `stderr` attached, for its first `times` calls.
+// The zip read carries a Buffer there, as the transport's encoding-less call does.
+function readCoverageWithFailure(failing: ReadName, stderr: string, times = 1) {
+  const dir = mkdtempSync(join(tmpdir(), "rmd-w1-t20779-"));
+  let attempts = 0;
+  const answer = <T>(name: ReadName, args: string[], body: T): T => {
+    if (name !== failing || ++attempts > times) return body;
+    const line = `${stderr}\n`;
+    throw Object.assign(new Error(`Command failed: gh ${args.join(" ")}\n${line}`), { stderr: name === "zip" ? Buffer.from(line) : line });
+  };
+  try {
+    const ledgerPath = join(dir, "ledger.ndjson");
+    const result = fetchMergedCoverageArtifact({
+      owner: "o",
+      repo: "r",
+      ledgerPath,
+      ghJson: (args) => {
+        const path = args[1]!;
+        if (path.includes("/pulls?")) return answer("pulls", args, [{ number: 13, merged_at: "2026-12-27T12:00:00Z", head: { sha: "abc" } }]);
+        if (path.includes("/jobs?")) return answer("jobs", args, { jobs: [{ name: "coverage-ratchet", status: "completed", conclusion: "success" }] });
+        if (path.includes("/artifacts?")) return answer("artifacts", args, { artifacts: [{ id: 103, name: "coverage-merged" }] });
+        return answer("runs", args, { workflow_runs: [{ id: 203, status: "completed", conclusion: "success" }] });
+      },
+      ghBuffer: (args) => answer("zip", args, storedZip({ "lcov.info": lcovText })),
+    });
+    const rows = readFileSync(ledgerPath, "utf8").trim().split("\n").map((line) => JSON.parse(line));
+    return { result, rows, attempts };
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+}
+
 test("W1-T20649: coverage_improvement.refused no longer recurs", async () => {
   const { result, rows, attempts } = await readCoverageWithJobsFailure("gh: Server Error (HTTP 502)", true);
   assert.deepEqual(result, { status: "read", lcovText, workflowRunId: 203, headSha: "abc", artifactId: 103, prNumber: 13 });
@@ -133,11 +169,67 @@ test("coverage jobs lookup refuses a forbidden request on the first attempt", as
 
 test("W1-T20739 criterion 1: a transient jobs 502 recovers through the production gh transport; default gh transport retries a transient jobs 502 and returns artifact coverage", () => {
   const { result, jobsCalls } = readCoverageWithProductionGh();
-  assert.deepEqual(result, { status: "read", lcovText, workflowRunId: 203, headSha: "abc", artifactId: 103, prNumber: 13 });
+  assert.deepEqual(result, recovered);
   assert.equal(jobsCalls, 2);
 });
 
 test("W1-T20739 criterion 2: a recovered production read records only the read row", () => {
   const { rows } = readCoverageWithProductionGh();
   assert.deepEqual(rows.map((row) => row.step), ["coverage_improvement.read"]);
+});
+
+test("W1-T20779 criterion 1: a transient 503 on the workflow-runs read recovers on one retry", () => {
+  const { result, attempts } = readCoverageWithFailure("runs", "gh: Server Error (HTTP 503)");
+  assert.deepEqual(result, recovered);
+  assert.equal(attempts, 2);
+});
+
+test("W1-T20779 criterion 2: a transient 504 on the artifact-list read recovers on one retry", () => {
+  const { result, attempts } = readCoverageWithFailure("artifacts", "gh: Server Error (HTTP 504)");
+  assert.deepEqual(result, recovered);
+  assert.equal(attempts, 2);
+});
+
+test("W1-T20779 criterion 3: a transient 502 on the artifact download recovers on one retry", () => {
+  const { result, attempts } = readCoverageWithFailure("zip", "gh: Server Error (HTTP 502)");
+  assert.deepEqual(result, recovered);
+  assert.equal(attempts, 2);
+});
+
+test("W1-T20779 criterion 4: a persisting 503 on the jobs read is attempted exactly twice", () => {
+  const { result, attempts } = readCoverageWithFailure("jobs", "gh: Server Error (HTTP 503)", 99);
+  assert.equal(attempts, 2);
+  assert.equal(result.status, "refused");
+  assert.equal(result.reason, "github_unreadable");
+});
+
+test("W1-T20779 criterion 5: a 403 on the workflow-runs read is attempted once and refuses", () => {
+  for (const read of ["pulls", "runs", "jobs", "artifacts", "zip"] as const) {
+    const { result, attempts } = readCoverageWithFailure(read, "gh: Forbidden (HTTP 403)", 99);
+    assert.equal(attempts, 1, read);
+    assert.equal(result.status, "refused", read);
+  }
+  // Control: the same read is repeated for a gateway status, so the single 403 attempt is a choice.
+  assert.equal(readCoverageWithFailure("runs", "gh: Server Error (HTTP 503)", 99).attempts, 2);
+});
+
+test("W1-T20779 criterion 6: a 504 that persists past its retry writes one refusal row carrying its detail", () => {
+  const { result, rows, attempts } = readCoverageWithFailure("artifacts", "gh: Server Error (HTTP 504)", 99);
+  assert.equal(attempts, 2);
+  assert.equal(result.status, "refused");
+  assert.equal(result.reason, "artifact_unreadable");
+  assert.match(result.detail, /runs\/203\/artifacts.*\ngh: Server Error \(HTTP 504\)/);
+  assert.deepEqual(rows.map((row) => [row.step, row.reason, row.detail]), [["coverage_improvement.refused", result.reason, result.detail]]);
+});
+
+test("W1-T20779 criterion 7: a jobs read recovered by its retry writes only the read row", () => {
+  const { rows, attempts } = readCoverageWithFailure("jobs", "gh: Server Error (HTTP 503)");
+  assert.equal(attempts, 2);
+  assert.deepEqual(rows.map((row) => row.step), ["coverage_improvement.read"]);
+});
+
+test("a transient gateway failure on the merged PR list recovers on one retry", () => {
+  const { result, attempts } = readCoverageWithFailure("pulls", "gh: Server Error (HTTP 503)");
+  assert.deepEqual(result, recovered);
+  assert.equal(attempts, 2);
 });

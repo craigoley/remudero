@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { makeTempDir, RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -64,7 +64,7 @@ printf 'fixture-sha\\n'`);
     stub("findmnt", `
 [ "\${FINDMNT_ABSENT:-}" = 1 ] && exit 127
 case "\${@: -1}" in
-  /mnt/rmd) printf '/\\n' ;;
+  /mnt/rmd|"\${WHOLE_DISK:-/mnt/rmd}") printf '/\\n' ;;
   /var/lib/containerd) printf '/containerd\\n' ;;
   *) exit 1 ;;
 esac`);
@@ -87,6 +87,17 @@ esac`);
     stub("du", `
 p="\${@: -1}"
 [ "\${PUBLISH:-}" = 1 ] && printf 'du:%s\\n' "$p" >> "$FIXTURE/events"
+if [ -n "\${WHOLE_DISK:-}" ] && [[ "$p" = "$WHOLE_DISK"/* ]]; then
+  [ "\${SLOW_DU:-}" != unlisted ] || [ "$#" -le 2 ] || exit 124
+  for p in "\${@:2}"; do
+    case "$p" in
+      *unlisted-big) printf '5000000\\t%s\\n' "$p" ;;
+      *unlisted-denied) printf "4\\t%s\\n" "$p"; printf "du: cannot read directory '%s/in/side': Permission denied\\n" "$p" >&2 ;;
+      *) printf '10\\t%s\\n' "$p" ;;
+    esac
+  done
+  exit 1
+fi
 case "$p" in
   /var/lib/docker) exit 1 ;;
   "$FIXTURE/docker data")
@@ -160,6 +171,7 @@ cat "$out"; rm -f "$out"; exit "$status"`);
         RMD_HEARTBEAT_BRANCH: "heartbeat-consumer-fixture",
         RMD_HEARTBEAT_DOCKER: join(bin, "docker"),
         RMD_DOCKER_DAEMON_JSON: config,
+        RMD_HEARTBEAT_DATA_DISK: join(dir, "no-data-disk"),
         RMD_CONSUMER_EVERY: "6",
         ...overrides,
       },
@@ -263,6 +275,30 @@ test("W1-T17933: the data disk's own large folders are measured one by one", (t)
   const empty = measure({ RMD_HEARTBEAT_DATA_DISK: join(disk, "absent") });
   assert.equal(empty.consumer_compiled_builds_kb, "unknown", "a disk without the folder is unknown, never 0");
   assert.equal(empty.consumer_codex_home_kb, "unknown");
+});
+
+test("W1-T20768: a large folder that no list names is measured under its own path", (t) => {
+  const disk = makeTempDir("heartbeat-unlisted");
+  t.after(() => rmSync(disk, { recursive: true, force: true }));
+  for (const path of ["State2/unlisted-big", "State2/.more-unlisted-big", "State2/small", "host/unlisted-denied", "agent-codex/unlisted-big", "tmp/unlisted-big", "State2/state-backups/unlisted-big"])
+    mkdirSync(join(disk, path), { recursive: true });
+  writeFileSync(join(disk, "swap-unlisted-big"), "");
+  symlinkSync(join(disk, "State2/unlisted-big"), join(disk, "State2/link-unlisted-big"));
+  const env = { RMD_HEARTBEAT_DATA_DISK: disk, WHOLE_DISK: disk };
+  const unlisted = (beat: Record<string, string>) => Object.fromEntries(Object.entries(beat).filter(([key]) => key.startsWith("consumer_disk_")));
+  const big = (name: string) => ({ [`consumer_disk_${name}_kb`]: "5000000", [`consumer_disk_${name}_device`]: "/dev/root" });
+  assert.deepEqual(unlisted(measure(env)), {
+    ...big("state2_unlisted_big"), ...big("state2__more_unlisted_big"), ...big("swap_unlisted_big"),
+    consumer_disk_host_unlisted_denied_kb: "unknown", consumer_disk_host_unlisted_denied_device: "/dev/root",
+    consumer_disk_host_unlisted_denied_unread: "denied",
+  });
+  assert.deepEqual(unlisted(measure({ RMD_HEARTBEAT_DATA_DISK: disk })), {}, "a folder that is no disk of its own is not walked");
+  const cut = measure({ ...env, SLOW_DU: "unlisted" });
+  assert.equal(cut.consumer_walk_budget_exhausted, "disk_unlisted", "a walk out of time says so");
+  assert.equal(cut.consumer_worktrees_kb, "42000", "and every listed size is kept");
+  let saved = "";
+  measure({ ...env, PUBLISH: "1" }, { inspect: (dir) => { saved = readFileSync(join(dir, "state-root/state/consumer-sizes.last"), "utf8"); } });
+  assert.equal(measure({ PUBLISH: "1", BEAT_N: "1" }, { sizes: saved }).consumer_disk_state2_unlisted_big_kb, "5000000", "the next beats repeat it");
 });
 
 test("a docker discovery failure falls back and non-measurement beats omit consumers", () => {
@@ -375,6 +411,42 @@ test("a consumer walk stops at its time budget and publishes the cut consumer an
     assert.equal(beat[`consumer_${name}_kb`], "unknown", `${name} was reached after the budget was spent`);
   assert.equal(beat.consumer_walk_state, "budget_exhausted", "a bounded walk must not read as a complete one");
   assert.equal(beat.consumer_walk_budget_exhausted, "containerd,rmd_tmp,scratch,coverage,transcripts,npm_cache,tsx_cache,tmp_leftovers,hand_worktrees");
+});
+
+test("a walk that ran out of time goes on with the names it had cut, and keeps the sizes it has", () => {
+  const beatOf = (overrides: Record<string, string>, earlier?: { state: string; sizes: string }) => {
+    const files = { state: "", sizes: "" };
+    let walks: string[] = [];
+    const beat = measure({ PUBLISH: "1", FAKE_CLOCK: "1", SLOW_DU_S: "10", RMD_CONSUMER_WALK_BUDGET_S: "2", ...overrides }, { ...earlier, inspect: (dir) => {
+      files.state = readFileSync(join(dir, "state-root/state/consumer-probe.state"), "utf8");
+      files.sizes = readFileSync(join(dir, "state-root/state/consumer-sizes.last"), "utf8");
+      walks = readFileSync(join(dir, "ionice.log"), "utf8").split("\n").filter(Boolean);
+    } });
+    return { beat, walks, files };
+  };
+  const first = beatOf({ SLOW_DU: "/var/lib/containerd" });
+  const cut = "containerd,rmd_tmp,scratch,coverage,transcripts,npm_cache,tsx_cache,tmp_leftovers,hand_worktrees";
+  assert.match(first.files.state, new RegExp(`^resume=${cut}$`, "m"), "positive control: the first walk was cut");
+
+  const done = beatOf({}, first.files);
+  assert.equal(done.beat.consumer_containerd_kb, "27200000", "the cut name is measured");
+  assert.equal(done.beat.consumer_containerd_unread, undefined);
+  assert.equal(done.beat.consumer_npm_cache_kb, "10");
+  for (const key of ["consumer_worktrees_kb", "consumer_state_kb", "consumer_docker_kb", "consumer_rmd_kb", "consumer_measured_ts"])
+    assert.equal(done.beat[key], first.beat[key], `${key} is kept from the first part`);
+  assert.ok(done.walks[0]?.endsWith(" /var/lib/containerd"), "no measured folder is walked again");
+  assert.match(done.files.state, /^resume=$/m, "a finished walk leaves nothing to go on with");
+
+  // A folder that the whole budget cannot read is given up until the next walk, so it never keeps the rest waiting.
+  const stuck = beatOf({ SLOW_DU: "/var/lib/containerd" }, first.files);
+  assert.equal(stuck.beat.consumer_containerd_unread, "cut");
+  assert.match(stuck.files.state, new RegExp(`^resume=${cut.slice("containerd,".length)}$`, "m"));
+  const rest = beatOf({ SLOW_DU: "/var/lib/containerd" }, stuck.files);
+  assert.equal(rest.beat.consumer_npm_cache_kb, "10");
+  assert.equal(rest.beat.consumer_containerd_unread, "cut");
+
+  const lost = beatOf({}, { state: first.files.state, sizes: "" });
+  assert.equal(lost.beat.consumer_worktrees_kb, "42000", "without the sizes of the first part the walk starts over");
 });
 
 // The one real-time check: the real `timeout` and the real clock cut a really sleeping du. It is

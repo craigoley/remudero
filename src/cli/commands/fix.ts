@@ -112,7 +112,7 @@ import { censusRefusalRepairable, censusRetryLines } from "../../lib/fix-census-
 import { readCiGateRequiredNames, readPostedGates, resolveCiGateRequiredSource } from "../../lib/ci-gate-required.js";
 import { FIX_CI_WAIT_HANDOFF_STEP, gateScopeExceededPaths, mergeBaseScopeQuotedPaths, SCOPE_EXCEEDED_GATE_REFUSAL, pendingChecksField, pendingForJudge, pendingQualityGateNames, type FixCiWaitHandoff, type FixDispatchEvidence, type LiveRoundHandoff } from "../../lib/sweep.js";
 import { dropDerivativeAggregateCiFailure } from "../../lib/derivative-ci-failure.js";
-import { ghJson, parseReport, WorkerAbandonedError, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, resolveWorkerCapabilities, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
+import { anchoredCommitMessage, ghJson, parseReport, WorkerAbandonedError, foreignTreeStandDownReason, workerTranscript, worktreeAdd, worktreeRemove, resolveWorkerCapabilities, type SpawnWorkerArgs, type ForeignTreeStandDown, type RegisteredWorktree, type WorkerResult, workerContinuation, describeWorkerAdmissionHold, type WorkerAdmissionHold } from "../../lib/worker.js";
 import { fleetAdmissionHold } from "../../lib/fleet-control.js";
 import { hostWorktreeGit, hostWorktreeGitAsync, WorktreePointerRefusedError } from "../../lib/worktree-git.js";
 import { observeComputedPlacement } from "../../lib/test-path-resolver.js";
@@ -2009,6 +2009,8 @@ function proofRepairPromptLines(input: {
   proofs: ProofDiscriminationEvidence["proofs"];
   stageable: readonly string[];
 }): string[] {
+  // A kept invariant passes at the merge base by design: it owes a declared guard, not a new-state assertion.
+  const kept = input.proofs.filter((p) => p.claim.startsWith("invariant:"));
   return [
     "",
     "PROOF-REPAIR ROUND (W1-T5544) — this round's MODE is proof-repair. Where this block differs from the",
@@ -2021,6 +2023,15 @@ function proofRepairPromptLines(input: {
     "GOAL: every proof above must EXIST and DISCRIMINATE — pass at head, fail at the merge base. Two repairs have worked by hand:",
     "  - a `unit test:` proof names a test TITLE that does not exist: rename the test so its title carries the claim's distinctive words;",
     "  - a proof that already passes at the merge base: make a test assert the state THIS PR newly records, so it fails without the PR.",
+    ...(kept.length > 0
+      ? [
+          "  - a claim starting with `invariant:`: a PROOF_AMENDMENT entry may carry a `kind: guard` line, declaring a regression guard.",
+          `THIS OVERRIDES the goal and repair lines above for: ${kept.map((p) => JSON.stringify(p.claim)).join(", ")}.`,
+          "Each such proof is a regression guard that passes at the merge base by design. Make NO test edit that asserts new state for it.",
+          "Instead, end your report with a PROOF_AMENDMENT: entry for it (claim and old_proof byte-for-byte; new_proof may repeat old_proof)",
+          "and put a `kind: guard` line directly under its new_proof line.",
+        ]
+      : []),
     "Before pushing, the parent runs `rmd check-proof <proof> --base <merge-base>` for EVERY proof above in your worktree and pushes only",
     "if each now passes at head and fails at base. Otherwise the round is REFUSED (a refusal, not a strike) and nothing is pushed.",
     "If the PLAN's proof is itself wrong (it names behaviour this PR does not change), make no edit and end your report with the",
@@ -5078,7 +5089,8 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // W1-T18018: the adopted merge answered the review's only finding, so a worker has nothing to fix and the head needs a review.
     if (scopeAnswered && !noReviewYet && currentMergeConflict === undefined && !review.testTheater && review.criteria.every((c) => c.met)) {
       const reason = `the merge of main at ${currentPrHeadSha} answered the review's only finding, the file scope; the head waits for an ordinary review`;
-      deps.log("fix.stood_down", { site: "rung.scope_answered", strike: strikes + 1, head_sha: currentPrHeadSha, reason });
+      deps.log("fix.stood_down", { site: "rung.scope_answered", strike: strikes + 1, head_sha: currentPrHeadSha,
+        outcome: "handed_off", owner: "sweep", sha: currentPrHeadSha, reason });
       deps.say(`fix rung: standing down before strike ${strikes + 1} — ${reason}`);
       return { outcome: "stood_down", review, strikes, retriggers, reason, standDownReason: reason };
     }
@@ -7030,7 +7042,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     // on failure, folded into `fix.dispatch` so a completed spawn's duration is measurable at all.
     let spawnElapsedMs: number | undefined;
     // W1-T15270: only edits THIS worker saved can buy a census retry, never edits an earlier strike left behind.
-    const editsBeforeWorker = censusSnapshotPath === undefined ? undefined : await worktreeContentTree(opts.worktreePath, deps.say);
+    const editsBeforeWorker = !fixHarnessOwnsGit ? undefined : await worktreeContentTree(opts.worktreePath, deps.say);
     try {
       // W1-T1044: bounds this ONE spawn by wall-clock time (spawnFixWorkerBounded's doc: why).
       const spawnOutcome = await host.withPredecessorTranscriptCopies(fixArgs, {
@@ -7333,6 +7345,14 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
     };
     const readWorkerPaths = () => hostWorktreeGitAsync(opts.worktreePath,
       ["status", "--porcelain", "-z", "--no-renames", host.GIT_UNTRACKED_FILES_ALL]).then(host.workerChangedPaths, () => undefined);
+    /** W1-T20798: every saved path is one the harness may commit, and the worker named the commit it wants. */
+    const savedNamedRepair = async (): Promise<boolean> => {
+      if (!fixHarnessOwnsGit || proofRepairRound || !workerSavedEdits || censusCheck?.refusal !== undefined ||
+          !/^[a-z]+(?:\([^)]+\))?!?: \S/.test(anchoredCommitMessage(fixReport) ?? "")) return false;
+      const changed = await readWorkerPaths();
+      return changed !== undefined && changed.length > 0 && changed.every((path) => fixDeclaredPaths.includes(path) ||
+        (admitFixTests && path.startsWith("test/") && !refusedTests().includes(path)));
+    };
     const decideRoundAction = async (): Promise<ReturnType<typeof decideFixOutcomeAction>> => {
       // The host census offers a fixture repair before an exception. Retry that repair once;
       // this is feedback to the worker, never a grant to widen DECLARED.
@@ -7371,6 +7391,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         admitTests: admitFixTests, refusedTests: refusedTests(), attribution, declaredAtMain, outsideRoundContract, hasInScopeEdits,
         hasWorktreeEdits: roundOutcome?.kind === "NEEDS_SCOPE" && paths.length === 0 ? fixLeftEdits() : undefined,
         mergesMain: currentMergeConflict !== undefined && merged?.started === true,
+        savedRepair: roundOutcome?.kind === "FLAKE" && await savedNamedRepair(),
       });
       if (action.kind === "tests-admitted") {
         const correctedPaths = scopeCorrection?.paths;
@@ -8648,7 +8669,7 @@ export async function runFixRung(opts: FixRungOptions, host: FixCommandHost): Re
         };
         amendment = await ask({});
         // W1-T12543: a refusal a fresh read can clear is asked once more before this round refuses its commit.
-        if (amendment.kind === "refused" && (SCOPE_AMENDMENT_RETRYABLE_REFUSALS.has(amendment.reason) || amendment.reason === "ops-landing-refused")) amendment = await ask({ retry: 1 });
+        if (amendment.kind === "refused" && (SCOPE_AMENDMENT_RETRYABLE_REFUSALS.has(amendment.reason) || amendment.reason === "ops-landing-refused" || (amendment.reason === "ops-landing-failed" && /during the plan preflight|task-files-landing-pending/.test(amendment.detail)))) amendment = await ask({ retry: 1 });
       }
       if (amendment.kind !== "refused") {
         logFixDone(undefined, "scope_amendment_pending");

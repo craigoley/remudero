@@ -8,6 +8,9 @@ import { ghShim } from "#test/helpers/gh-shim.js";
 import { writeLedger } from "#test/helpers/ledger-fixture.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+// @ts-expect-error The executable .mjs intentionally has no declaration file.
+import { main as runCaseFileScript } from "#scripts/private-field-trials-case-files.mjs";
+import { caseFileCommand, type CaseFileCommandInput } from "#src/lib/report-commands.js";
 
 const run = promisify(execFile);
 const task = "W1-T20001";
@@ -157,4 +160,53 @@ test("W1-T19872 criterion 1", async (t) => {
   const next = JSON.parse(readFileSync(out, "utf8"));
   assert.equal(next[0].ledger.state, "observed");
   assert.ok(next[0].asOf > JSON.parse(good)[0].asOf);
+});
+
+/** W1-T20777: nights run in this process over one called task with a merged PR, in which reading the log takes 20 minutes on the
+ * command's own clock: far longer than the 60 seconds that `rmd case-file` has for GitHub. */
+async function slowLogNights(t: import("node:test").TestContext) {
+  const pull = [{ when: "pr view 41003", stdout: JSON.stringify({ number: 41003, url: "https://github.com/craigoley/remudero/pull/41003",
+    state: "MERGED", headRefOid: sha, headRefName: "feature/other", body: "Remudero-Task: W1-T20003",
+    mergedAt: new Date().toISOString(), statusCheckRollup: [] }) }];
+  const listing = JSON.stringify([{ number: 41003, body: "Remudero-Task: W1-T20003", head: { ref: "feature/other" },
+    updated_at: new Date().toISOString() }]);
+  const { out, env } = await runWithSearch(t, listing, pull);
+  const keys = ["PATH", "RMD_FIELD_TRIALS_REPO_ROOT", "RMD_FIELD_TRIALS_CORE_LEDGER", "RMD_FIELD_TRIALS_CASE_OUT",
+    "GH_APP_ID", "GH_APP_INSTALLATION_ID", "GH_APP_PRIVATE_KEY_PATH"] as const;
+  const saved = keys.map((key) => [key, process.env[key]] as const);
+  t.after(() => saved.forEach(([key, value]) => { if (value === undefined) delete process.env[key]; else process.env[key] = value; }));
+  for (const key of keys) process.env[key] = env[key];
+
+  /** One night in this process, in which reading the log takes 20 minutes on the command's own clock. */
+  const night = async (change: Partial<CaseFileCommandInput> = {}) => {
+    let now = 0;
+    const errors: string[] = [];
+    const code = await runCaseFileScript([], { error: (line: string) => errors.push(line), log: () => {},
+      runCaseFileCommand: (args: string[], deps: CaseFileCommandInput) => caseFileCommand(args, { ...deps, clock: { now: () => now },
+        readLedgers: async (...read) => {
+          now += 20 * 60_000;
+          return deps.readLedgers!(...read);
+        }, ...change }) });
+    return { code, errors, text: readFileSync(out, "utf8") };
+  };
+
+  return { out, night };
+}
+
+test("W1-T20777 criterion 1", async (t) => {
+  const { night } = await slowLogNights(t);
+  const { code, text } = await night();
+  assert.equal(code, 0);
+  const [file] = JSON.parse(text);
+  assert.equal(file.pr.state, "observed");
+  assert.equal(file.pr.value.number, 41003);
+});
+
+test("W1-T20777 criterion 2", async (t) => {
+  const { out, night } = await slowLogNights(t);
+  const good = readFileSync(out, "utf8");
+  const { code, errors, text } = await night({ githubDeadlineMs: 60_000 });
+  assert.equal(code, 1);
+  assert.deepEqual(errors, ["field-trials case-files: stopped: no case file shows a pull request (github-deadline-exhausted); the last good snapshot stays"]);
+  assert.equal(text, good, "byte for byte, so its own date stays");
 });
