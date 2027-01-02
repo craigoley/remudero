@@ -369,6 +369,9 @@ Its child `node-compile-cache` is the one exception: test runs that hold a slot 
 there, up to 1 GiB a day, so it is trimmed by the same six-hour rule. Slot records,
 `host-memory` and every other entry of that folder stay, whatever their age. Any
 other kept name above or inside that cache still holds it.
+On Azure, `rmd-host-cleanup.sh` trims the same cache in `/mnt/scratch/rmd/test-slots`: each
+pass removes the files not written for seven days, and a Node version's folder once it has
+been empty as long.
 
 `cache-reclaim:` JSON receipts include inspection duration, bytes/entries read,
 per-target removal/retention reasons and filesystem free bytes before/after.
