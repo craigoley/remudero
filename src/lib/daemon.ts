@@ -199,6 +199,7 @@ import {
   holdReviewIntake,
   inFlightPassReviewCount,
   inFlightReviewCount,
+  giveUpWaitingInboxDrafts,
   inboxDraftBatchesInFlight,
   inFlightReviewRunsNow,
   inFlightReviewsNow,
@@ -7269,6 +7270,8 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
   let safeHandoverDrain: { newSha: string; atMs: number; deadline: DrainDeadline } | undefined;
   // W1-T12231: the last score's change weight and stale reading, used with the current stall share to predict release.
   let freshnessOutlook: { weight: number; staleSinceMs: number } | undefined;
+  // When the restart that is due now became due, while it is deferred.
+  let restartWaitingSinceMs: number | undefined;
   const freshnessPhases: { decision_to_latch?: number; lanes?: number; pre_exit_pass?: number; drain?: number;
     settle?: Record<string, number | Record<string, number>> } = {};
   // W1-T15462: each recurrence, while stale, of an incident a pending fix declares it ends; written once per lifetime.
@@ -7340,6 +7343,8 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     const action = coalesced.action === "hold" ? "defer" : coalesced.action;
     sweepLiveness.restartWaiting = action === "defer" && decision.pressure >= bounds.threshold.value &&
       lifetimeEvidence.lifetime_ms >= lifetimeEvidence.effective_min_lifetime_ms;
+    restartWaitingSinceMs = sweepLiveness.restartWaiting ? restartWaitingSinceMs ?? nowMs : undefined;
+    const draftsGivenUp = restartWaitingSinceMs === undefined ? 0 : giveUpWaitingInboxDrafts(restartWaitingSinceMs);
     restartOnceIdle = sweepLiveness.restartWaiting && coalesce(onceIdle).action === "restart" ? freshness : undefined;
     if (restartOnceIdle) {
       overdueRestart.due(freshness.newSha, lanes.length);
@@ -7372,6 +7377,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       stale_since_ms: staleAtMs,
       busy,
       busy_reasons: busyReasons,
+      ...(draftsGivenUp > 0 ? { waiting_drafts_given_up: draftsGivenUp } : {}),
       ...(adoptableLanes !== undefined ? { adoptable_lanes: adoptableLanes } : {}),
       ...(pendingChildren.size > 0 && deps.handoff?.enabled() === true ? { waiting_lanes: pendingChildren.size } : {}),
       // W1-T15401: whether a busy daemon could hand over now, and why not.
