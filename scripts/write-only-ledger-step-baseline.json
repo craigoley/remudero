@@ -1444,7 +1444,6 @@
     "memory_waste.filed": "W1-T18929: the task filed and the parts that wait behind it; the state file and the task origin stop a second filing.",
     "memory_waste.found": "W1-T18929: what the loop files, or holds back and why, for a person or a log request; the state file decides what happens next.",
     "memory_waste.raised": "W1-T18929: a part that two tasks did not reduce went to the operator; the inbox issue carries it.",
-    "model_holdout.pass": "W1-T12156: says why a pass did or did not add a pair, for the operator; the pass itself resumes from its state files and nothing decides on this row.",
     "model_holdout.result": "W1-T12156: a candidate's result on the fixed list is a record only; nothing decides on it, no gate, route, trial score or gardener reads it.",
     "mount.exploration.refused": "W1-T17188: names the guard and the cell that kept a run drawn into the exploration sample on its own mount, so an operator can see why the router never compares its arms; the run already kept its mount, and nothing decides on the row.",
     "object_reaper.gc_log_cleared": "An operator-facing record that the reaper removed a stale gc.log after a clean full pass, with its age and first line; the following repository_maintenance.complete row carries the gc.log verdict every reader uses, so nothing re-reads it.",

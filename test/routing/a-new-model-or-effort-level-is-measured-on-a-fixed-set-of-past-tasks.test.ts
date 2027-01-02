@@ -1,4 +1,5 @@
-/** W1-T12156: a trial's candidate builds a frozen list of past tasks beside its baseline, and the record decides nothing. */
+/** W1-T12156: a trial's candidate builds a frozen list of past tasks beside its baseline, and the record decides nothing.
+ *  @source-text-subject: criterion 3 reads src/ because what it claims is which files name the two holdout steps. */
 import assert from "node:assert/strict";
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
