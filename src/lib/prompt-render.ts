@@ -1569,6 +1569,12 @@ export function implementPromptParts(
   ];
 }
 
+const BASE_CHECK_LINES: readonly string[] = [
+  "# BASE CHECK",
+  "Before editing, compare HEAD with origin/main. If they differ in any file this task declares, merge",
+  "origin/main into this run branch before editing; never rebase and never force-push.",
+];
+
 /** W1-T14671: the rule an implement worker is held to when its data cannot be fetched. Sent only to a task that
  *  speaks of fetching, so every other prompt keeps its bytes. */
 export const NO_INVENTED_INPUTS_LINES: readonly string[] = [
@@ -1655,6 +1661,8 @@ export function renderImplementPromptWithParts(
     ONE_TEST_SUITE_AT_A_TIME_LINE,
     ...(speaksOfFetching([task.title, task.design, task.amendment, ...(task.acceptance ?? []).map((c) => c.claim)].join("\n"))
       ? NO_INVENTED_INPUTS_LINES : []),
+    // W1-T9785: only a worker that runs git itself can compare and merge; the harness owns git otherwise.
+    ...(harnessCommits ? [] : BASE_CHECK_LINES),
     // Shared verbatim with the post-compaction ANCHOR (compaction.ts,
     // MASTER-PLAN §8B / W1-T36) — ONE source of literal text so the anchor
     // re-injected after a compaction is provably byte-identical to what the
