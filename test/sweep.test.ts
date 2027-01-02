@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
+import { runPostFixReverification } from "#src/lib/sweep.js";
 import { DEFAULT_ESTIMATE_MIB } from "../src/lib/host-memory-ledger.js";
 import { LiveWriteBlockedError, withLiveWritesAllowed } from "../src/lib/live-write-guard.js";
 import { classifyUpdateBranchFailure, reviewAttemptsForInput, updateBranchViaGh } from "./helpers/run-task-test.js";
@@ -5217,4 +5218,35 @@ test("W1-T3798: a reused or discriminated review with a prior terminal outcome i
   assert.equal(disposed.length, 2);
   assert.match(String(disposed.find((line) => line.task_id === reused.taskId)?.stand_down_reason), /verdict was already DELIVERED/);
   assert.match(String(disposed.find((line) => line.task_id === refused.taskId)?.stand_down_reason), /review post was already REFUSED/);
+});
+
+test("coverage cases: a failed CI evidence read leaves its PR unmatched while other PRs are redriven", async () => {
+  const pending = pr({ prNumber: 11, checksState: "pending" });
+  const red = pr({ prNumber: 12, checksState: "red", ciFailures: [ciFailure()], priorStrikes: 2 });
+  const reads: number[] = [];
+  const effects: string[] = [];
+  const fix = { id: "fixture-fix", fixPrNumber: 42, description: "CI fixture fix",
+    matchesFailure: (candidate: OpenPrView) => Boolean(candidate.ciFailures?.length) };
+  const summary = await runPostFixReverification([pending, red, red], new Set([fix.fixPrNumber]), {
+    ledgerPath: "unused-ledger.ndjson",
+    runId: "coverage-sweep",
+    readLedger: () => [],
+    readCiFailures: async (candidate) => {
+      reads.push(candidate.prNumber);
+      throw new Error("CI evidence unavailable");
+    },
+    fixInHead: () => false,
+    redrive: (candidate) => {
+      effects.push(`redrive ${candidate.prNumber}`);
+      return {};
+    },
+    appendLine: (_path, row) => { effects.push(`receipt ${row.redrive_key}`); },
+  }, [fix]);
+
+  assert.deepEqual(reads, [pending.prNumber]);
+  assert.deepEqual(effects, ["redrive 12", "receipt 12@aaaa111@fixture-fix"]);
+  assert.equal(summary.redriven, 1);
+  assert.deepEqual(summary.results.map(({ outcome, strikesCredited }) => [outcome, strikesCredited]), [
+    ["unmatched", undefined], ["redriven", 2], ["already-redriven", undefined],
+  ]);
 });

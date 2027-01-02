@@ -50,6 +50,7 @@ import {
   resolveAutoMergeArm,
   resolveNameFilteredCandidates,
   reviewerOutcome,
+  semanticJudgementRefusal,
   reviewScopeContext,
   reviewerVerdictContract,
   reviewLedgerLegibilityFields,
@@ -1380,6 +1381,20 @@ test("reviewerOutcome: never attempted (spawnReviewer=false or no criteria) is d
 test("reviewerOutcome: a spawn that THREW (no subtype to report) is distinct from a subtype outcome", () => {
   const outcome = reviewerOutcome({ attempted: true, spawnError: true, subtype: undefined });
   assert.equal(outcome, "spawn_error");
+});
+
+test("coverage cases: a provider signal or missing result withholds a code review pass", () => {
+  const signal = reviewerOutcome({ attempted: true, subtype: "success", exit: { kind: "signal", signal: "SIGTERM" } });
+  const missing = reviewerOutcome({ attempted: true, exit: { kind: "unobserved" } });
+  const completed = reviewerOutcome({ attempted: true, subtype: "success", exit: { kind: "exit", code: 0 } });
+
+  assert.equal(signal, "signal_terminated");
+  assert.equal(missing, "unknown");
+  assert.equal(semanticJudgementRefusal({ planOnly: false, reviewerOutcome: signal }), "semantic-review-not-run: signal_terminated");
+  assert.equal(semanticJudgementRefusal({ planOnly: false, reviewerOutcome: missing }), "semantic-review-not-run: unknown");
+  assert.equal(semanticJudgementRefusal({ planOnly: false }), "semantic-review-not-run: unrecorded");
+  assert.equal(semanticJudgementRefusal({ planOnly: true, reviewerOutcome: missing }), undefined);
+  assert.equal(semanticJudgementRefusal({ planOnly: false, reviewerOutcome: completed }), undefined);
 });
 
 // ── W1-T65 (ratifies P15): the deterministic FLOOR executes whitelisted proofs

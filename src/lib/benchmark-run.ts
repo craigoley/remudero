@@ -589,10 +589,12 @@ function attemptCounts(result: WorkerResult, observedEnvelope: boolean, tokensOb
 export function benchmarkWorkerAttemptResources(result: WorkerResult, lane?: string) {
   const fields = workerLedgerFields(result);
   const observedEnvelope = typeof result.subtype === "string" && result.subtype.length > 0;
+  const costEnvelopeObserved = observedEnvelope
+    && (lane !== "sweep-fix" || result.outputRetention?.originalSubtype !== "");
   const codexPlaceholder = result.provider === "codex";
-  const costObserved = observedEnvelope && !(codexPlaceholder && result.costUsd === 0);
-  const costReason = lane !== "isolation" || costObserved ? undefined
-    : !observedEnvelope ? "worker-result-envelope-not-reported"
+  const costObserved = costEnvelopeObserved && !(codexPlaceholder && result.costUsd === 0);
+  const costReason = (lane !== "isolation" && lane !== "sweep-fix") || costObserved ? undefined
+    : !costEnvelopeObserved ? "worker-result-envelope-not-reported"
       : codexPlaceholder && result.outputRetention?.completion?.state === "absent" ? "codex-stdout-report-absent"
         : codexPlaceholder && fields.billing_mode === "subscription" ? "subscription-cost-not-reported"
           : "worker-cost-not-reported";
@@ -991,7 +993,7 @@ export function benchmarkNonDispatchSpawn(
         const id = typeof fields.selection_assignment_id === "string" && fields.selection_assignment_id.length > 0
           ? fields.selection_assignment_id : undefined;
         if (id ? terminalAssignmentIds.has(id) : result !== undefined && terminalResults.has(result)) return;
-        if (lane === "isolation" && fields.total_cost_usd === undefined && fields.cost_unavailable_reason === undefined) {
+        if ((lane === "isolation" || lane === "sweep-fix") && fields.total_cost_usd === undefined && fields.cost_unavailable_reason === undefined) {
           fields = { ...fields, cost_unavailable_reason: "worker-result-not-reported" };
         }
         const row = { step: "worker.attempt", ...fields,

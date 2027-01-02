@@ -50,7 +50,8 @@ import {
   workerInstallationScope,
 } from "../src/lib/worker-containment.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
-import { retroDurationWatch, RETRO_SHADOW_OVERRUN_MS } from "#src/lib/daemon.js";
+import { retroDurationWatch, RETRO_SHADOW_OVERRUN_MS, runBoundedTargetJob, type BoundedTargetJobPorts } from "#src/lib/daemon.js";
+import { loadPlanFromYaml } from "#src/lib/plan.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { detachedActionInFlight, drainDetachedSweepActions, installDetachedWorkHost } from "#src/lib/sweep.js";
 
@@ -4666,4 +4667,39 @@ test("W1-T19166 criterion 5: a retro that overruns still settles to its own resu
   assert.equal(duration.overran, true);
   assert.equal(duration.outcome, "completed");
   assert.equal(duration.start_ticks, "5678");
+});
+
+test("coverage cases: a bounded daemon job keeps its kick when the admitted record becomes unreadable", async () => {
+  const kick = { taskId: "A", origin: "test-kick", repo: "remudero" };
+  const plan = loadPlanFromYaml(YAML, "fixture");
+  const records: Parameters<BoundedTargetJobPorts["writeJob"]>[0][] = [];
+  const steps: string[] = [];
+  const ports: BoundedTargetJobPorts = {
+    readJob: () => records.length === 0 ? { state: "absent" } : { state: "unreadable" },
+    writeJob: (record) => { records.push(record); },
+    admit: () => ({ state: "native", owner: "example" }),
+    syncPlan: async () => ({ plan }),
+    claimHeld: async () => false,
+    execution: () => assert.fail("fresh admission should not read execution history"),
+    drain: async (selectedPlan, opts, onDispatch) => {
+      assert.equal(selectedPlan, plan);
+      assert.equal(opts.laneCount, 1);
+      onDispatch();
+      return { attempted: [kick.taskId], merged: [], stopReason: "max_reached", costUsd: 0, resumeCommand: "" };
+    },
+    clearKick: () => assert.fail("an unreadable admitted job should keep its kick"),
+    log: (step) => { steps.push(step); },
+    nowIso: () => "2026-12-20T00:00:00.000Z",
+  };
+  assert.deepEqual(await runBoundedTargetJob(kick, ports), {
+    state: "held", reason: "dispatched job record unreadable",
+  });
+  assert.deepEqual(records.map(({ taskId, status, attempts }) => ({ taskId, status, attempts })), [
+    { taskId: kick.taskId, status: "admitted", attempts: 1 },
+  ]);
+  assert.deepEqual(steps, ["console.kick_dispatched", "target_job.unknown"]);
+
+  assert.deepEqual(await runBoundedTargetJob(kick, ports), { state: "held", reason: "job record unreadable" });
+  assert.equal(records.length, 1);
+  assert.equal(steps.at(-1), "target_job.unknown");
 });

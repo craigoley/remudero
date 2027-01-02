@@ -9404,3 +9404,31 @@ test("W1-T3787 retro error carries output-limit evidence in test/run-task.test.t
   assert.equal("raw_transcript" in (fields ?? {}), false, "the ledger carries bounded evidence, never transcript text");
   assert.match(runTaskSrc, /log\("retro\.error", retroErrorLedgerFields\(e\)/);
 });
+
+test("coverage cases: local CLI dispatch prints early help and rejects malformed ops task requests", async (t) => {
+  const originalArgv = process.argv;
+  t.after(() => { process.argv = originalArgv; });
+  t.mock.method(process, "exit", ((code?: number) => {
+    throw new OnboardProcessExitCalled(code);
+  }) as typeof process.exit);
+  const out = t.mock.method(console, "log", () => {});
+  const err = t.mock.method(console, "error", () => {});
+  const checkFreshness = () => assert.fail("local inspection consulted checkout freshness");
+
+  for (const [args, message] of [
+    [["inspect", "--help"], /rmd inspect/],
+    [["pr-state", "-h"], /rmd pr-state/],
+    [["plan-destination", "task", "--pr-body", "--help"], /rmd plan-destination/],
+  ] as const) {
+    process.argv = ["node", "run-task.js", ...args];
+    await assert.rejects(main({ checkFreshness }), { code: 0 });
+    assert.match(String(out.mock.calls.at(-1)?.arguments[0]), message);
+  }
+  assert.equal(err.mock.callCount(), 0);
+
+  for (const taskArgs of [[], ["bad/id"], ["W1-T1", "extra"]]) {
+    process.argv = ["node", "run-task.js", "plan-destination", "task", "--pr-body", ...taskArgs];
+    await assert.rejects(main({ checkFreshness }), { code: 2 });
+    assert.equal(err.mock.calls.at(-1)?.arguments[0], "usage: rmd plan-destination task --pr-body <task-id>");
+  }
+});
