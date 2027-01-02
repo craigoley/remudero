@@ -6230,14 +6230,21 @@ export async function observePromisedFollowUps(args: {
     if (ops !== undefined) {
       promised.push(...ops.promised);
     } else if (taskPath !== undefined) {
-      // W1-T15688: an absent own shard at the pinned base is named as such; the shard is never read from the PR head.
+      // W1-T14439: a shard absent at the pinned base is read at the exact head; W1-T15688: absent at both names its cause.
       at = { step: "show-task-source", path: taskPath };
-      if (args.task.sealedRecord === undefined &&
-          (await runGit(["ls-tree", "--name-only", baseSha!, "--", taskPath])).trim() === "") {
-        return { state: "unknown", cause: "task-shard-absent-at-base",
-          reason: `promise source unavailable: task shard ${taskPath} is absent at pinned origin/main ${baseSha}` };
+      const holds = async (sha: string) => (await runGit(["ls-tree", "--name-only", sha, "--", taskPath])).trim() !== "";
+      let sourceSha = baseSha!;
+      if (args.task.sealedRecord === undefined && !(await holds(baseSha!))) {
+        if (!(await holds(headSha!))) {
+          // W1-T14439: a generated subject need not have a plan shard anywhere, so one absent at both owes nothing.
+          // The id shape is `isWipeTestArmSubject`'s (escalate.ts); importing it would close a dependency cycle.
+          if (/^wt-sbx-\d+$/.test(args.task.id) && promised.length === 0) return empty;
+          return { state: "unknown", cause: "task-shard-absent-at-base",
+            reason: `promise source unavailable: task shard ${taskPath} is absent at pinned origin/main ${baseSha}` };
+        }
+        sourceSha = headSha!;
       }
-      const blob = args.task.sealedRecord ?? await runGit(["show", `${baseSha}:${taskPath}`]);
+      const blob = args.task.sealedRecord ?? await runGit(["show", `${sourceSha}:${taskPath}`]);
       promised.push(...promisedFollowUps([taskPath], () => blob).filter(promise => promise.taskId === args.task.id));
     } else if (recover) {
       const idKey = `(^|[{,-])[[:space:]]*["']?id["']?:[[:space:]]*["']?${escapeRegExp(args.task.id)}["']?[[:space:]]*([,}#]|$)`;
