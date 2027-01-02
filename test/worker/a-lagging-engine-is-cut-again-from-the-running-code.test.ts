@@ -4,17 +4,20 @@
 // the running process's own code tree.
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
+import { EventEmitter } from "node:events";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { after, test } from "node:test";
+import { after, test, type TestContext } from "node:test";
 
 import type { StoreBuildResult } from "#src/lib/child-entry-store.js";
 import { listEngines, refreshEngineFromCodeTree, type EngineGit } from "#src/lib/engine-tree.js";
-import { daemonOwnedProcess } from "#src/lib/host-memory-learning.js";
+import { daemonOwnedProcess, type LearnedReservation, type TreePeakSampler } from "#src/lib/host-memory-learning.js";
+import { readSpec } from "#src/lib/run-child-contract.js";
 import { refreshEngineWhen, spawnRunChild, startRunChildProbe, type EngineRefresh, type RunChildProbeInput, type SpawnRunChildInput } from "#src/lib/run-child.js";
 import { createRunChildModeTracker, runChildModeFor, RUN_CHILD_ADOPTION_PASS_STEP } from "#src/lib/run-child-mode.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { gitRepo } from "#test/helpers/git-repo.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 
 const MAIN = "d".repeat(40);
@@ -293,4 +296,105 @@ test("an unreadable main tip leaves the empty-engine skip and fallback reasons i
   assert.deepEqual(probe, { started: false, reason: NO_ENGINE });
   assert.deepEqual(build, { started: false, reason: NO_ENGINE });
   assert.deepEqual(requests, []);
+});
+
+const CORE_ORIGIN = execFileSync("git", ["config", "--get", "remote.origin.url"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+const CORE_MAIN = execFileSync("git", ["rev-parse", "origin/main"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+const CORE_ENGINE = execFileSync("git", ["rev-parse", "origin/main^"], { cwd: REPO_ROOT, encoding: "utf8" }).trim();
+
+function judgingFixture(t: TestContext, core = false) {
+  const repo = gitRepo({ scope: t, kind: "engine-judgement" });
+  repo.addRemote("origin", core ? CORE_ORIGIN : "https://github.com/engine-test/product.git");
+  const main = repo.git("rev-parse", "HEAD");
+  repo.git("update-ref", "refs/remotes/origin/main", main);
+  const state = tmp("judgement");
+  const { rows, log } = recorder();
+  const input = { ...probeInput(state), repoDir: repo.dir, options: { owner: "engine-test", planPath: join(repo.dir, "plan/tasks.yaml") }, log };
+  const reservation = { id: "engine-test", estimateMib: 1, bindRoot: () => {}, releaseOccupancy: () => {} } as unknown as LearnedReservation;
+  const launch = (engine: { root: string }) => ({
+    kind: "tsx" as const, reason: "test entry", argv: ["-e", "process.exit(0)", "--"], cwd: engine.root, engineRoot: engine.root,
+  });
+  const ports = { engine: { isCurrent: () => true }, refreshEngine: () => undefined, launch };
+  const runProbe = () => startRunChildProbe({ ...input, plan: Promise.resolve({ plan: { tasks: [{ id: input.taskId }] } }) }, {
+    ...ports, readMode: () => "shadow", reserve: () => reservation,
+    sampler: { sampleNow: () => {}, finish: () => 1 } as unknown as TreePeakSampler,
+  });
+  const spawned: string[] = [];
+  const runBuild = async () => {
+    const result = await spawnRunChild({ ...input, plan: async () => ({ plan: { tasks: [{ id: input.taskId }] } }) }, {
+      ...ports, reserve: async () => reservation,
+      probe: { process: () => ({ state: "alive", start: "proc:1" }), generation: () => ({ containerId: "c", initStart: "i" }) },
+      spawn: (_command, _args, options) => {
+        spawned.push(options.cwd);
+        return Object.assign(new EventEmitter(), { pid: 424_242, unref: () => {} }) as never;
+      },
+    });
+    if (result.started) {
+      result.settled.catch((error: unknown) => { void error; });
+      result.detach?.();
+    }
+    return result;
+  };
+  return { repo, main, state, input, rows, runProbe, runBuild, spawned };
+}
+
+test("W1-T20697 criterion 1: a probe for another repository uses the engine cut from core", TIMEOUT, async (t) => {
+  const fx = judgingFixture(t);
+  const requests: unknown[] = [];
+  const empty = await startRunChildProbe(fx.input, {
+    readMode: () => "shadow", refreshEngine: (_input, lag) => { requests.push(lag); return undefined; },
+  });
+  assert.deepEqual(empty, { started: false, reason: NO_ENGINE });
+  assert.deepEqual(requests, [{ engineSha: null, mainSha: CORE_MAIN }]);
+  publish(fx.state, CORE_ENGINE);
+  const result = await fx.runProbe();
+  assert.ok(result.started, JSON.stringify(result));
+  assert.equal(result.row.engine_sha, CORE_ENGINE);
+  assert.equal(result.row.exit_code, 0, "the probe child really ran");
+  const lag = fx.rows.find((row) => row.step === "engine.lag");
+  assert.equal(lag?.extra?.main_sha, CORE_MAIN);
+  assert.equal(lag?.extra?.commits_behind, 1, "ancestry and lag are read from core too");
+});
+
+test("W1-T20697 criterion 2: a build for another repository starts on the engine cut from core", TIMEOUT, async (t) => {
+  const fx = judgingFixture(t);
+  const requests: unknown[] = [];
+  const empty = await spawnRunChild({ ...fx.input, plan: async () => ({ plan: { tasks: [] } }) }, {
+    refreshEngine: (_input, lag) => { requests.push(lag); return undefined; },
+  });
+  assert.deepEqual(empty, { started: false, reason: NO_ENGINE });
+  assert.deepEqual(requests, [{ engineSha: null, mainSha: CORE_MAIN }]);
+  publish(fx.state, CORE_ENGINE);
+  const result = await fx.runBuild();
+  assert.ok(result.started, JSON.stringify(result));
+  assert.deepEqual(fx.spawned, [join(fx.state, "engines", HASH)]);
+  const spec = readSpec(result.dir);
+  assert.ok(spec.ok);
+  assert.equal(spec.value.engine.sha, CORE_ENGINE);
+  assert.deepEqual(spec.value.options, fx.input.options, "the task repository in the spec is preserved");
+  assert.equal(fx.rows.find((row) => row.step === "engine.lag")?.extra?.commits_behind, 1);
+});
+
+test("W1-T20697 criterion 3: core judges its engine where it did before", TIMEOUT, async (t) => {
+  const fx = judgingFixture(t, true);
+  assert.notEqual(fx.main, CORE_MAIN, "the core daemon checkout and running code have different main tips");
+  publish(fx.state, fx.main);
+  const probe = await fx.runProbe();
+  assert.ok(probe.started, JSON.stringify(probe));
+  assert.equal(probe.row.engine_sha, fx.main);
+  const build = await fx.runBuild();
+  assert.ok(build.started, JSON.stringify(build));
+  const spec = readSpec(build.dir);
+  assert.ok(spec.ok);
+  assert.equal(spec.value.engine.sha, fx.main);
+});
+
+test("W1-T20697 criterion 4: an engine that is not on core's main is refused", TIMEOUT, async (t) => {
+  const fx = judgingFixture(t);
+  publish(fx.state, fx.main);
+  assert.notEqual(fx.main, CORE_MAIN, "the product main is not core's main");
+  assert.deepEqual(await fx.runProbe(), { started: false, reason: "no current engine tree for main" });
+  assert.deepEqual(await fx.runBuild(), { started: false, reason: "no current engine tree for main" });
+  assert.deepEqual(fx.spawned, []);
+  assert.ok(fx.rows.some((row) => row.step === "engine.candidate_skipped" && String(row.extra?.reason).includes(fx.main)));
 });
