@@ -25,6 +25,7 @@
 # security assertion. Not merged at this base: W1-T20672 needs src/lib/risk-judge.ts, W1-T11753 (#26168) a test helper, W1-T13761 four tests. Six of the ten are tests that
 # pin the old value, which R166's search at filing would find. W1-T20699 (#26193) now lets a repair ask for every refused source file at once, which saves rounds but
 # not the first refusal.
+# W1-T11755 (#26178)'s two declared test files import test/helpers/triage-proof-needle.ts.
 id: P63
 title: 'A standing gate whose prescribed remedy lives in a file the task''s scope forbids is a deadlock'
 status: open
