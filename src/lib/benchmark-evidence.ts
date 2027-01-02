@@ -15,6 +15,7 @@ export interface BenchmarkAssignmentEvidence {
 export interface BenchmarkTerminalEvidence {
   success?: boolean;
   servedModel?: string | null;
+  verifiedServedModelAbsence?: string;
   tokensMeasured?: boolean;
   durationMs?: number;
   billingMode?: "api" | "subscription";
@@ -34,6 +35,7 @@ export interface BenchmarkEvidenceInput {
   duplicateTerminalRows: number;
   asOf: string | null;
   latestSourceAt: string | null;
+  trackServedModelAbsences?: boolean;
   /** A partial source invalidates all partial counts; never publish healthy/empty. */
   sourceUnavailableReason?: "ledger-source-unreadable" | "ledger-source-missing" | "ledger-source-malformed" | "ledger-live-unreadable" | "ledger-live-torn-tail";
   sourceQuality?: BenchmarkSourceQuality;
@@ -60,6 +62,11 @@ export type BenchmarkCoverageField =
   | "taskClass" | "risk" | "requestedModel" | "selectedModel" | "provider" | "effort"
   | "outcome" | "servedModel" | "tokens" | "duration" | "billingMode" | "cost";
 
+export interface ServedModelAbsences {
+  verifiedReasons: Record<string, number>;
+  unresolved: number;
+}
+
 export interface BenchmarkEvidenceSnapshot {
   version: typeof BENCHMARK_QUALITY_VERSION;
   state: "observed" | "unavailable";
@@ -75,6 +82,7 @@ export interface BenchmarkEvidenceSnapshot {
   duplicates: { assignmentRows: number; terminalRows: number };
   outcomes: { success: number; failure: number; unavailable: number };
   modelEvidence: { requestedDifferentFromSelected: number; servedDifferentFromSelected: number };
+  servedModelAbsences?: ServedModelAbsences;
   experimentalCrossover: "unavailable-no-random-allocation-receipt";
   coverage: Record<BenchmarkCoverageField, BenchmarkFieldCoverage>;
   accounting: {
@@ -174,6 +182,7 @@ export function deriveBenchmarkEvidence(input: BenchmarkEvidenceInput): Benchmar
   result.terminalsWithoutAssignment = input.unmatchedTerminals.size + input.terminalsWithoutAssignmentId;
   result.duplicates = { assignmentRows: input.duplicateAssignmentRows, terminalRows: input.duplicateTerminalRows };
   result.coverage = allCoverage(input.assignments.size, input.invalidAssignmentRows);
+  if (input.trackServedModelAbsences) result.servedModelAbsences = { verifiedReasons: {}, unresolved: 0 };
   for (const field of ASSIGNMENT_FIELDS) result.coverage[field].notRecorded = input.invalidAssignmentRows;
 
   for (const assignment of input.assignments.values()) {
@@ -217,6 +226,12 @@ export function deriveBenchmarkEvidence(input: BenchmarkEvidenceInput): Benchmar
     }
     if (observed.servedModel && presentString(assignment.selectedModel)
       && terminal.servedModel !== assignment.selectedModel) result.modelEvidence.servedDifferentFromSelected += 1;
+    if (!observed.servedModel && result.servedModelAbsences) {
+      const reason = terminal.verifiedServedModelAbsence;
+      const absences = result.servedModelAbsences;
+      if (reason === undefined) absences.unresolved += 1;
+      else absences.verifiedReasons[reason] = (absences.verifiedReasons[reason] ?? 0) + 1;
+    }
 
     if (observed.cost && terminal.billingMode === "api") {
       result.accounting.apiRequestsWithCost += 1;

@@ -13,6 +13,7 @@ import {
   type BenchmarkAssignmentEvidence,
   type BenchmarkEvidenceSnapshot,
   type BenchmarkTerminalEvidence,
+  type ServedModelAbsences,
 } from "./benchmark-evidence.js";
 import { fixedClock, systemClock, type Clock } from "./clock.js";
 import { feedbackEntryPath, feedbackEntryRepoPath, readFeedbackEntry, stageFeedbackCapture, type FeedbackEntry } from "./feedback.js";
@@ -20,6 +21,7 @@ import { landFeedbackStatusContent, queueFeedbackLanding, readQueuedFeedbackReco
 import { writeAtomic } from "./fs-race-safe.js";
 import { gardenLedgerDigests, type GardenLedgerReadStats } from "./gardener-runtime.js";
 import { readLedgerUnionRecordsSync } from "./ledger-union.js";
+import { CASH_SERVED_MODEL_REASONS, CODEX_SESSION_SERVED_MODEL_REASONS, CODEX_SERVED_MODEL_REASON } from "./worker-provider.js";
 
 /**
  * lib/evidence-coverage-gardener.ts (W1-T4622) — an evidence gap becomes work.
@@ -85,6 +87,13 @@ export const EVIDENCE_COVERAGE_POLICY_VERSION = "evidence-coverage-v1";
 
 const SOURCE_FOLLOWUP_ID = "evidence-coverage-gardener-source";
 const EVIDENCE_STEPS = ["run.start", "worker.assignment", "worker.attempt", "verdict"] as const;
+// These reasons come from inspected responses or streams. A failed read leaves the miss unresolved.
+const VERIFIED_SERVED_MODEL_ABSENCES = new Set([
+  CODEX_SERVED_MODEL_REASON, CODEX_SESSION_SERVED_MODEL_REASONS.unnamed,
+  CASH_SERVED_MODEL_REASONS.noResponse, CASH_SERVED_MODEL_REASONS.unnamed, CASH_SERVED_MODEL_REASONS.mixed,
+  // The retained Claude stream reason emitted by collectWorkerResult.
+  "no assistant message in the stream reported a real model before the call ended",
+]);
 const FIELD_SLUG: Record<EvidenceCoverageField, string> = {
   assignment: "assignment",
   outcome: "outcome",
@@ -150,12 +159,17 @@ function terminalOf(row: Row): BenchmarkTerminalEvidence {
   const tokens = obj(row.tokens);
   const durationMs = nonnegative(row.worker_duration_ms);
   const billingMode = row.billing_mode === "api" || row.billing_mode === "subscription" ? row.billing_mode : undefined;
-  const costUsd = nonnegative(row.total_cost_usd)
-    ?? (row.lane === "isolation" && billingMode === "subscription" ? nonnegative(row.notional_cost_usd) : undefined);
+  const costUsd = nonnegative(billingMode === "subscription"
+    ? Object.hasOwn(row, "notional_cost_usd") ? row.notional_cost_usd
+      : row.provider === "codex" ? undefined : row.total_cost_usd
+    : row.total_cost_usd);
   const costUnavailableReason = row.lane === "isolation" ? str(row.cost_unavailable_reason) : undefined;
+  const servedModelReason = str(row.served_model_reason);
   return {
     ...(typeof row.success === "boolean" ? { success: row.success } : {}),
     servedModel: str(row.served_model) ?? null,
+    ...(row.step === "worker.attempt" && servedModelReason !== undefined && VERIFIED_SERVED_MODEL_ABSENCES.has(servedModelReason)
+      ? { verifiedServedModelAbsence: servedModelReason } : {}),
     tokensMeasured: nonnegative(tokens?.input) !== undefined && nonnegative(tokens?.output) !== undefined,
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(costUsd !== undefined ? { costUsd } : {}),
@@ -238,6 +252,7 @@ export function benchmarkEvidenceByLane(rows: readonly Row[], asOf: string): Map
       duplicateTerminalRows: acc.duplicateTerminalRows,
       asOf,
       latestSourceAt: null,
+      trackServedModelAbsences: lane === "paired-trial",
     }));
   }
   return out;
@@ -379,6 +394,7 @@ export interface EvidenceCoverageGap extends CoverageCount {
   /** The field's absolute floor, carried on every gap so a `below-floor` follow-up can name it. */
   floor: number;
   firstSeenAt: string;
+  servedModelAbsences?: ServedModelAbsences;
 }
 
 export interface EvidenceCoveragePass {
@@ -391,13 +407,21 @@ export interface EvidenceCoveragePass {
   updated: string[];
   failed: string[];
   deferred: number;
+  servedModelAbsences?: ServedModelAbsences;
 }
 
 function pct(ratio: number): string {
   return `${(ratio * 100).toFixed(1)}%`;
 }
 
-function gapFollowupRaw(gap: EvidenceCoverageGap): string {
+function servedModelAbsenceSummary(absences: ServedModelAbsences): string {
+  const reasons = Object.entries(absences.verifiedReasons).sort(([left], [right]) => left.localeCompare(right));
+  const verified = reasons.reduce((sum, [, count]) => sum + count, 0);
+  const detail = reasons.map(([reason, count]) => `${count} × ${reason}`).join("; ");
+  return ` ${verified} verified absences${detail ? ` (${detail})` : ""}, ${absences.unresolved} unresolved.`;
+}
+
+function gapFollowupRaw(gap: EvidenceCoverageGap, absenceSummary: string): string {
   const ratio = gap.denominator > 0 ? gap.observed / gap.denominator : 0;
   const judged = gap.kind === "absent"
     ? "the field is absent: no row in the window records it"
@@ -406,7 +430,7 @@ function gapFollowupRaw(gap: EvidenceCoverageGap): string {
       : `trailing baseline ${pct(gap.baseline ?? 0)} — below it by more than ${pct(EVIDENCE_COVERAGE_DROP_TOLERANCE)}`;
   return [
     `Evidence coverage gap (${EVIDENCE_COVERAGE_POLICY_VERSION}, over ${BENCHMARK_QUALITY_VERSION}): lane \`${gap.lane}\`, field \`${gap.field}\`.`,
-    `Coverage: ${gap.observed}/${gap.denominator} ${FIELD_DENOMINATOR[gap.field]} (${pct(ratio)}) in the trailing ${EVIDENCE_COVERAGE_WINDOW_MS / 86_400_000}-day window; ${judged}.`,
+    `Coverage: ${gap.observed}/${gap.denominator} ${FIELD_DENOMINATOR[gap.field]} (${pct(ratio)}) in the trailing ${EVIDENCE_COVERAGE_WINDOW_MS / 86_400_000}-day window; ${judged}.${absenceSummary}`,
     `First seen: ${gap.firstSeenAt}.`,
     "",
     "This follow-up never gates a PR or blocks work. Restore the field at the lane's ledger write site " +
@@ -506,6 +530,8 @@ export function runEvidenceCoverageGardener(deps: EvidenceCoverageInput): Eviden
     if (state.source) deps.log("evidence_coverage.source_recovered", { reason: state.source.reason });
     delete state.source;
     const byLane = benchmarkEvidenceByLane(read.rows, nowIso);
+    const pairedTrialAbsences = byLane.get("paired-trial")?.servedModelAbsences;
+    if (pairedTrialAbsences) result.servedModelAbsences = pairedTrialAbsences;
     for (const lane of [...byLane.keys()].sort()) {
       const coverage = laneFieldCoverage(byLane.get(lane)!);
       for (const field of EVIDENCE_COVERAGE_FIELDS) {
@@ -526,11 +552,13 @@ export function runEvidenceCoverageGardener(deps: EvidenceCoverageInput): Eviden
         const open: OpenGap = cell.gap?.kind === verdict.gap ? cell.gap : { kind: verdict.gap, firstSeenAt: cell.gap?.firstSeenAt ?? nowIso, ...(cell.gap?.filedDigest ? { filedDigest: cell.gap.filedDigest } : {}) };
         state.cells[key] = { ...cell, gap: open };
         const gap: EvidenceCoverageGap = { lane, field, kind: open.kind, ...count, floor, firstSeenAt: open.firstSeenAt, ...(cell.baseline !== undefined ? { baseline: cell.baseline } : {}) };
+        if (lane === "paired-trial" && field === "servedModel" && pairedTrialAbsences) gap.servedModelAbsences = pairedTrialAbsences;
         result.gaps.push(gap);
         // Filers without a record reader retain whole-percent dedup; the production filer checks
         // the record's measured coverage even when this digest has not moved.
-        const digest = `${open.kind}|${open.firstSeenAt}|${Math.round((count.observed / count.denominator) * 100)}`;
-        const raw = gapFollowupRaw(gap);
+        const absenceSummary = gap.servedModelAbsences ? servedModelAbsenceSummary(gap.servedModelAbsences) : "";
+        const digest = `${open.kind}|${open.firstSeenAt}|${Math.round((count.observed / count.denominator) * 100)}${absenceSummary}`;
+        const raw = gapFollowupRaw(gap, absenceSummary);
         fileOnce(open, digest, { id: evidenceCoverageFollowupId(lane, field), lane, field, raw,
           measurement: { lane, field, observed: count.observed, denominator: count.denominator, floor,
             ...(cell.baseline !== undefined ? { baseline: cell.baseline } : {}), at: nowIso,
@@ -549,6 +577,7 @@ export function runEvidenceCoverageGardener(deps: EvidenceCoverageInput): Eviden
     failed: result.failed.length,
     deferred: result.deferred,
     source_unavailable: result.sourceUnavailable ?? null,
+    ...(result.servedModelAbsences ? { paired_trial_served_model_absences: result.servedModelAbsences } : {}),
     ...read.ledgerRead,
   });
   return result;

@@ -93,6 +93,8 @@ export interface ModelTrial {
   capability: string;
   /** Absent: a Claude trial. */
   provider?: "codex";
+  /** Prefer safe Claude subscription headroom for live implement draws, ahead of the capability preference. */
+  liveClaudeSubscription?: boolean;
   arms: Record<ModelTrialArm, ModelTrialArmSpec>;
   /** One of its models left the capability's ladder: the record stays, so the pair is not tried again, and routes nothing. */
   closed?: boolean;
@@ -242,6 +244,8 @@ export function parseModelTrials(source: string): ModelTrial[] {
       : trial.closed !== undefined && typeof trial.closed !== "boolean" ? "closed"
       : trial.reviews !== undefined && typeof trial.reviews !== "boolean" ? "reviews"
       : trial.pairedBuilds !== undefined && typeof trial.pairedBuilds !== "boolean" ? "pairedBuilds"
+      : trial.liveClaudeSubscription !== undefined && (typeof trial.liveClaudeSubscription !== "boolean" || trial.provider !== undefined)
+        ? "liveClaudeSubscription (a boolean on a Claude trial)"
       : trial.after !== undefined && (seen.get(trial.after) !== trial.capability || trial.pairedBuilds !== true)
         ? "after (it names a trial of the same capability listed before it, and needs pairedBuilds)"
       : trial.afterSettled !== undefined && (trial.after === undefined || !Number.isInteger(trial.afterSettled) || trial.afterSettled < 1)
@@ -334,7 +338,7 @@ export interface ModelTrialSpawn {
  * The model a build or fix spawn runs under its capability's trial, or undefined when no trial covers it. A registration
  * or result that cannot be read leaves the spawn on its mount and says why on stderr: a trial never stops work.
  */
-export function routeModelTrial(spawn: ModelTrialSpawn): { model: string; effort?: string; assignment: ModelTrialAssignment } | undefined {
+export function routeModelTrial(spawn: ModelTrialSpawn): { model: string; effort?: string; assignment: ModelTrialAssignment; liveClaudeSubscription?: true } | undefined {
   const task = experimentTaskIdentity(spawn.taskId);
   const capability = spawn.model ? spawn.capabilities?.claude[spawn.model.toLowerCase()] : undefined;
   if (!task || !capability || (spawn.workerClass !== "implement" && spawn.workerClass !== "fix")) return undefined;
@@ -358,7 +362,8 @@ export function routeModelTrial(spawn: ModelTrialSpawn): { model: string; effort
       if (latest?.status === "running" && latest.handed_over && !existsSync(enteredPath(spawn.stateDir, trial.id, task))) continue;
       const assignment = assignArm(spawn.stateDir, trial, task, stage, latest?.winner ?? undefined);
       const { effort } = trial.arms[assignment.arm];
-      return { model: assignment.assignedModel, ...(effort === undefined ? {} : { effort }), assignment };
+      return { model: assignment.assignedModel, ...(effort === undefined ? {} : { effort }), assignment,
+        ...(trial.liveClaudeSubscription === true && assignment.drawn && modelTrialActive(trial, latest, today) ? { liveClaudeSubscription: true as const } : {}) };
     }
   } catch (error) {
     console.error(JSON.stringify({ event: "model_trial.unreadable", reason: String((error as Error)?.message ?? error) }));
