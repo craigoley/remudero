@@ -413,6 +413,42 @@ test("a consumer walk stops at its time budget and publishes the cut consumer an
   assert.equal(beat.consumer_walk_budget_exhausted, "containerd,rmd_tmp,scratch,coverage,transcripts,npm_cache,tsx_cache,tmp_leftovers,hand_worktrees");
 });
 
+test("a walk that ran out of time goes on with the names it had cut, and keeps the sizes it has", () => {
+  const beatOf = (overrides: Record<string, string>, earlier?: { state: string; sizes: string }) => {
+    const files = { state: "", sizes: "" };
+    let walks: string[] = [];
+    const beat = measure({ PUBLISH: "1", FAKE_CLOCK: "1", SLOW_DU_S: "10", RMD_CONSUMER_WALK_BUDGET_S: "2", ...overrides }, { ...earlier, inspect: (dir) => {
+      files.state = readFileSync(join(dir, "state-root/state/consumer-probe.state"), "utf8");
+      files.sizes = readFileSync(join(dir, "state-root/state/consumer-sizes.last"), "utf8");
+      walks = readFileSync(join(dir, "ionice.log"), "utf8").split("\n").filter(Boolean);
+    } });
+    return { beat, walks, files };
+  };
+  const first = beatOf({ SLOW_DU: "/var/lib/containerd" });
+  const cut = "containerd,rmd_tmp,scratch,coverage,transcripts,npm_cache,tsx_cache,tmp_leftovers,hand_worktrees";
+  assert.match(first.files.state, new RegExp(`^resume=${cut}$`, "m"), "positive control: the first walk was cut");
+
+  const done = beatOf({}, first.files);
+  assert.equal(done.beat.consumer_containerd_kb, "27200000", "the cut name is measured");
+  assert.equal(done.beat.consumer_containerd_unread, undefined);
+  assert.equal(done.beat.consumer_npm_cache_kb, "10");
+  for (const key of ["consumer_worktrees_kb", "consumer_state_kb", "consumer_docker_kb", "consumer_rmd_kb", "consumer_measured_ts"])
+    assert.equal(done.beat[key], first.beat[key], `${key} is kept from the first part`);
+  assert.ok(done.walks[0]?.endsWith(" /var/lib/containerd"), "no measured folder is walked again");
+  assert.match(done.files.state, /^resume=$/m, "a finished walk leaves nothing to go on with");
+
+  // A folder that the whole budget cannot read is given up until the next walk, so it never keeps the rest waiting.
+  const stuck = beatOf({ SLOW_DU: "/var/lib/containerd" }, first.files);
+  assert.equal(stuck.beat.consumer_containerd_unread, "cut");
+  assert.match(stuck.files.state, new RegExp(`^resume=${cut.slice("containerd,".length)}$`, "m"));
+  const rest = beatOf({ SLOW_DU: "/var/lib/containerd" }, stuck.files);
+  assert.equal(rest.beat.consumer_npm_cache_kb, "10");
+  assert.equal(rest.beat.consumer_containerd_unread, "cut");
+
+  const lost = beatOf({}, { state: first.files.state, sizes: "" });
+  assert.equal(lost.beat.consumer_worktrees_kb, "42000", "without the sizes of the first part the walk starts over");
+});
+
 // The one real-time check: the real `timeout` and the real clock cut a really sleeping du. It is
 // NON-GATING on time — the elapsed figure is only reported — because a loaded host can stretch it with
 // no defect. What it asserts holds at any speed: the cut walk is unknown whether it was killed or never started.
