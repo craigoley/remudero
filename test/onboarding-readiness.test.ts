@@ -21,6 +21,8 @@ import {
   type OnboardingReadinessGatewayAsync,
   type OnboardingReadinessStatus,
 } from "../src/lib/onboarding-readiness.js";
+import { repoSummarySync } from "../src/lib/repo-dashboard-route.js";
+import { buildRepositoriesViewRoutes, REPOSITORIES_VIEW_VERSION, unstampedSummary } from "../src/lib/repositories-view.js";
 import { buildOnboardingReadinessRoute, buildServeRoutes, type ServeDeps } from "../src/lib/serve.js";
 import type { Route } from "../src/lib/service.js";
 import { RMD_TMP_PREFIX } from "../src/lib/tmp.js";
@@ -557,15 +559,20 @@ test("the served routes mount readiness and the repository portfolio on the same
   assert.equal(checkStatus(answer.body, "already-onboarded").status, "warn", "it read the registry route's own path");
   const portfolioRoute = buildServeRoutes(deps).find((r) => r.path === "/v1/repos");
   assert.ok(portfolioRoute, "the repository portfolio route is mounted");
-  let portfolio = await invoke(portfolioRoute, "/v1/repos");
-  // The served read has a 750 ms first-paint budget. Coverage instrumentation can make the
-  // off-thread telemetry pass cross it; a refreshing receipt is valid, but must converge.
-  for (let attempt = 0; !Array.isArray(portfolio.body.repos) && attempt < 50; attempt++) {
-    if ((portfolio.body.staleness as { refreshing?: boolean } | undefined)?.refreshing !== true) break;
-    await new Promise((resolve) => setTimeout(resolve, 100));
-    portfolio = await invoke(portfolioRoute, "/v1/repos");
-  }
+  // W1-T5063: the route answers from the repositories view. This serve has no read model, so it says so and reports no figures.
+  const unserved = await invoke(portfolioRoute, "/v1/repos");
+  assert.equal(unserved.status, 404);
+  assert.equal(unserved.body.error, "view_not_ready");
+  assert.equal(unserved.body.repos, undefined);
+  // With the view's body, the portfolio is the one the same instance registry names.
+  const summary = repoSummarySync({ root: dir, repoRegistryPath, ownInstance: "core", ledgerPath: join(dir, "ledger.ndjson"), planPath: join(dir, "tasks.yaml"),
+    readLedger: () => [], readPlan: () => ({ tasks: [], byId: new Map() }) as never }, Date.now());
+  assert.ok(summary.ok);
+  const at = new Date().toISOString();
+  const served = buildRepositoriesViewRoutes({ instanceId: "core", portfolio: true, source: { body: () => ({ view: "repositories", key: "", version: REPOSITORIES_VIEW_VERSION, generation: 1, etag: "e",
+    body: { view: "repositories", version: REPOSITORIES_VIEW_VERSION, generatedAt: at, asOf: at, stale: false, sources: [{ name: "repositories:core", asOf: at, state: "fresh" }],
+      data: { instances: [{ instanceId: "core", summary: unstampedSummary(summary.summary) }], projects: [] } } }) } });
+  const portfolio = await invoke(served.find((r) => r.path === "/v1/repos")!, "/v1/repos");
   assert.equal(portfolio.status, 200);
-  assert.ok(Array.isArray(portfolio.body.repos), JSON.stringify(portfolio.body));
   assert.deepEqual((portfolio.body.repos as Array<{ id: string }>).map((repo) => repo.id), ["acme/widget"], "the registry-only core instance is in the same served portfolio");
 });

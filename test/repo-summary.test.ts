@@ -4,31 +4,24 @@ import type { AddressInfo } from "node:net";
 import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { gzipSync } from "node:zlib";
 import { createService, type Route } from "#src/lib/service.js";
 import {
   buildRepoDashboardRoutes,
-  computeRepoTelemetryOffThread,
+  computeRepoTelemetrySync,
   deriveRepoCondition,
   projectRepoTelemetry,
+  RepoTelemetryUnavailableError,
   type RepoDashboardResult,
   type RepoTelemetry,
   type RepoTelemetryRequest,
 } from "#src/lib/repo-dashboard-route.js";
-import {
-  assignmentFacts,
-  createRepoLedgerIndex,
-  realRepoLedgerIndexFs,
-  rotationStampMs,
-  type RepoLedgerIndexFs,
-} from "#src/lib/repo-ledger-index.js";
+import { assignmentFacts } from "#src/lib/repo-row-projection.js";
 import { fixedClock } from "#src/lib/clock.js";
 import { loadPlanFromYaml } from "#src/lib/plan.js";
 
 const READ_TOKEN = "repo-summary-read-token";
 const NOW = "2026-09-22T12:00:00.000Z";
 const NOW_MS = Date.parse(NOW);
-const WEEK_MS = 7 * 24 * 60 * 60 * 1000;
 const ALPHA = { owner: "acme", repo: "alpha" };
 
 type Row = Record<string, unknown>;
@@ -119,65 +112,7 @@ test("modelsused adds the canonical assigned model and drops a bare alias", () =
   assert.deepEqual(projectRepoTelemetry(ALPHA, { ledger, nowMs: NOW_MS }).modelsused, [], "rows naming no repository belong only to the operating instance");
 });
 
-test("the ledger index reads only appended live bytes on a warm refresh", () => {
-  const dir = tmp();
-  const live = join(dir, "ledger.ndjson");
-  writeFileSync(live, lines([start("r1", "alpha"), verdict("r1", "T-1", "failed", "2026-09-21T00:00:00.000Z")]) + '{"torn');
-  const index = createRepoLedgerIndex(WEEK_MS);
-  const cold = index.refresh(live, NOW_MS);
-  assert.equal(cold.present, true);
-  assert.equal(cold.rows.length, 2);
-  const warm = index.refresh(live, NOW_MS);
-  assert.deepEqual([warm.filesRead, warm.bytesRead, warm.rows.length], [0, 0, 2], "an unchanged ledger re-reads nothing");
-  writeFileSync(live, lines([start("r1", "alpha"), verdict("r1", "T-1", "failed", "2026-09-21T00:00:00.000Z"), merged("T-1", "2026-09-21T01:00:00.000Z")]));
-  const grown = index.refresh(live, NOW_MS);
-  assert.equal(grown.filesRead, 1);
-  assert.equal(grown.rows.length, 3);
-  const assignment = { step: "worker.assignment", ts: "2026-09-21T03:00:00.000Z", worker_assignment: { selected: { model: "gpt-6-sol" }, candidates: [{ provider: "codex", windows: [{ name: "w", usedPercent: 5 }] }] } };
-  writeFileSync(live, lines([merged("T-2", "2026-09-21T02:00:00.000Z"), assignment, { step: "daemon.tick", ts: "2026-09-22T11:59:00.000Z" }, { step: "daemon.tick", ts: "bad" }]) + '{"step":"verdict","ts\n');
-  const rotated = index.refresh(live, NOW_MS);
-  assert.equal(rotated.rows.length, 5, "a shrunken live file is read again from its start");
-  assert.deepEqual(rotated.rows.find((r) => r.step === "worker.assignment"), {
-    step: "worker.assignment", ts: "2026-09-21T03:00:00.000Z", assigned_model: "gpt-6-sol",
-    windows: [{ provider: "codex", name: "w", usedPercent: 5, resetsAt: undefined }],
-  });
-  assert.equal(rotated.lastDaemonMs, Date.parse("2026-09-22T11:59:00.000Z"));
-});
-
-test("a row repeated across a rotation and the live ledger is kept once", () => {
-  const dir = tmp();
-  const live = join(dir, "ledger.ndjson");
-  const row = verdict("r1", "T-1", "failed", "2026-09-21T00:00:00.000Z");
-  writeFileSync(live, lines([row]));
-  writeFileSync(join(dir, "ledger.2026-09-21T06-00-00-000Z.ndjson.gz"), gzipSync(lines([row, start("r1", "alpha")])));
-  writeFileSync(join(dir, "ledger.2026-09-21T07-00-00-000Z.ndjson"), lines([row]));
-  writeFileSync(join(dir, "ledger.ndjson.bak"), lines([merged("T-9", "2026-09-21T00:00:00.000Z")]));
-  const pass = createRepoLedgerIndex(WEEK_MS).refresh(live, NOW_MS);
-  assert.equal(pass.filesRead, 3);
-  assert.equal(pass.rows.length, 2);
-});
-
-test("a rotation named older than the window is never opened", () => {
-  const opened: string[] = [];
-  const fs: RepoLedgerIndexFs = {
-    readdir: () => ["ledger.ndjson", "ledger.2026-08-01T00-00-00-000Z.ndjson.gz", "ledger.2026-09-10T00-00-00-000Z.ndjson", "ledger.undated.ndjson"],
-    size: (path) => (path.endsWith("ledger.ndjson") ? 0 : 10),
-    readAll: (path) => (opened.push(path), Buffer.from(lines([merged("T-1", "2026-09-01T00:00:00.000Z"), merged("T-2", "2026-09-21T00:00:00.000Z")]))),
-    readFrom: () => Buffer.alloc(0),
-  };
-  const index = createRepoLedgerIndex(WEEK_MS, fs);
-  const pass = index.refresh("/state/ledger.ndjson", NOW_MS);
-  assert.deepEqual(opened.map((p) => p.split("/").pop()), ["ledger.2026-09-10T00-00-00-000Z.ndjson", "ledger.undated.ndjson"]);
-  assert.equal(pass.rows.length, 1, "a kept row older than twice the window is pruned");
-  assert.equal(rotationStampMs("ledger.2026-99-99T00-00-00-000Z.ndjson"), undefined);
-});
-
-test("the real index filesystem distinguishes an absent ledger from an unreadable one", () => {
-  const dir = tmp();
-  assert.equal(realRepoLedgerIndexFs.size(join(dir, "missing.ndjson")), undefined);
-  writeFileSync(join(dir, "file"), "x");
-  assert.throws(() => realRepoLedgerIndexFs.size(join(dir, "file", "under-a-file")), /ENOTDIR/);
-  assert.equal(createRepoLedgerIndex(WEEK_MS).refresh(join(dir, "nope", "ledger.ndjson"), NOW_MS).present, false);
+test("an assignment row that names nothing has no model and no windows", () => {
   assert.deepEqual(assignmentFacts({ step: "worker.assignment" }), { windows: [] });
 });
 
@@ -289,17 +224,14 @@ test("the core summary resolves its own repository from the registry and names a
   assert.equal(noSignals.active, null);
 });
 
-test("the persistent telemetry worker keeps its ledger index warm between passes", async () => {
+test("a telemetry pass with no ledger reader fails by name and reports no figures", async () => {
   const dir = tmp();
-  const ledgerPath = join(dir, "ledger.ndjson");
-  writeFileSync(ledgerPath, lines([start("r1", "alpha"), merged("r1", "2026-09-21T00:00:00.000Z")]));
-  writeFileSync(join(dir, "ledger.2026-09-21T06-00-00-000Z.ndjson.gz"), gzipSync(lines([start("r2", "alpha")])));
   writeFileSync(join(dir, "tasks.yaml"), "[]\n");
-  const req: RepoTelemetryRequest = { kind: "remudero-repo-telemetry", repos: [ALPHA], ledgerPath, planPath: join(dir, "tasks.yaml"), nowMs: NOW_MS, planStamp: "s1", own: 0 };
-  const first = await computeRepoTelemetryOffThread(req);
-  const second = await computeRepoTelemetryOffThread(req);
-  assert.ok(first.ok && second.ok);
-  assert.equal(first.index?.filesRead, 2);
-  assert.equal(second.index?.filesRead, 0, "the second pass re-reads nothing: the worker and its index persisted");
-  assert.equal(second.telemetry[0].runs7d?.succeeded, 1);
+  const req: RepoTelemetryRequest = { kind: "remudero-repo-telemetry", repos: [ALPHA], ledgerPath: join(dir, "ledger.ndjson"), planPath: join(dir, "tasks.yaml"), nowMs: NOW_MS, planStamp: "s1", own: 0 };
+  const outcome = computeRepoTelemetrySync(req);
+  assert.equal(outcome.ok, false);
+  assert.match(outcome.ok ? "" : outcome.reason, /ledger read failed: no ledger reader was supplied/);
+  const route = buildRepoDashboardRoutes({ root: dir, instanceRepository: ALPHA, ledgerPath: req.ledgerPath, planPath: req.planPath, clock: fixedClock(NOW_MS) })[1]!;
+  assert.equal(route.path, "/v1/repos/summary");
+  await assert.rejects(Promise.resolve(route.handler({} as never, {} as never, { params: {} })), RepoTelemetryUnavailableError);
 });

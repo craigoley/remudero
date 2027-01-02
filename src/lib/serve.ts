@@ -94,7 +94,7 @@ import { INCIDENTS_VIEW_NAME } from "./incidents-view.js";
 import { DEMAND_VIEWS, TASK_VIEW_NAME } from "./view-demand.js";
 import { DAILY_PROGRESS_VIEW_NAME, validateDailyProgressRequest } from "./daily-progress-view.js";
 import { consumeHumanGateCounts, unavailableHumanGateCounts, type HumanGateProjection } from "./human-gate.js";
-import { startRepositoriesSourcePublisher, type RepositoriesSources } from "./repositories-view.js";
+import { buildRepositoriesViewRoutes, startRepositoriesSourcePublisher, type RepositoriesSources } from "./repositories-view.js";
 import { withViewShadow } from "./view-shadow.js";
 import { buildRecentRoute, buildStatusRoute, buildStatusStream, createBoardSnapshotCache, DEFAULT_POLL_MS, type BoardDeps, type BoardSnapshotSource } from "./board.js";
 import { BOARD_PROJECTION_IDLE_INTERVAL_MS } from "./board-worker.js";
@@ -139,7 +139,6 @@ import {
 import { buildPanelGraphRoutes, inboxThreadStorePath, OPERATOR_ACTIVITY_CONTRACT_VERSION, ratifyCliGateway, readSlowLaneInbox, type PanelGraphDeps } from "./panel-graph.js";
 import { buildPanelSkillsRoutes } from "./panel-skills.js";
 import { buildPanelSkillRunRoutes } from "./panel-skill-run.js";
-import { buildRepoDashboardRoutes } from "./repo-dashboard-route.js";
 import { buildTaskCardRoute } from "./task-card.js";
 import { buildAddOperatorNoteRoute, buildListOperatorNotesRoute, type OperatorNoteStore } from "./operator-notes.js";
 import { buildRecordJudgeLabelRoute, fileJudgeLabelStore } from "./judge-calibration.js";
@@ -3054,18 +3053,8 @@ function assembleServeRoutes(
       registryPath: deps.registry?.repoRegistryPath ?? deps.instances?.registryPath ?? daemonInstanceRegistryPath(deps.questionsRoot),
       stateBase: deps.instances?.stateBase, coreInstance: deps.instances?.coreInstance, readText: deps.instances?.readText } }),
     withStatusNeedsYou(withFleetRuntimeHealth(withRepairLadder(projectConsoleStatusRoute(buildStatusRoute(deps.board, lastSeen, deps.boardSnapshotSource), modelApprovals), readLadder), readRuntimeHealth), needsYouGates),
-    ...buildRepoDashboardRoutes({
-      selectedRegistryObserver,
-      root: deps.questionsRoot,
-      repoRegistryPath: runtimeInstanceRegistryPrivateFile() ?? deps.registry?.repoRegistryPath ?? daemonInstanceRegistryPath(deps.questionsRoot),
-      repoRegistryDigest: runtimeInstanceRegistryDigest(),
-      ownInstance: deps.instances?.coreInstance ?? CORE_INSTANCE,
-      controlRoot: deps.fleetControlRoot,
-      incidentsDir: deps.incidents?.stateDir ?? dirname(deps.ledgerPath),
-      ledgerPath: deps.ledgerPath,
-      planPath: deps.panelGraph.planPath,
-      readPlanSnapshot: readConsolePlan,
-    }),
+    // W1-T5063: the portfolio routes answer from the repositories view; no ledger index is built here.
+    ...buildRepositoriesViewRoutes({ source: readModel, instanceId: deps.instances?.coreInstance ?? CORE_INSTANCE, portfolio: true, selectedRegistryObserver }),
     buildRecentRoute(deps.board),
     ...buildReadModelViewRoutes(served).map(retirementReads.wrap).map((route): Route => route.path !== "/v1/views/repositories" || selectedRegistryObserver === undefined ? route : { ...route,
       handler: (req, res, context) => observeSelectedRegistry(selectedRegistryObserver, "repositories-view",
@@ -3213,6 +3202,7 @@ function assembleServeRoutes(
       github: (repo) => buildBatchedGithub(repo.split("/")[0], repo.split("/")[1], { ttlMs: DEFAULT_BOARD_POLL_TTL_MS, log: deps.log, offLoop: true }),
       issues: deps.issues,
       escalationBoard: nowBoard,
+      viewSource: readModel,
       controlStatus: deps.controlStatus,
       log: deps.log,
       bound: (reads, board, instance) => boundConsoleReadRoutes(reads.map((r) => projectConsoleStatusRoute(r, modelApprovals)), {

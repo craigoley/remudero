@@ -4,7 +4,7 @@
  * managed-repos file supplies issue-intake repositories. Never add core to managed-repos merely
  * to make a dashboard card appear: that would also opt its public issues into intake.
  *
- * Every figure is a trailing seven-day projection of the de-duplicated ledger (repo-ledger-index.ts):
+ * Every figure is a trailing seven-day projection of the de-duplicated ledger (the `repo_row` projection, repo-row-projection.ts):
  * - `errorrate` = failed / (succeeded + failed) runs. A run SUCCEEDED when its task took merge credit
  *   (`verdict.merged`, or a `verdict` of merged/already_satisfied/awaiting_merge). A run FAILED when its
  *   verdict is in {@link ERROR_VERDICTS}, unless the same task took merge credit afterwards (SUPERSEDED:
@@ -20,13 +20,10 @@
  * repository alert policy; other repositories require their own instance's summary.
  */
 
-import { threadName } from "./thread-names.js";
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, statSync } from "node:fs";
 import { readFile, stat } from "node:fs/promises";
 import { dirname, join } from "node:path";
-import { Worker, isMainThread, parentPort, workerData } from "node:worker_threads";
-import { bundledWorkerUrl } from "./child-entry-argv.js";
 import type { Route } from "./service.js";
 import { observeSelectedRegistry, observeSelectedRegistrySync, type SelectedRegistryObserver } from "./selected-registry-consumers.js";
 import { runtimeInstanceRegistryText } from "./instance-registry-selection.js";
@@ -40,7 +37,7 @@ import { InstanceRegistryError, parseInstanceRegistry } from "./instance-registr
 import type { Plan } from "./plan.js";
 import { serveBoardCatalogs, type BoardCatalogContext } from "./serve-plan-reload.js";
 import { threadPlanPin, threadStrictPlan } from "./thread-plan.js";
-import { assignmentFacts, createRepoLedgerIndex, type RepoLedgerIndex, type RepoLedgerWatermark } from "./repo-ledger-index.js";
+import { assignmentFacts } from "./repo-row-projection.js";
 import { DEFAULT_LIVENESS_BOUND_MS, isMergeCreditLine } from "./status.js";
 import { installPolicyPath, loadDefaultPolicy, type Policy } from "./policy.js";
 import { loadAlertPolicy, type AlertPolicy } from "./alert-lane.js";
@@ -248,7 +245,7 @@ function canonicalModel(v: unknown): string | undefined {
   return model && model.includes("-") && model.length <= 160 ? model : undefined;
 }
 
-/** The newest `daemon.*` heartbeat among rows, for callers that hand in rows rather than an index. */
+/** The newest `daemon.*` heartbeat among rows, for callers that hand in rows. */
 export function lastDaemonHeartbeatMs(rows: readonly Row[]): number | null {
   let last: number | null = null;
   for (const row of rows) {
@@ -486,11 +483,11 @@ export const REPO_TELEMETRY_CACHE_TTL_MS = 60_000;
  *  on nearly every console poll; a telemetry figure 30s old is still an honest, age-marked answer. */
 export const REPO_TELEMETRY_MIN_AGE_MS = 30_000;
 
-const REPO_TELEMETRY_WORKER_KIND = "remudero-repo-telemetry" as const;
+const REPO_TELEMETRY_REQUEST_KIND = "remudero-repo-telemetry" as const;
 
-/** Plain data only: it crosses to the worker by structured clone. */
+/** One telemetry pass over the repositories this instance names. */
 export interface RepoTelemetryRequest {
-  kind: typeof REPO_TELEMETRY_WORKER_KIND;
+  kind: typeof REPO_TELEMETRY_REQUEST_KIND;
   repos: ManagedRepo[];
   ledgerPath: string;
   planPath: string;
@@ -505,18 +502,10 @@ export interface RepoTelemetryRequest {
   incidentsDir?: string;
   /** Also name each count's members, for the shadow comparator. */
   members?: boolean;
-  /** Read only the rows a ledger projector at this watermark had read. */
-  through?: RepoLedgerWatermark;
-}
-
-export interface RepoLedgerIndexMeta {
-  filesRead: number;
-  bytesRead: number;
-  rows: number;
 }
 
 export type RepoTelemetryOutcome =
-  | { ok: true; telemetry: RepoTelemetry[]; signals?: RepoInstanceSignals; index?: RepoLedgerIndexMeta }
+  | { ok: true; telemetry: RepoTelemetry[]; signals?: RepoInstanceSignals }
   | { ok: false; reason: string };
 
 type LedgerReader = (path: string) => readonly Row[] & { present?: boolean };
@@ -553,7 +542,6 @@ function readSignals(req: RepoTelemetryRequest, lastDaemonMs: number | null, con
   return signals;
 }
 
-const workerIndexes = new Map<string, RepoLedgerIndex>();
 let planMemo: { key: string; plan: Plan } | undefined;
 
 function loadPlanMemoized(path: string, stamp: string | undefined): Plan {
@@ -564,33 +552,24 @@ function loadPlanMemoized(path: string, stamp: string | undefined): Plan {
   return plan;
 }
 
-/** The whole slow pass (ledger, plan, projection), run synchronously wherever it is called from. The default
- *  ledger read is this thread's incremental index; a failed read becomes a reason-carrying outcome, never a
- *  null field that reads as "no source". */
+/** The whole slow pass (ledger, plan, projection), run synchronously wherever it is called from. The ledger rows
+ *  come from the caller's `readLedger` (the repositories view reads its `repo_row` table); a pass given none, or a
+ *  failed read, becomes a reason-carrying outcome, never a null field that reads as "no source" or empty figures. */
 export function computeRepoTelemetrySync(
   req: RepoTelemetryRequest,
   readers: { readLedger?: LedgerReader; readPlan?: (path: string) => Plan; control?: RepoSummaryFileReads["control"] } = {},
 ): RepoTelemetryOutcome {
   let ledger: readonly Row[] | undefined;
   let lastDaemonMs: number | null = null;
-  let index: RepoLedgerIndexMeta | undefined;
   try {
-    if (readers.readLedger) {
-      const read = readers.readLedger(req.ledgerPath);
-      ledger = read.present === false ? undefined : read;
-      lastDaemonMs = ledger ? lastDaemonHeartbeatMs(ledger) : null;
-    } else {
-      let idx = workerIndexes.get(req.ledgerPath);
-      if (!idx) workerIndexes.set(req.ledgerPath, (idx = createRepoLedgerIndex(REPO_TELEMETRY_WINDOW_MS)));
-      const pass = idx.refresh(req.ledgerPath, req.nowMs, req.through);
-      ledger = pass.present ? pass.rows : undefined;
-      lastDaemonMs = pass.lastDaemonMs ?? null;
-      index = { filesRead: pass.filesRead, bytesRead: pass.bytesRead, rows: pass.rows.length };
-    }
+    if (!readers.readLedger) throw new Error("no ledger reader was supplied: the repo ledger index is retired, so the caller reads the ledger rows (W1-T5063)");
+    const read = readers.readLedger(req.ledgerPath);
+    ledger = read.present === false ? undefined : read;
+    lastDaemonMs = ledger ? lastDaemonHeartbeatMs(ledger) : null;
   } catch (err) {
     return { ok: false, reason: `ledger read failed: ${messageOf(err)}` };
   }
-  if (ledger === undefined) return { ok: true, telemetry: req.repos.map(() => UNKNOWN), ...(index ? { index } : {}) };
+  if (ledger === undefined) return { ok: true, telemetry: req.repos.map(() => UNKNOWN) };
   let plan: Plan | undefined;
   try {
     const publicPlan = req.planSnapshot ?? (readers.readPlan ? readers.readPlan(req.planPath) : loadPlanMemoized(req.planPath, req.planStamp));
@@ -604,72 +583,7 @@ export function computeRepoTelemetrySync(
     ok: true,
     telemetry: req.repos.map((repo, i) => projectRepoTelemetry(repo, { ledger, plan, nowMs: req.nowMs, own: i === req.own, members: req.members === true })),
     ...(signals ? { signals } : {}),
-    ...(index ? { index } : {}),
   };
-}
-
-/** The worker branch's body, named so the parent can cover it: coverage instruments the parent thread only. */
-export function serveRepoTelemetry(port: { on(event: "message", run: (msg: { id: number; req: RepoTelemetryRequest }) => void): unknown; postMessage(value: unknown): void } | null): void {
-  port?.on("message", (msg) => {
-    let outcome: RepoTelemetryOutcome;
-    try {
-      outcome = computeRepoTelemetrySync(msg.req);
-    } catch (err) {
-      outcome = { ok: false, reason: `repo telemetry failed: ${messageOf(err)}` };
-    }
-    port.postMessage({ id: msg.id, outcome });
-  });
-}
-
-if (!isMainThread && (workerData as { kind?: unknown } | undefined)?.kind === REPO_TELEMETRY_WORKER_KIND) serveRepoTelemetry(parentPort);
-
-/** One PERSISTENT worker per module URL, so its ledger index stays warm between passes and the serving event loop
- *  never parses the ledger. It respawns after it dies; every pending request settles exactly once. */
-const telemetryWorkers = new Map<string, (req: RepoTelemetryRequest) => Promise<RepoTelemetryOutcome>>();
-
-function startRepoTelemetryWorker(workerUrl: URL): (req: RepoTelemetryRequest) => Promise<RepoTelemetryOutcome> {
-  let worker: Worker | undefined;
-  let nextId = 1;
-  const pending = new Map<number, (outcome: RepoTelemetryOutcome) => void>();
-  const failAll = (from: Worker, reason: string): void => {
-    if (from !== worker) return;
-    for (const settle of pending.values()) settle({ ok: false, reason });
-    pending.clear();
-    worker = undefined;
-  };
-  const track = (): void => void (pending.size > 0 ? worker?.ref() : worker?.unref());
-  return (req) =>
-    new Promise((resolve) => {
-      if (!worker) {
-        try {
-          const spawned = new Worker(workerUrl, { name: threadName("repoTelemetry"), workerData: { kind: REPO_TELEMETRY_WORKER_KIND } });
-          spawned.on("message", (msg: { id: number; outcome: RepoTelemetryOutcome }) => {
-            const settle = pending.get(msg.id);
-            pending.delete(msg.id);
-            track();
-            settle?.(msg.outcome);
-          });
-          spawned.on("error", (err) => failAll(spawned, `repo telemetry worker failed: ${messageOf(err)}`));
-          spawned.on("exit", (code) => failAll(spawned, `repo telemetry worker exited with code ${code} before reporting`));
-          worker = spawned;
-        } catch (err) {
-          resolve({ ok: false, reason: `repo telemetry worker could not start: ${messageOf(err)}` });
-          return;
-        }
-      }
-      const id = nextId++;
-      pending.set(id, resolve);
-      track();
-      worker.postMessage({ id, req });
-    });
-}
-
-/** Runs {@link computeRepoTelemetrySync} on the persistent worker for `workerUrl` (default: this module). */
-export function computeRepoTelemetryOffThread(req: RepoTelemetryRequest, workerUrl?: URL): Promise<RepoTelemetryOutcome> {
-  const url = workerUrl ?? bundledWorkerUrl(import.meta.url);
-  let run = telemetryWorkers.get(url.href);
-  if (!run) telemetryWorkers.set(url.href, (run = startRepoTelemetryWorker(url)));
-  return run(req);
 }
 
 async function statStamp(path: string): Promise<string> {
@@ -712,7 +626,7 @@ export interface RepoDashboardOptions {
   ledgerPath?: string;
   /** Defaults to `<root>/plan/tasks.yaml`; an unreadable plan makes the telemetry unavailable with its reason. */
   planPath?: string;
-  /** Injected readers run the pass in-process; the defaults run it on a worker thread. */
+  /** The ledger rows a pass reads. Required wherever `ledgerPath` is set: no reader fails the pass by name. */
   readLedger?: LedgerReader;
   readPlan?: (path: string) => Plan;
   readPlanSnapshot?: () => Plan;
@@ -720,14 +634,10 @@ export interface RepoDashboardOptions {
   readCatalog?: () => Promise<BoardCatalogContext | undefined>;
   /** The same process-memoized policy used by the proof executor and daemon dispatch. */
   readSettingsPolicy?: () => Policy;
-  /** Test seam: the module a spawned telemetry worker loads. */
-  workerUrl?: URL;
   /** repoSummarySync also returns each own repository's {@link RepoShadowFacts}. */
   shadowMembers?: boolean;
   /** An earlier summary's file reads, replayed instead of reading those files now. */
   fileReads?: RepoSummaryFileReads;
-  /** The read-model watermark an earlier summary's rows stood at: the ledger is read only through it. */
-  ledgerThrough?: RepoLedgerWatermark;
 }
 
 type Identity = { repo: ManagedRepo; source: RepoDashboardEntry["source"]; own: boolean };
@@ -774,13 +684,12 @@ function resolveIdentities(deps: RepoDashboardOptions, read: RegistryRead | unde
 function telemetryRequest(deps: RepoDashboardOptions, identities: Identity[], ledgerPath: string, planPath: string, planStamp: string, nowMs: number): RepoTelemetryRequest {
   const ownIndex = identities.findIndex((i) => i.own);
   return {
-    kind: REPO_TELEMETRY_WORKER_KIND, repos: identities.map((i) => i.repo), ledgerPath, planPath, nowMs, planStamp,
+    kind: REPO_TELEMETRY_REQUEST_KIND, repos: identities.map((i) => i.repo), ledgerPath, planPath, nowMs, planStamp,
     ...(deps.readPlanSnapshot ? { planSnapshot: deps.readPlanSnapshot() } : {}),
     ...(ownIndex >= 0 ? { own: ownIndex } : {}),
     ...(deps.controlRoot !== undefined ? { controlRoot: deps.controlRoot } : {}),
     ...(deps.incidentsDir !== undefined ? { incidentsDir: deps.incidentsDir } : {}),
     ...(deps.shadowMembers ? { members: true } : {}),
-    ...(deps.ledgerThrough ? { through: deps.ledgerThrough } : {}),
   };
 }
 
@@ -907,11 +816,8 @@ export function buildRepoDashboardRoutes(deps: RepoDashboardOptions): Route[] {
   const selectedRegistryObserver = deps.selectedRegistryObserver;
   const clock = deps.clock ?? systemClock;
   const planPath = deps.planPath ?? join(deps.root, "plan", "tasks.yaml");
-  const inProcess = deps.readLedger !== undefined || deps.readPlan !== undefined;
   const compute = (req: RepoTelemetryRequest): Promise<RepoTelemetryOutcome> =>
-    inProcess
-      ? Promise.resolve(computeRepoTelemetrySync(req, { readLedger: deps.readLedger, readPlan: deps.readPlan }))
-      : computeRepoTelemetryOffThread(req, deps.workerUrl);
+    Promise.resolve(computeRepoTelemetrySync(req, { readLedger: deps.readLedger, readPlan: deps.readPlan }));
   // ONE entry, keyed on every input's size and mtime, so the cache cannot grow with requests.
   let cached: { key: string; taskKey: string; atMs: number; outcome: RepoTelemetryOutcome } | undefined;
   let inflight: { key: string; promise: Promise<{ atMs: number; outcome: RepoTelemetryOutcome }> } | undefined;

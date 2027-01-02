@@ -35,7 +35,6 @@ export const THREAD_NAMES = {
   readModelTxnWriter: "rmd-rm-txn-wrtr",
   readModelViews: "rmd-rm-views",
   readPlane: "rmd-read-plane",
-  repoTelemetry: "rmd-repo-telem",
   secretSocket: "rmd-secret-sock",
   statusChannels: "rmd-status-chan",
   tickRead: "rmd-tick-read",
