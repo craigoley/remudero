@@ -4,7 +4,7 @@ import { closeSync, existsSync, mkdirSync, readFileSync, unlinkSync, writeFileSy
 import { hostname } from "node:os";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import { createOrReadExclusive, createOrReadPublished, HEX_SECRET_RE, InvalidSecretFileError } from "./fs-race-safe.js";
+import { createOrReadExclusive, createOrReadPublished, HEX_SECRET_RE, InvalidSecretFileError, readFileIfExists } from "./fs-race-safe.js";
 import { OwnerRepoUnresolvableError, resolveOwnerRepoAt } from "./owner-repo.js";
 import { GENERIC_EXIT_CODE, RmdError } from "./errors.js";
 import { appendLedger } from "./ledger.js";
@@ -22,6 +22,8 @@ import { assertLiveWriteAllowed } from "./live-write-guard.js";
 import { runStepsAsync, runStepsSync, step, type Steps } from "./git-push.js";
 import { instanceStateDir, validateDecisionSummary, type DecisionSummary, type SummarizeDeps } from "./feedback.js";
 import { planDestinationRepository, privacyRefusalAsync, privacyRefusalSync, registryEscalationRoute, type EscalationRegistryRead } from "./plan-destination.js";
+import { InstanceRegistryError, parseInstanceRegistry } from "./instance-registry.js";
+import { runtimeInstanceRegistryInstanceName, runtimeInstanceRegistryText } from "./instance-registry-selection.js";
 import type { Mount, Mounts } from "./mounts.js";
 import { spawnWorker, type SpawnWorkerArgs, type WorkerResult } from "./worker.js";
 import { benchmarkNonDispatchSpawn, withReceiptIdentity } from "./benchmark-run.js";
@@ -2666,12 +2668,8 @@ export function escalationDestinationAt(stateDir: string | undefined): Escalatio
   };
 }
 
-/** W1-T15071: the unrouted `route` takes the registry's route for `code` when its row names one. */
-function withRegistryRoute(route: ReturnType<EscalationDestinationRead>, code: string,
-  read?: EscalationRegistryRead): ReturnType<EscalationDestinationRead> {
-  if (route.outcome === "named" || route.unrouted !== true) return route;
-  return registryEscalationRoute(code, read) ?? route;
-}
+const escalationRegistryText: EscalationRegistryRead = () =>
+  runtimeInstanceRegistryText() ?? readFileIfExists(join(engineRoot, ".remudero", "daemon-instances.yaml"));
 
 /** W1-T15071: `gateway` behind `repository`'s visibility, read on its first call; not private, it files nowhere. */
 function privateOnlyGateway(gateway: AsyncIssueGateway, repository: string, run: (args: string[]) => string | Promise<string>): AsyncIssueGateway {
@@ -2691,14 +2689,30 @@ function privateOnlyGateway(gateway: AsyncIssueGateway, repository: string, run:
 
 function escalationIssueRoute(opts: { destination?: EscalationDestinationRead; registryText?: EscalationRegistryRead }, code: string): ReturnType<EscalationDestinationRead> {
   // Production producers inject an exec too (SRE lane, liveness, host-alert), so only a destination names a route.
-  const route = withRegistryRoute((opts.destination ?? hostEscalationDestination)(), code, opts.registryText);
+  const route = (opts.destination ?? hostEscalationDestination)();
   if (route.outcome === "named" || route.unrouted !== true) return route;
+  let registryText: string | undefined;
+  const registryRoute = registryEscalationRoute(code, () => registryText = (opts.registryText ?? escalationRegistryText)());
+  if (registryRoute !== undefined) return registryRoute;
   try {
     if (engineRepository().toLowerCase() !== code.toLowerCase()) return route;
-    return { outcome: "unfiled", reason: route.reason };
   } catch (error) {
     if (!(error instanceof OwnerRepoUnresolvableError)) throw error;
     return { outcome: "unfiled", reason: "engine-repository-unreadable" };
+  }
+  return daemonInstanceEscalationRoute(registryText) ?? { outcome: "unfiled", reason: route.reason };
+}
+
+// Engine-scoped alerts on a product daemon use the launcher's instance identity.
+function daemonInstanceEscalationRoute(text: string | undefined): ReturnType<EscalationDestinationRead> | undefined {
+  const instance = runtimeInstanceRegistryInstanceName() ?? process.env.RMD_INSTANCE_NAME?.trim();
+  if (!instance || text === undefined) return undefined;
+  try {
+    const repository = parseInstanceRegistry(text).instances.find((row) => row.live && row.name === instance)?.escalationRepository;
+    return repository === undefined ? undefined : { outcome: "named", repository, checkPrivate: true };
+  } catch (error) {
+    const reason = error instanceof InstanceRegistryError ? error.code : (error as NodeJS.ErrnoException | undefined)?.code ?? "error";
+    return { outcome: "unfiled", reason: `escalation-registry-unreadable: ${reason}` };
   }
 }
 
@@ -2706,7 +2720,7 @@ function escalationIssueRoute(opts: { destination?: EscalationDestinationRead; r
 /** W1-T14998 — the repository the host's escalation issues live in, for their readers: the route's, else the code's. */
 export function escalationIssueRepository(owner: string, repo: string,
   destination: EscalationDestinationRead = hostEscalationDestination, registryText?: EscalationRegistryRead): [string, string] {
-  const route = withRegistryRoute(destination(), `${owner}/${repo}`, registryText);
+  const route = escalationIssueRoute({ destination, registryText }, `${owner}/${repo}`);
   if (route.outcome !== "named") return [owner, repo];
   const [routeOwner, routeRepo] = route.repository.split("/") as [string, string];
   return [routeOwner, routeRepo];
@@ -2717,7 +2731,7 @@ export function escalationIssueRepository(owner: string, repo: string,
 export function escalationIssueRepositories(owner: string, repo: string,
   destination: EscalationDestinationRead = hostEscalationDestination, registryText?: EscalationRegistryRead): string[] {
   const code = `${owner}/${repo}`;
-  const route = withRegistryRoute(destination(), code, registryText);
+  const route = escalationIssueRoute({ destination, registryText }, code);
   return route.outcome === "named" && route.repository.toLowerCase() !== code.toLowerCase() ? [route.repository, code] : [code];
 }
 
@@ -2836,13 +2850,13 @@ function unfiledIssueGateway(reason: string, form: "sync" | "async" = "async"): 
 }
 
 const NO_ESCALATION_ROUTE = "no-private-escalation-repository";
+const engineRoot = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
 const engineRepositoryCache: { value?: string } = {};
 
 /** The engine repository is the checkout this installed module came from, independent of which managed target it drains. */
 function engineRepository(): string {
   if (engineRepositoryCache.value !== undefined) return engineRepositoryCache.value;
-  const root = resolve(dirname(fileURLToPath(import.meta.url)), "../..");
-  const { owner, repo } = resolveOwnerRepoAt(root);
+  const { owner, repo } = resolveOwnerRepoAt(engineRoot);
   engineRepositoryCache.value = `${owner}/${repo}`;
   return engineRepositoryCache.value;
 }
