@@ -1,22 +1,20 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { ghShim } from "#test/helpers/gh-shim.js";
+import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const BASE = "a".repeat(40);
 const MISSING = "idle-starved-probe: no GitHub credential in the environment (GH_TOKEN or GH_APP_*); exiting 2 so the daemon judges\n";
 
 function probe(t: TestContext, storedLogin = false) {
-  const root = mkdtempSync(join(tmpdir(), "rmd-tokenless-probe-"));
-  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const root = ownedFixtureDir(t, "tokenless-probe").dir;
   const state = join(root, "state");
-  const config = join(root, "gh");
+  const config = ownedFixtureDir(t, "gh").dir;
   mkdirSync(state);
-  mkdirSync(config);
   const marker = join(state, "idle-starved.marker");
   writeFileSync(marker, "");
   if (storedLogin) writeFileSync(join(config, "hosts.yml"), "github.com:\n  user: stored-operator\n");
