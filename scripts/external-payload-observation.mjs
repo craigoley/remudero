@@ -158,7 +158,7 @@ function emptyCounts(keys) {
   return Object.fromEntries(keys.map((name) => [name, 0]));
 }
 
-export function observeExternalPayloads(root, rawLabels, rawLimits = defaultLimits) {
+export function observeExternalPayloads(root, rawLabels, rawLimits = defaultLimits, { readFile = readBounded } = {}) {
   const limits = limitsSchema.parse(rawLimits);
   const labels = new Map(labelsSchema.parse(rawLabels).map((label) => [label.site, label]));
   const opened = [];
@@ -208,7 +208,7 @@ export function observeExternalPayloads(root, rawLabels, rawLimits = defaultLimi
     const tally = counts[area];
     let bytes;
     try {
-      bytes = readBounded(join(root, path), limits.bytes - totalBytes, () => opened.push(path), (length) => {
+      bytes = readFile(join(root, path), limits.bytes - totalBytes, () => opened.push(path), (length) => {
         totalBytes += length;
         tally.bytes += length;
       });
@@ -389,7 +389,7 @@ export function validateObservationReport(report) {
   return value;
 }
 
-function main(args) {
+export function main(args, { log = console.log } = {}) {
   try {
     const { values } = parseArgs({ args, options: {
       root: { type: "string" },
@@ -409,14 +409,15 @@ function main(args) {
       result.census.status = "incomplete";
       result.census.issues.push({ path: values.root, kind: "inventory", detail: "snapshot differs from the reported inventory" });
     }
-    console.log(JSON.stringify(result));
+    log(JSON.stringify(result));
     return result.census.status === "complete" ? 0 : 2;
   } catch (error) {
-    console.log(JSON.stringify({ census: { status: "incomplete", issues: [{ kind: "input", detail: String(error) }] } }));
+    log(JSON.stringify({ census: { status: "incomplete", issues: [{ kind: "input", detail: String(error) }] } }));
     return 2;
   }
 }
 
+// diff-cov: process-boundary — direct execution sets the process exit code from main's tested return value.
 if (process.argv[1] && pathToFileURL(process.argv[1]).href === import.meta.url) {
   process.exitCode = main(process.argv.slice(2));
 }

@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 // @ts-expect-error The offline Node entry point has no TypeScript declaration.
-import { observeExternalPayloads, validateObservationReport } from "#scripts/external-payload-observation.mjs";
+import { main, observeExternalPayloads, validateObservationReport } from "#scripts/external-payload-observation.mjs";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
 
 const script = join(REPO_ROOT, "scripts/external-payload-observation.mjs");
@@ -70,6 +70,89 @@ test("W1-T12821: census reports coverage and classifications with a positive con
     ["test/example.ts:1:1", "??", "testRow.value", "empty_object"],
   ]);
   assert.equal(observed.census.positive_control?.fallback, "false");
+});
+
+test("W1-T12821: census records failed file reads and missing directories", (t) => {
+  const { root } = seed(t);
+  rmSync(join(root, "test"), { recursive: true });
+  const readFile = t.mock.fn((_path: string, _remaining: number) => {
+    throw new Error("seeded file read failure");
+  });
+  const observed = observeExternalPayloads(root, [control], { files: 2, bytes: 100 }, { readFile });
+
+  assert.equal(readFile.mock.callCount(), 1);
+  assert.deepEqual(readFile.mock.calls[0].arguments.slice(0, 2), [join(root, "src/control.ts"), 100]);
+  assert.equal(observed.census.status, "incomplete");
+  assert.equal(observed.census.positive_control, null);
+  assert.equal(observed.census.counts.src.files, 0);
+  assert.deepEqual(observed.opened, []);
+  assert.deepEqual(observed.inventory, []);
+  const [fileIssue, directoryIssue] = observed.census.issues;
+  assert.deepEqual(fileIssue, { path: "src/control.ts", kind: "unreadable", detail: "Error: seeded file read failure" });
+  assert.equal(directoryIssue.path, "test");
+  assert.equal(directoryIssue.kind, "unreadable");
+  assert.match(directoryIssue.detail, /ENOENT/u);
+});
+
+test("W1-T12821: census records bytes opened without treating bounded or malformed files as parsed", (t) => {
+  const { root, source } = seed(t);
+  const bounded = observeExternalPayloads(root, [control], { files: 2, bytes: 1 });
+  assert.equal(bounded.census.status, "incomplete");
+  assert.equal(bounded.census.bound_exceeded, true);
+  assert.deepEqual(bounded.census.issues[0], {
+    path: "src/control.ts", kind: "bound", detail: "byte limit exceeded",
+  });
+  assert.deepEqual(bounded.opened, ["src/control.ts"]);
+  assert.equal(bounded.census.bytes_read, 0);
+  assert.deepEqual(bounded.inventory, []);
+
+  source("broken.ts", "const x = ;");
+  const malformed = observeExternalPayloads(root, [control]);
+  assert.equal(malformed.census.status, "incomplete");
+  assert.equal(malformed.census.counts.src.files, 2);
+  assert.equal(malformed.census.counts.src.parsed, 1);
+  assert.equal(malformed.census.positive_control.site, control.site);
+  assert.equal(malformed.census.issues.length, 1);
+  const [issue] = malformed.census.issues;
+  assert.equal(issue.path, "src/broken.ts");
+  assert.equal(issue.kind, "malformed");
+  assert.match(issue.detail, /Expression expected/u);
+});
+
+test("W1-T12821: CLI main returns exit codes and prints the observation or input error", (t) => {
+  const { root, labels, source } = seed(t);
+  const args = ["--root", root, "--labels", labels];
+  function run(argv: string[]) {
+    const output: string[] = [];
+    const exit = main(argv, { log: (line: string) => output.push(line) });
+    assert.equal(output.length, 1);
+    return { exit, ...JSON.parse(output[0]) };
+  }
+
+  const complete = run(args);
+  assert.equal(complete.exit, 0);
+  assert.equal(complete.census.status, "complete");
+  assert.equal(complete.census.positive_control.site, control.site);
+
+  writeFileSync(labels, JSON.stringify({ labels: [control], census: complete.census }));
+  source("extra.ts", "export {};\n");
+  const mismatched = run([...args, "--max-files", "2", "--max-bytes", "100"]);
+  assert.equal(mismatched.exit, 2);
+  assert.equal(mismatched.census.status, "incomplete");
+  assert.deepEqual(mismatched.census.limits, { files: 2, bytes: 100 });
+  assert.deepEqual(mismatched.census.issues, [
+    { path: root, kind: "inventory", detail: "snapshot differs from the reported inventory" },
+  ]);
+
+  writeFileSync(labels, Buffer.alloc(1024 * 1024 + 1));
+  for (const [argv, detail] of [
+    [["--root", root], "Error: Usage: external-payload-observation.mjs --root DIR --labels YAML [--max-files N] [--max-bytes N]"],
+    [args, "Error: label input exceeds byte limit"],
+  ] as const) {
+    const invalid = run([...argv]);
+    assert.equal(invalid.exit, 2);
+    assert.deepEqual(invalid.census, { status: "incomplete", issues: [{ kind: "input", detail }] });
+  }
 });
 
 test("W1-T12821: offline CLI separates incomplete input and exceeded bounds from complete zero", (t) => {
