@@ -2748,9 +2748,10 @@ export const STATE_BACKUP_PROPOSALS_REGISTER_RELPATH = "inbox-proposals.json";
 /** Only proven rederivable state/ paths are excluded: status.json (W1-T234); leased reviewer checkouts in
  *  engines/worktrees (W1-T13222); daemon-slots' deploy checkouts (W1-T14890, whose dangling .bin link failed a
  *  snapshot); proof-dependency-seeds npm installs (W1-T15921, review.ts REVIEWER_PROOF_SEED_STORE); and
- *  cache/rotation-digests, rebuilt from archives; and field-trials-code, one pass's clone of the installation, whose
- *  node_modules link points outside state/ and so nowhere inside the backup container (failed 2026-12-30). */
-export const STATE_BACKUP_EXCLUDED_RELPATHS: ReadonlySet<string> = new Set(["status.json", "engines/worktrees", "daemon-slots", "proof-dependency-seeds", "cache/rotation-digests", "field-trials-code"]);
+ *  cache/rotation-digests and cache/rotation-slices (sweep.ts), both rebuilt from archives; and field-trials-code, one
+ *  pass's clone of the installation, whose node_modules link points outside state/ and so nowhere inside the backup
+ *  container (failed 2026-12-30). */
+export const STATE_BACKUP_EXCLUDED_RELPATHS: ReadonlySet<string> = new Set(["status.json", "engines/worktrees", "daemon-slots", "proof-dependency-seeds", "cache/rotation-digests", "cache/rotation-slices", "field-trials-code"]);
 
 /** One completed snapshot. */
 export interface StateBackupSnapshot {
