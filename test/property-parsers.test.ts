@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
-import { test } from "node:test";
-import fc from "fast-check";
+import { before, test } from "node:test";
+import * as fc from "fast-check";
 import { parseWhitelistedProof } from "../src/lib/review.js";
 import { prStateFromRest } from "../src/lib/open-prs-rest.js";
 import { prReferentFromIssueText } from "../src/lib/escalate.js";
@@ -37,6 +37,10 @@ const SEED = 20260801;
  *  deleted. Measured wall-clock for the whole file is reported in the PR. */
 const RUNS = 300;
 const CFG = { seed: SEED, numRuns: RUNS } as const;
+
+before(() => {
+  assert.match(fc.__version, /^5\./, "parser properties require fast-check v5");
+});
 
 /**
  * The token alphabet, drawn from the ACTUAL defects rather than imagination. Each entry is here
@@ -80,8 +84,8 @@ const hazardText = fc
 
 // ── 1. parseWhitelistedProof (review.ts:781) ─────────────────────────────────
 
-test("PROPERTY parseWhitelistedProof: never throws on arbitrary text", () => {
-  fc.assert(
+test("PROPERTY parseWhitelistedProof: never throws on arbitrary text", async () => {
+  await fc.assert(
     fc.property(hazardText, (s) => {
       parseWhitelistedProof(s);
     }),
@@ -89,10 +93,10 @@ test("PROPERTY parseWhitelistedProof: never throws on arbitrary text", () => {
   );
 });
 
-test("PROPERTY parseWhitelistedProof: a parsed grep proof never carries an empty path", () => {
+test("PROPERTY parseWhitelistedProof: a parsed grep proof never carries an empty path", async () => {
   // The caller spawns `grep -arn -- <pattern> <path>`. An empty path argument would make grep read
   // STDIN and hang the review, or search the wrong thing — a real, caller-visible defect.
-  fc.assert(
+  await fc.assert(
     fc.property(hazardText, (s) => {
       const w = parseWhitelistedProof(s);
       if (!w || w.kind !== "grep") return;
@@ -120,11 +124,11 @@ const traversalProof = fc
   )
   .map(([head, mid, tail]) => `${head}${mid}${tail}`);
 
-test("PROPERTY parseWhitelistedProof: no parsed proof argument ever contains a path traversal", () => {
+test("PROPERTY parseWhitelistedProof: no parsed proof argument ever contains a path traversal", async () => {
   // The parser refuses `..` at four sites (review.ts:706, :822, and the grep path guard). This is
   // the invariant those guards exist FOR: a proof is attacker-adjacent text (it comes from a PR
   // body), and a traversing path would read outside the materialised checkout.
-  fc.assert(
+  await fc.assert(
     fc.property(fc.oneof(hazardText, traversalProof), (s) => {
       const w = parseWhitelistedProof(s);
       if (!w) return;
@@ -162,10 +166,10 @@ const restRow = fc
     return out as { state?: string; merged?: boolean; merged_at?: string | null };
   });
 
-test("PROPERTY prStateFromRest: merged_at present implies MERGED for every combination of the other fields", () => {
+test("PROPERTY prStateFromRest: merged_at present implies MERGED for every combination of the other fields", async () => {
   // The exact contract #1017 restored. `merged_at != null` is the ONLY discriminator the list
   // endpoint supplies, so it must win regardless of what `state` or a missing `merged` says.
-  fc.assert(
+  await fc.assert(
     fc.property(restRow, (row) => {
       if (row.merged_at === undefined || row.merged_at === null) return;
       assert.equal(prStateFromRest(row), "MERGED", `merged_at=${JSON.stringify(row.merged_at)} row=${JSON.stringify(row)}`);
@@ -174,10 +178,10 @@ test("PROPERTY prStateFromRest: merged_at present implies MERGED for every combi
   );
 });
 
-test("PROPERTY prStateFromRest: never returns the empty string", () => {
+test("PROPERTY prStateFromRest: never returns the empty string", async () => {
   // `terminalStateReason` treats ANY value other than "OPEN" as terminal, so an empty return would
   // read as terminal and make `rmd fix` refuse every live PR.
-  fc.assert(
+  await fc.assert(
     fc.property(restRow, (row) => {
       assert.notEqual(prStateFromRest(row), "", `empty state from ${JSON.stringify(row)}`);
     }),
@@ -185,10 +189,10 @@ test("PROPERTY prStateFromRest: never returns the empty string", () => {
   );
 });
 
-test("PROPERTY prStateFromRest: an absent merged key is never read as NOT merged when merged_at says otherwise", () => {
+test("PROPERTY prStateFromRest: an absent merged key is never read as NOT merged when merged_at says otherwise", async () => {
   // The LIST-endpoint shape specifically: `merged` absent, `merged_at` set. This is what collapsed
   // every merged pull to "CLOSED" and made 60 merged tasks dispatch-eligible.
-  fc.assert(
+  await fc.assert(
     fc.property(fc.oneof(fc.constantFrom("closed", "open", "", "CLOSED"), fc.string()), fc.date({ noInvalidDate: true }), (state, when) => {
       const listRow = { state, merged_at: when.toISOString() }; // NOTE: no `merged` key at all
       assert.equal(prStateFromRest(listRow), "MERGED");
@@ -199,8 +203,8 @@ test("PROPERTY prStateFromRest: an absent merged key is never read as NOT merged
 
 // ── 3. prReferentFromIssueText (escalate.ts:314) ─────────────────────────────
 
-test("PROPERTY prReferentFromIssueText: returns only a positive safe integer or undefined", () => {
-  fc.assert(
+test("PROPERTY prReferentFromIssueText: returns only a positive safe integer or undefined", async () => {
+  await fc.assert(
     fc.property(hazardText, (s) => {
       const n = prReferentFromIssueText(s);
       if (n === undefined) return;
@@ -210,11 +214,11 @@ test("PROPERTY prReferentFromIssueText: returns only a positive safe integer or 
   );
 });
 
-test("PROPERTY prReferentFromIssueText: text with no pull URL never yields a number", () => {
+test("PROPERTY prReferentFromIssueText: text with no pull URL never yields a number", async () => {
   // THE BARE-#707 AMBIGUITY LOCK. `#707` alone cannot distinguish an issue from a PR, so only an
   // explicit /pull/<n> may produce a referent. Retiring the wrong object is the failure this stops.
   const noPullUrl = hazardText.filter((s) => !/\/pull\/\d/.test(s));
-  fc.assert(
+  await fc.assert(
     fc.property(noPullUrl, (s) => {
       assert.equal(prReferentFromIssueText(s), undefined, `referent invented from ${JSON.stringify(s)}`);
     }),
@@ -222,8 +226,8 @@ test("PROPERTY prReferentFromIssueText: text with no pull URL never yields a num
   );
 });
 
-test("PROPERTY prReferentFromIssueText: a returned number appears verbatim in the input", () => {
-  fc.assert(
+test("PROPERTY prReferentFromIssueText: a returned number appears verbatim in the input", async () => {
+  await fc.assert(
     fc.property(hazardText, (s) => {
       const n = prReferentFromIssueText(s);
       if (n === undefined) return;
@@ -250,8 +254,8 @@ const verdictText = fc
   )
   .map((lines) => lines.join("\n"));
 
-test("PROPERTY parsePlanVerdict: never throws under arbitrary interleaving", () => {
-  fc.assert(
+test("PROPERTY parsePlanVerdict: never throws under arbitrary interleaving", async () => {
+  await fc.assert(
     fc.property(fc.oneof(verdictText, hazardText), (s) => {
       parsePlanVerdict(s);
     }),
@@ -259,11 +263,11 @@ test("PROPERTY parsePlanVerdict: never throws under arbitrary interleaving", () 
   );
 });
 
-test("PROPERTY parsePlanVerdict: last marker wins under arbitrary interleaving", () => {
+test("PROPERTY parsePlanVerdict: last marker wins under arbitrary interleaving under fast-check v5", async () => {
   // The caller acts on ONE verdict. If an earlier marker could win, an Architect that reconsidered
   // mid-output would have its FIRST answer executed — the opposite of what it decided.
   const KIND_OF: Record<string, string> = { CLEAR: "clear", GRILL: "grill", PROPOSED: "proposed" };
-  fc.assert(
+  await fc.assert(
     fc.property(verdictText, (s) => {
       const v = parsePlanVerdict(s);
       // Independently re-derive the LAST well-formed marker line in the text.
