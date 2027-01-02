@@ -1292,6 +1292,12 @@
       "grepHint": "Run-child pid readers: which ones trust a bare pid"
     },
     {
+      "path": "docs/forensics/same-head-test-selection-shadow.md",
+      "title": "Research same-head platform-aware test-selection shadows against a complete reference",
+      "summary": "The proposed comparison checks a frozen test selection against a full run of",
+      "grepHint": "Research same-head platform-aware test-selection shadows against a complete reference"
+    },
+    {
       "path": "docs/forensics/scope-judged-on-request-record.md",
       "title": "W1-T15484 fix-round scope acceptance record",
       "summary": "The W1-T15484 record is present at the locally tracked `remudero-ops`",
