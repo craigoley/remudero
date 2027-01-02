@@ -15,6 +15,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { pathToFileURL } from "node:url";
 import { REPO_ROOT } from "#test/helpers/repo-root.js";
+import { INSTANCE_REGISTRY_FIXTURE, writeRegistryFixtures } from "#test/helpers/registry-fixtures.js";
 import { fixedClock, type Clock } from "#src/lib/clock.js";
 import type { Config } from "#src/lib/config.js";
 import { escalateAsync, escalationCodeRepository, ghIssueGatewayAsync, type Escalation } from "#src/lib/escalate.js";
@@ -23,6 +24,7 @@ import {
   type SpoolEntry, type SpoolMeta, withdrawSpooledEscalation,
 } from "#src/lib/host-escalation-spool.js";
 import { parseInstanceRegistry } from "#src/lib/instance-registry.js";
+import { withInstanceRegistryRuntime } from "#src/lib/instance-registry-selection.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { resolveOwnerRepo, writeDaemonTargetRecord } from "#src/lib/repo-location.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
@@ -55,11 +57,12 @@ function rig(t: TestContext): Rig {
 }
 
 /** The host with no route: no explicit repository, restored afterwards. */
-async function unrouted<T>(t: TestContext, run: () => Promise<T>): Promise<T> {
+async function unrouted<T>(t: TestContext, config: Config, run: () => Promise<T>): Promise<T> {
   const saved = process.env.RMD_ESCALATION_REPOSITORY;
   delete process.env.RMD_ESCALATION_REPOSITORY;
   t.after(() => { if (saved === undefined) delete process.env.RMD_ESCALATION_REPOSITORY; else process.env.RMD_ESCALATION_REPOSITORY = saved; });
-  return withLiveWritesAllowed(run);
+  const registry = writeRegistryFixtures(config.root);
+  return withInstanceRegistryRuntime(() => withLiveWritesAllowed(run), { envPath: registry, instanceName: "core" });
 }
 
 function pending(dir: string): SpoolEntry[] {
@@ -87,7 +90,7 @@ const escalation: Escalation = {
 test("W1-T16312 criterion 1: a spooled close reaches the issue its URL names on a host with no escalation route", async (t) => {
   const r = rig(t);
   spoolIssueAction(r.dir, { kind: "close", url: ISSUE, body: "the condition cleared" }, meta);
-  const result = await unrouted(t, escalationSpoolDrainWiring(r.config, fixedClock(T0), r.exec));
+  const result = await unrouted(t, r.config, escalationSpoolDrainWiring(r.config, fixedClock(T0), r.exec));
   assert.deepEqual(result, { delivered: 1, failed: 0 });
   assert.equal(r.calls.length, 1);
   assert.deepEqual(r.calls[0], ["issue", "close", ISSUE, "--repo", "o/site", "--comment", "the condition cleared"]);
@@ -100,14 +103,14 @@ test("W1-T16312 criterion 1: a spooled close reaches the issue its URL names on 
 test("W1-T16312 criterion 2: a spooled comment reaches its URL's repository; a URL that is no github.com issue stays spooled", async (t) => {
   const r = rig(t);
   spoolIssueAction(r.dir, { kind: "comment", url: ISSUE, body: "still failing" }, meta);
-  assert.deepEqual(await unrouted(t, escalationSpoolDrainWiring(r.config, fixedClock(T0), r.exec)), { delivered: 1, failed: 0 });
+  assert.deepEqual(await unrouted(t, r.config, escalationSpoolDrainWiring(r.config, fixedClock(T0), r.exec)), { delivered: 1, failed: 0 });
   assert.deepEqual(r.calls, [["issue", "comment", ISSUE, "--repo", "o/site", "--body", "still failing"]]);
   assert.equal(pending(r.dir).length, 0);
 
   const bad = rig(t);
   const urls = ["https://example.com/o/site/issues/1", "https://github.com/o/site/pull/9", "not a url"];
   for (const [i, url] of urls.entries()) spoolIssueAction(bad.dir, { kind: i % 2 === 0 ? "close" : "comment", url, body: "b" }, meta);
-  assert.deepEqual(await unrouted(t, escalationSpoolDrainWiring(bad.config, fixedClock(T0), bad.exec)), { delivered: 0, failed: 3 });
+  assert.deepEqual(await unrouted(t, bad.config, escalationSpoolDrainWiring(bad.config, fixedClock(T0), bad.exec)), { delivered: 0, failed: 3 });
   assert.deepEqual(bad.calls, [], "no gh call ran");
   assert.equal(pending(bad.dir).length, 3, "every entry stays in the spool");
   assert.equal(steps(bad.dir).filter((row) => row.step === "host_escalation.drain_failed").length, 3);
@@ -116,7 +119,7 @@ test("W1-T16312 criterion 2: a spooled comment reaches its URL's repository; a U
 test("W1-T16312 criterion 3: an escalate entry routes as before -- nowhere on an unrouted host, into the named route when there is one", async (t) => {
   const r = rig(t);
   spoolEscalation(r.dir, escalation, meta);
-  assert.deepEqual(await unrouted(t, escalationSpoolDrainWiring(r.config, fixedClock(T0), r.exec)), { delivered: 0, failed: 1 });
+  assert.deepEqual(await unrouted(t, r.config, escalationSpoolDrainWiring(r.config, fixedClock(T0), r.exec)), { delivered: 0, failed: 1 });
   assert.deepEqual(r.calls, [], "it filed nowhere");
   assert.equal(pending(r.dir).length, 1, "the entry stays spooled");
   const failed = steps(r.dir).filter((row) => row.step === "host_escalation.drain_failed");
@@ -140,7 +143,7 @@ test("W1-T16312 criterion 3: an escalate entry routes as before -- nowhere on an
 });
 
 const MINUTE = 60_000;
-const registry = parseInstanceRegistry(readFileSync(join(REPO_ROOT, ".remudero", "daemon-instances.yaml"), "utf8")).instances;
+const registry = parseInstanceRegistry(INSTANCE_REGISTRY_FIXTURE).instances;
 const routed = registry.find((instance) => instance.escalationRepository !== undefined && instance.live)!;
 const PRODUCT = routed.repo;
 const PRIVATE = routed.escalationRepository!;
@@ -192,6 +195,7 @@ function productRig(t: TestContext, target: string | undefined, opts: { visibili
     return "";
   };
   const config = { root, claudeBin: "/bin/true" } as Config;
+  const registryPath = writeRegistryFixtures(root);
   // One drain per daemon life, so `restart` makes a new one; its clock moves with the pass.
   let nowMs = T0;
   const clock: Clock = { now: () => nowMs, date: () => new Date(nowMs), iso: () => new Date(nowMs).toISOString() };
@@ -199,7 +203,10 @@ function productRig(t: TestContext, target: string | undefined, opts: { visibili
   return {
     dir, issues, calls, exec,
     restart: () => { drain = escalationSpoolDrainWiring(config, clock, exec); },
-    pass: (atMs = T0) => { nowMs = atMs; return withLiveWritesAllowed(() => drain()); },
+    pass: (atMs = T0) => {
+      nowMs = atMs;
+      return withInstanceRegistryRuntime(() => withLiveWritesAllowed(() => drain()), { envPath: registryPath, instanceName: "core" });
+    },
     pending: () => existsSync(escalationSpoolDir(dir)) ? readdirSync(escalationSpoolDir(dir)).filter((n) => n.endsWith(".json")) : [],
     rows: (step: string) => existsSync(join(dir, "ledger.ndjson"))
       ? readFileSync(join(dir, "ledger.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l) as Record<string, unknown>).filter((r) => r.step === step) : [],

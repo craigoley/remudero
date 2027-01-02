@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { test } from "node:test";
+import { INSTANCE_REGISTRY_FIXTURE } from "#test/helpers/registry-fixtures.js";
 
 // W1-T6061: recycle-container.sh maps the App key and the Claude credential through each instance's
 // claude_dir. W1-T4863 gave site and console their own, but only install-host-units.sh learned to
@@ -26,7 +27,7 @@ function instances(text: string): Instance[] {
 }
 
 test("W1-T6061: no instance gets its own claude_dir before the recycler mounts the owner's credential", () => {
-  const live = instances(readFileSync(".remudero/daemon-instances.yaml", "utf8")).filter((i) => !i.retired);
+  const live = instances(INSTANCE_REGISTRY_FIXTURE).filter((i) => !i.retired);
   assert.ok(live.length >= 3, `the registry must be read: saw ${live.map((i) => i.name).join(", ")}`);
   const primary = live.filter((i) => i.primary);
   assert.equal(primary.length, 1, "exactly one primary instance owns the credential");
