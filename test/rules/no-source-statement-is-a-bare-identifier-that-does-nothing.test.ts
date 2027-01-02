@@ -75,3 +75,18 @@ test("W1-T13467 criterion 3: the positive control names its file and line withou
   assert.equal(recovered.parsed, 1);
   assert.deepEqual(recovered.violations, [`${file}:1`, `${file}:1`, `${file}:1`]);
 });
+
+test("W1-T20794 criterion 2: the bare identifier census preserves parser verdicts without type checking", () => {
+  const sources: Record<string, string> = {
+    // Type-invalid but syntactically valid: a type checker would reject both declarations.
+    "src/ill-typed-control.ts": 'const count: number = "text";\nundeclared;\nrelease(count);\n',
+    "src/malformed-control.ts": "outcome;\nfunction broken( {\n",
+  };
+  const census = (ignoreParseErrors: boolean) => bareIdentifierCensus({
+    root: REPO_ROOT, ignoreParseErrors, files: Object.keys(sources), read: (file: string) => sources[file],
+  });
+  assert.deepEqual(census(false), {
+    parsed: 2, violations: ["src/ill-typed-control.ts:2", "src/malformed-control.ts:1"],
+  });
+  assert.deepEqual(census(true), { parsed: 2, violations: ["src/ill-typed-control.ts:2"] });
+});
