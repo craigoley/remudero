@@ -269,7 +269,7 @@ function projectBenchmarkEvidence(rows: readonly Row[], asOf: string, stateDir?:
       duplicateTerminalRows: acc.duplicateTerminalRows,
       asOf,
       latestSourceAt: null,
-      trackServedModelAbsences: lane === "paired-trial",
+      trackServedModelAbsences: lane === "paired-trial" || lane === "main-repair-fix",
     });
     out.set(lane, snapshot);
     if (lane === "paired-trial" && stateDir !== undefined) {
@@ -453,6 +453,7 @@ export interface EvidenceCoveragePass {
   failed: string[];
   deferred: number;
   servedModelAbsences?: ServedModelAbsences;
+  mainRepairFixServedModelAbsences?: ServedModelAbsences;
 }
 
 function pct(ratio: number): string {
@@ -580,8 +581,11 @@ export function runEvidenceCoverageGardener(deps: EvidenceCoverageInput): Eviden
     pairedTrialOutcomes = projection.pairedTrialOutcomes;
     const pairedTrialAbsences = byLane.get("paired-trial")?.servedModelAbsences;
     if (pairedTrialAbsences) result.servedModelAbsences = pairedTrialAbsences;
+    const mainRepairFixAbsences = byLane.get("main-repair-fix")?.servedModelAbsences;
+    if (mainRepairFixAbsences) result.mainRepairFixServedModelAbsences = mainRepairFixAbsences;
     for (const lane of [...byLane.keys()].sort()) {
-      const coverage = laneFieldCoverage(byLane.get(lane)!);
+      const snapshot = byLane.get(lane)!;
+      const coverage = laneFieldCoverage(snapshot);
       for (const field of EVIDENCE_COVERAGE_FIELDS) {
         const key = `${lane}/${field}`;
         const cell = state.cells[key] ?? {};
@@ -600,7 +604,7 @@ export function runEvidenceCoverageGardener(deps: EvidenceCoverageInput): Eviden
         const open: OpenGap = cell.gap?.kind === verdict.gap ? cell.gap : { kind: verdict.gap, firstSeenAt: cell.gap?.firstSeenAt ?? nowIso, ...(cell.gap?.filedDigest ? { filedDigest: cell.gap.filedDigest } : {}) };
         state.cells[key] = { ...cell, gap: open };
         const gap: EvidenceCoverageGap = { lane, field, kind: open.kind, ...count, floor, firstSeenAt: open.firstSeenAt, ...(cell.baseline !== undefined ? { baseline: cell.baseline } : {}) };
-        if (lane === "paired-trial" && field === "servedModel" && pairedTrialAbsences) gap.servedModelAbsences = pairedTrialAbsences;
+        if (field === "servedModel" && snapshot.servedModelAbsences) gap.servedModelAbsences = snapshot.servedModelAbsences;
         result.gaps.push(gap);
         // Filers without a record reader retain whole-percent dedup; the production filer checks
         // the record's measured coverage even when this digest has not moved.
@@ -627,6 +631,7 @@ export function runEvidenceCoverageGardener(deps: EvidenceCoverageInput): Eviden
     deferred: result.deferred,
     source_unavailable: result.sourceUnavailable ?? null,
     ...(result.servedModelAbsences ? { paired_trial_served_model_absences: result.servedModelAbsences } : {}),
+    ...(result.mainRepairFixServedModelAbsences ? { main_repair_fix_served_model_absences: result.mainRepairFixServedModelAbsences } : {}),
     ...(pairedTrialOutcomes ? { paired_trial_outcomes: pairedTrialOutcomes } : {}),
     ...read.ledgerRead,
   });
