@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import test from "node:test";
 import { spawnSync } from "node:child_process";
@@ -75,7 +76,6 @@ test("W1-T9874: a suite that walks the repo as text is placed in rules", () => {
 
 test("W1-T9874: agreement with the reviewed map never falls below the recorded value", () => {
   assert.ok(data.recordedHighAgreement !== undefined, "test-folders.tsv's header must record the high-band agreement");
-  assert.equal(data.folders.length, 3641);
   const { population, features } = populationFor(REPO_ROOT, data, "agreement-test");
   const bands = measureAgreement(data, (p) => features.get(p), population);
   const report = Object.entries(bands).map(([band, v]) => `${band} ${v.agree}/${v.total}=${(v.agree / v.total).toFixed(3)}`);
@@ -86,6 +86,17 @@ test("W1-T9874: agreement with the reviewed map never falls below the recorded v
     high.agree / high.total >= (data.recordedHighAgreement as number),
     `high-band agreement ${(high.agree / high.total).toFixed(4)} fell below the recorded ${data.recordedHighAgreement}`,
   );
+});
+
+/** PRIMARY CONTROL: the rows the reviewed table held when this was written. New rows raise the count, so only a loss goes under it. */
+const REVIEWED_ROWS_FLOOR = 3641;
+
+test("the reviewed placement table keeps every row, and a new row needs no edit here", () => {
+  const text = readFileSync(join(REPO_ROOT, "scripts/test-placement/test-folders.tsv"), "utf8");
+  const written = text.split("\n").filter((line) => line.startsWith("test/")).map((line) => line.split("\t")[0]!);
+  assert.ok(written.length >= REVIEWED_ROWS_FLOOR, `test-folders.tsv lost rows: it holds ${written.length}, and the reviewed table held ${REVIEWED_ROWS_FLOOR}`);
+  assert.deepEqual(data.folders.map((row) => row.testPath), written, "the loader reads every written row, in order");
+  assert.equal(new Set(written).size, written.length, "each test has one row");
 });
 
 test("W1-T9874: no folder name reads as a rule suite", () => {
