@@ -89,7 +89,7 @@ test("the scope-time paragraph rides both contract variants because both tool bo
 
 test("the compaction anchor still matches the turn-zero contract", () => {
   for (const harnessCommits of [false, true]) {
-    const contract = outputContractLines(task.id, harnessCommits).join("\n");
+    const contract = outputContractLines(task.id, harnessCommits, "pointer", undefined, task.repo).join("\n");
     const turnZero = renderImplementPrompt(task, "", "RUN-1", "", "", "", "", harnessCommits);
     const anchor = renderAnchorBlock(task, "RUN-1", "", harnessCommits);
     assert.ok(contract.includes("- BEFORE EDITING"));

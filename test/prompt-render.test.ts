@@ -122,7 +122,9 @@ test("prompt renderers: lib exports stay byte-identical to the pre-move dispatch
   // its own pre-push checks (test/fix-lane/a-fix-round-typechecks-and-runs-its-affected-suites-before-push.test.ts pins the text).
   // W1-T17143 re-baselined fix: the reviewer-unmet round carries FINDING_DISPOSITION_LINES and nothing else changed: without that
   // block the prompt still hashes to 8742c0c9 (test/fix-lane/a-fix-round-records-how-it-answered-each-unmet-review-finding.test.ts pins the text).
-  assert.equal(sha256(fix), "c8dd2a45a5f0bd4d9ea20ff71b7717d02745bf883024a2f0a142752554d1b46b");
+  // W1-T20810 re-baselined fix and implement: a task of this repository is told one command in place of the separate checks
+  // (test/worker/one-command-checks-a-workers-saved-edits.test.ts pins the new text itself).
+  assert.equal(sha256(fix), "3a8b046c291fe1e263c7cd2dff2a52ba33bb9e2262c880724bb88ec4f7d13479");
   assert.equal(sha256(prerequisite), "802d1ed90dfcdf9bafe73c210c63c61a2856e36228cd268235bc412543518b2b");
   // W1-T3656 DELIBERATELY diverged this ONE template. renderReconPrompt no longer names shell
   // binaries ("git remote -v, git log --oneline -5, ls"), because a worker holding the allowlisted
@@ -152,7 +154,7 @@ test("prompt renderers: lib exports stay byte-identical to the pre-move dispatch
   // W1-T19954 re-baselined implement: its contract says what to do when another task already did the work
   // (test/ledger/a-builder-says-when-another-task-already-did-the-work.test.ts pins the new words).
   assert.doesNotMatch(implement, /PAPERCUT:/);
-  assert.equal(sha256(implement), "bf87f438c30b69c041cdb562f5a74054478bece290b7e3a68682c948f8c8439d");
+  assert.equal(sha256(implement), "395577887f1e1b4bfeef00b6ae5253e8c41057a41544bf393814473b27cfdd52");
 });
 
 test("prompt renderers: run-task keeps compatibility re-exports of the lib templates", () => {

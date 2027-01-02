@@ -9,7 +9,7 @@ import { mkdirSync, readFileSync, renameSync, symlinkSync, writeFileSync } from 
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 
-import { outputContractLines, SAVED_EDITS_COUNTS_COMMAND } from "#src/lib/compaction.js";
+import { CHECK_EDITS_COMMAND, outputContractLines } from "#src/lib/compaction.js";
 import { withLiveWritesAllowed } from "#src/lib/live-write-guard.js";
 import { readGateSummary, runPreopenGate } from "#src/lib/preopen-gate.js";
 import type { spawnWorker, WorkerResult } from "#src/lib/worker.js";
@@ -27,6 +27,7 @@ const PRECHECK = "scripts/census-precheck.mjs";
 const ADDED = "test/worker/a-stale-tree-is-refused.test.ts";
 const CAPPED: Tree = {
   "package.json": JSON.stringify({ type: "module" }),
+  "scripts/census-precheck.mjs": "// the real script runs from this repository\n",
   "scripts/clock-signature-baseline.json": "{}",
   "scripts/fixture-copy-baseline.json": JSON.stringify({ gitInitSites: 0, gitInitFiles: 0, repoBuilderFunctionNames: 0, ledgerHelperNames: 0 }),
   "src/a.ts": "export const a = 1;\n",
@@ -49,6 +50,9 @@ function precheck(cwd: string, args: readonly string[]) {
   const ran = spawnSync(process.execPath, [join(REPO_ROOT, PRECHECK), "--root", cwd, ...args], { cwd, encoding: "utf8" });
   return { status: ran.status, output: `${ran.stdout}${ran.stderr}` };
 }
+
+/** The one command a build's prompt names, over the tree at `cwd`. */
+const checkEdits = (cwd: string) => spawnSync(process.execPath, [join(REPO_ROOT, "scripts/check-edits.mjs"), "--root", cwd], { cwd, encoding: "utf8" });
 
 const worker = (text: string): WorkerResult => ({
   sessionId: "fixture", costUsd: 0, numTurns: 1, text, blocks: [], stderr: "", subtype: "success", isError: false, apiError: false,
@@ -77,8 +81,8 @@ async function build(t: TestContext, shell: boolean, repairs: boolean) {
     if (prompts.length === 1) return worker("RECON REPORT\nOBSERVED: fixture\n");
     if (prompts.length === 2) write(cwd, { [ADDED]: REFUSED });
     // The worker does what its prompt asks, with the tools it has, and repairs what that names.
-    const asked = shell ? new RegExp(`^ +node ${PRECHECK.replaceAll(".", "\\.")}(( --[a-z-]+)*)$`, "m").exec(prompt) : null;
-    const refused = asked ? precheck(cwd, asked[1]!.trim().split(" ")).status !== 0 : prompts.length > 2;
+    const asked = shell && prompt.split("\n").includes(`    ${CHECK_EDITS_COMMAND}`);
+    const refused = asked ? checkEdits(cwd).status === 1 : prompts.length > 2;
     if (refused && repairs) write(cwd, { [ADDED]: REPAIRED });
     return worker("REPORT\nCOMMIT_MESSAGE: test(worker): a stale tree is refused\n");
   };
@@ -126,10 +130,10 @@ test("W1-T19382: a failure the remedy does not heal still goes back to the worke
   assert.deepEqual(left.gates.map((g) => g.result), ["fail", "fail"], "a count the worker leaves is refused each time, never hidden");
 });
 
-test("only a build the harness commits for is told to count its saved edits", () => {
-  // `outputContractLines` for a worker that commits its own work names the checks it runs before its push instead.
-  assert.ok(outputContractLines("D", true).includes(`    ${SAVED_EDITS_COUNTS_COMMAND}`));
-  assert.ok(!outputContractLines("D").some((line) => line.includes("--uncommitted")));
+test("a build the harness commits for is told to check its saved edits", () => {
+  assert.ok(outputContractLines("D", true).includes(`    ${CHECK_EDITS_COMMAND}`));
+  // A worker that commits its own work is told so only where the script is (W1-T20810).
+  assert.ok(!outputContractLines("D").some((line) => line.includes(CHECK_EDITS_COMMAND)));
 });
 
 /** `main` in this process over `repo`, with what it printed. */

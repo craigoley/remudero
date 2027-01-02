@@ -12,7 +12,6 @@ import { repoSnapshot } from "../test/helpers/repo-snapshot.ts";
 import { isMainModule } from "./lib/argv.mjs";
 import { AUTHOR_RULES_ANSWERED_ENV } from "./lib/author-rule-owner.mjs";
 import { git } from "./lib/git.mjs";
-import { recordRuleSuiteReads, ruleSuiteShadowLine } from "./record-rule-suite-reads.mjs";
 import { judgedNodeTestArgs } from "./pure-test-pool.mjs";
 import { balanceFilesByDuration, boundedNodeTestArgs, loadManifest, medianMeasuredDurationMs, weightedDurationMs } from "./test-tier-manifest.mjs";
 
@@ -322,7 +321,7 @@ export function measureSuiteStarts(n, suite, { repoRoot = root, run = spawnSync,
   return failed ? 1 : 0;
 }
 
-const USAGE = "usage: node --import tsx scripts/list-rule-suites.mjs [--list|--run] | --measure-starts <n> [suite] | --refresh-reads | [--list|--run] --scope <base> | --run --shard <k/N|all> | --shard-count";
+const USAGE = "usage: node --import tsx scripts/list-rule-suites.mjs [--list|--run] | --measure-starts <n> [suite] | --run --shard <k/N|all> | --shard-count";
 
 /** The CLI: `--list` (the default) prints the population, `--run` executes it at a width that follows host
  *  pressure, starting from {@link ruleSuiteConcurrency}, or one at a time through an injected `run`, and
@@ -363,28 +362,15 @@ export function main(argv, run, concurrency = ruleSuiteConcurrency(), runConcurr
     }
     return measureSuiteStarts(Number(count), suite, { run: run ?? spawnSync });
   }
-  if (argv.length === 1 && argv[0] === "--refresh-reads") {
-    const { repoRoot = root, suites = ruleSuites(repoRoot) } = options;
-    return recordRuleSuiteReads(repoRoot, suites, suiteArgs);
-  }
-  const scopeAt = argv.indexOf("--scope");
-  const base = scopeAt < 0 ? undefined : argv[scopeAt + 1];
-  const modes = argv.filter((_, i) => scopeAt < 0 || (i !== scopeAt && i !== scopeAt + 1));
-  if ((scopeAt >= 0 && (!base || base.startsWith("-"))) || modes.length > 1 ||
-      modes.some((arg) => arg !== "--run" && arg !== "--list")) {
+  if (argv.length > 1 || argv.some((arg) => arg !== "--run" && arg !== "--list")) {
     console.error(USAGE);
     return 2;
   }
-  if (base !== undefined) {
-    console.log(ruleSuiteShadowLine(root, ruleSuites, base));
-  }
-  if (modes[0] === "--run") {
+  if (argv[0] === "--run") {
     if (run !== undefined || concurrency === 1) return runRuleSuites(root, run ?? spawnSync);
     return runConcurrently(root, { concurrency, pressure, rerunAlone });
   }
-  if (base === undefined || modes[0] === "--list") {
-    for (const suite of ruleSuites()) console.log(suite);
-  }
+  for (const suite of ruleSuites()) console.log(suite);
   return 0;
 }
 

@@ -250,9 +250,11 @@ if [ "${RMD_CLEANUP_ROOT_FS:-/}" = / ] || [ -n "${RMD_CLEANUP_STATE_DISK+x}" ]; 
   REGEN_COVERAGE_PATHS="${RMD_CLEANUP_REGEN_COVERAGE_PATHS-$STATE_DISK/host/coverage}"
   SEED_VARIANT_PARENT="${RMD_CLEANUP_SEED_VARIANT_PARENT-$CLEAN_HOME/.local/share/remudero}"
   SERVE_GENS_ROOTS="${RMD_CLEANUP_SERVE_GENS_ROOTS-$SCRATCH_DISK/rmd/rmd-state2/serve-gens*:$CLEAN_HOME/rmd-serve-gens*}"
+  SLOT_COMPILE_CACHES="${RMD_CLEANUP_SLOT_COMPILE_CACHES-$SCRATCH_DISK/rmd/test-slots/node-compile-cache}"
 else
   REVIEW_TMP_ROOTS="${RMD_CLEANUP_REVIEW_TMP_ROOTS-}"; REGEN_COVERAGE_PATHS="${RMD_CLEANUP_REGEN_COVERAGE_PATHS-}"
   SEED_VARIANT_PARENT="${RMD_CLEANUP_SEED_VARIANT_PARENT-}"; SERVE_GENS_ROOTS="${RMD_CLEANUP_SERVE_GENS_ROOTS-}"
+  SLOT_COMPILE_CACHES="${RMD_CLEANUP_SLOT_COMPILE_CACHES-}"
 fi
 SCRATCH_IDLE_MINUTES="${RMD_CLEANUP_SCRATCH_IDLE_MINUTES:-}"  # empty: the idle window
 DOCKER_CMD="${RMD_CLEANUP_DOCKER:-docker}"
@@ -1340,9 +1342,18 @@ CLEANUP_ENGINE="${RMD_STATE_DIR:-$CLEAN_HOME/rmd-state2}/daemon-install"
 if [ -z "${RMD_STATE_DIR:-}" ] && [ -x "$SEED_GUARD_DIR/../bin/rmd" ]; then
   CLEANUP_ENGINE="$SEED_GUARD_DIR/.."
 fi
+# W1-T20788: a pass for another account (root's temporary-file pass) has no engine in its own home; the
+# installed copy's folder may hold one. The account's own engine and RMD_STATE_DIR still come first.
+CLEANUP_STATE_ARG=""
+if [ -z "${RMD_STATE_DIR:-}" ] && [ ! -x "$CLEANUP_ENGINE/bin/rmd" ] && [ -x "$SEED_GUARD_DIR/rmd-state2/daemon-install/bin/rmd" ]; then
+  CLEANUP_ENGINE="$SEED_GUARD_DIR/rmd-state2/daemon-install"
+  CLEANUP_STATE_ARG="--state-dir=$SEED_GUARD_DIR/rmd-state2/state"
+fi
 
 cleanup_github_diagnostics() {
   local line missing=0 unavailable=0
+  local -a seen=()
+  local prior
   while IFS= read -r line; do
     case "$line" in
       'rmd gh with-credential: no GitHub credential;'*)
@@ -1351,6 +1362,9 @@ cleanup_github_diagnostics() {
       'rmd-host-cleanup: credential command unavailable'*)
         [ "$unavailable" = 0 ] || continue
         unavailable=1 ;;
+      'GitHub lookup timed out'|'GitHub lookup failed ('*)
+        for prior in ${seen[@]+"${seen[@]}"}; do [ "$prior" != "$line" ] || continue 2; done
+        seen+=("$line") ;;
     esac
     printf '%s\n' "$line" >&2
   done
@@ -1366,9 +1380,22 @@ cleanup_gh_commit_pulls() {
   local -a bound
   if command -v timeout >/dev/null 2>&1; then bound=(timeout 20)
   else bound=(perl -e 'alarm 20; exec @ARGV'); fi
-  GH_PROMPT_DISABLED=1 "${bound[@]}" "$CLEANUP_ENGINE/bin/rmd" gh with-credential "$slug" --read --allow-missing -- \
-    bash -c 'if [ "$1" = capture ]; then shift; exec "$@" 2>&1; fi; shift; exec "$@" 2>/dev/null' \
+  local -a stateflag=()
+  [ -z "$CLEANUP_STATE_ARG" ] || stateflag=("$CLEANUP_STATE_ARG")
+  local rc
+  # The child keeps gh's error text to itself: it prints one fixed line for a failure that is not an answer.
+  GH_PROMPT_DISABLED=1 "${bound[@]}" "$CLEANUP_ENGINE/bin/rmd" gh with-credential "$slug" --read --allow-missing ${stateflag[@]+"${stateflag[@]}"} -- \
+    bash -c 'mode=$1; shift; ef=$(mktemp) || exit 1; "$@" 2>"$ef"; rc=$?
+      if [ "$rc" != 0 ]; then
+        st=$(grep -Eo "HTTP [0-9]{3}" "$ef" | head -n 1); st=${st#HTTP }
+        case "$st" in 404|422) ;; "") echo "GitHub lookup failed (no status)" >&2 ;; *) echo "GitHub lookup failed (HTTP $st)" >&2 ;; esac
+      fi
+      [ "$mode" != capture ] || cat "$ef"
+      rm -f "$ef"; exit "$rc"' \
     _ "$errors" "$gh" api "repos/$slug/commits/$commit/pulls" --jq "$jq" 2>&5
+  rc=$?
+  [ "$rc" != 124 ] || echo "GitHub lookup timed out" >&5
+  return "$rc"
 }
 
 # The guard's publication and finished-PR checks call this function by name.
@@ -1885,7 +1912,9 @@ sweep_derived_worktrees() {
 #                    marker names it (nor is a record unverifiable) and no link points into it;
 #   serve folders    an entry of a serve generations folder other than its two slots, a and b. A Git worktree
 #                    entry is judged as a scratch unit (clean and published), read through the running container's
-#                    mounts when its gitdir pointer names a container path.
+#                    mounts when its gitdir pointer names a container path;
+#   slot caches      the compile cache test runs share beside the slot records (src/lib/test-slot.ts): each file not
+#                    written for RETAIN_DAYS, then each Node version's folder once it is empty. The cache stays.
 # INVARIANT the-live-member-is-kept: the current seed store, serve's slots a and b (its current and previous
 # generations) and a cache under a held lock are never removed.
 expand_roots() {   # expand_roots <colon list>: each entry, globs expanded to the folders that exist
@@ -1969,6 +1998,27 @@ regen_remove() {   # regen_remove <path> <class> <why>: the shared idle, open an
   fi
   act rm -rf -- "$p" && tally "$class ${p%/*}" "$bytes"
 }
+# Test runs write one file per module version here, and a new Node version starts a new folder. The disk may be mounted
+# without read times, so age is the last write. Node reads an entry and closes it, and compiles again when one is gone,
+# so a running test needs no open-file check.
+prune_slot_compile_cache() {   # prune_slot_compile_cache <cache folder>
+  local summary_class=slot-compile-cache summary_path="$1"
+  local dir="$1" minutes=$(( RETAIN_DAYS * 1440 )) stats count bytes
+  if ! stats="$(find "$dir" -xdev -mindepth 2 -maxdepth 2 -path "$dir/v[0-9]*" -type f -mmin "+$minutes" -exec du -k {} + 2>/dev/null \
+       | awk '{ n++; kb += $1 } END { printf "%d %.0f", n, kb * 1024 }')"; then
+    log "KEEP $dir: slot compile cache scan failed (unknown)"; return
+  fi
+  count="${stats%% *}"; bytes="${stats##* }"
+  if [ "$count" -gt 0 ]; then
+    log "PRUNE $dir: ${bytes} bytes, ${count} compile cache files not written for $RETAIN_DAYS days"
+    act find "$dir" -xdev -mindepth 2 -maxdepth 2 -path "$dir/v[0-9]*" -type f -mmin "+$minutes" -delete &&
+      tally "slot-compile-cache $dir" "$bytes" "$dir" partial
+  fi
+  # Emptying a folder makes it look new, so a version's folder goes on a later pass, once it has stayed empty as long.
+  if [ -n "$(find "$dir" -xdev -mindepth 1 -maxdepth 1 -name 'v[0-9]*' -type d -empty -mmin "+$minutes" -print -quit 2>/dev/null)" ]; then
+    act find "$dir" -xdev -mindepth 1 -maxdepth 1 -name 'v[0-9]*' -type d -empty -mmin "+$minutes" -delete
+  fi
+}
 is_regenerable_entry_mount() {
   local p="$1" mount identity
   [ "$DOCKER_OK" = 1 ] || return 0
@@ -2027,6 +2077,7 @@ sweep_regenerable_caches() {
       regen_remove "$p" serve-folder "serve generations folder entry neither slot names"
     done
   done < <(expand_roots "$SERVE_GENS_ROOTS")
+  while IFS= read -r p; do prune_slot_compile_cache "$p"; done < <(expand_roots "$SLOT_COMPILE_CACHES")
 }
 # sweep_serve_git_entry <entry>: a serve generations entry that is a Git worktree. The serve container's mount of the
 # generations root does not hold its children (regenerable-entry); every publication check still applies. A

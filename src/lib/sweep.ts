@@ -193,7 +193,7 @@ import {
   latestStrikeLadderAttempt, rebuiltOnUtcDay, sloRungHistory, strikeCauseKey,
 } from "./strike-ladder.js";
 import { outsideRunMode, reviewedChangeAt, riskJudgmentAtHead, rulingRule, type RulingRule } from "./risk-judgment-gate.js";
-import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
+import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps, type EarlierRiskStop } from "./risk-judge.js";
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, incrementalLedgerDigestVersion, ledgerLivePath, ledgerRawLineProjection,
   ledgerRotationDigests, ledgerRotationEntries, ledgerRowsFor, ndjsonLines, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, realLedgerFs,
@@ -11689,9 +11689,10 @@ export async function requeueCheckJobs(
   deps: SweepDeps,
   pr: OpenPrView,
   targets: readonly CheckRequeueTarget[],
-  rollup: RollupCheckEntry[] | undefined,
+  passRollup: RollupCheckEntry[] | undefined,
   restarted: Set<string>,
 ): Promise<CheckJobRequeue[]> {
+  const rollup = passRollup ?? (targets.length > 0 ? await deps.readRunsToRequeue?.(pr) : undefined);
   const results: CheckJobRequeue[] = [];
   const groups = new Map<string, { index: number; check: RequeueCheck; fields: Record<string, unknown>; runId?: number;
     attempt?: number }[]>();
@@ -21125,6 +21126,9 @@ export interface SweepDeps {
    *  field on `OpenPrView`, whose producer literal would be wrong for a freshly-read value. */
   readCiGateRollup?: (pr: OpenPrView, opts?: CiGateRollupReadOptions) =>
     (RollupCheckEntry[] | undefined) | Promise<RollupCheckEntry[] | undefined>;
+  /** The same read, for a pass without {@link readCiGateRollup}: it only tells {@link requeueCheckJobs} which checks share a run
+   *  and whether that run is over. The re-queue-only light pass lacked it, and sent one run 46 job re-runs on 2027-01-02. */
+  readRunsToRequeue?: (pr: OpenPrView) => (RollupCheckEntry[] | undefined) | Promise<RollupCheckEntry[] | undefined>;
   /** W1-T19416: a fresh read of every attempt of every check on the PR's head, which a second-cancellation alarm is
    *  confirmed against ({@link secondCancellationFinding}). Omitted, the alarm opens unconfirmed, as before. */
   readCheckAttempts?: (pr: OpenPrView) => Promise<RollupCheckEntry[] | undefined>;
@@ -22323,7 +22327,7 @@ export interface HandedOffHeadJudgmentPlan {
 }
 
 /** W1-T19157 — why a head is judged, kept on its rows, and whether the ruling is only recorded: then no gate reads it. */
-export interface JudgmentAsked { handoff: string; record?: true; /** {@link reviewedChangeAt} for this head. */ change?: string; /** W1-T19179 — how long this head has waited for a judge that could be asked. */ waitedMs?: number }
+export interface JudgmentAsked { handoff: string; record?: true; /** {@link reviewedChangeAt} for this head. */ change?: string; /** {@link earlierRiskStop} */ earlierStop?: EarlierRiskStop; /** W1-T19179 — how long this head has waited for a judge that could be asked. */ waitedMs?: number }
 
 /** W1-T5403 — wrap the REAL {@link runRiskJudge} as the sweep's {@link SweepDeps.judgeHandedOffHead}.
  *  Every row it writes carries `pr_number`/`head_sha`, so the `risk_judge.decision` row is what
@@ -22354,6 +22358,7 @@ export function riskJudgeHandedOffHead(
       {
         ...orchestrator,
         judge,
+        ...(asked?.earlierStop === undefined ? {} : { earlierStop: asked.earlierStop }),
         signal: cancel.signal, // W1-T5659: the pool's bound cancels the judgment — no late decision row, no late escalation
         log: (step, extra) => {
           // W1-T19778: another walk may be asking for this head's ruling now, so a late one is not written.
@@ -22530,12 +22535,25 @@ function logRiskJudgeUnavailable(
   });
 }
 
-/** The judge, told which reviewed change it rules on, so that its go-ahead can be recognised at a later head. */
+/** W1-T20817 — the judge's newest available ruling on another head of this pull request, when it is a stop. A go-ahead after it,
+ *  the second model's too, lifts it. */
+export function earlierRiskStop(lines: ReadonlyArray<Record<string, unknown>>, pr: Pick<OpenPrView, "prNumber" | "headSha">): EarlierRiskStop | undefined {
+  const ruling = lines.findLast((line) => line.step === "risk_judge.decision" && line.availability !== "unavailable" &&
+    line.pr_number === pr.prNumber && typeof line.head_sha === "string" && line.head_sha !== pr.headSha);
+  const reasons = ruling === undefined ? undefined : riskStopFindings(ruling);
+  return reasons === undefined ? undefined
+    : { headSha: String(ruling!.head_sha), confidence: typeof ruling!.confidence === "number" ? ruling!.confidence : 1, reasons };
+}
+
+/** The judge, told which reviewed change it rules on, so that its go-ahead can be recognised at a later head, and which stop
+ *  of an earlier head it has to answer. */
 function judgeOfReviewedChange(judge: SweepDeps["judgeHandedOffHead"], pr: OpenPrView,
   lines: ReadonlyArray<Record<string, unknown>>): SweepDeps["judgeHandedOffHead"] {
   const change = reviewedChangeAt(lines, pr.prUrl, pr.headSha);
-  return judge === undefined || change === undefined ? judge
-    : (view, signal, asked) => judge(view, signal, asked === undefined ? undefined : { ...asked, change });
+  const earlierStop = earlierRiskStop(lines, pr);
+  return judge === undefined || (change === undefined && earlierStop === undefined) ? judge
+    : (view, signal, asked) => judge(view, signal, asked === undefined ? undefined
+      : { ...asked, ...(change === undefined ? {} : { change }), ...(earlierStop === undefined ? {} : { earlierStop }) });
 }
 
 /** W1-T5523 — start `judge(pr)` without awaiting it. Its outcome is recorded on the flight and frees
@@ -24622,7 +24640,7 @@ export async function buildFixProgressInputWithHostedProofs(
       // live snapshot's original counts, ordering and proof evidence for every other signal.
       const lineageRows = (rows: readonly Record<string, unknown>[]) => rows.filter(row =>
         (row.step === "review.finding" || row.step === "review.posted" || row.step === "fix.dispatch" || row.step === "fix.retrigger" || row.step === "fix.done" ||
-          row.step === CONTRACT_AMENDED_REFRESH_STEP) &&
+          row.step === CONTRACT_AMENDED_REFRESH_STEP || row.step === "fix.progress_judged" || row.step === "fix.scope_amendment") &&
         (facts.taskId !== undefined ? row.task_id === facts.taskId : rowPrNumber(row) === facts.prNumber)).map(projectFixReviewChronology);
       const { newFindingRounds, repeatedFindingRounds, recordAmendedAfterRounds } = buildFixProgressInput({
         ...facts, ledger: mergePriorRoundHistory(lineageRows(history.rows), lineageRows(facts.ledger)),
@@ -30364,7 +30382,7 @@ async function runSweepPinned(
       const input = await buildSweepProgressInput({ redClassNames: prRedClassNames(pr), pendingChecks: pendingForJudge(pr), ciFailures: pr.ciFailures, reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: fixLedgerTaskIdFor(pr), prNumber: pr.prNumber, headSha: pr.headSha,
         strikesSpent: pr.priorStrikes,
         currentRed: [...redCheckNames(pr).filter(r => !r.startsWith("review:")), ...pr.unmetCriteria.map(c => `review:${c.claim}`)],
-        ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint,
+        ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint, contractRevision: progressWitness(pr).contractRevision,
         formerCeiling: pr.repeatedFixRefusal !== undefined ? 2 : fixCeilingInForce(pr, policy.strikeCap, policy.clarify), parkedReason });
       const judgeAndRecord = async (): Promise<FixProgressReaskResult> => {
         const { decision: result, receipt } = await resolveFixProgress(input, ledgerLines,
@@ -33992,7 +34010,7 @@ async function runSweepPinned(
           redClassNames: prRedClassNames(pr), pendingChecks: pendingForJudge(pr), ciFailures: pr.ciFailures,
           reviewFailures: pr.reviewState === "failure" ? pr.unmetCriteria : undefined, taskId: fixLedgerTaskIdFor(pr),
           prNumber: pr.prNumber, headSha: pr.headSha, currentRed: proofDiscrimination.proofs.map(proof => `proof:${proof.proof}`),
-          ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint,
+          ledger: ledgerLines, operatorAnswer: pr.pendingAnswer?.constraint, contractRevision: progressWitness(pr).contractRevision,
         }) : undefined;
         const moved = cappedInput && pr.priorStrikes >= ceiling
           ? await progressHeadMoved(cappedInput, judgeLiveHead(deps, pr).readLiveHead) : undefined;
@@ -35524,7 +35542,7 @@ async function runSweepPinned(
                   currentRed: [...redCheckNames(pr).filter(r => !r.startsWith("review:")),
                     ...pr.unmetCriteria.map(c => `review:${c.claim}`),
                     ...(pr.reviewState === "failure" && pr.unmetCriteria.length === 0 ? ["remudero-review"] : [])], ledger: ledgerLines,
-                  operatorAnswer: pr.pendingAnswer?.constraint,
+                  operatorAnswer: pr.pendingAnswer?.constraint, contractRevision: progressWitness(pr).contractRevision,
                   formerCeiling: progressParkedReason?.startsWith("proof-repair-refusals") ? MAX_PROOF_REPAIR_REFUSALS_PER_HEAD
                     : progressParkedReason?.startsWith("rerun-still-red") || progressParkedReason?.startsWith("amendment-closed") ? 1
                     : fixCeilingInForce(pr, policy.strikeCap, policy.clarify), parkedReason: progressParkedReason };

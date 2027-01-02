@@ -269,7 +269,10 @@ test("W1-T20774: comment compression preserves executable code", (t) => {
   const before = compressionPinBase(sourcePath, import.meta.url);
   if (before === undefined) return;
   const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
-  assertSameTokens(executableTokens(source), executableTokens(before), "worker executable tokens match the PR base");
+  const main = execFileSync("git", ["show", `origin/main:${sourcePath}`], {
+    cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+  });
+  assertSameTokens(executableTokens(source), executableTokens(main), "worker executable tokens match origin/main");
   const oldComments = countCommentLines(before, sourcePath).comments;
   const comments = countCommentLines(source, sourcePath).comments;
   assert.ok(comments < oldComments, `comment lines must decrease from ${oldComments}, observed ${comments}`);
@@ -281,5 +284,8 @@ test("W1-T20774: the compressed file keeps its executable tokens", () => {
   const before = compressionPinBase(sourcePath, import.meta.url);
   if (before === undefined) return;
   const source = readFileSync(join(REPO_ROOT, sourcePath), "utf8");
-  assertSameTokens(executableTokens(source), executableTokens(before), "worker executable tokens match the PR base");
+  const main = execFileSync("git", ["show", `origin/main:${sourcePath}`], {
+    cwd: REPO_ROOT, encoding: "utf8", maxBuffer: 16 * 1024 * 1024,
+  });
+  assertSameTokens(executableTokens(source), executableTokens(main), "worker executable tokens match origin/main");
 });

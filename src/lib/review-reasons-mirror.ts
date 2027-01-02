@@ -190,6 +190,10 @@ export interface ReviewReasonsMirrorPorts {
   api: MirrorApi;
   log: (row: Row) => void;
   clock: Clock;
+  /** W1-T20814: the pause before a lost race is retried; defaults to a timer. */
+  wait?: (ms: number) => Promise<void>;
+  /** W1-T20814: the jitter source in [0, 1); defaults to `Math.random`. */
+  random?: () => number;
 }
 
 export type ReviewReasonsMirrorResult =
@@ -219,6 +223,15 @@ function batchesOf(pending: readonly MirroredReview[]): string[][] {
 
 /** How many times one batch is tried when another host moves the branch first. */
 export const REVIEW_REASONS_PUSH_ATTEMPTS = 4;
+/** W1-T20814: the wait before a lost race is retried, so hosts that collided do not collide again in lockstep. */
+export const REVIEW_REASONS_RETRY_BACKOFF = { baseMs: 50, maxMs: 800 } as const;
+
+/** The wait after the `attempt`-th lost push: base doubling to the cap, then spread by half either way, so at most 1.5 x the cap. Pure. */
+export function reviewReasonsRetryDelayMs(attempt: number, random: number): number {
+  const raw = Math.min(REVIEW_REASONS_RETRY_BACKOFF.maxMs, REVIEW_REASONS_RETRY_BACKOFF.baseMs * 2 ** Math.max(0, attempt - 1));
+  return Math.round(raw * (0.5 + Math.min(Math.max(random, 0), 1)));
+}
+
 const isNotFastForward = (e: unknown): boolean => /not a fast forward/i.test(errorText(e));
 
 /** Commits these head files on top of the branch, after GitHub reports the destination private. Returns the commit. */
@@ -230,7 +243,7 @@ async function commitHeads(ports: ReviewReasonsMirrorPorts, destination: { owner
     throw new Error(`refused: GitHub does not report ${destination.owner}/${destination.repo} private`);
   }
   // Concurrent hosts race on the one branch; a PATCH that loses is not a fast forward. The loser re-reads the new head and
-  // rebuilds its commit on it (each file is a whole head record), a bounded number of times.
+  // rebuilds its commit on it (each file is a whole head record), a bounded number of times, after a jittered pause (W1-T20814).
   const commitOnce = async (): Promise<string> => {
     let parent: string | undefined;
     let baseTree: string | undefined;
@@ -268,6 +281,7 @@ async function commitHeads(ports: ReviewReasonsMirrorPorts, destination: { owner
       return await commitOnce();
     } catch (e) {
       if (attempt >= REVIEW_REASONS_PUSH_ATTEMPTS || !isNotFastForward(e)) throw e;
+      await (ports.wait ?? ((ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms))))(reviewReasonsRetryDelayMs(attempt, (ports.random ?? Math.random)()));
     }
   }
 }

@@ -3,6 +3,7 @@ import { basename, dirname, join, relative } from "node:path";
 import { stringify } from "yaml";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
+import { RmdError } from "./errors.js";
 import { isRecyclePauseDetail } from "./fleet-control.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { efficiencyReceipts } from "./garden-registry.js";
@@ -305,6 +306,14 @@ export async function runEfficiencyGardener(ports: EfficiencyPorts): Promise<voi
 
 type Judge = (task: Task, catalog: Plan) => Promise<MachineJudgement>;
 
+/** The draft was read and turned down, by the judge or by a check of its text: the same draft meets the same answer.
+ *  Every other failure of a filing says nothing about the draft. */
+export class DraftRefusedError extends RmdError {
+  constructor(message: string) {
+    super("gardener", 1, message);
+  }
+}
+
 /** One record a garden drafted from what it measured, before its verification is judged. */
 export interface MeasuredShard {
   /** The shard's file name after its id, and the id's own record fields. */
@@ -330,20 +339,20 @@ export function fileMeasuredShardVia(openWorkspace: GardenWorkspacePort, mint: G
       const draft = stringify([{ id: taskId, repo: "remudero", depends_on: [], type: "implement", verify: "human",
         risk: machineShardRisk(record.files as string[]), status: "queued", attempts: 0, author_class: "machine", ...record }], { lineWidth: 0 });
       const draftRefusal = machineShardLintRefusal(draft, shard);
-      if (draftRefusal) throw new Error(draftRefusal);
+      if (draftRefusal) throw new DraftRefusedError(draftRefusal);
       const catalog = loadPlanFromYaml(draft, shard);
       const task = catalog.byId.get(taskId)!;
       const judged = await judge(task, catalog);
       if (judged.kind !== "ruled" || judged.ruling.action !== "proceed") {
-        throw new Error(judged.kind === "unavailable" ? judged.reason : judged.ruling.reasons.join(", "));
+        throw judged.kind === "unavailable" ? new Error(judged.reason) : new DraftRefusedError(judged.ruling.reasons.join(", "));
       }
       const ruled = renderRuledShard(draft, shard, taskRulingPin({ ...task, verify: "auto" }), judged.ruling);
-      if ("refused" in ruled) throw new Error(ruled.refused);
+      if ("refused" in ruled) throw new DraftRefusedError(ruled.refused);
       if (existsSync(join(stateDir, OFF))) return undefined;
       mkdirSync(dirname(path), { recursive: true });
       writeFileSync(path, ruled.contents);
       const refused = machineShardLandingRefusal(ws.root, [shard]);
-      if (refused !== undefined) throw new Error(refused);
+      if (refused !== undefined) throw new DraftRefusedError(refused);
       return landedPrUrl(await ws.land({
         paths: [shard], title: measured.title,
         body: [measured.body, "", "## Acceptance", `- claim: the ${source} observation is filed under its source origin`,

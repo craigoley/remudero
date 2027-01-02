@@ -3796,9 +3796,9 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
   // Resolve the binary before HOME or keychain setup; the refusal carries reasonClass "blocked_toolchain" (W1-T113,
   // W1-T91).
   const resolvedClaudeBin = resolveClaudeExecutable(args.claudeExecutable?.cache ?? claudeExecutableCache, args.claudeExecutable?.deps);
-  // Each spawn gets its own HOME, reaped only by that spawn; sharing by runId let teardown remove a live sibling's
-  // (W1-T170, W1-T2800).
-  let ownScratch: string | undefined; // this spawn's darwin temp base, reaped beside its home
+  // Each spawn gets its own redirected HOME and temp base; reaping one cannot remove a live sibling's.
+  // (WS-2, W1-T18, W1-T170, W1-T2463, W1-T2800).
+  let ownScratch: string | undefined; // this spawn's temp base, reaped beside its home
   let spawnSettingsFile: string | undefined;
   try {
     // macOS keychain-unlock gate, so a locked login keychain cannot kill the spawn; failures throw WorkerKeychainError
@@ -3898,7 +3898,7 @@ async function spawnWorkerImpl(args: SpawnWorkerArgs, mountRequest: WorkerMountR
     // file.
     const claudeBin = claudeTranscriptExecutable(resolvedClaudeBin, childEnv);
     const observeClaudeApiLaunch = captureClaudeApiLaunchObserver();
-    ownScratch = ownDarwinSpawnTmpdir(childEnv, platform); // W1-T16452
+    ownScratch = ownSpawnTmpdir(childEnv, platform); // W1-T16452, W1-T20808
     const ownSocketDir = platform === "darwin" ? claudeScratchRoot({ env: childEnv, platform })! : undefined;
     // W1-T16452: a darwin spawn renders its own copy with its TMPDIR grant, and `args.settingsFile` names that copy.
     if (ownSocketDir !== undefined && privateSettings === undefined) {
@@ -5208,12 +5208,12 @@ export function evaluateDenyFloor(obs: {
   };
 }
 
-/**
- * W1-T16452: a darwin spawn without CLAUDE_CODE_TMPDIR gets its own sandbox TMPDIR, returned for removal. Linux ignores
- * `allowUnixSockets`.
+/** Give each spawn a sandbox TMPDIR of its own (W1-T16452 on macOS, W1-T20808 everywhere). The CLI default is shared;
+ * a private base lets stale-scratch cleanup reach crash leftovers without touching a sibling. The caller removes it.
+ * Unix-socket grants remain macOS-only.
  */
-function ownDarwinSpawnTmpdir(childEnv: Record<string, string>, platform: NodeJS.Platform): string | undefined {
-  if (platform !== "darwin" || childEnv.CLAUDE_CODE_TMPDIR) return undefined;
+function ownSpawnTmpdir(childEnv: Record<string, string>, platform: NodeJS.Platform): string | undefined {
+  if (childEnv.CLAUDE_CODE_TMPDIR) return undefined;
   const shared = claudeScratchRoot({ env: childEnv, platform })!;
   fs.mkdirSync(shared, { recursive: true, mode: 0o700 });
   return childEnv.CLAUDE_CODE_TMPDIR = fs.mkdtempSync(join(fs.realpathSync(shared), `${RMD_TMP_PREFIX}w-`));

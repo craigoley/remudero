@@ -3,14 +3,9 @@ import { buildImprovementThreadRoutes } from "./improvement-thread.js";
 import { buildEscalationConversationRoute, createEscalationConversationReader } from "./escalation-conversation.js";
 import { boardFlagsOf, boardFlagsOfNow, buildEscalationConversationIndexRoute, createEscalationConversationIndexReader, keepLastFlags, type EscalationIndexBoard } from "./escalation-conversation-index.js";
 /**
- * `rmd serve` assembler: route builders, GET /, port resolution and token persistence (W1-T139, MASTER-PLAN §7/§7B).
- * Reuse service.ts, board.ts, panel-actions.ts and panel-graph.ts builders; do not duplicate their logic.
- *
- * {@link buildServeRoutes} splits one `PanelActionDeps` shape over two roots (both ledger to config.root):
- * - `fleetControlRoot` = config.root: pause/resume/stop/quiet-hours/approve-manual must agree with fleet-control.ts
- *   and daemonCommand on `<root>/state/{STOP,PAUSE}`, or the daemon never sees panel flags.
- * - `questionsRoot` = repoRoot: answer-question's `appendQuestionAnswer` (worker.ts) must agree with run-task.ts's
- *   `appendQuestion` on `<root>/plan/questions.ndjson`, or answers land where nothing reads them.
+ * W1-T139 (MASTER-PLAN §7/§7B): assembles rmd serve from shared route builders.
+ * Both panel roots ledger to config.root. Fleet flags must use config.root, where the daemon checks them.
+ * Questions and answers must use repoRoot so run-task.ts and worker.ts share plan/questions.ndjson.
  */
 
 import { chmodSync, closeSync, existsSync, mkdirSync, openSync, readdirSync, readFileSync, statSync } from "node:fs";
@@ -292,10 +287,8 @@ import { setWorkerEntryLog } from "./child-entry-argv.js";
 import { createClaudeExecutableCache, readTaskInputAnswer, resolveClaudeExecutable } from "./worker.js";
 
 /**
- * W1-T2273: render-ready {@link EscalationOption}: button route/payload/tier, or operator-only. Resolve only
- * `option.kind` (escalate.ts's `validateEscalationOptionKind`), never infer executability from label/detail
- * (design iii). Keep both prose fields unchanged, even for operator-only (xiv). A missing kind (run-task.ts and
- * triage.ts producers) is operator-only.
+ * W1-T2273: only a validated option.kind grants a button. Missing kind means operator-only.
+ * Keep label and detail intact for both kinds of affordance (design iii, xiv).
  */
 export type EscalationOptionAffordance =
   | {
@@ -328,9 +321,8 @@ export function resolveEscalationOptionAffordance(option: EscalationOption): Esc
 export const DEFAULT_SERVE_PORT = 4317;
 
 /**
- * W1-T14806: marker path of the daemon owning a webhook's repository: core is its own `fleetControlRoot`, another
- * live registry instance its mounted state root. The registry is read per call, so an instance onboarded after boot
- * needs no restart. Unmounted `state/`, retired instance or unknown repository: `undefined`.
+ * W1-T14806: resolve the webhook repository's daemon marker from the current registry.
+ * Core uses fleetControlRoot. Unknown, retired or unmounted instances have no marker.
  */
 export function githubWakeMarkerResolver(
   coreRepository: string,
@@ -394,10 +386,7 @@ export interface ServeDeps {
   /** Injectable ONLY so a unit test can pin the captured sha; real callers omit it and get
    *  {@link resolveConsoleSha}, resolved once at server start. */
   consoleSha?: string;
-  /**
-   * W1-T996: Cloudflare Access team domain and AUD, defaulted from `loadConfig()` by {@link buildServeServer}.
-   * BOTH OR NEITHER ({@link accessIdentityProviders}): else no provider and `createService`'s built-in auth order.
-   */
+  /** W1-T996: buildServeServer wires Access only when both the team domain and AUD are configured. */
   accessTeamDomain?: string;
   accessAudience?: string;
   /** W1-T4244: Clerk session identity (`serve.operatorIdentity`), defaulted by {@link buildServeServer}.
@@ -417,10 +406,8 @@ export interface ServeDeps {
   /** Captured once at startup and shared with legacy and cached readers; not a new policy authority. */
   modelApprovalConfig?: HostModelApprovalConfig;
   /**
-   * `plan/feedback/` + `plan/tasks.yaml` root and GitHub trace gateway (panel-graph.ts). `inboxRoot` is omitted:
-   * {@link buildServeRoutes} sets it (= config.root) so callers cannot drift.
-   * W1-T193: absent `ratify`, build {@link ratifyCliGateway} at `panelGraph.root`, logging to
-   * `<fleetControlRoot>/state/logs`; it supports approve/reframe, while product planning needs the CLI's gateway.
+   * buildServeRoutes owns inboxRoot (config.root). W1-T193: default ratify uses panelGraph.root and
+   * logs to fleetControlRoot/state/logs. Product planning needs the CLI-owned gateway.
    */
   panelGraph: Omit<PanelGraphDeps, "inboxRoot" | "ratify"> & { ratify?: PanelGraphDeps["ratify"] };
   /** `<root>/state/ledger.ndjson` — SAME path board.ts tails and every panel route ledgers into. */
@@ -443,13 +430,11 @@ export interface ServeDeps {
   tokens: ServiceTokens;
   /** Board SSE poll pace; defaults to board.ts's own `DEFAULT_POLL_MS` (250ms, the W3-T2 2s acceptance bar). */
   pollMs?: number;
-  /** W1-T154: {@link prewarmBoardGithub} interval; the default matches `buildBatchedGithub`'s TTL.
-   *  No-op without {@link GitHub.warm}. */
+  /** W1-T154: the refresh interval defaults to the gateway TTL and requires GitHub.warm. */
   boardGithubRefreshMs?: number;
   /** Published off-thread board projection for the production status route; `pause`/`resume` shed its thread (W1-T9508). */
   boardSnapshotSource?: BoardSnapshotSource & { pause?(): Promise<boolean>; resume?(): void; setClientPresence?(present: boolean): void };
-  /** W1-T183: anomaly thresholds (ms) by {@link Phase} plus `default`; {@link renderShellHtml} embeds them for
-   *  client-side checks on NOW's `elapsedMs`/`phase` (W1-T155). */
+  /** W1-T183: client anomaly thresholds in ms by phase, with a default (W1-T155). */
   phaseElapsedThresholdsMs?: Record<string, number>;
   /** Forwarded to `createService` — one ledger line per auth decision/SSE lifecycle/handler error. */
   log?: ServiceOptions["log"];
@@ -464,22 +449,18 @@ export interface ServeDeps {
   /** W1-T4229: defaults to {@link assessGatewayCheckout} over {@link serveRepoDir}. */
   gatewayCheckout?: () => Promise<GatewayCheckoutAssessment>;
   staleExitSeams?: Pick<StaleCodeExitDeps, "scheduleRecheck" | "exit" | "drain">;
-  /** W1-T14986: supervisor IPC channel for serve's hook config (once promoted) and the listener's relayed
-   *  follow-ups. Absent, a supervised standby uses the process's own. */
+  /** W1-T14986: IPC for promoted hook config and relayed follow-ups. A standby can use its own channel. */
   generation?: { requestHandoff(detail: Record<string, unknown>): void; channel?: GenerationChannel };
   /** W1-T288: GET /v1/control/status liveness deps (panel-actions.ts). */
   controlStatus?: Omit<ControlStatusDeps, "root" | "ledgerPath">;
-  /** ACCOUNT strip deps (account-usage.ts). `ledgerPath` must stay the console's own, so governor posture and the
-   *  rest of the page read one ledger. */
+  /** Account usage and governor posture must read the console's ledger. */
   accountUsage?: Omit<AccountUsageDeps, "ledgerPath">;
-  /** Read-only provider-routing projection, rooted at `fleetControlRoot`; never give the console provider
-   *  credentials. */
+  /** Provider-routing reads use fleetControlRoot. Keep provider credentials out of the console. */
   providerRouting?: {
     now?: () => number;
     read?: (root: string, deps?: { now?: () => number }) => ProviderRoutingStatus;
   };
-  /** W1-T3718: the repair ladder's fleet state, spliced into `/v1/status` and
-   *  `/v1/daemon-health`. The real reader is rooted at `fleetControlRoot`; a test injects one. */
+  /** W1-T3718: repair ladder state for status and daemon-health defaults to the fleet root. */
   repairLadder?: { read?: (root: string, nowMs: number) => RepairLadderState };
   /** W1-T2858: the heartbeat's runtime-contract snapshot reader (shared state only); injectable for tests. */
   fleetRuntimeHealth?: { read?: (root: string, nowMs: number) => FleetRuntimeHealth };
@@ -490,8 +471,7 @@ export interface ServeDeps {
     store?: ProviderAuthSessionStore;
     env?: NodeJS.ProcessEnv;
   };
-  /** W1-T3352: process-owned analytics (streaming rotation-union reducer); state directory and telemetry sink stay
-   *  the console's own. */
+  /** W1-T3352: process-owned analytics use the console's state directory and telemetry sink. */
   analytics?: Omit<AnalyticsSnapshotCacheDeps, "stateDir" | "log">;
   /** Process-owned filesystem snapshots for the live analytics fields; never request-time readers. */
   liveAnalytics?: Omit<LiveAnalyticsSnapshotCacheOptions, "root">;
@@ -500,22 +480,17 @@ export interface ServeDeps {
   /** W1-T371: additive tailnet auth for `createService.identity` ({@link IdentityAuth} enforces both gates).
    *  Without `config.serve.identityCapability`, or on Tailscale failure, token auth applies. */
   identity?: ServiceOptions["identity"];
-  /** W1-T500: POST /v1/confirm and `enforceWriteTiers`'s HIGH check must share one store, or dispatch refuses fresh
-   *  nonces; {@link buildServeServer} resolves it once and threads it to both. */
+  /** W1-T500: nonce issuance and HIGH-tier enforcement must share the same store. */
   confirmNonces?: ConfirmNonceStore;
   /**
-   * W1-T945: GET /v1/peek root, default config.root, where W1-T942 writes `state/runs/<runId>.tail`. The default
-   * `isLive` never claims LIVE; serveCommand supplies the pid-checked `liveInflightRuns` predicate (design ii).
+   * W1-T945: peek defaults to the tail writer's root (config.root) and reports LIVE only with a liveness predicate.
+   * serveCommand supplies the pid-checked liveInflightRuns predicate.
    */
   peek?: { root?: string; isLive?: (runId: string) => boolean };
   /** W1-T2578: GET /v1/replay corpus; stateDir defaults to `dirname(deps.ledgerPath)`, as replayCommand derives it.
    *  Injectable to drive refused (`ok: false`) reads. */
   replay?: { stateDir?: string; resolveReplayLedgerLines?: (stateDir: string) => ReplayLedgerRead };
-  /**
-   * W1-T2660: GET /v1/self-measurement corpus; stateDir defaults to `dirname(deps.ledgerPath)`. `n` bounds newest
-   * measurement_cadence.ran rows ({@link latestMeasurementRows}); latest + previous need two per verb, so the
-   * default exceeds policy.yaml's `measurementCadence.maxPerDay: 4`.
-   */
+  /** W1-T2660: self-measurement reads beside the ledger. Keep enough rows for two per verb at maxPerDay=4. */
   selfMeasurement?: { stateDir?: string; n?: number; ledgerUnion?: (stateDir: string, pattern: RegExp) => LedgerUnionResult };
   /** W1-T4387: GET /v1/incidents; stateDir defaults to `dirname(deps.ledgerPath)`. */
   incidents?: Omit<IncidentsRouteInput, "stateDir"> & { stateDir?: string };
@@ -549,22 +524,18 @@ export interface ServeDeps {
   /** W1-T15282: `config.operatorGithubLogins`, the logins the fleet liveness DOWN alarm assigns; absent assigns nobody. */
   operatorGithubLogins?: readonly string[];
   /**
-   * W1-T2269: console-owned `startInstallationTokenRefresh` (github-app.ts), exchanging directly with GitHub so the
-   * console's lifetime never couples to the daemon's (design ii). Without GH_APP_ID/GH_APP_INSTALLATION_ID/
-   * GH_APP_PRIVATE_KEY_PATH (deploy/serve-container.sh's default): no timer or ledger row.
+   * W1-T2269: the console renews its own App token independently of the daemon (design ii).
+   * Without the GH_APP_* configuration, there is no timer or ledger row.
    */
   githubAppRefresh?: {
     start?: typeof startInstallationTokenRefresh;
     env?: NodeJS.ProcessEnv;
   };
   /**
-   * W1-T2568: signed POST /v1/hooks/github wake (github-event-wake.ts). SHIPS DARK (design vii): without
-   * config/secret the route refuses `webhook_not_configured` and writes no marker. serveCommand resolves the
-   * operator-mounted RMD_GITHUB_WEBHOOK_SECRET_FILE (this field never reads disk), supplies the repository (no
-   * default) and policy.yaml's dedupCapacity (default DEFAULT_GITHUB_EVENT_WAKE_DEDUP_CAPACITY).
+   * W1-T2568: absent configuration, the signed wake route returns webhook_not_configured and writes no marker.
+   * serveCommand supplies the mounted secret, explicit repository and policy dedup capacity.
    */
-  /** W1-T3956: the automation-trigger-v1 registry. Omitted, serve builds one journalled to
-   *  `ledgerPath` with no flow or trigger registered, so every start is refused by name. */
+  /** W1-T3956: omitted automation registry defaults to an empty registry journalled to ledgerPath. */
   automationTriggers?: AutomationTriggerRegistry;
   githubEventWake?: {
     secret?: string;
@@ -572,8 +543,7 @@ export interface ServeDeps {
     dedupCapacity?: number;
     semanticCheckMode?: GithubEventWakeSemanticMode;
     aggregateCheckNames?: readonly string[];
-    /** Serve's OWN operatorGithubLogins, so the operator's escalation reply wakes the sweep (isOwnerEscalationReply).
-     *  Never a boot-time read of the daemon's published list, read at decision time (W1-T15280). */
+    /** Serve's configured operator logins take precedence over the daemon's list read at decision time (W1-T15280). */
     operatorGithubLogins?: readonly string[];
     counters?: WakeCounters;
   };
@@ -607,8 +577,7 @@ export interface ServeDeps {
   hostServeEvidence?: HostServePublishOptions;
 }
 
-/** GitHub credential renewability, never the credential: secrets stay out of logs, ledger and disk (design iii), so
- *  this holds only github-app.ts's fixed ledger reason strings. */
+/** GitHub refresh state holds fixed reason strings. Keep credentials out of logs, ledger and disk (design iii). */
 export interface GithubCredentialState {
   /** In-process refresh armed; false means no App config and GH_TOKEN fixed for this process's
    *  lifetime. Report unrenewable credentials rather than presenting a working board. */
@@ -787,8 +756,7 @@ export function projectConsoleStatusResponse(
 }
 
 function fallbackStatusSnapshot(deps: BoardDeps, nowMs: number, staleness: ConsoleResponseStaleness): BoardSnapshot & { staleness: ConsoleResponseStaleness } {
-  // W1-T3925: `staleness.reason` is set only once `route.handler` has thrown (`refresh`'s `catch`). Absent, the read
-  // is merely running past budget, so labelling it "transport" would fabricate a cause (design note iv).
+  // W1-T3925: only a thrown handler sets staleness.reason. Exceeding the budget does not establish a cause.
   const unavailableReason: GhFailureReason = staleness.reason ? "transport" : "not_yet_collected";
   const tasks: BoardRow[] = deps.plan.tasks.map((task) => ({
     taskId: task.id,
@@ -827,8 +795,7 @@ function fallbackStatusSnapshot(deps: BoardDeps, nowMs: number, staleness: Conso
 function fallbackBodyForCachedRead(path: string, deps: ServeDeps, staleness: ConsoleResponseStaleness): unknown {
   const nowMs = systemClock.now();
   const modelApprovals = deps.modelApprovals ?? [];
-  // W1-T3718: a cold or stalled cache still reports the repair ladder -- it is one local file read,
-  // and a console that cannot reach GitHub is exactly when a stalled ladder must stay visible.
+  // W1-T3718: read the local repair ladder even when the upstream cache is cold or stalled.
   const repairLadder = (deps.repairLadder?.read ?? readRepairLadderState)(deps.fleetControlRoot, nowMs);
   switch (path) {
     case "/v1/status":
@@ -855,11 +822,7 @@ function fallbackBodyForCachedRead(path: string, deps: ServeDeps, staleness: Con
   }
 }
 
-/**
- * W1-T3718: splice the repair ladder's state into responses the operator already reads (`/v1/status`,
- * daemon-health): down, since when, how long; never a refusal count. On 2026-09-17 the fix rung could not spawn for
- * ~90 minutes and only one ledger row said so. A non-JSON or non-object body passes through untouched.
- */
+/** W1-T3718: status and daemon-health expose repair downtime. Pass non-object or invalid JSON through. */
 export function withRepairLadder(route: Route, read: (nowMs: number) => RepairLadderState): Route {
   return spliceJsonField(route, "repairLadder", read);
 }
@@ -913,10 +876,7 @@ export function withFleetRuntimeHealth(route: Route, read: (nowMs: number) => Fl
   return spliceJsonField(route, "fleetRuntimeHealth", read);
 }
 
-/**
- * W1-T5373: `GET /v1/status` gains `needsYou`, the decision count from the shared consumer, matching the badge and
- * now views. No composite is a named lower bound, never zero.
- */
+/** W1-T5373: status shares the badge and now decision count. A missing composite yields a named lower bound. */
 export function withStatusNeedsYou(route: Route, read: () => HumanGateProjection | undefined): Route {
   return spliceJsonField(route, "needsYou", () => {
     const projection = read();
@@ -988,10 +948,7 @@ export function consoleBlockingRequestPathViolations(routes: readonly Route[]): 
   return violations;
 }
 
-/**
- * W1-T14683: `/v1/status` without its reader's fields: `recap` (emptied here) and `sinceCheckpoint` are the only
- * per-token ones, and the reader's own read brings them. A non-JSON-object body is not shared.
- */
+/** W1-T14683: share only JSON objects. Each reader supplies its own recap and sinceCheckpoint. */
 export function statusBodyWithoutReader(body: string): string | undefined {
   let parsed: unknown;
   try {
@@ -1070,10 +1027,7 @@ export function boundConsoleReadRoutes(
   return routes.map((route) => invalidateSnapshotsOnWrite(legacyReadFromView(boundConsoleReadRoute(route, deps, budgetMs, { generation, store, log: deps.log, ...(instance ? { instance } : {}) }, memory), readModel, budgetMs), generation));
 }
 
-/**
- * Wrap a ledger `log` so `github_app.token_refresh_failed` / `token_refreshed` lines also update `state` IN PLACE;
- * {@link buildShellRoute} reads it fresh per request. Every line is forwarded unchanged.
- */
+/** Update credential state in place on refresh events. Forward every ledger row unchanged. */
 function trackGithubCredentialState(
   log: RefreshOptions["log"] | undefined,
 ): { state: GithubCredentialState; log: (step: string, extra?: Record<string, unknown>) => void } {
@@ -1092,16 +1046,12 @@ function trackGithubCredentialState(
   };
 }
 
-/** Matches {@link buildBatchedGithub}'s own default `ttlMs` (status.ts) — kept as one named
- *  constant here rather than a bare literal so the two stay visibly the same number. */
+/** Matches buildBatchedGithub's default TTL in status.ts. */
 export const DEFAULT_BOARD_PREWARM_MS = 15_000;
 
 /**
- * W1-T999: the board gateway's poll TTL, DERIVED FROM THE SWEEP DISTRIBUTION. At {@link buildBatchedGithub}'s bare
- * 15s default the always-on console asked ~10 times per sweep pass, and in one incident 423 of 423 board fetches
- * failed, retrying into a secondary rate limit it held open for two hours. Median sweep pass was 156_000 ms
- * (p90 17 min); 150_000 ms is just under the median, so the board is never more than one sweep behind.
- * `serveCommand` feeds it to both `ttlMs` and `ServeDeps.boardGithubRefreshMs`, keeping them one number.
+ * W1-T999: 15 s polling retried into a secondary rate limit. Use 150 s, just under the 156 s median sweep pass.
+ * serveCommand sets both the gateway TTL and board refresh cadence to this value.
  */
 export const DEFAULT_BOARD_POLL_TTL_MS = 150_000;
 
@@ -1183,10 +1133,7 @@ export function gatePrewarmOnClients(
   };
 
   /**
-   * A POLLING READER IS A VIEWER. The product console polls `GET /v1/status` and never opens the SSE stream, so
-   * `clients` stayed 0, nothing warmed and every request paid the cold walk on the main thread (measured 2026-09-16:
-   * /v1/status 66-80s, 39 minutes after boot; the same blind spot W1-T3610 fixed for the recycle gate). W1-T154
-   * still holds: no subscriber and no recent read means no prewarm.
+   * Polling status readers count as viewers (W1-T3610). W1-T154 still requires a subscriber or recent read.
    */
   const noteRead = (): void => {
     lastRead = clock.now();
@@ -1233,12 +1180,7 @@ export function serveRepoDir(): string {
 }
 /** What {@link resolveConsoleSha} reports when the sha genuinely cannot be resolved. */
 export const CONSOLE_SHA_UNKNOWN = "unknown";
-/**
- * The sha of the code this process LOADED, resolved once from the running module's directory (`import.meta.url`):
- * never from cwd, never re-read per request. tsx loads once and the console restart can be missed, so it can serve
- * days-old code over a current checkout; a request-time read would always look current. Mirrors the daemon's
- * `bootHeadSha` (src/run-task.ts), one level deeper. NEVER FATAL: any failure returns {@link CONSOLE_SHA_UNKNOWN}.
- */
+/** Resolve the boot SHA from the loaded module, never cwd. A failure returns CONSOLE_SHA_UNKNOWN. */
 export function resolveConsoleSha(
   exec: (dir: string) => string = (dir) =>
     execFileSync("git", ["-C", dir, "rev-parse", "HEAD"], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).toString(),
@@ -1250,20 +1192,12 @@ export function resolveConsoleSha(
     return CONSOLE_SHA_UNKNOWN;
   }
 }
-/**
- * W1-T2229: compare `bootSha` with a fresh {@link resolveConsoleSha} (design (i): a comparison, never a timer).
- * {@link CONSOLE_SHA_UNKNOWN} on either side reads as fresh, never drift, so a git failure cannot force an exit
- * (design (vi), including both sides unknown).
- */
+/** W1-T2229 (design i, vi): compare boot and current SHAs. An unknown SHA on either side reads as fresh. */
 export function isConsoleCodeStale(bootSha: string, currentSha: string): boolean {
   if (bootSha === CONSOLE_SHA_UNKNOWN || currentSha === CONSOLE_SHA_UNKNOWN) return false;
   return bootSha !== currentSha;
 }
-/**
- * Commits the running code is behind, the "how much" input to {@link consoleRecyclePatienceMs}. Local `rev-list`
- * only (the daemon already advances the checkout). NEVER FATAL: failure returns `undefined`, meaning maximum
- * patience, never a reason to interrupt an operator.
- */
+/** Use local rev-list for backlog. Failure returns undefined, which means maximum recycle patience. */
 export function resolveCommitsBehind(
   bootSha: string,
   exec: (dir: string, range: string) => string = (dir, range) =>
@@ -1293,18 +1227,10 @@ export const RECYCLE_PATIENCE_BASE_MS = 60 * 60_000;
 // Why: the 3h25m of stale service the edge-only trigger actually produced —
 // docs/forensics/serve.md#change-pressure-as-a-shrinking-budget
 /**
- * CHANGE PRESSURE AS A SHRINKING BUDGET, NOT A THRESHOLD. W1-T2229 exits only with zero SSE subscribers and no
- * in-flight write, never on a schedule, and a tab left open never produces that edge. So patience is zero with
- * nobody watching, else {@link RECYCLE_PATIENCE_BASE_MS} divided by the backlog (an hour at one commit, ~70s at
- * fifty); a recycle resets it. Pressure never buys an in-flight write ({@link gateStaleCodeExit} drains nothing);
- * it only decides whether to interrupt a READER, who reconnects. `undefined` commitsBehind is not pressure:
- * {@link Number.POSITIVE_INFINITY}.
+ * Recycle patience is zero without watchers. While watched, it shrinks with backlog and is infinite for an unknown backlog.
+ * W1-T2229 never interrupts an in-flight write. Only a reader can be interrupted.
  */
-/**
- * How much attention a read is still worth, halving every minute. Counting SSE subscribers misses the product
- * console, which POLLS /v1/status every 3s, so the daemon recycled under an operator (2026-09-15: an 86.5s boot
- * window, every surface "unavailable"). A HALF-LIFE, not a window, avoids a cliff; no reads is exactly zero.
- */
+/** A recent polling read counts as attention. A minute half-life avoids a cliff, and no reads means zero. */
 export const READ_ATTENTION_HALF_LIFE_MS = 60_000;
 
 export function readAttention(msSinceLastRead: number | undefined): number {
@@ -1317,8 +1243,7 @@ export function consoleRecyclePatienceMs(
   commitsBehind: number | undefined,
   msSinceLastRead?: number,
 ): number {
-  // ATTENTION, not subscription: an SSE client counts as one watcher, and a recent read counts
-  // as a fraction of one that decays. Both zero is the genuinely free moment.
+  // Add one watcher per SSE subscription and a decaying fraction for the latest poll.
   const attention = clients + readAttention(msSinceLastRead);
   if (attention <= 0) return RECYCLE_PATIENCE_FREE_MS;
   if (commitsBehind === undefined || commitsBehind <= 0) return Number.POSITIVE_INFINITY;
@@ -1349,8 +1274,7 @@ interface CheckoutAdvance {
   run: () => Promise<{ advanced: true } | { advanced: false; reason: string }>;
 }
 
-/** The entrypoint's sync_tree step (`git checkout --detach`), only from the sha the diff was read at
- *  and only on a clean tree. Anything else refuses, and the gate falls back to a handoff. */
+/** Fast-forward only a clean checkout still at the assessed SHA. Refusal falls back to a handoff. */
 async function advanceCheckout(git: (args: string[]) => string | Promise<string>, fromSha: string, toSha: string): Promise<{ advanced: true } | { advanced: false; reason: string }> {
   try {
     const head = (await git(["rev-parse", "HEAD"])).trim();
@@ -1439,8 +1363,7 @@ export async function assessGatewayCheckout(deps: GatewayCheckoutDeps): Promise<
   }
   if (fetchError !== undefined) return localState(`git fetch origin failed in ${deps.repoDir}: Error: ${fetchError}`);
 
-  // Capture the reads the policy needs, then replay them into it: the replay starts no child, a failed read stays an
-  // error, and the shared daemon freshness policy is unchanged.
+  // Replay the captured reads into the daemon freshness policy without spawning again or losing errors.
   const seen = new Map<string, { output: string } | { error: unknown }>();
   const capture = async (args: string[]): Promise<string | undefined> => {
     try {
@@ -1489,8 +1412,7 @@ export async function assessGatewayCheckout(deps: GatewayCheckoutDeps): Promise<
           if (!/^\d+$/.test(raw) || !Number.isSafeInteger(n)) throw new Error(`unparseable rev-list count: ${raw}`);
           return n;
         });
-  // A checkout or ref can move across awaits: never mix an old diff/count with a new identity or dirty tree. This
-  // pass publishes uncertainty; a later one can assess.
+  // Ref or checkout movement across awaits invalidates this assessment. A later pass can retry.
   const finalHead = await readOrUnknown(() => git(["rev-parse", "HEAD"]));
   const finalOrigin = await readOrUnknown(() => git(["rev-parse", "origin/main"]));
   const finalStatus = await readOrUnknown(() => git(["status", "--porcelain", "-uno"]));
@@ -1534,33 +1456,26 @@ export const SERVE_RESTART_DRAIN_BOUND_MS = 10_000;
  *  `daemonMemory.heapGrowingPercent`. False until the operator rules: the plumbing ships with an empty flag list. */
 const SERVE_CHILDREN_UNDER_GROWTH_POLICY = false;
 
-/** {@link gateStaleCodeExit}'s constructor deps — every side effect injectable, same discipline
- *  {@link gatePrewarmOnClients} already follows for this module's other refcount gate. */
+/** Injectable side effects for the stale-code gate. */
 export interface StaleCodeExitDeps {
-  /** The sha captured at boot — {@link ServeDeps.consoleSha} ?? {@link resolveConsoleSha}(),
-   *  resolved ONCE by the caller and handed in, never re-resolved by this gate. */
+  /** The caller captures the boot SHA once. */
   bootSha: string;
-  /** Re-resolve the CURRENT on-disk sha, fresh, uncached — defaults to {@link resolveConsoleSha}
-   *  itself (the identical primitive, called again). Injectable so a test never shells to git. */
+  /** Defaults to resolveConsoleSha and re-reads disk on each call. */
   resolveCurrentSha?: () => string;
-  /** Ends the process — defaults to `process.exit`. Injectable so a test observes the call
-   *  instead of the test runner actually dying under it. */
+  /** Injectable process.exit. */
   exit?: (code: number) => void;
   /** The backlog behind {@link bootSha} — defaults to {@link resolveCommitsBehind}. */
   resolveCommitsBehind?: (bootSha: string) => number | undefined;
-  /** Clock that patience is measured against: clock.ts's port, not a millis function (clock-signature-census
-   *  ratchets that shape). Defaults to {@link systemClock}. */
+  /** Patience uses the clock.ts port and defaults to systemClock. */
   clock?: Clock;
-  /** Starts the slow re-check while somebody is watching, and returns its stop function.
-   *  Injectable so a suite steps the cadence by hand rather than waiting on a real interval. */
+  /** Start a slow recheck cadence and return its stop hook. */
   scheduleRecheck?: (run: () => void, ms: number) => () => void;
   /** When a read-scoped request was last served, so a polling console counts as watched ({@link readAttention}).
    *  Absent: no read observed. */
   lastReadAt?: () => number | undefined;
   /** One ledger line naming the decision, mirroring {@link ServiceOptions.log}. */
   log?: (step: string, extra?: Record<string, unknown>) => void;
-  /** Synchronous cleanup immediately before the process exit. The analytics cache supplies its
-   * stop hook here because `process.exit` does not emit the HTTP server's `close` event. */
+  /** Stop the analytics cache before process.exit, which does not emit the server close event. */
   beforeExit?: () => void;
   /** W1-T4229: {@link assessGatewayCheckout}, run at each re-check. */
   assessCheckout?: () => Promise<GatewayCheckoutAssessment>;
@@ -1578,8 +1493,7 @@ export interface StaleCodeExitDeps {
   /** When this generation booted, the first anchor of {@link SERVE_HANDOFF_COALESCE_MS}; defaults to construction. */
   bootedAt?: number;
 }
-/** What {@link gateStaleCodeExit} hands back — a wrapper for the console's ONE SSE route and a
- *  wrapper for each HIGH-tier write route, both feeding the SAME internal decision. */
+/** SSE subscriptions and HIGH-tier writes feed the same stale-code decision. */
 export interface StaleCodeExitGate {
   /** Refcounts the console's SSE edges for this gate too, independently of {@link gatePrewarmOnClients}
    *  (rationale (4)). */
@@ -1708,8 +1622,7 @@ export function gateStaleCodeExit(deps: StaleCodeExitDeps): StaleCodeExitGate {
     });
   let clients = 0;
   let inFlightWrites = 0;
-  /** When the code FIRST read stale, so patience is measured from the change landing rather than
-   *  from whenever a re-check happened to notice it. Cleared if it somehow reads fresh again. */
+  /** Start patience at the first stale reading. Clear it when the checkout reads fresh. */
   let staleSince: number | undefined;
   let checkout: GatewayCheckoutAssessment | undefined;
   let exiting = false;
@@ -1902,8 +1815,7 @@ export function gateStaleCodeExit(deps: StaleCodeExitDeps): StaleCodeExitGate {
           clients += 1;
           let released = false;
           return () => {
-            // Same defensive latch gatePrewarmOnClients's own release carries — a double-release
-            // from service.ts must not underflow the count past whatever remains connected.
+            // A duplicate release must not undercount the remaining subscribers.
             if (released) return;
             released = true;
             unsubscribe();
@@ -1972,11 +1884,8 @@ export function buildVersionRoute(sha: string): Route {
 export type HostRegistryState = InstancesHostRegistryState;
 
 /**
- * W1-T4227: `GET /v1/registry`, the fleet as projects → repos → instances from
- * `.remudero/daemon-instances.yaml`. `projectRegistry` builds it from names and repos only, never a path, state or
- * credential dir, image or token; `source` names which registry answered (`"repo"`). A readable host copy with a
- * different instance set adds `drift: { hostOnly, repoOnly }`; an unreadable one is a `hostRegistry` note, never
- * an error. W1-T5056: while the `instances` view serves, its projection answers and no file is read.
+ * W1-T4227: registry projects names and repositories only. Host drift or unreadability is response metadata.
+ * W1-T5056: the instances view can supply the projection without a file read.
  */
 export type RegistryRouteInput = NonNullable<ServeDeps["registry"]> & { repoRegistryPath: string; readModel?: Pick<ViewBodySource, "body" | "switches" | "autoMode">;
   selectedRegistryObserver?: SelectedRegistryObserver; selectedRegistryTarget?: RegistryConsumerTarget };
@@ -2040,11 +1949,7 @@ const ONBOARDING_READINESS_REPO = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 export type OnboardingReadinessRouteInput = NonNullable<ServeDeps["onboardingReadiness"]> & { repoRegistryPath: string; selectedRegistryObserver?: SelectedRegistryObserver };
 
-/**
- * W1-T4264: `GET /v1/onboarding/readiness?repo=<owner/name>`, the checks of `onboarding-readiness.ts`, header-only
- * auth. `already-onboarded` reads the `GET /v1/registry` registry; unreadable makes that ONE check `unknown`,
- * never a 503 or a pass.
- */
+/** W1-T4264: readiness shares the registry route's source. An unreadable registry makes already-onboarded unknown. */
 export function buildOnboardingReadinessRoute(deps: OnboardingReadinessRouteInput): Route {
   const selected = deps.selectedRegistryObserver ?? createSelectedRegistryObserver(deps.selectedRegistryObservation);
   const readText = deps.readText ?? ((path: string) => fsPromises.readFile(path, "utf8"));
@@ -2114,8 +2019,7 @@ export function buildOnboardingReadinessRoute(deps: OnboardingReadinessRouteInpu
  * request and a later refresh serves the next.
  * Returns `[]`, not `undefined`, so callers spread it and built-in auth order is unchanged.
  */
-/** W1-T996: the two Access values off `loadConfig()`, tolerantly: an unreadable config composes no provider and
- *  never throws on boot. */
+/** W1-T996: unreadable configuration leaves Access unconfigured at boot. */
 function accessConfig(): { accessTeamDomain?: string; accessAudience?: string } {
   try {
     const config = loadConfig();
@@ -2245,10 +2149,7 @@ function factsDigest(facts: NewPathApprovalFacts): string {
   return createHash("sha256").update(JSON.stringify(facts)).digest("hex");
 }
 
-/**
- * The opt-in issuer serve mounts: drafts are parsed here, previews held in memory tied to the verified operator,
- * and only a HIGH-tier confirmation creates active state. The audit is evidence; boot never restores from it.
- */
+/** Previews belong to the verified operator. Only HIGH confirmation activates them, and boot never restores them from audit. */
 export function makeNewPathApprovalIssuerRoutes(input: {
   binding?: NewPathApprovalIssuerBinding;
   repository?: string;
@@ -2457,10 +2358,7 @@ export function makeNewPathApprovalIssuerRoutes(input: {
   return [previewRoute, confirmRoute, resolveRoute, revokeRoute];
 }
 
-/**
- * W1-T4244: compose the operator-session provider, or nothing: no config, issuer, allowed origin or operator means
- * no provider, said at boot rather than found as a 403. Keys are fetched on the first request carrying a session.
- */
+/** W1-T4244: log missing session configuration at boot. The first request with a session triggers key discovery. */
 export function operatorSessionProvider(
   config: OperatorIdentityConfig | undefined,
   io: { fetchImpl?: typeof fetch; clock?: Clock; log?: (step: string, extra?: Record<string, unknown>) => void } = {},
@@ -2491,23 +2389,17 @@ export function accessIdentityProviders(opts: {
   const audience = opts.audience?.trim();
   if (!teamDomain || !audience) return [];
   const keys = (opts.makeKeyCache ?? createCloudflareAccessKeyCache)(teamDomain, opts.fetchImpl ?? fetch, opts.log);
-  // Off the request path: started once, re-armed by the cache on a miss, never awaited. `scheduleRefresh` is optional
-  // on the interface (the default cache supplies it).
+  // A key miss re-arms refresh off the request path.
   keys.scheduleRefresh?.();
   return [cloudflareAccessIdentityProvider({ teamDomain, audience, keys, now: opts.now, log: opts.log })];
 }
 
-/**
- * W1-T945: the run-id shape `readWorkerTail` (run-task.ts) validates before building a path, duplicated because lib
- * never imports the CLI entrypoint (design note vi). Letters, digits, `-`, `_` only, so no id can escape
- * `state/runs/`.
- */
+/** W1-T945 (design vi): mirror run-task.ts validation without importing the CLI. IDs must stay within state/runs. */
 const PEEK_RUN_ID_SHAPE = /^[A-Za-z0-9][A-Za-z0-9_-]{0,254}$/;
 function isValidPeekRunId(id: string): boolean {
   return PEEK_RUN_ID_SHAPE.test(id);
 }
-/** Mirrors run-task.ts's `WORKER_TAIL_MAX_LINES`/`_BYTES` (see {@link PEEK_RUN_ID_SHAPE}); caps the response in both
- *  dimensions whatever `?lines=` asks (design note v). */
+/** Cap both lines and bytes, mirroring the CLI's worker-tail bounds (design v). */
 const PEEK_MAX_LINES = 500;
 const PEEK_MAX_BYTES = 64 * 1024;
 const PEEK_DEFAULT_LINES = 50;
@@ -2728,20 +2620,13 @@ export function buildPeekRoute(deps: { root: string; isLive: (runId: string) => 
   };
 }
 /**
- * `GET /v1/replay?since=<iso>&until=<iso>[&task=<id>][&step=<prefix>]` (W1-T2578): the incident timeline over
- * `rmd replay` (ledger-replay.ts, W1-T2296). It reads the same union ({@link resolveReplayLedgerLines}) and calls
- * {@link buildReplay}, never re-filtering or re-deriving a row (design i, iv). `since`/`until` are required, as in
- * `replayCommand`. Header-only auth, NEVER `allowQueryToken` (a pasted URL leaks the bearer). A partial corpus
- * (`ok: false`) renders the refusal, never a shorter story (iv).
+ * W1-T2578: replay shares the CLI's ledger union, filters and required times (W1-T2296).
+ * Bearer auth stays header-only. A partial corpus returns the same refusal as the CLI (design iv).
  */
 function escapeReplayHtml(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
-/**
- * The panel body as a server-rendered HTML fragment, escaped here once. FORMATS, NEVER RE-DERIVES (design iv):
- * `narration` is opaque, split only on "\n" (summary line, then rows) and escaped into list items. DETERMINISTIC
- * (design ii): each `ts` passes through unchanged, no client clock.
- */
+/** Escape narration once as HTML. Preserve its line breaks and timestamps (design ii, iv). */
 export function renderReplayPanelHtml(narration: string): string {
   const [summary, ...rows] = narration.split("\n");
   const items = rows.map((row) => `<li class="replay-row">${escapeReplayHtml(row)}</li>`).join("");
@@ -2761,11 +2646,9 @@ export function renderReplayRefusalHtml(reason: string): string {
   );
 }
 export interface ReplayRouteDeps {
-  /** The ledger STATE DIR {@link resolveReplayLedgerLines} reads the archive∪live union under —
-   *  the SAME directory `rmd replay`'s own CLI wiring resolves, never a second derivation. */
+  /** Use the same ledger directory as rmd replay. */
   stateDir: string;
-  /** Injectable so a test drives the resolved-lines and refused (`ok: false`) paths without a
-   *  real state dir — same seam `replayCommand`'s own `opts.resolveReplayLedgerLines` uses. */
+  /** Replay reader seam for complete and refused reads. */
   resolveReplayLedgerLines?: (stateDir: string) => ReplayLedgerRead;
 }
 export function buildReplayRoute(deps: ReplayRouteDeps): Route {
@@ -2795,8 +2678,7 @@ export function buildReplayRoute(deps: ReplayRouteDeps): Route {
   };
 }
 
-/** {@link buildSelfMeasurementRoute}'s deps — see the `ServeDeps.selfMeasurement` field this
- *  route's production wiring reads from for what each one defaults to. */
+/** Production defaults are documented on ServeDeps.selfMeasurement. */
 export interface SelfMeasurementRouteDeps {
   stateDir: string;
   n?: number;
@@ -2937,10 +2819,7 @@ function pilotEvalCardInput(stateDir: string, files: readonly TrialFile[]): Eval
   return evidence ? { ok: true, value: { trial, evidence } } : { ok: false, reason: "pilot-report-has-no-card-evidence" };
 }
 
-/**
- * W1-T4643: the eval-card projection's trial source: `trialId` or the newest trial, with exactly what that trial's
- * module built its card from. Unknown, unreadable or malformed is undefined (the route's empty card).
- */
+/** W1-T4643: use the trial evidence behind its card. Unknown, unreadable or malformed trials produce an empty card. */
 export function readEvalCardInput(stateDir: string, trialId: string | undefined): EvalCardInput | undefined {
   const listed = listTrialFiles(stateDir);
   if (!listed.ok) return undefined;
@@ -2987,11 +2866,9 @@ function assembleServeRoutes(
   const viewEvents = createViewEvents({ names: [...READ_MODEL_VIEWS.map((view) => view.name), NOW_VIEW_NAME, INSTANCES_VIEW_NAME, INBOX_VIEW_NAME, FEEDBACK_VIEW_NAME, NEEDS_YOU_VIEW_NAME, WORKSTREAMS_VIEW_NAME, ACTIONS_VIEW_NAME, HOST_VIEW_NAME, AGENT_VIEW_NAME, INCIDENTS_VIEW_NAME, TASK_VIEW_NAME, CODE_HEALTH_VIEW_NAME, INBOX_THREAD_VIEW_NAME, INBOX_THREADS_VIEW_NAME, CHANGES_VIEW_NAME],
     servedByDefault: VIEWS_SERVED_BY_DEFAULT,
     ...(readModel ? { readModel } : {}), every: deps.readModel?.every, log: deps.log, onSubscribers: (change, n, reason) => routeReads.stream("views", change, n, reason) });
-  // Captured ONCE (this function runs once per process); the shell and GET /v1/version close over it.
-  // See resolveConsoleSha for why not per request.
+  // Capture the loaded SHA once for the shell and version route.
   const consoleSha = deps.consoleSha ?? resolveConsoleSha();
-  // W1-T2269: armed once, as consoleSha. Without GH_APP_* env (default) `armed: false` and nothing changes. It talks to
-  // GitHub, never the daemon (design ii), so the console starts and serves when the daemon is absent.
+  // W1-T2269: App refresh talks directly to GitHub, so serve can start without the daemon.
   const githubCredential = trackGithubCredentialState(deps.log);
   const startGithubAppRefresh = deps.githubAppRefresh?.start ?? startInstallationTokenRefresh;
   const githubAppRefresh = startGithubAppRefresh({
@@ -2999,8 +2876,7 @@ function assembleServeRoutes(
     env: deps.githubAppRefresh?.env,
   });
   githubCredential.state.armed = githubAppRefresh.armed;
-  // W1-T12950: serve reads with the same token, so it reads within its share. A refused read stands down
-  // at once (no wait), so a console request never waits for the hourly reset.
+  // W1-T12950: share the token budget and return immediately on refusal.
   startProcessInstallationBudget({
     role: "serve", env: deps.githubAppRefresh?.env ?? process.env, maxWaitMs: 0,
     readRegistry: () => daemonInstallationRegistry(deps.questionsRoot), log: deps.log ?? (() => {}),
@@ -3038,8 +2914,7 @@ function assembleServeRoutes(
   };
   const questionDeps: PanelActionDeps = { root: deps.questionsRoot, ledgerPath: deps.ledgerPath, issues: deps.issues };
   const linkRefusals = createLinkRefusalRollup({ ledgerPath: deps.ledgerPath, clock: systemClock });
-  // W1-T288: the SAME fleetControlDeps root/ledgerPath, plus the (optional, injectable)
-  // liveness-verdict deps -- never a second root, never a second ledger read primitive.
+  // W1-T288: control status shares the fleet-control root, ledger and read primitive.
   const controlStatusDeps: ControlStatusDeps = { ...fleetControlDeps, ...deps.controlStatus };
   // panel-graph's GET /v1/inbox reads config.root/state, so use fleetControlRoot, not a third path. W1-T193: `ratify`
   // defaults to a real ratifyCliGateway; without the CLI's owned gateway product planning is explicitly unavailable.
@@ -3051,8 +2926,7 @@ function assembleServeRoutes(
     logProjection: deps.log,
     ...(projectionWorker ? { projectFeedback: (input: FeedbackProjectionInput) => projectionWorker.feedback(input) } : {}),
   };
-  // W1-T5886: panel routes and the inbox view's legacy side share ONE deps object: the classification memo is keyed
-  // by it, and a copy answered "not classified yet". W1-T5897: under the slow lane no inbox read classifies here.
+  // W1-T5886: panel and legacy inbox routes must share the deps object that keys the memo. W1-T5897 moves slow reads off-thread.
   const coreInbox = deps.readModel?.slowLane?.inbox;
   const readConsolePlan = (): PlanSourceHolder["plan"] => {
     const catalog = serveBoardCatalogs(deps.board);
@@ -3060,12 +2934,10 @@ function assembleServeRoutes(
   };
   const panelReadDeps: PanelGraphDeps = { ...panelGraphDeps, readPlanSnapshot: () => deps.board.plan, readPlanSource: () => deps.board.planSource,
     ...(coreInbox ? { inboxFromSlowLane: true, inboxBuildOffLoop: true, inboxAuditScope: panelGraphDeps.inboxAuditScope ?? { instance: CORE_INSTANCE, repository: coreInbox.repository } } : {}) };
-  // W1-T13692: the boot read and its lanes are built in place, before any request, so a generation starts from the file
-  // on disk; every later change to it is built on the inbox build worker while reads answer from this one.
+  // W1-T13692: load the initial inbox lanes before serving. The inbox build worker prepares later revisions.
   if (coreInbox) readSlowLaneInbox(panelReadDeps, { inPlace: true })?.lanes();
   const lastSeen = deps.lastSeen ?? createLastSeenStore(lastSeenPath(deps.fleetControlRoot));
-  // W1-T500: the SAME instance `createService`'s dispatch consults (ServeDeps.confirmNonces); a direct caller that
-  // omits it gets real nonces that no dispatch consumes.
+  // W1-T500: the store must be shared with service dispatch for issued nonces to work.
   const confirmNonces = deps.confirmNonces ?? createConfirmNonceStore();
   const daemonHealthDeps: DaemonHealthDeps = {
     ledgerPath: deps.ledgerPath,
@@ -3076,8 +2948,7 @@ function assembleServeRoutes(
     defaultPollIntervalMs: deps.daemonHealth?.defaultPollIntervalMs,
     gatewayCheckout: deps.daemonHealth?.gatewayCheckout,
   };
-  // W1-T333: `root` defaults to fleetControlRoot, as daemonHealthDeps.diskPath does. W1-T997: `accountFilePath` is
-  // resolved here ({@link resolveAccountFilePath}); with no override it stays `readAccountUsageFile`'s default.
+  // W1-T333: account usage shares the health root. W1-T997: the reader owns the default account file.
   const accountUsageDeps: AccountUsageDeps = {
     ...deps.accountUsage,
     ledgerPath: deps.ledgerPath,
@@ -3090,8 +2961,7 @@ function assembleServeRoutes(
     profiles: deps.providerAuth?.profiles ?? readProviderAuthProfiles(deps.providerAuth?.env),
     resolveClaudeBin: (profile) => profile.claudeBin ?? resolveClaudeExecutable(claudeExecutableCache),
   });
-  // Personal context governance, mounted with the operator-agent routes: metadata-only inventory; raw private content
-  // is never serialized to the browser.
+  // Browser inventory exposes context metadata only.
   const goalBoardCache = createBoardSnapshotCache();
   // W1-T5355: the cache exposes only `get`, which builds; the holder sizes the snapshot it last returned.
   let goalBoard: BoardSnapshot | undefined;
@@ -3109,11 +2979,9 @@ function assembleServeRoutes(
     },
   });
   prewarmOperatorAgentReads(deps.ledgerPath).catch((e) => deps.log?.("serve.operator_agent_prewarm_failed", { reason: String((e as Error)?.message ?? e) }));
-  // W1-T3893: self-service inventory/forget/revoke/export over the same context-governance engine and ledger, so a
-  // forget is one durable receipt. No raw private content: export returns a bounded, secret-scrubbed preview.
+  // W1-T3893: one shared governance receipt per forget. Export returns a bounded, secret-scrubbed preview.
   const contextControlsRoutes = buildContextControlsRoutes({ ledgerPath: deps.ledgerPath });
-  // W1-T3956: one named-start registry per process, journalled to the SAME daemon ledger. Manual
-  // starts enter over HTTP; the schedule and verified-webhook adapters submit through this call too.
+  // W1-T3956: one ledger-backed registry accepts HTTP, scheduled and verified webhook starts.
   const automationTriggers = deps.automationTriggers ?? createAutomationTriggerRegistry({ journal: automationTriggerLedgerJournal(deps.ledgerPath) });
   const automationTriggerRoutes = buildAutomationTriggerRoutes({ registry: automationTriggers, submit: (request) => submitAutomationTrigger(automationTriggers, request) });
   // One history per `rmd serve` process, never a module singleton; a throw logs `github.wake.check_run_callback_failed`.
@@ -3177,13 +3045,11 @@ function assembleServeRoutes(
     ...buildProductRepositoryRoutes({ root: deps.fleetControlRoot, installRoot: serveRepoDir() }),
     ...buildProductDeploymentRoutes({ root: deps.fleetControlRoot }),
     ...buildProductEvaluationRoutes({ root: deps.fleetControlRoot }),
-    // W1-T10615: the kick marker lands under the target's OWN daemon root, resolved through the same
-    // registry, state base and core instance this serve's instance gateway mounts.
+    // W1-T10615: resolve the kick marker under the target daemon's root through the instance gateway.
     ...buildProductBuildRoutes({ root: deps.fleetControlRoot, repoRoot: deps.panelGraph.root, instances: {
       registryPath: deps.registry?.repoRegistryPath ?? deps.instances?.registryPath ?? daemonInstanceRegistryPath(deps.questionsRoot),
       stateBase: deps.instances?.stateBase, coreInstance: deps.instances?.coreInstance, readText: deps.instances?.readText } }),
-    // W1-T10823: the plan proposal hands off through the SAME maintained gateway this serve's inbox actions use, and reads
-    // the SAME core ledger that gateway's `ratify.cli_*` rows land in.
+    // W1-T10823: reuse the inbox action gateway and its core ledger for the proposal handoff.
     ...buildProductCaseRoutes({ root: deps.fleetControlRoot, repoRoot: deps.panelGraph.root, planGateway: panelGraphDeps.ratify, planLedgerPath: deps.ledgerPath, instances: {
       registryPath: deps.registry?.repoRegistryPath ?? deps.instances?.registryPath ?? daemonInstanceRegistryPath(deps.questionsRoot),
       stateBase: deps.instances?.stateBase, coreInstance: deps.instances?.coreInstance, readText: deps.instances?.readText } }),
@@ -3233,13 +3099,11 @@ function assembleServeRoutes(
     buildAnswerQuestionRoute(questionDeps),
     buildApproveManualRoute(fleetControlDeps),
     buildEscalationMarkHandledRoute(fleetControlDeps),
-    // W1-T2496: the prose-reply route, mounted so it is never declared but unreachable. W1-T4088: an escalation with a
-    // thread accepts a reply; one without is refused, never filed unattached.
+    // W1-T2496 mounts prose replies. W1-T4088 requires an existing escalation thread.
     buildEscalationConversationRoute(readEscalationConversation),
     buildEscalationConversationIndexRoute(readEscalationIndex),
     buildEscalationReplyRoute(fleetControlDeps),
-    // W1-T2696: the ping's answer links, selfAuthenticated (the phone has no bearer token; each handler verifies the
-    // link signature). The GET is side-effect-free because iMessage previews URLs, which would burn links.
+    // W1-T2696: signed answer links need no bearer. GET must never consume a link because iMessage previews it.
     ...escalationLinkRoutes(fleetControlDeps, deps.fleetControlRoot, linkRefusals),
     // W1-T164: operator guidance notes — console-editable, provenance-stamped, task-scoped.
     // The explicit store is shared across code generations and bound to the serving repository.
@@ -3253,12 +3117,9 @@ function assembleServeRoutes(
     buildPrActionRoute(fleetControlDeps),
     // W1-T2719: existing durable refusal, exposed without any merge/lifecycle primitive.
     buildMergeHoldRoute(fleetControlDeps),
-    // W1-T141's one-tap rundown verdict: it was declared and tested but not mounted, so POST /v1/drain/feedback 404'd
-    // and no `operator_feedback` was ever ledgered; `assertDeclaredRoutesAreMounted`
-    // (test/route-registration.test.ts) now catches this. Uses only `ledgerPath`, so it cannot be misrooted.
+    // W1-T141: assertDeclaredRoutesAreMounted in test/route-registration.test.ts catches a missing rundown feedback route.
     buildDrainFeedbackRoute(fleetControlDeps),
-    // Operator-agent proposals, settings and experiment observations share the daemon ledger; mounting experiments
-    // here keeps a durable baseline and rollback path behind every approval.
+    // Experiments share the daemon ledger, which holds the baseline and rollback evidence for approval.
     ...operatorAgentRoutes,
     buildOperatorAgentAnswerRoute(() => ({
       repository: deps.githubEventWake?.repository,
@@ -3272,21 +3133,15 @@ function assembleServeRoutes(
     ...contextControlsRoutes,
     ...automationTriggerRoutes,
     ...buildPanelGraphRoutes(panelReadDeps, panelReadDeps.readPlanSnapshot),
-    // W1-T284: the skills-panel button set (had 404'd unmounted). `.remudero/skills/` is under repo root, so
-    // `questionsRoot`, as buildAddOperatorNoteRoute uses.
+    // W1-T284: .remudero/skills lives under questionsRoot, shared with the operator note route.
     ...buildPanelSkillsRoutes({ root: deps.questionsRoot }),
-    // The write half (POST /v1/skills/run, also once unmounted). IT DOES NOT SPAWN: only `{ skill: "plan", mode:
-    // "clarify" }` is wired (else 400), a synchronous filesystem+ledger op, no worker or spend. `panelGraphDeps` is
-    // passed whole so skills and grill share POST /v1/feedback/decision's roots and the grill moves into the
-    // `inboxRoot` landing queue the sweep lands (W1-T5525, W1-T5628), leaving no copy.
+    // POST /v1/skills/run only accepts plan/clarify, which never spawns or spends. Share the grill landing root (W1-T5525, W1-T5628).
     ...buildPanelSkillRunRoutes(panelGraphDeps),
     buildTaskCardRoute(deps.board),
-    // W1-T3352: synchronous read of process-owned state. The server assembly owns refresh and
-    // cancellation; this route receives no ledger path or reader capability.
+    // W1-T3352: serve owns refresh and cancellation. The analytics route reads memory without a ledger reader.
     buildAnalyticsRoute({ dailyReviewStateDir: dirname(deps.ledgerPath), currentSnapshot: currentAnalyticsSnapshot, currentLiveMetrics: deps.liveMetrics, mountsRoot: deps.questionsRoot,
       currentEvalCardInput: (trialId) => readEvalCardInput(dirname(deps.ledgerPath), trialId) }),
-    // W1-T4563: `/` no longer serves a console -- app.remudero.com is the console (DECISIONS
-    // 2026-09-16 and 2026-09-26). It says what this surface is and where to go instead.
+    // W1-T4563: / points to app.remudero.com (DECISIONS 2026-09-16 and 2026-09-26).
     buildGatewayIndexRoute(),
     buildVersionRoute(consoleSha),
     buildRouteReadsRoute(routeReads),
@@ -3318,13 +3173,9 @@ function assembleServeRoutes(
       n: deps.selfMeasurement?.n,
       ledgerUnion: deps.selfMeasurement?.ledgerUnion,
     }),
-    // W1-T500: the nonce-issuance route (service.ts, W1-T404), without which every HIGH-tier write fails
-    // `confirm_nonce_required`. `scope: "write"` needs a tier for `assertWriteTiersComplete`, and
-    // makeConfirmNonceRoute declares none, so LOW: a nonce alone grants nothing.
+    // W1-T500 (service.ts, W1-T404): nonce issuance is LOW. The nonce alone grants nothing.
     { ...makeConfirmNonceRoute(confirmNonces), tier: "low" as const },
-    // W1-T2568: signed GitHub-event wake (github-event-wake.ts). Mounted even without a secret, so a probe gets a
-    // `webhook_not_configured` 503, not a 404 (design vii). `markerPath` is always under `fleetControlRoot`, the
-    // directory daemonCommand's `wireSweepWakeToDaemon` watches.
+    // W1-T2568 (design vii): mount even without a secret for the typed 503. The daemon watches fleetControlRoot.
     createGitHubEventWakeHandler({
       secret: deps.githubEventWake?.secret,
       repository: deps.githubEventWake?.repository ?? "",
@@ -3419,8 +3270,7 @@ export const INCIDENT_INVARIANTS_INTERVAL_MS = 60_000;
  */
 export const INCIDENT_INVARIANTS_TAIL_RETAIN_MS = 2 * INCIDENT_LONGEST_WINDOW_MS;
 
-/** The sampling resolution of serve's `runtime.loop_lag` histogram: the timer whose lateness it records, and so
- *  the cadence serve's loop is expected to turn at. W1-T10074: the loop-stall profiler's interval is this number. */
+/** Histogram timer resolution, also used by W1-T10074's loop-stall profiler. */
 export const SERVE_LOOP_LAG_RESOLUTION_MS = 20;
 
 /** W1-T10074: serve's loop-stall profiler rows, written beside `runtime.loop_lag` under serve's own prefix. */
@@ -3430,20 +3280,15 @@ export const SERVE_LOOP_STALL_STEPS: LoopStallSteps = {
 };
 
 /**
- * Serve's minute tick: `runtime.loop_lag`, then each invariant finding over the tailed ledger.
- * W1-T10074: serve's loop stalled 5-22 s nearly every minute with nothing naming the cause, so each lag reading
- * feeds the daemon's loop-stall profiler (W1-T7746), writing `runtime.loop_stall_profile`. Its bound is the daemon's
- * formula (loopStallBoundMs) with the lag histogram's resolution as interval (a minute interval would exceed every
- * stall) and each lag a minute's p99. A profiler failure writes `runtime.loop_stall_profile_failed` and disables it
- * for the boot.
+ * W1-T10074: feed each minute's p99 lag to the daemon profiler (W1-T7746) using the histogram timer resolution.
+ * A failed profiler reports runtime.loop_stall_profile_failed and stays disabled for this boot.
  */
 export function startIncidentInvariantsMonitor(
   ledgerPath: string,
   deps: NonNullable<ServeDeps["incidentInvariants"]> & { log?: ServiceOptions["log"] } = {},
 ): (() => void) & { stallProfiler: LoopStallProfiler } {
   const readLedger = deps.readLedger;
-  // W1-T13828: the tail parses and holds only the lines some rule reads. It keeps its window across a rotation, which
-  // archives most of those rows: the rules look back minutes to hours, and a busy file rotates every few minutes.
+  // W1-T13828: keep only rows read by a rule, retaining its window across rotation.
   const liveRows = readLedger ? () => readLedger(ledgerPath)
     : createLiveLedgerTail(ledgerPath, INCIDENT_INVARIANTS_TAIL_RETAIN_MS, { keepLine: INCIDENT_INPUT_LINE, keepAcrossRotation: true });
   const writeLedger = deps.writeLedger ?? appendLedger;
@@ -3476,8 +3321,7 @@ export function startIncidentInvariantsMonitor(
     writeLedger(ledgerPath, loopStallLedgerLine(step, fields, deliveredAtMs));
   };
 
-  // A watchdog callback can land on either side of its sample's tick. Settle after one more tick
-  // so all plausible candidates can compete. Multiple matches leave the maximum unattributed.
+  // Allow callbacks on either side of the tick. Multiple matches leave the maximum unattributed.
   const flushProfiles = (settled: StallSample | undefined, nowMs?: number): void => {
     const candidates = settled ? pending.filter((profile) => fitsSample(settled, profile)) : [];
     const linked = candidates.length === 1 ? candidates[0] : undefined;
@@ -3511,8 +3355,7 @@ export function startIncidentInvariantsMonitor(
     }
   };
 
-  // W1-T10074's guarantee, kept for the deferred write: a profile row that cannot be written ends profiling for the
-  // boot and says why, and never interrupts the tick, as the watchdog callback's disable() did before.
+  // W1-T10074: a failed deferred profile write disables profiling for this boot without interrupting the tick.
   const flushOrDisable = (settled: StallSample | undefined, nowMs: number): void => {
     try {
       flushProfiles(settled, nowMs);
@@ -3537,6 +3380,7 @@ export function startIncidentInvariantsMonitor(
       const stalled = lag !== undefined && lag.maxMs > LOOP_LAG_MAX_STALL_BOUND_MS;
       if (lag) {
         // Include the long stall in this evaluation even if appending advances the clock.
+        // eventLoopLagLedgerLine writes "runtime.loop_stall_profile" for the incident census.
         writeLedger(ledgerPath, eventLoopLagLedgerLine(lag, nowMs), stalled ? { clock: fixedClock(nowMs) } : undefined);
         // Never throws: the profiler turns its own start, heartbeat and watchdog failures into its failure row.
         stallProfiler.observe({ lagMs: lag.p99Ms, intervalMs: SERVE_LOOP_LAG_RESOLUTION_MS }, stallLog);
@@ -3587,9 +3431,8 @@ function assembleServeServer(deps: ServeDeps): ServeServerAssembly {
 }
 
 /**
- * Build, without `.listen()`, the full `rmd serve` server, every route wired. `deps.board.github` is refreshed with
- * no viewer, paced by quota headroom (github-refresh-pacer.ts; 2026-09-30 ruling amending W1-T154); a gateway whose
- * warm is not off-loop keeps {@link gatePrewarmOnClients}'s gate. Both stop on `close`.
+ * Build the server without listening. Pace no-viewer refresh by quota (2026-09-30 ruling amending W1-T154).
+ * Blocking warm still needs the client gate. Close stops both.
  */
 function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): ServeServerAssembly {
   // The CLI supplies this property only after loadConfig succeeds, including an absent optional list.
@@ -3608,8 +3451,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
   const walk = { refresh: () => github.warm?.(), telemetry: () => github.warmTelemetry?.(), targetFreshnessMs: refreshMs, log: deps.log };
   const keepWarm = github.warmsOffLoop?.() ? createGithubKeepWarm(walk) : undefined;
   const prewarm = keepWarm ? keepWarm.gate(statusStream) : gatePrewarmOnClients(statusStream, github, refreshMs);
-  // W1-T500: resolved once and threaded to both `buildServeRoutes` (issuing) and `createService` (the HIGH-tier check
-  // consuming); separate defaults would issue nonces dispatch never sees.
+  // W1-T500: resolve the nonce store once for both issuance and the HIGH-tier dispatch check.
   const confirmNonces = deps.confirmNonces ?? createConfirmNonceStore();
   const analyticsCache = createAnalyticsSnapshotCache({
     // W1-T13685: the fold, its snapshot and the checkpoint write run on the analytics worker, not this request loop.
@@ -3623,8 +3465,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     ...deps.liveAnalytics,
     root: deps.fleetControlRoot,
   });
-  // W1-T2229: resolved once, so `GET /v1/version` and the shell chip report the exact sha
-  // {@link gateStaleCodeExit} compares against.
+  // W1-T2229: version, shell and recycle gate share the boot SHA.
   const consoleSha = deps.consoleSha ?? resolveConsoleSha();
   // When a reader was last served: makes a polling console visible to the recycle gate ({@link readAttention}).
   let lastReadAt: number | undefined;
@@ -3639,9 +3480,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     clock: systemClock,
     write: (window) => deps.log?.("github.wake.summary", { ...wakeSummaryRow(wakeCounters, window) }),
   });
-  // W1-T14881: GitHub's log of each webhook delivery serve answered, when it takes webhooks. W1-T14967: the App's own
-  // webhook log, read with an App JWT. W1-T14979: only one process POSTs redeliveries, so a supervised generation
-  // starts it on 'listening' (promotion), never as a standby.
+  // W1-T14881 and W1-T14967: read the App webhook delivery log with its JWT. Start redelivery only on promotion (W1-T14979).
   let stopDeliveryLog: () => void = () => {};
   const startDeliveryLog = (): void => {
     stopDeliveryLog = startGithubDeliveryLogPass({ stateDir: join(deps.fleetControlRoot, "state"), log: (step, fields) => deps.log?.(step, fields) });
@@ -3700,8 +3539,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     ...(deps.generation ? { requestHandoff: (detail: Record<string, unknown>) => deps.generation?.requestHandoff(detail), serveOnlyAdvance: serveOnlyAdvanceIn(serveRepoDir()) } : {}),
     ...deps.staleExitSeams,
   });
-  // The clock port (clock-signature-census), and `gateStaleCodeExit`'s own default, so stamp and decision agree.
-  // One stamp, two consumers: recycle patience (W1-T3610) and the prewarm gate above.
+  // Share the clock and read stamp between recycle patience (W1-T3610) and prewarm.
   const stampRead = (route: Route): Route =>
     stampReadWith(route, (req) => {
       lastReadAt = systemClock.now();
@@ -3748,8 +3586,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     cachedReadPaths: CONSOLE_CACHED_READ_PATHS, viewEventsPath: VIEW_EVENTS_PATH, family: (req) => demand.familyFor(req),
   });
   const routes = routeAssembly.routes.map((route) =>
-    // rationale (7): HIGH-tier is the write-consequence set, read off the route table's declared `tier`, not a second
-    // path list that could drift.
+    // Rationale (7): derive the write-consequence set from route tiers.
     routeReads.wrap(route.tier === "high" ? staleExit.wrapWrite(route) : route.path === VIEW_EVENTS_PATH ? serveDrain.wrapStream(route) : stampRead(withReadDeadline(route, readDeadline, committedViewBody(readModel, route, viewKey)))),
   );
   const ingestToken = deps.tokens.ingest ?? process.env[INGEST_TOKEN_ENV] ?? readIngestTokenFile(process.env[INGEST_TOKEN_FILE_ENV], deps.log);
@@ -3821,8 +3658,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
     const stopLiveness = watchInstanceLiveness({ registryPath: daemonInstanceRegistryPath(deps.questionsRoot), ledgerPath: deps.ledgerPath, log: deps.log,
       operatorGithubLogins: deps.operatorGithubLogins, ...deps.instances, selectedRegistryObserver: routeAssembly.selectedRegistryObserver });
     const stopInvariants = startIncidentInvariantsMonitor(deps.ledgerPath, { ...deps.incidentInvariants, log: deps.log });
-    // W1-T5175: serve samples its memory on its own loop. W1-T8711: the shared producer observation rides that
-    // cadence, once at start and close; it never throws and waits only on one small atomic write.
+    // W1-T5175 and W1-T8711: share the memory cadence, publishing at start and close too.
     const publishServe = (scenario: "serve-steady" | "serve-stopped"): void => {
       publishHostServeEvidence({ scenario }, {
         revision: consoleSha,
@@ -3854,8 +3690,7 @@ function wireServeServer(deps: ServeDeps, releaseRotationRole: () => void): Serv
       stopInvariants();
       stopMemory();
       threadLoad.stop();
-      // A supervised generation closing at a handoff is not serve stopping: its successor publishes its own, and a
-      // supervisor that really stopped is read as stale (unknown), never as an explicit stop it did not make.
+      // A handoff closes one generation while its successor publishes. Stale evidence means unknown.
       if (!deps.generation) publishServe("serve-stopped");
     };
   };
@@ -3946,8 +3781,7 @@ export function serveGeneration(server: Server): ServeGenerationHooks | undefine
 }
 
 export function readModelInstances(deps: Pick<ServeDeps, "ledgerPath" | "questionsRoot" | "fleetControlRoot" | "instances" | "assistantRepository"> & { panelGraph?: Pick<ServeDeps["panelGraph"], "planPath"> }): ReadModelInstance[] {
-  // Board snapshots live under config.root, where the PR collector writes them (`createBoardSnapshotCache(config.root, …)`
-  // in tick-read-worker.ts); `questionsRoot` is the serving checkout, which holds feedback but never snapshots.
+  // Read snapshots from the writer root (config.root in tick-read-worker.ts). questionsRoot only holds feedback.
   const core = { name: deps.instances?.coreInstance ?? CORE_INSTANCE, ledgerDir: dirname(deps.ledgerPath), boardRoot: deps.fleetControlRoot, feedbackRoot: deps.questionsRoot,
     ...(deps.assistantRepository ? { repo: deps.assistantRepository } : {}), ...(deps.panelGraph?.planPath ? { planPath: deps.panelGraph.planPath } : {}) };
   const others = livenessInstances({ registryPath: daemonInstanceRegistryPath(deps.questionsRoot), ...deps.instances });
@@ -3996,10 +3830,8 @@ export async function buildReadyServeServer(deps: ServeDeps): Promise<Server> {
   adoptBoardCatalogs(deps.board, catalogs);
   return assembly.server;
 }
-// ── CLI glue: port + token resolution (kept here, not run-task.ts, so both are unit-testable
-// as pure/near-pure functions rather than only exercisable through the live CLI) ────────────
-/** W1-T152: --port, then config serve.port, then {@link DEFAULT_SERVE_PORT}; integers 1-65535 only, else throw
- *  before binding. */
+// ── CLI glue: port and token resolution ───────────────────────────────────────────────
+/** W1-T152: resolve --port, config serve.port, then DEFAULT_SERVE_PORT. Reject values outside integer 1–65535. */
 export function resolveServePort(rest: string[], configPort?: number): number {
   const idx = rest.indexOf("--port");
   const raw = idx >= 0 ? rest[idx + 1] : configPort;
@@ -4014,13 +3846,11 @@ export function resolveServePort(rest: string[], configPort?: number): number {
 /** R-4: default to loopback even in containers; exposure must be typed, never inherited. */
 export const DEFAULT_SERVE_HOST = "127.0.0.1";
 /**
- * W1-T915: accept this wildcard only with {@link CONTAINER_NETWORK_ENV} declared. Container loopback cannot receive
- * Docker NAT or tunnel traffic (DECISIONS.md, 2026-08-14); publishing ports stays an operator act. Bare-host
- * wildcards are refused.
+ * W1-T915: allow 0.0.0.0 only with CONTAINER_NETWORK_ENV set appropriately. Container loopback misses Docker NAT
+ * and tunnel traffic (DECISIONS.md, 2026-08-14). Publishing ports stays an operator act.
  */
 export const CONTAINER_ALL_INTERFACES_HOST = "0.0.0.0";
-/** Must equal {@link CONTAINER_NETWORK_VALUE} alongside an explicit 0.0.0.0 host: both are required; unset, "1" or
- *  "true" refuses. */
+/** Require CONTAINER_NETWORK_VALUE with an explicit 0.0.0.0 host. */
 export const CONTAINER_NETWORK_ENV = "RMD_SERVE_NETWORK";
 export const INGEST_TOKEN_ENV = "RMD_SERVE_INGEST_TOKEN";
 export const INGEST_TOKEN_FILE_ENV = "RMD_SERVE_INGEST_TOKEN_FILE";
@@ -4042,10 +3872,7 @@ export function readIngestTokenFile(path: string | undefined, log?: ServeDeps["l
 /** The only value {@link CONTAINER_NETWORK_ENV} accepts. See that constant's own doc. */
 export const CONTAINER_NETWORK_VALUE = "container";
 
-/**
- * Refuse wildcards except declared container 0.0.0.0 (W1-T915). Never omit the listen host: Node defaults to ::,
- * exposing fleet-control routes and leaking tokens into logs. ::, * and "" are always refused.
- */
+/** W1-T915: reject wildcards outside declared containers. An omitted Node listen host would expose fleet-control routes. */
 export const WILDCARD_HOSTS = new Set(["0.0.0.0", "::", "*", ""]);
 
 function assertBindableHost(host: string, raw: string, allowContainerWildcard: boolean): void {
@@ -4105,14 +3932,12 @@ export function resolveServeHost(rest: string[], env: NodeJS.ProcessEnv = proces
   return resolveServeHosts(rest, env)[0] as string;
 }
 
-/** W1-T997: env var pointing `GET /v1/account-usage` at a readable `~/.claude.json`
- *  ({@link resolveAccountFilePath}). */
+/** W1-T997: override the account-usage file path (see resolveAccountFilePath). */
 export const ACCOUNT_FILE_PATH_ENV = "RMD_ACCOUNT_FILE_PATH";
 
 /**
- * W1-T997: account-usage path: ServeDeps.accountUsage.accountFilePath, then {@link ACCOUNT_FILE_PATH_ENV}, else
- * undefined (`readAccountUsageFile`'s homedir default). Mounting ~/.claude/ without its sibling ~/.claude.json left
- * the serve container `unreadable`. Containment (iv): widens reads only; no write access or new serialized keys.
+ * W1-T997: use explicit config, then ACCOUNT_FILE_PATH_ENV, then the reader's homedir default.
+ * Containment (iv): the override only widens reads and adds no serialized keys.
  */
 export function resolveAccountFilePath(
   explicit: string | undefined,
@@ -4121,8 +3946,7 @@ export function resolveAccountFilePath(
   return explicit ?? env[ACCOUNT_FILE_PATH_ENV];
 }
 
-/** The only `serve.trustedProxy` accepted (W1-T398): Tailscale Serve terminates on loopback. Other proxies cannot be
- *  verified to strip identity headers, so are refused. */
+/** W1-T398: accept only Tailscale Serve, whose loopback proxy strips identity headers. */
 export const TRUSTED_PROXY_TAILSCALE = "tailscale";
 
 /**
@@ -4160,10 +3984,6 @@ export function resolveServeIdentity(
 }
 
 // ── SERVICE LIFECYCLE (W1-T152) ───────────────────────────────────────────────────────────
-// For a launchd job that must survive kills, reboots and an absent operator. Each helper is one incident:
-//   listenWithReapWait: the kill/relaunch EADDRINUSE race that caused a silent outage
-//   ensureLogFileMode: R-5, a bearer token in a world-readable serve.log
-//   offMainNotice: a console on branch code says so loudly and keeps serving, never exit-1 on tree state (W1-T255)
 
 /** {@link listenWithReapWait}'s retry budget: 20 × 500ms = 10s, inside launchd's 60s ThrottleInterval, so a stuck
  *  port still surfaces as an error. */
@@ -4233,8 +4053,7 @@ export function offMainNotice(branch: string | null): string | null {
   );
 }
 
-/** The checkout's branch, or `null` if unreadable ("don't know", never "off main", so {@link offMainNotice} stays
- *  silent). `git` is injectable. */
+/** An unreadable checkout returns null and leaves offMainNotice silent. */
 export function currentBranch(repoDir: string, git?: (args: string[]) => string): string | null {
   const run = git ?? ((args: string[]) => execFileSync("git", ["-C", repoDir, ...args], { encoding: "utf8" }));
   try {

@@ -2,6 +2,8 @@ import {
   bodyVsDiffContractLines,
   IMPLEMENT_ROLE_LINES,
   outputContractLines,
+  CHECK_EDITS_COMMAND,
+  hasCheckEdits,
   ratchetContractLines,
   commitMessageContractLines,
   WORKER_PR_AUTHORITY_LINES,
@@ -477,7 +479,7 @@ export const FINDING_DISPOSITION_LINES: readonly string[] = [
  * pre-strike gate would still refuse.
  */
 export function renderFixPrompt(opts: {
-  task: { id: string; title: string; files?: readonly string[]; design?: string; amendment?: string; narrativeUnavailable?: true };
+  task: { id: string; title: string; repo?: string; files?: readonly string[]; design?: string; amendment?: string; narrativeUnavailable?: true };
   round: number;
   branch: string;
   evidence: FixEvidence;
@@ -685,12 +687,12 @@ export function renderFixPrompt(opts: {
     `branch (only a run-<taskId>-<epochMs> head is creditable).`,
     // W1-T2997: the fix rung needs this MORE than the implement contract does — it exists
     // because CI went red, and a ratchet an earlier round left unrecorded is the commonest reason.
-    ...ratchetContractLines({ shellless: opts.harnessCommits === true }),
+    ...ratchetContractLines({ shellless: opts.harnessCommits === true, oneCommand: hasCheckEdits(opts.task.repo) }),
     ONE_TEST_SUITE_AT_A_TIME_LINE,
     ...(censusSnapshotEnv ? [
       "When your check tool accepts command arguments, check the edited tree with the harness's read-only census snapshot:",
-      `${censusSnapshotEnv} node scripts/census-precheck.mjs --counts-only`,
-      `${censusSnapshotEnv} node --test --test-reporter=tap --import tsx --import ./test/setup/tmp-hygiene.ts test/the-affected-suite-reach-ratchet.test.ts`,
+      `${censusSnapshotEnv} ${CHECK_EDITS_COMMAND}`,
+      "It runs every fixed check on your saved edits, the typecheck included, and prints each failed one with its repair.",
       "If your tool only offers run_check(unit_test/typecheck), save your edits and report that limit; the harness runs these census checks before committing.",
       "Repair any census refusal before finishing. NOT MEASURED is not a passing verdict; hosted CI remains required.",
     ] : []),
@@ -1657,7 +1659,7 @@ export function renderImplementPromptWithParts(
     // MASTER-PLAN §8B / W1-T36) — ONE source of literal text so the anchor
     // re-injected after a compaction is provably byte-identical to what the
     // worker was told at turn 0, never a re-derived/paraphrased copy.
-    ...outputContractLines(task.id, harnessCommits, recordDelivery, task.design),
+    ...outputContractLines(task.id, harnessCommits, recordDelivery, task.design, task.repo),
     ...(harnessCommits ? filedTextProofLines(visibleCriteria(task.acceptance ?? [])) : []),
   ].join("\n");
   return { prompt, parts };

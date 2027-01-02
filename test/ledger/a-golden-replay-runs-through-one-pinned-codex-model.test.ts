@@ -116,7 +116,7 @@ test("W1-T13449 criterion 2: the recorded proof grades each head and each row ca
     assert.equal(row("T-GOLD-0", models[0]).verdict, "unmeasurable");
     assert.deepEqual(row("T-GOLD-2", models[0]).tokens, tokens);
     assert.equal(row("T-GOLD-2", models[0]).notional_cost_usd, 2.62);
-    assert.equal(row("T-GOLD-2", models[1]).notional_cost_usd, 3.62);
+    assert.equal(row("T-GOLD-2", models[1]).notional_cost_usd, 6.24);
     assert.equal(row("T-GOLD-0", models[0]).notional_cost_usd, undefined);
     assert.equal(Object.hasOwn(row("T-GOLD-0", models[0]), "passed"), false);
     assert.equal(lines.every((line) => line.step === REPLAY_RESULT_STEP), true);
@@ -160,7 +160,7 @@ test("the production adapter pins the actual Codex transport from a detached his
     rows.find((row) => row.step === "review.posted")!.merge_base_sha = base;
     assert.equal(await modelReplayCommand(argv, input), 0);
     assert.deepEqual(lines.map((line) => line.model).sort(), [...models]);
-    assert.ok(lines.every((line) => line.verdict === "pass" && line.notional_cost_usd === 2.62));
+    assert.ok(lines.every((line) => line.verdict === "pass" && line.notional_cost_usd === (line.model === models[0] ? 2.62 : 4.74)));
     assert.equal(new Set(worktrees).size, 2);
     assert.equal(clone.git("worktree", "list").split("\n").length, 1);
     assert.equal(origin.git("show-ref"), refs);

@@ -32,7 +32,7 @@ const withNetwork = (network: unknown) => ({ sandbox: { ...BASE, network } });
 interface Spawned { settings: Rendered; fileSettings: Rendered; tmpBase: string | undefined; tmpBaseLived: boolean }
 
 /** What a real `spawnWorker` hands the CLI for the committed template's render, with a fake SDK and no keychain read. */
-async function spawned(dir: string, platform: NodeJS.Platform, env: Record<string, string> = {}): Promise<Spawned> {
+async function spawned(dir: string, platform: NodeJS.Platform, env: Record<string, string> = {}, work?: (tmpBase: string) => void): Promise<Spawned> {
   const priorHome = process.env.HOME;
   process.env.HOME = dir;
   let seen: Spawned | undefined;
@@ -53,6 +53,7 @@ async function spawned(dir: string, platform: NodeJS.Platform, env: Record<strin
         const fileSettings = spawnFile === undefined ? JSON.parse(readFileSync(join(dir, "rendered.json"), "utf8")) as Rendered
           : JSON.parse(readFileSync(join(dir, spawnFile), "utf8")) as Rendered;
         seen = { settings: params.options.settings, fileSettings, tmpBase, tmpBaseLived: tmpBase !== undefined && existsSync(tmpBase) };
+        if (tmpBase !== undefined) work?.(tmpBase);
         return (async function* () {
           yield { type: "result", subtype: "success", is_error: false, result: "done", session_id: "fixture", total_cost_usd: 0, num_turns: 1 };
         })();
@@ -96,7 +97,6 @@ test("W1-T19965 criterion 2: a darwin spawn's socket grant names only its own cl
   assert.notEqual(one.tmpBase, two.tmpBase, "no two workers are granted the same directory");
 
   const linux = await spawned(dir, "linux");
-  assert.equal(linux.tmpBase, undefined, "linux keeps the CLI's default temp base");
   assert.equal("allowUnixSockets" in linux.settings.sandbox.network, false);
   assert.equal("allowUnixSockets" in linux.fileSettings.sandbox.network, false);
 });
@@ -215,4 +215,64 @@ test("validateWorkerSettings still refuses every sandbox input it refused before
     assert.throws(() => validateWorkerSettings(input), WorkerSettingsError, JSON.stringify(input));
   }
   assert.doesNotThrow(() => validateWorkerSettings(sandbox({})));
+});
+
+/** W1-T20808: the directory every worker of this user shared before each spawn had its own. */
+const sharedScratch = () => claudeScratchRoot({ env: {}, platform: "linux" })!;
+
+test("W1-T20808 criterion 1: a linux spawn is handed its own CLAUDE_CODE_TMPDIR inside the claude-uid root", async (t) => {
+  const { tmpBase, tmpBaseLived } = await spawned(scratch(t), "linux");
+  assert.ok(tmpBase !== undefined, "the worker is told of a directory");
+  assert.equal(dirname(tmpBase), sharedScratch(), "the stale-scratch sweep reads this root, so a crash's leftover is found");
+  assert.equal(tmpBaseLived, true);
+});
+
+test("W1-T20808 criterion 2: two linux spawns are handed different scratch directories", async (t) => {
+  const dir = scratch(t);
+  const [one, two] = await Promise.all([spawned(dir, "linux"), spawned(dir, "linux")]);
+  assert.ok(one.tmpBase !== undefined && two.tmpBase !== undefined);
+  assert.notEqual(one.tmpBase, two.tmpBase);
+});
+
+test("W1-T20808 criterion 3: a linux spawn's scratch directory is removed when the worker ends", async (t) => {
+  const { tmpBase, tmpBaseLived } = await spawned(scratch(t), "linux", {}, (base) => {
+    mkdirSync(sandboxTmpdir(base), { recursive: true });
+    writeFileSync(join(sandboxTmpdir(base), "edit.py"), "print('mine')\n");
+  });
+  assert.ok(tmpBase !== undefined && tmpBaseLived, "it is there while the worker runs");
+  assert.equal(existsSync(tmpBase), false, "and goes with what the worker left in it");
+  assert.equal(existsSync(sharedScratch()), true, "the root of the other workers stays");
+});
+
+test("a linux spawn that fails still gives its scratch directory back", async (t) => {
+  let base: string | undefined;
+  await assert.rejects(spawned(scratch(t), "linux", {}, (own) => { base = own; throw new Error("the worker never started"); }), /never started/);
+  assert.ok(base !== undefined);
+  assert.equal(existsSync(base), false);
+});
+
+test("W1-T20808 criterion 4: a linux spawn whose caller set CLAUDE_CODE_TMPDIR keeps it and leaves it in place", async (t) => {
+  const own = scratch(t);
+  const { tmpBase } = await spawned(scratch(t), "linux", { CLAUDE_CODE_TMPDIR: own });
+  assert.equal(tmpBase, own);
+  assert.equal(existsSync(own), true, "the caller's directory is the caller's to remove");
+});
+
+test("W1-T20808 criterion 5: a linux spawn's policy carries no unix-socket grant", async (t) => {
+  const { settings, fileSettings } = await spawned(scratch(t), "linux");
+  const selected = await spawnedSelected(scratch(t), "linux");
+  for (const policy of [settings, fileSettings, selected.policy]) {
+    assert.equal("allowUnixSockets" in policy.sandbox.network, false);
+    assert.equal("allowAllUnixSockets" in policy.sandbox.network, false);
+  }
+});
+
+test("W1-T20808 criterion 6: a darwin spawn's socket grant names exactly its own per-spawn directory", async (t) => {
+  const dir = scratch(t);
+  const one = await spawned(dir, "darwin"), two = await spawned(dir, "darwin");
+  for (const { settings, fileSettings, tmpBase } of [one, two]) {
+    assert.ok(tmpBase !== undefined);
+    for (const policy of [settings, fileSettings]) assert.deepEqual(policy.sandbox.network.allowUnixSockets, [sandboxTmpdir(tmpBase)]);
+  }
+  assert.notEqual(one.tmpBase, two.tmpBase);
 });

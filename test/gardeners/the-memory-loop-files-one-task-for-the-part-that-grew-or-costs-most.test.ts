@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { systemClock } from "#src/lib/clock.js";
-import { fileMeasuredShardVia } from "#src/lib/efficiency-gardener.js";
+import { DraftRefusedError, fileMeasuredShardVia } from "#src/lib/efficiency-gardener.js";
 import type { Escalation } from "#src/lib/escalate.js";
 import { machineSplitChildJudge } from "#src/lib/machine-filing-judge.js";
 import { MEMORY_DECISIONS, type MemoryDecision } from "#src/lib/memory-decisions.js";
@@ -552,4 +552,94 @@ test("W1-T19768: a task about the web server names its own code, files and heap 
   const open: OpenTaskText[] = [{ id: "W1-T1", title: "less unnamed heap in the daemon" }, { id: "W1-T2", title: "less unnamed memory in the web server" }, { id: "W1-T3", title: "the read model's unnamed heap" }];
   const history = gitMemoryHistory(root, async () => open);
   assert.deepEqual([await history.task("serve", "unnamed"), await history.task("read-model", "unnamed")], ["W1-T2", "W1-T3"]);
+});
+
+test("W1-T20805: a refused draft lets the next part have its turn, and the refused part waits three days", async (t) => {
+  const f = fleet(t);
+  const file = f.ports.file, offered: string[] = [];
+  const refusing = (parts: readonly string[], error: () => Error) => async (found: MemoryFinding): Promise<string | undefined> => {
+    offered.push(found.part);
+    if (parts.includes(found.part)) throw error();
+    return await file(found);
+  };
+  const day = { closed: 226, waitAdded: 95, builds: 48 };
+  const costliest = "heap added while the agent works";
+
+  // A filing that nobody read says nothing about the draft: the same part comes again the next day, and no other instead of it.
+  f.ports.file = refusing([costliest], () => new Error("the judge was not reached"));
+  for (let i = 0; i < 3; i++) await f.next(day);
+  assert.deepEqual(offered.splice(0), [costliest, costliest]);
+
+  f.ports.file = refusing([costliest], () => new DraftRefusedError("the finding cannot be verified"));
+  await f.next(day);
+  assert.deepEqual(offered.splice(0), [costliest, "board-snapshot.closed"]);
+  assert.deepEqual(f.filed.map((x) => x.part), ["board-snapshot.closed"]);
+  f.tasks.set(f.filed[0]!.origin, { id: "W1-T1", state: "withdrawn" });
+  f.ports.file = refusing([], () => new Error("unused"));
+  for (let i = 0; i < 2; i++) await f.next(day);
+  assert.deepEqual(offered.splice(0), [], "the refused part waits, and the other one was ruled on");
+  assert.deepEqual(f.steps("memory_waste.found").at(-1)!.refused, [`build:${costliest} on 2026-12-04`]);
+  await f.next(day);
+  assert.deepEqual(offered, [costliest], "after three days it is offered again");
+  assert.deepEqual(f.steps("memory_waste.found").at(-1)!.refused, []);
+});
+
+test("W1-T20823 criterion 1: a refusal is saved when the off switch interrupts the filing loop", async (t) => {
+  const f = fleet(t);
+  const off = join(f.stateDir, MEMORY_WASTE_OFF), offered: string[] = [];
+  f.ports.file = async (found) => {
+    offered.push(found.part);
+    writeFileSync(off, "");
+    throw new DraftRefusedError("the finding cannot be verified");
+  };
+  const day = { closed: 226, waitAdded: 95, builds: 48 };
+  for (let i = 0; i < 2; i++) await f.next(day);
+  const costliest = "heap added while the agent works";
+  assert.deepEqual(offered, [costliest], "the switch stops the pass before the next part's turn");
+  assert.equal(f.steps("memory_waste.declined").at(-1)!.reason, MEMORY_WASTE_OFF);
+  const saved = JSON.parse(readFileSync(join(f.stateDir, "memory-waste-state.json"), "utf8")) as { refused?: Record<string, string> };
+  assert.deepEqual(saved.refused, { [`build:${costliest}`]: "2026-12-02" });
+});
+
+test("W1-T20805: a growth whose draft was refused waits too, and a day offers at most three drafts", async (t) => {
+  const f = fleet(t, [{ task: "W1-T1", kind: "daemon", part: "board-snapshot.closed", outcome: "accepted", bytes: 20 * MIB, reason: "needed" }]);
+  const offered: string[] = [];
+  f.ports.file = async (found) => { offered.push(`${found.reason} ${found.part}`); throw new DraftRefusedError("no"); };
+  for (let i = 0; i < 6; i++) await f.next({ closed: 20 });
+  for (let i = 0; i < 3; i++) await f.next({ closed: 120 });
+  assert.deepEqual(offered.splice(0), ["growth board-snapshot.closed"]);
+
+  const g = fleet(t);
+  g.ports.file = f.ports.file;
+  for (let i = 0; i < 2; i++) await g.next({ closed: 226, other: 200, unnamed: 300, waitAdded: 95, builds: 48 });
+  assert.equal(offered.length, 3);
+  assert.deepEqual([new Set(offered).size, g.filed.length], [3, 0]);
+});
+
+test("W1-T20805: a draft shows its own part's readings, and asks for a test beside the recorded decision", async (t) => {
+  const f = fleet(t);
+  for (let day = 0; day < 2; day++) await f.next({ closed: 1, other: 1, unnamed: 1, waitHeap: 1, thread: 300 });
+  const found = f.filed[0]!;
+  assert.deepEqual([found.part, found.frames], ["thread: x:y", []], "the heap profile of the main heap says nothing about a thread");
+  assert.deepEqual(found.measured, ["2026-12-01", "2026-12-02"].map((day) => ({ day, bytes: 300 * MIB, readings: 18 })));
+  const text = (over: Partial<MemoryFinding>): Row => memoryShard(finding({ measured: found.measured!, ...over }), REPO_ROOT).record("W1-T1", "x");
+  assert.match(String(text(found).rationale), /"thread: x:y" alone, in one daemon process, day by day: 2026-12-01 300 MiB \(18 readings\), 2026-12-02 300 MiB .*daemon\.alive row .*this one thread/);
+  assert.match(String(text({}).rationale), /from one daemon\.memory row of the ledger\./);
+  assert.match(String(text({ kind: "serve" }).rationale), /from one serve\.memory row of the ledger\./);
+  assert.match(String(text({ kind: "build" }).rationale), /from one run\.agent_wait_heap or run\.agent_wait_memory row of the ledger\./);
+  assert.match(String(text({}).rationale), /compares a day of like load with 1,400 MiB/);
+  assert.deepEqual((text({}).acceptance as Array<{ proof: string }>).map((c) => c.proof), [
+    'grep: task: "W1-T1" in src/lib/memory-decisions.ts', "unit test: W1-T1: the memory decision rests on a measured size"]);
+});
+
+test("W1-T20805: a judge's no and a draft the plan check refuses are told from a judge that gave no answer", async (t) => {
+  const root = mkdtempSync(join(tmpdir(), "rmd-memory-refused-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const fileWith = (verdict: "low" | "high", availability?: "unavailable") => fileMeasuredShardVia(() => ({ root, branch: "memory-fixture", dispose: () => {}, land: () => "https://github.com/o/r/pull/9" }),
+    () => "W1-T900001", machineSplitChildJudge({ clock: systemClock, log: () => {}, riskJudge: async () => ({ verdict, confidence: 1, reasons: ["it cannot be verified"], ...(availability ? { availability } : {}) }) }), () => {}, root, "memory");
+  const draft = (over: Row = {}) => () => { const shard = memoryShard(finding(), REPO_ROOT); return { ...shard, record: (id: string) => ({ ...shard.record(id, "x"), ...over }) }; };
+  await assert.rejects(fileWith("high")(draft()), (error) => error instanceof DraftRefusedError && /cannot be verified/.test(error.message));
+  await assert.rejects(fileWith("low")(draft({ acceptance: [] })), (error) => error instanceof DraftRefusedError);
+  await assert.rejects(fileWith("low")(draft()), (error) => error instanceof DraftRefusedError, "its files are not in this checkout");
+  await assert.rejects(fileWith("high", "unavailable")(draft()), (error) => error instanceof Error && !(error instanceof DraftRefusedError));
 });

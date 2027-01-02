@@ -2,57 +2,10 @@
 # Full prose and per-cycle readings: `git show bf1ba6c83a:MASTER-PLAN.md` (the last commit holding the bullet).
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading);
 # its identifier is a proposed name, so a remedy shipped under another name must update this record.
-# R123: calibration reads 11 merged over 23 implement runs; closure reads 29 src merges; SHIPPED union reads 29;
-# implement verdict rows price $89.11 over 48 rows against $43.211 over 23.
-# R131: closure prints docs at 1.25 (20 merges of 16 attempts), a rate above one; the type table reads 40 runs /
-# $21.481 and the class table 38 / $21.236 over the same 13 merges, so R130's first reconciled pair did not hold.
-# R136: closure publishes docs at 1.2 (6 merges of 5 attempts), unrefused at floor 5; the merge-state join excludes 17
-# runs while 23 new gate-side merges sit on runs observed handed_off; types and classes reconcile (40 runs / $28.832).
-# R137: docs refused at floor 5 yet printing 2 merges of 1 attempt; every calibration row 0 merged beside 34 ships; eleven
-# gate-side ships (W1-T15600, W1-T15807, W1-T15808, W1-T15821 and seven more) outside the merge-state join, unexplained.
-# R138: closure prints src at 1.92 (48 merges of 25 attempts) as a rate, unrefused; docs prints 6 of 2, plan-lint 4 of 1,
-# design 1 of 0. Types and classes reconcile at 32 runs / $22.496 / 4 merged a third cycle (a covered window, DR-18(i)).
-# R140: closure prints src at 1.031 (66 merges of 64 attempts) and plan-lint 3 of 0; G-17 prices 4 triage rows at $0.27
-# while calibration prices the lane's 4 runs at $0.000. Types and classes reconcile at 40 runs / $59.374 a fifth cycle.
-# R141: closure counts 24 src merges of 36 attempts while the class table prices n=12; G-17 prices R140's retro row at $2.07 and
-# 3 triage rows at $0.17 that calibration prices at $0.000. Types and classes reconcile at 40 runs / $17.703 a sixth cycle.
-# R142: the SHIPPED union's 26 ships price $36.68 / 268 turns against calibration's window total of $15.851 / ~43 implement turns;
-# the fourteen pre-marker runs carry $28.40 and 244 turns (W1-T17715 alone 75). G-17 prices 6 triage rows at $0.36, calibration $0.000.
-# R143: totals fit this cycle. The union's 40 ships price $53.43 / 603 turns inside calibration's $58.391 / 618 turns;
-# types and classes reconcile at 40 runs / $58.391. G-17 still prices triage at $0.05 where calibration prints $0.000.
-# R144: the union's 31 ships price $47.007 over 652 turns against the window's $44.678 and 730 turns (R143 fit, R142 overran);
-# the 11 pre-marker ships carry $25.247. G-17 prints 3 triage rows ($0.14) against 2 calibration triage runs at $0.000.
-# R147: closure prints 23 src merges of 19 attempts, a merge rate of 1.211; G-17 prices retro at $1.86 (1 row) and triage
-# at $0.14 (3 rows) where calibration prints 2 retro and 4 triage runs at $0.000. Types and classes reconcile at 27 runs.
-# R148: the type table holds 40 runs / $46.383 / 686 turns and the class table 39 / $43.710 / 652; the gap of one run, $2.673 and
-# 34 turns is exactly W1-T16320-1798329726781 (ended failed, #24591 merged). The 37 union ships price $53.574 over 902 turns,
-# above the window's total; G-17 prints no retro row while calibration counts one retro run at $0.000.
-# R149: the type table holds 40 runs / $36.665 / 677 turns and the class table 37 / $29.744 / 609; the gap of 3 runs, $6.921 and
-# 68 turns names no run the gather prints. The 33 union ships price $48.089 / 600 turns against the window's $36.665.
-# R150: the type and class tables agree (40 runs, $24.756 against $24.755, 106 turns each), the first cycle since R147 without a gap;
-# a quiet window is not a repaired writer (DR-18(i)). The 33 union ships price $31.462 / 229 turns against the window's $24.756.
-# R151: the closure table prints docs as 4 merged of 1 attempt and design as 1 of 0, a member above its own total under
-# a population-floor refusal; types and classes agree a second cycle (40 runs, $21.714 each), a quiet window, not a repair.
-# R152: the class table holds 39 runs against the type table's 40 at the same $24.401 and 60 turns, so one zero-cost
-# run reaches one table only; closure prints docs as 2 merged of 1 attempt. The 37 union ships price $34.492 / 54 turns
-# against the window's $24.401.
-# R153: closure prints src 23 merges of 22 attempts (a merge rate of 1.045) and plan-lint 1 merge of 0 attempts: a
-# published rate whose numerator exceeds its own denominator, printed with no invariant check.
-# R154: closure prints src 102 merges of 47 attempts (2.17; R153: 1.045), docs 9 of 2, plan-lint 4 of 0 and design 1 of 0.
-# The numerator is the union stock, the denominator the window's runs. The type and class tables agree at 40 runs and $20.700.
-# R155: closure's src rate falls below one (24 merges of 39 attempts, 0.615), and no writer change is named (DR-18(i)).
-# The type table sums 40 runs (implement 27 + recon 10 + retro 1 + triage 2) but the class table 39 (src 36 + retro 1 +
-# triage 2): the two agree on 53 turns and $23.23 yet disagree by one run, printed with no invariant check.
-# R156: the type and class tables agree (40 runs, $26.637 against $26.638, 61 turns each), the first agreement since R150.
-# The class table's shipped merges read n=14 against the union's 24, the same post-marker run population as P42's join.
-# Closure repeats R155 exactly (24 src merges of 39 attempts, 0.615) at $1.125 per merge. No writer change is named (DR-18(i)).
-# R157: closure prints src 102 merged of 65 attempts (1.569), a union numerator over a window denominator, so a rate
-# exceeds its population. Closure counts 76 attempts (src 65, triage 7, plan-lint 2, retro 2) against calibration's 40 runs.
-# Type and class tables agree a second cycle (40 runs, $20.472, 37 turns). No writer change is named (DR-18(i)).
-# R159: closure prints docs at 6 merged of 5 attempts (1.2) and plan-lint at 4 of 3: a rate above one, a numerator larger
-# than its own denominator, printed with no invariant refusing it. Closure counts 124 attempts against calibration's 40 runs.
-# R162: closure prints src 95 merged of 86 attempts (1.105), a union numerator over a window denominator again. Its attempts sum to
-# 89 against calibration's 40 runs.
+# R123 to R162: two faults recur. Closure divided merges from the whole union by attempts in one window, so a class could read more merges than attempts (src 102 of 65
+# in R157, docs 6 of 5 in R159). And tables of one window disagreed: the class table held one to three runs fewer than the type table (R131, R148, R149, R152, R155),
+# and G-17 priced retro and triage rows that calibration printed at $0.000. The first is what the falsifier's test now guards; P72 owns the second.
+# Git holds the per-cycle readings: `git show 456d607f12:plan/proposals.d/P73-totals-without-invariants.yaml`.
 id: P73
 title: 'A published total is smaller than one of its own members, and nothing checks'
 status: adopted
