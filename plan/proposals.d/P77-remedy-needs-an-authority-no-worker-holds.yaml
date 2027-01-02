@@ -31,6 +31,8 @@
 # R173: W1-T20249 asks for a filtered Azure response that its worker cannot reach. It failed in R171's and R172's windows too.
 # R176: W1-T20249 asks again for its Azure price rows. W1-T4274, which needs the path, line range and message of CodeQL alert #144, was dispatched at 00:56Z and
 # again at 03:39Z on 2 January, and both runs ended by asking for them.
+# R177: W1-T13767 was dispatched although its gate asks for a day of overlay reads and a matching change in remudero-ops. Its worker could neither see the reads nor
+# make the change, and asks for both. W1-T20249 merged (#26227), so its price rows are no longer waited for.
 id: P77
 title: 'A gate whose remedy needs an authority no worker holds is a deadlock re-dispatch cannot clear'
 status: open

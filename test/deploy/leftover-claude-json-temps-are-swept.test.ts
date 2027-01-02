@@ -205,7 +205,7 @@ test("an account seed sweep without regular temp files leaves the activity snaps
       writeFileSync(join(fx.root, "bin", probe), `#!/bin/bash\nprintf '%s\\n' "$*" >> '${calls}'\n`, { mode: 0o755 });
     }
     const out = ok(fx);
-    assert.deepEqual(readFileSync(dockerCalls, "utf8").trim().split("\n"), ["ps -q"], out);
+    assert.deepEqual(readFileSync(dockerCalls, "utf8").trim().split("\n"), ["ps -q", "ps -aq --no-trunc", "image ls --no-trunc --format {{.Repository}}|{{.ID}}|{{.CreatedAt}}"], out);
     assert.deepEqual(readFileSync(lsofCalls, "utf8").trim().split("\n"), ["-Fn"], out);
     assert.equal(readFileSync(payload, "utf8"), "keep\n", out);
   });

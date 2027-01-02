@@ -857,6 +857,9 @@ test("Node and shell must agree on the handed-off exit code", () => {
   assert.equal(/^DAEMON_EXIT_HANDED_OFF=(\d+)$/m.test(script.replace(/^DAEMON_EXIT_HANDED_OFF=\d+$/m, "# gone")), false);
 });
 
+/** A fake rmd's credential command: it runs what follows `--`. */
+const WITH_CREDENTIAL = 'if [ "$1 $2" = "gh with-credential" ]; then while [ "$1" != -- ]; do shift; done; shift; exec "$@"; fi';
+
 test("idle_starved: an empty PR board stays quiet, then a new PR wakes within two 300-second pulses", () => {
   const shellCode = readFileSync(SUPERVISE, "utf8").match(/^DAEMON_EXIT_IDLE_STARVED=(\d+)$/m);
   assert.equal(Number(shellCode?.[1]), DAEMON_EXIT_IDLE_STARVED, "Node and shell must agree on the idle exit code");
@@ -865,6 +868,7 @@ test("idle_starved: an empty PR board stays quiet, then a new PR wakes within tw
   writeFileSync(join(origin, "deploy", "idle-starved-probe.sh"), readFileSync(join(REPO_ROOT, "deploy", "idle-starved-probe.sh")));
   writeFileSync(join(origin, "bin", "rmd"), [
     "#!/usr/bin/env bash",
+    WITH_CREDENTIAL,
     'state="$HOME/Remudero/state"',
     'mkdir -p "$state" "$HOME/Remudero/repos"',
     'if [ ! -e "$state/first-run" ]; then',
@@ -906,6 +910,7 @@ test("idle_starved: six empty PR checks still run the full-state probe before th
   writeFileSync(join(origin, "deploy", "idle-starved-probe.sh"), readFileSync(join(REPO_ROOT, "deploy", "idle-starved-probe.sh")));
   writeFileSync(join(origin, "bin", "rmd"), [
     "#!/usr/bin/env bash",
+    WITH_CREDENTIAL,
     'state="$HOME/Remudero/state"',
     'mkdir -p "$state" "$HOME/Remudero/repos"',
     'if [ ! -e "$state/first-run" ]; then',
@@ -950,6 +955,7 @@ test("idle_starved: the pulse sleeps the cadence the silence readers take from I
   writeFileSync(join(origin, "deploy", "idle-starved-probe.sh"), readFileSync(join(REPO_ROOT, "deploy", "idle-starved-probe.sh")));
   writeFileSync(join(origin, "bin", "rmd"), [
     "#!/usr/bin/env bash",
+    WITH_CREDENTIAL,
     'state="$HOME/Remudero/state"',
     'mkdir -p "$state" "$HOME/Remudero/repos"',
     'if [ ! -e "$state/first-run" ]; then',
@@ -987,6 +993,7 @@ test("idle_starved: an inbox reply between the Node decision and quiet sleep sti
   writeFileSync(join(origin, "deploy", "idle-starved-probe.sh"), readFileSync(join(REPO_ROOT, "deploy", "idle-starved-probe.sh")));
   writeFileSync(join(origin, "bin", "rmd"), [
     "#!/usr/bin/env bash",
+    WITH_CREDENTIAL,
     'state="$HOME/Remudero/state"',
     'mkdir -p "$state" "$HOME/Remudero/repos"',
     'if [ ! -e "$state/first-run" ]; then',
@@ -1024,6 +1031,7 @@ test("W1-T17910: a GitHub event ends a parked daemon's wait at once, and a reply
     writeFileSync(join(origin, "deploy", "idle-starved-probe.sh"), readFileSync(join(REPO_ROOT, "deploy", "idle-starved-probe.sh")));
     writeFileSync(join(origin, "bin", "rmd"), [
       "#!/usr/bin/env bash",
+      WITH_CREDENTIAL,
       'state="$HOME/Remudero/state"',
       'mkdir -p "$state" "$HOME/Remudero/repos"',
       'if [ ! -e "$state/first-run" ]; then',
@@ -1068,6 +1076,7 @@ test("idle_starved: an unreadable quick PR board wakes after one pulse without d
   writeFileSync(join(origin, "deploy", "idle-starved-probe.sh"), readFileSync(join(REPO_ROOT, "deploy", "idle-starved-probe.sh")));
   writeFileSync(join(origin, "bin", "rmd"), [
     "#!/usr/bin/env bash",
+    WITH_CREDENTIAL,
     'state="$HOME/Remudero/state"',
     'mkdir -p "$state" "$HOME/Remudero/repos"',
     'if [ ! -e "$state/first-run" ]; then',
@@ -1115,13 +1124,17 @@ test("idle_starved: plan/main movement and unreadable PR data both wake the prob
   const base = git(checkout, ["rev-parse", "HEAD"]);
   const gh = join(stubs, "gh");
   writeFileSync(gh, "#!/usr/bin/env bash\nprintf '[]'\n", { mode: 0o755 });
-  const engineBase = git(REPO_ROOT, ["rev-parse", "HEAD"]);
-  const probe = (app = false) => spawnSync("bash", [join(REPO_ROOT, "deploy", "idle-starved-probe.sh"), "fake/remudero-site", checkout, base, state, since, marker, REPO_ROOT, "full", engineBase], {
+  // The engine's credential command: with App settings and no token it hands its child the minted one.
+  const engine = join(root, "engine");
+  git(root, ["clone", "-q", origin, engine]);
+  mkdirSync(join(engine, "bin"), { recursive: true });
+  writeFileSync(join(engine, "bin", "rmd"), `#!/usr/bin/env bash\n[ -z "$GH_APP_ID" ] || export GH_TOKEN=fixture-token\n${WITH_CREDENTIAL}\nexit 2\n`, { mode: 0o755 });
+  const engineBase = git(engine, ["rev-parse", "HEAD"]);
+  const probe = (app = false) => spawnSync("bash", [join(REPO_ROOT, "deploy", "idle-starved-probe.sh"), "fake/remudero-site", checkout, base, state, since, marker, engine, "full", engineBase], {
     encoding: "utf8",
     env: { ...ambientWithoutRmdControls(), PATH: `${stubs}:${process.env.PATH ?? ""}`, GH_TOKEN: app ? "" : "fixture-token", GH_APP_ID: app ? "fixture-app" : "", GH_APP_INSTALLATION_ID: app ? "1" : "", GH_APP_PRIVATE_KEY_PATH: app ? join(root, "key.pem") : "" },
   });
   assert.equal(probe().status, 0, "empty PR board and unchanged main stay asleep");
-  writeFileSync(join(stubs, "node"), "#!/usr/bin/env bash\nprintf 'fixture-token'\n", { mode: 0o755 });
   writeFileSync(gh, "#!/usr/bin/env bash\n[ \"$GH_TOKEN\" = 'fixture-token' ] || exit 22\nprintf '[]'\n", { mode: 0o755 });
   assert.equal(probe(true).status, 0, "the private-repo probe mints an App token before reading GitHub");
   writeFileSync(gh, "#!/usr/bin/env bash\nprintf '[]'\n", { mode: 0o755 });
@@ -1145,6 +1158,7 @@ test("idle_starved: a parked daemon sleeps through a core merge and starts on th
   writeFileSync(join(origin, "deploy", "idle-starved-probe.sh"), readFileSync(join(REPO_ROOT, "deploy", "idle-starved-probe.sh")));
   writeFileSync(join(origin, "bin", "rmd"), [
     "#!/usr/bin/env bash",
+    WITH_CREDENTIAL,
     "set -eu",
     'state="$HOME/Remudero/state"',
     'installed="$HOME/Remudero/daemon-install"',

@@ -18,6 +18,8 @@ import { dirname, join } from "node:path";
 import { defaultGeneration, defaultInstance, defaultMemoryLedgerLocation, flowWorkerLaunchHold } from "./host-memory-ledger.js";
 import { enterKeptRead } from "./kept-reads.js";
 import type { LedgerRecord } from "./retro.js";
+import { defaultIsPidAlive, readDrainLock } from "./drain-lock.js";
+import { isHolderStale } from "./fs-race-safe.js";
 import type { ReleaseEvidence } from "./operator-release.js";
 /** Headless scheduler (W1-T12a); launchd: lib/launchd.ts (W1-T12b). Recovery: src/run-task.ts runRecoverability (W1-T361, superseding W1-T12c). Commissioning: W1-T12d. Forensics: docs/forensics/daemon.md. */
 
@@ -9156,6 +9158,8 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
       .finally(() => { logRequestsInFlight = undefined; });
   };
   const retroCompanions = deps.checkRetroTrigger as (RetroCheckCompanions & object) | undefined;
+  const retroStateDir = deps.fleetLane?.stateDir ?? deps.plainBackfill?.stateDir;
+  const retroLockPath = retroStateDir === undefined ? undefined : join(retroStateDir, "retro.lock");
   const retroGate: RetroCheckCompanions = {
     projectRetroReadCost: deps.projectRetroReadCost ?? retroCompanions?.projectRetroReadCost,
     readRetroHistory: deps.readRetroHistory ?? retroCompanions?.readRetroHistory,
@@ -9238,6 +9242,12 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
         if (hold) {
           log("daemon.retro_trigger.held", { reason: hold.reason });
           return hold.control !== "HEAP";
+        }
+        // The command still takes this lock atomically. Defer before consuming the crossing or recording an attempt.
+        const holder = deps.runRetroTrigger && retroLockPath ? readDrainLock(retroLockPath) : null;
+        if (holder && !isHolderStale(holder, { isPidAlive: defaultIsPidAlive })) {
+          log("daemon.retro_trigger.held", { reason: "another retro holds the lane", holder_pid: holder.pid, holder_host: holder.host });
+          return false;
         }
         const crossingKey = retroTriggerCrossingKey(decision);
         if (activeRetroCrossingKey === crossingKey) {
