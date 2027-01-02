@@ -11,6 +11,8 @@
 # gathered run carries it.
 # R166: W1-T20110's trailer is refused against #25672, merged from run-W1-T20110-1798652741000, and W1-T20054's against #25642 again. Both suffixes
 # end in whole seconds and no gathered run carries either.
+# R176: six of the thirteen uncredited builds come from branches whose suffix ends in whole seconds: W1-T20556, W1-T20655, W1-T20656, W1-T20658, W1-T20693 and
+# W1-T20718.
 id: P64
 title: 'A run-<id>-<epochMs> branch is not evidence that a run existed'
 status: open

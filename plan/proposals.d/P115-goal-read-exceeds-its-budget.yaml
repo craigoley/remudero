@@ -14,6 +14,9 @@
 # reason): the reason is now printed, and it is what exposed this. Distinct from P108 (the retro's own read, which keeps the newest rows).
 # The falsifier names the artifact whose arrival would discharge this record (DR-26: an artifact, not a reading). Its
 # identifier is a proposed name, so a remedy shipped under another name must update this record.
+# R176: the section reads `No pending goal observations`, and nothing was repaired: src/lib/goals.ts last changed on 2026-12-31. A goal is measured once a day,
+# and the same sentence is printed when its row lies before the rows the retro kept (here from 11:41Z on 1 January). That is the likely reason, not a proven one. The
+# section should say how far back it looked.
 id: P115
 title: 'The goals share one seven-day read that runs out of budget, so no goal gets a value'
 status: open

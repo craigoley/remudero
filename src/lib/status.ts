@@ -4087,7 +4087,10 @@ export function independentFailureLatch(
         receiptRecorded: releasedRuns.has(failureLatch.runId), evidence: "provider_recovered", provider,
         recoveredAt: recovered.ts, recoveredTaskId: recovered.taskId, recoveredStep: recovered.step } };
     }
-    const seenRevision = revisionByRun.get(failureLatch.runId);
+    // W1-T20722: the live log keeps the newest 200 verdicts, about one day of them, so a hold can outlive its run's own. The refusal row
+    // carries the same revision and is kept for a week or more.
+    const seenRevision = revisionByRun.get(failureLatch.runId) ??
+      (refusedOpen?.run_id === failureLatch.runId ? refusedOpen.pre_dispatch_contract_revision : undefined);
     const revision = (): string | undefined =>
       typeof currentContractRevision === "function" ? currentContractRevision() : currentContractRevision;
     if (scopeGranted(scopeAskedByRun.get(failureLatch.runId), declaredFiles ?? []) &&

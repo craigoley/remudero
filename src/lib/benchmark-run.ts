@@ -600,8 +600,10 @@ export function benchmarkWorkerAttemptResources(result: WorkerResult, lane?: str
         : codexPlaceholder && fields.billing_mode === "subscription" ? "subscription-cost-not-reported"
           : "worker-cost-not-reported";
   const tokenEnvelopeObserved = observedEnvelope
-    && (lane !== "review" || result.outputRetention?.originalSubtype !== "");
-  const tokensObserved = tokenEnvelopeObserved && (fields.token_usage_state === undefined
+    && ((lane !== "review" && lane !== "paired-trial") || result.outputRetention?.originalSubtype !== "");
+  // Usage completeness is independent of subtype; the paired worker's parser supplies this state.
+  const tokensObserved = lane === "paired-trial" && fields.token_usage_state === "observed"
+    || tokenEnvelopeObserved && (fields.token_usage_state === undefined
     ? !(codexPlaceholder && result.tokens.input === 0 && result.tokens.output === 0
       && result.tokens.cacheRead === 0 && result.tokens.cacheCreation === 0)
     : fields.token_usage_state === "observed");
@@ -641,8 +643,9 @@ export function benchmarkWorkerAttemptResources(result: WorkerResult, lane?: str
     worker_duration_ms: fields.worker_duration_ms,
     ...(observedEnvelope || lane === "isolation" ? { billing_mode: fields.billing_mode } : {}),
     ...(tokensObserved ? { tokens: fields.tokens } : {}),
-    ...(lane !== "review" || tokensObserved ? {} : {
-      tokens_unavailable_reason: !tokenEnvelopeObserved ? "worker-result-envelope-not-reported"
+    ...((lane !== "review" && lane !== "paired-trial") || tokensObserved ? {} : {
+      tokens_unavailable_reason: !tokenEnvelopeObserved && (lane !== "paired-trial" || fields.token_usage_state === undefined)
+        ? "worker-result-envelope-not-reported"
         : fields.token_usage_state === "partial" ? "worker-token-usage-partial"
           : fields.token_usage_state === "unavailable" ? "worker-token-usage-unavailable" : "worker-tokens-not-reported",
     }),
@@ -1004,7 +1007,7 @@ export function benchmarkNonDispatchSpawn(
         if ((lane === "isolation" || lane === "sweep-fix") && fields.total_cost_usd === undefined && fields.cost_unavailable_reason === undefined) {
           fields = { ...fields, cost_unavailable_reason: "worker-result-not-reported" };
         }
-        if (lane === "review" && fields.tokens === undefined && fields.tokens_unavailable_reason === undefined) {
+        if ((lane === "review" || lane === "paired-trial") && fields.tokens === undefined && fields.tokens_unavailable_reason === undefined) {
           fields = { ...fields, tokens_unavailable_reason: fields.benchmark_run_unavailable_reason
             ?? fields.worker_failure ?? "worker-result-not-reported" };
         }

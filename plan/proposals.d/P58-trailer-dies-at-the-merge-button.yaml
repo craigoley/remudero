@@ -6,6 +6,10 @@
 # R147: W1-T19223's #24499 adds the task line to a direct squash merge of a run branch (src/lib/squash-task-line.ts),
 # a partial remedy under another name. #24501 (W1-T19227) and #24507 (W1-T19228) merged after it naming their task only
 # in the title, and the gather credits neither. The falsifier is unchanged; the record stays open.
+# R176: a stacked PR is the opposite case, too many trailers. Its squash commit carries the trailer of every commit below it. #26169, #26180 and #26185 each start
+# with W1-T20684, and the retro reads only the first trailer (`uncreditedMergesSince` in src/lib/retro.ts), so its list names W1-T20684 four times and never
+# W1-T20685, W1-T20688 or W1-T20691. Had W1-T20684 been credited, all three would have left the list unseen. The last trailer is no better: on #26180 and
+# #26185 it names W1-T20685. Read every trailer, or ask the PR body, which names one task.
 id: P58
 title: 'The attribution surface the fleet writes (PR body) is not the one main keeps (squash commit)'
 status: open

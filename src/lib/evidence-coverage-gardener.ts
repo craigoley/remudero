@@ -181,7 +181,8 @@ function terminalOf(row: Row): BenchmarkTerminalEvidence & { interrupted: boolea
     servedModel: str(row.served_model) ?? null,
     ...(row.step === "worker.attempt" && verifiedAbsence !== undefined
       ? { verifiedServedModelAbsence: verifiedAbsence } : {}),
-    tokensMeasured: nonnegative(tokens?.input) !== undefined && nonnegative(tokens?.output) !== undefined,
+    tokensMeasured: (row.token_usage_state === undefined || row.token_usage_state === "observed")
+      && nonnegative(tokens?.input) !== undefined && nonnegative(tokens?.output) !== undefined,
     ...(durationMs !== undefined ? { durationMs } : {}),
     ...(costUsd !== undefined ? { costUsd } : {}),
     ...(costUnavailableReason ? { costUnavailableReason } : {}),

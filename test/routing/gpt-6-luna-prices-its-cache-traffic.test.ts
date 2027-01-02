@@ -42,10 +42,44 @@ test("W1-T14518 criterion 2: a gpt-6-luna receipt prices its cache reads and wri
     (100 * 0.1 + 800 * 0.01 + 10 * 0.5) / 1_000_000);
 });
 
-test("W1-T14518 criterion 3: a model row with no cache rates prices cache traffic at its input rate, and no reservation moves", () => {
+function assertFlatCachePricingAndReservations(): void {
   const flat = "gpt-oss-120b";
   assert.equal(OPENWEIGHT_PRICES[flat]!.cachedInputUsdPerMillion, undefined);
-  assert.equal(openWeightUsageUsd(flat, 1_000_000, 0, 600_000, 300_000), openWeightUsageUsd(flat, 1_000_000, 0));
+  assert.equal(OPENWEIGHT_PRICES[flat]!.cacheWriteUsdPerMillion, undefined);
+  assert.equal(openWeightUsageUsd(flat, 1_000_000, 0, 600_000, 300_000), 0.15);
+  assert.equal(openWeightReservationUsd(flat, 100_000), (100_000 * 0.15 + 8_000 * 0.6) / 1_000_000);
   assert.equal(openWeightReservationUsd(LUNA, 100_000), (100_000 * 0.1 + 8_000 * 0.5) / 1_000_000);
   assert.equal(openWeightReservationUsd(LUNA, 272_001), (272_001 * 0.2 + 8_000 * 0.75) / 1_000_000);
+}
+
+test("W1-T14518 criterion 3: a model row with no cache rates prices cache traffic at its input rate, and no reservation moves", assertFlatCachePricingAndReservations);
+
+test("W1-T20249 criterion 1: the gpt-6-luna row is dated by the Retail Prices API reading", () => {
+  assert.equal(OPENWEIGHT_PRICES[LUNA]!.readAt, "2026-12-31");
+});
+
+test("W1-T20249 criterion 2: the LongCo cache rates equal the two captured Retail Prices API rows", () => {
+  // Read 2026-12-31 from https://prices.azure.com/api/retail/prices with
+  // $filter=contains(meterName,'6-luna') and armRegionName eq 'eastus', currencyCode='USD'.
+  const cachedInput = { meterName: "6-luna LongCo Cd Inp Std Gl 1M Tokens", unitOfMeasure: "1M", unitPrice: 0.02 };
+  const cacheWrite = { meterName: "6-luna LongCo Cd Wr Std Gl 1M Tokens", unitOfMeasure: "1M", unitPrice: 0.25 };
+  const longContext = OPENWEIGHT_PRICES[LUNA]!.longContext!;
+  assert.equal(longContext.cachedInputUsdPerMillion, cachedInput.unitPrice, cachedInput.meterName);
+  assert.equal(longContext.cacheWriteUsdPerMillion, cacheWrite.unitPrice, cacheWrite.meterName);
+});
+
+test("W1-T20249 criterion 3: a gpt-6-luna receipt settles cached and written tokens at its own tier's cache rates", async () => {
+  near((await settledFor({ prompt_tokens: 900, completion_tokens: 10,
+    prompt_tokens_details: { cached_tokens: 600, cache_write_tokens: 200 } }, "x".repeat(2_000)))!,
+    (100 * 0.1 + 600 * 0.01 + 200 * 0.125 + 10 * 0.5) / 1_000_000);
+  near((await settledFor({ prompt_tokens: 300_000, completion_tokens: 10,
+    prompt_tokens_details: { cached_tokens: 200_000, cache_write_tokens: 60_000 } }, "x".repeat(300_000)))!,
+    (40_000 * 0.2 + 200_000 * 0.02 + 60_000 * 0.25 + 10 * 0.75) / 1_000_000);
+});
+
+test("W1-T20249 criterion 4: a price row with no cache rates prices cache traffic at its input rate", assertFlatCachePricingAndReservations);
+
+test("W1-T20249 criterion 5: the ShortCo cache pair of gpt-6-luna is unchanged", () => {
+  const row = OPENWEIGHT_PRICES[LUNA]!;
+  assert.deepEqual([row.cachedInputUsdPerMillion, row.cacheWriteUsdPerMillion], [0.01, 0.125]);
 });
