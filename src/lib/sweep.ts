@@ -30356,6 +30356,7 @@ async function runSweepPinned(
       ...(armVerdictHistory.error !== undefined ? { error: armVerdictHistory.error } : {}) });
   };
   const prior = priorActionsFromLedger(ledgerLines, openPrs, deps.sampleLoad, now);
+  const recoveredReviewerFreshnessKeys = new Set<string>();
   const freshnessBackoff = async (
     refusals: ReadonlyMap<string, ReviewerCodeFreshnessRefusal>, pr: OpenPrView,
   ): Promise<string | undefined> => {
@@ -30390,7 +30391,9 @@ async function runSweepPinned(
         refusal.probe = { attemptedAt: now, backoffMinutes: nextBackoff, loadedCodeSha: recovery.loadedCodeSha, fresh };
       }
     }
-    return reviewerCodeFreshnessBackoffReason(refusals, key, policy, now, recovery);
+    const backoff = reviewerCodeFreshnessBackoffReason(refusals, key, policy, now, recovery);
+    if (backoff === undefined && refusal?.freshness === "stale") recoveredReviewerFreshnessKeys.add(key);
+    return backoff;
   };
   if (deps.repairAdmissionSurface !== "light") {
     const eligibilityOutcomes: ReviewAdmissionOutcomes = {
@@ -32370,7 +32373,9 @@ async function runSweepPinned(
           ((row.step === "review.posted" || row.step === "review.post_refused") &&
             reviewOutcomeKey(String(row.task_id ?? ""), typeof row.pr_url === "string" ? row.pr_url : undefined,
               String(row.head_sha ?? ""), typeof row.review_input_digest === "string" ? row.review_input_digest : undefined) === reviewKey));
-        reviewerWithheld = latest?.step === "review.skipped_stale_reviewer_code" || latest?.reviewer_code_freshness === "stale";
+        const recoveredFreshness = recoveredReviewerFreshnessKeys.has(reviewKey);
+        reviewerWithheld = !recoveredFreshness &&
+          (latest?.step === "review.skipped_stale_reviewer_code" || latest?.reviewer_code_freshness === "stale");
       } catch (error) {
         blockerReadFailure = { reason: String(error) };
       }
