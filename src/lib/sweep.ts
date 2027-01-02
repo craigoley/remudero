@@ -22888,8 +22888,8 @@ export function codeScanningFixCiFailures(alerts: readonly CodeqlHeadAlert[], re
   }));
 }
 
-/** W1-T10066: replace a blank CodeQL result log with alerts from this head, or explain why no alerts were available.
- * Keep existing log text and unrelated failures. #14202: a failed `security-merge-policy` status uses the same alert evidence and shares it with CodeQL. */
+/** W1-T10066: emit one entry per alert at this head. Without alerts, keep existing log text or explain the blank.
+ * #14202: CodeQL and `security-merge-policy` share one alert set. Pass unrelated failures through. */
 export function withCodeqlAlertEvidence(pr: Pick<OpenPrView, "headSha" | "codeqlHeadAlerts" | "securityMergePolicy">,
   failures: readonly CiFailure[]): CiFailure[] {
   const observed = pr.codeqlHeadAlerts;
@@ -23216,10 +23216,8 @@ function onlySecurityPolicyPending(rollup: RollupCheckEntry[] | undefined): bool
     policy.description === CODEQL_RESULT_MISSING_STATUS;
 }
 
-/** W1-T17505 — one full pass over a pending security-merge-policy. Once this head's CodeQL run completed, a fresh rollup
- *  still shows the producer's pending wait as the only running context, and a fresh decision answers this head, the trusted
- *  producer is re-run once for the head. CodeQL still running, a status that moved, or a read at another head returns the
- *  rows' own reason unchanged; a read that throws is named and dispatches nothing. It never writes a status itself. */
+/** W1-T17505: rerun the producer once after CodeQL completes, only if a fresh rollup shows its pending wait alone and the decision answers this head.
+ * Keep the existing reason when those facts change. Report read errors and leave status writes to the producer. */
 export async function observeSecurityPolicyPendingAfterCodeql(deps: SweepDeps, lines: ReadonlyArray<Record<string, unknown>>,
   pr: OpenPrView, reason: string): Promise<string> {
   if (!deps.readCodeqlWorkflowRuns || !deps.readCiGateRollup || !deps.readSecurityMergeObservation ||
@@ -23337,9 +23335,7 @@ export async function observeCodeqlConfigurationWarning(deps: SweepDeps, lines: 
         { label: "file the recovery rule", detail: "Read the captured receipt and file the operator-reviewed recovery task it supports." },
       ], `CodeQL run ${run.id} completed again with the warning standing`);
     } else if (quietRuns !== undefined) {
-      // W1-T13663 — GitHub does not re-judge an unchanged head on its own (all 4 real heads read 2026-11-18), so a warning
-      // captured on an earlier pass with no CodeQL run here open or begun (created or re-run) after it waits on nothing. The remedy is the
-      // owner's: the sweep pushes nothing, re-runs nothing and writes no status.
+      // W1-T13663: an earlier capture with no open or newer CodeQL attempt needs the owner's intervention (four heads observed 2026-11-18).
       const reason = `CodeQL configuration-not-found stands at head ${pr.headSha.slice(0, 7)} of #${pr.prNumber}: GitHub's trusted ` +
         `CodeQL check ${warning.checkId} completed at ${warning.completedAt} still reads "${warning.title}", first captured on an ` +
         `earlier pass from check ${String(first.check_id)}, and GitHub has not re-judged it at this head: of ${quietRuns} CodeQL ` +
@@ -23361,9 +23357,8 @@ type CodeScanningGate =
   | { kind: "hold"; reason: string; fixOwnsHold?: true }
   | { kind: "fix" | "escalate"; reason: string; alerts: readonly CodeqlHeadAlert[] };
 
-/** W1-T5633 — decide the `mergeable` arm's code-scanning question for one head. See the block comment
- *  above. The ruling is read back from its ledger row, so a judgment that lands after the pass that
- *  started it still decides the next one; only a judgment IN FLIGHT holds, and the pool's bound ends it. */
+/** W1-T5633: the next pass reads late code-scanning rulings from the ledger.
+ * A judgment holds the mergeable arm while in flight, up to the pool's bound. */
 async function codeScanningGateForHead(
   pr: OpenPrView,
   lines: ReadonlyArray<Record<string, unknown>>,
@@ -34297,8 +34292,8 @@ async function runSweepPinned(
         }
       }
     }
-    // W1-T10339: an open needs-human escalation (`fix.stood_down` at `rung.strike`) permits one fix-on-pr per head and cause.
-    // W1-T13045: an unchanged-input hold (R4) retains its refused-escalate disposition, blocker and dedup, and records `standDownHoldRemedy` in place of the issue.
+    // W1-T10339: the open needs-human escalation hold (`fix.stood_down` at `rung.strike`) takes the remedy once per head and cause.
+    // An unchanged-input hold would recur (R4). W1-T13045 keeps the disposition, blocker and dedup, and records `standDownHoldRemedy` in place of the issue.
     const ownStandDownHold = standDownHold !== undefined && !standDownHold.reason.includes("ALREADY OPEN");
     if (deps.parkedPr && !deps.dryRun && !strikeLadderDue && !sloLadderDue && !ownStandDownHold && !designAdoptionDeferred &&
         !conflictAskExpired && (disposition === "refused-escalate" ||
@@ -38996,9 +38991,7 @@ export function refreshAdmissionWaiters(lines: ReadonlyArray<Record<string, unkn
       ? [`${entry.pr_number}@${entry.head_sha}`] : []));
 }
 
-/** W1-T11510 — the select half of {@link runLightPassReadyRefresh}, for a pass that may arm but never refresh:
- *  every head the ordinary pass's refresh could pick, and the refresh admission's waiters, from ONE ledger read.
- *  It calls no update-branch. */
+/** W1-T11510: use one ledger read to select {@link runLightPassReadyRefresh}'s candidates and waiters for an arm-only pass. */
 export async function selectLightPassReadyOverlap(
   openPrs: readonly OpenPrView[],
   deps: Pick<SweepDeps, "ledgerPath" | "readLedger" | "behindMainByPr" | "baseChangedFilesByPr" | "readPrFileSource" | "now">,
