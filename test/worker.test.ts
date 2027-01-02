@@ -22,6 +22,7 @@ import {
   appendQuestion,
   appendQuestionAnswer,
   cacheTokenLedgerFields,
+  capacityReadingMaxAge,
   collectWorkerResult,
   clearClaudeCapacityCache,
   readClaudeProviderCapacity,
@@ -38,6 +39,7 @@ import {
   workerEvidenceFields,
   workerLedgerFields,
   workerTranscript,
+  type CapacityReading,
 } from "#src/lib/worker.js";
 import { ledgeredNonDispatchSpawn, runReview } from "#src/run-task.js";
 import { BoundedOutput } from "#src/lib/bounded-file-tail.js";
@@ -2255,6 +2257,29 @@ test("W1-T11791 criterion 1: launched subscription refusal records its reset and
       { nowMs: holds[0].reset_at_ms - 1, policy: [] }).reason, "refused-until-reset");
     assert.equal(providerEligibility(await applyClaudeRefusalHold(capacity, join(root, "state"), holds[0].reset_at_ms), 10).eligible, true);
   } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
+test("W1-T20773 criterion 6: capacity readings keep their prior outputs", () => {
+  const readings: CapacityReading[] = [40, 44, 48, 52].map((usedPercent, index) => ({
+    at: Date.parse("2026-12-29T12:00:00Z") + index * 1_024_000,
+    value: {
+      provider: "claude",
+      readable: true,
+      accountLabel: "account",
+      windows: [{ name: "session", usedPercent }],
+    },
+  }));
+
+  assert.deepEqual(capacityReadingMaxAge(readings, 10, 60_000), {
+    maxAgeMs: 9_728_000,
+    basis: "rate",
+    distancePercent: 38,
+    ratePercentPerMs: 0.00000390625,
+  });
+  assert.deepEqual(capacityReadingMaxAge(readings.slice(-1), 10, 60_000), {
+    maxAgeMs: 60_000,
+    basis: "capacityCacheMs",
+  });
 });
 
 test("W1-T11791 criterion 2: a launched refusal excludes Claude even with cached readable capacity", async () => {

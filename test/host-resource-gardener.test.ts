@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fixedClock } from "#src/lib/clock.js";
 import type { Escalation } from "#src/lib/escalate.js";
 import type { GardenCheckout } from "#src/lib/gardener.js";
+import * as hostResourceGardener from "#src/lib/host-resource-gardener.js";
 import {
   consumerShardYaml,
   evaluateHost,
@@ -29,6 +30,7 @@ import {
 } from "#src/lib/host-resource-gardener.js";
 import { appendLedger, rotateLedger } from "#src/lib/ledger.js";
 import { LEDGER_FILENAME } from "#src/lib/ledger-path.js";
+import * as robustFit from "#src/lib/robust-fit.js";
 import { RMD_TMP_PREFIX } from "#src/lib/tmp.js";
 import { ownedFixtureDir } from "#test/helpers/owned-fixture-dir.js";
 
@@ -87,6 +89,22 @@ function history(over: { host?: string; count?: number; stepMin?: number; freeAt
 function seed(dir: string, samples: readonly HostSample[]): void {
   writeFileSync(samplesPath(dir), samples.map((s) => JSON.stringify(s)).join("\n") + "\n");
 }
+
+test("W1-T20773 criterion 3: the host module exposes the leaf helpers by identity", () => {
+  assert.strictEqual(hostResourceGardener.median, robustFit.median);
+  assert.strictEqual(hostResourceGardener.theilSen, robustFit.theilSen);
+});
+
+test("W1-T20773 criterion 4: the shared fit keeps slope 2 and intercept 1 with one outlier", () => {
+  const points: hostResourceGardener.Point[] = [
+    { x: 0, y: 1 },
+    { x: 1, y: 3 },
+    { x: 2, y: 5 },
+    { x: 3, y: 7 },
+    { x: 4, y: 1000 },
+  ];
+  assert.deepEqual(robustFit.theilSen(points), { slope: 2, intercept: 1 });
+});
 
 test("W1-T4804: a heartbeat sample is appended only for a new beat", () => {
   const dir = stateDir();
