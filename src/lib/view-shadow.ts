@@ -55,6 +55,8 @@ export const SHADOW_READY_HOURS = 72;
 /** PRIMARY CONTROL: an unfinished count of hours starts again after this long with no matching sample. */
 export const SHADOW_HOURS_GAP_MS = 6 * 60 * 60_000;
 const HOUR_MS = 60 * 60_000;
+/** PRIMARY CONTROL: report a skip-only episode after two hours, when another comparison skips. */
+const VIEW_SHADOW_HELD_MS = 2 * HOUR_MS;
 const ID_KEYS = ["taskId", "task_id", "instanceId", "id", "repo", "prNumber", "number", "name", "key"] as const;
 /** Build and freshness stamps: they differ on every recompute, so they are never a diff. */
 const TIME_KEYS: ReadonlySet<string> = new Set(["generatedAt", "generated_at", "asOf", "as_of"]);
@@ -743,7 +745,7 @@ function classifyDerived(inputs: readonly string[], judged: ReadonlyArray<{ path
   return { classification: top, reason: `computed from ${inputs.join(" ")}, each explained (${classes.join(", ")})` };
 }
 
-export interface ShadowReadiness extends Omit<ViewShadowState, "streakKeys" | "hourly" | "summary" | "view" | "qualificationRefusal" | "population" | "projects"> {
+export interface ShadowReadiness extends Omit<ViewShadowState, "streakKeys" | "hourly" | "held" | "summary" | "view" | "qualificationRefusal" | "population" | "projects"> {
   view: string;
   /** Required keys, from committed pages for project and paged views, or from the sampled streak. */
   keys: number;
@@ -884,7 +886,7 @@ function countHour(hourly: ShadowHours | undefined, now: number, keys: number): 
  * bound from traffic. It counts only samples taken since the count began, and a paged view, judged per page, has no such count.
  */
 export function shadowReadiness(view: string, state: ViewShadowState, nowMs: number, storedKeyCount?: number, requirement?: PopulationRequirement, projectRequirement?: ProjectPageRequirement): ShadowReadiness {
-  const { streakKeys, summary: _summary, view: _storedView, qualificationRefusal, population: _population, projects: _projects, hourly, ...s } = state;
+  const { streakKeys, held: _held, summary: _summary, view: _storedView, qualificationRefusal, population: _population, projects: _projects, hourly, ...s } = state;
   const keys = projectRequirement?.pages?.size ?? requirement?.population?.pages.length ?? Math.max(1, storedKeyCount ?? streakKeys?.length ?? 0);
   const spanMs = s.firstRequestMs === null ? 0 : nowMs - s.firstRequestMs;
   const requestsPerDay = spanMs >= DAY_MS ? (s.requests * DAY_MS) / spanMs : null;
@@ -997,6 +999,7 @@ function currentPopulationRefusal(state: ViewShadowState, requirement: Populatio
 export interface ViewShadowOptions {
   clock?: Clock;
   log: (step: string, extra: Record<string, unknown>) => void;
+  onHeld?: (episode: { view: string; sinceMs: number; skipped: number; reason: string }) => void;
   evidence: (input: Parameters<typeof readShadowEvidence>[1] & { view: string; key: string }) => ShadowEvidence;
   store?: ShadowStore;
   /** Current producer identities; earlier generations' receipts cannot qualify these projections. */
@@ -1148,10 +1151,21 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
       if (generationUnready === undefined) delete state.qualificationRefusal;
       else state.qualificationRefusal = generationUnready;
       const unready = generationUnready ?? projectUnready ?? (legacy.unready !== undefined ? `legacy ${legacy.unready}` : viewUnready === undefined ? undefined : `view ${viewUnready}`);
+      const stateKey = qualifiedStateKey(view, required);
       if (unready !== undefined) {
         Object.assign(state, { skipped: (state.skipped ?? 0) + 1, lastSkippedMs: now, lastSkipReason: unready });
+        const episode = state.held ??= { sinceMs: now, skipped: 0, reported: false };
+        episode.skipped++;
         summarize(view, state, now, { skipped: true });
-        persist(qualifiedStateKey(view, required), state, { reset: false });
+        const report = !episode.reported && now - episode.sinceMs >= VIEW_SHADOW_HELD_MS;
+        const saved = report ? { ...state, held: { ...episode, reported: true } } : state;
+        persist(stateKey, saved, { reset: false });
+        if (report) {
+          states.set(stateKey, saved);
+          const alert = { view, sinceMs: episode.sinceMs, skipped: episode.skipped, reason: unready };
+          opts.log("view.shadow_held", alert);
+          opts.onHeld?.(alert);
+        }
         return { view, key, diffs: [], skipped: unready };
       }
       let populationChanged = false;
@@ -1179,6 +1193,7 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
         populationChanged = true;
       }
       state.samples++;
+      delete state.held;
       state.streakSinceMs ??= now;
       const raw = diffViewData(legacy.data, body.data).map((d) => {
         const members = legacy.members?.[d.path];
@@ -1202,7 +1217,6 @@ export function createViewShadow(opts: ViewShadowOptions): ViewShadow {
         return inputs ? { path: d.path, ...classifyDerived(inputs, judged) } : judged.find((j) => j.path === d.path)!;
       });
       for (const d of diffs) state.diffs[d.classification]++;
-      const stateKey = qualifiedStateKey(view, required);
       const reset = diffs.some((d) => d.classification === "real");
       if (reset) {
         Object.assign(state, { streakSamples: 0, streakSinceMs: now, lastRealMs: now, hourly: undefined, streakKeys: population?.pages.map(page => page.logicalKey) ?? [] });
