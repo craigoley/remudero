@@ -69,6 +69,7 @@ export type LintCheck =
   | "record-task"
   | "proof-name-resolution"
   | "proof-unit-test-unresolvable"
+  | "proof-existing-test-file"
   | "credited-test-path"
   | "credited-file-coverage"
   | "shared-proof"
@@ -2160,6 +2161,26 @@ function exactUnitTestTargetPath(proof: string): string | undefined {
   return whitelisted.label;
 }
 
+/** Whole-file proofs discriminate only when the task creates the file. Keep old findings advisory;
+ *  plan-only promotion blocks newly introduced ones. As with rule-suite scope, base lint uses moduleExists. */
+function proofExistingTestFileViolations(task: Task, opts: LintOpts): LintViolation[] {
+  const exists = opts.pathExistsAtBase ?? opts.moduleExists;
+  if (!exists) return [];
+  return (task.acceptance ?? []).flatMap((c, index): LintViolation[] => {
+    if (c.satisfied_by || (c as { kind?: unknown }).kind === "guard") return [];
+    const path = exactUnitTestTargetPath(c.proof ?? "");
+    if (!path || !exists(path)) return [];
+    return [{
+      check: "proof-existing-test-file",
+      severity: "warn",
+      message:
+        `task ${task.id} criterion ${index + 1} proves its work with the whole test file ${path}, which main already has. ` +
+        `Use \`unit test: ${task.id} criterion ${index + 1}\` and give the new test that title; a whole-file proof may pass at base too. ` +
+        "For a task that changes only tests, use a grep proof for the new title in that file, because the base run copies test files.",
+    }];
+  });
+}
+
 // ── SHARED-PROOF (W1-T2967 — one proof cannot answer several claims) ──────────────────────
 // Advisory: identical proofs may not answer distinct claims, though one falsifier may legitimately
 // prove several; say so.
@@ -3558,6 +3579,7 @@ export function callSiteViolations(task: Task, opts: LintOpts = {}): LintViolati
  */
 export const PLAN_ONLY_NEW_TASK_DIAGNOSTIC_CHECKS: ReadonlySet<LintCheck> = new Set([
   "shared-proof",
+  "proof-existing-test-file",
   "call-site",
   "proof-scope",
   "shard-shape",
@@ -3785,6 +3807,7 @@ const BUILD_VERIFICATION_CHECKS = new Set<LintCheck>([
   "proof-name-resolution",
   "proof-unit-test-unresolvable",
   "proof-base-discrimination",
+  "proof-existing-test-file",
   "proof-unit-test-base-wrapper",
   "proof-test-only-discrimination",
   "rule-suite-precheck-scope",
@@ -4032,6 +4055,7 @@ export function lintTask(task: Task, opts: LintOpts = {}): LintResult {
   violations.push(...recordTaskViolations(task));
   violations.push(...proofNameResolutionViolations(task, opts));
   violations.push(...proofUnitTestUnresolvableViolations(task, opts));
+  violations.push(...proofExistingTestFileViolations(task, opts));
   violations.push(...creditedTestPathViolations(task, opts));
   violations.push(...creditedFileCoverageViolations(task, opts));
   violations.push(...verbRegistryFilesViolations(task));
