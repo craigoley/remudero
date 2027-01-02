@@ -1613,7 +1613,7 @@ render_exit_watch() {
 # The stream holds no launcher lock; each event enters the same launcher as the timer.
 if [ "${1:-}" = --watch-exits ]; then
   docker events --filter type=container --filter event=die --filter "container=$FLEET_CONTAINER" \
-    --format '{{.ID}} {{.Actor.Attributes.name}}' |
+    --format '{{.Actor.ID}} {{.Actor.Attributes.name}}' |
     while read -r id name; do
       [ "$name" = "$FLEET_CONTAINER" ] || continue
       "$0" --exit-event "$id" || echo "rmd-relaunch: exit revival failed for $id; watchdog will retry." >&2
