@@ -1464,6 +1464,7 @@
     "product_notes.plan_failed": "W1-T18324: a diagnostic that the notes planner threw; the next pass tries again from the notes' own progress file, and nothing re-reads the row.",
     "product_plan.checkout_left": "W1-T14723: an audit row naming why a product re-plan's checkout was left behind the live head; the refusal body carries the same reason to the Console",
     "proof.cpu_admission_waiting": "W1-T18129: a review proof's wait for CPU when it starts and every five minutes, with its place and who is ahead; a person reads it to see why a review stands still.",
+    "provider.capacity_reuse": "Records changes in Claude capacity freshness for operators. The worker makes each decision from its process-local readings and never uses the ledger as a cache.",
     "provider.readability_state_unreadable": "W1-T15495: a diagnostic that the per-provider unreadable-since file could not be read, so the pass restarts the hour from now; the file is rewritten the same pass, and nothing re-reads the row.",
     "provider.readability_state_write_failed": "W1-T15495: a diagnostic that the per-provider unreadable-since file could not be written; the next pass retries from the file it has, and nothing re-reads the row.",
     "provider.readability_watch_failed": "W1-T15495: a diagnostic that the daemon's readability watch threw; the next pass watches again and no routing input changes, so nothing re-reads the row.",
