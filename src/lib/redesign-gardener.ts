@@ -27,7 +27,7 @@ import { escapeGrepLiteral, planPrPreflightAtCommitAsync } from "./plan-pr-emitt
 import { PR_OPEN_SATISFIED_BY_MAIN_STEP } from "./pr-open.js";
 import { raiseRiskToHigh } from "./proof-amendment.js";
 import { ACCEPTANCE_PROOF_GRAMMAR } from "./proof-grammar.js";
-import { liveRefusalClasses, liveRefusals, refusalHoldRecordChanged, refusalPointerAsRefused } from "./refusal-amendment.js";
+import { liveRefusalClasses, liveRefusals, refusalHoldRecordChanged, refusalPointerAsRefused, refusalsByHold } from "./refusal-amendment.js";
 import { materialiseBaseGrepTree } from "./proof-base-stale.js";
 import { INSTRUMENT_SURFACE, certainHeadRefusals, commentOnlyGrepProofRefusal, isDialectPrefixed, parseWhitelistedProof, resolveNameFilteredCandidates, resolveProofTestPath } from "./review.js";
 import { declaresDesignInvariant, designContractChanged, lintTask, promoteIntroducedPlanOnlyDiagnostics, sharedProofViolations, taskRulingPin } from "./task-linter.js";
@@ -502,7 +502,16 @@ const OPERATOR_INPUT_ASK = [
   "counts or joins, and a window in whole days that covers the period it measures. Code checks each name, so choose the",
   "likeliest ones instead of asking a person to confirm them.",
   "Otherwise: Change a proof or add a file so the next build can satisfy the same claim without that input, or answer GRILL",
-  "and say in the reason what a person must decide.",
+  "and say in the reason what a person must decide. Only a `unit test:` proof counts as a changed proof here: a `grep:` shows",
+  "that a text is there, never that the missing input was supplied.",
+];
+
+/** For a criterion that an earlier amendment already answered: {@link statedPreconditionRefusal} refuses another one. */
+const OPERATOR_INPUT_ASKED_AGAIN = [
+  "",
+  "OPERATOR INPUT STILL MISSING: a worker refused a criterion as needs-operator-input, an amendment answered it, and the next",
+  "worker refused the same criterion for the same lack. Another amendment is refused. Answer GRILL and say in the reason, in",
+  "one plain sentence, what a person must decide or supply, or answer RETIRE when main already satisfies the claims.",
 ];
 
 const PREMISE_GONE_ASK = [
@@ -571,7 +580,8 @@ export function redesignPrompt(candidate: RedesignCandidate, stepMenu = "", symp
     ...candidate.evidence.map((e) => `- ${e}`),
     ...(candidate.evidence.some((e) => e.includes(NEW_FINDINGS_MARKER)) ? THREAT_MODEL_ASK : []),
     ...(premiseGone(candidate.text) ? PREMISE_GONE_ASK : []),
-    ...(awaitsOperatorInput(candidate.text) ? [...OPERATOR_INPUT_ASK, "", stepMenu] : []),
+    ...(!awaitsOperatorInput(candidate.text) ? []
+      : inputAskedAgain(candidate.text).length > 0 ? OPERATOR_INPUT_ASKED_AGAIN : [...OPERATOR_INPUT_ASK, "", stepMenu]),
     ...(symptom === undefined ? [] : expectedSymptomAsk(symptom)),
   ].join("\n");
 }
@@ -697,13 +707,30 @@ export function redesignEditRefusal(
 
 const awaitsOperatorInput = (shardText: string): boolean => liveRefusalClasses(shardText).has("needs-operator-input");
 
+/** The criteria a worker refused as needs-operator-input again, after a redesign had amended the record for that refusal. */
+const inputAskedAgain = (shardText: string): number[] => {
+  const { live, amended } = refusalsByHold(shardText);
+  const answered = new Set(amended.filter((one) => one.class === "needs-operator-input").map((one) => one.criterion));
+  return [...new Set(live.filter((one) => one.class === "needs-operator-input" && answered.has(one.criterion)).map((one) => one.criterion))];
+};
+
 /** W1-T16983: any amendment changes the record, and a changed record releases its hold. When a worker refused for input
- *  only a person can give, an edit of words alone supplies none of it, so the next build meets the same refusal. */
+ *  only a person can give, an edit of words alone supplies none of it, so the next build meets the same refusal.
+ *
+ *  OBSERVED 2026-12-15 to 2027-01-02: a first amendment often supplied the input, but one that answered the same criterion a
+ *  second time never did. A design that waited for a person's ruling was "answered" twice with ledger steps, and a missing
+ *  outside value with `grep:` proofs for placeholder text. So a second refusal is the person's question, and a proof that
+ *  only looks for a text never stands for the input. */
 export function statedPreconditionRefusal(shardText: string, task: Task, edit: RedesignEdit): string | undefined {
+  const again = inputAskedAgain(shardText);
+  if (again.length > 0) {
+    return `a worker refused criterion ${again.join(", ")} as needs-operator-input again, after an amendment had answered that refusal: ` +
+      "another amendment would buy another refused build. Answer GRILL and say what a person must decide or supply";
+  }
   const changes = evidenceGrows(task, edit) || edit.filesAdd.some((path) => !(task.files ?? []).includes(path)) ||
-    edit.proofs.some(({ criterion, proof }) => task.acceptance?.[criterion - 1]?.proof !== proof);
+    edit.proofs.some(({ criterion, proof }) => proof.trimStart().startsWith("unit test:") && task.acceptance?.[criterion - 1]?.proof !== proof);
   if (changes || !awaitsOperatorInput(shardText)) return undefined;
-  return "a worker refused this task as needs-operator-input, and the amendment changes no file, no proof and no ledger row: stating the " +
+  return "a worker refused this task as needs-operator-input, and the amendment adds no file, no `unit test:` proof and no ledger row: stating the " +
     "missing input does not supply it, so the next build would be refused again. Answer GRILL when a person must decide";
 }
 
