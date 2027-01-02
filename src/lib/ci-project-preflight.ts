@@ -3,7 +3,7 @@ import { join, posix, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import { parse as parseYaml } from "yaml";
 import { resolveOwnerRepoAt } from "./owner-repo.js";
-import { targetDeclaredEmpty, targetProfileFor } from "./target-profiles.js";
+import { targetDeclaredEmpty, targetProfileFor, type TargetProfile } from "./target-profiles.js";
 import { commitlintStep, defaultPreflightSpawn, emitterChecksStep, type PreflightDeps } from "./commit-message.js";
 import { boundedSuiteLeaf, LOCAL_FULL_SUITE_TIMEOUT_MS, type CiParityStepResult } from "./ci-parity.js";
 import { acquireTestSlot, lowPriorityCommand, readMemoryHeadroom, testSlotExecutionAllowed, type TestSlotLease, type TestSlotOptions } from "./test-slot.js";
@@ -51,7 +51,9 @@ export function ciDeclarationGaps(ciYmlText: string | readonly string[], scriptN
 }
 
 /** Canonical identity is read from this checkout, never from flags, package metadata or cwd shape. */
-export function resolveProjectPreflight(root: string, options: ProjectPreflightOptions = {}): ProjectPreflight {
+export function resolveProjectPreflight(root: string, options: ProjectPreflightOptions = {},
+  /** W1-T20741: rows that replace the reviewed contract's row lookup for this call. Production passes none. */
+  rows?: readonly TargetProfile[]): ProjectPreflight {
   let repository: string | undefined;
   try {
     const target = resolveOwnerRepoAt(root);
@@ -71,7 +73,8 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
       accessSync(join(HARNESS_ROOT, "commitlint.config.mjs"), constants.R_OK);
       return { kind: "consumer", root, repository, harnessRoot: HARNESS_ROOT, commands: [] };
     }
-    const quality = targetProfileFor(target.owner, target.repo)?.preflight;
+    const row = rows ? rows.find(one => one.owner === target.owner && one.repo === target.repo) : targetProfileFor(target.owner, target.repo);
+    const quality = row?.preflight;
     if (quality?.kind === "core") return { kind: "core", root, repository };
     if (!quality) throw new Error(`unregistered quality profile: ${repository}`);
     if (options.proofs) throw new Error("consumer proof discrimination is unavailable in this preflight profile");
