@@ -73,7 +73,7 @@ test("an idle published Claude worktree retires with its ignored tmp/ and state/
   } finally { rmSync(fx.root, { recursive: true, force: true }); }
 });
 
-test("the GitHub publication proof reads ~/.gh-token when cron supplies no GH_TOKEN", () => {
+test("the GitHub publication proof reads the referenced ~/.gh-token when cron supplies no GH_TOKEN", () => {
   for (const withToken of [true, false]) {
     const fx = fixture();
     try {
@@ -90,8 +90,13 @@ test("the GitHub publication proof reads ~/.gh-token when cron supplies no GH_TO
 case "$2" in "repos/craigoley/remudero/commits/${head}/pulls") echo 0 ;; *) exit 1 ;; esac
 `, { mode: 0o755 });
       if (withToken) writeFileSync(join(fx.home, ".gh-token"), "fixture-token\n", { mode: 0o600 });
+      if (withToken) {
+        mkdirSync(join(fx.home, "Remudero/state"), { recursive: true });
+        writeFileSync(join(fx.home, "Remudero/state/github-credential-references.json"),
+          JSON.stringify({ references: [{ scope: "craigoley/remudero", kind: "file", name: join(fx.home, ".gh-token") }] }));
+      }
       age(wt, 7);
-      const r = run(fx, { RMD_CLEANUP_LIVE_CHECKOUTS: "", RMD_CLEANUP_AGENT_SCRATCH: "", GH_TOKEN: "",
+      const r = run(fx, { RMD_CLEANUP_LIVE_CHECKOUTS: "", RMD_CLEANUP_AGENT_SCRATCH: "", GH_TOKEN: "", HOME: fx.home,
         PATH: `${join(fx.root, "bin")}:${process.env.PATH}` });
       assert.equal(r.status, 0, r.stderr + r.stdout);
       assert.equal(existsSync(wt), !withToken, r.stdout);
