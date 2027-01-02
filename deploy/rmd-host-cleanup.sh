@@ -2138,6 +2138,147 @@ snapshot_docker() {
     *) DOCKER_OK=0 ;;
   esac
 }
+
+# The installer ships this file on its own. Speak host-recycle-lock.sh's mkdir/holder protocol
+# here too; never reclaim another holder. A root pass uses the installed script owner's home.
+prune_fleet_docker() (
+  local recycle_home="$CLEAN_HOME" lock units files file launcher text names="" ids id row name state image
+  local containers="" images="" rows repo created stamp reason used="|" previous="" rank=0 owned=0
+  if [ "$DOCKER_OK" != 1 ]; then log "KEEP fleet Docker: Docker probe failed (fail closed)"; return; fi
+  if [ "$RUN_UID" = 0 ] && [ "$CLEAN_HOME" = "${HOME:-/}" ]; then
+    recycle_home="$(dirname "$SEED_GUARD_DIR")"
+    # The installed copy lives directly in the service user's home, unlike deploy/ in a checkout.
+    if [ "${SEED_GUARD_DIR##*/}" != deploy ]; then recycle_home="$SEED_GUARD_DIR"; fi
+  fi
+  lock="${RMD_RECYCLE_HOST_LOCK:-$recycle_home/.local/state/remudero/recycle-container.lock}"
+  if [ "$DRY_RUN" = 1 ]; then
+    if [ -e "$lock" ] || [ -L "$lock" ]; then log "KEEP fleet Docker: recycle lock present ($lock)"; return; fi
+  else
+    if ! mkdir -p -- "$(dirname "$lock")" || ! mkdir -- "$lock" 2>/dev/null; then
+      log "KEEP fleet Docker: recycle lock unavailable ($lock)"; return
+    fi
+    owned=1
+    trap 'if [ "$owned" = 1 ]; then rm -f -- "$lock/holder"; rmdir -- "$lock"; fi' EXIT
+    if ! printf '%s host-janitor\n' "$$" > "$lock/holder"; then
+      log "KEEP fleet Docker: recycle holder unwritable ($lock)"; return
+    fi
+  fi
+
+  # Units name either a container directly or the installer's generated launcher. Read only
+  # container-name tokens from those files; never evaluate a unit or a launcher as shell code.
+  for units in "${RMD_UNIT_DIR:-${ROOT_FS%/}/etc/systemd/system}" "${ROOT_FS%/}/run/systemd/system" \
+      "${ROOT_FS%/}/usr/lib/systemd/system" "${ROOT_FS%/}/lib/systemd/system" "$CLEAN_HOME/.config/systemd/user"; do
+    [ -d "$units" ] || continue
+    files="$(find "$units" -maxdepth 3 \( -name '*.service' -o -name '*.conf' \) -print 2>/dev/null)" || {
+      log "KEEP fleet Docker: unit inventory unreadable ($units)"; return;
+    }
+    while IFS= read -r file; do
+      [ -n "$file" ] || continue
+      text="$(cat -- "$file" 2>/dev/null)" || { log "KEEP fleet Docker: unit unreadable ($file)"; return; }
+      names+=$'\n'"$(printf '%s\n' "$text" | grep -oE 'remudero-[a-zA-Z0-9_.-]+' || true)"
+      while IFS= read -r launcher; do
+        [ -n "$launcher" ] || continue
+        # Most units launch a binary; only scripts can supply an indirect container name.
+        if [ -f "$launcher" ] && [ -r "$launcher" ]; then
+          [ "$(head -c 2 -- "$launcher")" = '#!' ] || continue
+        else
+          case "${file##*/}" in rmd-*|remudero-*) log "KEEP fleet Docker: unit launcher unreadable ($launcher)"; return ;; *) continue ;; esac
+        fi
+        text="$(cat -- "$launcher" 2>/dev/null)" || { log "KEEP fleet Docker: unit launcher unreadable ($launcher)"; return; }
+        names+=$'\n'"$(printf '%s\n' "$text" | grep -oE 'remudero-[a-zA-Z0-9_.-]+' || true)"
+      done < <(sed -nE 's/^Exec(Start|Stop|Reload)(Pre|Post)?=[-+!:@]*([^[:space:]]+).*$/\3/p' "$file")
+    done <<< "$files"
+  done
+
+  # Inspect all containers, including non-fleet users of fleet images. Finish every probe before
+  # removing anything: a partial snapshot cannot prove that any container or image is unused.
+  ids="$($DOCKER_CMD ps -aq --no-trunc 2>/dev/null)" || { log "KEEP fleet Docker: container list probe failed"; return; }
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    row="$($DOCKER_CMD inspect --format '{{.Name}}|{{.State.Status}}|{{.Image}}' "$id" 2>/dev/null)" || {
+      log "KEEP fleet Docker: container probe failed ($id)"; return;
+    }
+    IFS='|' read -r name state image <<< "$row"
+    name="${name#/}"
+    if [[ ! "$name" =~ ^[a-zA-Z0-9][a-zA-Z0-9_.-]*$ ]] || [[ ! "$image" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+      log "KEEP fleet Docker: container evidence incomplete ($id)"; return
+    fi
+    case "$state" in created|exited|dead|running|paused|restarting|removing) ;; *) log "KEEP fleet Docker: unknown container state ($name)"; return ;; esac
+    containers+="$id|$name|$state|$image"$'\n'
+  done <<< "$ids"
+  rows="$($DOCKER_CMD image ls --no-trunc --format '{{.Repository}}|{{.ID}}|{{.CreatedAt}}' 2>/dev/null)" || {
+    log "KEEP fleet Docker: image list probe failed"; return;
+  }
+  while IFS='|' read -r repo image created; do
+    [ -n "$repo" ] || continue
+    case "${repo##*/}" in remudero|remudero-*) ;; *) continue ;; esac
+    # Docker's CreatedAt includes both a numeric offset and an abbreviation ("+0000 UTC").
+    # date rejects the duplicate zone; keep the numeric offset, including on the BSD fallback.
+    if [[ ! "$image" =~ ^sha256:[0-9a-f]{64}$ ]] || [ -z "$created" ] ||
+       ! stamp="$(date -d "${created% *}" +%s 2>/dev/null || date -j -f '%Y-%m-%d %H:%M:%S %z' "${created% *}" +%s 2>/dev/null)"; then
+      log "KEEP fleet Docker: image evidence incomplete ($repo $image)"; return
+    fi
+    images+="$repo|$stamp|$image"$'\n'
+  done <<< "$rows"
+
+  while IFS='|' read -r id name state image; do
+    [ -n "$id" ] || continue
+    reason=""
+    case "$name" in
+      remudero-*)
+        case "$state" in created|exited|dead) ;; *) reason="state=$state" ;; esac
+        case "$name" in *-last-booted|*-image-hold) reason="kept rollback or recycle image hold" ;; esac
+        if printf '%s\n' "$names" | grep -qxF -- "$name"; then reason="named by unit or launcher"; fi ;;
+      *) reason="outside fleet name prefixes" ;;
+    esac
+    if [ -n "$reason" ]; then
+      log "KEEP container $name: $reason image=$image"
+    elif [ "$DRY_RUN" = 1 ]; then
+      log "DRYRUN would: docker rm $id: name=$name state=$state image=$image; no unit, rollback or recycle hold"
+      # Plan image removals after the same successful container removals a real pass would make.
+      continue
+    elif $DOCKER_CMD rm "$id" >/dev/null 2>&1; then
+      log "REMOVE container $name: state=$state image=$image; no unit, rollback or recycle hold"
+      continue
+    else
+      log "KEEP container $name: docker rm refused; state=$state image=$image"
+    fi
+    used+="$image|"
+  done <<< "$containers"
+
+  # Deduplicate tags; keep the newest image and the newest superseded image in each repository.
+  # One image can belong to several repositories: any repository's keep protects the shared id.
+  local ordered keep="|" candidate="" newer="" held="" rollback_stamp=""
+  ordered="$(printf '%s' "$images" | sort -u | sort -t '|' -k1,1 -k2,2nr -k3,3)"
+  while IFS='|' read -r repo stamp image; do
+    [ -n "$repo" ] || continue
+    if [ "$repo" != "$previous" ]; then previous="$repo"; rank=0; newer="$image"; rollback_stamp=""; fi
+    reason=""
+    case "$used" in *"|$image|"*) reason="used by a running or kept container" ;; esac
+    if [ "$rank" -eq 0 ]; then reason="newest image in repository"
+    elif [ "$rank" -eq 1 ]; then rollback_stamp="$stamp"; reason="newest superseded image kept for rollback"
+    elif [ "$stamp" = "$rollback_stamp" ]; then reason="same creation date as kept rollback"; fi
+    rank=$(( rank + 1 ))
+    if [ -n "$reason" ]; then
+      keep+="$image|"; held+="$repo|$image|$stamp|$reason"$'\n'
+    else candidate+="$repo|$image|$stamp|$newer"$'\n'; fi
+  done <<< "$ordered"
+  while IFS='|' read -r repo image stamp reason; do
+    [ -n "$repo" ] && log "KEEP image $repo $image: $reason created=$stamp"
+  done <<< "$held"
+  local removed="|"
+  while IFS='|' read -r repo image stamp newer; do
+    [ -n "$repo" ] || continue
+    case "$keep" in *"|$image|"*) log "KEEP image $repo $image: retained by another repository created=$stamp"; continue ;; esac
+    case "$removed" in *"|$image|"*) continue ;; esac
+    if [ "$DRY_RUN" = 1 ]; then
+      log "DRYRUN would: docker rmi $image: repository=$repo created=$stamp newer=$newer; no remaining container uses it"
+    elif $DOCKER_CMD rmi "$image" >/dev/null 2>&1; then
+      log "REMOVE image $repo $image: created=$stamp newer=$newer; no remaining container uses it"
+    else log "KEEP image $repo $image: docker rmi refused; created=$stamp newer=$newer"; fi
+    removed+="$image|"
+  done <<< "$candidate"
+)
 keep_container_path() {
   local p="$1" summary_path="$1"
   if [ "$DOCKER_OK" != 1 ]; then log "KEEP $p: $DOCKER_PATH_REASON $DOCKER_FAIL_NOTE"; return 0; fi
@@ -4505,6 +4646,7 @@ snapshot_open
 
 phase scratch
 snapshot_docker
+if [ "$ONLY_TMP" != 1 ]; then prune_fleet_docker; fi
 snapshot_alternates
 while IFS= read -r root; do
   [ -n "$root" ] && sweep_scratch_root "$root"
