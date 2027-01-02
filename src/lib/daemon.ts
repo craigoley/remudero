@@ -6391,7 +6391,7 @@ export function runDaemon(...args: [plan: Plan, deps: DaemonDeps, opts?: DaemonO
     conflictGardenPass(stateDir, { ...ports, stopped: tier => conflictGovernorState.stopped.has(tier) });
   // The loop and tickers share sample state to avoid duplicate reads. Zero makes the first sample immediate.
   const headroomReadings: CapacityReading[] = [];
-  const routingConfig = !headroomEnabled && deps.readUsage && deps.fleetLane ? loadConfig() : undefined;
+  const routingConfig = !headroomEnabled && deps.readUsage ? loadConfig() : undefined;
   const headroomSampler: HeadroomSampler = {
     lastSampleMs: 0, clock: daemonClock, policy: headroomPolicy, enforced: headroomEnabled, unreadable: new UnreadableUsageEpisode(),
     due(nowMs) {
