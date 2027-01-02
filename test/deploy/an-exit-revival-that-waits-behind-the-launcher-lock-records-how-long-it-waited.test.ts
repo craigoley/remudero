@@ -34,11 +34,17 @@ case "$1" in
 esac`);
   script("flock", 'echo waiting > "$TEST_WAITING"\nexec /usr/bin/flock "$@"');
   writeFileSync(join(bin, "date"), `#!${process.execPath}
-const { appendFileSync } = require("node:fs");
-if (process.argv.slice(2).join(" ") === "+%s") {
-  const epoch = process.env.TEST_FIXED_EPOCH ?? String(Math.floor(Date.now() / 1000));
+const { appendFileSync, existsSync, readFileSync } = require("node:fs");
+const format = process.argv.slice(2).join(" ");
+if (format === "+%s" || format === "+%s%N") {
+  const samples = existsSync(process.env.TEST_EPOCHS)
+    ? readFileSync(process.env.TEST_EPOCHS, "utf8").trim().split("\\n").length : 0;
+  const sequence = process.env.TEST_EPOCH_SEQUENCE_NS?.split(",");
+  const epoch = sequence ? sequence[samples] : process.env.TEST_FIXED_EPOCH
+    ? String(BigInt(process.env.TEST_FIXED_EPOCH) * 1_000_000_000n)
+    : require("node:child_process").execFileSync("/usr/bin/date", ["+%s%N"], { encoding: "utf8" }).trim();
   appendFileSync(process.env.TEST_EPOCHS, epoch + "\\n");
-  console.log(epoch);
+  console.log(format === "+%s" ? String(BigInt(epoch) / 1_000_000_000n) : epoch);
 } else {
   require("node:assert/strict").deepEqual(process.argv.slice(2), ["-u", "+%Y-%m-%dT%H:%M:%SZ"]);
   console.log(new Date().toISOString().slice(0, 19) + "Z");
@@ -107,9 +113,9 @@ test("W1-T20617 criterion 1: an exit event held behind a live launcher lock appe
   await event;
   const rows = fx.lines(fx.revivals);
   assert.equal(rows.length, 1);
-  const epochs = fx.lines(fx.epochs).map(Number);
+  const epochs = fx.lines(fx.epochs).map(BigInt);
   assert.equal(epochs.length, 2);
-  const wait = epochs[1] - epochs[0];
+  const wait = Number((epochs[1] - epochs[0]) / 1_000_000_000n);
   assert.ok(wait >= 1, `waited ${wait} whole seconds`);
   assert.match(rows[0], /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}Z exit-event lock-wait-s=\d+ id=[a-f0-9]{64}$/);
   assert.ok(rows[0].endsWith(` exit-event lock-wait-s=${wait} id=${eventId}`));
@@ -120,6 +126,15 @@ test("W1-T20617 criterion 2: an exit event that finds the launcher lock free app
   await (await fx.enter({ TEST_FIXED_EPOCH: "1234567890" })).done;
   assert.deepEqual(fx.lines(fx.revivals), []);
   assert.equal(fx.lines(fx.calls).length, 1, "the event consulted docker");
+});
+
+test("W1-T20724 criterion 1: a subsecond lock acquisition crossing an epoch second writes no lock-wait row", async (t) => {
+  const fx = fixture(t);
+  const epochs = ["1234567890990000000", "1234567891010000000"];
+  await (await fx.enter({ TEST_EPOCH_SEQUENCE_NS: epochs.join(",") })).done;
+  assert.deepEqual(fx.lines(fx.epochs), epochs);
+  assert.deepEqual(fx.lines(fx.revivals), []);
+  assert.equal(fx.lines(fx.calls).length, 1, "the event consulted docker after acquiring the free lock");
 });
 
 test("W1-T20617 criterion 3: a held launcher lock keeps the exit event away from docker until release", async (t) => {
