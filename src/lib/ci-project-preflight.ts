@@ -9,7 +9,7 @@ import { boundedSuiteLeaf, LOCAL_FULL_SUITE_TIMEOUT_MS, type CiParityStepResult 
 import { acquireTestSlot, lowPriorityCommand, readMemoryHeadroom, testSlotExecutionAllowed, type TestSlotLease, type TestSlotOptions } from "./test-slot.js";
 import { TYPECHECK_COLD_PEAK_BYTES } from "./typecheck-buildinfo.js";
 import { resolveRepoLayout } from "./repo-layout.js";
-import { hostWorktreeGit } from "./worktree-git.js";
+import { hostWorktreeGit, hostWorktreeGitAsync } from "./worktree-git.js";
 
 const HARNESS_ROOT = fileURLToPath(new URL("../../", import.meta.url));
 const OPS_RECORD_LINT = "scripts/core-lint-changed-records.mts";
@@ -23,6 +23,17 @@ export interface ProjectPreflightOptions {
   ciParity?: boolean;
   coverage?: boolean;
   proofs?: boolean;
+  /** W1-T20693: the pre-open gate's run, once {@link readsMergeBase} holds. A profile's `lightArgs` then narrow a script. */
+  light?: boolean;
+}
+
+/** Vitest's `--changed=origin/main` diffs from the merge base and fails the run without one, so ask for it first. */
+export async function readsMergeBase(root: string): Promise<boolean> {
+  try {
+    return (await hostWorktreeGitAsync(root, ["merge-base", "origin/main", "HEAD"])).trim() !== "";
+  } catch {
+    return false; // No remote main, no shared commit or no git: every one of them runs the whole suite.
+  }
 }
 
 function declaredCiCommands(ciYmlText: string): Set<string> {
@@ -73,6 +84,7 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
       if (!declared.has(command)) throw new Error(`CI declaration missing: ${command}`);
     };
     const instrumented = options.coverage || options.ciParity;
+    const lightArgs = options.light && !instrumented ? quality.lightArgs : undefined;
     const names = [...quality.run.map(name => instrumented && name === coverage?.replaces ? coverage.script : name),
       ...(options.ciParity ? parity?.run ?? [] : [])];
     // The uninstrumented replacement also relies on CI declaring the coverage script.
@@ -88,7 +100,7 @@ export function resolveProjectPreflight(root: string, options: ProjectPreflightO
       if (pkg.scripts?.[name] !== quality.scripts[name]) throw new Error(`missing or changed target script: ${name}`);
       const script = declaredScript(name);
       if (gaps.includes(script)) throw new Error(`CI declaration missing: ${quality.ciCommands?.[script] ?? `npm run ${script}`}`);
-      commands.push({ name, file: "npm", args: ["run", name, ...(quality.scriptArgs?.[name] ?? [])] });
+      commands.push({ name, file: "npm", args: ["run", name, ...(quality.scriptArgs?.[name] ?? []), ...(lightArgs?.[name] ?? [])] });
     }
     if (parity?.audit && options.ciParity) {
       requireDeclaration(`npm ${parity.audit.join(" ")}`);

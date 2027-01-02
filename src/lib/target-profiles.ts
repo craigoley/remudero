@@ -22,6 +22,8 @@ const consumerProfile = z.strictObject({
   scripts: z.record(name, name),
   /** Extra argv appended to `npm run <script>`. */
   scriptArgs: z.record(name, z.array(name)).optional(),
+  /** W1-T20693: argv added after `scriptArgs` in the pre-open gate only. Hosted CI still runs the whole suite. */
+  lightArgs: z.record(name, z.array(name).min(1)).optional(),
   /** The exact CI line that runs a script, where CI does not write it as `npm run <script>` (W1-T18748). */
   ciCommands: z.record(name, name).optional(),
   /** `.github/workflows/<name>` files read for those lines, besides `ci.yml`. */
@@ -37,7 +39,7 @@ const consumerProfile = z.strictObject({
 }).superRefine((profile, ctx) => {
   // An undeclared name would compare `undefined === undefined` against a target missing the script, and pass.
   const named = [...profile.run, ...(profile.parity?.run ?? []), ...Object.keys(profile.scriptArgs ?? {}),
-    ...Object.keys(profile.ciCommands ?? {}),
+    ...Object.keys(profile.lightArgs ?? {}), ...Object.keys(profile.ciCommands ?? {}),
     ...(profile.coverage ? [profile.coverage.replaces, profile.coverage.script] : [])];
   for (const script of named) {
     if (!Object.hasOwn(profile.scripts, script)) ctx.addIssue({ code: "custom", message: `undeclared script: ${script}` });
