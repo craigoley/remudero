@@ -193,7 +193,7 @@ import {
   latestStrikeLadderAttempt, rebuiltOnUtcDay, sloRungHistory, strikeCauseKey,
 } from "./strike-ladder.js";
 import { outsideRunMode, reviewedChangeAt, riskJudgmentAtHead, rulingRule, type RulingRule } from "./risk-judgment-gate.js";
-import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps } from "./risk-judge.js";
+import { buildRiskJudgeSpawnArgs, JUDGE_SHADOW_COMPARED_KEY, resolveFixProgressJudgeMount, resolveRiskJudgeMount, RISK_JUDGE_INPUT_VERSION, runJudgeShadow, scrubRiskJudgeText, runRiskJudge, type RiskJudgeConfig, type RiskJudgeInput, type RiskJudgeOrchestratorDeps, type EarlierRiskStop } from "./risk-judge.js";
 import {
   createIncrementalLedgerUnion, createLedgerRotationMemo, createSizedMemo, incrementalLedgerDigestVersion, ledgerLivePath, ledgerRawLineProjection,
   ledgerRotationDigests, ledgerRotationEntries, ledgerRowsFor, ndjsonLines, readLedgerUnionRecordsMemoized, readLedgerUnionRecordsSync, realLedgerFs,
@@ -22323,7 +22323,7 @@ export interface HandedOffHeadJudgmentPlan {
 }
 
 /** W1-T19157 — why a head is judged, kept on its rows, and whether the ruling is only recorded: then no gate reads it. */
-export interface JudgmentAsked { handoff: string; record?: true; /** {@link reviewedChangeAt} for this head. */ change?: string; /** W1-T19179 — how long this head has waited for a judge that could be asked. */ waitedMs?: number }
+export interface JudgmentAsked { handoff: string; record?: true; /** {@link reviewedChangeAt} for this head. */ change?: string; /** {@link earlierRiskStop} */ earlierStop?: EarlierRiskStop; /** W1-T19179 — how long this head has waited for a judge that could be asked. */ waitedMs?: number }
 
 /** W1-T5403 — wrap the REAL {@link runRiskJudge} as the sweep's {@link SweepDeps.judgeHandedOffHead}.
  *  Every row it writes carries `pr_number`/`head_sha`, so the `risk_judge.decision` row is what
@@ -22354,6 +22354,7 @@ export function riskJudgeHandedOffHead(
       {
         ...orchestrator,
         judge,
+        ...(asked?.earlierStop === undefined ? {} : { earlierStop: asked.earlierStop }),
         signal: cancel.signal, // W1-T5659: the pool's bound cancels the judgment — no late decision row, no late escalation
         log: (step, extra) => {
           // W1-T19778: another walk may be asking for this head's ruling now, so a late one is not written.
@@ -22530,12 +22531,25 @@ function logRiskJudgeUnavailable(
   });
 }
 
-/** The judge, told which reviewed change it rules on, so that its go-ahead can be recognised at a later head. */
+/** W1-T20817 — the judge's newest available ruling on another head of this pull request, when it is a stop. A go-ahead after it,
+ *  the second model's too, lifts it. */
+export function earlierRiskStop(lines: ReadonlyArray<Record<string, unknown>>, pr: Pick<OpenPrView, "prNumber" | "headSha">): EarlierRiskStop | undefined {
+  const ruling = lines.findLast((line) => line.step === "risk_judge.decision" && line.availability !== "unavailable" &&
+    line.pr_number === pr.prNumber && typeof line.head_sha === "string" && line.head_sha !== pr.headSha);
+  const reasons = ruling === undefined ? undefined : riskStopFindings(ruling);
+  return reasons === undefined ? undefined
+    : { headSha: String(ruling!.head_sha), confidence: typeof ruling!.confidence === "number" ? ruling!.confidence : 1, reasons };
+}
+
+/** The judge, told which reviewed change it rules on, so that its go-ahead can be recognised at a later head, and which stop
+ *  of an earlier head it has to answer. */
 function judgeOfReviewedChange(judge: SweepDeps["judgeHandedOffHead"], pr: OpenPrView,
   lines: ReadonlyArray<Record<string, unknown>>): SweepDeps["judgeHandedOffHead"] {
   const change = reviewedChangeAt(lines, pr.prUrl, pr.headSha);
-  return judge === undefined || change === undefined ? judge
-    : (view, signal, asked) => judge(view, signal, asked === undefined ? undefined : { ...asked, change });
+  const earlierStop = earlierRiskStop(lines, pr);
+  return judge === undefined || (change === undefined && earlierStop === undefined) ? judge
+    : (view, signal, asked) => judge(view, signal, asked === undefined ? undefined
+      : { ...asked, ...(change === undefined ? {} : { change }), ...(earlierStop === undefined ? {} : { earlierStop }) });
 }
 
 /** W1-T5523 — start `judge(pr)` without awaiting it. Its outcome is recorded on the flight and frees
