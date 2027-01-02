@@ -50,7 +50,7 @@ import { dropGateHome, RMD_TMP_PREFIX } from "./tmp.js";
 import { parseGateSandboxMeasurement, type GateSandboxMeasurement } from "./gate-sandbox-metrics.js";
 import { spoolEscalation, withdrawSpooledEscalation } from "./host-escalation-spool.js";
 import { LEDGER_COLD_READERS_FILE } from "./ledger-cold-readers.js";
-import { BROKEN_SUITE_STEP, hostedGateStanding, hostedSuitesWaitMs, hostGateRow, preopenGateHealth, type HostedGateStanding, type PreopenGateHealth } from "./preopen-gate-health.js";
+import { BROKEN_SUITE_STEP, PROJECT_ADMISSION_STEP, PROJECT_SUITE_KILLED_LINE, hostedGateStanding, hostedSuitesWaitMs, hostGateRow, preopenGateHealth, type HostedGateStanding, type PreopenGateHealth } from "./preopen-gate-health.js";
 import { acquireInflightLock, InflightLockError, type InflightLockHandle } from "./inflight-lock.js";
 import { hostedGateLedgerFields, startHostedGate, type HostedGate, type HostedGateFiles, type HostedGateRecord, type HostedGateRun, type HostedGateVerdict, type HostedSuites } from "./preopen-gate-hosted.js";
 import { HOSTED_LIMITS, type FailingSuite } from "./nearby-suites.js";
@@ -307,6 +307,8 @@ const SANDBOX_PATH = /(?:^|\/)(?:node_modules|\.cache|cache|\.swc|\.npm)(?:\/|$)
 const FAILED_ASSERTION = /^\s*AssertionError\b|\bERR_ASSERTION\b/m;
 /** The test runner's own count of failed tests: Vitest's "Tests  2 failed", node:test's "# fail 2". */
 const FAILED_TESTS = /^\s*Tests\s+[1-9]\d* failed\b|^(?:#|\u2139) fail [1-9]\d*\s*$/m;
+/** Vitest reports a file's failed count as soon as that file finishes. */
+const VITEST_FILE_FAILED = /\(\d+ tests? \| [1-9]\d* failed\b/;
 /** Vitest's warning that it runs on without its module cache. The tests did run, so the errno in it says nothing about the step. */
 const VITEST_CACHE_WARNING = /\bfsModuleCache is enabled, but its directory\b/;
 
@@ -314,6 +316,12 @@ const VITEST_CACHE_WARNING = /\bfsModuleCache is enabled, but its directory\b/;
 function projectTestFailed(name: string, output: string): boolean {
   const detail = stripVTControlCharacters(output);
   return name.startsWith("project:") && !DID_NOT_RUN.test(detail) && (FAILED_ASSERTION.test(detail) || FAILED_TESTS.test(detail));
+}
+
+function cutoffEnvironmentLine(firstLine: string, output: string): string | undefined {
+  const detail = stripVTControlCharacters(output);
+  if (TS_DIAGNOSTIC.test(detail) || VITEST_FILE_FAILED.test(detail) || tapFailures(detail.split("\n")).length > 0) return undefined;
+  return firstLine;
 }
 
 /**
@@ -1095,14 +1103,17 @@ export function readGateSummary(
   const unwritableBuildInfo = typeof typecheckDetail === "string" ? unwritableTypecheckBuildInfo(typecheckDetail) : undefined;
   const failedSteps = failed.map((s) => {
     const name = typeof s.name === "string" && s.name ? s.name : "(unnamed step)";
-    if (name === "project:unavailable") environmentSteps.push(name);
+    const projectUnavailable = name === "project:unavailable" || name === PROJECT_ADMISSION_STEP;
+    if (projectUnavailable) environmentSteps.push(name);
     if (typeof s.detail === "string" && s.detail.trim() !== "") {
       if (name === LINT_PLAN_STEP && s.detail.startsWith("lint-plan: FAIL — npm run --silent lint-plan:fast\n")) {
         lintPlanMergeBase = /^rmd lint-plan: \d+ task\(s\) checked \(\d+ new\/changed vs origin\/main at merge-base ([a-f0-9]{12})\)/m.exec(s.detail)?.[1];
       }
-      if (gateStepNeedsNetwork(s.detail)) offlineSteps.push(name);
-      else if (name !== "project:unavailable" && !projectTestFailed(name, s.detail)) {
-        const line = environmentLineOf(s.detail);
+      const firstLine = s.detail.split("\n", 1)[0];
+      const cutOff = name.startsWith("project:") && PROJECT_SUITE_KILLED_LINE.test(firstLine);
+      if (!cutOff && gateStepNeedsNetwork(s.detail)) offlineSteps.push(name);
+      else if (!projectUnavailable && !projectTestFailed(name, s.detail)) {
+        const line = cutOff ? cutoffEnvironmentLine(firstLine, s.detail) : environmentLineOf(s.detail);
         if (line !== undefined) {
           environmentSteps.push(name);
           environmentLine[name] = scrubbed(line).trim().slice(0, ENVIRONMENT_LINE_MAX_CHARS);

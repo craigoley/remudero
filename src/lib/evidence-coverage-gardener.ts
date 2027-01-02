@@ -150,8 +150,10 @@ function terminalOf(row: Row): BenchmarkTerminalEvidence {
   const tokens = obj(row.tokens);
   const durationMs = nonnegative(row.worker_duration_ms);
   const billingMode = row.billing_mode === "api" || row.billing_mode === "subscription" ? row.billing_mode : undefined;
-  const costUsd = nonnegative(row.total_cost_usd)
-    ?? (row.lane === "isolation" && billingMode === "subscription" ? nonnegative(row.notional_cost_usd) : undefined);
+  const costUsd = nonnegative(billingMode === "subscription"
+    ? Object.hasOwn(row, "notional_cost_usd") ? row.notional_cost_usd
+      : row.provider === "codex" ? undefined : row.total_cost_usd
+    : row.total_cost_usd);
   const costUnavailableReason = row.lane === "isolation" ? str(row.cost_unavailable_reason) : undefined;
   return {
     ...(typeof row.success === "boolean" ? { success: row.success } : {}),

@@ -1,9 +1,9 @@
 /**
  * W1-T16295: a fix round never stops matching a `grep:` proof the task's own acceptance holds at the round's start.
  *
- * A round that moves the line a grep proof matches (a test title, say) into a file the proof does not name leaves the
- * reviewer's executor reading zero matches, so the push, the CI run and the review are spent before the judge says
- * so. This leaf evaluates each of the task's `grep: <pattern> in <path>` proofs with the executor's own form (basic
+ * A round that loses the line a grep proof matches leaves the reviewer's executor reading zero matches, so the push,
+ * the CI run and the review are spent before the judge says so. Test paths retain the reviewer's unique-basename
+ * identity across placement moves. This leaf evaluates each `grep: <pattern> in <path>` proof with the executor's form (basic
  * regex, binary as text) at the round's start and at the candidate, and refuses the round that loses one.
  *
  * INVARIANT held-proofs-keep-todays-gates: a round that loses no matching grep proof meets exactly the hook it met before.
@@ -11,8 +11,11 @@
  *
  * W1-T20656 adds the same protection for a `unit test:` proof, as its own guard: {@link readProofTestLossRefusal}.
  */
+import { existsSync } from "node:fs";
+import { join } from "node:path";
 import { parseProofAmendmentProposal } from "./proof-amendment.js";
 import { parseWhitelistedProof, workerProofTitles } from "./review.js";
+import { isBasenameEligibleTestPath, resolveTestPath } from "./test-path-resolver.js";
 import { hostWorktreeGitAsync, WorktreePointerRefusedError } from "./worktree-git.js";
 
 export const PROOF_ANCHOR_LOST = "fix-round-proof-anchor-lost:";
@@ -31,10 +34,23 @@ function grepProofTarget(proof: string): { pattern: string; path: string } | und
 async function grepProofMatches(
   worktree: string, ref: string | undefined, { pattern, path }: { pattern: string; path: string }, form: "-G" | "-F" = "-G",
 ): Promise<boolean | undefined> {
-  const args = ref === undefined
-    ? ["grep", "-q", form, "--text", "--untracked", "-e", pattern, "--", path]
-    : ["grep", "-q", form, "--text", "-e", pattern, ref, "--", path];
   try {
+    // Test placement preserves a unique basename, just as the reviewer's proof resolver does.
+    // Read the candidate afresh: before commit it includes untracked additions and excludes deletions.
+    if (isBasenameEligibleTestPath(path)) {
+      const listed = await hostWorktreeGitAsync(worktree, ref === undefined
+        ? ["ls-files", "-z", "--cached", "--others", "--exclude-standard", "--", "test/"]
+        : ["ls-tree", "-r", "--name-only", "-z", ref, "--", "test/"], { maxBuffer: 1 << 26 });
+      const paths = listed.split("\0").filter((entry) => entry && (ref !== undefined || existsSync(join(worktree, entry))));
+      const resolution = resolveTestPath(path, {
+        root: worktree, tree: ref, cache: new Map(),
+        git: { treeSha: () => ref ?? "worktree", listTestTree: () => paths },
+      });
+      if ("path" in resolution) path = resolution.path;
+    }
+    const args = ref === undefined
+      ? ["grep", "-q", form, "--text", "--untracked", "-e", pattern, "--", path]
+      : ["grep", "-q", form, "--text", "-e", pattern, ref, "--", path];
     await hostWorktreeGitAsync(worktree, args, { maxBuffer: 1 << 26 });
     return true;
   } catch (error) {
