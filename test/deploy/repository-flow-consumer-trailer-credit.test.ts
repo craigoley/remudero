@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, rmSync } from "node:fs";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { describe, test, type TestContext } from "node:test";
 import { createBoardSnapshotCache } from "#src/lib/board-snapshot-cache.js";
@@ -20,11 +20,15 @@ function pr(number: number, extra: Partial<BoardPrRest> = {}): BoardPrRest {
     createdAt: "2026-10-10T12:00:00.000Z", updatedAt: clock.iso(), mergedAt, ...extra };
 }
 
-async function capture(t: TestContext, rows: BoardPrRest[], scope = repository) {
+const correction = (task: string, number: number) => ({ ts: "2026-10-12T00:00:00.000Z", step: "correction.provenance",
+  task_id: task, claimed_pr_url: `https://github.com/${repository}/pull/${number}` });
+
+async function capture(t: TestContext, rows: BoardPrRest[], scope = repository, ledger: object[] = []) {
   const root = makeTempDir("consumer-trailer-credit");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const state = join(root, "state");
   mkdirSync(state);
+  writeFileSync(join(state, "ledger.ndjson"), ledger.map(row => `${JSON.stringify(row)}\n`).join(""));
   const cache = createBoardSnapshotCache(root, "fixture", "repo", { clock });
   assert.equal(cache.commitClosed(rows.filter(row => row.state !== "OPEN")), true);
   assert.equal(cache.commitOpen!(rows.filter(row => row.state === "OPEN"), clock.now()), true);
@@ -89,6 +93,33 @@ describe("test/deploy/repository-flow-consumer-trailer-credit.test.ts", () => {
       for (const window of result.windows) assert.equal(window.summary.deliveredTasks, 0);
     });
   }
+
+  const delivered = (result: Awaited<ReturnType<typeof capture>>, expected: number) => {
+    for (const window of result.windows) {
+      assert.equal(window.summary.deliveredTasks, expected);
+      assert.equal(window.buckets.find(bucket => bucket.date === mergedDate)!.deliveredTasks, expected);
+    }
+  };
+
+  test("W1-T20833 criterion 1: a corrected trailer PR is not delivery credit in either window", async t => {
+    const result = await capture(t, [pr(1)], repository, [correction("PORTAL-T27", 1)]);
+    for (const window of result.windows) assert.equal(window.summary.merged, 1);
+    delivered(result, 0);
+  });
+
+  test("W1-T20833 criterion 2: an uncorrected trailer PR still reaches both windows and its bucket", async t => {
+    delivered(await capture(t, [pr(1)]), 1);
+  });
+
+  test("W1-T20833 criterion 3: a correction for another task leaves trailer credit standing", async t => {
+    delivered(await capture(t, [pr(1)], repository, [correction("PORTAL-T28", 1)]), 1);
+  });
+
+  test("W1-T20833 criterion 4: a correction does not remove branch-headed credit", async t => {
+    const result = await capture(t, [pr(1, { headRefName: "run-PORTAL-T27-123" })], repository,
+      [correction("PORTAL-T27", 1)]);
+    delivered(result, 1);
+  });
 
   test("persisted consumer trailers remain scoped to their repository", async t => {
     const result = await capture(t, [pr(1)], "another/repo");

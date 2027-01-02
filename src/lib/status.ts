@@ -2361,7 +2361,7 @@ function escapeRegExp(s: string): string {
 
 /** `Remudero-Task: <id>` claimed as false for THIS task by a `correction.provenance` line (P9-iv, a FIRST-CLASS
  *  event): the operator has established the credit is wrong, so it must never re-surface. */
-function debunkedTrailerUrls(
+export function debunkedTrailerUrls(
   lines: ReadonlyArray<Record<string, unknown>>,
   taskId: string,
   index?: LedgerIndex,
