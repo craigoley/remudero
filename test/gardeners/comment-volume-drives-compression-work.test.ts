@@ -169,7 +169,6 @@ test("comment compression names its own falsifier for actual shard admission", (
 test("a compression task names the checks that read comments and forbids a comment cut in mid-sentence", () => {
   const rendered = renderCommentCompressionShard({ file: "src/cli/commands/subject.ts", comments: 900 }, "W1-T999901");
   const { rationale } = parse(rendered.text)[0];
-  assert.match(rationale, /every suite from `git grep -l subject\.ts -- test`/);
   assert.match(rationale, /Never cut a comment in mid-sentence/);
   for (const [suite] of rationale.matchAll(/test\/[\w-]+\.test\.ts/g)) assert.ok(existsSync(join(REPO_ROOT, suite)), `${suite} exists`);
   assert.match(rationale, /test\/bound-kind-declared\.test\.ts/);
@@ -179,4 +178,19 @@ test("rewrap criterion 3: a filed compression task says that joining comment lin
   const rendered = renderCommentCompressionShard({ file: "src/cli/commands/subject.ts", comments: 900 }, "W1-T999901");
   const { rationale } = parse(rendered.text)[0];
   assert.match(rationale, /Joining short comment lines into longer ones is not a compression: compressionPinBase refuses a file when it loses fewer words than lines/);
+});
+
+test("a compression task runs only the suites that read the file as text, once, and leaves the others to CI", () => {
+  const rationaleFor = (file: string): string => parse(renderCommentCompressionShard({ file, comments: 900 }, "W1-T999901").text)[0].rationale.replace(/\s+/g, " ");
+  const command = /the suites from `git grep -lE '([^']+)' -- test`, once and under `timeout 1200`/;
+  // The two suites that failed when every comment of these files was garbled.
+  for (const [file, suite] of [["src/lib/sweep.ts", "test/ledger-read-intent.test.ts"], ["src/lib/worker.ts", "test/what-a-worker-loads.test.ts"]] as const) {
+    const pattern = new RegExp(command.exec(rationaleFor(file))![1]!);
+    assert.ok(readFileSync(join(REPO_ROOT, suite), "utf8").split("\n").some((line) => pattern.test(line)), `${suite} reads ${file}`);
+    assert.doesNotMatch(`import { x } from "#src/${file.slice(4)}";`, pattern, "an import runs the code and sees no comment");
+    assert.doesNotMatch(`readFileSync("src/lib/a-${file.slice(8)}")`, pattern, "another file's name that ends the same");
+  }
+  const rationale = rationaleFor("src/cli/commands/subject.ts");
+  assert.match(rationale, /leave every other suite, and any that did not finish in that time, to CI/);
+  assert.doesNotMatch(rationale, /every suite from|run the actual callers/);
 });

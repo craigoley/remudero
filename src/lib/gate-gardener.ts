@@ -1109,6 +1109,15 @@ function commentCompressionSlug(file: string): string {
   return plainTestSlug(`compress-${file.replace(/[^a-zA-Z0-9-]/g, "-")}`);
 }
 
+/**
+ * The `git grep -lE` pattern for the suites that read `file` as text: a line that reads, joins or resolves its src path. Only
+ * such a suite can see a comment. OBSERVED 2027-01-02 with every whole-line comment of src/lib/sweep.ts and src/lib/worker.ts
+ * garbled, 3 of the 530 suites that name either file failed: the file's own pin and two this pattern finds.
+ */
+export function commentReaderPattern(file: string): string {
+  return `(read[A-Za-z]*|join|URL)\\(.*src.*[^A-Za-z-]${breLiteral(basename(file))}`;
+}
+
 export function renderCommentCompressionShard(finding: CommentCompressionFinding, taskId: string) {
   const testFile = newTestPath(commentCompressionSlug(finding.file), [finding.file], finding.file);
   const rendered = renderMachineShard({
@@ -1126,14 +1135,15 @@ export function renderCommentCompressionShard(finding: CommentCompressionFinding
       `Observed ${finding.comments} comment lines in ${finding.file}. This is maintenance debt, never a merge ceiling.`,
       "Operator 2026-10-24: excess comments create high-priority follow-up work; they must not block the originating change.",
       "Compress repeated explanations. Preserve displaced historical detail in the PR review record and retain its citation; keep invariants, traps, falsifiers and text pinned by existing tests.",
-      `Some comments are read by checks: keep each marker (such as a bound's kind) and each phrase a test matches. Before the push run test/bound-kind-declared.test.ts, test/spend-is-counted-once-at-its-producer.test.ts and every suite from \`git grep -l ${basename(finding.file)} -- test\`.`,
+      `Some comments are read by checks: keep each marker (such as a bound's kind) and each phrase a test matches. Before the push run ${testFile}, test/bound-kind-declared.test.ts, test/spend-is-counted-once-at-its-producer.test.ts and the suites from \`git grep -lE '${commentReaderPattern(finding.file)}' -- test\`, once and under \`timeout 1200\`.`,
+      "A comment changes no behaviour, so leave every other suite, and any that did not finish in that time, to CI: it runs them all. Do not run the suites that only import or name the file.",
       "Never cut a comment in mid-sentence or end it with an ellipsis: rewrite it as a whole sentence, or leave it.",
       "Joining short comment lines into longer ones is not a compression: compressionPinBase refuses a file when it loses fewer words than lines. Remove or shorten explanations that repeat the code, a test or a cited record.",
       `Add the named regression in ${testFile}; compare executable tokens against the pre-compression source and verify a real comment-count reduction.`,
       "Read the pre-compression source with compressionPinBase from #test/helpers/compression-pin.js, never a frozen digest or token count: a frozen pin fails every later feature edit to the module (#16082).",
       "Return from the test when compressionPinBase answers undefined, which it does once main holds the compression: a test that demands a base there turns main red (#24256).",
       "Compare the token streams with assertSameTokens from #test/helpers/compression-pin.js, never assert.deepEqual: its failure diff over two whole token arrays grows quadratically (W1-T11342).",
-      "Preserve every existing behavioral assertion and run the actual callers. Do not invent a new hard comment ceiling or claim success from a title-only proof.",
+      "Preserve every existing behavioral assertion. Do not invent a new hard comment ceiling or claim success from a title-only proof.",
       "Preserve existing owners, stops and deployment holds. This maintenance task grants no service restart, release or publication override.",
     ],
   });
