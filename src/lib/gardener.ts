@@ -76,7 +76,7 @@ export interface GardenState<C extends string> {
   refusedActions?: Record<string, RefusedGardenAction>;
   /** W1-T14640: the actions of a refused landing of several, not yet told apart: the next drafts bisect them. */
   refusedSuspects?: { keys: string[]; at: string };
-  /** W1-T20797: the dropped actions the last pass logged, so an unchanged drop is not logged again every pass. */
+  /** W1-T20797: the dropped actions the last pass logged, so a pass that would only drop them again ends without re-drafting. */
   lastDropped?: string[];
   /** W1-T20367: since when each class has had something to do and landed nothing ({@link gardenTrialDue}). */
   idleSince?: Partial<Record<C, string>>;
@@ -1865,11 +1865,16 @@ function* gardenPassBody<C extends string, I, A extends GardenAction<C>, W exten
   const draft = gardenDraft(plan, state, deps.repoRoot, clock.now());
   const drafted = draft.plan;
   const dropped = [...skippedRefusals, ...draft.dropped];
-  // W1-T20797: a drop is recorded when it first happens and again when its set changes, not once per pass while it holds.
-  const droppedKey = JSON.stringify([...dropped].sort());
-  if (dropped.length > 0 && JSON.stringify([...(state.lastDropped ?? [])].sort()) !== droppedKey) {
-    deps.log(`${spec.name}.garden_refused_actions_dropped`, { actions: dropped });
+  // W1-T20797: a pass whose every action is refused, and whose refusals are those the last pass already dropped and logged,
+  // has nothing to draft and nothing new to say: the same refusal cannot change until its shard does, so the pass ends here
+  // instead of re-drafting and re-dropping it. Any other pass that drops something still logs it.
+  const sameDrop = dropped.length > 0 && drafted.actions.length === 0 && state.lastDropped !== undefined &&
+    JSON.stringify([...state.lastDropped].sort()) === JSON.stringify([...dropped].sort());
+  if (sameDrop) {
+    writeAtomic(statePath, JSON.stringify({ ...state, lastCheap: cheap }, null, 2) + "\n");
+    return { ran: false };
   }
+  if (dropped.length > 0) deps.log(`${spec.name}.garden_refused_actions_dropped`, { actions: dropped });
   if (JSON.stringify(state.lastDropped ?? []) !== JSON.stringify(dropped)) {
     state = { ...state, lastDropped: dropped.length > 0 ? dropped : undefined };
     writeAtomic(statePath, JSON.stringify(state, null, 2) + "\n");

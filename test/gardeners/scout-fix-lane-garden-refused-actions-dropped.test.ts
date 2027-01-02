@@ -38,7 +38,7 @@ function fixture(t: TestContext) {
   };
   const spec = { ...planGardenSpec(deps), cheapFingerprint: () => String(tick) };
   return {
-    dropped,
+    dropped, add,
     pass: (refused = false) => {
       tick++;
       refuse = refused;
@@ -50,10 +50,11 @@ function fixture(t: TestContext) {
 test("W1-T20797: fix-lane.garden_refused_actions_dropped no longer recurs", (t) => {
   const f = fixture(t);
   f.pass(true);
-  f.pass();
-  f.pass();
-  f.pass();
-  assert.equal(f.dropped.length, 1, "one unchanged drop is recorded once, not once per pass");
+  const first = f.pass();
+  assert.equal(first.ran, true);
+  const repeats = [f.pass(), f.pass(), f.pass()];
+  assert.deepEqual(repeats.map((r) => r.ran), [false, false, false], "a pass that would only drop the same refusals again does not re-draft");
+  assert.equal(f.dropped.length, 1, "no pass ran, so no drop happened to record");
 });
 
 test("W1-T20797: the symptom is still recorded when its failure occurs", (t) => {
@@ -62,5 +63,9 @@ test("W1-T20797: the symptom is still recorded when its failure occurs", (t) => 
   assert.deepEqual(f.dropped, []);
   f.pass();
   assert.equal(f.dropped.length, 1, "the first drop is recorded");
+  f.add("W1-T14021");
+  f.pass(true);
+  f.pass();
+  assert.ok(f.dropped.length >= 2, "a drop whose set changed is recorded again");
   assert.ok(Array.isArray(f.dropped[0]) && (f.dropped[0] as string[]).length > 0);
 });
