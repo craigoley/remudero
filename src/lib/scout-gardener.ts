@@ -599,6 +599,23 @@ export function scoutSymptoms(rows: readonly Record<string, unknown>[], nowMs: n
     .sort((a, b) => b.total - a.total || a.step.localeCompare(b.step));
 }
 
+const ruledAt = (task: Task): number => Date.parse(task.risk_ruling?.judged_at ?? "");
+const taskNumber = (id: string): number => Number(/-T(\d+)$/.exec(id)?.[1] ?? NaN);
+
+/**
+ * An instant by which a filing existed: its own ruling, or else the first ruling on a task with a higher number, since
+ * numbers are handed out in order. NaN when neither exists. An edit of a record's files removes its ruling.
+ */
+function filedBy(task: Task, all: readonly Task[]): number {
+  const own = ruledAt(task);
+  if (!Number.isNaN(own)) return own;
+  const number = taskNumber(task.id);
+  return all.reduce((first, other) => {
+    const at = taskNumber(other.id) > number ? ruledAt(other) : NaN;
+    return at < first || Number.isNaN(first) ? at : first;
+  }, NaN);
+}
+
 /**
  * The steps a queued task, or a task merged in the trailing window, already cites (the backlog gardener's
  * own citation rule), plus the steps a gardener's scorecard prices. A covered symptom is never filed.
@@ -623,10 +640,10 @@ export function scoutCoveredSteps(plan: PlanInventory, merged: ReadonlyMap<strin
   // found no work in it. OBSERVED 2026-12-28: the risk judge's own escalation row was filed again five hours after its
   // second withdrawal as "no fault", and that copy was built. After the window the rows may ask again. The plan holds no
   // withdrawal date, so the filing's ruling, which comes before it, starts the window; `retired` is the judge's own word.
+  // OBSERVED 2027-01-01: a scope amendment had removed the ruling, so a withdrawn filing came back 76 minutes later.
   for (const task of plan.all) {
     const origin = task.origin ?? "";
-    const ruledAt = Date.parse(task.risk_ruling?.judged_at ?? "");
-    if (task.retirement === "withdrawn" && task.superseded_by === undefined && origin.startsWith("scout:") && ruledAt >= since) {
+    if (task.retirement === "withdrawn" && task.superseded_by === undefined && origin.startsWith("scout:") && filedBy(task, plan.all) >= since) {
       covered.add(origin.slice("scout:".length));
     }
   }
