@@ -1266,6 +1266,8 @@ function reapLocksForClaims(i: BootSweepInputs): ReadonlyMap<string, InflightLoc
       const holder = taskId === undefined ? null : readInflightLock(inflightDir, taskId);
       return taskId !== undefined && holder ? [[taskId, holder] as const] : [];
     });
+    // No readable holder, no run to prove dead: the injected host probe stays this sweep's only host read.
+    if (holders.length === 0) return reapedLocks;
     const swept = (i.sweepLocks ?? sweepInflightLocksWithReceipts)(inflightDir, ledgerLivePath(i.stateDir));
     for (const [taskId, holder] of holders) if (swept.reaped.includes(taskId)) reapedLocks.set(taskId, holder);
     if (swept.reaped.length > 0) {
