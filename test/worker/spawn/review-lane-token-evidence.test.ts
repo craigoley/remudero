@@ -139,7 +139,7 @@ test("review coverage preserves attempt joins and advisory accounting", async t 
   const raw: typeof spawnWorker = async input => {
     input.onSelectionAssignment?.(assignment(first));
     const attempt = { selectionAssignmentId: first.selectionAssignmentId!, model: first.model,
-      reason: "deployment-absent", result: first };
+      reason: "deployment-absent" as const, result: first };
     input.onModelFallbackAttempt?.(attempt);
     input.onModelFallbackAttempt?.(attempt);
     input.onSelectionAssignment?.(assignment(final));
