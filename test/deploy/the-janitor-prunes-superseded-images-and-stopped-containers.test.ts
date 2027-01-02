@@ -142,7 +142,8 @@ test("W1-T11144 criterion 2: dry run lists every candidate and its evidence, fai
 });
 
 test("a recycle holder, even an unfiled holder, keeps every container and image", t => {
-  for (const extra of [{}, { DRY_RUN: "1" }]) {
+  const environments: Record<string, string>[] = [{}, { DRY_RUN: "1" }];
+  for (const extra of environments) {
     const d = dockerFixture(t);
     mkdirSync(d.lock, { recursive: true });
     writeFileSync(join(d.lock, "holder"), `${process.pid} core\n`);
