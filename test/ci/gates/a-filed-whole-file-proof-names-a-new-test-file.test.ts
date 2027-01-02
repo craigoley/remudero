@@ -43,7 +43,8 @@ test("W1-T20698 criterion 1: a whole-file proof on a file main has is refused at
   assert.equal(findings(task(encoded)).length, 1);
 });
 
-test("W1-T20698 criterion 3: a whole-file proof for a new file passes", () => {
+// Guard: criterion 3 is expected to pass at the merge base because the allowance predates the change.
+test("W1-T20781 criterion 2: criterion 3 whole-file proof remains allowed (guard: W1-T20698 criterion 3: a whole-file proof for a new file passes)", () => {
   assert.equal(facts.pathExistsAtBase!(NEW), false);
   for (const opts of [BASE, {}, { moduleExists: facts.moduleExists }, { pathExistsAtBase: () => false, moduleExists: () => true }]) {
     const value = task(`unit test: ${NEW}`);
