@@ -249,21 +249,52 @@ test("W1-T11885 criterion 3: one read per phase-bound row, none on later ticks o
   } finally { await paused.end(); }
 });
 
-test("W1-T11885 criterion 2: a slow measurement owns the park before the last sibling finishes", async () => {
+test("W1-T20723 criterion 1: a sibling wake during measurement suppresses the late park row", async () => {
   const h = await harness();
   let resume = () => {};
   try {
     await h.pastBound();
+    h.state.plan = plan([...h.initial, task(5)]);
     resume = h.delayPool();
+    const before = h.reads.pool;
     await h.release(3);
+    assert.equal(h.reads.pool, before + 1, "the phase-bound measurement is pending");
+    assert.equal(h.boundRows().length, 0);
     await h.release(4);
+    assert.ok(h.reads.pool > before + 1, "the sibling finish redecides the woken lane");
+    resume();
+    await settle();
+    const parked = h.boundRows().filter(r => r.step === "dispatch.lane_parked");
+    assert.equal(parked.length, 0);
+    assert.deepEqual(h.started, [1, 2, 3, 4, 5].map(id));
+  } finally { resume(); await h.end(); }
+});
+
+test("W1-T20723 criterion 2: a still-active phase-bound park writes its row", async () => {
+  const h = await harness();
+  let resume = () => {};
+  try {
+    await h.pastBound();
+    h.state.plan = plan([...h.initial, task(5)]);
+    resume = h.delayPool();
+    const before = h.reads.pool;
+    await h.release(3);
+    assert.equal(h.reads.pool, before + 1, "the phase-bound measurement is pending");
+    assert.equal(h.boundRows().length, 0);
     resume();
     await settle();
     const parked = h.boundRows().filter(r => r.step === "dispatch.lane_parked");
     assert.equal(parked.length, 1);
+    assert.equal(parked[0]!.extra.finished_task, id(3));
     assert.deepEqual(parked[0]!.extra.waiting_on, [id(4)]);
-    assert.equal(parked[0]!.extra.runnable_waiting, 0);
+    assert.equal(parked[0]!.extra.runnable_waiting, 1);
     assert.deepEqual(h.started, [1, 2, 3, 4].map(id));
+    await h.poll();
+    assert.equal(h.boundRows().filter(r => r.step === "dispatch.lane_parked").length, 1,
+      "the park is logged once while its sibling runs");
+    assert.deepEqual(h.started, [1, 2, 3, 4].map(id));
+    await h.release(4);
+    assert.deepEqual(h.started, [1, 2, 3, 4, 5].map(id));
   } finally { resume(); await h.end(); }
 });
 
