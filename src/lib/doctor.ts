@@ -18,6 +18,11 @@ import { execFileSync } from "node:child_process";
  * FALSIFIER: test/doctor.test.ts, test/doctor-node-pin.test.ts.
  */
 
+/**
+ * An unreadable measurement is WARN with UNKNOWN in measured; UNKNOWN is never a fourth verdict.
+ * UNKNOWN_READING_DOCTRINE renders this rule in check details (W1-T20745).
+ * FALSIFIER: test/doctor.test.ts.
+ */
 export type Verdict = "OK" | "WARN" | "FAIL";
 const UNKNOWN_READING_DOCTRINE = "UNKNOWN is WARN with UNKNOWN in measured; it is never a fourth verdict.";
 
