@@ -315,22 +315,24 @@ test("private registry selection reaches real host and daemon readers: default c
 
 test("selected supervisor hands immutable private identity only to its trusted recycler and redacts failures", async () => {
   const fixture = runtimeRegistryFixture(), calls: string[][] = [];
-  const callerKinds: Array<string | undefined> = [];
+  const callerKinds: Array<string | undefined> = [], envs: NodeJS.ProcessEnv[] = [];
   const stateRoot = join(fixture.root, "selected-state");
   writeFileSync(fixture.selected, registry("shadow") + `    state_dir: ${stateRoot}\n    container_name: selected-container\n`);
   try {
     await runtimeRegistryRunner()(() => {
       const options: Parameters<typeof realDeployDeps>[0] = { installPath: fixture.root, stateRoot, daemonLabel: "fixture", serveLabel: "fixture-serve",
         servePort: 1, uid: 1, ledgerPath: join(stateRoot, "unused"), log: () => {},
-        execFile: (cmd, args, execOptions) => { calls.push([cmd, ...args, ...Object.entries(execOptions?.env ?? {}).map(([key, value]) => `${key}=${value}`)]); callerKinds.push(execOptions?.env.RMD_RECYCLE_CALLER); return ""; } };
+        execFile: (cmd, args, execOptions) => { calls.push([cmd, ...args]); envs.push(execOptions?.env ?? {}); callerKinds.push(execOptions?.env.RMD_RECYCLE_CALLER); return ""; } };
       const deps = realDeployDeps(options), recycler = deps.restartBackends!().find(b => b.name === "recycle-container")!;
       options.instance = "retargeted";
       recycler.restart();
       const command = calls.at(-1)!;
       assert.equal(callerKinds.at(-1), "deploy-tick", "selected binding preserves the real recycler caller attribution");
       assert.ok(command.includes("worker"), "selected bytes, not the healthy public row, name the target");
-      assert.ok(command.includes(fixture.selected), "only this trusted host launcher receives the private selection");
-      assert.ok(command.some(arg => /^[a-f0-9]{64}$/.test(arg)), "the original digest/physical binding survives the handoff");
+      assert.equal(envs.at(-1)!.RMD_INSTANCE_REGISTRY, fixture.selected, "only this trusted host launcher receives the private selection");
+      assert.equal(command.some(arg => arg.includes(fixture.selected)), false, "the private selection is not in argv");
+      assert.match(envs.at(-1)!.RMD_INSTANCE_REGISTRY_DIGEST ?? "", /^[a-f0-9]{64}$/, "the original digest survives the handoff");
+      assert.ok(envs.at(-1)!.RMD_INSTANCE_REGISTRY_LAUNCH_BINDING, "the original physical binding survives the handoff");
       calls.length = 0;
       assert.throws(() => deps.kickstart(), /selected instance registry unavailable/);
       assert.deepEqual(calls, [], "an unsupported launchctl route must refuse before a restart");
@@ -485,6 +487,7 @@ test("W1-T15636 criterion 1: after the actual-sweep fixture, the real checkout's
 
 test("selected supervisor defaults cover target refusals derived waits and nested binding changes without live effects", async () => {
   const fixture = runtimeRegistryFixture(), stateRoot = join(fixture.root, "selected-state"), calls: string[][] = [];
+  const envs: NodeJS.ProcessEnv[] = [];
   const selectedText = (mode: string) => registry(mode) + `    state_dir: ${stateRoot}\n    container_name: selected-container\n`;
   writeFileSync(fixture.selected, selectedText("shadow"));
   mkdirSync(join(stateRoot, "state", "inflight"), { recursive: true });
@@ -493,7 +496,7 @@ test("selected supervisor defaults cover target refusals derived waits and neste
     await runtimeRegistryRunner()(async () => {
       const options: Parameters<typeof realDeployDeps>[0] = { installPath: fixture.root, stateRoot, daemonLabel: "fixture", serveLabel: "fixture-serve",
         servePort: 1, uid: 1, ledgerPath: join(stateRoot, "unused"), log: () => {},
-        execFile: (cmd, args, execOptions) => { calls.push([cmd, ...args, ...Object.entries(execOptions?.env ?? {}).map(([key, value]) => `${key}=${value}`)]); return ""; } };
+        execFile: (cmd, args, execOptions) => { calls.push([cmd, ...args]); envs.push(execOptions?.env ?? {}); return ""; } };
       for (const over of [{ stateRoot: join(fixture.root, "unselected-state") }, { instance: "different" }]) {
         assert.throws(() => realDeployDeps({ ...options, ...over }), /selected instance registry unavailable \(target_missing_or_mismatched\)/);
       }
@@ -503,8 +506,8 @@ test("selected supervisor defaults cover target refusals derived waits and neste
       assert.deepEqual(calls.map(args => args.slice()), [], "every unsupported restart and mismatched target refuses before transport");
       recycler.restart();
       assert.equal(calls.length, 1); assert.equal(calls[0]![0], "bash");
-      assert.ok(calls[0]!.includes("recycle-wait"), "actual on-disk duration selects the derived-wait command arm");
-      assert.ok(calls[0]!.some(arg => arg.includes("RMD_RECYCLE_WAIT_S")));
+      assert.match(envs[0]!.RMD_RECYCLE_WAIT_S ?? "", /^[1-9]\d*$/, "actual on-disk duration selects the derived wait");
+      assert.equal(calls[0]!.includes("-c"), false, "the wait is not in a shell command");
       calls.length = 0;
       writeFileSync(fixture.selected, selectedText("live"));
       await runtimeRegistryRunner()(() => {
