@@ -3,6 +3,7 @@ import { basename, dirname, join, relative } from "node:path";
 import { stringify } from "yaml";
 import { clockFromMillisFn, systemClock, type Clock } from "./clock.js";
 import { acquireDrainLock, DrainLockError } from "./drain-lock.js";
+import { RmdError } from "./errors.js";
 import { isRecyclePauseDetail } from "./fleet-control.js";
 import { writeAtomic } from "./fs-race-safe.js";
 import { efficiencyReceipts } from "./garden-registry.js";
@@ -307,7 +308,11 @@ type Judge = (task: Task, catalog: Plan) => Promise<MachineJudgement>;
 
 /** The draft was read and turned down, by the judge or by a check of its text: the same draft meets the same answer.
  *  Every other failure of a filing says nothing about the draft. */
-export class DraftRefusedError extends Error {}
+export class DraftRefusedError extends RmdError {
+  constructor(message: string) {
+    super("gardener", 1, message);
+  }
+}
 
 /** One record a garden drafted from what it measured, before its verification is judged. */
 export interface MeasuredShard {
