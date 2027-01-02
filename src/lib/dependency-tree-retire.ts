@@ -31,6 +31,7 @@ export interface RetireIo {
   readlink: (path: string) => string;
   mtimeMs: (path: string) => number;
   rename: (from: string, to: string) => void;
+  remove: (dir: string) => void;
   bytes: (dir: string) => number;
   /** Take an install lock: create the file exclusively, failing EEXIST while an install holds it. */
   takeLock: (path: string) => void;
@@ -45,6 +46,7 @@ const realIo: RetireIo = {
   readlink: (path) => readlinkSync(path),
   mtimeMs: (path) => statSync(path).mtimeMs,
   rename: renameSync,
+  remove: (dir) => rmSync(dir, { recursive: true, force: true }),
   bytes: () => 0,
   takeLock: (path) => writeFileSync(path, String(process.pid), { flag: "wx" }),
   stampScan: (path) => writeFileSync(path, ""),
@@ -83,16 +85,39 @@ export function linkTargetsUnder(root: string, skip: string, io: Pick<RetireIo, 
   return targets;
 }
 
+/** A tree already staged for removal: `.retired-<hash>-<pid>-<uuid>`. */
+const STAGED_TREE = /^\.retired-([0-9a-f]{64})-/;
+
+/** Finish each removal whose process stopped between the rename and the end of the delete. Nothing else looks at a staged
+ *  name, so such a tree would stay for good. The staging already decided that the tree is unlinked and unused, and no
+ *  link names a staged path, so neither is judged again. A removal still running elsewhere only ends sooner. */
+function finishStagedRetirements(pkgDir: string, packageName: string, keepHash: string, io: RetireIo): void {
+  for (const entry of io.readdir(pkgDir)) {
+    const hash = STAGED_TREE.exec(entry.name)?.[1];
+    if (!hash || !entry.isDirectory()) continue;
+    const staged = join(pkgDir, entry.name);
+    try {
+      const bytes = io.bytes(join(staged, "node_modules"));
+      io.remove(staged);
+      io.log("deps.retired", { package: packageName, hash, size_bytes: bytes, kept: keepHash, resumed: true });
+    } catch (e) {
+      // one tree that cannot be removed is ledgered and stays for the next pass; the others still get their turn
+      io.log("deps.retire_failed", { package: packageName, hash, resumed: true, reason: String((e as Error)?.message ?? e) });
+    }
+  }
+}
+
 /** Remove each tree of `pkgDir` other than `keepHash` that is unused for {@link DEPS_TREE_IDLE_MS} and that no link under
  *  the deps root's parent names. Each removal holds the tree's install lock (`<hash>.lock`, the one an install takes),
  *  re-reads the stamp under it, and stages through a rename. Never throws: a failure is ledgered and the tree stays.
- *  Returns the hashes removed. */
+ *  First finishes the removals an earlier process left staged. Returns the hashes of the trees it retired itself. */
 export function retireUnlinkedDependencyTrees(pkgDir: string, packageName: string, keepHash: string, seams: Partial<RetireIo> = {}): string[] {
   const io: RetireIo = { ...realIo, ...seams };
   const nowMs = io.clock.now();
   const removed: string[] = [];
   const idle = (tree: string): boolean => nowMs - io.mtimeMs(tree) >= DEPS_TREE_IDLE_MS;
   try {
+    finishStagedRetirements(pkgDir, packageName, keepHash, io);
     const depsRoot = dirname(pkgDir);
     const candidates = io.readdir(pkgDir)
       .filter((e) => e.isDirectory() && /^[0-9a-f]{64}$/.test(e.name) && e.name !== keepHash)
@@ -126,7 +151,7 @@ export function retireUnlinkedDependencyTrees(pkgDir: string, packageName: strin
         const bytes = io.bytes(join(tree, "node_modules"));
         const staged = join(pkgDir, `.retired-${hash}-${process.pid}-${randomUUID()}`);
         io.rename(tree, staged);
-        rmSync(staged, { recursive: true, force: true });
+        io.remove(staged);
         removed.push(hash);
         io.log("deps.retired", { package: packageName, hash, size_bytes: bytes, kept: keepHash });
       } catch (e) {
